@@ -121,6 +121,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"verify",    AGX_DBG_VERIFY,   "Check cached launch programs against fresh ones"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    {"hktrace",   AGX_DBG_HKTRACE,  "Vulkan: log compute packing and memory-alias scope decisions"},
+   {"botrace",   AGX_DBG_BOTRACE,  "Log GPU VA binds and BO lifetimes"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -129,6 +130,10 @@ void
 agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 {
    const uint64_t handle = bo->handle;
+
+   agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
+                bo->label ? bo->label : "-");
 
    /* The application owns the mapping of a host-pointer BO. */
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
@@ -243,8 +248,16 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    };
 
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
+   /* Before the trace, whose logging may change errno. */
+   const int saved_errno = errno;
+   for (uint32_t i = 0; i < count; ++i) {
+      agx_bo_trace(dev, "%c addr=%#" PRIx64 " range=%#" PRIx64 " handle=%u "
+                   "offset=%#" PRIx64 " flags=%#x ret=%d",
+                   (ops[i].flags & DRM_ASAHI_BIND_UNBIND) ? 'U' : 'B',
+                   (uint64_t)ops[i].addr, (uint64_t)ops[i].range, ops[i].handle,
+                   (uint64_t)ops[i].offset, ops[i].flags, ret);
+   }
    if (ret) {
-      const int saved_errno = errno;
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed: %s (vm=%u, ops=%u)",
               strerror(saved_errno), vm_bind.vm_id, vm_bind.num_binds);
       for (uint32_t i = 0; i < count; ++i) {

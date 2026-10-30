@@ -884,6 +884,11 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       memset(map, 0, bo->size);
    }
 
+   agx_bo_trace(dev,
+                "C handle=%u va=%#" PRIx64 " size=%#zx flags=%#x reused=%d "
+                "label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size, flags,
+                reused, label ? label : "-");
    return agx_bo_publish(dev, bo, label);
 }
 
