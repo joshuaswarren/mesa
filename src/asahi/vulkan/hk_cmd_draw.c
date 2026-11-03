@@ -285,10 +285,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    memcpy(xfb_query, gfx->xfb_query, sizeof(xfb_query));
    memcpy(prims_generated_query, gfx->prims_generated_query,
           sizeof(prims_generated_query));
-   const enum agx_visibility_mode occlusion_mode = gfx->occlusion.mode;
-   const uint16_t occlusion_index = gfx->occlusion.index;
-   struct hk_query_pool *occlusion_pending_pool = gfx->occlusion.pending_pool;
-   const uint32_t occlusion_pending_query = gfx->occlusion.pending_query;
+   __typeof__(gfx->occlusion) occlusion = gfx->occlusion;
 
    /* Invalidate all bound graphics state around:
     * - gfx->render (preserved across vkCmdExecuteCommands inside a render pass)
@@ -372,10 +369,8 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    memcpy(gfx->xfb_query, xfb_query, sizeof(xfb_query));
    memcpy(gfx->prims_generated_query, prims_generated_query,
           sizeof(prims_generated_query));
-   gfx->occlusion.mode = occlusion_mode;
-   gfx->occlusion.index = occlusion_index;
-   gfx->occlusion.pending_pool = occlusion_pending_pool;
-   gfx->occlusion.pending_query = occlusion_pending_query;
+   gfx->occlusion = occlusion;
+   gfx->occlusion.begin_render_seq = 0;
 
    /* Every bound stage is gone, so vk_graphics_pipeline_cmd_bind() must not
     * elide the application's rebind of the pipeline it last saw (often the
