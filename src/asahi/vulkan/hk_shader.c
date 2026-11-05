@@ -8217,6 +8217,72 @@ hk_drop_border_emulation(struct util_dynarray *ifs)
    }
 }
 
+/* Mark the descriptor reads reached from a texture handle's descriptor
+ * address through constant offsets. A load through an address that is itself
+ * read from the descriptor (a buffer texture's data) is not reached. */
+static bool
+speculate_descriptor_reads(nir_def *address)
+{
+   bool progress = false;
+   nir_foreach_use(use, address) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_iadd)
+            continue;
+         const unsigned other = use == &alu->src[0].src ? 1 : 0;
+         if (nir_src_is_const(alu->src[other].src))
+            progress |= speculate_descriptor_reads(&alu->def);
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+             (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            continue;
+         nir_intrinsic_set_access(
+            intr, nir_intrinsic_access(intr) | ACCESS_CAN_SPECULATE);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+/*
+ * A texture or image handle addresses its descriptor in descriptor set
+ * memory, at the binding offset hk_nir_lower_descriptors computed. hk reads
+ * descriptor set memory with ACCESS_CAN_SPECULATE: the descriptor of a
+ * statically used binding stays valid for the whole draw or dispatch, and a
+ * partially-bound one still lies inside the set. The texture lowering reads
+ * the same memory to answer size and level queries and robust image bounds,
+ * through plain constant loads. Give those reads the same access, so a crawl
+ * under control flow the preamble cannot prove uniform is hoisted rather than
+ * repeated per thread.
+ *
+ * Only a handle inside its binding qualifies: a constant offset, or any
+ * offset when robustness clamps the array index to the binding
+ * (load_image_handle). A dynamic index past the binding is undefined only
+ * where it executes, so it is not read speculatively.
+ *
+ * Soft-fault devices already speculate every load (agx_optimize_nir); this
+ * matters where faults are not soft, as on G17P.
+ */
+static bool
+hk_speculate_descriptor_crawls(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const bool *index_clamped = data;
+   if (intr->intrinsic != nir_intrinsic_load_from_texture_handle_agx)
+      return false;
+
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+   if (!handle || handle->intrinsic != nir_intrinsic_bindless_image_agx ||
+       (!*index_clamped && !nir_src_is_const(handle->src[0])))
+      return false;
+
+   return speculate_descriptor_reads(&intr->def);
+}
+
 /* Unformatted float images may name scaled views. Their native descriptor
  * uses integer texels; the shader performs the Vulkan numerical conversion.
  * The descriptor's existing type/channel fields avoid a new software ABI. */
@@ -9352,6 +9418,10 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    }
    NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
    NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences, dev);
+
+   const bool desc_index_clamped = hk_desc_index_clamped(rs);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_speculate_descriptor_crawls,
+            nir_metadata_all, (void *)&desc_index_clamped);
 
    /* Mesh adds its native UVB shared arena after this frontend lowering.
     * Keep application shared accesses byte addressed until that arena exists;
