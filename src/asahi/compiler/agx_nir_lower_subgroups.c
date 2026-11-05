@@ -8,6 +8,7 @@
 #include "util/list.h"
 #include "agx_nir.h"
 #include "nir_builder_opcodes.h"
+#include "nir_constant_expressions.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
 #include "nir_opcodes.h"
@@ -25,6 +26,9 @@ struct agx_subgroup_lower_options {
    bool native_shuffle_xor;
    bool m5_float_minmax;
    bool emulates_ufind_msb;
+   /* Quad ops stay native, so a lane-function shuffle may become one
+    * (lower_lane_function_shuffle). G18G lowers them before this pass. */
+   bool native_quad;
 };
 
 static nir_intrinsic_instr *
@@ -218,6 +222,141 @@ has_native_relative_shuffle_delta(const nir_intrinsic_instr *intr)
           nir_src_as_uint(intr->src[1]) <= 31;
 }
 
+/* Value of an integer scalar in invocation `lane`, when it is a function of
+ * the subgroup invocation index and constants alone. */
+static bool
+eval_for_lane(nir_scalar s, unsigned lane, uint64_t *out, unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      *out = nir_scalar_as_uint(s);
+      return true;
+   }
+
+   if (!(*budget)-- || s.def->bit_size > 32)
+      return false;
+
+   if (nir_scalar_is_intrinsic(s) &&
+       nir_scalar_intrinsic_op(s) == nir_intrinsic_load_subgroup_invocation) {
+      *out = lane;
+      return true;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   const nir_op_info *info = &nir_op_infos[op];
+   if (info->output_size ||
+       nir_alu_type_get_base_type(info->output_type) == nir_type_float)
+      return false;
+
+   nir_const_value values[NIR_ALU_MAX_INPUTS] = {0};
+   nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+   unsigned bit_size = nir_alu_type_get_type_size(info->output_type)
+                          ? 0 : s.def->bit_size;
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      if (nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float)
+         return false;
+
+      nir_scalar src = nir_scalar_chase_alu_src(s, i);
+      uint64_t v;
+      if (!eval_for_lane(src, lane, &v, budget))
+         return false;
+
+      if (!bit_size && !nir_alu_type_get_type_size(info->input_types[i]))
+         bit_size = src.def->bit_size;
+      values[i] = nir_const_value_for_raw_uint(v, src.def->bit_size);
+      srcs[i] = &values[i];
+   }
+
+   nir_const_value dest = {0};
+   nir_eval_const_opcode(op, &dest, NULL, 1, bit_size ? bit_size : 32, srcs, 0);
+   *out = nir_const_value_as_uint(dest, s.def->bit_size);
+   return true;
+}
+
+/* Whether a scalar is the same in every invocation of the subgroup, from the
+ * operations that compute it. Conservative: divergence analysis cannot run
+ * this early for every stage. */
+static bool
+is_subgroup_uniform(nir_scalar s, unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return true;
+
+   if (!(*budget)--)
+      return false;
+
+   if (nir_scalar_is_intrinsic(s)) {
+      switch (nir_scalar_intrinsic_op(s)) {
+      case nir_intrinsic_read_invocation:
+         /* Uniform only when every lane reads the same invocation. */
+         return is_subgroup_uniform(
+            nir_get_scalar(nir_def_as_intrinsic(s.def)->src[1].ssa, 0), budget);
+      case nir_intrinsic_ballot:
+      case nir_intrinsic_read_first_invocation:
+      case nir_intrinsic_vote_any:
+      case nir_intrinsic_vote_all:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   if (!nir_scalar_is_alu(s) || nir_op_infos[nir_scalar_alu_op(s)].output_size)
+      return false;
+
+   for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(s)].num_inputs; ++i) {
+      if (!is_subgroup_uniform(nir_scalar_chase_alu_src(s, i), budget))
+         return false;
+   }
+
+   return true;
+}
+
+/* A shuffle whose index is a fixed function of the invocation: a quad swap or
+ * quad broadcast, one hardware quad shuffle instead of four. Jetsku-style DPP
+ * quad_perm emulation and lowered shuffle_xor take this form. */
+static nir_def *
+lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target)
+{
+   if (data->bit_size != 32 || target->bit_size != 32)
+      return NULL;
+
+   uint32_t t[32];
+   for (unsigned l = 0; l < 32; ++l) {
+      uint64_t v;
+      unsigned budget = 256;
+      if (!eval_for_lane(nir_get_scalar(target, 0), l, &v, &budget))
+         return NULL;
+      t[l] = v;
+   }
+
+   for (unsigned k = 0; k < 4; ++k) {
+      bool swap = true, broadcast = true;
+      for (unsigned l = 0; l < 32; ++l) {
+         swap &= t[l] == (l ^ k);
+         broadcast &= t[l] == ((l & ~3u) | k);
+      }
+
+      if (swap) {
+         switch (k) {
+         case 0: return data;
+         case 1: return nir_quad_swap_horizontal(b, data);
+         case 2: return nir_quad_swap_vertical(b, data);
+         default: return nir_quad_swap_diagonal(b, data);
+         }
+      }
+
+      if (broadcast)
+         return nir_quad_broadcast(b, data, nir_imm_int(b, k));
+   }
+
+   return NULL;
+}
+
 /* Single-source dispatch for AGX's custom subgroup lowerings.
  * When `b == NULL`, reports whether `lower()` would rewrite `intr` as a
  * required legalization (excluding the optional popcount(ballot(true))
@@ -366,6 +505,21 @@ lower_custom_subgroup_intrinsic(
                }
             }
          }
+      }
+
+      nir_def *quad = agx_options->native_quad
+                         ? lower_lane_function_shuffle(b, val, target)
+                         : NULL;
+      if (quad) {
+         nir_def_replace(&intr->def, quad);
+         return true;
+      }
+
+      /* A subgroup-uniform index reads one invocation for every lane. */
+      unsigned budget = 64;
+      if (is_subgroup_uniform(nir_get_scalar(target, 0), &budget)) {
+         nir_def_replace(&intr->def, nir_read_invocation(b, val, target));
+         return true;
       }
 
       /* The hardware shuffle instruction chooses a single index within the
@@ -589,6 +743,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .emulates_ufind_msb = true,
          .native_shuffle_xor = compute,
          .m5_float_minmax = compute && !denorm32_exact,
+         .native_quad = true,
       };
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
@@ -596,6 +751,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .g17p_clustered_float = false,
          .native_shuffle_xor = !g18g,
          .m5_float_minmax = !g18g && !preserve32,
+         .native_quad = !g18g,
       };
    } else {
       return (struct agx_subgroup_lower_options){
@@ -603,6 +759,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .g17p_clustered_float = false,
          .native_shuffle_xor = false,
          .m5_float_minmax = false,
+         .native_quad = !g18g,
       };
    }
 }
