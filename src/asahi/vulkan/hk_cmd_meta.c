@@ -267,6 +267,8 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       else
          desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->root.sets[0] = hk_descriptor_set_addr(save->desc0);
+      /* The meta push flush also set set_sizes[0], which dispatch reads. */
+      desc->set_sizes[0] = save->desc0->size;
       desc->sets_dirty |= BITFIELD_BIT(0);
       desc->fast_sets_dirty |= (uint16_t)BITFIELD_BIT(0);
       desc->push_dirty &= ~BITFIELD_BIT(0);
