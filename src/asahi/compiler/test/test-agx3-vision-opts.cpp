@@ -2294,10 +2294,13 @@ exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
    return res;
 }
 
+enum class CountedSumGuard { None, LowerBound, Unary };
+
 static nir_shader *
 build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
                          bool const_bound, uint32_t bound_imm,
-                         bool const_start, uint32_t start_imm)
+                         bool const_start, uint32_t start_imm,
+                         CountedSumGuard guard = CountedSumGuard::None)
 {
    nir_builder b = make_compute_shader("bin-tail-exec");
    nir_def *in = nir_load_preamble(&b, 1, 64, .base = 4);
@@ -2327,6 +2330,16 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
       }
    };
 
+   nir_if *enclosing = NULL;
+   if (guard == CountedSumGuard::LowerBound) {
+      nir_def *condition = is_unsigned
+                             ? nir_uge_imm(&b, bound, 7)
+                             : nir_ige_imm(&b, bound, INT32_MIN + 7);
+      enclosing = nir_push_if(&b, condition);
+   } else if (guard == CountedSumGuard::Unary) {
+      enclosing = nir_push_if(&b, nir_b2b1(&b, nir_ine32(&b, bound, nir_imm_int(&b, 0))));
+   }
+
    nir_loop *lp = nir_push_loop(&b);
    {
       nir_def *i = nir_load_var(&b, i_var);
@@ -2348,6 +2361,9 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
                  .access = ACCESS_NON_READABLE, .base = 0,
                  .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
 
+   if (enclosing)
+      nir_pop_if(&b, enclosing);
+
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    NIR_PASS(_, b.shader, nir_opt_copy_prop);
    NIR_PASS(_, b.shader, nir_opt_dce);
@@ -2356,6 +2372,45 @@ build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
 
 } /* namespace */
 
+
+TEST(AGX3VisionOpts, RuntimeLoopUsesEnclosingBoundProof)
+{
+   for (bool is_unsigned : {false, true}) {
+      auto selects_after_unroll = [=](CountedSumGuard guard) {
+         nir_shader *reference = build_counted_sum_shader(
+            is_unsigned, false, 1, false, 0, true, 0, guard);
+         nir_shader *candidate = nir_shader_clone(NULL, reference);
+         EXPECT_TRUE(agx_nir_unroll_runtime_loops(candidate, 8, 320, NULL));
+         nir_validate_shader(candidate, "runtime loop enclosing condition");
+         for (uint32_t bound : {0u, 1u, 6u, 7u, 8u, 16u, 63u}) {
+            NirExecResult base = exec_loop_nir(reference, 0, bound);
+            NirExecResult head = exec_loop_nir(candidate, 0, bound);
+            EXPECT_FALSE(base.hit_step_limit);
+            EXPECT_FALSE(head.hit_step_limit);
+            EXPECT_EQ(base.iters, head.iters);
+            EXPECT_EQ(base.out_sum, head.out_sum);
+         }
+
+         unsigned selects = 0;
+         nir_foreach_function_impl(impl, candidate) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_alu &&
+                      nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                     selects++;
+               }
+            }
+         }
+         ralloc_free(reference);
+         ralloc_free(candidate);
+         return selects;
+      };
+
+      const unsigned unguarded = selects_after_unroll(CountedSumGuard::None);
+      EXPECT_LT(selects_after_unroll(CountedSumGuard::LowerBound), unguarded);
+      EXPECT_EQ(selects_after_unroll(CountedSumGuard::Unary), unguarded);
+   }
+}
 
 TEST(AGX3VisionOpts, BinaryTailExactLiveOuts)
 {
