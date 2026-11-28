@@ -9406,6 +9406,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          return agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                             agx_g17p_coerce_f32_src(b, s1));
 
+   case nir_op_ffma_weak:
    case nir_op_ffma:
       if (instr->def.bit_size == 16)
          return agx_hfma_to(b, dst, agx_coerce_f16_src(b, s0),
@@ -18242,6 +18243,16 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    if (post_lower && agx_nir_has_temp_vars(nir))
       post_lower = false;
 
+   /* After the driver's agx_nir_lower_fma_rte(): lower any surviving 32-bit
+    * ffma_weak now, and drop keep_weak_ffma while preprocessing so algebraic
+    * optimization lowers ffma_weak created by later lowering passes too. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
+
+   const nir_shader_compiler_options *original_options = nir->options;
+   nir_shader_compiler_options preprocess_options = *original_options;
+   preprocess_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &preprocess_options;
+
    if (shader_quad_control)
       agx_preserve_quad_control(nir);
 
@@ -18449,6 +18460,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        */
       nir->info.shared_element_index_agx = false;
    }
+
+   nir->options = original_options;
 }
 
 void
@@ -20689,6 +20702,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.shader_quad_control)
       agx_preserve_quad_control(nir);
 
+   /* Lowering after preprocessing (interpolation, linked libagx) can still
+    * produce ffma_weak. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
+
    agx_compiler_debug = agx_get_compiler_debug();
    char *refusal = agx_refusal_buffer(false);
    if (refusal)
@@ -20749,7 +20766,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
 
    const nir_shader_compiler_options *original_options = nir->options;
-   nir_shader_compiler_options agx3_options;
+   nir_shader_compiler_options agx3_options = *original_options;
+   agx3_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &agx3_options;
 
    if (!pre_preamble_optimized) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
@@ -20833,11 +20852,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 
-      /* Bit-size and scalar lowering can still emit fdiv here; the
-       * a * frcp(d) rewrite must land before denorm-preserve so the
-       * emitted multiply gets the preserve expansion -- the ordering
-       * .lower_fdiv had inside nir_opt_algebraic.
+      /* Bit-size and scalar lowering can still emit fdiv and ffma_weak here;
+       * lower both before denorm-preserve so emitted multiplies and FMAs get
+       * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
 
@@ -20874,7 +20893,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
     * Keep the override local to this compile so the other encodings retain
     * their paths and frontends continue sharing agx_nir_options. */
    if (is_agx3) {
-      agx3_options = *original_options;
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
          /* Neither encoding has a bf16 conversion. f2bf rounds to nearest
@@ -20892,7 +20910,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          agx3_options.lower_int64_options |= nir_lower_iadd64;
       if (source_imul64)
          agx3_options.lower_int64_options &= ~nir_lower_imul64;
-      nir->options = &agx3_options;
 
       /* Lower the 64-bit multiply BEFORE agx_optimize_nir, not only after. */
       if (source_imul64)
@@ -20901,17 +20918,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       /* G18G's generated geometry shaders also add full-width addresses.
        * Apple G17G-family ulong addition uses low/add, carry and high/add;
        * keep that lowering local instead of reaching an ungrounded IADD64. */
-      agx3_options = *original_options;
       agx3_options.lower_int64_options |= nir_lower_iadd64;
-      nir->options = &agx3_options;
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       /* AGX2 has no bf16 conversion instructions. Round f2bf to nearest even;
        * the shared lowering handles exact bf2f widening. */
-      agx3_options = *original_options;
       if (!pre_preamble_optimized)
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       agx3_options.lower_bfloat16_conversions = true;
-      nir->options = &agx3_options;
    }
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
