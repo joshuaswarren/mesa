@@ -740,6 +740,8 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *post_gfx, uint8_t scope);
 void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 uint8_t src_kinds);
 struct hk_cs *hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd,

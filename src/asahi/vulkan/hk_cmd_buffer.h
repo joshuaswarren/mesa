@@ -2684,6 +2684,7 @@ struct hk_cmd_buffer {
 
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
+      bool imm_write_recording;
 
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
@@ -3424,6 +3425,8 @@ hk_cs_create(struct hk_cmd_buffer *cmd, bool compute)
 
 static inline void hk_flush_oq_pending(struct hk_cmd_buffer *cmd);
 static inline void hk_cs_destroy(struct hk_cs *cs);
+static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
+                                               struct hk_cs **ptr);
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static inline struct hk_cs *
@@ -3470,7 +3473,43 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
        !cmd->tess_batch.recording)
       hk_tess_batch_flush(cmd);
 
+   /* Drain queued imm_writes on the general compute stream before any non-imm
+    * compute work or query reset acquires it, and rotate off if draining
+    * sealed the stream on G18G/HAL300. */
+   if (compute && ptr == &cmd->current_cs.cs && *ptr &&
+       unlikely((*ptr)->imm_writes.size) &&
+       (!cmd->state.imm_write_recording || cmd->state.query_reset_recording)) {
+      hk_dispatch_imm_writes(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+      if (*ptr && (*ptr)->g18_dispatch_sealed)
+         *ptr = NULL;
+   }
+
+   /* On G18G/HAL300, precompiled helper dispatches rotate off an occupied
+    * compute stream. Give queued imm_writes their own empty stream before
+    * publishing it as a source dependency so draining later emits in place
+    * rather than appending a helper after later dependent streams. */
+   if (compute && *ptr && cmd->state.imm_write_recording &&
+       (*ptr)->stats.cmds > 0 &&
+       agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       !agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip)) {
+      hk_cmd_buffer_end_compute_internal(cmd, ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+
    if ((*ptr) == NULL) {
+      /* Close any earlier post-graphics stream before creating a new render
+       * stream (for example, a resumed pass that recorded a marker before its
+       * first draw) so post-render writes such as query availability, geometry
+       * heap resets, and later markers always sit after the new VDM stream. */
+      if (!compute && cmd->current_cs.post_gfx) {
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return NULL;
+      }
+
       if (compute && unlikely(cmd->sync.lead_ts.handle)) {
          hk_sync_flush_lead_timestamp(cmd);
          if (vk_command_buffer_has_error(&cmd->vk))

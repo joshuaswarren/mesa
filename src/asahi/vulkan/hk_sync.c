@@ -1614,6 +1614,19 @@ hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
    return cs;
 }
 
+bool
+hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd, struct hk_cs *post_gfx,
+                              uint8_t scope)
+{
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, scope, post_gfx, dep);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (dep[sq].cut && dep[sq].cut->sync.seq > post_gfx->sync.seq)
+         return true;
+   }
+   return false;
+}
+
 void
 hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            uint8_t src_kinds)
@@ -1630,18 +1643,18 @@ hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd, uint8_t src_kinds)
 {
    struct hk_cs *old_cs = cmd->current_cs.cs;
    const uint8_t scope = src_kinds | HK_SYNC_XFER;
-   /* Capture before hk_sync_get_cs_after() can end and destroy an empty old_cs. */
-   const bool old_kept =
-      old_cs && (old_cs->sync.kind & scope) &&
-      (old_cs->stats.cmds || old_cs->stats.flushes || old_cs->imm_writes.size ||
-       old_cs->timestamp.start.handle || old_cs->timestamp.end.handle);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, old_cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && old_kept && cs != old_cs) {
-      struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
-      prev[HK_SYNC_CDM].cut = old_cs;
-      hk_sync_stream_wait(cs, prev);
+   if (cs && cs != old_cs) {
+      /* Ending old_cs may have kept old_cs or drained its imm_writes onto a
+       * rotated helper stream (G18G), updating cmd->sync.last to the stream
+       * that actually emitted the earlier batch. Recompute the source
+       * dependency against the new stream so it waits on that carrier without
+       * touching a destroyed empty old_cs. */
+      struct hk_sync_dep after[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, scope, cs, after);
+      hk_sync_stream_wait(cs, after);
    }
    return cs;
 }
@@ -2401,6 +2414,14 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
        * reusing the already-ended marker stream. */
       struct hk_cs *marker_cs = st->in_pass_marker_cs;
       if ((src_kinds & HK_SYNC_XFER) && marker_cs) {
+         const uint8_t stamp_scope =
+            hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
+         if (cmd->current_cs.post_gfx &&
+             hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                           stamp_scope)) {
+            hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+            marker_cs = st->in_pass_marker_cs;
+         }
          struct hk_cs *carrier = cmd->current_cs.post_gfx;
          if (!carrier)
             carrier = hk_cmd_buffer_get_cs_general(

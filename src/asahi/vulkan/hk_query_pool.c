@@ -251,7 +251,7 @@ hk_note_dispatched_imm_write_queries(struct hk_cs *cs)
 static void
 hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 struct hk_cs *dst,
-                                struct util_dynarray *writes, bool add_att)
+                                struct util_dynarray *writes)
 {
    if (dst != cs) {
       hk_sync_inherit_stream(cmd, dst, cs);
@@ -269,11 +269,9 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          util_dynarray_clear(&cs->imm_write_query_ranges);
       }
    }
-   if (add_att || dst != cs) {
-      util_dynarray_foreach(writes, struct libagx_imm_write, write) {
-         hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
-                                   sizeof(write->value));
-      }
+   util_dynarray_foreach(writes, struct libagx_imm_write, write) {
+      hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
+                                sizeof(write->value));
    }
    hk_note_dispatched_imm_write_queries(dst);
 }
@@ -317,9 +315,13 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    /* Hold deferred clears across the precompiled dispatch so the stream getter
-    * cannot flush a render clear and recursively finalize/destroy `cs`. */
+    * cannot flush a render clear and recursively finalize/destroy `cs`. Also
+    * clear imm_write_recording so the helper dispatch acquires its stream as
+    * normal compute work. */
    const bool saved_hold = cmd->state.deferred_clear_hold;
+   const bool saved_imm_rec = cmd->state.imm_write_recording;
    cmd->state.deferred_clear_hold = true;
+   cmd->state.imm_write_recording = false;
 
    /* A deferred stream (hk_query_oq.c) is judged at the end of the command
     * buffer, when it is no longer current: a post-graphics dispatch would
@@ -346,10 +348,11 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (dst != cs && cmd->current_cs.post_gfx == cs)
          cmd->current_cs.post_gfx = dst;
       cmd->sync.pin_cs = pinned;
+      cmd->state.imm_write_recording = saved_imm_rec;
       cmd->state.deferred_clear_hold = saved_hold;
 
       if (!vk_command_buffer_has_error(&cmd->vk))
-         hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes, true);
+         hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes);
       util_dynarray_fini(&writes);
       return;
    }
@@ -362,9 +365,10 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                         params);
    }
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
+   cmd->state.imm_write_recording = saved_imm_rec;
    cmd->state.deferred_clear_hold = saved_hold;
    if (!vk_command_buffer_has_error(&cmd->vk))
-      hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes, false);
+      hk_finish_dispatched_imm_writes(cmd, cs, dst, &writes);
    util_dynarray_fini(&writes);
 }
 

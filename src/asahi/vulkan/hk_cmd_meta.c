@@ -7150,8 +7150,11 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
    if (range == sizeof(uint32_t) && ((dstOffset & 3) == 0)) {
+      const bool saved_imm = cmd->state.imm_write_recording;
+      cmd->state.imm_write_recording = true;
       struct hk_cs *cs =
          hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+      cmd->state.imm_write_recording = saved_imm;
       if (cs) {
          uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
          uint32_t val;
@@ -7413,7 +7416,18 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    if (cmd->sync.in_pass || cmd->current_cs.gfx) {
       /* Inside an active render pass: coalesce into post_gfx without splitting
        * the render pass or blocking suspend/resume. Record transfer history
-       * and any requested non-render source dependencies on post_gfx. */
+       * and any requested non-render source dependencies on post_gfx.
+       *
+       * If post_gfx already exists from before a lazily-created render stream
+       * (for example, a marker before the first draw of a resumed pass or
+       * after a mid-pass split) and this marker's source scope reaches a
+       * stream newer than post_gfx, close the earlier post_gfx first so the
+       * new marker stream follows both the newer source and the earlier
+       * marker batch in list order without creating a forward dependency. */
+      if (cmd->current_cs.post_gfx &&
+          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                        src_kinds | HK_SYNC_XFER))
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
       hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
       struct hk_cs *cs =
          hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
@@ -7428,7 +7442,10 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    }
 
    hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
+   const bool saved_imm = cmd->state.imm_write_recording;
+   cmd->state.imm_write_recording = true;
    struct hk_cs *cs = hk_sync_get_marker_cs(cmd, src_kinds);
+   cmd->state.imm_write_recording = saved_imm;
    if (cs)
       hk_append_imm_write_dedup(cs, addr, marker, true);
    hk_sync_xfer_end(cmd);
