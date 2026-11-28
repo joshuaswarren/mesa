@@ -71,6 +71,8 @@ struct hk_agx3_g17p_graphics_program_desc {
    bool patchable;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
+   /* agx3_g17p_graphics_program_desc::usc_clusters */
+   unsigned usc_clusters;
 };
 
 #define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 6144u
@@ -126,6 +128,12 @@ bool hk_agx3_g17p_graphics_program_template_relocate(
    const struct hk_agx3_g17p_graphics_program_desc *target_desc,
    const struct agx3_g17p_graphics_program_template *program,
    void *output, size_t capacity, uint16_t *written);
+
+bool hk_agx3_vertex_inline_imm_program_generate(
+   enum agx_chip chip,
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
 
 struct hk_agx3_g17p_combined_sampler_heap {
    uint64_t descriptor_set_va;

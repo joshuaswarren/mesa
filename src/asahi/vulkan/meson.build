@@ -116,6 +116,8 @@ hk_files = files(
   'hk_drm_render_core.c',
   'hk_drm_render_core.h',
   'hk_execution_allowance.h',
+  'hk_gpu_waits.c',
+  'hk_gpu_waits.h',
   'hk_pack.c',
   'hk_pack.h',
   'hk_render_pack.c',
@@ -338,6 +340,29 @@ if with_tests
       suite : ['asahi'],
     )
 
+    # The internal-stage launch helper (inline in hk_cmd_buffer.h) with its
+    # launches and barriers recorded.
+    test(
+      'hk_internal_stage_flush',
+      executable(
+        'hk_internal_stage_flush_test',
+        files('tests/test-hk-internal-stage-flush.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
     # Exercise the real resolver; unused command-recording entry points in
     # hk_sync.c need no device implementation in this CPU-only executable.
     test(
@@ -437,7 +462,8 @@ if with_tests
       'hk_render_pack',
       executable(
         'hk_render_pack_test',
-        files('tests/test-hk-render-pack.c', 'hk_render_pack.c', 'hk_sync.c'),
+        files('tests/test-hk-render-pack.c', 'hk_render_pack.c',
+              'hk_drm_render_core.c', 'hk_sync.c'),
         link_with : [libasahi_lib],
         include_directories : [
           include_directories('.'),
@@ -1001,6 +1027,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_aligned_ubo', executable('hk_aligned_ubo_test',
+    files('tests/test-hk-aligned-ubo.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_m5_vs_cprog', executable('hk_m5_vs_cprog_test',
     files('tests/test-hk-m5-vs-cprog.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1303,6 +1335,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-min-lod-emulation-cache',
+    files('tests/vulkan_min_lod_emulation_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-msaa-xfer',
     files('tests/vulkan_msaa_xfer.c'),
     include_directories : [inc_include],
@@ -1314,6 +1355,15 @@ if with_tests
   executable(
     'aurora-r11g11b10f',
     files('tests/aurora_r11g11b10f.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-msaa-reload',
+    files('tests/aurora_msaa_reload.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -1371,6 +1421,15 @@ if with_tests
     files('tests/aurora_packtest.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_thread],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-uniform-select',
+    files('tests/aurora_uniform_select.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -1587,6 +1646,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  executable(
+    'vulkan-compute-store-visibility',
+    files('tests/vulkan_compute_store_visibility.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
 endif
 
 if with_tests
@@ -1709,6 +1777,12 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_compiler]),
     timeout : 30, suite : ['asahi'])
+  test('hk_canny_fuse', executable('hk_canny_fuse_test',
+    files('tests/test-hk-canny-fuse.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_compiler]),
+    timeout : 120, suite : ['asahi'])
 endif
 
 if with_tests
@@ -1755,6 +1829,15 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_ensure_cs_has_space']),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_resolve_fold_resume', executable('hk_resolve_fold_resume_test',
+    files('tests/test-hk-resolve-fold-resume.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
 endif
 

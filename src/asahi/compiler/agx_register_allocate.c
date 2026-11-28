@@ -19,6 +19,7 @@
 #include "asahi/lib/agx_chip_caps.h"
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
+#include "agx3_matrix_core.h"
 #include "agx_builder.h"
 #include "agx_compile.h"
 #include "agx_compiler.h"
@@ -3177,7 +3178,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          continue;
       }
 
-      if (I->op == AGX_OPCODE_MATMAD16_AGX3) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3 &&
+          !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM)) {
          if (I->nr_dests != 1 || I->nr_srcs != 3 ||
              I->src[2].type != AGX_INDEX_NORMAL || I->src[2].memory ||
              !I->src[2].kill || rctx->ncomps[I->src[2].value] != 16 ||
@@ -3272,7 +3274,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          I->src[0].type == AGX_INDEX_NORMAL &&
          I->src[1].type == AGX_INDEX_NORMAL;
 
+      const bool matmad_zero_accum =
+         (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+          I->op == AGX_OPCODE_MATMAD8_AGX3) &&
+         (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM);
+
       if (I->nr_dests == 1 && !agx_is_null(I->dest[0]) && !I->dest[0].memory &&
+          !matmad_zero_accum &&
           !g17p_ft1 && !g17p_srl_boundary &&
           !g17p_reg_isub && !g17p_reg_and) {
          unsigned first_src = 0;
@@ -3873,10 +3881,21 @@ agx_has_static_register_split(const agx_context *ctx)
 static unsigned
 agx_ra_mem_bound(agx_context *ctx)
 {
-   /* AGX2 keeps the original 2048-half (4 KiB) spill-slot bound so
-    * agx_scratch memory sizing stays unchanged. */
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
-      return AGX2_MAX_SPILL_SLOTS;
+   /* AGX2 allocates scratch lazily via agx_scratch (up to 512 KiB/thread) and
+    * encodes stack_load/stack_store immediate byte offsets in 16 bits
+    * (< 64 KiB). Default to AGX2_MAX_SPILL_SLOTS (4 KiB) when max_scratch_B
+    * is unset, and allow callers (e.g. Vulkan) to admit up to
+    * AGX_NUM_MODELED_REGS (16 KiB) of spill slots within the 64 KiB immediate
+    * offset ceiling. */
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      const unsigned max_slots =
+         (ctx->key && ctx->key->max_scratch_B)
+            ? MIN2(ctx->key->max_scratch_B / 2, (unsigned)AGX_NUM_MODELED_REGS)
+            : (unsigned)AGX2_MAX_SPILL_SLOTS;
+      if (ctx->spill_base_B >= 0x10000u)
+         return 0;
+      return MIN2((0x10000u - ctx->spill_base_B) / 2, max_slots);
+   }
 
    unsigned avail_B = ctx->key->max_scratch_B ? ctx->key->max_scratch_B
                                               : AGX3_G17P_MAX_SPILL_B;
@@ -4516,6 +4535,11 @@ agx_ra(agx_context *ctx)
             continue;
 
          agx_foreach_ssa_src(I, s) {
+            const unsigned src_comps =
+               (I->op == AGX_OPCODE_MATMAD16_AGX3 && s < 2 &&
+                agx3_matrix_input_is_int8(I->matrix_type & 15))
+                  ? 2
+                  : mat_comps;
             /* The accumulator is a copy (agx_lower_agx3_matrix_sources) */
             agx_instr *def = defs[I->src[s].value];
             if (def && def->op == AGX_OPCODE_MOV &&
@@ -4523,12 +4547,12 @@ agx_ra(agx_context *ctx)
                def = defs[def->src[0].value];
 
             if (!def || def->op != AGX_OPCODE_COLLECT ||
-                def->nr_srcs != mat_comps)
+                def->nr_srcs != src_comps)
                continue;
 
             struct matrix_group group = {0};
             bool valid = true;
-            for (unsigned k = 0; k < mat_comps && valid; ++k) {
+            for (unsigned k = 0; k < src_comps && valid; ++k) {
                const agx_index src = def->src[k];
                valid = src.type == AGX_INDEX_NORMAL && !src.memory &&
                        agx_channels(src) == 1 &&
@@ -4546,7 +4570,7 @@ agx_ra(agx_context *ctx)
                continue;
 
             group.size = agx_size_align_16(def->src[0].size);
-            group.count = mat_comps;
+            group.count = src_comps;
             util_dynarray_append(&matrix_groups, group);
             const unsigned id = util_dynarray_num_elements(
                &matrix_groups, struct matrix_group);
@@ -4554,7 +4578,7 @@ agx_ra(agx_context *ctx)
                (void)util_dynarray_pop(&matrix_groups, struct matrix_group);
                continue;
             }
-            for (unsigned k = 0; k < mat_comps; ++k)
+            for (unsigned k = 0; k < src_comps; ++k)
                web_matrix_group[group.root[k]] = id;
          }
       }
@@ -4741,6 +4765,27 @@ agx_ra(agx_context *ctx)
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+
+      /* AGX3B narrow int2flt (agx3_alu_narrow_int_to_float) encodes both its
+       * destination and half source in halves 0..191. Bound them in RA so high
+       * register pressure cannot refuse after native U8/S8/U16/S16 converts. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_CONVERT && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          I->src[0].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].size == AGX_SIZE_16 &&
+          (I->src[0].value == AGX_CONVERT_U8_TO_F ||
+           I->src[0].value == AGX_CONVERT_S8_TO_F ||
+           (I->dest[0].size == AGX_SIZE_16 &&
+            (I->src[0].value == AGX_CONVERT_U16_TO_F ||
+             I->src[0].value == AGX_CONVERT_S16_TO_F)))) {
+         if (I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         if (I->src[1].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(log2_gpr, I->src[1].value);
+            if (split_source[I->src[1].value])
+               BITSET_SET(log2_gpr, split_source[I->src[1].value] - 1);
+         }
+      }
 
       /* agx3_tex_stage_cube_array_lod encodes the layer register (coords + 6
        * halves) in seven bits; keep such coordinate vectors below half 128. */

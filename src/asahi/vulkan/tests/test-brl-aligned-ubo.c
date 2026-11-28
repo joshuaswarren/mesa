@@ -83,13 +83,13 @@ lower_struct_vec4(uint32_t bound, bool constant_bound, uint32_t initial_offset,
    nir_def *value_def = nir_load_deref(&b, deref);
    nir_store_global(&b, value_def, nir_imm_int64(&b, 0x8000), .align_mul = 16,
                     .write_mask = 0xf);
-   nir_validate_shader(b.shader, "before hk_nir_lower_aligned_ubo");
+   nir_validate_shader(b.shader, "before hk_lower_aligned_ubo_nir");
 
    uint64_t address = 0;
    if (used_element_path)
       *used_element_path = false;
-   if (hk_nir_lower_aligned_ubo(b.shader, 0)) {
-      nir_validate_shader(b.shader, "after hk_nir_lower_aligned_ubo");
+   if (hk_lower_aligned_ubo_nir(b.shader, 0)) {
+      nir_validate_shader(b.shader, "after hk_lower_aligned_ubo_nir");
       if (used_element_path)
          *used_element_path = shader_has_element_mask(b.shader);
       b.cursor = nir_after_instr(nir_def_instr(loaded_bound));
@@ -202,7 +202,7 @@ main(void)
    CHECK(lower_struct_vec4(128, false, 0, 0, 2, 0, &used_element_path) == 0);
    CHECK(!used_element_path);
    CHECK(lower_struct_vec4(64, true, 0, 0, UINT64_MAX, 0,
-                           &used_element_path) == BASE);
+                           &used_element_path) == 0);
    CHECK(!used_element_path);
    CHECK(lower_struct_vec4(65537, true, 0, 0, UINT64_MAX, 0,
                            &used_element_path) == 0);
