@@ -1186,8 +1186,8 @@ struct hk_g17p_vdm_update_key {
 };
 
 /* A push-constant relocation in a pre-baked AGX3 vertex-stage Ioto template
- * (hk_agx3_direct_draw_fast). Every non-push relocation is already applied to
- * the template bytes; each push-only draw only patches these LDIMM pairs. */
+ * (hk_agx3_direct_draw_fast). Every static relocation is already applied to
+ * the template bytes; each push-dirty draw patches these LDIMM pairs. */
 struct hk_agx3_push_ioto_reloc {
    uint64_t dest[2];
    uint32_t delta;
@@ -1200,17 +1200,36 @@ struct hk_agx3_push_range_sync {
    uint16_t rel_offset;
 };
 
+/* A root dynamic-buffer relocation in a pre-baked AGX3 vertex-stage Ioto
+ * template (hk_agx3_direct_draw_fast). Patches an LDIMM pair from
+ * dynbuf_ranges[dynbuf_idx] when HK_ROOT_DIRTY_DYNBUF is set. */
+struct hk_agx3_dynbuf_ioto_reloc {
+   uint64_t dest[2];
+   uint32_t delta;
+   uint16_t offset;
+   uint8_t dynbuf_idx;
+   uint8_t short_mask;
+};
+
+struct hk_agx3_dynbuf_range_sync {
+   uint64_t offset;
+   uint16_t descriptor_B;
+   uint16_t size_halfs;
+   uint8_t range;
+};
+
 /* Cached steady-state direct-draw emitter for HAL200 (G17P/G16G) and M5
  * (G17G/G17S/G17C). Validated in O(1) against command-buffer generations on
  * every hk_CmdDraw() / hk_CmdDrawIndexed() call so consecutive draws with
- * unchanged non-push state skip state-flush bookkeeping and emit identical
- * push slices, patched Ioto loaders, VDM state updates, and draw packets
- * directly into the open control stream. */
+ * unchanged non-bypass state skip state-flush bookkeeping and emit identical
+ * push slices, patched Ioto loaders (push constants and/or dynamic UBO
+ * offsets), VDM state updates, and draw packets directly into the open
+ * control stream. */
 struct hk_agx3_direct_draw_fast {
    struct hk_cs *cs;
    uint64_t cs_chunk_gpu;
    uint64_t dyn_generation;
-   uint64_t non_push_generation;
+   uint64_t non_dynbuf_generation;
    uint64_t vertex_buffer_generation;
    uint64_t root;
    uint32_t sync_epoch;
@@ -1220,6 +1239,15 @@ struct hk_agx3_direct_draw_fast {
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *linked_vs;
+
+   /* Fragment and vertex general-root read masks snapshotted at arm time so
+    * bypass draws re-verify hk_root_reads_ignore_dirty() in O(1). */
+   uint64_t fs_dynbuf_reads;
+   uint64_t fs_push_read_dwords;
+   uint64_t vs_dynbuf_reads;
+   uint64_t vs_push_read_dwords;
+   uint8_t fs_root_reads;
+   uint8_t vs_root_reads;
 
    /* The linked vertex program whose bound shaders can never take this path
     * (hk_agx3_direct_draw_fast_shaders_supported()), so draws with it skip
@@ -1247,12 +1275,16 @@ struct hk_agx3_direct_draw_fast {
    uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t push_reloc_count;
    uint8_t push_range_count;
    uint8_t push_inline_count;
+   uint8_t dynbuf_reloc_count;
+   uint8_t dynbuf_range_count;
    uint8_t topology;
    bool valid;
    bool indexed;
@@ -1260,8 +1292,10 @@ struct hk_agx3_direct_draw_fast {
    bool emit_restart_record;
    bool is_hal200;
    bool cached_cmd_mem;
+   bool vs_has_general_root;
    bool push_bypass_ready;
    bool push_inline_imm;
+   bool dynbuf_bypass_ready;
 };
 
 struct hk_graphics_state {
@@ -4017,6 +4051,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    }
 
    cmd->current_cs.gfx = NULL;
+   hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.render.kept_local_read_barrier = false;
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
