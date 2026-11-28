@@ -2063,11 +2063,15 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
        fmt == AGX_FORMAT_RGB10A2) {
       assert(nir_src_num_components(instr->src[0]) == 4 &&
              nir_src_bit_size(instr->src[0]) == 32);
+      __auto_type _ao23 = agx_extract_nir_src(b, instr->src[0], 0);
+      __auto_type _ao24 = agx_extract_nir_src(b, instr->src[0], 1);
+      __auto_type _ao25 = agx_extract_nir_src(b, instr->src[0], 2);
+      __auto_type _ao26 = agx_extract_nir_src(b, instr->src[0], 3);
       value = agx_pack_rgb10a2_agx3(b,
-         agx_extract_nir_src(b, instr->src[0], 0),
-         agx_extract_nir_src(b, instr->src[0], 1),
-         agx_extract_nir_src(b, instr->src[0], 2),
-         agx_extract_nir_src(b, instr->src[0], 3));
+         _ao23,
+         _ao24,
+         _ao25,
+         _ao26);
       fmt = AGX_FORMAT_I32;
       mask = 1;
    } else if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -3213,11 +3217,13 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_pixel_coord:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
+         __auto_type _ao21 = agx_get_sr(b, 16, AGX_SR_THREAD_POSITION_IN_GRID_X);
+         __auto_type _ao22 = agx_get_sr(b, 16, AGX_SR_THREAD_POSITION_IN_GRID_Y);
          return agx_emit_collect_to(
             b, dst, 2,
             (agx_index[2]){
-               agx_get_sr(b, 16, AGX_SR_THREAD_POSITION_IN_GRID_X),
-               agx_get_sr(b, 16, AGX_SR_THREAD_POSITION_IN_GRID_Y),
+               _ao21,
+               _ao22,
             });
       } else {
          agx_index xy[2];
@@ -4992,9 +4998,11 @@ agx_lower_agx3_wide_iadd(agx_context *ctx)
          agx_subdivide_to(&b, hi[s], I->src[s], 1);
       }
       agx_index sum_lo = agx_iadd(&b, lo[0], lo[1], 0);
+      __auto_type _ao12 = agx_mov_imm(&b, 32, 1);
+      __auto_type _ao13 = agx_mov_imm(&b, 32, 0);
       agx_index carry =
-         agx_icmpsel(&b, sum_lo, lo[0], agx_mov_imm(&b, 32, 1),
-                     agx_mov_imm(&b, 32, 0), AGX_ICOND_ULT);
+         agx_icmpsel(&b, sum_lo, lo[0], _ao12,
+                     _ao13, AGX_ICOND_ULT);
       agx_index sum_hi =
          agx_iadd(&b, agx_iadd(&b, hi[0], hi[1], 0), carry, 0);
       /* Two 32-bit halves collect straight into the 64-bit value, as
@@ -6650,8 +6658,10 @@ agx_emit_g17p_bitrev(agx_builder *b, agx_index dst, agx_index value)
       x = agx_or(b, lo, hi);
    }
 
-   return agx_or_to(b, dst, agx_g17p_ushr_imm(b, x, 16),
-                    agx_g17p_ishl_imm(b, x, 16));
+   __auto_type _ao4 = agx_g17p_ushr_imm(b, x, 16);
+   __auto_type _ao5 = agx_g17p_ishl_imm(b, x, 16);
+   return agx_or_to(b, dst, _ao4,
+                    _ao5);
 }
 
 static agx_instr *
@@ -7971,15 +7981,19 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
       nir_def *r = nir_ffma(b, x, hi, nir_fsub(b, magic, quadrant));
       r = nir_ffma(b, x, nir_imm_float(b, uif(0x32dc9c88)), r);
       r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
-      nir_def *complement = nir_fsub(b, nir_imm_float(b, 1), nir_fabs(b, r));
+      __auto_type _ao0 = nir_imm_float(b, 1);
+      __auto_type _ao1 = nir_fabs(b, r);
+      nir_def *complement = nir_fsub(b, _ao0, _ao1);
       const bool cosine = alu->op == nir_op_fcos;
        nir_def *odd = cosine ? nir_fneg(b, r) : complement;
        nir_def *even = cosine ? complement : r;
        if ((uintptr_t)data == 1) {
           r = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 1),
                                      odd, even);
-          r = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 2),
-                                     nir_fneg(b, r), r);
+          __auto_type _ao8 = nir_imm_int(b, 2);
+          __auto_type _ao9 = nir_fneg(b, r);
+          r = nir_bittest_select_agx3(b, quadrant, _ao8,
+                                     _ao9, r);
        } else {
           /* G18 has the same native f32 SINC (m6-alu-misc sin/cos), but
            * not G17P's masked-select encoding. Test the rounded quadrant's
@@ -7987,8 +8001,10 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
            */
           r = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0),
                         odd, even);
-          r = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0),
-                        nir_fneg(b, r), r);
+          __auto_type _ao6 = nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0);
+          __auto_type _ao7 = nir_fneg(b, r);
+          r = nir_bcsel(b, _ao6,
+                        _ao7, r);
        }
       nir_def *result = nir_fmul(b, nir_fsinc_agx3(b, r), r);
       nir_def *small = cosine ? nir_imm_float(b, 1) : x;
@@ -8032,9 +8048,12 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
       nir_def *magnitude = nir_fabs(b, x);
       nir_def *out_of_range =
          nir_flt(b, nir_imm_float(b, uif(0x4ac90fdb)), magnitude);
+      __auto_type _ao14 = nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000)));
+      __auto_type _ao15 = nir_imm_float(b, uif(0x7fc00000));
+      __auto_type _ao16 = nir_imm_float(b, 0);
       nir_def *out_of_range_value =
-         nir_bcsel(b, nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000))),
-                   nir_imm_float(b, uif(0x7fc00000)), nir_imm_float(b, 0));
+         nir_bcsel(b, _ao14,
+                   _ao15, _ao16);
       result = nir_bcsel(b, out_of_range, out_of_range_value, result);
       if (bits != 32)
          result = nir_f2fN(b, result, bits);
@@ -8161,9 +8180,13 @@ agx_nir_lower_imul64_instr(nir_builder *b, nir_instr *instr, void *_)
    nir_def *xh = nir_unpack_64_2x32_split_y(b, x);
    nir_def *yl = nir_unpack_64_2x32_split_x(b, y);
    nir_def *yh = nir_unpack_64_2x32_split_y(b, y);
+   __auto_type _ao2 = nir_imul(b, xl, yh);
+   __auto_type _ao3 = nir_imul(b, xh, yl);
+   __auto_type _ao10 = agx_nir_umul_high32(b, xl, yl);
+   __auto_type _ao11 = nir_iadd(b, _ao2, _ao3);
    nir_def *hi = nir_iadd(
-      b, agx_nir_umul_high32(b, xl, yl),
-      nir_iadd(b, nir_imul(b, xl, yh), nir_imul(b, xh, yl)));
+      b, _ao10,
+      _ao11);
 
    return nir_pack_64_2x32_split(b, nir_imul(b, xl, yl), hi);
 }
@@ -8909,10 +8932,12 @@ lower_sink_address(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
       return true;
    case nir_intrinsic_ro_to_rw_poly: {
       b->cursor = nir_before_instr(&intr->instr);
+      __auto_type _ao17 = nir_ieq_imm(b, intr->src[0].ssa, AGX_ZERO_PAGE_ADDRESS);
+      __auto_type _ao18 = nir_imm_int64(b, AGX_SCRATCH_PAGE_ADDRESS);
       nir_def_replace(
          &intr->def,
-         nir_bcsel(b, nir_ieq_imm(b, intr->src[0].ssa, AGX_ZERO_PAGE_ADDRESS),
-                   nir_imm_int64(b, AGX_SCRATCH_PAGE_ADDRESS),
+         nir_bcsel(b, _ao17,
+                   _ao18,
                    intr->src[0].ssa));
       return true;
    }
@@ -12727,9 +12752,11 @@ agx_g17p_bit0(nir_builder *b, nir_scalar s, unsigned depth)
       case nir_op_ior:
       case nir_op_iand:
       case nir_op_ixor:
+         __auto_type _ao19 = agx_g17p_bit0(b, nir_scalar_chase_alu_src(s, 0), depth + 1);
+         __auto_type _ao20 = agx_g17p_bit0(b, nir_scalar_chase_alu_src(s, 1), depth + 1);
          return agx_g17p_bit0_logic(
-            b, op, agx_g17p_bit0(b, nir_scalar_chase_alu_src(s, 0), depth + 1),
-            agx_g17p_bit0(b, nir_scalar_chase_alu_src(s, 1), depth + 1));
+            b, op, _ao19,
+            _ao20);
       default:
          break;
       }
