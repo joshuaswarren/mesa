@@ -204,7 +204,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if ((!dev->g17p_native_as && !dev->m5_native_as) || pool->vk.query_type != queryType ||
+   const bool soft_as = !dev->g17p_native_as && !dev->m5_native_as &&
+                        dev->vk.as_build_ops != NULL;
+   if ((!dev->g17p_native_as && !dev->m5_native_as && !soft_as) ||
+       pool->vk.query_type != queryType ||
        firstQuery > pool->vk.query_count ||
        accelerationStructureCount > pool->vk.query_count - firstQuery) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -214,7 +217,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       return;
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
-      if (dev->g17p_native_as) {
+      if (soft_as) {
+         hk_soft_as_write_property(commandBuffer, as, queryType,
+                                   hk_query_report_addr(dev, pool, firstQuery + i));
+      } else if (dev->g17p_native_as) {
          uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
          if (!metadata)
             return;

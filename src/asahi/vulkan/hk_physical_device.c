@@ -165,7 +165,9 @@ hk_get_device_extensions(const struct agx_device *dev,
     */
    const bool ray_query = !hk_gen1_as_enabled(dev) &&
                           hk_agx3_as_format_for_chip(dev->chip) !=
-                             HK_AGX3_AS_FORMAT_M5;
+                             HK_AGX3_AS_FORMAT_M5 &&
+                          /* No M6 has run the software path yet. */
+                          dev->chip != AGX_CHIP_G18G;
 
    /*
     * VK_KHR_ray_tracing_pipeline compiles to one compute megakernel over the
@@ -573,14 +575,16 @@ hk_get_device_features(
        * extensions above.  Host-side builds stay off: they are unimplemented
        * and a conformant application therefore never reaches them. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
+      /* Capture/replay and host builds exist only for the native GEN1
+       * format; the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         !agx_chip_g17_m5(dev->chip) &&
+         hk_gen1_as_enabled(dev) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
          !agx_chip_g17_m5(dev->chip) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         !agx_chip_g17_m5(dev->chip) &&
+         hk_gen1_as_enabled(dev) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
