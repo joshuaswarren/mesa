@@ -935,12 +935,14 @@ m5_absolute_comparison_instrs(bool repeat_absolute)
 }
 
 /* M5 compares |x| through a plain copy. Comparing the same |x| twice in a
- * block costs no more than comparing |x| and x. */
+ * block costs no more than comparing |x| and x. (The x comparison reads x's
+ * uniform in place, so the two shaders no longer lower to the same copies;
+ * only the bound is the property.) */
 TEST(NativeForms, M5RepeatedAbsoluteComparandSharesItsCopy)
 {
    unsigned once = m5_absolute_comparison_instrs(false);
    EXPECT_GT(once, 0u);
-   EXPECT_EQ(m5_absolute_comparison_instrs(true), once);
+   EXPECT_LE(m5_absolute_comparison_instrs(true), once);
 }
 
 TEST(NativeForms, M5SignedByteToHalfReachesPacker)
@@ -5634,6 +5636,42 @@ TEST(NativeForms, M5GemmMixedOperandExecutionWitnesses)
    }
 }
 
+TEST(NativeForms, M5IGemm16x16x16EncodingAndAlignment)
+{
+   struct {
+      agx3_matrix_input_type a, b;
+      bool sat;
+      uint8_t expected[10];
+   } cases[] = {
+      {AGX3_MATRIX_INPUT_U8, AGX3_MATRIX_INPUT_U8, false, {0xa7,0x30,0x25,0x01,0x22,0x02,0xa1,0x02,0x00,0x02}},
+      {AGX3_MATRIX_INPUT_S8, AGX3_MATRIX_INPUT_U8, false, {0xa7,0x30,0x25,0x01,0x22,0x02,0xa1,0x02,0x40,0x02}},
+      {AGX3_MATRIX_INPUT_U8, AGX3_MATRIX_INPUT_S8, false, {0xa7,0x30,0x25,0x01,0x22,0x0a,0xa1,0x02,0x00,0x02}},
+      {AGX3_MATRIX_INPUT_S8, AGX3_MATRIX_INPUT_S8, false, {0xa7,0x30,0x25,0x01,0x22,0x0a,0xa1,0x02,0x40,0x02}},
+      {AGX3_MATRIX_INPUT_U8, AGX3_MATRIX_INPUT_U8, true,  {0xa7,0x30,0x25,0x01,0x22,0x02,0xa1,0x02,0x10,0x02}},
+      {AGX3_MATRIX_INPUT_S8, AGX3_MATRIX_INPUT_S8, true,  {0xa7,0x30,0x25,0x01,0x22,0x0a,0xa1,0x02,0x50,0x02}},
+   };
+   for (const auto &c : cases) {
+      agx3_matrix_gemm16_desc d = {};
+      d.dest = 16; d.a = 32; d.b = 8; d.wait_mask = 0xc;
+      d.input_type = c.a; d.b_input_type = c.b; d.saturate = c.sat;
+      uint8_t bytes[10], length;
+      ASSERT_TRUE(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+      ASSERT_EQ(length, 10u);
+      EXPECT_EQ(std::vector<uint8_t>(bytes, bytes + length), std::vector<uint8_t>(c.expected, c.expected + 10));
+   }
+
+   /* 4-half-reg aligned A/B accepted; 2-half-reg aligned or float/int mix rejected */
+   agx3_matrix_gemm16_desc d = {};
+   d.dest = 16; d.a = 36; d.b = 12; d.input_type = AGX3_MATRIX_INPUT_S8; d.b_input_type = AGX3_MATRIX_INPUT_S8;
+   uint8_t bytes[10], length;
+   EXPECT_TRUE(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+   EXPECT_FALSE(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
+   d.a = 34;
+   EXPECT_FALSE(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+   d.a = 36; d.b_input_type = AGX3_MATRIX_INPUT_F16;
+   EXPECT_FALSE(agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+}
+
 TEST(NativeForms, M5VectorAccumulatorCopiesEveryComponent)
 {
    for (unsigned channels : {2u, 4u, 8u}) {
@@ -7058,6 +7096,25 @@ TEST(NativeForms, G17PMeshPayloadReadIsUndefined)
    ralloc_free(b.shader);
 }
 
+/* Native mesh shaders reading a task payload emit load_mesh_payload_address_agx
+ * (SR62/SR63). Divergence analysis must classify it alongside
+ * load_mesh_primitive_storage_agx as divergent instead of hitting the
+ * unhandled-intrinsic assertion in debug builds. */
+TEST(NativeForms, MeshPayloadAddressDivergence)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
+      &agx_nir_options, "m5 mesh payload address divergence");
+   nir_def *addr = nir_load_mesh_payload_address_agx(&b);
+   nir_def *ptr = nir_pack_64_2x32(&b, addr);
+   nir_def *val = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+   nir_store_global(&b, val, nir_imm_int64(&b, 0x2000000),
+                    .write_mask = 1, .align_mul = 4);
+   nir_divergence_analysis(b.shader);
+   EXPECT_TRUE(addr->divergent);
+   nir_validate_shader(b.shader, "m5 mesh payload address divergence");
+   ralloc_free(b.shader);
+}
+
 /*
  * The 8x8 cooperative-matrix multiply-add exists on the AGX3B ISA (G15/G16 and
  * G17P) as well as on M5's AGX3C. These four f32matmad8x8 witnesses are real
@@ -7526,8 +7583,8 @@ TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
        false, 1u, true, false, false, false},
       {"agx3b_abs_widened", AGX_ISA_ENCODING_AGX3B, false, MESA_SHADER_COMPUTE,
        false, 1u, false, true, false, false},
-      {"agx3b_uniform_mixed_widened", AGX_ISA_ENCODING_AGX3B, false,
-       MESA_SHADER_COMPUTE, false, 1u, false, false, true, false},
+      {"agx3b_uniform_mixed_native", AGX_ISA_ENCODING_AGX3B, false,
+       MESA_SHADER_COMPUTE, false, 1u, false, false, true, true},
       {"agx3c_compute_src0_native", AGX_ISA_ENCODING_AGX3C, false,
        MESA_SHADER_COMPUTE, false, 1u, false, false, false, true},
       {"agx3c_vertex_src0_widened", AGX_ISA_ENCODING_AGX3C, false,
@@ -8204,18 +8261,10 @@ TEST(NativeForms, Agx3HalfFcmpselUntiedImmediateNotDecodedAsMinifloat)
          agx_unit_test(b, sel->dest[0]);
          agx_optimizer_forward(b->shader);
          agx_materialize_agx3_alu_constants(b->shader);
-         if (target.encoding == AGX_ISA_ENCODING_AGX3C) {
-            EXPECT_EQ(sel->src[2].type, AGX_INDEX_IMMEDIATE);
-            EXPECT_EQ(sel->src[2].value, 0x0020u);
-            EXPECT_EQ(sel->src[3].type, AGX_INDEX_IMMEDIATE);
-            EXPECT_EQ(sel->src[3].value, 0u);
-         } else {
-            const agx_instr *def = find_mov_imm(b->shader, sel->src[2]);
-            ASSERT_NE(def, nullptr);
-            EXPECT_EQ(def->op, AGX_OPCODE_MOV_IMM);
-            EXPECT_EQ(def->dest[0].size, AGX_SIZE_16);
-            EXPECT_EQ(def->imm, 0x0020u);
-         }
+         EXPECT_EQ(sel->src[2].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel->src[2].value, 0x0020u);
+         EXPECT_EQ(sel->src[3].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel->src[3].value, 0u);
          ralloc_free(mem);
       }
 
@@ -8862,4 +8911,116 @@ TEST(NativeForms, M5MeshClipM1_1SplitPositionStores)
    }
    EXPECT_TRUE(found_clip_z_coeff);
    ralloc_free(s);
+}
+
+/* All AGX3B chips (G15G, G16G, G17P) share the native FCMPSEL encoders for
+ * ordered F32 .abs comparands and 16-bit immediate select pairs, so
+ * agx_materialize_agx3_alu_constants() must keep them inline on G15G/G16G
+ * without emitting fadd/mov_imm materializations, and the packer must route
+ * |r| ? 0 with immediate selects cleanly to general agx3_alu_fcmp_select(). */
+TEST(NativeForms, Agx3bFcmpselKeepsAbsAndImmediateSelectsOnG16G)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+
+      /* 1. (|x| < 0.0f) ? #0 : #1 into a half destination + |x| < u10h ? u13 : #0. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = chip;
+         b->shader->key = &key;
+
+         agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_instr *sel1 = agx_fcmpsel_to(
+            b, agx_temp(b->shader, AGX_SIZE_16), agx_abs(x), agx_immediate(0),
+            agx_immediate(0), agx_immediate(1), AGX_FCOND_LT);
+         agx_instr *sel2 = agx_fcmpsel_to(
+            b, agx_temp(b->shader, AGX_SIZE_32), agx_abs(x),
+            agx_uniform(10, AGX_SIZE_16), agx_uniform(12, AGX_SIZE_32),
+            agx_immediate(0), AGX_FCOND_LT);
+         agx_instr *sel3 = agx_fcmpsel_to(
+            b, agx_temp(b->shader, AGX_SIZE_32), agx_uniform(14, AGX_SIZE_32),
+            agx_abs(x), y, x, AGX_FCOND_LT);
+         agx_unit_test(b, sel1->dest[0]);
+         agx_unit_test(b, sel2->dest[0]);
+         agx_unit_test(b, sel3->dest[0]);
+
+         agx_validate(b->shader, "before agx3b fcmpsel materialize");
+         agx_materialize_agx3_alu_constants(b->shader);
+         agx_lower_uniform_sources(b->shader);
+         agx_validate(b->shader, "after agx3b fcmpsel materialize");
+
+         EXPECT_TRUE(sel1->src[0].abs);
+         EXPECT_EQ(sel1->src[0].value, x.value);
+         EXPECT_EQ(sel1->src[2].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel1->src[2].value, 0u);
+         EXPECT_EQ(sel1->src[3].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel1->src[3].value, 1u);
+         EXPECT_TRUE(sel2->src[0].abs);
+         EXPECT_EQ(sel2->src[0].value, x.value);
+         EXPECT_TRUE(sel3->src[0].abs);
+         EXPECT_EQ(sel3->src[0].value, x.value);
+         EXPECT_EQ(sel3->src[1].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel3->fcond, AGX_FCOND_GT);
+
+         unsigned fadds = 0, mov_imms = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            fadds += I->op == AGX_OPCODE_FADD;
+            mov_imms += I->op == AGX_OPCODE_MOV_IMM;
+         }
+         EXPECT_EQ(fadds, 0u);
+         EXPECT_EQ(mov_imms, 0u);
+         ralloc_free(mem);
+      }
+
+      /* 2. Packing check: |r2| < 0.0f ? #0 : #1 and |r2| < u10h ? u12 : #0
+       *    must route cleanly to general agx3_alu_fcmp_select() on AGX3B. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = chip;
+         b->shader->key = &key;
+         b->shader->max_reg = 8;
+
+         agx_fcmpsel_to(b, agx_register(0, AGX_SIZE_16),
+                        agx_abs(agx_register(2, AGX_SIZE_32)), agx_immediate(0),
+                        agx_immediate(0), agx_immediate(1), AGX_FCOND_LT);
+         agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_32),
+                        agx_abs(agx_register(2, AGX_SIZE_32)),
+                        agx_uniform(10, AGX_SIZE_16),
+                        agx_uniform(12, AGX_SIZE_32),
+                        agx_immediate(0), AGX_FCOND_LT);
+         agx_stop(b);
+
+         util_dynarray bytes;
+         util_dynarray_init(&bytes, mem);
+         EXPECT_TRUE(agx3_pack_binary(b->shader, &bytes));
+         EXPECT_GT(bytes.size, 4u);
+         ralloc_free(mem);
+      }
+   }
+
+   /* 3. Negative control: AGX3C still materializes .abs on FCMPSEL comparands. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_instr *sel = agx_fcmpsel_to(
+         b, agx_temp(b->shader, AGX_SIZE_16), agx_abs(x), agx_immediate(0),
+         agx_immediate(0), agx_immediate(1), AGX_FCOND_LT);
+      agx_unit_test(b, sel->dest[0]);
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_FALSE(sel->src[0].abs);
+      ralloc_free(mem);
+   }
 }

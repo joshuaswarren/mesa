@@ -1814,9 +1814,10 @@ TEST(AGX3VisionOpts, Agx3bComputeDeviceLoadIlpWideWindow)
    EXPECT_EQ(compute_loads_before_first_use(AGX_CHIP_G17P, 0), 8u);
    EXPECT_EQ(compute_loads_before_first_use(AGX_CHIP_G17P, AGX3B_NUM_REGS / 2),
              1u);
-   const unsigned m5_loads = compute_loads_before_first_use(AGX_CHIP_G17S, 0);
-   EXPECT_GE(m5_loads, 2u);
-   EXPECT_LE(m5_loads, 4u);
+   /* M5 compute loops with occupancy headroom also take the wide window,
+    * while falling back when headroom inside the occupancy step is exhausted. */
+   EXPECT_EQ(compute_loads_before_first_use(AGX_CHIP_G17S, 0), 8u);
+   EXPECT_LE(compute_loads_before_first_use(AGX_CHIP_G17S, 45), 4u);
 }
 
 TEST(AGX3VisionOpts, Agx3bDeviceLoadWindowAfterRegisterAllocation)
@@ -1990,5 +1991,120 @@ TEST(AGX3VisionOpts, SharedIndexSortNegativeNonSort)
 
    EXPECT_FALSE(agx_nir_opt_shared_index_sort(b.shader));
    nir_validate_shader(b.shader, "shared_index_sort_neg");
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, FoldAlignedLowMaskAndDisjointMaskSum)
+{
+   /* Collapse ((row * 100 + cx) & ~3) + ((row * 100 + cx) & 3) and the
+    * reassociated (cx & 124) + (row * 100 + ((row * 100 + (cx & 127)) & 3))
+    * into single imadshl_agx address computations with zero remaining iands. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "aligned_mask_fold");
+   b.shader->info.workgroup_size[0] = 64;
+   nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *row = nir_channel(&b, lid, 1);
+   nir_def *raw = nir_channel(&b, lid, 0);
+   nir_def *cx = nir_iand_imm(&b, raw, 127);
+
+   /* Form 1: (cx & ~3) + ((row * 100 + cx) & 3) + row * 100 */
+   nir_def *row100 = nir_imul_imm(&b, row, 100);
+   nir_def *sum1 = nir_iadd(&b, row100, cx);
+   nir_def *addr1 = nir_iadd(&b, nir_iadd(&b, nir_iand_imm(&b, cx, ~3u),
+                                          nir_iand_imm(&b, sum1, 3)),
+                             row100);
+
+   /* Form 2: (raw & 124) + (row * 132 + ((row * 132 + (raw & 127)) & 3)) */
+   nir_def *row132 = nir_imul_imm(&b, row, 132);
+   nir_def *sum2 = nir_iadd(&b, row132, cx);
+   nir_def *addr2 = nir_iadd(&b, nir_iand_imm(&b, raw, 124),
+                             nir_iadd(&b, row132, nir_iand_imm(&b, sum2, 3)));
+
+   /* Negative control: stride 101 is not a multiple of 4, so the mask must stay. */
+   nir_def *row101 = nir_imul_imm(&b, row, 101);
+   nir_def *odd_mod = nir_iand_imm(&b, nir_iadd(&b, row101, raw), 3);
+
+   nir_store_global(&b, nir_vec3(&b, addr1, addr2, odd_mod), addr, .write_mask = 7);
+   nir_lower_vars_to_ssa(b.shader);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_fold_aligned_masks);
+      if (progress) {
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+      }
+   } while (progress);
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_fuse_algebraic_late);
+      if (progress) {
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+      }
+   } while (progress);
+
+   nir_validate_shader(b.shader, "aligned_mask_fold");
+   /* Only the original `raw & 127` and the odd-stride `odd_mod` iands remain. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_iand), 2u);
+   EXPECT_GE(count_alu_op(b.shader, nir_op_imadshl_agx), 2u);
+   ralloc_free(b.shader);
+}
+
+
+TEST(AGX3VisionOpts, FoldAlignedHighMasksAndShiftRoundtrips)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "aligned_mask_shift_fold");
+   b.shader->info.workgroup_size[0] = 64;
+   nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, lid, 0);
+   nir_def *y = nir_channel(&b, lid, 1);
+
+   /* Aligned multiples of 32/64/128/256 drop under masks 31/63/127/255. */
+   nir_def *m32 = nir_iand_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, x, 5), y), 31);
+   nir_def *m64 = nir_iand_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, x, 6), y), 63);
+   nir_def *m128 = nir_iand_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, x, 7), y), 127);
+   nir_def *m256 = nir_iand_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, x, 8), y), 255);
+
+   /* Aligned shift roundtrips: ((4*x) >> 2) << 1 -> (4*x) >> 1;
+    * ((4*x) >> 1) & ~1 -> (4*x) >> 1; ((2*x) >> 1) << 1 -> 2*x. */
+   nir_def *x4 = nir_ishl_imm(&b, x, 2);
+   nir_def *x2 = nir_ishl_imm(&b, x, 1);
+   nir_def *s0 = nir_ishl_imm(&b, nir_ushr_imm(&b, x4, 2), 1);
+   nir_def *s1 = nir_iand_imm(&b, nir_ushr_imm(&b, x4, 1), 0xfffffffe);
+   nir_def *s2 = nir_ishl_imm(&b, nir_ushr_imm(&b, x2, 1), 1);
+
+   /* Negative controls: non-multiple of 4 keeps its shift and mask. */
+   nir_def *neg_sh = nir_ishl_imm(&b, nir_ushr_imm(&b, y, 2), 1);
+   nir_def *neg_m = nir_iand_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, x, 4), y), 31);
+
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, m32, m64), nir_iadd(&b, m128, m256));
+   nir_def *sh_sum = nir_iadd(&b, nir_iadd(&b, s0, s1), s2);
+   nir_store_global(&b, nir_vec4(&b, sum, sh_sum, neg_sh, neg_m), addr, .write_mask = 15);
+   nir_lower_vars_to_ssa(b.shader);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_fold_aligned_masks);
+      if (progress) {
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+      }
+   } while (progress);
+
+   nir_validate_shader(b.shader, "aligned_mask_shift_fold");
+   /* Aligned addends dropped (only neg_m keeps its iadd with x<<4; plus 5 sum iadds). */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_iadd), 6u);
+   /* Only the 4 folded low masks (y & 31/63/127/255) and neg_m keep iand; s1 dropped its & ~1. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_iand), 5u);
+   /* s0 and s1 share CSEd ushr(x4, 1); neg_sh keeps its ushr(y, 2). */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ushr), 2u);
    ralloc_free(b.shader);
 }

@@ -161,8 +161,11 @@ enum agx_chip_cap {
    /* Command-buffer, root-descriptor, VDM-slab, Ioto-arena, and descriptor-pool
     * BOs are mapped CPU write-back (AGX_BO_WRITEBACK) when util_has_cache_ops()
     * is available, cleaned before GPU submission, enabling CPU-cached root
-    * reuse, push-descriptor elision, and direct fragment-root comparisons
-    * without shadow snapshots. Qualified on G17P and M5 (G17G, G17S, G17C). */
+    * reuse, push-descriptor elision, slab span suballocation, and direct
+    * fragment-root comparisons without shadow snapshots. Qualified on native
+    * AGX3 (G15/G16G/G17P) and M5 (G17G/G17S/G17C); AGX2 keeps write-combined
+    * command pools because explicit cache-clean overhead outweighed reuse on
+    * J316s/J413 gpubench-vk ABBA. */
    AGX_CAP_CACHED_CMD_MEMORY = 1u << 22,
 
    /* Compute shaders skip the bottom-up register-pressure scheduler: it
@@ -175,7 +178,7 @@ enum agx_chip_cap {
 
    /* Constant deltas between a block's shared-memory accesses fold into the
     * lload/lstore index immediate (4 elements of the access type per unit).
-    * Measured on G13G and G13X; other generations keep the unfolded
+    * Measured on G13G, G13X, and G14X; other variants keep the unfolded
     * addresses until they are measured. */
    AGX_CAP_FOLD_SHARED_OFFSETS = 1u << 24,
 
@@ -185,6 +188,62 @@ enum agx_chip_cap {
     * independent dispatches. Measured on G13G and G13X (0 regressions on
     * synchronization/memory_model/compute CTS). */
    AGX_CAP_CDM_DEFER_FLUSH = 1u << 25,
+
+   /* Pack 64-bit AGX2 preamble memory base pointers (load_agx,
+    * load_constant_agx, store_agx, global_atomic_agx) into low uniform slots
+    * (< 256 halfwords) so memory instructions read them directly without
+    * per-load mov1 copies. Measured on G14X (Apple M2 Max); other chips keep
+    * stock preamble order until measured on aurora-wip. */
+   AGX_CAP_PREAMBLE_BASES_LOW = 1u << 30,
+
+   /* Partition AGX2 compute async scoreboard slots by first-use distance and
+    * avoid premature AGX_MAX_PENDING=8 slot-0 overflow stalls when early-use
+    * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1)
+    * and G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D; measured on G14C / M2
+    * Max); other chips keep the stock pass until measured on aurora-wip. */
+   AGX_CAP_COMPUTE_SMART_WAITS = 1u << 28,
+
+   /* Hoist non-coherent AGX2 compute device_loads together with pure SSA
+    * address-producer chains (depth <= 4) up to 64 instructions earlier
+    * (agx_hoist_loads). Enabled on G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D;
+    * measured on G14C / M2 Max); other chips keep the stock schedule until
+    * measured on aurora-wip. */
+   AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS = 1u << 29,
+
+   /* Compute device stores (`AGX_OPCODE_DEVICE_STORE` in MESA_SHADER_COMPUTE)
+    * pack with the AGX3 coherent-store bit (`stdev f75=1`, `d.coherent=true`).
+    *
+    * Why this is valid and coherent on G17P (AGX3b, Apple A18 Pro):
+    * - `stdev f75=1` is the hardware coherent-store encoding (the same bit
+    *   already emitted for NIR `ACCESS_COHERENT` stores). Rather than
+    *   write-allocating dirty lines into the executing core's private L1 cache,
+    *   the store bypasses L1 write-allocation and writes through to the shared
+    *   coherent L2 domain, keeping per-core L1 capacity available for streaming
+    *   compute reads.
+    * - Promoting non-coherent compute device stores to `f75=1` is strictly
+    *   stronger, never weaker, than `f75=0`: stores reach the shared L2 point
+    *   of coherence directly instead of staying dirty in private L1, same-core
+    *   subsequent reads remain coherent with the store buffer / L1-L2 protocol,
+    *   and cross-workgroup visibility (after `AGX3_BARRIER_SCOPE_DEVICE_FENCE`)
+    *   plus cross-dispatch / host visibility (after Vulkan memory barriers and
+    *   CDM cache flushes) continue to invalidate consumer caches against L2.
+    * - Every AGX3b `stdev` operand form encodes `f75=1` in
+    *   `agx3_mem_encode_store` (unlike AGX3d / G18G, which refuses coherent
+    *   stores).
+    *
+    * Enabled on G17P where per-commit J700 A/B and cross-workgroup /
+    * post-barrier visibility tests verify both correctness and compute
+    * performance; off on other chips until measured per generation. */
+   AGX_CAP_COMPUTE_COHERENT_STORE = 1u << 26,
+
+   /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
+    * benefit from writing the destination through a linear RGBA32_UINT PBE
+    * storage texel buffer instead of batched compute stores without serializing
+    * across queued copies. Measured on G17C (+11.5% at d=8, parity at d=1/4,
+    * avoiding the 24-28 MiB SLC-edge regression); G17P serializes queued PBE
+    * copies (-2.27% at d=4, -7.14% at d=8), and other M5 SKUs (G17G, G17S,
+    * G17D) remain off until measured on hardware. */
+   AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 27,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -200,19 +259,19 @@ enum agx_chip_cap {
 /* What the five native AGX3 chips (G15G, G15S, G15C, G16G, G17P) share. */
 #define AGX_CAPS_NATIVE                                                        \
    (AGX_CAP_NATIVE_INDIRECT_COMPUTE | AGX_CAP_NATIVE_IMAGEBLOCK |              \
-    AGX_CAP_ELIDE_APP_DISPATCH_BARRIER | AGX_CAP_COOPERATIVE_MATRIX |          \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_MOD3_REG_BANK_RA |                     \
+    AGX_CAP_ELIDE_APP_DISPATCH_BARRIER | AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS |   \
+    AGX_CAP_COOPERATIVE_MATRIX | AGX_CAP_DESCRIPTOR_BUFFER |                   \
+    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS | AGX_CAP_CDM_WAR_WEAK_BARRIER |   \
+    AGX_CAP_CACHED_CMD_MEMORY | AGX_CAP_MOD3_REG_BANK_RA |                     \
     AGX_CAP_SIGNED_ZERO_MINMAX_SELECT)
 
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                                \
-    AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS |                                        \
     AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_SPARSE_BINDING |           \
-    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |    \
-    AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_GEN9_2D_COMPRESSION |               \
+    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_GEN9_2D_COMPRESSION |                \
     AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                      \
     AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |        \
-    AGX_CAP_CACHED_CMD_MEMORY)
+    AGX_CAP_COMPUTE_COHERENT_STORE)
 
 /* What the single-die M5 parts (G17G, G17S, G17C) share. */
 #define AGX_CAPS_M5                                                            \
@@ -249,10 +308,13 @@ enum agx_chip_cap {
  * predicates do.
  */
 #define AGX_CHIP_CAPS(X, ...)                                                  \
-   X(G13G, AGX_CAPS_G13, __VA_ARGS__)                                          \
+   X(G13G, AGX_CAPS_G13 | AGX_CAP_COMPUTE_SMART_WAITS, __VA_ARGS__)            \
    X(G13X, AGX_CAPS_G13, __VA_ARGS__)                                          \
    X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
-   X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
+   X(G14X,                                                                     \
+     AGX_CAPS_AGX2 | AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_PREAMBLE_BASES_LOW | \
+        AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
+     __VA_ARGS__)                                                              \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
@@ -261,6 +323,7 @@ enum agx_chip_cap {
    X(G16P, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G16G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                               \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                \
         AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                  \
         AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
      __VA_ARGS__)                                                              \
@@ -270,7 +333,7 @@ enum agx_chip_cap {
    X(G17A, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G17G, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G17S, AGX_CAPS_M5, __VA_ARGS__)                                           \
-   X(G17C, AGX_CAPS_M5, __VA_ARGS__)                                           \
+   X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17D, AGX_CAPS_G17D, __VA_ARGS__)                                         \
    X(G18G, AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG,       \
      __VA_ARGS__)
