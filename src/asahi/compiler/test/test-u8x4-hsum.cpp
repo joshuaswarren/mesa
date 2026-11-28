@@ -435,4 +435,107 @@ TEST(U8x4Hsum, MixedTreeKeepsSwizzledVectorComponent)
    ralloc_free(b.shader);
 }
 
+TEST(U8x4Hsum, Pack324x8SharedZeroCopy)
+{
+   nir_builder b = make_compute_shader("pack_32_4x8_shared_zero_copy");
+   b.shader->info.shared_size = 64;
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *soff = nir_u2u16(&b, idx);
+
+   nir_def *v = nir_load_shared(&b, 4, 8, soff, .base = 0, .align_mul = 4);
+   nir_def *packed = nir_pack_32_4x8(&b, v);
+   nir_store_agx(&b, packed, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, Pack324x8G18GFallbackCompiles)
+{
+   nir_builder b = make_compute_shader("pack_32_4x8_g18g_fallback");
+   b.shader->info.shared_size = 64;
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *soff = nir_u2u16(&b, idx);
+
+   nir_def *v = nir_load_shared(&b, 4, 8, soff, .base = 0, .align_mul = 4);
+   nir_def *packed = nir_pack_32_4x8(&b, v);
+   nir_store_agx(&b, packed, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, CmatInt8PackUsesPack324x8)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = make_compute_shader("cmat_int8_pack_32_4x8");
+   b.shader->info.shared_size = 512;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *stride = nir_imm_int(&b, 16);
+
+   struct glsl_cmat_description desc_a = {
+      .rows = 16, .cols = 16,
+      .element_type = GLSL_TYPE_INT8,
+      .scope = SCOPE_SUBGROUP,
+      .use = GLSL_CMAT_USE_A,
+   };
+   struct glsl_cmat_description desc_b = {
+      .rows = 16, .cols = 16,
+      .element_type = GLSL_TYPE_INT8,
+      .scope = SCOPE_SUBGROUP,
+      .use = GLSL_CMAT_USE_B,
+   };
+   struct glsl_cmat_description desc_c = {
+      .rows = 16, .cols = 16,
+      .element_type = GLSL_TYPE_INT,
+      .scope = SCOPE_SUBGROUP,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+
+   nir_variable *var_a = nir_local_variable_create(b.impl, glsl_cmat_type(&desc_a), "a");
+   nir_variable *var_b = nir_local_variable_create(b.impl, glsl_cmat_type(&desc_b), "b");
+   nir_variable *var_c = nir_local_variable_create(b.impl, glsl_cmat_type(&desc_c), "c");
+   nir_variable *sh = nir_variable_create(b.shader, nir_var_mem_shared,
+                                          glsl_array_type(glsl_uint8_t_type(), 512, 1), "sh");
+
+   nir_deref_instr *da = nir_build_deref_var(&b, var_a);
+   nir_deref_instr *db = nir_build_deref_var(&b, var_b);
+   nir_deref_instr *dc = nir_build_deref_var(&b, var_c);
+   nir_deref_instr *dsh = nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh), 0);
+
+   nir_cmat_load(&b, &da->def, &dsh->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &db->def, &dsh->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_construct(&b, &dc->def, nir_imm_int(&b, 0));
+   nir_cmat_muladd(&b, &dc->def, &da->def, &db->def, &dc->def,
+                   .cmat_signed_mask = (nir_cmat_signed)(NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED));
+   nir_def *elem = nir_cmat_extract(&b, 32, &dc->def, nir_imm_int(&b, 0));
+   nir_store_agx(&b, elem, out, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
+   nir_validate_shader(b.shader, "after agx_nir_lower_cmat int8");
+   EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 4u);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
 } // namespace
