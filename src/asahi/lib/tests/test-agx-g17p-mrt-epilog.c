@@ -190,13 +190,17 @@ test_wboit_background_clear(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P WBOIT background clear");
    b.shader->info.fs.untyped_color_outputs = true;
+   __auto_type _ao0 = nir_load_preamble(&b, 4, 32, .base = 4);
+   __auto_type _ao1 = nir_imm_int(&b, 0);
    nir_store_output(
-      &b, nir_load_preamble(&b, 4, 32, .base = 4), nir_imm_int(&b, 0),
+      &b, _ao0, _ao1,
       .write_mask = 0xf, .src_type = nir_type_uint32,
       .io_semantics.location = FRAG_RESULT_DATA0,
       .io_semantics.num_slots = 1);
+   __auto_type _ao2 = nir_load_preamble(&b, 1, 32, .base = 12);
+   __auto_type _ao3 = nir_imm_int(&b, 0);
    nir_store_output(
-      &b, nir_load_preamble(&b, 1, 32, .base = 12), nir_imm_int(&b, 0),
+      &b, _ao2, _ao3,
       .write_mask = 0x1, .src_type = nir_type_uint32,
       .io_semantics.location = FRAG_RESULT_DATA1,
       .io_semantics.num_slots = 1);
@@ -418,11 +422,15 @@ main(void)
 
    nir_builder mb = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P MRT main");
-   nir_store_output(&mb, nir_imm_vec4(&mb, 0.75f, 0.5f, 0.25f, 1.0f),
-                    nir_imm_int(&mb, 0), .write_mask = 0xf,
+   __auto_type _ao4 = nir_imm_vec4(&mb, 0.75f, 0.5f, 0.25f, 1.0f);
+   __auto_type _ao5 = nir_imm_int(&mb, 0);
+   nir_store_output(&mb, _ao4,
+      _ao5, .write_mask = 0xf,
                     .io_semantics.location = FRAG_RESULT_DATA0,
                     .src_type = nir_type_float32);
-   nir_store_output(&mb, nir_imm_float(&mb, 0.5f), nir_imm_int(&mb, 0),
+   __auto_type _ao6 = nir_imm_float(&mb, 0.5f);
+   __auto_type _ao7 = nir_imm_int(&mb, 0);
+   nir_store_output(&mb, _ao6, _ao7,
                     .write_mask = 0x1,
                     .io_semantics.location = FRAG_RESULT_DATA1,
                     .src_type = nir_type_float32);

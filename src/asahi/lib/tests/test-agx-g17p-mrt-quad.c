@@ -94,9 +94,11 @@ check_format(enum pipe_format format, unsigned components, unsigned count)
                                       "G17P quad BG clear");
    b.shader->info.fs.untyped_color_outputs = true;
    for (unsigned i = 0; i < count; ++i) {
+      __auto_type _ao8 = nir_load_preamble(&b, components, 32, .base = 4 + i * 8);
+      __auto_type _ao9 = nir_imm_int(&b, 0);
       nir_store_output(&b,
-                       nir_load_preamble(&b, components, 32, .base = 4 + i * 8),
-                       nir_imm_int(&b, 0), .write_mask = (1u << components) - 1,
+         _ao8,
+         _ao9, .write_mask = (1u << components) - 1,
                        .src_type = nir_type_uint32,
                        .io_semantics.location = FRAG_RESULT_DATA0 + i,
                        .io_semantics.num_slots = 1);
