@@ -1348,13 +1348,17 @@ build_fs_divergent_quad_loop(void)
    nir_loop *loop = nir_push_loop(&b);
    nir_def *i = nir_load_var(&b, counter);
    nir_break_if(&b, nir_uge(&b, i, count));
+   __auto_type _ao0 = nir_load_var(&b, quad_sum);
+   __auto_type _ao1 = nir_quad_swap_horizontal(&b, x);
    nir_store_var(&b, quad_sum,
-                 nir_iadd(&b, nir_load_var(&b, quad_sum),
-                          nir_quad_swap_horizontal(&b, x)),
+                 nir_iadd(&b, _ao0,
+      _ao1),
                  0x1);
+   __auto_type _ao2 = nir_load_var(&b, derivative_sum);
+   __auto_type _ao3 = nir_ddx(&b, varying);
    nir_store_var(&b, derivative_sum,
-                 nir_fadd(&b, nir_load_var(&b, derivative_sum),
-                          nir_ddx(&b, varying)),
+                 nir_fadd(&b, _ao2,
+      _ao3),
                  0x1);
    nir_store_var(&b, counter, nir_iadd_imm(&b, i, 1), 0x1);
    nir_pop_loop(&b, loop);
@@ -3790,14 +3794,21 @@ test_g17p_xfb_geometry_programs(void)
    var->data.location = VARYING_SLOT_VAR0;
    var->data.driver_location = 1;
    nir_def *id = nir_u2f32(&b, nir_load_vertex_id(&b));
+   __auto_type _ao4 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao5 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao6 = nir_imm_float(&b, 1.0f);
    nir_store_var(&b, pos,
-                 nir_vec4(&b, id, nir_imm_float(&b, 0.0f),
-                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 nir_vec4(&b, id, _ao4,
+      _ao5, _ao6),
                  0xf);
+   __auto_type _ao7 = nir_fmul_imm(&b, id, 0.5f);
+   __auto_type _ao8 = nir_imm_float(&b, 0.25f);
+   __auto_type _ao9 = nir_imm_float(&b, 0.5f);
+   __auto_type _ao10 = nir_imm_float(&b, 0.75f);
    nir_store_var(&b, var,
-                 nir_vec4(&b, nir_fmul_imm(&b, id, 0.5f),
-                          nir_imm_float(&b, 0.25f), nir_imm_float(&b, 0.5f),
-                          nir_imm_float(&b, 0.75f)),
+                 nir_vec4(&b, _ao7,
+      _ao8, _ao9,
+      _ao10),
                  0xf);
    b.shader->info.outputs_written =
       VARYING_BIT_POS | BITFIELD64_BIT(VARYING_SLOT_VAR0);
@@ -5769,9 +5780,11 @@ test_indexed_compute_sample(void)
    tex->dest_type = nir_type_float32;
    tex->coord_components = 2;
    tex->backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP;
+   __auto_type _ao11 = nir_u2f32(&b, element);
+   __auto_type _ao12 = nir_imm_float(&b, 0.5f);
    tex->src[0] = nir_tex_src_for_ssa(
       nir_tex_src_coord,
-      nir_vec2(&b, nir_u2f32(&b, element), nir_imm_float(&b, 0.5f)));
+      nir_vec2(&b, _ao11, _ao12));
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
    tex->src[3] =
@@ -5829,9 +5842,11 @@ test_indexed_compute_storage(void)
    tex->dest_type = nir_type_float32;
    tex->coord_components = 2;
    tex->backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP;
+   __auto_type _ao13 = nir_u2f32(&b, element);
+   __auto_type _ao14 = nir_imm_float(&b, 0.5f);
    tex->src[0] = nir_tex_src_for_ssa(
       nir_tex_src_coord,
-      nir_vec2(&b, nir_u2f32(&b, element), nir_imm_float(&b, 0.5f)));
+      nir_vec2(&b, _ao13, _ao14));
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
    tex->src[3] =
@@ -6322,7 +6337,7 @@ test_g17g_eot_block_store(void)
          coords = nir_undef(&b, 1, 16);
       else if (variant == 3)
          coords = nir_vec3(&b, nir_channel(&b, coords, 0),
-                           nir_channel(&b, coords, 1), nir_imm_int(&b, 0));
+         nir_channel(&b, coords, 1), nir_imm_int(&b, 0));
 
       nir_image_store_block_agx(
          &b, nir_imm_intN_t(&b, variant == 0 ? 1 : 0, 16),
