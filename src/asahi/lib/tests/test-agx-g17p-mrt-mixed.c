@@ -624,9 +624,12 @@ compile_background(const struct agx_tilebuffer_layout *layout,
       nir_def *value;
       if (rt < reloads) {
          nir_def *coord = nir_u2u32(&b, nir_load_pixel_coord(&b));
+         __auto_type _ao0 = nir_channel(&b, coord, 0);
+         __auto_type _ao1 = nir_channel(&b, coord, 1);
+         __auto_type _ao2 = nir_load_layer_id(&b);
          if (tib.layered)
-            coord = nir_vec3(&b, nir_channel(&b, coord, 0),
-                             nir_channel(&b, coord, 1), nir_load_layer_id(&b));
+            coord = nir_vec3(&b, _ao0,
+            _ao1, _ao2);
          nir_def *tex = nir_txf(&b, coord, .texture_index = rt * 2,
                                 .dim = GLSL_SAMPLER_DIM_2D,
                                 .is_array = tib.layered,
