@@ -233,8 +233,10 @@ hk_fs_force_shader_depth_write(nir_shader *nir)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_after_impl(impl));
 
+   __auto_type _ao229 = nir_channel(&b, nir_load_frag_coord(&b), 2);
+   __auto_type _ao230 = nir_imm_int(&b, 0);
    nir_store_output(
-      &b, nir_channel(&b, nir_load_frag_coord(&b), 2), nir_imm_int(&b, 0),
+      &b, _ao229, _ao230,
       .base = 0, .write_mask = 0x1, .component = 0,
       .src_type = nir_type_float32,
       .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
@@ -577,8 +579,10 @@ bounds_check(nir_builder *b, nir_def *data, nir_def *offs, nir_def *bound)
       return nir_bounds_agx(b, data, offs, bound);
    } else {
       /* TODO: Optimize */
-      return nir_bcsel(b, nir_uge(b, bound, offs), data,
-                       nir_imm_zero(b, data->num_components, data->bit_size));
+      __auto_type _ao202 = nir_uge(b, bound, offs);
+      __auto_type _ao203 = nir_imm_zero(b, data->num_components, data->bit_size);
+      return nir_bcsel(b, _ao202, data,
+                       _ao203);
    }
 }
 
@@ -815,8 +819,10 @@ static nir_def *
 packed_ycbcr_word(nir_builder *b, nir_tex_instr *orig, nir_def *x,
                   nir_def *y, nir_def *layer, nir_def *word_size)
 {
-   x = nir_imin(b, nir_imax(b, x, nir_imm_int(b, 0)),
-                  nir_iadd_imm(b, nir_channel(b, word_size, 0), -1));
+   __auto_type _ao196 = nir_imax(b, x, nir_imm_int(b, 0));
+   __auto_type _ao197 = nir_iadd_imm(b, nir_channel(b, word_size, 0), -1);
+   x = nir_imin(b, _ao196,
+                  _ao197);
    nir_def *coord = layer ? nir_vec3(b, x, y, layer) : nir_vec2(b, x, y);
    nir_tex_instr *fetch = nir_tex_instr_create(b->shader, 3);
    fetch->op = nir_texop_txf;
@@ -848,23 +854,34 @@ lower_packed_ycbcr_center(nir_builder *b, nir_tex_instr *tex, void *state)
    bool first = hk_packed_ycbcr_luma_first(conversion->format);
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *word_size = nir_get_texture_size(b, tex);
-   nir_def *size = nir_vec2(b, nir_imul_imm(b, nir_channel(b, word_size, 0), 2),
-                             nir_channel(b, word_size, 1));
+   __auto_type _ao200 = nir_imul_imm(b, nir_channel(b, word_size, 0), 2);
+   __auto_type _ao201 = nir_channel(b, word_size, 1);
+   nir_def *size = nir_vec2(b, _ao200,
+                             _ao201);
    nir_def *coord = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+   __auto_type _ao163 = nir_channels(b, coord, 3);
+   __auto_type _ao164 = nir_i2f32(b, size);
    nir_def *ij = nir_f2i32(b, nir_ffloor(b,
-      nir_fmul(b, nir_channels(b, coord, 3), nir_i2f32(b, size))));
-   ij = nir_imin(b, nir_imax(b, ij, nir_imm_int(b, 0)), nir_iadd_imm(b, size, -1));
+      nir_fmul(b, _ao163, _ao164)));
+   __auto_type _ao175 = nir_imax(b, ij, nir_imm_int(b, 0));
+   __auto_type _ao176 = nir_iadd_imm(b, size, -1);
+   ij = nir_imin(b, _ao175, _ao176);
    nir_def *i = nir_channel(b, ij, 0), *j = nir_channel(b, ij, 1);
    nir_def *layer = NULL;
    if (tex->is_array) {
       layer = nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 2)));
-      layer = nir_imin(b, nir_imax(b, layer, nir_imm_int(b, 0)),
-                         nir_iadd_imm(b, nir_channel(b, word_size, 2), -1));
+      __auto_type _ao208 = nir_imax(b, layer, nir_imm_int(b, 0));
+      __auto_type _ao209 = nir_iadd_imm(b, nir_channel(b, word_size, 2), -1);
+      layer = nir_imin(b, _ao208,
+                         _ao209);
    }
    nir_def *word_x = nir_ishr_imm(b, i, 1);
    nir_def *word = packed_ycbcr_word(b, tex, word_x, j, layer, word_size);
-   nir_def *y = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, i, 1), 0),
-      nir_channel(b, word, first ? 2 : 3), nir_channel(b, word, first ? 0 : 1));
+   __auto_type _ao212 = nir_ine_imm(b, nir_iand_imm(b, i, 1), 0);
+   __auto_type _ao213 = nir_channel(b, word, first ? 2 : 3);
+   __auto_type _ao214 = nir_channel(b, word, first ? 0 : 1);
+   nir_def *y = nir_bcsel(b, _ao212,
+      _ao213, _ao214);
    nir_def *chroma = word;
    if (conversion->chroma_filter == VK_FILTER_LINEAR) {
       nir_def *x = nir_fmul_imm(b, nir_i2f32(b, i), 0.5);
@@ -969,9 +986,11 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
          nir_def *dy = nir_fmul(
             b, size,
             tex->src[nir_tex_instr_src_index(tex, nir_tex_src_ddy)].src.ssa);
+         __auto_type _ao161 = nir_fdot(b, dx, dx);
+         __auto_type _ao162 = nir_fdot(b, dy, dy);
          lod = nir_ffma_imm12(
             b,
-            nir_flog2(b, nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy))),
+            nir_flog2(b, nir_fmax(b, _ao161, _ao162)),
             0.5, sampler->mip_lod_bias);
       } else {
          lod = nir_get_texture_lod(b, tex);
@@ -980,21 +999,28 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
                b, lod,
                tex->src[nir_tex_instr_src_index(tex, nir_tex_src_bias)].src.ssa);
       }
+      __auto_type _ao224 = nir_fle_imm(b, lod, 0.0);
+      __auto_type _ao225 = nir_imm_bool(b, sampler->mag_filter == VK_FILTER_LINEAR);
+      __auto_type _ao226 = nir_imm_bool(b, sampler->min_filter == VK_FILTER_LINEAR);
       linear =
-         nir_bcsel(b, nir_fle_imm(b, lod, 0.0),
-                   nir_imm_bool(b, sampler->mag_filter == VK_FILTER_LINEAR),
-                   nir_imm_bool(b, sampler->min_filter == VK_FILTER_LINEAR));
+         nir_bcsel(b, _ao224,
+                   _ao225,
+                   _ao226);
    }
 
    nir_def *pos = nir_bcsel(b, linear, nir_fadd_imm(b, uv, -0.5), uv);
    nir_def *base = nir_ffloor(b, pos);
+   __auto_type _ao169 = nir_ffract(b, pos);
+   __auto_type _ao170 = nir_imm_vec2(b, 0, 0);
    nir_def *weight =
-      nir_bcsel(b, linear, nir_ffract(b, pos), nir_imm_vec2(b, 0, 0));
+      nir_bcsel(b, linear, _ao169, _ao170);
    nir_def *taps[4];
    for (unsigned tap = 0; tap < 4; ++tap) {
       nir_def *xy = nir_fadd(b, base, nir_imm_vec2(b, tap & 1, tap >> 1));
-      xy = nir_fmin(b, nir_fmax(b, xy, nir_imm_float(b, 0)),
-                    nir_fadd_imm(b, size, -1));
+      __auto_type _ao182 = nir_fmax(b, xy, nir_imm_float(b, 0));
+      __auto_type _ao183 = nir_fadd_imm(b, size, -1);
+      xy = nir_fmin(b, _ao182,
+                    _ao183);
       xy = nir_fdiv(b, nir_fadd_imm(b, xy, 0.5), size);
       nir_def *center = tex->is_array ? nir_vec3(b, nir_channel(b, xy, 0),
                                                  nir_channel(b, xy, 1),
@@ -1028,8 +1054,10 @@ lower_ycbcr_explicit(nir_builder *b, nir_tex_instr *tex, void *state)
    nir_def *x = nir_channel(b, weight, 0), *y = nir_channel(b, weight, 1);
    /* Frontend preprocessing may already have lowered the original flrps. */
    b->shader->info.flrp_lowered = false;
-   nir_def *result = nir_flrp(b, nir_flrp(b, taps[0], taps[1], x),
-                              nir_flrp(b, taps[2], taps[3], x), y);
+   __auto_type _ao192 = nir_flrp(b, taps[0], taps[1], x);
+   __auto_type _ao193 = nir_flrp(b, taps[2], taps[3], x);
+   nir_def *result = nir_flrp(b, _ao192,
+                              _ao193, y);
    nir_def_replace(&tex->def, result);
    return true;
 }
@@ -1118,8 +1146,10 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
     * a sample that lies on a texel centre or boundary in that precision gets
     * the exact weight rather than a rounding residue of the float scaling. */
    nir_def *coord = tex->src[coord_src].src.ssa;
+   __auto_type _ao165 = nir_channels(b, coord, 3);
+   __auto_type _ao166 = nir_i2f32(b, size);
    nir_def *pos = nir_fadd_imm(
-      b, nir_fmul(b, nir_channels(b, coord, 3), nir_i2f32(b, size)), -0.5);
+      b, nir_fmul(b, _ao165, _ao166), -0.5);
    pos = nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, pos, 256.0)),
                       1.0 / 256.0);
    nir_def *base = nir_ffloor(b, pos);
@@ -1132,15 +1162,19 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
    nir_def *layer = NULL;
    if (tex->is_array) {
       layer = nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 2)));
-      layer = nir_imin(b, nir_imax(b, layer, nir_imm_int(b, 0)),
-                       nir_iadd_imm(b, nir_channel(b, &txs->def, 2), -1));
+      __auto_type _ao204 = nir_imax(b, layer, nir_imm_int(b, 0));
+      __auto_type _ao205 = nir_iadd_imm(b, nir_channel(b, &txs->def, 2), -1);
+      layer = nir_imin(b, _ao204,
+                       _ao205);
    }
 
    nir_def *taps[4];
    for (unsigned tap = 0; tap < 4; ++tap) {
       nir_def *xy = nir_iadd(b, ibase, nir_imm_ivec2(b, tap & 1, tap >> 1));
-      xy = nir_imin(b, nir_imax(b, xy, nir_imm_int(b, 0)),
-                    nir_iadd_imm(b, size, -1));
+      __auto_type _ao180 = nir_imax(b, xy, nir_imm_int(b, 0));
+      __auto_type _ao181 = nir_iadd_imm(b, size, -1);
+      xy = nir_imin(b, _ao180,
+                    _ao181);
       nir_def *texel = layer ? nir_vec3(b, nir_channel(b, xy, 0),
                                         nir_channel(b, xy, 1), layer)
                              : xy;
@@ -1166,8 +1200,10 @@ lower_ycbcr_chroma_blend(nir_builder *b, nir_tex_instr *tex, void *state)
       y = nir_f2fN(b, y, tex->def.bit_size);
    }
    b->shader->info.flrp_lowered = false;
-   nir_def *result = nir_flrp(b, nir_flrp(b, taps[0], taps[1], x),
-                              nir_flrp(b, taps[2], taps[3], x), y);
+   __auto_type _ao194 = nir_flrp(b, taps[0], taps[1], x);
+   __auto_type _ao195 = nir_flrp(b, taps[2], taps[3], x);
+   nir_def *result = nir_flrp(b, _ao194,
+                              _ao195, y);
    nir_def_replace(&tex->def, result);
    return true;
 }
@@ -1494,35 +1530,51 @@ lower_scaled_storage(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
    if (load) {
       b->cursor = nir_after_instr(&intr->instr);
       nir_def *value = &intr->def;
+      __auto_type _ao171 = nir_i2f32(b, value);
+      __auto_type _ao172 = nir_u2f32(b, value);
       nir_def *converted =
-         nir_bcsel(b, is_signed, nir_i2f32(b, value), nir_u2f32(b, value));
+         nir_bcsel(b, is_signed, _ao171, _ao172);
       nir_def_rewrite_uses_after(
          value, nir_bcsel(b, is_integer, converted, value));
       return true;
    }
 
    nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, header, 6), 127);
+   __auto_type _ao198 = nir_ieq_imm(b, channels, AGX_CHANNELS_R8G8);
+   __auto_type _ao199 = nir_ieq_imm(b, channels, AGX_CHANNELS_R8G8B8A8);
+   __auto_type _ao222 = nir_ieq_imm(b, channels, AGX_CHANNELS_R8);
+   __auto_type _ao223 = nir_ior(b, _ao198,
+              _ao199);
    nir_def *is_8 = nir_ior(
-      b, nir_ieq_imm(b, channels, AGX_CHANNELS_R8),
-      nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R8G8),
-              nir_ieq_imm(b, channels, AGX_CHANNELS_R8G8B8A8)));
+      b, _ao222,
+      _ao223);
+   __auto_type _ao206 = nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16);
+   __auto_type _ao207 = nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16);
+   __auto_type _ao227 = nir_ieq_imm(b, channels, AGX_CHANNELS_R16);
+   __auto_type _ao228 = nir_ior(b, _ao206,
+              _ao207);
    nir_def *is_16 = nir_ior(
-      b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
-      nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16),
-              nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)));
+      b, _ao227,
+      _ao228);
    nir_push_if(b, nir_iand(b, is_integer, nir_ior(b, is_8, is_16)));
    {
-      nir_def *limit = nir_bcsel(b, is_8, nir_imm_float(b, 256),
-                                 nir_imm_float(b, 65536));
+      __auto_type _ao184 = nir_imm_float(b, 256);
+      __auto_type _ao185 = nir_imm_float(b, 65536);
+      nir_def *limit = nir_bcsel(b, is_8, _ao184,
+                                 _ao185);
       nir_def *signed_limit = nir_fmul_imm(b, limit, 0.5);
       nir_def *upper = nir_fadd_imm(
          b, nir_bcsel(b, is_signed, signed_limit, limit), -1);
-      nir_def *lower = nir_bcsel(b, is_signed, nir_fneg(b, signed_limit),
-                                 nir_imm_float(b, 0));
+      __auto_type _ao188 = nir_fneg(b, signed_limit);
+      __auto_type _ao189 = nir_imm_float(b, 0);
+      nir_def *lower = nir_bcsel(b, is_signed, _ao188,
+                                 _ao189);
       nir_def *rounded = nir_fround_even(b, intr->src[3].ssa);
       nir_def *clamped = nir_fmin(b, nir_fmax(b, rounded, lower), upper);
-      nir_def *value = nir_bcsel(b, is_signed, nir_f2i32(b, clamped),
-                                 nir_f2u32(b, clamped));
+      __auto_type _ao186 = nir_f2i32(b, clamped);
+      __auto_type _ao187 = nir_f2u32(b, clamped);
+      nir_def *value = nir_bcsel(b, is_signed, _ao186,
+                                 _ao187);
       nir_push_if(b, is_8);
       for (unsigned wide = 0; wide < 2; ++wide) {
          if (wide)
@@ -1648,21 +1700,34 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       guard_if->control = nir_selection_control_dont_flatten;
    }
 
-   nir_def *converted = nir_bcsel(b, nir_ieq_imm(b, kind, 1),
-      nir_i2f32(b, value), nir_u2f32(b, value));
-   nir_def *scale = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, kind, 4), 0),
-                             nir_imm_float(b, 65535), nir_imm_float(b, 255));
-   scale = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, kind, 128), 0),
-                     nir_imm_float(b, 1023), scale);
+   __auto_type _ao177 = nir_ieq_imm(b, kind, 1);
+   __auto_type _ao178 = nir_i2f32(b, value);
+   __auto_type _ao179 = nir_u2f32(b, value);
+   nir_def *converted = nir_bcsel(b, _ao177,
+      _ao178, _ao179);
+   __auto_type _ao215 = nir_ine_imm(b, nir_iand_imm(b, kind, 4), 0);
+   __auto_type _ao216 = nir_imm_float(b, 65535);
+   __auto_type _ao217 = nir_imm_float(b, 255);
+   nir_def *scale = nir_bcsel(b, _ao215,
+                             _ao216, _ao217);
+   __auto_type _ao190 = nir_ine_imm(b, nir_iand_imm(b, kind, 128), 0);
+   __auto_type _ao191 = nir_imm_float(b, 1023);
+   scale = nir_bcsel(b, _ao190,
+                     _ao191, scale);
    nir_def *factors[4];
    for (unsigned c = 0; c < value->num_components; ++c) {
       unsigned component = tex->op == nir_texop_tg4 ? tex->component : c;
+      __auto_type _ao218 = nir_ine_imm(b, nir_iand_imm(
+            b, kind, BITFIELD_BIT(8 + component)), 0);
+      __auto_type _ao219 = nir_imm_float(b, 3);
+      __auto_type _ao231 = nir_ine_imm(b, nir_iand_imm(b, kind, BITFIELD_BIT(3 + component)), 0);
+      __auto_type _ao232 = nir_bcsel(b, _ao218,
+            _ao219, scale);
+      __auto_type _ao233 = nir_imm_float(b, 1);
       factors[c] = nir_bcsel(b,
-         nir_ine_imm(b, nir_iand_imm(b, kind, BITFIELD_BIT(3 + component)), 0),
-         nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(
-            b, kind, BITFIELD_BIT(8 + component)), 0),
-            nir_imm_float(b, 3), scale),
-         nir_imm_float(b, 1));
+         _ao231,
+         _ao232,
+         _ao233);
    }
    nir_def *normalized = nir_fmul(b, value, nir_vec(b, factors, value->num_components));
    if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms || tex->op == nir_texop_tg4)
@@ -1699,7 +1764,9 @@ lower_viewport_fs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    nir_def *orig = &intr->def;
 
    nir_def *uvs = nir_load_uvs_index_agx(b, .io_semantics = sem);
-   nir_def *def = nir_bcsel(b, nir_ine_imm(b, uvs, 0), orig, nir_imm_int(b, 0));
+   __auto_type _ao167 = nir_ine_imm(b, uvs, 0);
+   __auto_type _ao168 = nir_imm_int(b, 0);
+   nir_def *def = nir_bcsel(b, _ao167, orig, _ao168);
 
    nir_def_rewrite_uses_after(orig, def);
    return true;
@@ -1773,8 +1840,10 @@ hk_lower_native_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data
       nir_def *one = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float
                         ? nir_imm_floatN_t(b, 1, tex->def.bit_size)
                         : nir_imm_intN_t(b, 1, tex->def.bit_size);
-      nir_def *alpha = nir_bcsel(b, nir_ieq_imm(b, swizzle_a, AGX_CHANNEL_1),
-                                 one, nir_imm_zero(b, 1, tex->def.bit_size));
+      __auto_type _ao210 = nir_ieq_imm(b, swizzle_a, AGX_CHANNEL_1);
+      __auto_type _ao211 = nir_imm_zero(b, 1, tex->def.bit_size);
+      nir_def *alpha = nir_bcsel(b, _ao210,
+                                 one, _ao211);
       invalid_value = nir_vector_insert_imm(b, invalid_value, alpha, 3);
    }
    b->cursor = nir_after_instr(&tex->instr);
@@ -2319,9 +2388,11 @@ hk_g17p_pbe_record(nir_builder *b, nir_scalar s)
       if (!nir_scalar_is_const(y) ||
           (nir_scalar_as_uint(y) % HK_G17P_PBE_RECORD_SIZE) != 0)
          return NULL;
-      return nir_build_alu2(b, op, nir_mov_scalar(b, x),
-                            nir_imm_int(b, nir_scalar_as_uint(y) >>
-                                           record_log2));
+      __auto_type _ao220 = nir_mov_scalar(b, x);
+      __auto_type _ao221 = nir_imm_int(b, nir_scalar_as_uint(y) >>
+                                           record_log2);
+      return nir_build_alu2(b, op, _ao220,
+                            _ao221);
 
    case nir_op_ishl:
       if (!nir_scalar_is_const(y) || nir_scalar_as_uint(y) < record_log2)
@@ -2377,8 +2448,10 @@ hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
 
    b->cursor = nir_before_instr(&intr->instr);
    const unsigned offset = hk_root_descriptor_offset(draw.provoking);
+   __auto_type _ao173 = nir_load_root_agx(b);
+   __auto_type _ao174 = nir_imm_int64(b, offset);
    nir_def *addr = nir_iadd(
-      b, nir_load_root_agx(b), nir_imm_int64(b, offset));
+      b, _ao173, _ao174);
    nir_def *provoking = nir_load_global_constant(
       b, 1, 16, addr, .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
    nir_def_replace(&intr->def, nir_ieq_imm(b, provoking, 1));

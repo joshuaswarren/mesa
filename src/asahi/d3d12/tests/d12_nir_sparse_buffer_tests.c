@@ -17,7 +17,9 @@ check(uint64_t offset, uint64_t size, unsigned access, bool resident)
       &b, nir_imm_int64(&b, 0), nir_imm_int64(&b, 0xfff8),
       nir_imm_int64(&b, offset), nir_imm_int64(&b, size),
       nir_imm_int(&b, access), NULL, nir_imm_int64(&b, 0x10000));
-   nir_store_ssbo(&b, status, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+   __auto_type _ao535 = nir_imm_int(&b, 0);
+   __auto_type _ao536 = nir_imm_int(&b, 0);
+   nir_store_ssbo(&b, status, _ao535, _ao536,
                   .align_mul = 4);
    bool progress;
    do {

@@ -30,8 +30,10 @@ hk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translatio
    };
    for (unsigned i = 0; i < 3; ++i) {
       for (unsigned j = 0; j < 3; ++j) {
+         __auto_type _ao93 = nir_channels(b, vec, 1 << j);
+         __auto_type _ao94 = nir_channels(b, matrix[i], 1 << j);
          nir_def *v =
-            nir_fmul(b, nir_channels(b, vec, 1 << j), nir_channels(b, matrix[i], 1 << j));
+            nir_fmul(b, _ao93, _ao94);
          result_components[i] = (translation || j) ? nir_fadd(b, result_components[i], v) : v;
       }
    }
@@ -90,7 +92,9 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
       nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
    nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
 
-   inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+   __auto_type _ao87 = nir_feq_imm(b, dir, 0);
+   __auto_type _ao88 = nir_imm_float(b, FLT_MAX);
+   inv_dir = nir_bcsel(b, _ao87, _ao88, inv_dir);
 
    for (int i = 0; i < 2; i++) {
       const uint32_t child_offset = offsetof(struct hk_bvh_box_node, children[i]);
@@ -125,22 +129,44 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
       nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
       nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);
 
+      __auto_type _ao73 = nir_channel(b, bound0, 0);
+      __auto_type _ao74 = nir_channel(b, bound1, 0);
+      __auto_type _ao75 = nir_channel(b, bound0, 1);
+      __auto_type _ao76 = nir_channel(b, bound1, 1);
+      __auto_type _ao77 = nir_channel(b, bound0, 2);
+      __auto_type _ao78 = nir_channel(b, bound1, 2);
+      __auto_type _ao131 = nir_fmin(b, _ao73, _ao74);
+      __auto_type _ao132 = nir_fmin(b, _ao75, _ao76);
+      __auto_type _ao138 = nir_fmax(b, _ao131,
+                           _ao132);
+      __auto_type _ao139 = nir_fmin(b, _ao77, _ao78);
       nir_def *tmin =
          nir_fmax(b,
-                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
-                           nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
-                  nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+                  _ao138,
+                  _ao139);
 
+      __auto_type _ao79 = nir_channel(b, bound0, 0);
+      __auto_type _ao80 = nir_channel(b, bound1, 0);
+      __auto_type _ao81 = nir_channel(b, bound0, 1);
+      __auto_type _ao82 = nir_channel(b, bound1, 1);
+      __auto_type _ao83 = nir_channel(b, bound0, 2);
+      __auto_type _ao84 = nir_channel(b, bound1, 2);
+      __auto_type _ao133 = nir_fmax(b, _ao79, _ao80);
+      __auto_type _ao134 = nir_fmax(b, _ao81, _ao82);
+      __auto_type _ao140 = nir_fmin(b, _ao133,
+                           _ao134);
+      __auto_type _ao141 = nir_fmax(b, _ao83, _ao84);
       nir_def *tmax =
          nir_fmin(b,
-                  nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
-                           nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
-                  nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+                  _ao140,
+                  _ao141);
 
+      __auto_type _ao129 = nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin));
+      __auto_type _ao130 = nir_flt(b, tmin, ray_tmax);
       nir_push_if(b,
                   nir_iand(b, min_x_is_not_nan,
-                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
-                                    nir_flt(b, tmin, ray_tmax))));
+                           nir_iand(b, _ao129,
+                                    _ao130)));
       {
          nir_def *new_child_indices[2] = {child_index, child_index};
          nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
@@ -153,10 +179,14 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
 
    nir_def *ssa_distances = nir_load_var(b, distances);
    nir_def *ssa_indices = nir_load_var(b, child_indices);
-   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
+   __auto_type _ao95 = nir_channel(b, ssa_distances, 1);
+   __auto_type _ao96 = nir_channel(b, ssa_distances, 0);
+   nir_push_if(b, nir_flt(b, _ao95, _ao96));
    {
+      __auto_type _ao91 = nir_channel(b, ssa_indices, 1);
+      __auto_type _ao92 = nir_channel(b, ssa_indices, 0);
       nir_store_var(b, child_indices,
-                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
+                    nir_vec2(b, _ao91, _ao92),
                     0b11);
    }
    nir_pop_if(b, NULL);
@@ -173,7 +203,9 @@ hk_build_intersect_edge(nir_builder *b, nir_def *v0_x, nir_def *v0_y, nir_def *v
    /* Test (0 1 0) direction: t = <v1-v0, (0 1 0)> */
    nir_def *t_y = nir_fsub(b, v1_y, v0_y);
 
-   return nir_bcsel(b, test_y, nir_flt_imm(b, t_y, 0.0), nir_flt_imm(b, t_x, 0.0));
+   __auto_type _ao89 = nir_flt_imm(b, t_y, 0.0);
+   __auto_type _ao90 = nir_flt_imm(b, t_x, 0.0);
+   return nir_bcsel(b, test_y, _ao89, _ao90);
 }
 
 static nir_def *
@@ -182,7 +214,9 @@ hk_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def 
    /* Choose n=(1 0 0) to simplify the dot product. */
    nir_def *edge0 = nir_fsub(b, v1_x, v0_x);
    nir_def *edge1 = nir_fsub(b, v2_x, v0_x);
-   return nir_iand(b, nir_fle_imm(b, edge0, 0.0), nir_fgt_imm(b, edge1, 0.0));
+   __auto_type _ao85 = nir_fle_imm(b, edge0, 0.0);
+   __auto_type _ao86 = nir_fgt_imm(b, edge1, 0.0);
+   return nir_iand(b, _ao85, _ao86);
 }
 
 static nir_def *
@@ -230,10 +264,19 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
       nir_channel(b, abs_dir, 2),
    };
    /* Find index of greatest value of abs_dir and put that as kz. */
+   __auto_type _ao99 = nir_fge(b, abs_dirs[0], abs_dirs[2]);
+   __auto_type _ao100 = nir_imm_int(b, 0);
+   __auto_type _ao101 = nir_imm_int(b, 2);
+   __auto_type _ao102 = nir_fge(b, abs_dirs[1], abs_dirs[2]);
+   __auto_type _ao103 = nir_imm_int(b, 1);
+   __auto_type _ao104 = nir_imm_int(b, 2);
+   __auto_type _ao135 = nir_fge(b, abs_dirs[0], abs_dirs[1]);
+   __auto_type _ao136 = nir_bcsel(b, _ao99, _ao100, _ao101);
+   __auto_type _ao137 = nir_bcsel(b, _ao102, _ao103, _ao104);
    nir_def *kz = nir_bcsel(
-      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
-      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
-      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
+      b, _ao135,
+      _ao136,
+      _ao137);
    nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
    nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
    nir_def *k_indices[3] = {kx, ky, kz};
@@ -241,8 +284,10 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
 
    /* Swap kx and ky dimensions to preserve winding order */
    unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
-   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
-                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
+   __auto_type _ao125 = nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f);
+   __auto_type _ao126 = nir_swizzle(b, k, swap_xy_swizzle, 3);
+   k = nir_bcsel(b, _ao125,
+                 _ao126, k);
 
    kx = nir_channel(b, k, 0);
    ky = nir_channel(b, k, 1);
@@ -259,29 +304,55 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
    nir_def *v_c = nir_fsub(b, node_coords[2], origin);
 
    /* Perform shear and scale */
+   __auto_type _ao105 = nir_vector_extract(b, v_a, kx);
+   __auto_type _ao106 = nir_fmul(b, sx, nir_vector_extract(b, v_a, kz));
    nir_def *ax =
-      nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, nir_vector_extract(b, v_a, kz)));
+      nir_fsub(b, _ao105, _ao106);
+   __auto_type _ao107 = nir_vector_extract(b, v_a, ky);
+   __auto_type _ao108 = nir_fmul(b, sy, nir_vector_extract(b, v_a, kz));
    nir_def *ay =
-      nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, nir_vector_extract(b, v_a, kz)));
+      nir_fsub(b, _ao107, _ao108);
+   __auto_type _ao109 = nir_vector_extract(b, v_b, kx);
+   __auto_type _ao110 = nir_fmul(b, sx, nir_vector_extract(b, v_b, kz));
    nir_def *bx =
-      nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, nir_vector_extract(b, v_b, kz)));
+      nir_fsub(b, _ao109, _ao110);
+   __auto_type _ao111 = nir_vector_extract(b, v_b, ky);
+   __auto_type _ao112 = nir_fmul(b, sy, nir_vector_extract(b, v_b, kz));
    nir_def *by =
-      nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, nir_vector_extract(b, v_b, kz)));
+      nir_fsub(b, _ao111, _ao112);
+   __auto_type _ao113 = nir_vector_extract(b, v_c, kx);
+   __auto_type _ao114 = nir_fmul(b, sx, nir_vector_extract(b, v_c, kz));
    nir_def *cx =
-      nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, nir_vector_extract(b, v_c, kz)));
+      nir_fsub(b, _ao113, _ao114);
+   __auto_type _ao115 = nir_vector_extract(b, v_c, ky);
+   __auto_type _ao116 = nir_fmul(b, sy, nir_vector_extract(b, v_c, kz));
    nir_def *cy =
-      nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, nir_vector_extract(b, v_c, kz)));
+      nir_fsub(b, _ao115, _ao116);
 
-   nir_def *u = nir_fsub(b, nir_fmul(b, cx, by), nir_fmul(b, cy, bx));
-   nir_def *v = nir_fsub(b, nir_fmul(b, ax, cy), nir_fmul(b, ay, cx));
-   nir_def *w = nir_fsub(b, nir_fmul(b, bx, ay), nir_fmul(b, by, ax));
+   __auto_type _ao63 = nir_fmul(b, cx, by);
+   __auto_type _ao64 = nir_fmul(b, cy, bx);
+   nir_def *u = nir_fsub(b, _ao63, _ao64);
+   __auto_type _ao65 = nir_fmul(b, ax, cy);
+   __auto_type _ao66 = nir_fmul(b, ay, cx);
+   nir_def *v = nir_fsub(b, _ao65, _ao66);
+   __auto_type _ao67 = nir_fmul(b, bx, ay);
+   __auto_type _ao68 = nir_fmul(b, by, ax);
+   nir_def *w = nir_fsub(b, _ao67, _ao68);
 
    /* Perform edge tests. */
-   nir_def *cond_back = nir_ior(b, nir_ior(b, nir_flt_imm(b, u, 0.0f), nir_flt_imm(b, v, 0.0f)),
-                                    nir_flt_imm(b, w, 0.0f));
+   __auto_type _ao69 = nir_flt_imm(b, u, 0.0f);
+   __auto_type _ao70 = nir_flt_imm(b, v, 0.0f);
+   __auto_type _ao127 = nir_ior(b, _ao69, _ao70);
+   __auto_type _ao128 = nir_flt_imm(b, w, 0.0f);
+   nir_def *cond_back = nir_ior(b, _ao127,
+                                    _ao128);
 
+   __auto_type _ao71 = nir_fgt_imm(b, u, 0.0f);
+   __auto_type _ao72 = nir_fgt_imm(b, v, 0.0f);
+   __auto_type _ao121 = nir_ior(b, _ao71, _ao72);
+   __auto_type _ao122 = nir_fgt_imm(b, w, 0.0f);
    nir_def *cond_front = nir_ior(
-      b, nir_ior(b, nir_fgt_imm(b, u, 0.0f), nir_fgt_imm(b, v, 0.0f)), nir_fgt_imm(b, w, 0.0f));
+      b, _ao121, _ao122);
 
    nir_def *cond = nir_inot(b, nir_iand(b, cond_back, cond_front));
 
@@ -355,8 +426,12 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
       nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
       nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
 
+      __auto_type _ao61 = nir_fmul(b, u, az);
+      __auto_type _ao62 = nir_fmul(b, v, bz);
+      __auto_type _ao97 = nir_fadd(b, _ao61, _ao62);
+      __auto_type _ao98 = nir_fmul(b, w, cz);
       nir_def *t =
-         nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
+         nir_fadd(b, _ao97, _ao98);
 
       nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
 
@@ -552,7 +627,9 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          }
          nir_pop_if(b, NULL);
 
-         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
+         __auto_type _ao117 = nir_load_deref(b, args->vars.stack_base);
+         __auto_type _ao118 = nir_load_deref(b, args->vars.stack_ptr);
+         nir_push_if(b, nir_ige(b, _ao117, _ao118));
          {
             nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
 
@@ -570,7 +647,9 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
       nir_store_deref(b, args->vars.current_node, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
 
-      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
+      __auto_type _ao119 = nir_load_deref(b, args->vars.bvh_base);
+      __auto_type _ao120 = nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u));
+      nir_def *node_addr = nir_iadd(b, _ao119, _ao120);
 
       nir_def *node_data[HK_BVH_NODE_PREFETCH_SIZE / 4];
       for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
@@ -599,8 +678,10 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                                1);
 
                nir_def *instance_and_mask = node_data[2];
-               nir_push_if(b, nir_ult(b, nir_iand(b, instance_and_mask, args->cull_mask),
-                                      nir_imm_int(b, 1 << 24)));
+               __auto_type _ao123 = nir_iand(b, instance_and_mask, args->cull_mask);
+               __auto_type _ao124 = nir_imm_int(b, 1 << 24);
+               nir_push_if(b, nir_ult(b, _ao123,
+                                      _ao124));
                {
                   nir_jump(b, nir_jump_continue);
                }

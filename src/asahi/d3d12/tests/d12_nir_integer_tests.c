@@ -19,7 +19,9 @@ check(unsigned bits, bool is_signed, bool remainder, uint64_t x, uint64_t y,
    nir_def *result = d12_nir_integer_divmod(
       &b, nir_imm_intN_t(&b, x, bits), nir_imm_intN_t(&b, y, bits),
       is_signed, remainder);
-   nir_store_ssbo(&b, result, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+   __auto_type _ao533 = nir_imm_int(&b, 0);
+   __auto_type _ao534 = nir_imm_int(&b, 0);
+   nir_store_ssbo(&b, result, _ao533, _ao534,
                   .align_mul = bits / 8);
    nir_validate_shader(b.shader, "DXIL divmod test");
    while (nir_opt_constant_folding(b.shader)) {}

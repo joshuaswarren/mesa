@@ -84,8 +84,10 @@ build_gs_input_vs(const nir_shader_compiler_options *opts)
    nir_def *y = nir_bcsel(
       &b, nir_ine_imm(&b, nir_iand_imm(&b, id, 2), 0), half, neg_half);
 
+   __auto_type _ao484 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao485 = nir_imm_float(&b, 1.0f);
    nir_def *pos =
-      nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+      nir_vec4(&b, x, y, _ao484, _ao485);
 
    nir_variable *var0 = nir_variable_create(
       b.shader, nir_var_shader_out, glsl_vec4_type(), "var0");
@@ -212,16 +214,20 @@ build_tess_hs(const nir_shader_compiler_options *opts)
    inner->data.compact = true;
 
    for (unsigned i = 0; i < 4; i++) {
+      __auto_type _ao517 = nir_build_deref_array_imm(
+                         &b, nir_build_deref_var(&b, outer), i);
+      __auto_type _ao518 = nir_imm_float(&b, 2.0f);
       nir_store_deref(&b,
-                      nir_build_deref_array_imm(
-                         &b, nir_build_deref_var(&b, outer), i),
-                      nir_imm_float(&b, 2.0f), 0x1);
+                      _ao517,
+                      _ao518, 0x1);
    }
    for (unsigned i = 0; i < 2; i++) {
+      __auto_type _ao519 = nir_build_deref_array_imm(
+                         &b, nir_build_deref_var(&b, inner), i);
+      __auto_type _ao520 = nir_imm_float(&b, 2.0f);
       nir_store_deref(&b,
-                      nir_build_deref_array_imm(
-                         &b, nir_build_deref_var(&b, inner), i),
-                      nir_imm_float(&b, 2.0f), 0x1);
+                      _ao519,
+                      _ao520, 0x1);
    }
 
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
@@ -273,9 +279,13 @@ build_tess_ds(const nir_shader_compiler_options *opts)
    nir_def *bot = nir_flrp(&b, c[2], c[3], u);
    nir_def *p = nir_flrp(&b, top, bot, v);
 
+   __auto_type _ao494 = nir_channel(&b, p, 0);
+   __auto_type _ao495 = nir_channel(&b, p, 1);
+   __auto_type _ao496 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao497 = nir_imm_float(&b, 1.0f);
    nir_store_var(&b, pos,
-                 nir_vec4(&b, nir_channel(&b, p, 0), nir_channel(&b, p, 1),
-                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 nir_vec4(&b, _ao494, _ao495,
+                          _ao496, _ao497),
                  0xf);
 
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
@@ -320,8 +330,11 @@ build_mesh_quad(const nir_shader_compiler_options *opts)
 
    nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
 
-   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 4),
-                                      nir_imm_int(&b, 2), nir_imm_int(&b, 0));
+   __auto_type _ao498 = nir_imm_int(&b, 4);
+   __auto_type _ao499 = nir_imm_int(&b, 2);
+   __auto_type _ao500 = nir_imm_int(&b, 0);
+   nir_set_vertex_and_primitive_count(&b, _ao498,
+                                      _ao499, _ao500);
 
    /* x = (id & 1) ? 1 : -1 ; y = (id & 2) ? 1 : -1 */
    nir_def *one = nir_imm_float(&b, 1.0f);
@@ -342,14 +355,22 @@ build_mesh_quad(const nir_shader_compiler_options *opts)
    /* Threads 0 and 1 emit the two triangles: (0,1,2) and (1,3,2). */
    nir_push_if(&b, nir_ult_imm(&b, id, 2));
    {
-      nir_def *i0 = nir_bcsel(&b, nir_ieq_imm(&b, id, 0),
-                              nir_imm_int(&b, 0), nir_imm_int(&b, 1));
-      nir_def *i1 = nir_bcsel(&b, nir_ieq_imm(&b, id, 0),
-                              nir_imm_int(&b, 1), nir_imm_int(&b, 3));
+      __auto_type _ao488 = nir_ieq_imm(&b, id, 0);
+      __auto_type _ao489 = nir_imm_int(&b, 0);
+      __auto_type _ao490 = nir_imm_int(&b, 1);
+      nir_def *i0 = nir_bcsel(&b, _ao488,
+                              _ao489, _ao490);
+      __auto_type _ao491 = nir_ieq_imm(&b, id, 0);
+      __auto_type _ao492 = nir_imm_int(&b, 1);
+      __auto_type _ao493 = nir_imm_int(&b, 3);
+      nir_def *i1 = nir_bcsel(&b, _ao491,
+                              _ao492, _ao493);
       nir_def *i2 = nir_imm_int(&b, 2);
 
+      __auto_type _ao521 = nir_vec3(&b, i0, i1, i2);
+      __auto_type _ao522 = nir_imm_int(&b, 0);
       nir_store_per_primitive_output(
-         &b, nir_vec3(&b, i0, i1, i2), id, nir_imm_int(&b, 0), .base = 0,
+         &b, _ao521, id, _ao522, .base = 0,
          .write_mask = 0x7, .src_type = nir_type_uint32,
          .io_semantics.location = VARYING_SLOT_PRIMITIVE_INDICES,
          .io_semantics.num_slots = 1);
@@ -417,8 +438,12 @@ build_vb_vs(const nir_shader_compiler_options *opts)
    nir_def *xy = nir_load_var(&b, in_pos);
    nir_def *col = nir_load_var(&b, in_col);
 
-   nir_def *pos = nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   __auto_type _ao501 = nir_channel(&b, xy, 0);
+   __auto_type _ao502 = nir_channel(&b, xy, 1);
+   __auto_type _ao503 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao504 = nir_imm_float(&b, 1.0f);
+   nir_def *pos = nir_vec4(&b, _ao501, _ao502,
+                           _ao503, _ao504);
 
    nir_variable *out_col = nir_variable_create(
       b.shader, nir_var_shader_out, glsl_vec4_type(), "var0");
@@ -492,10 +517,18 @@ build_tex_vs(const nir_shader_compiler_options *opts)
 
    nir_def *xy = nir_load_var(&b, in_pos);
    nir_def *uv = nir_load_var(&b, in_uv);
-   nir_def *pos = nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
-   nir_def *var0 = nir_vec4(&b, nir_channel(&b, uv, 0), nir_channel(&b, uv, 1),
-                            nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   __auto_type _ao505 = nir_channel(&b, xy, 0);
+   __auto_type _ao506 = nir_channel(&b, xy, 1);
+   __auto_type _ao507 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao508 = nir_imm_float(&b, 1.0f);
+   nir_def *pos = nir_vec4(&b, _ao505, _ao506,
+                           _ao507, _ao508);
+   __auto_type _ao513 = nir_channel(&b, uv, 0);
+   __auto_type _ao514 = nir_channel(&b, uv, 1);
+   __auto_type _ao515 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao516 = nir_imm_float(&b, 1.0f);
+   nir_def *var0 = nir_vec4(&b, _ao513, _ao514,
+                            _ao515, _ao516);
 
    nir_variable *out_uv = nir_variable_create(
       b.shader, nir_var_shader_out, glsl_vec4_type(), "var0");
@@ -599,12 +632,18 @@ build_vb_inst_vs(const nir_shader_compiler_options *opts)
    in_off->data.location = VERT_ATTRIB_GENERIC0 + 2;
    in_off->data.driver_location = 2;
 
-   nir_def *xy = nir_fadd(&b, nir_load_var(&b, in_pos),
-                          nir_load_var(&b, in_off));
+   __auto_type _ao486 = nir_load_var(&b, in_pos);
+   __auto_type _ao487 = nir_load_var(&b, in_off);
+   nir_def *xy = nir_fadd(&b, _ao486,
+                          _ao487);
    nir_def *col = nir_load_var(&b, in_col);
 
-   nir_def *pos = nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   __auto_type _ao509 = nir_channel(&b, xy, 0);
+   __auto_type _ao510 = nir_channel(&b, xy, 1);
+   __auto_type _ao511 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao512 = nir_imm_float(&b, 1.0f);
+   nir_def *pos = nir_vec4(&b, _ao509, _ao510,
+                           _ao511, _ao512);
 
    nir_variable *out_col = nir_variable_create(
       b.shader, nir_var_shader_out, glsl_vec4_type(), "var0");

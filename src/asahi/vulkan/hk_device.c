@@ -587,8 +587,10 @@ hk_g17p_page_resident(nir_builder *b, nir_def *safe_map, nir_def *has_map,
     * same reason, as lower_sparse_buffer_deref() and
     * lower_sparse_buffer_texture(); an argument buffer past 512 KB would
     * otherwise read its residency from an arbitrary bit. */
+   __auto_type _ao20 = nir_imm_int(b, 1);
+   __auto_type _ao21 = nir_iand_imm(b, nir_u2u32(b, page), 31);
    nir_def *mask =
-      nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_u2u32(b, page), 31));
+      nir_ishl(b, _ao20, _ao21);
 
    return nir_iand(b, in_range, nir_ine_imm(b, nir_iand(b, word, mask), 0));
 }
@@ -635,7 +637,9 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
 
    /* No bitmap means this is not a sparse residency buffer, so every byte of
     * it is there to be read. */
-   return nir_ior(b, nir_inot(b, has_map), nir_iand(b, first, last));
+   __auto_type _ao18 = nir_inot(b, has_map);
+   __auto_type _ao19 = nir_iand(b, first, last);
+   return nir_ior(b, _ao18, _ao19);
 }
 
 /*

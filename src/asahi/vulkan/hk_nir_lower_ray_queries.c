@@ -272,8 +272,10 @@ static void
 lower_rq_generate_intersection(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
                                struct ray_query_vars *vars)
 {
-   nir_push_if(b, nir_iand(b, nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa),
-                           nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin))));
+   __auto_type _ao59 = nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa);
+   __auto_type _ao60 = nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin));
+   nir_push_if(b, nir_iand(b, _ao59,
+                           _ao60));
    {
       copy_candidate_to_closest(b, index, vars);
       insert_terminate_on_first_hit(b, index, vars, false);
@@ -380,8 +382,11 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
             nir_iadd_imm(b, instance_node_addr,
                          offsetof(struct hk_bvh_instance_node, otw_matrix) + r * 16));
 
-      return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
-                      nir_channel(b, rows[2], column));
+      __auto_type _ao56 = nir_channel(b, rows[0], column);
+      __auto_type _ao57 = nir_channel(b, rows[1], column);
+      __auto_type _ao58 = nir_channel(b, rows[2], column);
+      return nir_vec3(b, _ao56, _ao57,
+                      _ao58);
    }
    case nir_ray_query_value_intersection_primitive_index:
       return rq_load_var(b, index, intersection->primitive_id);

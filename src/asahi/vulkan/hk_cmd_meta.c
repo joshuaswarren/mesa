@@ -699,11 +699,15 @@ build_query_copy_shader(void)
       &b, nir_test_mask(&b, flags,
                         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
    nir_if *wide_available = nir_push_if(&b, wide);
-   nir_store_global(&b, nir_b2i64(&b, available),
-                    nir_iadd_imm(&b, destination, 8), .align_mul = 8);
+   __auto_type _ao4 = nir_b2i64(&b, available);
+   __auto_type _ao5 = nir_iadd_imm(&b, destination, 8);
+   nir_store_global(&b, _ao4,
+                    _ao5, .align_mul = 8);
    nir_push_else(&b, wide_available);
-   nir_store_global(&b, nir_b2i32(&b, available),
-                    nir_iadd_imm(&b, destination, 4), .align_mul = 4);
+   __auto_type _ao6 = nir_b2i32(&b, available);
+   __auto_type _ao7 = nir_iadd_imm(&b, destination, 4);
+   nir_store_global(&b, _ao6,
+                    _ao7, .align_mul = 4);
    nir_pop_if(&b, wide_available);
    nir_pop_if(&b, write_available);
    return b.shader;
@@ -1134,13 +1138,17 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key,
       nir_def *offset_in_block_el =
          nir_umod_imm(b, nir_trim_vector(b, dst_offset_el, 2), TILE_WIDTH);
 
+      __auto_type _ao10 = nir_isub(b, dst_coord, offset_in_block_el);
+      __auto_type _ao11 = nir_channel(b, dst_coord, 2);
       dst_coord =
-         nir_vector_insert_imm(b, nir_isub(b, dst_coord, offset_in_block_el),
-                               nir_channel(b, dst_coord, 2), 2);
+         nir_vector_insert_imm(b, _ao10,
+                               _ao11, 2);
 
+      __auto_type _ao12 = nir_isub(b, src_coord, offset_in_block_el);
+      __auto_type _ao13 = nir_channel(b, src_coord, 2);
       src_coord =
-         nir_vector_insert_imm(b, nir_isub(b, src_coord, offset_in_block_el),
-                               nir_channel(b, src_coord, 2), 2);
+         nir_vector_insert_imm(b, _ao12,
+                               _ao13, 2);
 
       in_bounds = nir_uge(b, coord_2d_el, offset_in_block_el);
       in_bounds = nir_iand(
@@ -1188,8 +1196,10 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key,
             load_store_formatted(b, get_push(b, buffer), dst_coord, value1,
                                  key->dst_format, native_formatted_memory);
          } else if (!key->block_based) {
-            nir_image_deref_store(b, image_deref, nir_pad_vec4(b, dst_coord),
-                                  ms_index, value1, nir_imm_int(b, 0),
+            __auto_type _ao16 = nir_pad_vec4(b, dst_coord);
+            __auto_type _ao17 = nir_imm_int(b, 0);
+            nir_image_deref_store(b, image_deref, _ao16,
+                                  ms_index, value1, _ao17,
                                   .image_dim = dim_dst,
                                   .image_array = !dst_is_buf,
                                   /* G18G derives the imgwci format from the
@@ -1201,9 +1211,11 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key,
       nir_push_else(b, NULL);
       if (key->block_based) {
          /* Copy back the existing destination content */
+         __auto_type _ao14 = nir_pad_vec4(b, dst_coord);
+         __auto_type _ao15 = nir_imm_int(b, 0);
          value2 = nir_image_deref_load(b, 4, 32, image_deref,
-                                       nir_pad_vec4(b, dst_coord), ms_index,
-                                       nir_imm_int(b, 0), .image_dim = dim_dst,
+                                       _ao14, ms_index,
+                                       _ao15, .image_dim = dim_dst,
                                        .image_array = !dst_is_buf);
       }
       nir_pop_if(b, NULL);
@@ -2772,12 +2784,16 @@ static nir_def *
 hk_block_copy_index(nir_builder *b, nir_def *x, nir_def *y, nir_def *stride,
                     int tile_log2_w, int tile_log2_h)
 {
+   __auto_type _ao0 = nir_umul_2x32_64(b, y, stride);
+   __auto_type _ao1 = nir_u2u64(b, x);
    if (tile_log2_w < 0)
-      return nir_iadd(b, nir_umul_2x32_64(b, y, stride), nir_u2u64(b, x));
+      return nir_iadd(b, _ao0, _ao1);
 
+   __auto_type _ao2 = nir_imul(b, nir_ushr_imm(b, y, tile_log2_h), stride);
+   __auto_type _ao3 = nir_ushr_imm(b, x, tile_log2_w);
    nir_def *tile =
-      nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, tile_log2_h), stride),
-               nir_ushr_imm(b, x, tile_log2_w));
+      nir_iadd(b, _ao2,
+               _ao3);
    nir_def *index = nir_ishl_imm(b, tile, tile_log2_w + tile_log2_h);
    for (unsigned bit = 0; bit < tile_log2_w; bit++)
       index =
@@ -2800,8 +2816,10 @@ hk_build_block_copy(const struct hk_block_copy_key *key)
    nir_def *id = nir_load_global_invocation_id(&b, 32);
    nir_def *x = nir_channel(&b, id, 0);
    nir_def *y = nir_channel(&b, id, 1);
-   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, block_push(&b, width)),
-                            nir_ult(&b, y, block_push(&b, height))));
+   __auto_type _ao8 = nir_ult(&b, x, block_push(&b, width));
+   __auto_type _ao9 = nir_ult(&b, y, block_push(&b, height));
+   nir_push_if(&b, nir_iand(&b, _ao8,
+                            _ao9));
 
    nir_def *src_el = hk_block_copy_index(
       &b, nir_iadd(&b, x, block_push(&b, src_x)),

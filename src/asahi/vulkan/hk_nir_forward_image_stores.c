@@ -207,7 +207,9 @@ in_bounds(nir_builder *b, const struct tracked_image *t,
    if (t->dim == GLSL_SAMPLER_DIM_CUBE) {
       nir_def *z = t->array ? nir_imul_imm(b, nir_channel(b, size, 2), 6)
                             : nir_imm_int(b, 6);
-      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1), z);
+      __auto_type _ao22 = nir_channel(b, size, 0);
+      __auto_type _ao23 = nir_channel(b, size, 1);
+      size = nir_vec3(b, _ao22, _ao23, z);
    }
 
    nir_def *result = nir_ball(b, nir_ult(b, coord, size));
@@ -263,9 +265,11 @@ forward_load(nir_builder *b, const struct tracked_image *t,
    b->cursor = nir_after_instr(&intr->instr);
 
    nir_def *coord = nir_trim_vector(b, intr->src[1].ssa, coordinate_count(t));
+   __auto_type _ao24 = nir_load_var(b, t->valid);
+   __auto_type _ao25 = nir_ball(b, nir_ieq(b, coord, nir_load_var(b, t->coord)));
    nir_def *match = nir_iand(
-      b, nir_load_var(b, t->valid),
-      nir_ball(b, nir_ieq(b, coord, nir_load_var(b, t->coord))));
+      b, _ao24,
+      _ao25);
    if (t->indexed)
       match = nir_iand(b, match, nir_ieq(b, index, nir_load_var(b, t->index)));
    if (t->dim == GLSL_SAMPLER_DIM_MS) {

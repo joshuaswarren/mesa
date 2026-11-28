@@ -909,9 +909,11 @@ d12_custom_border_apply_heap_swizzle(nir_builder *b, nir_tex_instr *tex,
    nir_def *slot =
       nir_udiv_imm(b, nir_u2u64(b, handle->src[0].ssa),
                    texture_stride_B);
+   __auto_type _ao248 = nir_load_descriptor_heap_agx(b);
+   __auto_type _ao249 = nir_imul_imm(b, slot, D12_HEAP_DESC_SIZE);
    nir_def *descriptor = nir_iadd(
-      b, nir_load_descriptor_heap_agx(b),
-      nir_imul_imm(b, slot, D12_HEAP_DESC_SIZE));
+      b, _ao248,
+      _ao249);
    nir_def *mapping = nir_load_global_constant(
       b, 1, 32,
       nir_iadd_imm(b, descriptor, D12_DESC_TEXTURE_METADATA0_OFFSET),
@@ -930,8 +932,10 @@ d12_custom_border_apply_heap_swizzle(nir_builder *b, nir_tex_instr *tex,
          nir_iand_imm(b, nir_ushr_imm(b, mapping, c * 3), 0x7);
       nir_def *value = nir_channel(b, border, 0);
       for (unsigned source = 1; source < 4; source++) {
-         value = nir_bcsel(b, nir_ieq_imm(b, select, source),
-                           nir_channel(b, border, source), value);
+         __auto_type _ao256 = nir_ieq_imm(b, select, source);
+         __auto_type _ao257 = nir_channel(b, border, source);
+         value = nir_bcsel(b, _ao256,
+                           _ao257, value);
       }
       value = nir_bcsel(b, nir_ieq_imm(b, select, 4), zero, value);
       result[c] = nir_bcsel(b, nir_ieq_imm(b, select, 5), one, value);
@@ -1060,8 +1064,10 @@ d12_lower_custom_point_border(nir_builder *b, nir_tex_instr *tex,
    };
    for (unsigned i = 0; i < spatial; i++) {
       nir_def *c = nir_channel(b, coord, i);
-      nir_def *axis_oob = nir_ior(b, nir_flt_imm(b, c, 0.0f),
-                                 nir_fge_imm(b, c, 1.0f));
+      __auto_type _ao242 = nir_flt_imm(b, c, 0.0f);
+      __auto_type _ao243 = nir_fge_imm(b, c, 1.0f);
+      nir_def *axis_oob = nir_ior(b, _ao242,
+                                 _ao243);
       nir_def *axis_border =
          nir_ine_imm(b, nir_iand_imm(b, flags, axis_flags[i]), 0);
       oob = nir_ior(b, oob, nir_iand(b, axis_border, axis_oob));
@@ -1156,11 +1162,14 @@ d12_lower_sampler_lod_bias(nir_builder *b, nir_tex_instr *tex, void *data)
          nir_def *point = nir_ine_imm(
             b, nir_iand_imm(b, flags, D12_SAMPLER_MIP_POINT), 0);
          nir_def *tie = nir_feq_imm(b, nir_ffract(b, combined), 0.5f);
+         __auto_type _ao282 = nir_iand(b, point, tie);
+         __auto_type _ao283 = nir_imm_float(b, 0.0625f);
+         __auto_type _ao284 = nir_imm_float(b, 0.0f);
          combined = nir_fadd(
             b, combined,
-            nir_bcsel(b, nir_iand(b, point, tie),
-                      nir_imm_float(b, 0.0625f),
-                      nir_imm_float(b, 0.0f)));
+            nir_bcsel(b, _ao282,
+                      _ao283,
+                      _ao284));
 
          /* ResourceMinLODClamp applies after the shader and sampler biases.
           * Consume the temporary NIR source here because AGX txl has no
@@ -1336,16 +1345,24 @@ d12_lower_sampler_reduction(nir_builder *b, nir_tex_instr *tex, void *data)
 
       for (unsigned c = 0; c < components; c++) {
          nir_def *texels = d12_reduction_gather(b, tex, c);
-         nir_def *lo = nir_fmin(b, nir_channel(b, texels, 0),
-                                nir_channel(b, texels, 1));
-         nir_def *hi = nir_fmin(b, nir_channel(b, texels, 2),
-                                nir_channel(b, texels, 3));
+         __auto_type _ao244 = nir_channel(b, texels, 0);
+         __auto_type _ao245 = nir_channel(b, texels, 1);
+         nir_def *lo = nir_fmin(b, _ao244,
+                                _ao245);
+         __auto_type _ao246 = nir_channel(b, texels, 2);
+         __auto_type _ao247 = nir_channel(b, texels, 3);
+         nir_def *hi = nir_fmin(b, _ao246,
+                                _ao247);
          nir_def *minimum = nir_fmin(b, lo, hi);
 
-         nir_def *lo_max = nir_fmax(b, nir_channel(b, texels, 0),
-                                    nir_channel(b, texels, 1));
-         nir_def *hi_max = nir_fmax(b, nir_channel(b, texels, 2),
-                                    nir_channel(b, texels, 3));
+         __auto_type _ao250 = nir_channel(b, texels, 0);
+         __auto_type _ao251 = nir_channel(b, texels, 1);
+         nir_def *lo_max = nir_fmax(b, _ao250,
+                                    _ao251);
+         __auto_type _ao252 = nir_channel(b, texels, 2);
+         __auto_type _ao253 = nir_channel(b, texels, 3);
+         nir_def *hi_max = nir_fmax(b, _ao252,
+                                    _ao253);
          nir_def *maximum = nir_fmax(b, lo_max, hi_max);
 
          channels[c] = nir_bcsel(b, is_min, minimum, maximum);
@@ -2621,8 +2638,10 @@ compile_gfx_stage(struct d12_device *device, const struct d12_binding_map *map,
       /* The native compiler requires a hardware VS to export position,
        * even for this unused graphics-layout placeholder. */
       if (device->dev.chip == AGX_CHIP_G17P) {
-         nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1),
-                          nir_imm_int(&b, 0), .write_mask = 0xf,
+         __auto_type _ao291 = nir_imm_vec4(&b, 0, 0, 0, 1);
+         __auto_type _ao292 = nir_imm_int(&b, 0);
+         nir_store_output(&b, _ao291,
+                          _ao292, .write_mask = 0xf,
                           .io_semantics = {.location = VARYING_SLOT_POS});
       }
       nir = b.shader;
@@ -3552,7 +3571,9 @@ d12_nir_export_tess_patch_id(nir_shader *nir)
       .num_slots = 1,
    };
 
-   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+   __auto_type _ao289 = nir_load_primitive_id(&b);
+   __auto_type _ao290 = nir_imm_int(&b, 0);
+   nir_store_output(&b, _ao289, _ao290,
                     .write_mask = 1, .src_type = nir_type_uint32,
                     .io_semantics = sem);
    nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
@@ -3570,9 +3591,11 @@ d12_nir_lower_tess_gs_patch_id(nir_builder *b, nir_intrinsic_instr *intr,
       .location = VARYING_SLOT_PRIMITIVE_ID,
       .num_slots = 1,
    };
+   __auto_type _ao285 = nir_imm_int(b, 0);
+   __auto_type _ao286 = nir_imm_int(b, 0);
    nir_def *patch_id =
-      nir_load_per_vertex_input(b, 1, intr->def.bit_size, nir_imm_int(b, 0),
-                                nir_imm_int(b, 0), .io_semantics = sem);
+      nir_load_per_vertex_input(b, 1, intr->def.bit_size, _ao285,
+                                _ao286, .io_semantics = sem);
 
    nir_def_replace(&intr->def, patch_id);
    return true;
@@ -4155,9 +4178,13 @@ build_ms_setup(unsigned max_prims)
       &b, 1, 64, nir_iadd_imm(&b, params, D12_MESH_OFF_GROUP_DIMS),
       .align_mul = 8);
    nir_def *dims = nir_load_global(&b, 3, 32, dims_ptr, .align_mul = 4);
+   __auto_type _ao234 = nir_channel(&b, dims, 1);
+   __auto_type _ao235 = nir_channel(&b, dims, 2);
+   __auto_type _ao260 = nir_channel(&b, dims, 0);
+   __auto_type _ao261 = nir_imul(&b, _ao234, _ao235);
    nir_def *groups = nir_imul(
-      &b, nir_channel(&b, dims, 0),
-      nir_imul(&b, nir_channel(&b, dims, 1), nir_channel(&b, dims, 2)));
+      &b, _ao260,
+      _ao261);
    nir_def *capacity = nir_load_global(
       &b, 1, 32, nir_iadd_imm(&b, params, D12_MESH_OFF_CAPACITY),
       .align_mul = 8);
@@ -4167,10 +4194,14 @@ build_ms_setup(unsigned max_prims)
    nir_def *idx = nir_imul_imm(&b, groups, max_prims * 3);
 
    nir_store_global(&b, idx, draw, .write_mask = 1, .align_mul = 4);
-   nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, draw, 4),
+   __auto_type _ao262 = nir_imm_int(&b, 1);
+   __auto_type _ao263 = nir_iadd_imm(&b, draw, 4);
+   nir_store_global(&b, _ao262, _ao263,
                     .write_mask = 1, .align_mul = 4);
    for (unsigned i = 2; i < 5; i++) {
-      nir_store_global(&b, nir_imm_int(&b, 0), nir_iadd_imm(&b, draw, i * 4),
+      __auto_type _ao278 = nir_imm_int(&b, 0);
+      __auto_type _ao279 = nir_iadd_imm(&b, draw, i * 4);
+      nir_store_global(&b, _ao278, _ao279,
                        .write_mask = 1, .align_mul = 4);
    }
 
@@ -4211,18 +4242,26 @@ build_as_setup(const unsigned wg[3])
       nir_load_global(&b, 1, 64, nir_iadd_imm(&b, params, D12_MESH_OFF_AS_DIMS),
                       .align_mul = 8);
    nir_def *as_dims = nir_load_global(&b, 3, 32, as_dims_ptr, .align_mul = 4);
+   __auto_type _ao238 = nir_channel(&b, as_dims, 1);
+   __auto_type _ao239 = nir_channel(&b, as_dims, 2);
+   __auto_type _ao276 = nir_channel(&b, as_dims, 0);
+   __auto_type _ao277 = nir_imul(&b, _ao238, _ao239);
    nir_def *as_groups = nir_imul(
-      &b, nir_channel(&b, as_dims, 0),
-      nir_imul(&b, nir_channel(&b, as_dims, 1), nir_channel(&b, as_dims, 2)));
+      &b, _ao276,
+      _ao277);
    as_groups = nir_umin_imm(&b, as_groups, D12_MESH_MAX_AS_GROUPS);
 
    nir_def *tid = nir_load_local_invocation_index(&b);
    nir_def *own_addr = nir_iadd(
       &b, disp, nir_u2u64(&b, nir_imul_imm(&b, tid, 3 * sizeof(uint32_t))));
    nir_def *own_dims = nir_load_global(&b, 3, 32, own_addr, .align_mul = 4);
+   __auto_type _ao240 = nir_channel(&b, own_dims, 1);
+   __auto_type _ao241 = nir_channel(&b, own_dims, 2);
+   __auto_type _ao280 = nir_channel(&b, own_dims, 0);
+   __auto_type _ao281 = nir_imul(&b, _ao240, _ao241);
    nir_def *own_count = nir_imul(
-      &b, nir_channel(&b, own_dims, 0),
-      nir_imul(&b, nir_channel(&b, own_dims, 1), nir_channel(&b, own_dims, 2)));
+      &b, _ao280,
+      _ao281);
    own_count = nir_umin_imm(&b, own_count, D12_MESH_MAX_AMP_GROUPS);
    nir_def *active = nir_ult(&b, tid, as_groups);
    own_count = nir_bcsel(&b, active, own_count, nir_imm_int(&b, 0));
@@ -4232,34 +4271,52 @@ build_as_setup(const unsigned wg[3])
    for (unsigned i = 0; i < D12_MESH_MAX_AS_GROUPS; i++) {
       nir_def *addr = nir_iadd_imm(&b, disp, i * 3 * sizeof(uint32_t));
       nir_def *dims = nir_load_global(&b, 3, 32, addr, .align_mul = 4);
+      __auto_type _ao236 = nir_channel(&b, dims, 1);
+      __auto_type _ao237 = nir_channel(&b, dims, 2);
+      __auto_type _ao266 = nir_channel(&b, dims, 0);
+      __auto_type _ao267 = nir_imul(&b, _ao236, _ao237);
       nir_def *count = nir_imul(
-         &b, nir_channel(&b, dims, 0),
-         nir_imul(&b, nir_channel(&b, dims, 1), nir_channel(&b, dims, 2)));
+         &b, _ao266,
+         _ao267);
       count = nir_umin_imm(&b, count, D12_MESH_MAX_AMP_GROUPS);
-      count = nir_bcsel(&b, nir_ult(&b, nir_imm_int(&b, i), as_groups), count,
-                        nir_imm_int(&b, 0));
+      __auto_type _ao254 = nir_ult(&b, nir_imm_int(&b, i), as_groups);
+      __auto_type _ao255 = nir_imm_int(&b, 0);
+      count = nir_bcsel(&b, _ao254, count,
+                        _ao255);
       total = nir_iadd(&b, total, count);
+      __auto_type _ao258 = nir_ult(&b, nir_imm_int(&b, i), tid);
+      __auto_type _ao259 = nir_imm_int(&b, 0);
       prefix = nir_iadd(&b, prefix,
-                        nir_bcsel(&b, nir_ult(&b, nir_imm_int(&b, i), tid),
-                                  count, nir_imm_int(&b, 0)));
+                        nir_bcsel(&b, _ao258,
+                                  count, _ao259));
    }
    total = nir_umin_imm(&b, total, D12_MESH_MAX_TOTAL_GROUPS);
 
    nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
    nir_store_global(&b, total, mesh_dims, .write_mask = 1, .align_mul = 4);
-   nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, mesh_dims, 4),
+   __auto_type _ao272 = nir_imm_int(&b, 1);
+   __auto_type _ao273 = nir_iadd_imm(&b, mesh_dims, 4);
+   nir_store_global(&b, _ao272, _ao273,
                     .write_mask = 1, .align_mul = 4);
-   nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, mesh_dims, 8),
+   __auto_type _ao274 = nir_imm_int(&b, 1);
+   __auto_type _ao275 = nir_iadd_imm(&b, mesh_dims, 8);
+   nir_store_global(&b, _ao274, _ao275,
                     .write_mask = 1, .align_mul = 4);
    nir_store_global(&b, nir_imul_imm(&b, total, wg[0]), grid, .write_mask = 1,
                     .align_mul = 4);
-   nir_store_global(&b, nir_imm_int(&b, wg[1]), nir_iadd_imm(&b, grid, 4),
+   __auto_type _ao268 = nir_imm_int(&b, wg[1]);
+   __auto_type _ao269 = nir_iadd_imm(&b, grid, 4);
+   nir_store_global(&b, _ao268, _ao269,
                     .write_mask = 1, .align_mul = 4);
-   nir_store_global(&b, nir_imm_int(&b, wg[2]), nir_iadd_imm(&b, grid, 8),
+   __auto_type _ao270 = nir_imm_int(&b, wg[2]);
+   __auto_type _ao271 = nir_iadd_imm(&b, grid, 8);
+   nir_store_global(&b, _ao270, _ao271,
                     .write_mask = 1, .align_mul = 4);
    for (unsigned i = 0; i < 3; i++) {
-      nir_store_global(&b, nir_imm_int(&b, wg[i]),
-                       nir_iadd_imm(&b, grid, (3 + i) * 4), .write_mask = 1,
+      __auto_type _ao287 = nir_imm_int(&b, wg[i]);
+      __auto_type _ao288 = nir_iadd_imm(&b, grid, (3 + i) * 4);
+      nir_store_global(&b, _ao287,
+                       _ao288, .write_mask = 1,
                        .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
@@ -4276,10 +4333,12 @@ build_as_setup(const unsigned wg[3])
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
       nir_def *linear = nir_iadd(&b, prefix, local);
+      __auto_type _ao264 = nir_ult(&b, local, own_count);
+      __auto_type _ao265 = nir_ult_imm(&b, linear, D12_MESH_MAX_TOTAL_GROUPS);
       nir_def *emit =
          nir_iand(&b, active,
-                  nir_iand(&b, nir_ult(&b, local, own_count),
-                           nir_ult_imm(&b, linear, D12_MESH_MAX_TOTAL_GROUPS)));
+                  nir_iand(&b, _ao264,
+                           _ao265));
 
       nir_push_if(&b, emit);
       nir_def *x = nir_umod(&b, local, dx);
@@ -4455,8 +4514,10 @@ d12_build_mesh_rast(const void *ms_dxil, size_t ms_size, const void *ps_dxil,
                VARYING_SLOT_CLIP_DIST0 + out->semantic_index + row;
             unsigned components = MIN2(out->component_count, 4);
             for (unsigned c = 0; c < components; c++) {
-               nir_store_output(&b, nir_channel(&b, value, c),
-                                nir_imm_int(&b, 0), .base = out->id + row,
+               __auto_type _ao295 = nir_channel(&b, value, c);
+               __auto_type _ao296 = nir_imm_int(&b, 0);
+               nir_store_output(&b, _ao295,
+                                _ao296, .base = out->id + row,
                                 .component = c, .write_mask = 1,
                                 .src_type = nir_type_float32,
                                 .io_semantics.location = location,
@@ -4495,7 +4556,9 @@ d12_build_mesh_rast(const void *ms_dxil, size_t ms_size, const void *ps_dxil,
             culled = nir_ior(&b, culled,
                              nir_ine_imm(&b, nir_channel(&b, value, 0), 0));
          } else if (!strcasecmp(out->name, "SV_RenderTargetArrayIndex")) {
-            nir_store_output(&b, nir_channel(&b, value, 0), nir_imm_int(&b, 0),
+            __auto_type _ao293 = nir_channel(&b, value, 0);
+            __auto_type _ao294 = nir_imm_int(&b, 0);
+            nir_store_output(&b, _ao293, _ao294,
                              .base = 0, .write_mask = 1,
                              .src_type = nir_type_uint32,
                              .io_semantics.location = VARYING_SLOT_LAYER,

@@ -30,8 +30,10 @@ check_native_derivatives(void)
       nir_def *v = nir_u2f32(&b, nir_load_local_invocation_index(&b));
       nir_def *x = coarse ? nir_ddx_coarse(&b, v) : nir_ddx_fine(&b, v);
       nir_def *y = coarse ? nir_ddy_coarse(&b, v) : nir_ddy_fine(&b, v);
-      nir_store_global(&b, nir_vec2(&b, x, y),
-                       nir_load_preamble(&b, 1, 64, .base = D12_UNIFORM_ROOT),
+      __auto_type _ao529 = nir_vec2(&b, x, y);
+      __auto_type _ao530 = nir_load_preamble(&b, 1, 64, .base = D12_UNIFORM_ROOT);
+      nir_store_global(&b, _ao529,
+                       _ao530,
                        .align_mul = 4);
       assert(d12_dxil_lower_compute_quad_derivatives(b.shader));
       assert(!d12_dxil_lower_compute_quad_derivatives(b.shader));
@@ -68,8 +70,11 @@ check_stage(bool task)
       b.shader->info.mesh.max_vertices_out = 128;
       b.shader->info.mesh.max_primitives_out = 210;
       b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+      __auto_type _ao526 = nir_imm_int(&b, 128);
+      __auto_type _ao527 = nir_imm_int(&b, 210);
+      __auto_type _ao528 = nir_imm_int(&b, 0);
       nir_set_vertex_and_primitive_count(
-         &b, nir_imm_int(&b, 128), nir_imm_int(&b, 210), nir_imm_int(&b, 0));
+         &b, _ao526, _ao527, _ao528);
    }
    struct nir_to_dxil_options opts = {
       .environment = DXIL_ENVIRONMENT_VULKAN,

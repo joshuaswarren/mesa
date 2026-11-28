@@ -25,8 +25,10 @@ make_fetch(nir_builder *b, nir_def *offset)
    t->dest_type = nir_type_float32;
    t->coord_components = 2;
    t->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   __auto_type _ao531 = nir_imm_int(b, 1);
+   __auto_type _ao532 = nir_imm_int(b, 2);
    t->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
-      nir_vec2(b, nir_imm_int(b, 1), nir_imm_int(b, 2)));
+      nir_vec2(b, _ao531, _ao532));
    t->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
    nir_def_init(&t->instr, &t->def, 4, 32);
    nir_builder_instr_insert(b, &t->instr);

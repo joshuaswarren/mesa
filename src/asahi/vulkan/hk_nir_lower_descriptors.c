@@ -109,7 +109,9 @@ static nir_def *
 load_root(nir_builder *b, unsigned num_components, unsigned bit_size,
           nir_def *offset, unsigned align)
 {
-   nir_def *addr = nir_iadd(b, nir_load_root_agx(b), nir_u2u64(b, offset));
+   __auto_type _ao26 = nir_load_root_agx(b);
+   __auto_type _ao27 = nir_u2u64(b, offset);
+   nir_def *addr = nir_iadd(b, _ao26, _ao27);
 
    return load_speculatable(b, num_components, bit_size, addr, align);
 }
@@ -224,9 +226,13 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
 
       /* Convert it to nir_address_format_64bit_bounded_global */
       assert(num_components == 4 && bit_size == 32);
-      return nir_vec4(b, nir_unpack_64_2x32_split_x(b, base_addr),
-                      nir_unpack_64_2x32_split_y(b, base_addr),
-                      nir_imm_int(b, binding_size), nir_imm_int(b, 0));
+      __auto_type _ao45 = nir_unpack_64_2x32_split_x(b, base_addr);
+      __auto_type _ao46 = nir_unpack_64_2x32_split_y(b, base_addr);
+      __auto_type _ao47 = nir_imm_int(b, binding_size);
+      __auto_type _ao48 = nir_imm_int(b, 0);
+      return nir_vec4(b, _ao45,
+                      _ao46,
+                      _ao47, _ao48);
    }
 
    default: {
@@ -830,8 +836,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
                b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
                plane_offset_B + native.texture + 32 +
                   offsetof(struct hk_sampled_image_descriptor_sw, scaled_conversion), ctx);
-            as_int = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1),
-                               nir_i2f32(b, border), as_int);
+            __auto_type _ao32 = nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1);
+            __auto_type _ao33 = nir_i2f32(b, border);
+            as_int = nir_bcsel(b, _ao32,
+                               _ao33, as_int);
          }
          border = nir_bcsel(b, is_int, as_int, border);
       }
@@ -839,20 +847,31 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          /* Scaled samples rescale the zero/one border probes as well as
           * interior texels. Divide only their interpolation coefficient. */
          nir_def *normalized = nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 3);
+         __auto_type _ao36 = nir_ine_imm(b, nir_iand_imm(b, kind, 4), 0);
+         __auto_type _ao37 = nir_imm_float(b, 1.0 / 65535.0);
+         __auto_type _ao38 = nir_imm_float(b, 1.0 / 255.0);
          nir_def *reciprocal = nir_bcsel(b,
-            nir_ine_imm(b, nir_iand_imm(b, kind, 4), 0),
-            nir_imm_float(b, 1.0 / 65535.0), nir_imm_float(b, 1.0 / 255.0));
-         reciprocal = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, kind, 128), 0),
-                                  nir_imm_float(b, 1.0 / 1023.0), reciprocal);
+            _ao36,
+            _ao37, _ao38);
+         __auto_type _ao34 = nir_ine_imm(b, nir_iand_imm(b, kind, 128), 0);
+         __auto_type _ao35 = nir_imm_float(b, 1.0 / 1023.0);
+         reciprocal = nir_bcsel(b, _ao34,
+                                  _ao35, reciprocal);
          nir_def *channels[4];
          for (unsigned c = 0; c < 4; ++c) {
             nir_def *scaled = nir_iand(b, normalized,
                nir_ine_imm(b, nir_iand_imm(b, kind, BITFIELD_BIT(3 + c)), 0));
-            channels[c] = nir_fmul(b, nir_channel(b, border, c),
-               nir_bcsel(b, scaled,
-                  nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, kind, BITFIELD_BIT(8 + c)), 0),
-                                nir_imm_float(b, 1.0 / 3.0), reciprocal),
-                  nir_imm_float(b, 1)));
+            __auto_type _ao39 = nir_ine_imm(b, nir_iand_imm(b, kind, BITFIELD_BIT(8 + c)), 0);
+            __auto_type _ao40 = nir_imm_float(b, 1.0 / 3.0);
+            __auto_type _ao52 = nir_bcsel(b, _ao39,
+                                _ao40, reciprocal);
+            __auto_type _ao53 = nir_imm_float(b, 1);
+            __auto_type _ao54 = nir_channel(b, border, c);
+            __auto_type _ao55 = nir_bcsel(b, scaled,
+                  _ao52,
+                  _ao53);
+            channels[c] = nir_fmul(b, _ao54,
+               _ao55);
          }
          border = nir_vec(b, channels, 4);
       }
@@ -990,9 +1009,12 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
    const uint32_t binding_size = binding_layout->array_size * binding_stride;
    nir_def *offset_in_binding = nir_amul_imm(b, index, binding_stride);
 
-   nir_def *addr = nir_vec4(b, nir_unpack_64_2x32_split_x(b, binding_addr),
-                            nir_unpack_64_2x32_split_y(b, binding_addr),
-                            nir_imm_int(b, binding_size), offset_in_binding);
+   __auto_type _ao49 = nir_unpack_64_2x32_split_x(b, binding_addr);
+   __auto_type _ao50 = nir_unpack_64_2x32_split_y(b, binding_addr);
+   __auto_type _ao51 = nir_imm_int(b, binding_size);
+   nir_def *addr = nir_vec4(b, _ao49,
+                            _ao50,
+                            _ao51, offset_in_binding);
 
    nir_def_rewrite_uses(&intrin->def, addr);
 
@@ -1187,13 +1209,17 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
        * mask back, so a buffer past the first bitmap word (512 KB) reads its
        * residency from the raw page number.  See the same note in
        * agx_nir_lower_texture.c's lower_sparse_buffer_texture(). */
+      __auto_type _ao28 = nir_imm_int(b, 1);
+      __auto_type _ao29 = nir_iand_imm(b, nir_u2u32(b, page), 31);
       nir_def *resident_bit = nir_iand(
          b, resident_word,
-         nir_ishl(b, nir_imm_int(b, 1),
-                  nir_iand_imm(b, nir_u2u32(b, page), 31)));
+         nir_ishl(b, _ao28,
+                  _ao29));
+      __auto_type _ao30 = nir_inot(b, has_map);
+      __auto_type _ao31 = nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0));
       resident = nir_ior(
-         b, nir_inot(b, has_map),
-         nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0)));
+         b, _ao30,
+         _ao31);
 
       if (!is_buffer_deref_atomic(intr->intrinsic)) {
          nir_def *zero_base = nir_ior_imm(b, base, ctx->sparse_ro_offset);
@@ -1201,10 +1227,14 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       }
    }
 
+   __auto_type _ao41 = nir_unpack_64_2x32_split_x(b, base);
+   __auto_type _ao42 = nir_unpack_64_2x32_split_y(b, base);
+   __auto_type _ao43 = nir_channel(b, addr, 2);
+   __auto_type _ao44 = nir_imm_int(b, 0);
    nir_def *lowered_addr =
-      nir_vec4(b, nir_unpack_64_2x32_split_x(b, base),
-               nir_unpack_64_2x32_split_y(b, base), nir_channel(b, addr, 2),
-               nir_imm_int(b, 0));
+      nir_vec4(b, _ao41,
+               _ao42, _ao43,
+               _ao44);
    nir_deref_instr *lowered = nir_build_deref_cast_with_alignment(
       b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
       root->cast.align_mul, root->cast.align_offset);

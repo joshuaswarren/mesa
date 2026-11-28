@@ -92,9 +92,12 @@ build_big_ps(const nir_shader_compiler_options *opts)
       b.shader, nir_var_shader_out, glsl_vec4_type(), "SV_Target");
    out->data.location = FRAG_RESULT_DATA0;
    out->data.driver_location = 0;
+   __auto_type _ao523 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao524 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao525 = nir_imm_float(&b, 1.0f);
    nir_store_var(&b, out,
-                 nir_vec4(&b, v, nir_imm_float(&b, 0.0f),
-                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 nir_vec4(&b, v, _ao523,
+                          _ao524, _ao525),
                  0xf);
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);

@@ -540,11 +540,15 @@ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
       nir_local_variable_create(b->impl, glsl_bool_type(), "commit");
    nir_store_var(b, commit, nir_imm_false(b), 0x1);
 
+   __auto_type _ao152 = nir_fge(b, t, nir_load_var(b, state->tmin));
+   __auto_type _ao153 = nir_fge(b, nir_load_var(b, state->tmax), t);
    nir_def *in_range =
-      nir_iand(b, nir_fge(b, t, nir_load_var(b, state->tmin)),
-               nir_fge(b, nir_load_var(b, state->tmax), t));
-   nir_def *terminated = nir_iand(b, nir_load_var(b, state->terminate),
-                                  nir_load_var(b, state->accept));
+      nir_iand(b, _ao152,
+               _ao153);
+   __auto_type _ao150 = nir_load_var(b, state->terminate);
+   __auto_type _ao151 = nir_load_var(b, state->accept);
+   nir_def *terminated = nir_iand(b, _ao150,
+                                  _ao151);
    nir_push_if(b, nir_iand(b, in_range, nir_inot(b, terminated)));
    {
       nir_store_var(b, state->accept, nir_imm_true(b), 0x1);
@@ -596,12 +600,16 @@ hk_hit_sbt_index(nir_builder *b, struct hk_rt_shader_state *state,
 {
    nir_def *geometry_id = nir_iand_imm(b, geometry_id_and_flags, 0xfffffff);
 
+   __auto_type _ao157 = nir_load_var(b, state->sbt_offset);
+   __auto_type _ao158 = nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags),
+                            0xffffff);
+   __auto_type _ao159 = nir_iadd(b, _ao157,
+               _ao158);
+   __auto_type _ao160 = nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id);
    return nir_iadd(
       b,
-      nir_iadd(b, nir_load_var(b, state->sbt_offset),
-               nir_iand_imm(b, nir_load_var(b, state->traversal.sbt_offset_and_flags),
-                            0xffffff)),
-      nir_imul(b, nir_load_var(b, state->sbt_stride), geometry_id));
+      _ao159,
+      _ao160);
 }
 
 static void
@@ -721,9 +729,11 @@ hk_handle_triangle_intersection(nir_builder *b,
    nir_store_var(b, state->primitive_id, intersection->base.primitive_id, 0x1);
    nir_store_var(b, state->geometry_id_and_flags,
                  intersection->base.geometry_id_and_flags, 0x1);
+   __auto_type _ao148 = nir_imm_int(b, 0xFE);
+   __auto_type _ao149 = nir_imm_int(b, 0xFF);
    nir_store_var(b, state->hit_kind,
-                 nir_bcsel(b, intersection->frontface, nir_imm_int(b, 0xFE),
-                           nir_imm_int(b, 0xFF)),
+                 nir_bcsel(b, intersection->frontface, _ao148,
+                           _ao149),
                  0x1);
 
    nir_def *prev_primitive_addr = NULL;
@@ -1048,8 +1058,11 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
             nir_iadd_imm(b, instance_node_addr,
                          offsetof(struct hk_bvh_instance_node, otw_matrix) +
                             r * 16));
-      def = nir_vec3(b, nir_channel(b, rows[0], c), nir_channel(b, rows[1], c),
-                     nir_channel(b, rows[2], c));
+      __auto_type _ao154 = nir_channel(b, rows[0], c);
+      __auto_type _ao155 = nir_channel(b, rows[1], c);
+      __auto_type _ao156 = nir_channel(b, rows[2], c);
+      def = nir_vec3(b, _ao154, _ao155,
+                     _ao156);
       break;
    }
    case nir_intrinsic_load_ray_object_origin: {
@@ -1525,14 +1538,20 @@ hk_compile_ray_tracing_pipeline(
     * application never asked for.  Retire them before anything else. */
    nir_def *launch_id = nir_load_ray_launch_id(b);
    nir_def *launch_size = nir_load_ray_launch_size(b);
-   nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
-                          nir_channel(b, launch_size, 0));
+   __auto_type _ao146 = nir_channel(b, launch_id, 0);
+   __auto_type _ao147 = nir_channel(b, launch_size, 0);
+   nir_def *oob = nir_ige(b, _ao146,
+                          _ao147);
+   __auto_type _ao142 = nir_channel(b, launch_id, 1);
+   __auto_type _ao143 = nir_channel(b, launch_size, 1);
    oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 1),
-                         nir_channel(b, launch_size, 1)));
+                 nir_ige(b, _ao142,
+                         _ao143));
+   __auto_type _ao144 = nir_channel(b, launch_id, 2);
+   __auto_type _ao145 = nir_channel(b, launch_size, 2);
    oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 2),
-                         nir_channel(b, launch_size, 2)));
+                 nir_ige(b, _ao144,
+                         _ao145));
 
    nir_push_if(b, oob);
    nir_jump(b, nir_jump_return);

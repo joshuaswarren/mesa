@@ -1171,7 +1171,9 @@ static nir_def *
 dxil_sparse_feedback_status(nir_builder *b, nir_def *code)
 {
    nir_def *resident = nir_is_sparse_texels_resident(b, 1, code);
-   return nir_bcsel(b, resident, nir_imm_int(b, ~0u), nir_imm_int(b, 0));
+   __auto_type _ao394 = nir_imm_int(b, ~0u);
+   __auto_type _ao395 = nir_imm_int(b, 0);
+   return nir_bcsel(b, resident, _ao394, _ao395);
 }
 
 /*
@@ -1467,8 +1469,10 @@ typed_buffer_handle(struct trans_ctx *ctx, const struct handle_ref *h,
                          .align_mul = 8);
       window_stride = nir_ushr_imm(b, nir_channel(b, info, 1), 16);
    }
-   index = nir_iadd(b, nir_u2u32(b, index),
-                    nir_imul(b, typed_buffer_window(b, coord), window_stride));
+   __auto_type _ao428 = nir_u2u32(b, index);
+   __auto_type _ao429 = nir_imul(b, typed_buffer_window(b, coord), window_stride);
+   index = nir_iadd(b, _ao428,
+                    _ao429);
    const unsigned stride = writable ? ctx->native_layout.pbe_stride_B
                                     : ctx->native_layout.texture_stride_B;
    nir_def *offset = nir_imul_imm(b, index, stride);
@@ -1507,7 +1511,9 @@ native_sampler_index(struct trans_ctx *ctx, const struct handle_ref *h)
       b, 1, 64,
       nir_iadd_imm(b, sampler_table, h->base_slot * sizeof(uint64_t)),
       .align_mul = 8);
-   return nir_iadd(b, nir_u2u32(b, base), nir_u2u32(b, h->slot));
+   __auto_type _ao390 = nir_u2u32(b, base);
+   __auto_type _ao391 = nir_u2u32(b, h->slot);
+   return nir_iadd(b, _ao390, _ao391);
 }
 
 static nir_def *
@@ -1515,9 +1521,11 @@ native_sampler_handle(struct trans_ctx *ctx, const struct handle_ref *h)
 {
    nir_builder *b = ctx->b;
    nir_def *index = native_sampler_index(ctx, h);
+   __auto_type _ao453 = nir_imul_imm(b, index, D12_SAMPLER_DESC_SIZE);
+   __auto_type _ao454 = nir_u2u16(b, nir_iadd_imm(b, index, 28));
    return nir_bindless_sampler_agx(
-      b, nir_imul_imm(b, index, D12_SAMPLER_DESC_SIZE),
-      nir_u2u16(b, nir_iadd_imm(b, index, 28)),
+      b, _ao453,
+      _ao454,
       .desc_set = D12_UNIFORM_HEAP_SAMPLERS);
 }
 
@@ -1574,9 +1582,11 @@ resource_address(struct trans_ctx *ctx, const struct handle_ref *h,
                          "stride");
          return nir_imm_int64(b, 0);
       }
+      __auto_type _ao420 = nir_imul_imm(b, nir_u2u64(b, coord0), stride);
+      __auto_type _ao421 = nir_u2u64(b, coord1);
       offset = nir_iadd(
-         b, nir_imul_imm(b, nir_u2u64(b, coord0), stride),
-         nir_u2u64(b, coord1));
+         b, _ao420,
+         _ao421);
    } else {
       offset = nir_u2u64(b, coord0);
    }
@@ -1644,8 +1654,10 @@ resource_view_size_bytes(struct trans_ctx *ctx, const struct handle_ref *h)
    resource_view_info(ctx, h, &count_or_bytes, &stride_B);
    nir_def *count64 = nir_u2u64(b, count_or_bytes);
 
-   return nir_bcsel(b, nir_ine_imm(b, stride_B, 0),
-                    nir_imul(b, count64, nir_u2u64(b, stride_B)), count64);
+   __auto_type _ao438 = nir_ine_imm(b, stride_B, 0);
+   __auto_type _ao439 = nir_imul(b, count64, nir_u2u64(b, stride_B));
+   return nir_bcsel(b, _ao438,
+                    _ao439, count64);
 }
 
 static nir_def *
@@ -1695,7 +1707,9 @@ resource_base_address_read(struct trans_ctx *ctx, nir_def *base,
 {
    nir_builder *b = ctx->b;
    nir_def *ro_offset = root_plane(ctx, D12_ROOT_PLANE_SPARSE_RO_OFFSET);
-   return nir_bcsel(b, nir_ine_imm(b, map, 0), nir_ior(b, base, ro_offset),
+   __auto_type _ao416 = nir_ine_imm(b, map, 0);
+   __auto_type _ao417 = nir_ior(b, base, ro_offset);
+   return nir_bcsel(b, _ao416, _ao417,
                     base);
 }
 
@@ -1728,16 +1742,20 @@ buffer_atomic_address(struct trans_ctx *ctx, const struct handle_ref *h,
    if (h->kind == D12_RES_KIND_TYPED_BUFFER) {
       nir_def *stride =
          nir_umax_imm(b, resource_view_stride_bytes(ctx, h), 1);
-      offset = nir_imul(b, nir_u2u64(b, coord0), nir_u2u64(b, stride));
+      __auto_type _ao392 = nir_u2u64(b, coord0);
+      __auto_type _ao393 = nir_u2u64(b, stride);
+      offset = nir_imul(b, _ao392, _ao393);
    } else if (h->kind == D12_RES_KIND_STRUCTURED_BUFFER) {
       if (!h->stride) {
          trans_fail(ctx, "structured buffer atomic has zero stride");
          *out_accessible = nir_imm_false(b);
          return root_plane(ctx, D12_ROOT_PLANE_DISCARD);
       }
+      __auto_type _ao422 = nir_imul_imm(b, nir_u2u64(b, coord0), h->stride);
+      __auto_type _ao423 = nir_u2u64(b, coord1);
       offset = nir_iadd(
-         b, nir_imul_imm(b, nir_u2u64(b, coord0), h->stride),
-         nir_u2u64(b, coord1));
+         b, _ao422,
+         _ao423);
       element_valid =
          nir_ult(b, coord0, resource_view_count_or_bytes(ctx, h));
    } else {
@@ -1983,14 +2001,19 @@ flush_outputs(struct trans_ctx *ctx)
        * plain store.
        */
       if (b->shader->info.stage == MESA_SHADER_TESS_CTRL) {
+         __auto_type _ao465 = nir_vec(b, comps, num_comps);
+         __auto_type _ao466 = nir_load_invocation_id(b);
+         __auto_type _ao467 = nir_imm_int(b, 0);
          nir_store_per_vertex_output(
-            b, nir_vec(b, comps, num_comps), nir_load_invocation_id(b),
-            nir_imm_int(b, 0), .base = slot->base,
+            b, _ao465, _ao466,
+            _ao467, .base = slot->base,
             .write_mask = slot->write_mask, .src_type = nir_type_float32,
             .io_semantics.location = slot->location,
             .io_semantics.num_slots = 1);
       } else {
-         nir_store_output(b, nir_vec(b, comps, num_comps), nir_imm_int(b, 0),
+         __auto_type _ao470 = nir_vec(b, comps, num_comps);
+         __auto_type _ao471 = nir_imm_int(b, 0);
+         nir_store_output(b, _ao470, _ao471,
                           .base = slot->base,
                           .write_mask = slot->write_mask,
                           .src_type = nir_type_float32,
@@ -2190,10 +2213,14 @@ d12_mesh_group_index(nir_builder *b, nir_def *params)
    nir_def *dim_x = nir_channel(b, dims, 0);
    nir_def *dim_y = nir_channel(b, dims, 1);
 
-   nir_def *index = nir_iadd(b, nir_channel(b, gid, 0),
-                             nir_imul(b, nir_channel(b, gid, 1), dim_x));
+   __auto_type _ao426 = nir_channel(b, gid, 0);
+   __auto_type _ao427 = nir_imul(b, nir_channel(b, gid, 1), dim_x);
+   nir_def *index = nir_iadd(b, _ao426,
+                             _ao427);
+   __auto_type _ao396 = nir_channel(b, gid, 2);
+   __auto_type _ao397 = nir_imul(b, dim_x, dim_y);
    index = nir_iadd(
-      b, index, nir_imul(b, nir_channel(b, gid, 2), nir_imul(b, dim_x, dim_y)));
+      b, index, nir_imul(b, _ao396, _ao397));
    return index;
 }
 
@@ -2216,11 +2243,19 @@ d12_dxil_bound_mesh_workgroups(nir_shader *nir, bool task)
          .align_mul = 8);
       nir_def *dims = nir_load_global(&b, 3, 32, ptr, .align_mul = 4);
       nir_def *id = nir_load_workgroup_id(&b);
-      group = nir_iadd(&b, nir_channel(&b, id, 0),
-                       nir_imul(&b, nir_channel(&b, dims, 0),
-                                nir_iadd(&b, nir_channel(&b, id, 1),
-                                         nir_imul(&b, nir_channel(&b, dims, 1),
-                                                  nir_channel(&b, id, 2)))));
+      __auto_type _ao432 = nir_channel(&b, dims, 1);
+      __auto_type _ao433 = nir_channel(&b, id, 2);
+      __auto_type _ao457 = nir_channel(&b, id, 1);
+      __auto_type _ao458 = nir_imul(&b, _ao432,
+                                                  _ao433);
+      __auto_type _ao461 = nir_channel(&b, dims, 0);
+      __auto_type _ao462 = nir_iadd(&b, _ao457,
+                                         _ao458);
+      __auto_type _ao468 = nir_channel(&b, id, 0);
+      __auto_type _ao469 = nir_imul(&b, _ao461,
+                                _ao462);
+      group = nir_iadd(&b, _ao468,
+                       _ao469);
       capacity = nir_imm_int(&b, D12_MESH_MAX_AS_GROUPS);
    } else {
       group = d12_mesh_group_index(&b, params);
@@ -2942,8 +2977,10 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          nir_def *wg =
             nir_imm_ivec3(b, ctx->mod->num_threads[0], ctx->mod->num_threads[1],
                           ctx->mod->num_threads[2]);
-         vec = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), wg),
-                        nir_load_local_invocation_id(b));
+         __auto_type _ao430 = nir_imul(b, nir_load_workgroup_id(b), wg);
+         __auto_type _ao431 = nir_load_local_invocation_id(b);
+         vec = nir_iadd(b, _ao430,
+                        _ao431);
       } else {
          vec = opcode == D12_DXOP_THREAD_ID
                   ? nir_load_global_invocation_id(b, 32)
@@ -3018,9 +3055,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
       nir_def *counts = nir_load_global(
          b, 1, 64, nir_iadd_imm(b, params, D12_NODE_OFF_COUNTS),
          .align_mul = 8);
+      __auto_type _ao442 = nir_iadd_imm(b, counts, 4);
+      __auto_type _ao443 = nir_u2u32(b, get_def(ctx, p[1]));
       nir_def *base = nir_global_atomic(
-         b, 32, nir_iadd_imm(b, counts, 4),
-         nir_u2u32(b, get_def(ctx, p[1])), .atomic_op = nir_atomic_op_iadd);
+         b, 32, _ao442,
+         _ao443, .atomic_op = nir_atomic_op_iadd);
       def_result(ctx, inst, base);
       return true;
    }
@@ -3074,8 +3113,10 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
       nir_def *counts = nir_load_global(
          b, 1, 64, nir_iadd_imm(b, params, D12_NODE_OFF_COUNTS),
          .align_mul = 8);
-      nir_global_atomic(b, 32, nir_iadd_imm(b, counts, 4),
-                        nir_u2u32(b, get_def(ctx, p[1])),
+      __auto_type _ao449 = nir_iadd_imm(b, counts, 4);
+      __auto_type _ao450 = nir_u2u32(b, get_def(ctx, p[1]));
+      nir_global_atomic(b, 32, _ao449,
+                        _ao450,
                         .atomic_op = nir_atomic_op_iadd);
       return true;
    }
@@ -3137,8 +3178,10 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          counts = nir_iadd(b, counts, nir_u2u64(b, nir_imul_imm(b, group, 8)));
          nir_store_global(b, nir_u2u32(b, get_def(ctx, p[0])), counts,
                           .write_mask = 1, .align_mul = 8);
-         nir_store_global(b, nir_u2u32(b, get_def(ctx, p[1])),
-                          nir_iadd_imm(b, counts, 4), .write_mask = 1,
+         __auto_type _ao447 = nir_u2u32(b, get_def(ctx, p[1]));
+         __auto_type _ao448 = nir_iadd_imm(b, counts, 4);
+         nir_store_global(b, _ao447,
+                          _ao448, .write_mask = 1,
                           .align_mul = 4);
          return true;
       }
@@ -3158,9 +3201,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
             nir_iadd(b, primitive_base, nir_u2u32(b, get_def(ctx, p[0])));
          nir_def *off = nir_imul_imm(b, primitive, 12);
          for (unsigned i = 0; i < 3; i++) {
+            __auto_type _ao459 = nir_iadd(b, group_base, nir_u2u32(b, get_def(ctx, p[1 + i])));
+            __auto_type _ao460 = nir_iadd(b, base, nir_u2u64(b, nir_iadd_imm(b, off, i * 4)));
             nir_store_global(
-               b, nir_iadd(b, group_base, nir_u2u32(b, get_def(ctx, p[1 + i]))),
-               nir_iadd(b, base, nir_u2u64(b, nir_iadd_imm(b, off, i * 4))),
+               b, _ao459,
+               _ao460,
                .write_mask = 1, .align_mul = 4);
          }
          return true;
@@ -3217,13 +3262,15 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
 
          /* index * (slots * 16) + (slot * 16) + col * 4 */
          nir_def *group = d12_mesh_group_index(b, params);
-         nir_def *idx =
-            nir_iadd(b,
-                     nir_imul_imm(b, group,
+         __auto_type _ao463 = nir_imul_imm(b, group,
                                   MAX2(prim ? ctx->mod->mesh_max_primitives
                                             : ctx->mod->mesh_max_vertices,
-                                       1)),
-                     nir_u2u32(b, get_def(ctx, p[4])));
+                                       1));
+         __auto_type _ao464 = nir_u2u32(b, get_def(ctx, p[4]));
+         nir_def *idx =
+            nir_iadd(b,
+                     _ao463,
+                     _ao464);
          nir_def *off = nir_imul_imm(
             b, idx,
             d12_mesh_signature_slots(
@@ -3255,21 +3302,31 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          nir_def *as_dims =
             nir_load_global(b, 3, 32, as_dims_ptr, .align_mul = 4);
          nir_def *gid = nir_load_workgroup_id(b);
+         __auto_type _ao398 = nir_channel(b, gid, 1);
+         __auto_type _ao399 = nir_channel(b, as_dims, 0);
+         __auto_type _ao440 = nir_channel(b, gid, 0);
+         __auto_type _ao441 = nir_imul(b, _ao398, _ao399);
          nir_def *as_group = nir_iadd(
-            b, nir_channel(b, gid, 0),
-            nir_imul(b, nir_channel(b, gid, 1), nir_channel(b, as_dims, 0)));
+            b, _ao440,
+            _ao441);
+         __auto_type _ao436 = nir_channel(b, as_dims, 0);
+         __auto_type _ao437 = nir_channel(b, as_dims, 1);
+         __auto_type _ao455 = nir_channel(b, gid, 2);
+         __auto_type _ao456 = nir_imul(b, _ao436,
+                                               _ao437);
          as_group = nir_iadd(b, as_group,
-                             nir_imul(b, nir_channel(b, gid, 2),
-                                      nir_imul(b, nir_channel(b, as_dims, 0),
-                                               nir_channel(b, as_dims, 1))));
+                             nir_imul(b, _ao455,
+                                      _ao456));
 
          nir_def *d = MESH_PTR(D12_MESH_OFF_DISPATCH);
          d = nir_iadd(
             b, d,
             nir_u2u64(b, nir_imul_imm(b, as_group, 3 * sizeof(uint32_t))));
          for (unsigned i = 0; i < 3; i++) {
-            nir_store_global(b, nir_u2u32(b, get_def(ctx, p[i])),
-                             nir_iadd_imm(b, d, i * 4), .write_mask = 1,
+            __auto_type _ao451 = nir_u2u32(b, get_def(ctx, p[i]));
+            __auto_type _ao452 = nir_iadd_imm(b, d, i * 4);
+            nir_store_global(b, _ao451,
+                             _ao452, .write_mask = 1,
                              .align_mul = 4);
          }
 
@@ -3479,9 +3536,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
                     "packed output-control-point component outside register");
          return false;
       }
+      __auto_type _ao472 = nir_u2u32(b, vertex);
+      __auto_type _ao473 = nir_imm_int(b, row);
       def_result(ctx, inst,
                  nir_load_per_vertex_output(
-                    b, 1, 32, nir_u2u32(b, vertex), nir_imm_int(b, row),
+                    b, 1, 32, _ao472, _ao473,
                     .base = dxil_sig_start_row(se, (unsigned)sig_id),
                     .component = component,
                     .dest_type = nir_type_float32,
@@ -4551,9 +4610,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          nir_fmul(b, get_def(ctx, p[1]), get_def(ctx, p[3]));
       nir_def *py =
          nir_fmul(b, get_def(ctx, p[2]), get_def(ctx, p[4]));
+      __auto_type _ao418 = nir_fadd(b, acc, nir_f2f32(b, px));
+      __auto_type _ao419 = nir_f2f32(b, py);
       def_result(ctx, inst,
-                 nir_fadd(b, nir_fadd(b, acc, nir_f2f32(b, px)),
-                          nir_f2f32(b, py)));
+                 nir_fadd(b, _ao418,
+                          _ao419));
       return true;
    }
 
@@ -4627,8 +4688,10 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          nir_def *v = nir_read_invocation(b, value, nir_imm_int(b, i));
          nir_def *in_group =
             nir_ine_imm(b, nir_iand_imm(b, nir_ushr_imm(b, mask, i), 1), 0);
+         __auto_type _ao388 = nir_imm_int(b, i);
+         __auto_type _ao389 = nir_u2u32(b, lane);
          nir_def *before =
-            nir_ilt(b, nir_imm_int(b, i), nir_u2u32(b, lane));
+            nir_ilt(b, _ao388, _ao389);
 
          nir_def *folded;
          switch (bitcount ? 0 : kind) {
@@ -4766,27 +4829,46 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
       nir_def *index = get_def(ctx, p[1]);
       nir_def *x = nir_imm_float(b, -0.125f);
       nir_def *y = nir_imm_float(b, -0.375f);
-      x = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                    nir_imm_float(b, 0.375f), x);
-      y = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                    nir_imm_float(b, -0.125f), y);
-      x = nir_bcsel(b, nir_ieq_imm(b, index, 2),
-                    nir_imm_float(b, -0.375f), x);
-      y = nir_bcsel(b, nir_ieq_imm(b, index, 2),
-                    nir_imm_float(b, 0.125f), y);
-      x = nir_bcsel(b, nir_ieq_imm(b, index, 3),
-                    nir_imm_float(b, 0.125f), x);
-      y = nir_bcsel(b, nir_ieq_imm(b, index, 3),
-                    nir_imm_float(b, 0.375f), y);
-      nir_def *two = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                               nir_imm_float(b, -0.25f),
-                               nir_imm_float(b, 0.25f));
+      __auto_type _ao404 = nir_ieq_imm(b, index, 1);
+      __auto_type _ao405 = nir_imm_float(b, 0.375f);
+      x = nir_bcsel(b, _ao404,
+                    _ao405, x);
+      __auto_type _ao412 = nir_ieq_imm(b, index, 1);
+      __auto_type _ao413 = nir_imm_float(b, -0.125f);
+      y = nir_bcsel(b, _ao412,
+                    _ao413, y);
+      __auto_type _ao414 = nir_ieq_imm(b, index, 2);
+      __auto_type _ao415 = nir_imm_float(b, -0.375f);
+      x = nir_bcsel(b, _ao414,
+                    _ao415, x);
+      __auto_type _ao406 = nir_ieq_imm(b, index, 2);
+      __auto_type _ao407 = nir_imm_float(b, 0.125f);
+      y = nir_bcsel(b, _ao406,
+                    _ao407, y);
+      __auto_type _ao408 = nir_ieq_imm(b, index, 3);
+      __auto_type _ao409 = nir_imm_float(b, 0.125f);
+      x = nir_bcsel(b, _ao408,
+                    _ao409, x);
+      __auto_type _ao410 = nir_ieq_imm(b, index, 3);
+      __auto_type _ao411 = nir_imm_float(b, 0.375f);
+      y = nir_bcsel(b, _ao410,
+                    _ao411, y);
+      __auto_type _ao444 = nir_ieq_imm(b, index, 1);
+      __auto_type _ao445 = nir_imm_float(b, -0.25f);
+      __auto_type _ao446 = nir_imm_float(b, 0.25f);
+      nir_def *two = nir_bcsel(b, _ao444,
+                               _ao445,
+                               _ao446);
       x = nir_bcsel(b, nir_ieq_imm(b, count, 2), two, x);
       y = nir_bcsel(b, nir_ieq_imm(b, count, 2), two, y);
-      x = nir_bcsel(b, nir_ieq_imm(b, count, 1),
-                    nir_imm_float(b, 0.0f), x);
-      y = nir_bcsel(b, nir_ieq_imm(b, count, 1),
-                    nir_imm_float(b, 0.0f), y);
+      __auto_type _ao400 = nir_ieq_imm(b, count, 1);
+      __auto_type _ao401 = nir_imm_float(b, 0.0f);
+      x = nir_bcsel(b, _ao400,
+                    _ao401, x);
+      __auto_type _ao402 = nir_ieq_imm(b, count, 1);
+      __auto_type _ao403 = nir_imm_float(b, 0.0f);
+      y = nir_bcsel(b, _ao402,
+                    _ao403, y);
       def_result(ctx, inst, nir_vec2(b, x, y));
       return true;
    }
@@ -4850,9 +4932,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
       /* (double) -> {lo, hi}, consumed by extractvalue. */
       NEED(1);
       nir_def *v = get_def(ctx, p[0]);
+      __auto_type _ao424 = nir_unpack_64_2x32_split_x(b, v);
+      __auto_type _ao425 = nir_unpack_64_2x32_split_y(b, v);
       def_result(ctx, inst,
-                 nir_vec2(b, nir_unpack_64_2x32_split_x(b, v),
-                          nir_unpack_64_2x32_split_y(b, v)));
+                 nir_vec2(b, _ao424,
+                          _ao425));
       return true;
    }
 
@@ -5349,14 +5433,18 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          }
 
          nir_def *zero = nir_imm_int(b, 0);
+         __auto_type _ao474 = nir_vec4(b, typed_buffer_coord(ctx, get_def(ctx, p[1])), zero, zero,
+                     zero);
+         __auto_type _ao475 = nir_imm_int(b, 0);
+         __auto_type _ao476 = nir_vec(b, vals4, 4);
+         __auto_type _ao477 = nir_imm_int(b, 0);
          nir_bindless_image_store(
             b,
             typed_buffer_handle(ctx, &h, get_def(ctx, p[1]), true,
                                 nir_ult(b, get_def(ctx, p[1]),
                                         resource_view_count_or_bytes(ctx, &h))),
-            nir_vec4(b, typed_buffer_coord(ctx, get_def(ctx, p[1])), zero, zero,
-                     zero),
-            nir_imm_int(b, 0), nir_vec(b, vals4, 4), nir_imm_int(b, 0),
+            _ao474,
+            _ao475, _ao476, _ao477,
             .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false,
             .format = PIPE_FORMAT_NONE, .access = ACCESS_NON_READABLE);
          return true;
@@ -5433,9 +5521,11 @@ translate_dxop(struct trans_ctx *ctx, const struct d12_inst *inst,
          nir_def *stride = resource_view_stride_bytes(ctx, &h);
          byte_offset = nir_imul(b, get_def(ctx, p[1]),
                                 nir_umax_imm(b, stride, 1));
+         __auto_type _ao434 = nir_u2u64(b, get_def(ctx, p[1]));
+         __auto_type _ao435 = nir_u2u64(b, nir_umax_imm(b, stride, 1));
          status_byte_offset = nir_imul(
-            b, nir_u2u64(b, get_def(ctx, p[1])),
-            nir_u2u64(b, nir_umax_imm(b, stride, 1)));
+            b, _ao434,
+            _ao435);
          access_size_B = nir_umax_imm(b, stride, 1);
          nir_def *tex_handle =
             typed_buffer_handle(ctx, &h, get_def(ctx, p[1]), false, NULL);

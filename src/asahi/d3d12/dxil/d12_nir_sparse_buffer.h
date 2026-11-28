@@ -21,8 +21,10 @@ d12_nir_buffer_residency_status(nir_builder *b, nir_def *map, nir_def *base,
    nir_def *last_requested = nir_uadd_sat(
       b, offset,
       nir_u2u64(b, nir_iadd_imm(b, nir_umax_imm(b, access_size_B, 1), -1)));
-   nir_def *valid = nir_iand(b, nir_ult(b, offset, view_size),
-                            nir_ult(b, last_requested, view_size));
+   __auto_type _ao482 = nir_ult(b, offset, view_size);
+   __auto_type _ao483 = nir_ult(b, last_requested, view_size);
+   nir_def *valid = nir_iand(b, _ao482,
+                            _ao483);
    if (element_valid)
       valid = nir_iand(b, valid, element_valid);
    nir_def *has_map = nir_ine_imm(b, map, 0);
@@ -45,11 +47,15 @@ d12_nir_buffer_residency_status(nir_builder *b, nir_def *map, nir_def *base,
       b, 1, 32,
       nir_iadd(b, safe_map, nir_imul_imm(b, last_tile, 4)),
       .align_mul = 4);
-   nir_def *mapped = nir_iand(b, nir_ine_imm(b, first_word, 0),
-                              nir_ine_imm(b, last_word, 0));
+   __auto_type _ao480 = nir_ine_imm(b, first_word, 0);
+   __auto_type _ao481 = nir_ine_imm(b, last_word, 0);
+   nir_def *mapped = nir_iand(b, _ao480,
+                              _ao481);
    nir_def *resident =
       nir_iand(b, valid, nir_ior(b, nir_inot(b, has_map), mapped));
-   return nir_bcsel(b, resident, nir_imm_int(b, ~0u), nir_imm_int(b, 0));
+   __auto_type _ao478 = nir_imm_int(b, ~0u);
+   __auto_type _ao479 = nir_imm_int(b, 0);
+   return nir_bcsel(b, resident, _ao478, _ao479);
 }
 
 #endif

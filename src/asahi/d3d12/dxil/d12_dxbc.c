@@ -1266,8 +1266,10 @@ read_src_typed(struct d12_dxbc_ctx *ctx,
       const struct d12_dxbc_sig_elem *e =
          find_sig(ctx->in_sig, ctx->num_in_sig, reg);
       unsigned loc = input_location(ctx, e, reg);
+      __auto_type _ao356 = nir_u2u32(b, vertex);
+      __auto_type _ao357 = nir_imm_int(b, 0);
       v = nir_load_per_vertex_input(
-         b, 4, 32, nir_u2u32(b, vertex), nir_imm_int(b, 0), .base = reg,
+         b, 4, 32, _ao356, _ao357, .base = reg,
          .dest_type = nir_type_float32, .io_semantics.location = loc,
          .io_semantics.num_slots = 1);
       b->shader->info.inputs_read |= BITFIELD64_BIT(loc);
@@ -1288,8 +1290,10 @@ read_src_typed(struct d12_dxbc_ctx *ctx,
       const struct d12_dxbc_sig_elem *e =
          find_sig(ctx->out_sig, ctx->num_out_sig, reg);
       unsigned loc = output_location(ctx, e, reg);
+      __auto_type _ao358 = nir_u2u32(b, vertex);
+      __auto_type _ao359 = nir_imm_int(b, 0);
       v = nir_load_per_vertex_output(
-         b, 4, 32, nir_u2u32(b, vertex), nir_imm_int(b, 0), .base = reg,
+         b, 4, 32, _ao358, _ao359, .base = reg,
          .dest_type = nir_type_float32, .io_semantics.location = loc,
          .io_semantics.num_slots = 1);
       break;
@@ -1428,8 +1432,10 @@ read_src_typed(struct d12_dxbc_ctx *ctx,
          nir_def *vertex = read_operand_index(ctx, op, 0);
          if (!vertex)
             return nir_imm_zero(b, 4, 32);
+         __auto_type _ao364 = nir_u2u32(b, vertex);
+         __auto_type _ao365 = nir_imm_int(b, 0);
          v = nir_load_per_vertex_input(
-            b, 4, 32, nir_u2u32(b, vertex), nir_imm_int(b, 0), .base = reg,
+            b, 4, 32, _ao364, _ao365, .base = reg,
             .dest_type = nir_type_float32, .io_semantics.location = loc,
             .io_semantics.num_slots = 1);
       } else {
@@ -1828,8 +1834,10 @@ sampler_rooted_index(struct d12_dxbc_ctx *ctx,
       b, 1, 64,
       nir_iadd_imm(b, sampler_table, base_slot * sizeof(uint64_t)),
       .align_mul = 8);
-   return nir_iadd(b, nir_u2u32(b, base),
-                   nir_iadd_imm(b, reg, -(int64_t)rooted_reg));
+   __auto_type _ao325 = nir_u2u32(b, base);
+   __auto_type _ao326 = nir_iadd_imm(b, reg, -(int64_t)rooted_reg);
+   return nir_iadd(b, _ao325,
+                   _ao326);
 }
 
 /* Resolve an ordinary finite SM 5.0/5.1 texture or sampler operand. SM 5.1
@@ -2391,8 +2399,10 @@ buffer_view_size_bytes(struct d12_dxbc_ctx *ctx,
    nir_def *count_or_bytes, *stride_B;
    buffer_view_info(ctx, resource, &count_or_bytes, &stride_B);
    nir_def *count64 = nir_u2u64(b, count_or_bytes);
-   return nir_bcsel(b, nir_ine_imm(b, stride_B, 0),
-                    nir_imul(b, count64, nir_u2u64(b, stride_B)), count64);
+   __auto_type _ao339 = nir_ine_imm(b, stride_B, 0);
+   __auto_type _ao340 = nir_imul(b, count64, nir_u2u64(b, stride_B));
+   return nir_bcsel(b, _ao339,
+                    _ao340, count64);
 }
 
 static nir_def *
@@ -2467,8 +2477,10 @@ buffer_feedback_code(struct d12_dxbc_ctx *ctx,
       b, map, base, byte, size, access_size_B, NULL, zero_page);
    if (read_address) {
       nir_def *ro_offset = buffer_metadata_pointer(ctx, 48);
-      *read_address = nir_bcsel(b, nir_ine_imm(b, map, 0),
-                                nir_ior(b, *read_address, ro_offset),
+      __auto_type _ao345 = nir_ine_imm(b, map, 0);
+      __auto_type _ao346 = nir_ior(b, *read_address, ro_offset);
+      *read_address = nir_bcsel(b, _ao345,
+                                _ao346,
                                 *read_address);
    }
    /* Match the existing AGX opaque status convention (resident bit 0 is
@@ -2514,8 +2526,10 @@ robust_store_buffer_masked(struct d12_dxbc_ctx *ctx, nir_def *address,
 
       nir_def *component_offset = nir_iadd_imm(b, offset64, c * 4);
       nir_push_if(b, nir_ult(b, component_offset, size64));
-      nir_store_global(b, nir_channel(b, value, c),
-                       nir_iadd_imm(b, address, c * 4), .write_mask = 1,
+      __auto_type _ao347 = nir_channel(b, value, c);
+      __auto_type _ao348 = nir_iadd_imm(b, address, c * 4);
+      nir_store_global(b, _ao347,
+                       _ao348, .write_mask = 1,
                        .align_mul = 4);
       nir_pop_if(b, NULL);
    }
@@ -2544,8 +2558,10 @@ store_patch_output_component(struct d12_dxbc_ctx *ctx, nir_def *value,
       return;
    }
 
-   nir_store_output(b, nir_channel(b, value, source_component),
-                    nir_imm_int(b, 0), .base = e->reg, .write_mask = 1,
+   __auto_type _ao380 = nir_channel(b, value, source_component);
+   __auto_type _ao381 = nir_imm_int(b, 0);
+   nir_store_output(b, _ao380,
+                    _ao381, .base = e->reg, .write_mask = 1,
                     .component = component, .src_type = nir_type_float32,
                     .io_semantics.location = loc,
                     .io_semantics.num_slots = 1);
@@ -2676,8 +2692,10 @@ write_dst(struct d12_dxbc_ctx *ctx, const struct d12_dxbc_operand *op,
                unsigned combined = compact + (is_cull ? clip_count : 0);
                unsigned loc = VARYING_SLOT_CLIP_DIST0 + (combined / 4);
 
+               __auto_type _ao386 = nir_channel(b, value, c);
+               __auto_type _ao387 = nir_imm_int(b, 0);
                nir_store_output(
-                  b, nir_channel(b, value, c), nir_imm_int(b, 0),
+                  b, _ao386, _ao387,
                   .base = 0, .write_mask = 1, .component = combined % 4,
                   .src_type = nir_type_float32,
                   .io_semantics.location = loc,
@@ -2699,8 +2717,10 @@ write_dst(struct d12_dxbc_ctx *ctx, const struct d12_dxbc_operand *op,
                      ctx->out_sig, ctx->num_out_sig, reg, c);
                   unsigned loc = output_location(ctx, ce, reg);
 
+                  __auto_type _ao382 = nir_channel(b, value, c);
+                  __auto_type _ao383 = nir_imm_int(b, 0);
                   nir_store_output(
-                     b, nir_channel(b, value, c), nir_imm_int(b, 0),
+                     b, _ao382, _ao383,
                      .base = reg, .write_mask = 1, .component = c,
                      .src_type = nir_type_float32,
                      .io_semantics.location = loc,
@@ -2718,8 +2738,10 @@ write_dst(struct d12_dxbc_ctx *ctx, const struct d12_dxbc_operand *op,
          unsigned loc = output_location(ctx, e, reg);
 
          if (b->shader->info.stage == MESA_SHADER_TESS_CTRL) {
+            __auto_type _ao372 = nir_load_invocation_id(b);
+            __auto_type _ao373 = nir_imm_int(b, 0);
             nir_store_per_vertex_output(
-               b, value, nir_load_invocation_id(b), nir_imm_int(b, 0),
+               b, value, _ao372, _ao373,
                .base = reg, .write_mask = mask,
                .src_type = nir_type_float32,
                .io_semantics.location = loc,
@@ -3772,8 +3794,10 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
          NEED(2);
          nir_def *resident = nir_is_sparse_texels_resident(
             b, 1, nir_channel(b, SRC(1), 0));
-         DST(nir_replicate(b, nir_bcsel(b, resident, nir_imm_int(b, -1),
-                                       nir_imm_int(b, 0)), 4));
+         __auto_type _ao327 = nir_imm_int(b, -1);
+         __auto_type _ao328 = nir_imm_int(b, 0);
+         DST(nir_replicate(b, nir_bcsel(b, resident, _ao327,
+                                       _ao328), 4));
          break;
       }
       case D12_DXBC_OP_MOV:      NEED(2); DST(SRC(1)); break;
@@ -3810,8 +3834,10 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
          NEED(3);
          unsigned n = opcode == D12_DXBC_OP_DP2 ? 2
                     : opcode == D12_DXBC_OP_DP3 ? 3 : 4;
-         nir_def *d = nir_fdot(b, nir_trim_vector(b, SRC(1), n),
-                               nir_trim_vector(b, SRC(2), n));
+         __auto_type _ao331 = nir_trim_vector(b, SRC(1), n);
+         __auto_type _ao332 = nir_trim_vector(b, SRC(2), n);
+         nir_def *d = nir_fdot(b, _ao331,
+                               _ao332);
          /* A dot product replicates its scalar across the write mask. */
          DST(nir_replicate(b, d, 4));
          break;
@@ -3860,10 +3886,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                 * infinity. */
                nir_def *exponent = nir_iand_imm(b, scalar, 0x7f800000);
                nir_def *finite = nir_ine_imm(b, exponent, 0x7f800000);
+               __auto_type _ao337 = nir_imm_float(b, -65504.0f);
+               __auto_type _ao338 = nir_imm_float(b, 65504.0f);
                scalar = nir_bcsel(
                   b, finite,
-                  nir_fclamp(b, scalar, nir_imm_float(b, -65504.0f),
-                             nir_imm_float(b, 65504.0f)),
+                  nir_fclamp(b, scalar, _ao337,
+                             _ao338),
                   scalar);
 
                /* The half bit pattern occupies the low 16 bits of each
@@ -3951,7 +3979,9 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
          nir_def *result = opcode == D12_DXBC_OP_UBFE
                               ? nir_ushr(b, nir_ishl(b, value, shift), shift)
                               : nir_ishr(b, nir_ishl(b, value, shift), shift);
-         DST(nir_bcsel(b, nir_ieq_imm(b, bits, 0), nir_imm_int(b, 0),
+         __auto_type _ao303 = nir_ieq_imm(b, bits, 0);
+         __auto_type _ao304 = nir_imm_int(b, 0);
+         DST(nir_bcsel(b, _ao303, _ao304,
                        result));
          break;
       }
@@ -3981,8 +4011,10 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
 
          nir_def *from_msb = nir_ufind_msb(b, value);
          nir_def *from_lsb = nir_isub(b, nir_imm_int(b, 31), from_msb);
-         DST(nir_bcsel(b, nir_ieq_imm(b, value, 0),
-                       nir_imm_int(b, -1), from_lsb));
+         __auto_type _ao319 = nir_ieq_imm(b, value, 0);
+         __auto_type _ao320 = nir_imm_int(b, -1);
+         DST(nir_bcsel(b, _ao319,
+                       _ao320, from_lsb));
          break;
       }
       case D12_DXBC_OP_BFREV:     NEED(2); DST(nir_bitfield_reverse(b, SRC(1))); break;
@@ -4025,10 +4057,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             nir_def *sb =
                nir_iand_imm(b, nir_ushr_imm(b, src, i * 8), 0xff);
             nir_def *diff = nir_iabs(b, nir_isub(b, rb, sb));
+            __auto_type _ao301 = nir_ine_imm(b, rb, 0);
+            __auto_type _ao302 = nir_imm_int(b, 0);
             acc = nir_iadd(
                b, acc,
-               nir_bcsel(b, nir_ine_imm(b, rb, 0), diff,
-                          nir_imm_int(b, 0)));
+               nir_bcsel(b, _ao301, diff,
+                          _ao302));
          }
          DST(acc);
          break;
@@ -4495,11 +4529,13 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             DST(nir_swizzle(b, val, sw, 4));
             break;
          }
+         __auto_type _ao352 = nir_imul_imm(b, nir_u2u64(b, nir_channel(b, SRC(1), 0)),
+                         stride ? stride : 4);
+         __auto_type _ao353 = nir_u2u64(b, nir_channel(b, SRC(2), 0));
          nir_def *byte = nir_iadd(
             b,
-            nir_imul_imm(b, nir_u2u64(b, nir_channel(b, SRC(1), 0)),
-                         stride ? stride : 4),
-            nir_u2u64(b, nir_channel(b, SRC(2), 0)));
+            _ao352,
+            _ao353);
          nir_def *size = buffer_view_size_bytes(ctx, &o[ri]);
          if (ctx->error)
             return;
@@ -4598,11 +4634,13 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             return;
          nir_def *val = SRC(3);
          unsigned mask = o[0].mask ? o[0].mask : 0xf;
+         __auto_type _ao354 = nir_imul_imm(b, nir_u2u64(b, nir_channel(b, SRC(1), 0)),
+                         stride ? stride : 4);
+         __auto_type _ao355 = nir_u2u64(b, nir_channel(b, SRC(2), 0));
          nir_def *byte = nir_iadd(
             b,
-            nir_imul_imm(b, nir_u2u64(b, nir_channel(b, SRC(1), 0)),
-                         stride ? stride : 4),
-            nir_u2u64(b, nir_channel(b, SRC(2), 0)));
+            _ao354,
+            _ao355);
          nir_def *size = buffer_view_size_bytes(ctx, &o[0]);
          if (ctx->error)
             return;
@@ -4777,9 +4815,11 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             if (sparse) {
                nir_def *count, *stride;
                buffer_view_info(ctx, resource, &count, &stride);
+               __auto_type _ao297 = nir_u2u64(b, coord);
+               __auto_type _ao298 = nir_u2u64(b, stride);
                nir_def *code = buffer_feedback_code(
                   ctx, resource,
-                  nir_imul(b, nir_u2u64(b, coord), nir_u2u64(b, stride)),
+                  nir_imul(b, _ao297, _ao298),
                   stride, NULL);
                if (ctx->error || !code)
                   return;
@@ -4848,10 +4888,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                return;
             }
 
+            __auto_type _ao384 = nir_imm_int(b, 0);
+            __auto_type _ao385 = nir_imm_int(b, 0);
             nir_bindless_image_store(
                b, handle,
                uav_image_coord(ctx, SRC(1), image_dim, is_array),
-               nir_imm_int(b, 0), SRC(2), nir_imm_int(b, 0),
+               _ao384, SRC(2), _ao385,
                .image_dim = image_dim,
                .image_array = is_array, .format = PIPE_FORMAT_NONE,
                .access = ACCESS_NON_READABLE);
@@ -4999,15 +5041,20 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                   ? PIPE_FORMAT_R32_SINT
                   : PIPE_FORMAT_R32_UINT;
             if (compare) {
+               __auto_type _ao374 = nir_imm_int(b, 0);
+               __auto_type _ao375 = nir_channel(b, SRC(2), 0);
+               __auto_type _ao376 = nir_channel(b, SRC(3), 0);
                nir_bindless_image_atomic_swap(
-                  b, 32, handle, coord, nir_imm_int(b, 0),
-                  nir_channel(b, SRC(2), 0), nir_channel(b, SRC(3), 0),
+                  b, 32, handle, coord, _ao374,
+                  _ao375, _ao376,
                   .atomic_op = op, .image_dim = image_dim,
                   .image_array = is_array, .format = format, .access = 0);
             } else {
+               __auto_type _ao368 = nir_imm_int(b, 0);
+               __auto_type _ao369 = nir_channel(b, SRC(2), 0);
                nir_bindless_image_atomic(
-                  b, 32, handle, coord, nir_imm_int(b, 0),
-                  nir_channel(b, SRC(2), 0), .atomic_op = op,
+                  b, 32, handle, coord, _ao368,
+                  _ao369, .atomic_op = op,
                   .image_dim = image_dim,
                   .image_array = is_array, .format = format, .access = 0);
             }
@@ -5021,17 +5068,21 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             return;
 
          if (tgsm && compare) {
+            __auto_type _ao360 = nir_channel(b, SRC(2), 0);
+            __auto_type _ao361 = nir_channel(b, SRC(3), 0);
             nir_shared_atomic_swap(b, 32, addr,
-                                   nir_channel(b, SRC(2), 0),
-                                   nir_channel(b, SRC(3), 0),
+                                   _ao360,
+                                   _ao361,
                                    .atomic_op = op);
          } else if (tgsm) {
             nir_shared_atomic(b, 32, addr, nir_channel(b, SRC(2), 0),
                               .atomic_op = op);
          } else if (compare) {
+            __auto_type _ao362 = nir_channel(b, SRC(2), 0);
+            __auto_type _ao363 = nir_channel(b, SRC(3), 0);
             nir_global_atomic_swap(b, 32, addr,
-                                   nir_channel(b, SRC(2), 0),
-                                   nir_channel(b, SRC(3), 0),
+                                   _ao362,
+                                   _ao363,
                                    .atomic_op = op);
          } else {
             nir_global_atomic(b, 32, addr, nir_channel(b, SRC(2), 0),
@@ -5116,15 +5167,20 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                   ? PIPE_FORMAT_R32_SINT
                   : PIPE_FORMAT_R32_UINT;
             if (compare) {
+               __auto_type _ao377 = nir_imm_int(b, 0);
+               __auto_type _ao378 = nir_channel(b, SRC(3), 0);
+               __auto_type _ao379 = nir_channel(b, SRC(4), 0);
                previous = nir_bindless_image_atomic_swap(
-                  b, 32, handle, coord, nir_imm_int(b, 0),
-                  nir_channel(b, SRC(3), 0), nir_channel(b, SRC(4), 0),
+                  b, 32, handle, coord, _ao377,
+                  _ao378, _ao379,
                   .atomic_op = op, .image_dim = image_dim,
                   .image_array = is_array, .format = format, .access = 0);
             } else {
+               __auto_type _ao370 = nir_imm_int(b, 0);
+               __auto_type _ao371 = nir_channel(b, SRC(3), 0);
                previous = nir_bindless_image_atomic(
-                  b, 32, handle, coord, nir_imm_int(b, 0),
-                  nir_channel(b, SRC(3), 0), .atomic_op = op,
+                  b, 32, handle, coord, _ao370,
+                  _ao371, .atomic_op = op,
                   .image_dim = image_dim,
                   .image_array = is_array, .format = format, .access = 0);
             }
@@ -5137,16 +5193,20 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                return;
 
             if (tgsm && compare) {
+               __auto_type _ao341 = nir_channel(b, SRC(3), 0);
+               __auto_type _ao342 = nir_channel(b, SRC(4), 0);
                previous = nir_shared_atomic_swap(
-                  b, 32, addr, nir_channel(b, SRC(3), 0),
-                  nir_channel(b, SRC(4), 0), .atomic_op = op);
+                  b, 32, addr, _ao341,
+                  _ao342, .atomic_op = op);
             } else if (tgsm) {
                previous = nir_shared_atomic(
                   b, 32, addr, nir_channel(b, SRC(3), 0), .atomic_op = op);
             } else if (compare) {
+               __auto_type _ao343 = nir_channel(b, SRC(3), 0);
+               __auto_type _ao344 = nir_channel(b, SRC(4), 0);
                previous = nir_global_atomic_swap(
-                  b, 32, addr, nir_channel(b, SRC(3), 0),
-                  nir_channel(b, SRC(4), 0), .atomic_op = op);
+                  b, 32, addr, _ao343,
+                  _ao344, .atomic_op = op);
             } else {
                previous = nir_global_atomic(b, 32, addr,
                                             nir_channel(b, SRC(3), 0),
@@ -5222,8 +5282,10 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
          NEED(2);
          nir_def *count;
          if (o[1].file == D12_DXBC_FILE_RASTERIZER) {
-            count = nir_ishl(b, nir_imm_int(b, 1),
-                             nir_u2u32(b, nir_load_samples_log2_agx(b)));
+            __auto_type _ao329 = nir_imm_int(b, 1);
+            __auto_type _ao330 = nir_u2u32(b, nir_load_samples_log2_agx(b));
+            count = nir_ishl(b, _ao329,
+                             _ao330);
          } else if (o[1].file == D12_DXBC_FILE_RESOURCE) {
             unsigned reg = o[1].index[0];
             unsigned dim = reg < D12_DXBC_MAX_SIG ? ctx->srv_dim[reg] : 0;
@@ -5317,30 +5379,51 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
          nir_def *index = nir_channel(b, SRC(2), 0);
          nir_def *x = nir_imm_float(b, -0.125f);
          nir_def *y = nir_imm_float(b, -0.375f);
-         x = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                       nir_imm_float(b, 0.375f), x);
-         y = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                       nir_imm_float(b, -0.125f), y);
-         x = nir_bcsel(b, nir_ieq_imm(b, index, 2),
-                       nir_imm_float(b, -0.375f), x);
-         y = nir_bcsel(b, nir_ieq_imm(b, index, 2),
-                       nir_imm_float(b, 0.125f), y);
-         x = nir_bcsel(b, nir_ieq_imm(b, index, 3),
-                       nir_imm_float(b, 0.125f), x);
-         y = nir_bcsel(b, nir_ieq_imm(b, index, 3),
-                       nir_imm_float(b, 0.375f), y);
-         nir_def *two_x = nir_bcsel(b, nir_ieq_imm(b, index, 1),
-                                    nir_imm_float(b, -0.25f),
-                                    nir_imm_float(b, 0.25f));
+         __auto_type _ao311 = nir_ieq_imm(b, index, 1);
+         __auto_type _ao312 = nir_imm_float(b, 0.375f);
+         x = nir_bcsel(b, _ao311,
+                       _ao312, x);
+         __auto_type _ao321 = nir_ieq_imm(b, index, 1);
+         __auto_type _ao322 = nir_imm_float(b, -0.125f);
+         y = nir_bcsel(b, _ao321,
+                       _ao322, y);
+         __auto_type _ao323 = nir_ieq_imm(b, index, 2);
+         __auto_type _ao324 = nir_imm_float(b, -0.375f);
+         x = nir_bcsel(b, _ao323,
+                       _ao324, x);
+         __auto_type _ao313 = nir_ieq_imm(b, index, 2);
+         __auto_type _ao314 = nir_imm_float(b, 0.125f);
+         y = nir_bcsel(b, _ao313,
+                       _ao314, y);
+         __auto_type _ao315 = nir_ieq_imm(b, index, 3);
+         __auto_type _ao316 = nir_imm_float(b, 0.125f);
+         x = nir_bcsel(b, _ao315,
+                       _ao316, x);
+         __auto_type _ao317 = nir_ieq_imm(b, index, 3);
+         __auto_type _ao318 = nir_imm_float(b, 0.375f);
+         y = nir_bcsel(b, _ao317,
+                       _ao318, y);
+         __auto_type _ao349 = nir_ieq_imm(b, index, 1);
+         __auto_type _ao350 = nir_imm_float(b, -0.25f);
+         __auto_type _ao351 = nir_imm_float(b, 0.25f);
+         nir_def *two_x = nir_bcsel(b, _ao349,
+                                    _ao350,
+                                    _ao351);
          nir_def *two_y = two_x;
          x = nir_bcsel(b, nir_ieq_imm(b, count, 2), two_x, x);
          y = nir_bcsel(b, nir_ieq_imm(b, count, 2), two_y, y);
-         x = nir_bcsel(b, nir_ieq_imm(b, count, 1),
-                       nir_imm_float(b, 0.0f), x);
-         y = nir_bcsel(b, nir_ieq_imm(b, count, 1),
-                       nir_imm_float(b, 0.0f), y);
-         DST(nir_vec4(b, x, y, nir_imm_float(b, 0.0f),
-                      nir_imm_float(b, 0.0f)));
+         __auto_type _ao307 = nir_ieq_imm(b, count, 1);
+         __auto_type _ao308 = nir_imm_float(b, 0.0f);
+         x = nir_bcsel(b, _ao307,
+                       _ao308, x);
+         __auto_type _ao309 = nir_ieq_imm(b, count, 1);
+         __auto_type _ao310 = nir_imm_float(b, 0.0f);
+         y = nir_bcsel(b, _ao309,
+                       _ao310, y);
+         __auto_type _ao305 = nir_imm_float(b, 0.0f);
+         __auto_type _ao306 = nir_imm_float(b, 0.0f);
+         DST(nir_vec4(b, x, y, _ao305,
+                      _ao306));
          break;
       }
 
@@ -5682,10 +5765,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_handle);
 
          if (rooted_sampler) {
+            __auto_type _ao366 = nir_imul_imm(b, rooted_sampler, D12_SAMPLER_DESC_SIZE);
+            __auto_type _ao367 = nir_u2u16(b, nir_iadd_imm(b, rooted_sampler, 28));
             nir_def *sampler_handle = nir_bindless_sampler_agx(
                b,
-               nir_imul_imm(b, rooted_sampler, D12_SAMPLER_DESC_SIZE),
-               nir_u2u16(b, nir_iadd_imm(b, rooted_sampler, 28)),
+               _ao366,
+               _ao367,
                .desc_set = D12_UNIFORM_HEAP_SAMPLERS);
             tex->src[si++] = nir_tex_src_for_ssa(
                nir_tex_src_sampler_handle, sampler_handle);
@@ -5709,10 +5794,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, load_coord);
 
             if (has_offset) {
+               __auto_type _ao333 = nir_imm_int(b, texel_offset[0]);
+               __auto_type _ao334 = nir_imm_int(b, texel_offset[1]);
                tex->src[si++] = nir_tex_src_for_ssa(
                   nir_tex_src_offset,
-                  nir_vec2(b, nir_imm_int(b, texel_offset[0]),
-                           nir_imm_int(b, texel_offset[1])));
+                  nir_vec2(b, _ao333,
+                           _ao334));
             }
 
             if (is_ld_ms) {
@@ -5736,10 +5823,12 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
                   nir_tex_src_offset, nir_trim_vector(b, SRC(2), 2));
             }
             if (has_offset) {
+               __auto_type _ao335 = nir_imm_int(b, texel_offset[0]);
+               __auto_type _ao336 = nir_imm_int(b, texel_offset[1]);
                tex->src[si++] = nir_tex_src_for_ssa(
                   nir_tex_src_offset,
-                  nir_vec2(b, nir_imm_int(b, texel_offset[0]),
-                           nir_imm_int(b, texel_offset[1])));
+                  nir_vec2(b, _ao335,
+                           _ao336));
             }
             if (compare) {
                tex->src[si++] = nir_tex_src_for_ssa(
@@ -5824,9 +5913,11 @@ translate_tokens(struct d12_dxbc_ctx *ctx)
             if (is_buffer) {
                nir_def *count, *stride;
                buffer_view_info(ctx, tex_operand, &count, &stride);
+               __auto_type _ao299 = nir_u2u64(b, buffer_coord);
+               __auto_type _ao300 = nir_u2u64(b, stride);
                code = buffer_feedback_code(
                   ctx, tex_operand,
-                  nir_imul(b, nir_u2u64(b, buffer_coord), nir_u2u64(b, stride)),
+                  nir_imul(b, _ao299, _ao300),
                   stride, NULL);
                if (ctx->error || !code)
                   return;
