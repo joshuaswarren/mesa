@@ -5873,8 +5873,6 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
       .swizzle_b = AGX_CHANNEL_B,
       .swizzle_a = AGX_CHANNEL_A,
       .address = base + ail_get_layer_offset_B(layout, layer),
-      .width = layout->width_px,
-      .height = layout->height_px,
       .first_level = level,
       .last_level = level,
       .unk_mipmapped = layout->levels > 1,
@@ -5883,9 +5881,11 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
       .acceleration_buffer =
          base + layout->metadata_offset_B +
          ((uint64_t)layer * layout->compression_layer_stride_B),
-      .depth = layered ? layer_count : 1,
       .page_aligned_layers = layout->page_aligned_layers,
    };
+   cfg.width = layout->width_px;
+   cfg.height = layout->height_px;
+   cfg.depth = layered ? layer_count : 1;
    if (msaa)
       cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
 
@@ -9554,7 +9554,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 
    if (!mem)
       return NULL;
-   const unsigned main_samples = MAX2(shader->g17p_mono_key.fs.nr_samples, 1);
+   const unsigned samples = hk_inline_blend_samples(
+      shader->g17p_mono_key.fs.nr_samples, ekey->nr_samples);
    const bool inline_samples = shader->info.fs.m5_inline_sample_shading;
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
@@ -9562,7 +9563,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       HK_MONO_REFUSE("uniform blend shape");
    if ((ekey->native_spills && !inline_samples) ||
        (ekey->link.sample_shading && !inline_samples) ||
-       MAX2(ekey->nr_samples, 1) != main_samples)
+       !samples)
       HK_MONO_REFUSE("epilog shape");
 
    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, disk_key);
@@ -9837,6 +9838,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    }
 
    struct agx_shader_key key = shader->g17p_mono_key;
+   key.fs.nr_samples = samples;
    if (inline_samples)
       key.fs.inside_sample_loop = false;
    key.no_stop = false;
