@@ -240,9 +240,10 @@ enum agx_chip_cap {
     * benefit from writing the destination through a linear RGBA32_UINT PBE
     * storage texel buffer instead of batched compute stores without serializing
     * across queued copies. Measured on G17C (+11.5% at d=8, parity at d=1/4,
-    * avoiding the 24-28 MiB SLC-edge regression); G17P serializes queued PBE
-    * copies (-2.27% at d=4, -7.14% at d=8), and other M5 SKUs (G17G, G17S,
-    * G17D) remain off until measured on hardware. */
+    * avoiding the 24-28 MiB SLC-edge regression) and on G17G (64 MiB: GPU time
+    * per copy -2.5% at d=1/4/8, +5% throughput at d=8, parity at d=1); G17P
+    * serializes queued PBE copies (-2.27% at d=4, -7.14% at d=8), and the
+    * other M5 SKUs (G17S, G17D) remain off until measured on hardware. */
    AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 27,
 };
 
@@ -331,7 +332,7 @@ enum agx_chip_cap {
    X(G16C, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
    X(G17A, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
-   X(G17G, AGX_CAPS_M5, __VA_ARGS__)                                           \
+   X(G17G, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17S, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17D, AGX_CAPS_G17D, __VA_ARGS__)                                         \
