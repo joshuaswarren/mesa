@@ -491,8 +491,14 @@ if with_tests
     executable(
       'asahi-g17p-mrt-mixed',
       files('tests/test-agx-g17p-mrt-mixed.c'),
-      include_directories : [inc_include, inc_src, inc_asahi],
-      dependencies : [idep_nir, idep_mesautil],
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_agx_opcodes_h, idep_libagx_shaders_h,
+        idep_agx_pack,
+      ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],

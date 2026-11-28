@@ -426,6 +426,72 @@ hk_g17p_bg_eot_shader_supported(const struct agx_bg_eot_shader *shader)
           shader->info.nr_gprs > 0;
 }
 
+/* Packed clear: a single-sample colour clear is packed on the CPU and the
+ * background program stores the raw word(s) directly instead of converting
+ * floats per pixel. */
+
+/* The Vulkan float-to-UNORM conversion (round to nearest even, clamp, NaN to
+ * zero) of one clear component. */
+static uint32_t
+hk_g17p_unorm8(float x)
+{
+   return x == x ? (uint32_t)_mesa_float_to_unorm(x, 8) : 0;
+}
+
+static inline VkClearColorValue
+hk_pack_rgba8_clear_value(const VkClearColorValue *color)
+{
+   const float *c = color->float32;
+   VkClearColorValue packed = {0};
+   packed.uint32[0] = hk_g17p_unorm8(c[0]) | (hk_g17p_unorm8(c[1]) << 8) |
+                      (hk_g17p_unorm8(c[2]) << 16) |
+                      (hk_g17p_unorm8(c[3]) << 24);
+   return packed;
+}
+
+static inline VkClearColorValue
+hk_pack_m5_clear_value(enum pipe_format fmt, const VkClearColorValue *color)
+{
+   const float *c = color->float32;
+   VkClearColorValue packed = {0};
+   switch (fmt) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      return hk_pack_rgba8_clear_value(color);
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]) |
+                         ((uint32_t)_mesa_float_to_half(c[1]) << 16);
+      packed.uint32[1] = (uint32_t)_mesa_float_to_half(c[2]) |
+                         ((uint32_t)_mesa_float_to_half(c[3]) << 16);
+      return packed;
+   case PIPE_FORMAT_R16G16_FLOAT:
+      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]) |
+                         ((uint32_t)_mesa_float_to_half(c[1]) << 16);
+      return packed;
+   case PIPE_FORMAT_R16_FLOAT:
+      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]);
+      return packed;
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      packed.uint32[0] = float3_to_r11g11b10f(c);
+      return packed;
+   default:
+      UNREACHABLE("Unsupported packed clear format");
+   }
+}
+
+static inline const struct hk_native_texture_descriptor *
+hk_bg_load_texture_desc(const struct hk_image_view *view, bool layered,
+                        bool raw32)
+{
+   if (raw32) {
+      assert(view->planes[0].background_raw32);
+      return layered ? &view->planes[0].layered_background_raw32_desc
+                     : &view->planes[0].background_raw32_desc;
+   }
+   return layered ? &view->planes[0].layered_background
+                  : &view->planes[0].background;
+}
+
 /* Build the BG or EOT program of an AGX_G17P_MRT_MIXED layout. Only the
  * targets the operation touches are numbered, each keeping its framebuffer
  * tile offset. Reloads are numbered before clears: a reload reads its texture
@@ -549,6 +615,18 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
    }
 
    const bool clears = !store && count > reloads;
+   if (!store && key.tib.nr_samples == 1) {
+      for (unsigned rt = 0; rt < count; ++rt) {
+         if (key.op[rt] == AGX_BG_CLEAR &&
+             agx_m5_packed_clear_rt_ok(&key.tib, rt))
+            key.packed_clear_mask |= BITFIELD_BIT(rt);
+         if (key.op[rt] == AGX_BG_LOAD &&
+             views[rt]->planes[0].background_raw32 &&
+             !key.tib.spilled[rt] &&
+             (agx_tilebuffer_offset_B(&key.tib, rt) & 3) == 0)
+            key.raw32_load_mask |= BITFIELD_BIT(rt);
+      }
+   }
    if (clears)
       key.reserved_preamble = 4 + 8 * count;
 
@@ -701,8 +779,13 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
       if (clears) {
          static_assert(sizeof(atts[0]->clearValue.color) == 16, "fixed ABI");
          VkClearColorValue clear_values[HK_MAX_RTS];
-         for (unsigned rt = reloads; rt < count; ++rt)
-            clear_values[rt - reloads] = atts[rt]->clearValue.color;
+         for (unsigned rt = reloads; rt < count; ++rt) {
+            clear_values[rt - reloads] =
+               (key.packed_clear_mask & BITFIELD_BIT(rt))
+                  ? hk_pack_m5_clear_value(key.tib.logical_format[rt],
+                                           &atts[rt]->clearValue.color)
+                  : atts[rt]->clearValue.color;
+         }
          desc.clear_value_va = hk_pool_upload(
             cmd, clear_values, 16 * (count - reloads), 16);
          if (!desc.clear_value_va)
@@ -717,9 +800,9 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                        "native texture table stride");
          struct hk_native_texture_descriptor textures[2 * HK_MAX_RTS - 1] = {0};
          for (unsigned rt = 0; rt < reloads; ++rt)
-            textures[2 * rt] = key.tib.layered
-                                  ? views[rt]->planes[0].layered_background
-                                  : views[rt]->planes[0].background;
+            textures[2 * rt] = *hk_bg_load_texture_desc(
+               views[rt], key.tib.layered,
+               (key.raw32_load_mask & BITFIELD_BIT(rt)) != 0);
          const uint64_t texture_va = hk_pool_upload(
             cmd, textures, (2 * reloads - 1) * AGX_TEXTURE_GEN9_LENGTH,
             AGX_TEXTURE_GEN9_LENGTH);
@@ -789,61 +872,6 @@ hk_g17p_bg_eot_ops_uniform(const struct agx_bg_eot_key *key)
       }
    }
    return true;
-}
-
-/* Packed clear: a single-sample R8G8B8A8_UNORM RT0 clear is packed on the
- * CPU and the background program stores the word directly (COPY + LSTCOL
- * instead of two FLTNORMs + LSTCOL per pixel). Apple's background clear
- * converts per pixel (fltnorm, fltnorm, lstcol); this is one instruction per
- * pixel cheaper. */
-
-/* The Vulkan float-to-UNORM conversion (round to nearest even, clamp, NaN to
- * zero) of one clear component. */
-static uint32_t
-hk_g17p_unorm8(float x)
-{
-   return x == x ? (uint32_t)_mesa_float_to_unorm(x, 8) : 0;
-}
-
-static inline VkClearColorValue
-hk_pack_rgba8_clear_value(const VkClearColorValue *color)
-{
-   const float *c = color->float32;
-   VkClearColorValue packed = {0};
-   packed.uint32[0] = hk_g17p_unorm8(c[0]) | (hk_g17p_unorm8(c[1]) << 8) |
-                      (hk_g17p_unorm8(c[2]) << 16) |
-                      (hk_g17p_unorm8(c[3]) << 24);
-   return packed;
-}
-
-static inline VkClearColorValue
-hk_pack_m5_clear_value(enum pipe_format fmt, const VkClearColorValue *color)
-{
-   const float *c = color->float32;
-   VkClearColorValue packed = {0};
-   switch (fmt) {
-   case PIPE_FORMAT_R8G8B8A8_UNORM:
-   case PIPE_FORMAT_B8G8R8A8_UNORM:
-      return hk_pack_rgba8_clear_value(color);
-   case PIPE_FORMAT_R16G16B16A16_FLOAT:
-      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]) |
-                         ((uint32_t)_mesa_float_to_half(c[1]) << 16);
-      packed.uint32[1] = (uint32_t)_mesa_float_to_half(c[2]) |
-                         ((uint32_t)_mesa_float_to_half(c[3]) << 16);
-      return packed;
-   case PIPE_FORMAT_R16G16_FLOAT:
-      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]) |
-                         ((uint32_t)_mesa_float_to_half(c[1]) << 16);
-      return packed;
-   case PIPE_FORMAT_R16_FLOAT:
-      packed.uint32[0] = (uint32_t)_mesa_float_to_half(c[0]);
-      return packed;
-   case PIPE_FORMAT_R11G11B10_FLOAT:
-      packed.uint32[0] = float3_to_r11g11b10f(c);
-      return packed;
-   default:
-      UNREACHABLE("Unsupported M5 packed clear format");
-   }
 }
 
 /* frg-codegen v4 BG/EOT device cache.
@@ -1060,12 +1088,16 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       dk->store_op = att->storeOp;
       if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
          dk->clear = att->clearValue.color;
+      const bool raw32 = iview->planes[0].background_raw32 &&
+                         iview->vk.image->samples == 1 &&
+                         (agx_tilebuffer_offset_B(&dk->tib, 0) & 3) == 0;
       dk->eot = iview->planes[0].eot;
       dk->layered_eot = iview->planes[0].layered_eot;
-      dk->background = iview->planes[0].background;
-      dk->layered_background = iview->planes[0].layered_background;
+      dk->background = *hk_bg_load_texture_desc(iview, false, raw32);
+      dk->layered_background = *hk_bg_load_texture_desc(iview, true, raw32);
       dk->pbe_valid = (iview->planes[0].eot_pbe_valid ? 1 : 0) |
-                      (iview->planes[0].layered_eot_pbe_valid ? 2 : 0);
+                      (iview->planes[0].layered_eot_pbe_valid ? 2 : 0) |
+                      (raw32 ? 4 : 0);
    }
    return true;
 }
@@ -1353,9 +1385,20 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return (struct hk_bg_eot){0};
    }
-   key->packed_clear =
-      !store && op == AGX_BG_CLEAR && !dual_mrt_active && !multi_mrt_active &&
-      agx_g17p_packed_clear_ok(&key->tib);
+   key->packed_clear = false;
+   if (!store && key->tib.nr_samples == 1) {
+      for (unsigned rt = 0; rt < attachment_count; ++rt) {
+         if (key->op[rt] == AGX_BG_CLEAR &&
+             agx_m5_packed_clear_rt_ok(&key->tib, rt))
+            key->packed_clear_mask |= BITFIELD_BIT(rt);
+         if (key->op[rt] == AGX_BG_LOAD && !key->preserve_resolve_outside &&
+             color_att[rt].iview &&
+             color_att[rt].iview->planes[0].background_raw32 &&
+             !key->tib.spilled[rt] &&
+             (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0)
+            key->raw32_load_mask |= BITFIELD_BIT(rt);
+      }
+   }
    if (!store && op == AGX_BG_CLEAR)
       key->reserved_preamble =
          multi_mrt_active ? 4 + 8 * attachment_count
@@ -1693,19 +1736,14 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
 
       if (op == AGX_BG_CLEAR) {
          static_assert(sizeof(att_info->clearValue.color) == 16, "fixed ABI");
-         VkClearColorValue clear_values[4] = {
-            att_info->clearValue.color,
-         };
-         if (dual_mrt_active)
-            clear_values[1] = att_info1->clearValue.color;
-         if (multi_mrt_active) {
-            for (unsigned rt = 1; rt < attachment_count; ++rt)
-               clear_values[rt] = info->pColorAttachments[rt].clearValue.color;
-         }
-         if (key->packed_clear) {
-            /* The background program reads one packed word at uniform 4. */
-            clear_values[0] =
-               hk_pack_rgba8_clear_value(&att_info->clearValue.color);
+         VkClearColorValue clear_values[4] = {0};
+         assert(attachment_count <= ARRAY_SIZE(clear_values));
+         for (unsigned rt = 0; rt < attachment_count; ++rt) {
+            const VkClearColorValue *src =
+               &info->pColorAttachments[rt].clearValue.color;
+            clear_values[rt] = (key->packed_clear_mask & BITFIELD_BIT(rt))
+               ? hk_pack_m5_clear_value(key->tib.logical_format[rt], src)
+               : *src;
          }
          const size_t clear_size =
             multi_mrt_active ? 16 * attachment_count
@@ -1724,13 +1762,14 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                           AGX_TEXTURE_GEN9_LENGTH,
                        "native texture table stride");
          struct hk_native_texture_descriptor textures[7] = {
-            key->tib.layered ? iview->planes[0].layered_background
-                             : iview->planes[0].background,
+            *hk_bg_load_texture_desc(
+               iview, key->tib.layered,
+               (key->raw32_load_mask & BITFIELD_BIT(0)) != 0),
          };
          if (key->preserve_resolve_outside) {
             const struct hk_image_view *resolve = color_att[0].resolve_iview;
-            textures[2] = key->tib.layered ? resolve->planes[0].layered_background
-                                          : resolve->planes[0].background;
+            textures[2] =
+               *hk_bg_load_texture_desc(resolve, key->tib.layered, false);
             const VkRect2D area = cmd->state.gfx.render.area;
             const uint32_t bounds[4] = {
                area.offset.x, area.offset.y,
@@ -1743,12 +1782,14 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                return (struct hk_bg_eot){0};
          }
          if (dual_mrt_active)
-            textures[2] = key->tib.layered
-                             ? iview1->planes[0].layered_background
-                             : iview1->planes[0].background;
+            textures[2] = *hk_bg_load_texture_desc(
+               iview1, key->tib.layered,
+               (key->raw32_load_mask & BITFIELD_BIT(1)) != 0);
          if (multi_mrt_active) {
             for (unsigned rt = 1; rt < attachment_count; ++rt)
-               textures[2 * rt] = color_att[rt].iview->planes[0].background;
+               textures[2 * rt] = *hk_bg_load_texture_desc(
+                  color_att[rt].iview, key->tib.layered,
+                  (key->raw32_load_mask & BITFIELD_BIT(rt)) != 0);
          }
          const size_t texture_size = key->preserve_resolve_outside
             ? 3 * AGX_TEXTURE_GEN9_LENGTH : multi_mrt_active
@@ -2482,9 +2523,9 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          struct hk_native_texture_descriptor descriptors[2 * HK_MAX_RTS] = {0};
          for (unsigned rt = 0; rt < count; ++rt) {
             if (key->op[rt] == AGX_BG_LOAD)
-               descriptors[2 * rt] = key->tib.layered
-                  ? render->color_att[rt].iview->planes[0].layered_background
-                  : render->color_att[rt].iview->planes[0].background;
+               descriptors[2 * rt] = *hk_bg_load_texture_desc(
+                  render->color_att[rt].iview, key->tib.layered,
+                  (key->raw32_load_mask & BITFIELD_BIT(rt)) != 0);
          }
          uint64_t textures = hk_pool_upload(cmd, descriptors,
             2 * count * sizeof(descriptors[0]), 32);
@@ -2801,8 +2842,9 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       if (shader->info.push_count || !shader->info.uses_txf ||
           !dev->rodata.bo || !dev->rodata.bo->va)
          goto unsupported;
-      const struct hk_native_texture_descriptor *descriptor = key->tib.layered
-         ? &view->planes[0].layered_background : &view->planes[0].background;
+      const struct hk_native_texture_descriptor *descriptor =
+         hk_bg_load_texture_desc(view, key->tib.layered,
+                                 (key->raw32_load_mask & 1u) != 0);
       uint64_t texture = hk_g17p_bg_eot_upload(cmd, dc, descriptor,
                                                sizeof(*descriptor), 32);
       if (!texture)
