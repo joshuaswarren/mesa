@@ -207,6 +207,8 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
 
    nir_begin_invocation_interlock(b);
 
+   __auto_type _ao55 = nir_trim_vector(b, coords, 2);
+   __auto_type _ao56 = nir_trim_vector(b, size, 2);
    /* XXX: We should not get out-of-bounds image coords. Yet here we are :-/
     *
     * Fixes faults in:
@@ -220,8 +222,8 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
     * XXX: needs more investigation, macOS seems to not choke on this so what
     * are we doing wrong?
     */
-   nir_def *cond = nir_ball(b, nir_ult(b, nir_trim_vector(b, coords, 2),
-                                       nir_trim_vector(b, size, 2)));
+   nir_def *cond = nir_ball(b, nir_ult(b, _ao55,
+      _ao56));
 
    if (nr_samples > 1) {
       nir_def *coverage = nir_load_sample_mask(b);
@@ -229,8 +231,10 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
       if (samples != NULL)
          coverage = nir_iand(b, coverage, nir_u2u32(b, samples));
 
+      __auto_type _ao57 = nir_u2u32(b, sample);
+      __auto_type _ao58 = nir_imm_int(b, 1);
       nir_def *covered = nir_ubitfield_extract(
-         b, coverage, nir_u2u32(b, sample), nir_imm_int(b, 1));
+         b, coverage, _ao57, _ao58);
 
       cond = nir_iand(b, cond, nir_ine_imm(b, covered, 0));
    } else if (samples != NULL) {
@@ -424,8 +428,11 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          !util_format_is_pure_integer(logical_format) && !raw_r11g11b10;
 
       if (x_alpha) {
-         value = nir_vec4(b, nir_channel(b, value, 0), nir_channel(b, value, 1),
-                          nir_channel(b, value, 2),
+         __auto_type _ao59 = nir_channel(b, value, 0);
+         __auto_type _ao60 = nir_channel(b, value, 1);
+         __auto_type _ao61 = nir_channel(b, value, 2);
+         value = nir_vec4(b, _ao59, _ao60,
+            _ao61,
                           nir_imm_floatN_t(b, 1.0, value->bit_size));
          write_mask |= BITFIELD_BIT(3);
       }

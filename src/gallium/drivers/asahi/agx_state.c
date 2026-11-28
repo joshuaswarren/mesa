@@ -2288,8 +2288,10 @@ agx_nir_lower_clip_m1_1(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *w = nir_channel(b, pos, 3);
    nir_def *c = nir_load_clip_z_coeff_agx(b);
 
+   __auto_type _ao88 = nir_fneg(b, z);
+   __auto_type _ao89 = nir_ffma(b, w, c, z);
    /* Lerp. If c = 0, reduces to z. If c = 1/2, reduces to (z + w)/2 */
-   nir_def *new_z = nir_ffma(b, nir_fneg(b, z), c, nir_ffma(b, w, c, z));
+   nir_def *new_z = nir_ffma(b, _ao88, c, _ao89);
    nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, new_z, 2));
    return true;
 }

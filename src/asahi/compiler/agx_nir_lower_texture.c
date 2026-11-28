@@ -167,8 +167,10 @@ lower_bound_ms_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data
        * between dispatches without recompiling this formatless program. */
       for (unsigned c = 0; c < 4; ++c) {
          nir_push_if(b, nir_uge_imm(b, bytes, (c + 1) * 4));
-         nir_store_global(b, nir_channel(b, intr->src[3].ssa, c),
-                          nir_iadd_imm(b, address, c * 4), .align_mul = 4,
+         __auto_type _ao20 = nir_channel(b, intr->src[3].ssa, c);
+         __auto_type _ao21 = nir_iadd_imm(b, address, c * 4);
+         nir_store_global(b, _ao20,
+            _ao21, .align_mul = 4,
                           .write_mask = 1, .access = nir_intrinsic_access(intr));
          nir_pop_if(b, NULL);
       }
@@ -351,12 +353,16 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *element,
    nir_def *word_addr = nir_iadd_imm(
       b, nir_iadd(b, map_base, nir_ishl_imm(b, nir_ushr_imm(b, page, 5), 2)),
       AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET);
+   __auto_type _ao22 = nir_iand(b, has_map, in_range);
+   __auto_type _ao23 = nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS);
    nir_def *safe_word_addr =
-      nir_bcsel(b, nir_iand(b, has_map, in_range), word_addr,
-                nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+      nir_bcsel(b, _ao22, word_addr,
+      _ao23);
    nir_def *word = nir_load_global_constant(
       b, 1, 32, safe_word_addr, .align_mul = 4,
       .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   __auto_type _ao24 = nir_imm_int(b, 1);
+   __auto_type _ao25 = nir_iand_imm(b, nir_u2u32(b, page), 31);
    /* Test the bit with a variable MASK, not `(word >> (page & 31)) & 1`.
     *
     * That shape is folded by agx_nir_fuse_algebraic_late into
@@ -377,10 +383,12 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *element,
     */
    nir_def *bit = nir_iand(
       b, word,
-      nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_u2u32(b, page), 31)));
+      nir_ishl(b, _ao24, _ao25));
 
-   return nir_ior(b, nir_inot(b, has_map),
-                  nir_iand(b, in_range, nir_ine_imm(b, bit, 0)));
+   __auto_type _ao26 = nir_inot(b, has_map);
+   __auto_type _ao27 = nir_iand(b, in_range, nir_ine_imm(b, bit, 0));
+   return nir_ior(b, _ao26,
+      _ao27);
 }
 
 /*
@@ -437,10 +445,12 @@ lower_sparse_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
    nir_def *resident =
       nir_ior(b, oob, buffer_texel_resident(b, desc, element, options));
 
+   __auto_type _ao28 = nir_imm_int(b, AGX_RESIDENT);
+   __auto_type _ao29 = nir_imm_int(b, AGX_RESIDENT ^ 1);
    /* AGX_RESIDENT is the resident code; agx_nir_lower_texture's
     * is_sparse_texels_resident lowering tests bit 0. */
-   nir_def *code = nir_bcsel(b, resident, nir_imm_int(b, AGX_RESIDENT),
-                             nir_imm_int(b, AGX_RESIDENT ^ 1));
+   nir_def *code = nir_bcsel(b, resident, _ao28,
+      _ao29);
 
    /* Drop the hardware residency request and re-attach ours. */
    const unsigned dense = tex->def.num_components - 1;
@@ -466,8 +476,10 @@ lower_sparse_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
 static nir_def *
 coords_for_buffer_texture(nir_builder *b, nir_def *coord)
 {
-   return nir_vec2(b, nir_umod_imm(b, coord, AGX_TEXTURE_BUFFER_WIDTH),
-                   nir_udiv_imm(b, coord, AGX_TEXTURE_BUFFER_WIDTH));
+   __auto_type _ao30 = nir_umod_imm(b, coord, AGX_TEXTURE_BUFFER_WIDTH);
+   __auto_type _ao31 = nir_udiv_imm(b, coord, AGX_TEXTURE_BUFFER_WIDTH);
+   return nir_vec2(b, _ao30,
+      _ao31);
 }
 
 /*
@@ -546,9 +558,13 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
       nir_def *address = nir_iadd(b, base,
          nir_ishl_imm(b, nir_u2u64(b, nir_imul_imm(b, coord, 3)), 2));
       nir_def *rgb = nir_load_global_constant(b, 3, 32, address, .align_mul = 4);
-      rgb32 = nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1),
-                       nir_channel(b, rgb, 2),
-                       is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1));
+      __auto_type _ao32 = nir_channel(b, rgb, 0);
+      __auto_type _ao33 = nir_channel(b, rgb, 1);
+      __auto_type _ao34 = nir_channel(b, rgb, 2);
+      __auto_type _ao35 = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+      rgb32 = nir_vec4(b, _ao32, _ao33,
+         _ao34,
+         _ao35);
    } else {
       rgb32 = libagx_texture_load_rgb32(b, desc, coord, nir_imm_bool(b, is_float));
    }
@@ -856,9 +872,11 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       if ((gen9 || gen10) && tex->op == nir_texop_tg4 &&
           !g17p_offset_is_constant(offset)) {
          assert(offset->num_components == 2);
+         __auto_type _ao36 = nir_i2i16(b, nir_channel(b, offset, 0));
+         __auto_type _ao37 = nir_i2i16(b, nir_channel(b, offset, 1));
          nir_def *packed = nir_pack_32_2x16_split(
-            b, nir_i2i16(b, nir_channel(b, offset, 0)),
-            nir_i2i16(b, nir_channel(b, offset, 1)));
+            b, _ao36,
+            _ao37);
          nir_tex_instr_add_src(tex, nir_tex_src_backend2, packed);
          goto offset_lowered;
       }
@@ -1114,9 +1132,11 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *tail = load_buffer_metadata(
          b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET, 32);
       nir_def *element = nir_iadd(b, nir_channel(b, coord, 0), tail);
+      __auto_type _ao38 = nir_u2u64(b, element);
+      __auto_type _ao39 = nir_u2u64(b, blocksize_B);
       return nir_iadd(b, base,
-                      nir_imul(b, nir_u2u64(b, element),
-                               nir_u2u64(b, blocksize_B)));
+                      nir_imul(b, _ao38,
+         _ao39));
    } else if (dim == GLSL_SAMPLER_DIM_BUF) {
       return libagx_buffer_texel_address(b, desc_address, coord, blocksize_B);
    } else if (gen9) {
@@ -1223,10 +1243,12 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
             nir_bcsel(b, resident, nir_channel(b, &intr->def, i), zero);
       }
       if (sparse) {
+         __auto_type _ao40 = nir_imm_int(b, AGX_RESIDENT);
+         __auto_type _ao41 = nir_imm_int(b, AGX_RESIDENT ^ 1);
          comps[data] = nir_u2uN(
             b,
-            nir_bcsel(b, resident, nir_imm_int(b, AGX_RESIDENT),
-                      nir_imm_int(b, AGX_RESIDENT ^ 1)),
+            nir_bcsel(b, resident, _ao40,
+            _ao41),
             intr->def.bit_size);
       }
 
@@ -1244,8 +1266,10 @@ lower_1d_image(nir_builder *b, nir_intrinsic_instr *intr)
 
    if (is_array) {
       assert(coord->num_components >= 2);
+      __auto_type _ao42 = nir_channel(b, coord, 0);
+      __auto_type _ao43 = nir_channel(b, coord, 1);
       coord =
-         nir_vec3(b, nir_channel(b, coord, 0), zero, nir_channel(b, coord, 1));
+         nir_vec3(b, _ao42, zero, _ao43);
    } else {
       assert(coord->num_components >= 1);
       coord = nir_vec2(b, coord, zero);
@@ -1323,13 +1347,17 @@ lower_g17p_formatless_image_load(nir_builder *b, nir_intrinsic_instr *intr)
                     .can_speculate = nir_instr_can_speculate(&intr->instr));
    if (cube) {
       nir_def *layers = is_array ? nir_channel(b, size, 2) : nir_imm_int(b, 6);
-      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1),
+      __auto_type _ao44 = nir_channel(b, size, 0);
+      __auto_type _ao45 = nir_channel(b, size, 1);
+      size = nir_vec3(b, _ao44, _ao45,
                       layers);
    }
 
    nir_def *coord = intr->src[1].ssa;
-   nir_def *oob = nir_bany(b, nir_uge(b, nir_trim_vector(b, coord, num_coords),
-                                      nir_trim_vector(b, size, num_coords)));
+   __auto_type _ao46 = nir_trim_vector(b, coord, num_coords);
+   __auto_type _ao47 = nir_trim_vector(b, size, num_coords);
+   nir_def *oob = nir_bany(b, nir_uge(b, _ao46,
+      _ao47));
    nir_src_rewrite(&intr->src[1],
                    nir_bcsel(b, oob,
                              nir_imm_zero(b, coord->num_components,
@@ -1501,8 +1529,10 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
     * out-of-bounds, giving hardware-level robustness2 behaviour.
     */
    unsigned c = size_components - 1;
+   __auto_type _ao48 = nir_imm_int(b, 0xFFF0);
+   __auto_type _ao49 = nir_channel(b, coord, c);
    nir_def *r =
-      nir_bcsel(b, oob, nir_imm_int(b, 0xFFF0), nir_channel(b, coord, c));
+      nir_bcsel(b, oob, _ao48, _ao49);
 
    nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, r, c));
 

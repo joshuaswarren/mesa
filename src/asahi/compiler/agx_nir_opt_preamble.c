@@ -709,9 +709,11 @@ agx_nir_coalesce_preamble_half_exports(nir_shader *nir, unsigned reserved,
    for (unsigned base = 0; base < ARRAY_SIZE(halves); base += 2) {
       if (!halves[base])
          continue;
+      __auto_type _ao50 = nir_load_var(&b, halves[base]);
+      __auto_type _ao51 = nir_load_var(&b, halves[base + 1]);
       nir_def *pair =
-         nir_pack_32_2x16_split(&b, nir_load_var(&b, halves[base]),
-                                nir_load_var(&b, halves[base + 1]));
+         nir_pack_32_2x16_split(&b, _ao50,
+         _ao51);
       nir_store_preamble(&b, pair, .base = base,
                          .preamble_class = nir_preamble_class_general);
    }

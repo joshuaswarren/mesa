@@ -398,11 +398,13 @@ lower(nir_builder *b, nir_instr *instr, void *data)
             sizeof(s->texture_buffer_address[0]), 8,
             PIPE_MAX_SHADER_SAMPLER_VIEWS);
          assert(nir_tex_instr_src_index(tex, nir_tex_src_backend2) < 0);
+         __auto_type _ao80 = nir_unpack_64_2x32_split_x(b, address);
+         __auto_type _ao81 = nir_unpack_64_2x32_split_y(b, address);
          nir_tex_instr_add_src(
             tex, nir_tex_src_backend2,
             nir_vec4(b, size, rgb32,
-                     nir_unpack_64_2x32_split_x(b, address),
-                     nir_unpack_64_2x32_split_y(b, address)));
+            _ao80,
+            _ao81));
          tex->backend_flags |= AGX_TEXTURE_FLAG_BUFFER_METADATA;
          progress = true;
       }
@@ -589,8 +591,10 @@ custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
    ref = nir_bcsel(b, fixed, nir_fsat(b, ref), ref);
    depth = nir_bcsel(b, fixed, nir_fsat(b, depth), depth);
 
-   nir_def *equality = nir_ior(b, nir_ieq_imm(b, func, PIPE_FUNC_EQUAL),
-                              nir_ieq_imm(b, func, PIPE_FUNC_NOTEQUAL));
+   __auto_type _ao82 = nir_ieq_imm(b, func, PIPE_FUNC_EQUAL);
+   __auto_type _ao83 = nir_ieq_imm(b, func, PIPE_FUNC_NOTEQUAL);
+   nir_def *equality = nir_ior(b, _ao82,
+      _ao83);
    nir_def *probe_ref = nir_bcsel(b, equality,
       nir_imm_floatN_t(b, 0.0, ref->bit_size),
       nir_imm_floatN_t(b, 0.5, ref->bit_size));

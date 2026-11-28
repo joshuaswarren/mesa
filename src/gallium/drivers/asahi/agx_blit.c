@@ -121,8 +121,10 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
 
       nir_def *coords_el_nd = coords_el_2d;
       if (layer) {
+         __auto_type _ao76 = nir_pad_vector(b, coords_el_nd, 3);
+         __auto_type _ao77 = nir_u2f32(b, layer);
          coords_el_nd = nir_vector_insert_imm(
-            b, nir_pad_vector(b, coords_el_nd, 3), nir_u2f32(b, layer), 2);
+            b, _ao76, _ao77, 2);
       }
 
       colour0 = nir_tex(b, coords_el_nd, .texture_index = 0, .sampler_index = 0,
@@ -132,9 +134,11 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
    }
    nir_push_else(b, NULL);
    {
+      __auto_type _ao78 = nir_imm_int(b, 0);
+      __auto_type _ao79 = nir_pad_vec4(b, image_pos_nd);
       /* For out-of-bounds pixels, copy in the destination */
       colour1 = nir_image_load(
-         b, 4, 32, nir_imm_int(b, 0), nir_pad_vec4(b, image_pos_nd), zero, zero,
+         b, 4, 32, _ao78, _ao79, zero, zero,
          .image_array = key->array, .image_dim = GLSL_SAMPLER_DIM_2D,
          .access = ACCESS_IN_BOUNDS, .dest_type = nir_type_uint32);
    }

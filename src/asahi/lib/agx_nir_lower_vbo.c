@@ -46,10 +46,12 @@ g17p_udiv_imm(nir_builder *b, nir_def *numerator, uint32_t divisor)
       remainder = nir_bcsel(
          b, ge, nir_isub(b, remainder, nir_imm_int(b, shifted_divisor)),
          remainder);
+      __auto_type _ao66 = nir_imm_int(b, UINT32_C(1) << shift);
+      __auto_type _ao67 = nir_imm_int(b, 0);
       quotient = nir_ior(
          b, quotient,
-         nir_bcsel(b, ge, nir_imm_int(b, UINT32_C(1) << shift),
-                   nir_imm_int(b, 0)));
+         nir_bcsel(b, ge, _ao66,
+         _ao67));
    }
 
    return quotient;

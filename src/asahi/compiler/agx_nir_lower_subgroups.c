@@ -96,10 +96,14 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    case nir_intrinsic_load_num_subgroups: {
       nir_def *workgroup_size = nir_load_workgroup_size(b);
+      __auto_type _ao18 = nir_channel(b, workgroup_size, 0);
+      __auto_type _ao19 = nir_channel(b, workgroup_size, 1);
+      __auto_type _ao16 = nir_imul(b, _ao18,
+         _ao19);
+      __auto_type _ao17 = nir_channel(b, workgroup_size, 2);
       workgroup_size = nir_imul(b,
-                                nir_imul(b, nir_channel(b, workgroup_size, 0),
-                                         nir_channel(b, workgroup_size, 1)),
-                                nir_channel(b, workgroup_size, 2));
+         _ao16,
+         _ao17);
       nir_def *subgroup_size = nir_imm_int(b, 32);
       nir_def *num_subgroups =
          nir_udiv_round_up(b, workgroup_size, subgroup_size);

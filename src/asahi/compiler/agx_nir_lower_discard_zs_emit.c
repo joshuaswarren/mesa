@@ -62,9 +62,11 @@ lower_zs_emit(nir_block *block, bool force_early_z)
           * broadcast
           */
          nir_def *sample_mask = nir_imm_intN_t(&b, ALL_SAMPLES, 16);
+         __auto_type _ao0 = nir_undef(&b, 1, 32) /* depth */;
+         __auto_type _ao1 = nir_undef(&b, 1, 16) /* stencil */;
          zs_emit =
-            nir_store_zs_agx(&b, sample_mask, nir_undef(&b, 1, 32) /* depth */,
-                             nir_undef(&b, 1, 16) /* stencil */);
+            nir_store_zs_agx(&b, sample_mask, _ao0,
+            _ao1);
       }
 
       assert((nir_intrinsic_base(zs_emit) & base) == 0 &&
@@ -197,7 +199,9 @@ sink_zs_stores(nir_function_impl *impl)
          continue;
 
       nir_intrinsic_instr *t = template[i];
-      nir_store_output(&b, nir_load_var(&b, var[i]), nir_imm_int(&b, 0),
+      __auto_type _ao2 = nir_load_var(&b, var[i]);
+      __auto_type _ao3 = nir_imm_int(&b, 0);
+      nir_store_output(&b, _ao2, _ao3,
                        .base = nir_intrinsic_base(t),
                        .component = nir_intrinsic_component(t),
                        .write_mask = 1,

@@ -45,15 +45,19 @@ agx_nir_lower_poly_stipple(nir_shader *s)
     * reversed along the X-axis to simplify the driver, hence the NOT.
     */
    nir_def *raw = nir_u2u32(b, nir_load_pixel_coord(b));
+   __auto_type _ao68 = nir_inot(b, nir_channel(b, raw, 0));
+   __auto_type _ao69 = nir_channel(b, raw, 1);
    nir_def *coord = nir_umod_imm(
       b,
-      nir_vec2(b, nir_inot(b, nir_channel(b, raw, 0)), nir_channel(b, raw, 1)),
+      nir_vec2(b, _ao68, _ao69),
       32);
 
    /* Extract the column from the packed bitfield */
    nir_def *pattern = nir_load_polygon_stipple_agx(b, nir_channel(b, coord, 1));
-   nir_def *bit = nir_ubitfield_extract(b, pattern, nir_channel(b, coord, 0),
-                                        nir_imm_int(b, 1));
+   __auto_type _ao70 = nir_channel(b, coord, 0);
+   __auto_type _ao71 = nir_imm_int(b, 1);
+   nir_def *bit = nir_ubitfield_extract(b, pattern, _ao70,
+      _ao71);
 
    /* Discard fragments where the pattern is 0 */
    nir_demote_if(b, nir_ieq_imm(b, bit, 0));
@@ -137,8 +141,10 @@ lower_native_emrt_handle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                       ? key->link.rt_spill_base : 0;
    index = nir_iadd_imm(b, index, -(int)base);
    nir_def *rt = nir_ushr_imm(b, index, 1);
-   nir_def *offset = nir_iadd(b, nir_imul_imm(b, rt, AGX_G17P_EMRT_DESCRIPTOR_SIZE),
-                            nir_ishl_imm(b, nir_iand_imm(b, index, 1), 5));
+   __auto_type _ao72 = nir_imul_imm(b, rt, AGX_G17P_EMRT_DESCRIPTOR_SIZE);
+   __auto_type _ao73 = nir_ishl_imm(b, nir_iand_imm(b, index, 1), 5);
+   nir_def *offset = nir_iadd(b, _ao72,
+      _ao73);
    offset = nir_iadd_imm(b, offset, base * 32);
    nir_def_replace(&intr->def, nir_bindless_image_agx(b, offset, .desc_set = 0));
    return true;
@@ -179,9 +185,11 @@ lower_native_emrt_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data
    if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
       nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
       assert(handle && handle->intrinsic == nir_intrinsic_bindless_image_agx);
+      __auto_type _ao74 = nir_load_preamble(b, 1, 64, .base = key->emrt_heap_base);
+      __auto_type _ao75 = nir_u2u64(b, handle->src[0].ssa);
       nir_def_replace(&intr->def, nir_iadd(b,
-         nir_load_preamble(b, 1, 64, .base = key->emrt_heap_base),
-         nir_u2u64(b, handle->src[0].ssa)));
+         _ao74,
+         _ao75));
       return true;
    }
    return false;

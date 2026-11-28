@@ -25,7 +25,9 @@ static void
 insert_late_test(nir_builder *b, bool g17p)
 {
    if (g17p) {
-      nir_store_output(b, nir_load_frag_coord_z(b), nir_imm_int(b, 0),
+      __auto_type _ao4 = nir_load_frag_coord_z(b);
+      __auto_type _ao5 = nir_imm_int(b, 0);
+      nir_store_output(b, _ao4, _ao5,
                        .io_semantics.location = FRAG_RESULT_DEPTH,
                        .src_type = nir_type_float32);
       b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
