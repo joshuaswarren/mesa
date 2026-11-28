@@ -1340,8 +1340,9 @@ build_fs_divergent_quad_loop(void)
 
    nir_def *q = nir_u2f32(&b, nir_load_var(&b, quad_sum));
    nir_def *d = nir_load_var(&b, derivative_sum);
-   fs_store_colour(&b, nir_vec4(&b, q, d, nir_u2f32(&b, count),
-                                nir_imm_float(&b, 1.0f)));
+   nir_def *fc = nir_u2f32(&b, count);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, q, d, fc, one));
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    b.shader->info.fs.require_full_quads = true;
@@ -7577,15 +7578,20 @@ build_fs_vkcube_fragment_main(void)
       &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 1, .component = 0,
       .io_semantics.location = VARYING_SLOT_VAR1,
       .io_semantics.num_slots = 1);
-   nir_def *position = nir_vec3(&b, nir_channel(&b, packed, 2),
-                                nir_channel(&b, packed, 3), frag_z);
-   nir_def *normal = nir_cross3(&b, nir_ddx(&b, position),
-                                nir_ddy(&b, position));
-   nir_def *light_dir = nir_vec3(&b, nir_imm_float(&b, 0.424f),
-                                 nir_imm_float(&b, 0.566f),
-                                 nir_imm_float(&b, 0.707f));
-   nir_def *light = nir_fmul(&b, nir_fdot(&b, light_dir, normal),
-                             nir_frsq(&b, nir_fdot(&b, normal, normal)));
+   nir_def *pos_z = nir_channel(&b, packed, 2);
+   nir_def *pos_w = nir_channel(&b, packed, 3);
+   nir_def *position = nir_vec3(&b, pos_z, pos_w, frag_z);
+   nir_def *dpos_dx = nir_ddx(&b, position);
+   nir_def *dpos_dy = nir_ddy(&b, position);
+   nir_def *normal = nir_cross3(&b, dpos_dx, dpos_dy);
+   nir_def *dir_z = nir_imm_float(&b, 0.707f);
+   nir_def *dir_y = nir_imm_float(&b, 0.566f);
+   nir_def *dir_x = nir_imm_float(&b, 0.424f);
+   nir_def *light_dir = nir_vec3(&b, dir_x, dir_y, dir_z);
+   nir_def *dot_light = nir_fdot(&b, light_dir, normal);
+   nir_def *dot_normal = nir_fdot(&b, normal, normal);
+   nir_def *rsq = nir_frsq(&b, dot_normal);
+   nir_def *light = nir_fmul(&b, dot_light, rsq);
    light = nir_fmax(&b, nir_imm_float(&b, 0.0f), light);
 
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
@@ -7607,8 +7613,9 @@ build_fs_vkcube_fragment_main(void)
       nir_def *low = nir_fmul_imm(&b, channel, 12.92f);
       nir_def *power = nir_fexp2(
          &b, nir_fmul_imm(&b, nir_flog2(&b, channel), 1.0f / 2.4f));
-      nir_def *high = nir_ffma(&b, nir_imm_float(&b, 1.055f), power,
-                               nir_imm_float(&b, -0.055f));
+      nir_def *ffma_scale = nir_imm_float(&b, 1.055f);
+      nir_def *ffma_off = nir_imm_float(&b, -0.055f);
+      nir_def *high = nir_ffma(&b, ffma_scale, power, ffma_off);
       encoded[c] = nir_bcsel(
          &b, nir_fge(&b, nir_imm_float(&b, 0.0031308f), channel), low,
          high);
