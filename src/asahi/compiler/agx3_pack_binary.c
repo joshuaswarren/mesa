@@ -14139,11 +14139,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
    const bool batch_device_loads =
-      enc == AGX_ISA_ENCODING_AGX3C && !ctx->is_preamble &&
-      ctx->nir && !ctx->nir->info.internal &&
-      (ctx->stage == MESA_SHADER_COMPUTE ||
-       ctx->stage == MESA_SHADER_FRAGMENT ||
-       (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX));
+      !ctx->is_preamble && ctx->nir && !ctx->nir->info.internal &&
+      ((enc == AGX_ISA_ENCODING_AGX3C &&
+        (ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_FRAGMENT ||
+         (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
+       (enc == AGX_ISA_ENCODING_AGX3B &&
+        (ctx->stage == MESA_SHADER_FRAGMENT ||
+         (ctx->stage == MESA_SHADER_VERTEX && !g17p_position_protocol))));
    agx_foreach_block(ctx, slot_block) {
       agx_foreach_instr_in_block(slot_block, I) {
          if (I->op == AGX_OPCODE_STOP)
@@ -14169,10 +14172,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          }
          e->is_async = agx3_is_async(I) || I->agx3_tex_coord_start;
-         /* Native G17G loads16/loads32 issue several independent device loads
-          * on each queue before the first consumer wait (W32/F16/W16/W8 all
-          * share the non-coherent LDDEV engine). Keep coherent operations and
-          * other asynchronous engines separate. */
+         /* Native AGX3C (G17G loads16/loads32) and AGX3B (G17P, see
+          * agx3_retire_extra_waits() above: "reuses a slot for loads consumed
+          * together") issue several independent non-coherent device loads on
+          * each scoreboard slot before the first consumer wait (W32/F16/W16/W8
+          * all share the non-coherent LDDEV engine). Keep coherent operations
+          * and other asynchronous engines separate. */
          if (batch_device_loads &&
              I->op == AGX_OPCODE_DEVICE_LOAD &&
              (I->format == AGX_FORMAT_I32 ||
@@ -14511,6 +14516,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          sl[i + 1].preferred_slot = 2;
          sl[i + 2].preferred_slot = 3;
          sl[i + 3].preferred_slot = 1;
+         for (unsigned j = 0; j < 4; ++j)
+            sl[i + j].join_class = sl[i + j].join_limit = 0;
       }
    }
 
@@ -14540,6 +14547,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (device_pair || texture_then_device) {
                sl[i].preferred_slot = 2;
                sl[i + 1].preferred_slot = 1;
+               sl[i].join_class = sl[i].join_limit = 0;
+               sl[i + 1].join_class = sl[i + 1].join_limit = 0;
             }
          }
       }
