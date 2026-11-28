@@ -1633,10 +1633,11 @@ build_fs_discard(void)
 
    nir_demote(&b);
    b.shader->info.fs.uses_discard = true;
-   fs_store_colour(&b, nir_vec4(&b, nir_imm_float(&b, 0.25f),
-                                nir_imm_float(&b, 0.5f),
-                                nir_imm_float(&b, 0.75f),
-                                nir_imm_float(&b, 1.0f)));
+   nir_def *c0 = nir_imm_float(&b, 0.25f);
+   nir_def *c1 = nir_imm_float(&b, 0.5f);
+   nir_def *c2 = nir_imm_float(&b, 0.75f);
+   nir_def *c3 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, c0, c1, c2, c3));
    return fs_finish(&b);
 }
 
@@ -1798,8 +1799,9 @@ build_fs_front_facing(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 front-facing FS");
    nir_def *front = nir_load_front_face(&b, 1);
-   nir_def *bits = nir_bcsel(&b, front, nir_imm_int(&b, 17),
-                             nir_imm_int(&b, 3));
+   nir_def *sel_a = nir_imm_int(&b, 17);
+   nir_def *sel_b = nir_imm_int(&b, 3);
+   nir_def *bits = nir_bcsel(&b, front, sel_a, sel_b);
    nir_def *value = nir_u2f32(&b, bits);
    fs_store_colour(&b, nir_vec4(&b, value, value, value,
                                 nir_imm_float(&b, 1.0f)));
@@ -1813,11 +1815,14 @@ build_fs_depth(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 depth-write FS");
 
-   fs_store_colour(&b, nir_vec4(&b, nir_imm_float(&b, 0.25f),
-                                nir_imm_float(&b, 0.5f),
-                                nir_imm_float(&b, 0.75f),
-                                nir_imm_float(&b, 1.0f)));
-   nir_store_output(&b, nir_imm_float(&b, 0.5f), nir_imm_int(&b, 0),
+   nir_def *c0 = nir_imm_float(&b, 0.25f);
+   nir_def *c1 = nir_imm_float(&b, 0.5f);
+   nir_def *c2 = nir_imm_float(&b, 0.75f);
+   nir_def *c3 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, c0, c1, c2, c3));
+   nir_def *dv = nir_imm_float(&b, 0.5f);
+   nir_def *di = nir_imm_int(&b, 0);
+   nir_store_output(&b, dv, di,
                     .base = 0, .write_mask = 0x1, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DEPTH,
                     .io_semantics.num_slots = 1);
@@ -1837,8 +1842,10 @@ build_fs_depth_dynamic_samples(void)
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 dynamic-sample depth FS");
 
    fs_store_colour(&b, nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f));
-   nir_store_zs_agx(&b, nir_load_preamble(&b, 1, 16, .base = 0),
-                    nir_imm_float(&b, 0.5f), nir_undef(&b, 1, 16), .base = 1);
+   nir_def *pre = nir_load_preamble(&b, 1, 16, .base = 0);
+   nir_def *zv = nir_imm_float(&b, 0.5f);
+   nir_def *zu = nir_undef(&b, 1, 16);
+   nir_store_zs_agx(&b, pre, zv, zu, .base = 1);
 
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
                                     BITFIELD64_BIT(FRAG_RESULT_DEPTH);
@@ -1852,7 +1859,9 @@ build_fs_depth_only_value(float depth)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 depth-only FS");
-   nir_store_output(&b, nir_imm_float(&b, depth), nir_imm_int(&b, 0),
+   nir_def *ov = nir_imm_float(&b, depth);
+   nir_def *oi = nir_imm_int(&b, 0);
+   nir_store_output(&b, ov, oi,
                     .base = 0, .write_mask = 0x1,
                     .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DEPTH,
@@ -1888,11 +1897,13 @@ build_fs_depth_dynamic(void)
    nir_def *depth = nir_load_interpolated_input(
       &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
       .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
-   fs_store_colour(&b, nir_vec4(&b, nir_imm_float(&b, 0.25f),
-                                nir_imm_float(&b, 0.5f),
-                                nir_imm_float(&b, 0.75f),
-                                nir_imm_float(&b, 1.0f)));
-   nir_store_output(&b, depth, nir_imm_int(&b, 0), .base = 0,
+   nir_def *c0 = nir_imm_float(&b, 0.25f);
+   nir_def *c1 = nir_imm_float(&b, 0.5f);
+   nir_def *c2 = nir_imm_float(&b, 0.75f);
+   nir_def *c3 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, c0, c1, c2, c3));
+   nir_def *doi = nir_imm_int(&b, 0);
+   nir_store_output(&b, depth, doi, .base = 0,
                     .write_mask = 0x1, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DEPTH,
                     .io_semantics.num_slots = 1);
@@ -1916,11 +1927,14 @@ build_fs_stencil_value(bool depth)
    nir_def *value = nir_load_interpolated_input(
       &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
       .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
-   fs_store_colour(&b, nir_vec4(&b, nir_imm_float(&b, 0.25f),
-                                nir_imm_float(&b, 0.5f),
-                                nir_imm_float(&b, 0.75f),
-                                nir_imm_float(&b, 1.0f)));
-   nir_store_output(&b, nir_f2i32(&b, value), nir_imm_int(&b, 0), .base = 0,
+   nir_def *c0 = nir_imm_float(&b, 0.25f);
+   nir_def *c1 = nir_imm_float(&b, 0.5f);
+   nir_def *c2 = nir_imm_float(&b, 0.75f);
+   nir_def *c3 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, c0, c1, c2, c3));
+   nir_def *si = nir_imm_int(&b, 0);
+   nir_def *sv = nir_f2i32(&b, value);
+   nir_store_output(&b, sv, si, .base = 0,
                     .write_mask = 0x1, .src_type = nir_type_int32,
                     .io_semantics.location = FRAG_RESULT_STENCIL,
                     .io_semantics.num_slots = 1);
@@ -8796,9 +8810,13 @@ build_vs_g17g_float_selects(void)
    nir_def *a = nir_channel(&b, attr, 0);
    nir_def *v = nir_channel(&b, attr, 1);
    nir_def *w = nir_channel(&b, attr, 2);
-   nir_def *zero_or_v = nir_bcsel(&b, nir_flt(&b, a, nir_imm_float(&b, -1.0f)),
-                                  nir_imm_float(&b, 0.0f), v);
-   nir_def *v_or_w = nir_bcsel(&b, nir_flt(&b, a, nir_imm_float(&b, 2.0f)), v, w);
+   nir_def *neg1 = nir_imm_float(&b, -1.0f);
+   nir_def *lt1 = nir_flt(&b, a, neg1);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *zero_or_v = nir_bcsel(&b, lt1, zero, v);
+   nir_def *two = nir_imm_float(&b, 2.0f);
+   nir_def *lt2 = nir_flt(&b, a, two);
+   nir_def *v_or_w = nir_bcsel(&b, lt2, v, w);
    nir_def *pos[4] = {zero_or_v, v_or_w, nir_imm_float(&b, 0.0f),
                       nir_imm_float(&b, 1.0f)};
    for (unsigned c = 0; c < 4; ++c)
