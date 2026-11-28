@@ -350,9 +350,11 @@ build_vs_glmark2_ideas(void)
 
    nir_def *size = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *scaled = nir_fmul_imm(&b, nir_fadd_imm(&b, size, -10.0f), 0.5f);
+   __auto_type _ao0 = nir_flt(&b, nir_imm_float(&b, 100.0f), size);
+   __auto_type _ao1 = nir_imm_float(&b, 0.0f);
    nir_def *point_size = nir_bcsel(
-      &b, nir_flt(&b, nir_imm_float(&b, 100.0f), size), scaled,
-      nir_imm_float(&b, 0.0f));
+      &b, _ao0, scaled,
+      _ao1);
    nir_def *outputs[] = {
       size, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
       nir_imm_float(&b, 1.0f), point_size,
@@ -652,8 +654,10 @@ build_vs_vkcube_vbo_ubo(void)
    nir_def *set = nir_load_preamble(&b, 1, 64, .base = root + 4);
    nir_def *descriptor = nir_load_global_constant(
       &b, 4, 32, set, .align_mul = 16, .access = ACCESS_CAN_SPECULATE);
+   __auto_type _ao2 = nir_channel(&b, descriptor, 0);
+   __auto_type _ao3 = nir_channel(&b, descriptor, 1);
    nir_def *ubo = nir_pack_64_2x32_split(
-      &b, nir_channel(&b, descriptor, 0), nir_channel(&b, descriptor, 1));
+      &b, _ao2, _ao3);
 
    nir_def *column[4];
    for (unsigned c = 0; c < ARRAY_SIZE(column); ++c) {
@@ -664,15 +668,26 @@ build_vs_vkcube_vbo_ubo(void)
 
    nir_def *transformed[4];
    for (unsigned row = 0; row < ARRAY_SIZE(transformed); ++row) {
+      __auto_type _ao4 = nir_channel(&b, position, 0);
+      __auto_type _ao5 = nir_channel(&b, column[0], row);
+      __auto_type _ao7 = nir_channel(&b, position, 1);
+      __auto_type _ao8 = nir_channel(&b, column[1], row);
+      __auto_type _ao10 = nir_channel(&b, position, 2);
+      __auto_type _ao11 = nir_channel(&b, column[2], row);
+      __auto_type _ao13 = nir_channel(&b, position, 3);
+      __auto_type _ao14 = nir_channel(&b, column[3], row);
+      __auto_type _ao12 = nir_fmul(&b, _ao13,
+         _ao14);
+      __auto_type _ao9 = nir_ffma(&b, _ao10,
+         _ao11,
+         _ao12);
+      __auto_type _ao6 = nir_ffma(
+            &b, _ao7,
+         _ao8,
+         _ao9);
       transformed[row] = nir_ffma(
-         &b, nir_channel(&b, position, 0), nir_channel(&b, column[0], row),
-         nir_ffma(
-            &b, nir_channel(&b, position, 1),
-            nir_channel(&b, column[1], row),
-            nir_ffma(&b, nir_channel(&b, position, 2),
-                     nir_channel(&b, column[2], row),
-                     nir_fmul(&b, nir_channel(&b, position, 3),
-                              nir_channel(&b, column[3], row)))));
+         &b, _ao4, _ao5,
+         _ao6);
    }
 
    for (unsigned c = 0; c < 4; ++c) {
@@ -938,9 +953,11 @@ test_g17p_background_f16_clear_narrowing(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P f16 background clear");
    b.shader->info.internal = true;
+   __auto_type _ao15 = nir_load_preamble(&b, 4, 32, .base = 4);
+   __auto_type _ao16 = nir_undef(&b, 2, 16);
    nir_store_local_pixel_agx(
-      &b, nir_load_preamble(&b, 4, 32, .base = 4),
-      nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16), .base = 0,
+      &b, _ao15,
+      nir_imm_intN_t(&b, 0xff, 16), _ao16, .base = 0,
       .write_mask = 0xf, .format = PIPE_FORMAT_R16_FLOAT);
    nir_shader *nir = fs_finish(&b);
 
@@ -1109,10 +1126,14 @@ build_fs_flat_colour(float red, float green, float blue)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 flat triangle FS");
 
-   fs_store_colour(&b, nir_vec4(&b, nir_imm_float(&b, red),
-                                nir_imm_float(&b, green),
-                                nir_imm_float(&b, blue),
-                                nir_imm_float(&b, 1.0f)));
+   __auto_type _ao17 = nir_imm_float(&b, red);
+   __auto_type _ao18 = nir_imm_float(&b, green);
+   __auto_type _ao19 = nir_imm_float(&b, blue);
+   __auto_type _ao20 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, _ao17,
+      _ao18,
+      _ao19,
+      _ao20));
    return fs_finish(&b);
 }
 
@@ -1566,12 +1587,16 @@ build_fs_alpha_discard_word(void)
    nir_def *colour = nir_load_interpolated_input(
       &b, 4, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
       .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
-   nir_def *c = nir_feq(&b, nir_channel(&b, colour, 3), nir_imm_float(&b, 0));
+   __auto_type _ao21 = nir_channel(&b, colour, 3);
+   __auto_type _ao22 = nir_imm_float(&b, 0);
+   nir_def *c = nir_feq(&b, _ao21, _ao22);
    nir_def *killed = nir_bcsel(&b, c, nir_imm_intN_t(&b, 0xff, 16),
                                nir_imm_intN_t(&b, 0, 16));
    nir_def *tests = nir_load_preamble(&b, 1, 16, .base = 0);
-   nir_sample_mask_agx(&b, nir_ior(&b, tests, killed),
-                       nir_ixor(&b, killed, nir_imm_intN_t(&b, 0xff, 16)));
+   __auto_type _ao23 = nir_ior(&b, tests, killed);
+   __auto_type _ao24 = nir_ixor(&b, killed, nir_imm_intN_t(&b, 0xff, 16));
+   nir_sample_mask_agx(&b, _ao23,
+      _ao24);
    fs_store_colour(&b, colour);
    b.shader->info.fs.uses_discard = true;
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
@@ -1592,17 +1617,23 @@ build_fs_kill_then_alpha_discard_word(void)
    nir_def *colour = nir_load_interpolated_input(
       &b, 4, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
       .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
-   nir_def *first = nir_flt(&b, nir_channel(&b, colour, 0),
-                            nir_imm_float(&b, 0.5));
+   __auto_type _ao25 = nir_channel(&b, colour, 0);
+   __auto_type _ao26 = nir_imm_float(&b, 0.5);
+   nir_def *first = nir_flt(&b, _ao25,
+      _ao26);
    nir_sample_mask_agx(&b, nir_bcsel(&b, first, nir_imm_intN_t(&b, 0xff, 16),
                                      nir_imm_intN_t(&b, 0, 16)),
                        nir_imm_intN_t(&b, 0, 16));
-   nir_def *c = nir_feq(&b, nir_channel(&b, colour, 3), nir_imm_float(&b, 0));
+   __auto_type _ao27 = nir_channel(&b, colour, 3);
+   __auto_type _ao28 = nir_imm_float(&b, 0);
+   nir_def *c = nir_feq(&b, _ao27, _ao28);
    nir_def *killed = nir_bcsel(&b, c, nir_imm_intN_t(&b, 0xff, 16),
                                nir_imm_intN_t(&b, 0, 16));
    nir_def *tests = nir_load_preamble(&b, 1, 16, .base = 0);
-   nir_sample_mask_agx(&b, nir_ior(&b, tests, killed),
-                       nir_ixor(&b, killed, nir_imm_intN_t(&b, 0xff, 16)));
+   __auto_type _ao29 = nir_ior(&b, tests, killed);
+   __auto_type _ao30 = nir_ixor(&b, killed, nir_imm_intN_t(&b, 0xff, 16));
+   nir_sample_mask_agx(&b, _ao29,
+      _ao30);
    fs_store_colour(&b, colour);
    b.shader->info.fs.uses_discard = true;
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
@@ -2138,9 +2169,11 @@ test_g17p_halfword_tile_widening(void)
             nir_imm_intN_t(&b, 0xff, 16), .base = 0,
             .format = PIPE_FORMAT_R16_UINT);
          value = nir_u2u32(&b, value);
+         __auto_type _ao31 = nir_inot(&b, value);
+         __auto_type _ao32 = nir_undef(&b, 2, 16);
          nir_store_local_pixel_agx(
-            &b, nir_inot(&b, value), nir_imm_intN_t(&b, 0xff, 16),
-            nir_undef(&b, 2, 16), .base = 0,
+            &b, _ao31, nir_imm_intN_t(&b, 0xff, 16),
+            _ao32, .base = 0,
             .write_mask = BITFIELD_MASK(channels),
             .format = PIPE_FORMAT_R32_UINT);
          /* Tile I/O is already lowered, as in a specialized blend epilog. */
@@ -2574,9 +2607,13 @@ test_g17g_texture_queries(void)
          nir_imm_false(&b), nir_imm_true(&b));
       nir_def *samples = libagx_texture_samples_gen10(&b, ptr);
       nir_def *levels = libagx_texture_levels_gen10(&b, ptr);
-      nir_def *result = nir_vec4(&b, nir_channel(&b, size, 0),
-         nir_channel(&b, size, 1), nir_channel(&b, size, 2),
-         nir_ior(&b, nir_ishl_imm(&b, samples, 8), levels));
+      __auto_type _ao33 = nir_channel(&b, size, 0);
+      __auto_type _ao34 = nir_channel(&b, size, 1);
+      __auto_type _ao35 = nir_channel(&b, size, 2);
+      __auto_type _ao36 = nir_ior(&b, nir_ishl_imm(&b, samples, 8), levels);
+      nir_def *result = nir_vec4(&b, _ao33,
+         _ao34, _ao35,
+         _ao36);
       nir_store_output(&b, result, nir_imm_int(&b, 0),
                        .write_mask = 15, .src_type = nir_type_uint32,
                        .io_semantics.location = FRAG_RESULT_DATA0,
@@ -2961,8 +2998,10 @@ test_g17p_storage_read_zero_lod_compile(void)
       b.shader->info.workgroup_size[2] = 1;
       nir_def *gid = nir_load_global_invocation_id(&b, 32);
       nir_def *zero = nir_imm_int(&b, 0);
-      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
-                               nir_channel(&b, gid, 1), zero, zero);
+      __auto_type _ao37 = nir_channel(&b, gid, 0);
+      __auto_type _ao38 = nir_channel(&b, gid, 1);
+      nir_def *coord = nir_vec4(&b, _ao37,
+         _ao38, zero, zero);
       const enum pipe_format format = mode == 2 ? PIPE_FORMAT_R8G8B8A8_UINT
                                                 : PIPE_FORMAT_R32_UINT;
       nir_def *handle = mode == 0 ? nir_bindless_image_agx(
@@ -3043,14 +3082,18 @@ test_g17p_formatless_robust_image_load(void)
                "G17P formatless robust image load");
             nir_def *handle =
                nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+            __auto_type _ao39 = nir_imm_ivec4(&b, 7, 3, 0, 0);
+            __auto_type _ao40 = nir_imm_int(&b, 0);
             /* x = 7 is outside the 4x4 image below. */
             nir_def *load = nir_bindless_image_load(
-               &b, 4, 32, handle, nir_imm_ivec4(&b, 7, 3, 0, 0),
-               nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16),
+               &b, 4, 32, handle, _ao39,
+               _ao40, nir_imm_intN_t(&b, 0, 16),
                .image_dim = GLSL_SAMPLER_DIM_2D,
                .format = formatted ? PIPE_FORMAT_R32_FLOAT : PIPE_FORMAT_NONE,
                .dest_type = nir_type_float32);
-            nir_store_ssbo(&b, load, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            __auto_type _ao41 = nir_imm_int(&b, 0);
+            __auto_type _ao42 = nir_imm_int(&b, 0);
+            nir_store_ssbo(&b, load, _ao41, _ao42,
                            .write_mask = 15, .align_mul = 16);
             b.shader->info.num_ssbos = 1;
             agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, robust, 0, false);
@@ -3146,7 +3189,9 @@ test_g17p_robust_texel_fetch_value(void)
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+      __auto_type _ao43 = nir_imm_int(&b, 0);
+      __auto_type _ao44 = nir_imm_int(&b, 0);
+      nir_store_ssbo(&b, &tex->def, _ao43, _ao44,
                      .write_mask = 15, .align_mul = 16);
       b.shader->info.num_ssbos = 1;
       agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, true, 0, false);
@@ -3275,7 +3320,9 @@ test_g17p_buffer_metadata(void)
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+      __auto_type _ao45 = nir_imm_int(&b, 0);
+      __auto_type _ao46 = nir_imm_int(&b, 0);
+      nir_store_ssbo(&b, &tex->def, _ao45, _ao46,
                      .write_mask = 15, .align_mul = 16);
       b.shader->info.num_ssbos = 1;
       agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
@@ -3554,9 +3601,13 @@ test_g17p_query_lod_compile(void)
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
       nir_def_init(&tex->instr, &tex->def, 2, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      fs_store_colour(&b, nir_vec4(&b, nir_channel(&b, &tex->def, 0),
-                                   nir_channel(&b, &tex->def, 1),
-                                   nir_imm_float(&b, 0), nir_imm_float(&b, 1)));
+      __auto_type _ao47 = nir_channel(&b, &tex->def, 0);
+      __auto_type _ao48 = nir_channel(&b, &tex->def, 1);
+      __auto_type _ao49 = nir_imm_float(&b, 0);
+      __auto_type _ao50 = nir_imm_float(&b, 1);
+      fs_store_colour(&b, nir_vec4(&b, _ao47,
+         _ao48,
+         _ao49, _ao50));
       b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
       b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
       NIR_PASS(_, b.shader, agx_nir_lower_texture_for_generation,
@@ -3617,10 +3668,15 @@ test_g17p_compute_form_vertex_shader(void)
       MESA_SHADER_VERTEX, &agx_nir_options, "G17P compute-form VS");
    nir_def *id = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *iid = nir_u2f32(&b, nir_load_instance_id(&b));
-   nir_def *pos = nir_vec4(&b, id, iid, nir_imm_float(&b, 0.0f),
-                           nir_imm_float(&b, 1.0f));
-   nir_def *var = nir_vec4(&b, nir_fmul_imm(&b, id, 0.5f), iid,
-                           nir_imm_float(&b, 0.25f), nir_imm_float(&b, 0.75f));
+   __auto_type _ao51 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao52 = nir_imm_float(&b, 1.0f);
+   nir_def *pos = nir_vec4(&b, id, iid, _ao51,
+      _ao52);
+   __auto_type _ao53 = nir_fmul_imm(&b, id, 0.5f);
+   __auto_type _ao54 = nir_imm_float(&b, 0.25f);
+   __auto_type _ao55 = nir_imm_float(&b, 0.75f);
+   nir_def *var = nir_vec4(&b, _ao53, iid,
+      _ao54, _ao55);
    nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 15,
                     .io_semantics.location = VARYING_SLOT_POS,
                     .io_semantics.num_slots = 1);
@@ -3828,9 +3884,12 @@ test_g17p_cube_array_shadow_level_varyings(bool bias)
                                      nir_channel(&b, lod_ref, 0));
    nir_def_init(&tex->instr, &tex->def, 1, 32);
    nir_builder_instr_insert(&b, &tex->instr);
-   fs_store_colour(&b, nir_vec4(&b, &tex->def, nir_imm_float(&b, 0.0f),
-                                nir_imm_float(&b, 0.0f),
-                                nir_imm_float(&b, 1.0f)));
+   __auto_type _ao56 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao57 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao58 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, &tex->def, _ao56,
+      _ao57,
+      _ao58));
    b.shader->info.inputs_read =
       BITFIELD64_BIT(VARYING_SLOT_VAR0) | BITFIELD64_BIT(VARYING_SLOT_VAR1);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
@@ -3879,9 +3938,11 @@ test_g17p_explicit_texture_transactions(bool red_only)
    nir_def *lod = nir_channel(&b, input, 2);
    nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
    for (unsigned i = 0; i < 10; ++i) {
-      nir_def *uv = nir_vec2(&b, nir_fadd_imm(&b, nir_channel(&b, input, 0),
-                                           i * 0.03125f),
-                              nir_channel(&b, input, 1));
+      __auto_type _ao59 = nir_fadd_imm(&b, nir_channel(&b, input, 0),
+                                           i * 0.03125f);
+      __auto_type _ao60 = nir_channel(&b, input, 1);
+      nir_def *uv = nir_vec2(&b, _ao59,
+         _ao60);
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
       tex->op = nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -3961,9 +4022,12 @@ test_g17p_array_shadow_register_lod(bool bias)
                                      nir_channel(&b, lod_ref, 0));
    nir_def_init(&tex->instr, &tex->def, 1, 32);
    nir_builder_instr_insert(&b, &tex->instr);
-   fs_store_colour(&b, nir_vec4(&b, &tex->def, nir_imm_float(&b, 0.0f),
-                                nir_imm_float(&b, 0.0f),
-                                nir_imm_float(&b, 1.0f)));
+   __auto_type _ao61 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao62 = nir_imm_float(&b, 0.0f);
+   __auto_type _ao63 = nir_imm_float(&b, 1.0f);
+   fs_store_colour(&b, nir_vec4(&b, &tex->def, _ao61,
+      _ao62,
+      _ao63));
    b.shader->info.inputs_read =
       BITFIELD64_BIT(VARYING_SLOT_VAR0) | BITFIELD64_BIT(VARYING_SLOT_VAR1);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
@@ -4367,10 +4431,13 @@ test_indexed_array_and_3d_compile(void)
       MESA_SHADER_FRAGMENT, &agx_nir_options,
       "G17P indexed compositor array and 3D samples");
    nir_def *set = nir_load_descriptor_set_agx(&b, 0);
+   __auto_type _ao64 = nir_imm_float(&b, 0.25f);
+   __auto_type _ao65 = nir_imm_float(&b, 0.75f);
+   __auto_type _ao66 = nir_imm_float(&b, 1.0f);
    nir_tex_instr *array = indexed_sample(
       &b, set, 0, GLSL_SAMPLER_DIM_2D, true,
-      nir_vec3(&b, nir_imm_float(&b, 0.25f), nir_imm_float(&b, 0.75f),
-               nir_imm_float(&b, 1.0f)));
+      nir_vec3(&b, _ao64, _ao65,
+      _ao66));
    nir_tex_instr *three_d = indexed_sample(
       &b, set, 72, GLSL_SAMPLER_DIM_3D, false,
       nir_imm_vec3(&b, 0.125f, 0.5f, 0.875f));
@@ -5096,8 +5163,10 @@ test_g17p_shadow_runtime_offset_compile(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options,
       "G17P shadow bias with runtime offset");
+   __auto_type _ao67 = nir_imm_int64(&b, 0);
+   __auto_type _ao68 = nir_imm_int(&b, 0);
    nir_def *offset = nir_load_constant_agx(
-      &b, 2, 32, nir_imm_int64(&b, 0), nir_imm_int(&b, 0),
+      &b, 2, 32, _ao67, _ao68,
       .format = PIPE_FORMAT_R32_UINT, .sign_extend = true);
    nir_def *image =
       nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
@@ -5173,8 +5242,10 @@ build_cs_storage_image(unsigned mode)
                   : GLSL_SAMPLER_DIM_2D;
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
-                             nir_channel(&b, gid, 1), zero, zero);
+   __auto_type _ao69 = nir_channel(&b, gid, 0);
+   __auto_type _ao70 = nir_channel(&b, gid, 1);
+   nir_def *coord = nir_vec4(&b, _ao69,
+      _ao70, zero, zero);
    nir_def *texture = nir_bindless_image_agx(
       &b, nir_imm_int(&b, 64), .desc_set = 0);
    nir_def *pbe = nir_bindless_image_agx(
@@ -5183,8 +5254,10 @@ build_cs_storage_image(unsigned mode)
       nir_def *descriptor = nir_load_from_texture_handle_agx(&b, texture);
       nir_def *width = nir_load_global_constant(
          &b, 1, 32, descriptor, .align_mul = 4);
-      coord = nir_vec4(&b, nir_iand(&b, nir_channel(&b, gid, 0), width),
-                       nir_channel(&b, gid, 1), zero, zero);
+      __auto_type _ao71 = nir_iand(&b, nir_channel(&b, gid, 0), width);
+      __auto_type _ao72 = nir_channel(&b, gid, 1);
+      coord = nir_vec4(&b, _ao71,
+         _ao72, zero, zero);
    }
    if (mode == 5)
       nir_push_if(&b, nir_ult_imm(&b, nir_channel(&b, gid, 0), 4));
@@ -5434,8 +5507,10 @@ build_cs_2d_image_access(bool store)
    nir_def *deref = &nir_build_deref_var(&b, image)->def;
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
-                             nir_channel(&b, gid, 1), zero, zero);
+   __auto_type _ao73 = nir_channel(&b, gid, 0);
+   __auto_type _ao74 = nir_channel(&b, gid, 1);
+   nir_def *coord = nir_vec4(&b, _ao73,
+      _ao74, zero, zero);
 
    if (store) {
       nir_image_deref_store(
@@ -5568,8 +5643,10 @@ build_cs_sampled_storage(unsigned mode)
    b.shader->info.workgroup_size[2] = 1;
 
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
-   nir_def *coord2 = nir_vec2(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)),
-                              nir_u2f32(&b, nir_channel(&b, gid, 1)));
+   __auto_type _ao75 = nir_u2f32(&b, nir_channel(&b, gid, 0));
+   __auto_type _ao76 = nir_u2f32(&b, nir_channel(&b, gid, 1));
+   nir_def *coord2 = nir_vec2(&b, _ao75,
+      _ao76);
    nir_def *texture = nir_bindless_image_agx(
       &b, nir_imm_int(&b, 0), .desc_set = 0);
    nir_def *sampler = nir_bindless_sampler_agx(
@@ -5590,8 +5667,10 @@ build_cs_sampled_storage(unsigned mode)
    nir_builder_instr_insert(&b, &sample->instr);
 
    nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *coord4 = nir_vec4(&b, nir_channel(&b, gid, 0),
-                              nir_channel(&b, gid, 1), zero, zero);
+   __auto_type _ao77 = nir_channel(&b, gid, 0);
+   __auto_type _ao78 = nir_channel(&b, gid, 1);
+   nir_def *coord4 = nir_vec4(&b, _ao77,
+      _ao78, zero, zero);
    nir_def *pbe = nir_bindless_image_agx(
       &b, nir_imm_int(&b, 32), .desc_set = 1);
    nir_def *value = mode == 2
@@ -5826,9 +5905,11 @@ test_buffer_fetch_r32_store(void)
       .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = nir_type_uint32);
    nir_def *pbe = nir_bindless_image_agx(
       &b, nir_imm_int(&b, 128), .desc_set = 0);
+   __auto_type _ao79 = nir_vec4(&b, index, index, zero, zero);
+   __auto_type _ao80 = nir_channel(&b, value, 0);
    nir_bindless_image_store(
-      &b, pbe, nir_vec4(&b, index, index, zero, zero), zero,
-      nir_channel(&b, value, 0), zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+      &b, pbe, _ao79, zero,
+      _ao80, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
       .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32,
       .access = ACCESS_NON_READABLE);
    agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
@@ -6188,9 +6269,11 @@ test_g17g_eot_block_store(void)
    for (unsigned i = 0; i < ARRAY_SIZE(admitted); ++i) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "G17G RT0 EOT");
+      __auto_type _ao81 = nir_imm_int(&b, 0);
+      __auto_type _ao82 = nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
       nir_image_store_block_agx(
-         &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, 0),
-         nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2),
+         &b, nir_imm_intN_t(&b, 0, 16), _ao81,
+         _ao82,
          .format = admitted[i].format, .image_dim = GLSL_SAMPLER_DIM_2D,
          .image_array = false, .explicit_coord = true);
       agx_preprocess_nir(b.shader);
@@ -6858,9 +6941,12 @@ test_g17p_layered_eot_block_store(void)
          MESA_SHADER_COMPUTE, &agx_nir_options, "G17P layered RT0 EOT");
       nir_def *xy =
          nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+      __auto_type _ao83 = nir_channel(&b, xy, 0);
+      __auto_type _ao84 = nir_channel(&b, xy, 1);
+      __auto_type _ao85 = nir_u2u32(&b, nir_load_layer_id(&b));
       nir_def *coords =
-         nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                  nir_u2u32(&b, nir_load_layer_id(&b)));
+         nir_vec3(&b, _ao83, _ao84,
+         _ao85);
       nir_image_store_block_agx(
          &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, 0), coords,
          .format = cases[i].physical, .image_dim = GLSL_SAMPLER_DIM_2D,
@@ -7466,9 +7552,11 @@ build_fs_meta_rgba_upload(void)
    nir_def *source = nir_load_global_constant(
       &b, 1, 64, root, .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
    nir_def *xy = nir_u2u32(&b, nir_load_pixel_coord(&b));
+   __auto_type _ao86 = nir_channel(&b, xy, 0);
+   __auto_type _ao87 = nir_imul_imm(&b, nir_channel(&b, xy, 1), 256);
    nir_def *pixel = nir_iadd(
-      &b, nir_channel(&b, xy, 0),
-      nir_imul_imm(&b, nir_channel(&b, xy, 1), 256));
+      &b, _ao86,
+      _ao87);
    nir_def *address =
       nir_iadd(&b, source, nir_u2u64(&b, nir_imul_imm(&b, pixel, 4)));
    nir_def *packed =
@@ -7511,9 +7599,11 @@ build_fs_native_trig_precision(bool half)
       sine = nir_f2f32(&b, sine);
       cosine = nir_f2f32(&b, cosine);
    }
+   __auto_type _ao88 = nir_fmul(&b, sine, nir_frcp(&b, cosine));
+   __auto_type _ao89 = nir_imm_float(&b, 1);
    fs_store_colour(&b, nir_vec4(&b, sine, cosine,
-                               nir_fmul(&b, sine, nir_frcp(&b, cosine)),
-                               nir_imm_float(&b, 1)));
+      _ao88,
+      _ao89));
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    agx_preprocess_nir_g17p(b.shader);
@@ -7565,9 +7655,13 @@ build_fs_funops(void)
    nir_def *x = nir_channel(&b, v, 0);
    nir_def *y = nir_channel(&b, v, 1);
 
-   fs_store_colour(&b, nir_vec4(&b, nir_ffloor(&b, x), nir_fexp2(&b, y),
-                                nir_flog2(&b, nir_fabs(&b, x)),
-                                nir_ddx(&b, y)));
+   __auto_type _ao90 = nir_ffloor(&b, x);
+   __auto_type _ao91 = nir_fexp2(&b, y);
+   __auto_type _ao92 = nir_flog2(&b, nir_fabs(&b, x));
+   __auto_type _ao93 = nir_ddx(&b, y);
+   fs_store_colour(&b, nir_vec4(&b, _ao90, _ao91,
+      _ao92,
+      _ao93));
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    return fs_finish(&b);
 }
@@ -7780,12 +7874,17 @@ build_fs_hyprland_cm_mixed_add(void)
    nir_def *sum = nir_fadd(&b, x, nir_f2f32(&b, half));
    nir_def *mixed_compare = nir_bcsel(
       &b, nir_fge(&b, half, nir_imm_floatN_t(&b, 0.5, 16)), x, y);
+   __auto_type _ao94 = nir_fge(&b, x, nir_fabs(&b, y));
+   __auto_type _ao95 = nir_channel(&b, input, 1);
+   __auto_type _ao96 = nir_channel(&b, input, 3);
    nir_def *absolute_compare = nir_bcsel(
-      &b, nir_fge(&b, x, nir_fabs(&b, y)),
-      nir_channel(&b, input, 1), nir_channel(&b, input, 3));
+      &b, _ao94,
+      _ao95, _ao96);
+   __auto_type _ao97 = nir_flt(&b, half, nir_imm_floatN_t(&b, 0.0, 16));
+   __auto_type _ao98 = nir_imm_float(&b, 0.0);
    nir_def *register_or_zero = nir_bcsel(
-      &b, nir_flt(&b, half, nir_imm_floatN_t(&b, 0.0, 16)), x,
-      nir_imm_float(&b, 0.0));
+      &b, _ao97, x,
+      _ao98);
    fs_store_colour(
       &b, nir_vec4(&b, sum, mixed_compare, absolute_compare,
                    register_or_zero));
@@ -7898,8 +7997,10 @@ build_fs_chromium_minifloat_branch(void)
    nir_builder_instr_insert(&b, &tex->instr);
    nir_def *then_value = &tex->def;
    nir_push_else(&b, NULL);
-   nir_def *else_value = nir_vec4(&b, x, nir_channel(&b, input, 1), x,
-                                  nir_imm_float(&b, 1.0f));
+   __auto_type _ao99 = nir_channel(&b, input, 1);
+   __auto_type _ao100 = nir_imm_float(&b, 1.0f);
+   nir_def *else_value = nir_vec4(&b, x, _ao99, x,
+      _ao100);
    nir_pop_if(&b, NULL);
 
    nir_def *selected = nir_if_phi(&b, then_value, else_value);
@@ -8028,10 +8129,13 @@ build_fs_glmark2_control(void)
    nir_def *v = nir_f2f16(&b, nir_channel(&b, input, 0));
    nir_def *rounded = nir_ffloor(&b, v);
    nir_def *fraction = nir_fsub(&b, v, rounded);
+   __auto_type _ao101 = nir_fge(&b, v, nir_imm_floatN_t(&b, 0.5, 16));
+   __auto_type _ao102 = nir_f2f16(&b, nir_channel(&b, input, 1));
+   __auto_type _ao103 = nir_f2f16(&b, nir_channel(&b, input, 2));
    nir_def *choice = nir_bcsel(
-      &b, nir_fge(&b, v, nir_imm_floatN_t(&b, 0.5, 16)),
-      nir_f2f16(&b, nir_channel(&b, input, 1)),
-      nir_f2f16(&b, nir_channel(&b, input, 2)));
+      &b, _ao101,
+      _ao102,
+      _ao103);
    fs_store_colour(&b, nir_vec4(&b, v, rounded, fraction, choice));
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    return fs_finish(&b);
@@ -8147,8 +8251,10 @@ build_fs_glmark2_terrain_offset(void)
       &b, nir_imm_floatN_t(&b, 0.5, 16), nir_fneg(&b, v));
    nir_def *absolute_fma = nir_ffma(
       &b, v, nir_fabs(&b, w), nir_imm_floatN_t(&b, 0.25, 16));
+   __auto_type _ao104 = nir_fneg(&b, v);
+   __auto_type _ao105 = nir_fneg(&b, w);
    nir_def *negative_sum =
-      nir_fadd(&b, nir_fneg(&b, v), nir_fneg(&b, w));
+      nir_fadd(&b, _ao104, _ao105);
    nir_def *threshold = nir_bcsel(
       &b, nir_fge(&b, v, w), negative_sum, nir_imm_floatN_t(&b, 0.0, 16));
    fs_store_colour(
@@ -8178,20 +8284,32 @@ build_fs_glmark2_terrain_noise(void)
    nir_def *x = nir_channel(&b, v32, 0);
    nir_def *y = nir_channel(&b, v32, 1);
 
+   __auto_type _ao108 = nir_imm_float(&b, 1.0);
+   __auto_type _ao109 = nir_fabs(&b, x);
+   __auto_type _ao106 = nir_fsub(&b, _ao108,
+      _ao109);
+   __auto_type _ao107 = nir_fabs(&b, y);
    /* h = 1.0 - |x| - |y| */
-   nir_def *h = nir_fsub(&b, nir_fsub(&b, nir_imm_float(&b, 1.0),
-                                      nir_fabs(&b, x)),
-                         nir_fabs(&b, y));
+   nir_def *h = nir_fsub(&b, _ao106,
+      _ao107);
+   __auto_type _ao110 = nir_imm_float(&b, 0.5);
+   __auto_type _ao111 = nir_fabs(&b, x);
+   __auto_type _ao112 = nir_fabs(&b, y);
    /* half * |x| + |y|: the immediate multiplier standing beside two absolute
     * register operands, exactly as the refusal printed it. */
-   nir_def *scaled = nir_ffma(&b, nir_imm_float(&b, 0.5), nir_fabs(&b, x),
-                              nir_fabs(&b, y));
+   nir_def *scaled = nir_ffma(&b, _ao110, _ao111,
+      _ao112);
+   __auto_type _ao113 = nir_imm_float(&b, -0.5);
+   __auto_type _ao114 = nir_fabs(&b, y);
    /* a negated immediate multiplier folds into the minifloat's sign bit */
-   nir_def *negated = nir_ffma(&b, nir_imm_float(&b, -0.5), x,
-                               nir_fabs(&b, y));
+   nir_def *negated = nir_ffma(&b, _ao113, x,
+      _ao114);
+   __auto_type _ao115 = nir_imm_float(&b, 0.25);
+   __auto_type _ao116 = nir_fabs(&b, x);
+   __auto_type _ao117 = nir_fneg(&b, nir_fabs(&b, y));
    /* and the addend's own negation rides the f65 bit */
-   nir_def *sub = nir_ffma(&b, nir_imm_float(&b, 0.25), nir_fabs(&b, x),
-                           nir_fneg(&b, nir_fabs(&b, y)));
+   nir_def *sub = nir_ffma(&b, _ao115, _ao116,
+      _ao117);
 
    fs_store_colour(&b, nir_vec4(&b, h, scaled, negated, sub));
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
