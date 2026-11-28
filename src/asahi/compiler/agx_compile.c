@@ -20380,6 +20380,11 @@ void
 agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
                                     const struct agx_shader_key *key)
 {
+   /* Alpha-to-coverage can introduce fragment coordinates after the main
+    * shader went through sysval lowering.
+    */
+   NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
+
    if (agx_isa_is_agx3(key->dev.encoding)) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                lower_g17p_halfword_tile_load, nir_metadata_control_flow, NULL);

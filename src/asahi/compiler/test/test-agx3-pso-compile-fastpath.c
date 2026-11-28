@@ -1200,6 +1200,34 @@ test_fp_math_ctrl_fast_paths(void)
    return ok;
 }
 
+static bool
+test_preoptimized_epilog_frag_coord(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_epilog_frag_coord");
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_export_agx(&b, x, .base = 0);
+
+   struct agx_shader_key key = g17p_key(false);
+   agx_prepare_preoptimized_epilog_nir(b.shader, &key);
+
+   bool lowered = false;
+   bool raw = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         lowered |= op == nir_intrinsic_load_pixel_coord;
+         raw |= op == nir_intrinsic_load_frag_coord;
+      }
+   }
+   ralloc_free(b.shader);
+   if (!lowered || raw)
+      fprintf(stderr, "preoptimized epilog did not lower fragment coordinates\n");
+   return lowered && !raw;
+}
+
 int
 main(void)
 {
@@ -1226,6 +1254,8 @@ main(void)
    ok &= test_postopt_fs_inline_equivalence();
    ok &= test_fp_math_ctrl_fast_paths();
    if (!ok)
+      return 1;
+   if (!test_preoptimized_epilog_frag_coord())
       return 1;
    puts("agx3_pso_compile_fastpath: PASS");
    return 0;
