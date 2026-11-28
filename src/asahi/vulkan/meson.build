@@ -199,6 +199,12 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil]),
     suite : ['asahi'])
 
+  test('hk_fragment_main_tests',
+    executable('hk_fragment_main_tests_test',
+      files('tests/test-hk-fragment-main-tests.c'),
+      include_directories : [include_directories('.')]),
+    suite : ['asahi'])
+
   test('hk_partial_mrt_hsr',
     executable('hk_partial_mrt_hsr_test',
       files('tests/test-hk-partial-mrt-hsr.c'),

@@ -42,9 +42,10 @@ extern "C" {
  * needed to compile fused variants, and to 52 / 40 when compute shaders
  * carry their proven submit-pack loop bounds. AGX3, classic and AGX2
  * move to 55 / 42 / 40 when tiled Sobel binaries gain an optional fused
- * Sobel + Canny NMS payload. */
-#define HK_AGX3_SHADER_BINARY_VERSION 55u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 42u
+ * Sobel + Canny NMS payload. AGX3 and classic move to 56 / 43 for the
+ * optional depth-only fragment main. */
+#define HK_AGX3_SHADER_BINARY_VERSION 56u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 43u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * and per-pipeline vertex input robustness in hk_shader_info.vs. */
 #define HK_AGX2_SHADER_BINARY_VERSION 40u

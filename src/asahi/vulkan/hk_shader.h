@@ -312,6 +312,8 @@ struct hk_shader {
    struct agx_shader_part b;
 
    struct hk_shader_info info;
+   /* Optional single-sample depth-only main with the test selector folded. */
+   struct hk_shader *static_tests_variant;
    /* G17P-only root prefix; serialized separately in its version-35 payload.
     * Keep hk_shader_info and version-34 payloads unchanged on other chips. */
    uint32_t root_descriptor_size;
