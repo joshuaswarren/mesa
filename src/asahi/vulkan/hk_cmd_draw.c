@@ -6702,6 +6702,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
 
+   const bool suspending = (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
    uint32_t clear_count = 0;
    VkClearAttachment clear_att[HK_MAX_RTS + 1];
    bool resolved_clear = false, resolved_clear_z = false,
@@ -6728,7 +6729,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       memcpy(render->color_att[i].clear_colour, &att_info->clearValue,
              sizeof(att_info->clearValue));
 
-      const bool stored = is_attachment_stored(att_info);
+      const bool stored = suspending || is_attachment_stored(att_info);
       if (!render->tilebuffer.spilled[i] && stored) {
          const uint32_t end_B =
             agx_tilebuffer_offset_B(&render->tilebuffer, i) +
@@ -6755,7 +6756,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       render->depth_att.clear_colour[0] =
          fui(attach_z->clearValue.depthStencil.depth);
 
-      resolved_clear_z = is_attachment_stored(attach_z);
+      resolved_clear_z = suspending || is_attachment_stored(attach_z);
    }
 
    if (attach_s != NULL && attach_s->imageView != VK_NULL_HANDLE &&
@@ -6768,7 +6769,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       render->stencil_att.clear_colour[1] =
          attach_s->clearValue.depthStencil.stencil;
 
-      resolved_clear_s = is_attachment_stored(attach_s);
+      resolved_clear_s = suspending || is_attachment_stored(attach_s);
    }
 
    if (clear_att[clear_count].aspectMask != 0)
@@ -6964,8 +6965,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (cs) {
-      cs->cr.eot.main = render->cr.eot.main;
-      cs->g17p_pass_ends = !(render->flags & VK_RENDERING_SUSPENDING_BIT);
+      if (!suspending_pass)
+         cs->cr.eot.main = render->cr.eot.main;
+      cs->g17p_pass_ends = !suspending_pass;
       hk_g17p_elide_untouched_color(cmd, cs);
 
       /* Precise depth store: see hk_pack_zls_control_final(). A

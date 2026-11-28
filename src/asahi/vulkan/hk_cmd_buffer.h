@@ -1930,6 +1930,12 @@ struct hk_cs {
     * accelerates queries. Implies CDM.
     */
    struct util_dynarray imm_writes;
+   /* True if any queued entry in imm_writes requires a preceding CDM cache
+    * flush for system-wide visibility (e.g. query availability writes). */
+   bool imm_writes_need_flush;
+   /* True if queued imm_writes must execute in strict submission order
+    * (e.g. VK_AMD_buffer_marker writes across distinct addresses). */
+   bool imm_writes_ordered;
    /* Bound query-pool byte ranges (struct hk_query_access_range) written by
     * imm_writes above, kept separate from oq_stamps so fallback availability
     * stores and deferred occlusion joins preserve GPU query access tracking. */
@@ -3418,6 +3424,7 @@ hk_cs_create(struct hk_cmd_buffer *cmd, bool compute)
 
 static inline void hk_flush_oq_pending(struct hk_cmd_buffer *cmd);
 static inline void hk_cs_destroy(struct hk_cs *cs);
+void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
@@ -3441,8 +3448,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
-   if (*ptr && (*ptr)->g18_dispatch_sealed)
+   if (*ptr && (*ptr)->g18_dispatch_sealed) {
+      if ((*ptr)->imm_writes.size)
+         hk_dispatch_imm_writes(cmd, *ptr);
       *ptr = NULL;
+   }
 
    /* A recorded dependency may have ordered the open general compute stream
     * after work that follows it in the list. It is then ended, and the work
@@ -3735,6 +3745,8 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->scissor);
    util_dynarray_fini(&cs->depth_bias);
    util_dynarray_fini(&cs->imm_writes);
+   cs->imm_writes_need_flush = false;
+   cs->imm_writes_ordered = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
@@ -3756,6 +3768,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    util_dynarray_fini(&cs->compute_resources);
    util_dynarray_fini(&cs->render_resources);
    util_dynarray_fini(&cs->imm_writes);
+   cs->imm_writes_need_flush = false;
+   cs->imm_writes_ordered = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
@@ -3765,7 +3779,6 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    pool->num_free_cs++;
 }
 
-void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd);
 void hk_resolve_deferred_oq_available(struct hk_cmd_buffer *cmd);
@@ -3860,6 +3873,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
          .value = 1,
       };
       util_dynarray_append(&cs->imm_writes, imm);
+      cs->imm_writes_need_flush = true;
       hk_cmd_note_imm_write_query_range(cmd, cs, p->handle, p->offset_B,
                                         p->avail_size);
       const struct hk_oq_stamp stamp = {

@@ -1623,6 +1623,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the previous launch's trailing barrier word in place (hk_cmd_dispatch.c).
        * Non-AGX2 command streams (such as G18G/HAL300), fullcdmbarrier, and
        * open graphics batches still end the compute stream as on the base. */
+      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size) {
+         uint8_t src_kinds, dst_kinds;
+         hk_sync_dependency_kinds(pDependencyInfo, false, &src_kinds,
+                                  &dst_kinds);
+         if (src_kinds & HK_SYNC_XFER)
+            hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+      }
       if (hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo))
          hk_cmd_buffer_end_compute(cmd);
 
@@ -1704,6 +1711,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * scope (hk_cdm_alias_scope()); where a later host import could add one,
     * the record is a patch site. */
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      hk_dispatch_imm_writes(cmd, cs);
+      cs = cmd->current_cs.cs;
+   }
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
@@ -5699,6 +5710,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          return;
       }
 
+      if (*target && (*target)->imm_writes.size && !cmd->sync.pin_cs)
+         hk_dispatch_imm_writes(cmd, *target);
       if (*target && (*target)->stats.cmds > 0 &&
           !(*target)->g18_dispatch_sealed && (*target)->imm_writes.size == 0)
          *target = NULL;
@@ -6587,6 +6600,28 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Flush inline occlusion availability before replacing and destroying cs. */
    if (unlikely(cmd->state.oq_pending_render == cs))
       hk_flush_oq_pending(cmd);
+
+   /* An in-pass buffer marker (and any in-pass timestamp moved onto post_gfx)
+    * depends on this render completing first. Keep the VDM render intact when
+    * it has clears or resolves to execute (process_empty_tiles); otherwise
+    * remove the genuinely empty stream and transfer its incoming dependencies
+    * onto post_gfx so we neither submit an empty VDM nor defer clears past
+    * post_gfx. */
+   if (cmd->sync.in_pass_marker_cs) {
+      if (cs->cr.process_empty_tiles) {
+         if (native_eot)
+            hk_init_empty_vdm_render_state(cs);
+         return false;
+      }
+      if (cmd->current_cs.post_gfx) {
+         hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep);
+         hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep_ta);
+      }
+      hk_sync_forget_stream(cmd, cs);
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+      return true;
+   }
 
    /* Fold whole-image single-sample clear-only render passes into deferred
     * clears so a following pass that loads (or re-clears) the attachment
