@@ -7294,7 +7294,7 @@ hk_static_tests_variant_matches(const struct hk_shader *main,
           !variant->info.fs.epilog_key.write_s &&
           !variant->info.fs.epilog_key.loc_written &&
           !main->info.fs.has_input_attachments &&
-          variant->root_descriptor_size <= main->root_descriptor_size;
+          hk_shader_root_size(variant) <= hk_shader_root_size(main);
 }
 
 static void hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
