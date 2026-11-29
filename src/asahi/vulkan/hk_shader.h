@@ -99,7 +99,14 @@ struct hk_shader_info {
           * device features. */
          uint8_t vertex_robustness;
          bool has_vertex_robustness;
-         uint8_t _pad[4];
+         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+          * gl_InstanceID separately: any instance read enters solely through
+          * gl_InstanceIndex (base_instance + instance_id). Consecutive
+          * indirect draws with identical vertex/index parameters and
+          * contiguous firstInstance can then coalesce into one instanced draw
+          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+         bool instance_index_only;
+         uint8_t _pad[3];
       } vs;
 
       struct {
@@ -317,8 +324,11 @@ struct hk_shader {
    struct agx_shader_part b;
 
    struct hk_shader_info info;
-   /* G17P-only root prefix; serialized separately in its version-35 payload.
-    * Keep hk_shader_info and version-34 payloads unchanged on other chips. */
+   /* Optional single-sample depth-only main with the test selector folded. */
+   struct hk_shader *static_tests_variant;
+   /* Root table prefix a compute shader (or native HAL200 graphics shader)
+    * reads (whole table for other stages, zero when unmeasured); serialized
+    * after hk_shader_info. */
    uint32_t root_descriptor_size;
    /* G17P mesh: 32-bit words each varying slot takes in the per-primitive
     * record (agx_gen1_mesh_record_layout()), serialized like the root prefix.
@@ -557,6 +567,10 @@ struct hk_byte_stencil_variant {
 struct hk_2d_stencil_variant {
    struct hk_2d_stencil_plan plan;
    struct hk_shader shader;
+   /* For a Sobel plan, the fused Sobel + Canny NMS kernel
+    * (hk_nir_build_sobel_nms()) the queue may run in place of this Sobel
+    * and the NMS after it. */
+   struct hk_compute_pair_producer *sobel_nms;
 };
 
 struct hk_compute_opt_variant {
@@ -833,6 +847,10 @@ struct hk_linked_shader {
    /* G17P stage programs of this executable, one per uniform-range layout,
     * patched with each draw's range addresses (struct hk_g17p_gfx_loader). */
    void *g17p_gfx_loaders;
+
+   /* Inline-immediate vertex Ioto programs for push-only vertex shaders
+    * (struct hk_g17p_inline_push_loader), published lock-free. */
+   void *g17p_inline_push_loaders;
 
    /* True if the VS prolog uses software indexing, either for geom/tess or
     * adjacency primitives.
@@ -1249,7 +1267,8 @@ void hk_g17p_lower_task_kernel(nir_shader *nir);
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
 
-/* Lower naturally aligned robust2 UBO loads via 64-byte record bounds checks. */
+/* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
+ * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */

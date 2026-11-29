@@ -288,6 +288,21 @@ test_signed_zero_minmax_select(void)
    }
 }
 
+/* AGX_CAP_CACHED_CMD_MEMORY is enabled across native AGX3 and M5; AGX2 keeps
+ * write-combined pools, and G18G/unadmitted chips keep it off until qualified. */
+static void
+test_cached_cmd_memory(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected =
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+         c == AGX_CHIP_G16G || c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CACHED_CMD_MEMORY) == expected, c);
+   }
+}
+
 /* AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED is enabled on the measured G13 rows
  * (G13G, G13X) only; AGX_CAP_FOLD_SHARED_OFFSETS also covers G14X. */
 static void
@@ -349,16 +364,16 @@ test_compute_coherent_store(void)
    }
 }
 
-/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C where queued >= 32 MiB
- * PBE buffer copies have been hardware-qualified; G17P serializes queued PBE
- * copies, and other M5 SKUs stay off until measured on hardware. */
+/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C and G17G, where queued
+ * >= 32 MiB PBE buffer copies have been hardware-qualified; G17P serializes
+ * queued PBE copies, and the other M5 SKUs stay off until measured on hardware. */
 static void
 test_pbe_queued_buffer_copy(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17C || c == AGX_CHIP_G17G),
                  c);
    }
 }
@@ -380,16 +395,23 @@ main(void)
    test_hal200_lossless_compression();
    test_hal200_msaa_color_compression();
    test_signed_zero_minmax_select();
+   test_cached_cmd_memory();
    test_g13_compute_codegen_caps();
    test_cdm_defer_flush();
    test_preamble_bases_low();
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G14X;
-      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) == expected,
-                 c);
+      const bool expected_smart_waits =
+         c == AGX_CHIP_G13G || c == AGX_CHIP_G14X;
+      const bool expected_hoist = c == AGX_CHIP_G14X;
       CHECK_CHIP(
-         agx_chip_has_cap(c, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS) == expected, c);
+         agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) ==
+            expected_smart_waits,
+         c);
+      CHECK_CHIP(
+         agx_chip_has_cap(c, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS) ==
+            expected_hoist,
+         c);
    }
    test_compute_coherent_store();
    test_pbe_queued_buffer_copy();

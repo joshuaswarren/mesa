@@ -95,6 +95,7 @@ init_base_fixture(struct hk_device *dev, struct hk_physical_device *pdev,
    p->exec_threads[1] = 16;
    p->exec_threads[2] = 1;
    p->root_va = UINT64_C(0x5a89abcde0);
+   p->root_size = sizeof(struct hk_root_descriptor_table);
 }
 
 static void
@@ -229,6 +230,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
                                                expected));
    CHECK(ioto_used == expected->length);
+   CHECK(hk_fused_compute_ioto_bound(&dev, &s, &p) >= ioto_used);
    CHECK(memcmp(ioto_buf, expected->bytes, ioto_used) == 0);
 
    /* Confirm that omitting the constant program produces different bytes, so

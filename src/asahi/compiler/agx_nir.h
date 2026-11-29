@@ -67,6 +67,7 @@ bool agx_nir_lower_lea(struct nir_shader *shader);
 bool agx_nir_fuse_selects(struct nir_shader *shader);
 bool agx_nir_fold_ineg_add(struct nir_shader *shader);
 bool agx_nir_m5_split_or_selects(struct nir_shader *shader);
+bool agx_nir_shift_amount_zero_or_16(struct nir_def *def, unsigned comp);
 bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
@@ -442,6 +443,9 @@ bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
                                   unsigned max_instrs, unsigned *widest);
+bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,
+                                     unsigned max_instrs, unsigned *widest,
+                                     bool rotate_main);
 bool agx_nir_unroll_and_jam(struct nir_shader *shader, unsigned factor,
                             unsigned *widest);
 bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);

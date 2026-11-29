@@ -35,6 +35,7 @@
 #include "hk_private.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
+#include "hk_fragment_main_tests.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
 #include "hk_sync.h"
@@ -1089,6 +1090,7 @@ enum hk_g17p_range_source {
 };
 
 struct hk_g17p_gfx_loader;
+struct hk_g17p_inline_push_loader;
 
 /* How a stage's uniform ranges derive from the draw state, recorded from a
  * collection by hk_g17p_graphics_uniform_ranges(), and the loader they were
@@ -1106,6 +1108,9 @@ struct hk_g17p_launch {
    /* Cached loader whose patch plan separates narrow bypass uploads (push or
     * VB slices) from gfx->root so steady-state bypass draws patch in O(1). */
    const struct hk_g17p_gfx_loader *bypass_loader;
+   /* Cached inline-immediate vertex loader when every uniform range is a push
+    * constant slice totaling 1..AGX3_INLINE_IMM_MAX_DWORDS dwords. */
+   const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_shader *hw_vs;
    uint16_t tile_size_px;
    uint8_t sample_size_B;
@@ -1139,10 +1144,12 @@ struct hk_g17p_graphics_ioto_cache_entry {
    /* The loader of the last draw, the program published from it and the
     * range addresses written into it (hk_g17p_publish_gfx_loader()). */
    const struct hk_g17p_gfx_loader *loader;
+   const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
 
    /* Inputs of the last admitted program (hk_upload_usc_words_internal()). */
    struct {
@@ -1202,6 +1209,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t min_lod_free_stages;
    uint32_t bind_tail_compact;
    const struct hk_g17p_gfx_loader *loader;
+   const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *linked_vs;
 
    /* The linked vertex program whose bound shaders can never take this path
@@ -1227,11 +1235,15 @@ struct hk_agx3_direct_draw_fast {
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
    struct hk_agx3_push_ioto_reloc push_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_push_range_sync push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t push_reloc_count;
    uint8_t push_range_count;
+   uint8_t push_inline_count;
    uint8_t topology;
    bool valid;
    bool indexed;
@@ -1240,6 +1252,7 @@ struct hk_agx3_direct_draw_fast {
    bool is_hal200;
    bool cached_cmd_mem;
    bool push_bypass_ready;
+   bool push_inline_imm;
 };
 
 struct hk_graphics_state {
@@ -3587,8 +3600,17 @@ hk_bound_fs_obj(struct hk_graphics_state *gfx)
 static inline struct hk_shader *
 hk_bound_fs(struct hk_cmd_buffer *cmd)
 {
-   return hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx),
-                        cmd->vk.dynamic_graphics_state.ms.rasterization_samples);
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_shader *fs =
+      hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx), dyn->ms.rasterization_samples);
+   if (fs && fs->static_tests_variant && !fs->info.fs.has_input_attachments &&
+       hk_fragment_main_tests_for_draw(
+          dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
+          dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
+          dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS,
+          dyn->ds.depth.bounds_test.enable))
+      return fs->static_tests_variant;
+   return fs;
 }
 
 /* The root prefix a launch of s reads from: its trimmed size, or the whole
@@ -3958,7 +3980,7 @@ hk_pipeline_stat_addr(struct hk_cmd_buffer *cmd,
       assert(util_bitcount(stat) == 1 && "by construction");
 
       uint32_t index;
-      const bool present =
+      UNUSED const bool present =
          hk_pipeline_statistics_report_index(flags, stat, &index);
       assert(present && "enabled statistic has a compact report index");
 
@@ -4134,6 +4156,8 @@ void hk_cmd_print_upload_stats(struct hk_cmd_buffer *cmd);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);
+uint64_t hk_cmd_buffer_upload_compute_root(struct hk_cmd_buffer *cmd,
+                                           const struct hk_shader *s);
 
 void hk_reserve_scratch_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              struct hk_shader *s);
