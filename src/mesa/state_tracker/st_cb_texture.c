@@ -2336,7 +2336,7 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
       return;
    }
 
-   if (!is_ms &&
+   if (!is_ms && !screen->caps.prefer_pbo_upload_draw &&
        try_pbo_image_copy_buffer(ctx, dims, texImage, dst, dst_level, dstz,
                                  xoffset, yoffset, zoffset,
                                  width, height, depth,
@@ -2543,6 +2543,13 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    return;
 
 fallback:
+   if (dst && dst->nr_samples <= 1 && screen->caps.prefer_pbo_upload_draw &&
+       try_pbo_image_copy_buffer(ctx, dims, texImage, dst, dst_level, dstz,
+                                 xoffset, yoffset, zoffset,
+                                 width, height, depth,
+                                 format, type, pixels, unpack))
+      return;
+
    if (!throttled) {
       util_throttle_memory_usage(pipe, &st->throttle,
                                  (uint64_t) width * height * depth *

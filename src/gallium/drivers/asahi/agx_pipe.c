@@ -3511,6 +3511,16 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
 
    caps->invalidate_pbo_upload_destination = true;
 
+   /* The PBO upload draw writes through the PBE in a render pass, as
+    * Borealis's buffer-to-image copy does: a 2048x2048 RGBA8 upload into a
+    * compressed texture takes 97 us there and 492 us in the imageblock
+    * kernel of agx_image_copy_buffer() (M4 Pro). Into an uncompressed
+    * texture the two are within 10% on the GPU and the draws pipeline
+    * better. agx_image_copy_buffer() still takes the uploads that draw
+    * cannot do, and rusticl's buffer-to-image copies.
+    */
+   caps->prefer_pbo_upload_draw = true;
+
    caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->endianness = PIPE_ENDIAN_LITTLE;
 

@@ -342,6 +342,10 @@ Capability about the features and limits of the driver/GPU.
   shader buffers are not supported.
 * ``pipe_caps.invalidate_buffer``: Whether the use of ``invalidate_resource``
   for buffers is supported.
+* ``pipe_caps.prefer_pbo_upload_draw``: Whether the state tracker should upload
+  a texture from a pixel unpack buffer with its PBO upload draw before trying
+  ``pipe_context::image_copy_buffer``, because the draw is faster on this
+  driver. ``image_copy_buffer`` is then used only for uploads the draw can't do.
 * ``pipe_caps.generate_mipmap``: Indicates whether pipe_context::generate_mipmap
   is supported.
 * ``pipe_caps.string_marker``: Whether pipe->emit_string_marker() is supported.

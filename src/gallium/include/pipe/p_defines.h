@@ -951,6 +951,9 @@ struct pipe_caps {
    bool fs_face_is_integer_sysval;
    bool invalidate_buffer;
    bool invalidate_pbo_upload_destination;
+   /* st/mesa's PBO upload draw beats pipe_context::image_copy_buffer: use
+    * image_copy_buffer for a PBO upload only where the draw cannot run. */
+   bool prefer_pbo_upload_draw;
    bool generate_mipmap;
    bool string_marker;
    bool surface_no_compress;
