@@ -66,10 +66,11 @@ G15 on HAL200 firmware
 Several G15 (M3) gates cite the older G15 command-stream generation (RTKit
 2419): no CDM thread-invariant spill field in the compute launch, so no
 native preamble, and none of the HAL200 compression contract. That reasoning
-holds for the legacy firmware. On macOS 27.2 firmware the kernel reports
-``gpu_hal_generation == DRM_ASAHI_GPU_HAL_200`` for G15G, which is the same
-condition ``agx_stream_sampler_state()`` already keys on. Measured on a
-MacBook Air M3 (J615) on 27.2:
+holds for the legacy firmware. On macOS 27.2 firmware the kernel runs G15G
+on its g16 runtime (the HAL200 interface G16G uses), but still reports
+``gpu_hal_generation == DRM_ASAHI_GPU_HAL_LEGACY``, so userspace cannot yet
+tell the two firmwares apart. Measured on a MacBook Air M3 (J615) on 27.2,
+with the features forced on in test builds:
 
 * The HAL200 compute launch layout is accepted, including launches that carry
   thread-invariant spill.
@@ -79,8 +80,9 @@ MacBook Air M3 (J615) on 27.2:
 * HAL200 lossless colour compression and tri-merge across side effects:
   13,423 CTS cases Pass -> Pass, with colour targets confirmed compressed.
 
-The plan is to key these on the firmware's HAL generation instead of the
-chip, so G15 on legacy firmware keeps today's paths.
+The plan is to have the kernel report the 27.2 firmware (HAL200 on the g16
+runtime's G15 rows, or a dedicated feature bit) and key these on that fact
+instead of the chip, so G15 on legacy firmware keeps today's paths.
 
 Gates kept, with evidence
 -------------------------
