@@ -1575,6 +1575,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (HK_PERF(dev, NOBARRIER))
       return;
 
+   if (unlikely(pDependencyInfo->pNext)) {
+      VkDependencyInfo lowered;
+      VkBufferMemoryBarrier2 *b =
+         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      if (b) {
+         hk_CmdPipelineBarrier2(commandBuffer, &lowered);
+         free(b);
+         return;
+      }
+   }
+
    cmd->suspended_pass.valid = false;
 
    perf_debug(cmd, "Pipeline barrier");

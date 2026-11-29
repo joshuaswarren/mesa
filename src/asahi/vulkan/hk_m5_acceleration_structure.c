@@ -161,10 +161,32 @@ hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
-   VK_FROM_HANDLE(hk_device, dev, device);
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
-   if (result != VK_SUCCESS || !dev->m5_native_as)
+   if (result != VK_SUCCESS)
       return result;
+   return hk_m5_backend_register_as(device, alloc, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_m5_backend_CreateAccelerationStructure2KHR(
+   VkDevice device, const VkAccelerationStructureCreateInfo2KHR *info,
+   const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
+{
+   VkResult result =
+      vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
+   if (result != VK_SUCCESS)
+      return result;
+   return hk_m5_backend_register_as(device, alloc, out);
+}
+
+/* Gives a new structure its ID in the native table; destroys it on failure. */
+VkResult
+hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
+                          VkAccelerationStructureKHR *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!dev->m5_native_as)
+      return VK_SUCCESS;
    VK_FROM_HANDLE(vk_acceleration_structure, as, *out);
    bool inserted = false;
    simple_mtx_lock(&dev->m5_as_lock);
@@ -180,7 +202,9 @@ hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
          /* Vulkan permits AS creation before the buffer's memory binding.
           * Ordinary Honeykrisp buffers acquire their address at that binding,
           * so publish it again then rather than freezing an offset-only VA. */
-         const bool pending = as->buffer->device_address == 0;
+         /* A structure placed at an address (CreateAccelerationStructure2)
+          * has it already. */
+         const bool pending = as->buffer && as->buffer->device_address == 0;
          uint32_t *pending_id = pending
             ? util_dynarray_grow(&dev->m5_pending_as_ids, uint32_t, 1) : NULL;
          if (!pending || pending_id) {

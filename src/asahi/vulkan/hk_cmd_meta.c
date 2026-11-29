@@ -7452,3 +7452,193 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    hk_sync_xfer_end(cmd);
    cmd->state.deferred_clear_hold = false;
 }
+
+VkBuffer
+hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
+                        uint64_t size_B, VkAddressCommandFlagsKHR flags,
+                        uint64_t *offset_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   *offset_B = 0;
+   const struct hk_buffer *sparse =
+      hk_address_command_buffer(dev, address, flags, offset_B);
+   if (sparse)
+      return hk_buffer_to_handle((struct hk_buffer *)sparse);
+
+   const VkBufferUsageFlags2 usage =
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
+   const VkBufferUsageFlags2CreateInfo usage_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = usage,
+   };
+   const VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &usage_info,
+      .size = MAX2(size_B, 1),
+      .usage = (VkBufferUsageFlags)usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+
+   VkBuffer handle;
+   VkResult result =
+      vk_meta_create_buffer(&cmd->vk, &dev->meta, &info, &handle);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return VK_NULL_HANDLE;
+   }
+
+   VK_FROM_HANDLE(hk_buffer, buffer, handle);
+   buffer->vk.device_address = address;
+   return handle;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      const uint64_t size_B = region->srcRange.size;
+      if (!size_B)
+         continue;
+
+      uint64_t src_off, dst_off;
+      VkBuffer src = hk_address_range_buffer(
+         cmd, region->srcRange.address, size_B, region->srcFlags, &src_off);
+      VkBuffer dst = hk_address_range_buffer(
+         cmd, region->dstRange.address, size_B, region->dstFlags, &dst_off);
+      if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE)
+         return;
+
+      const VkBufferCopy2 copy = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+         .srcOffset = src_off,
+         .dstOffset = dst_off,
+         .size = size_B,
+      };
+      const VkCopyBufferInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+         .srcBuffer = src,
+         .dstBuffer = dst,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyBuffer2(commandBuffer, &info);
+   }
+}
+
+static bool
+hk_memory_image_region(struct hk_cmd_buffer *cmd,
+                       const VkDeviceMemoryImageCopyKHR *region,
+                       VkBuffer *buffer, VkBufferImageCopy2 *copy)
+{
+   uint64_t offset_B;
+   *buffer = hk_address_range_buffer(cmd, region->addressRange.address,
+                                     region->addressRange.size,
+                                     region->addressFlags, &offset_B);
+   *copy = (VkBufferImageCopy2){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .bufferOffset = offset_B,
+      .bufferRowLength = region->addressRowLength,
+      .bufferImageHeight = region->addressImageHeight,
+      .imageSubresource = region->imageSubresource,
+      .imageOffset = region->imageOffset,
+      .imageExtent = region->imageExtent,
+   };
+   return *buffer != VK_NULL_HANDLE;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      VkBuffer src;
+      VkBufferImageCopy2 copy;
+      if (!hk_memory_image_region(cmd, region, &src, &copy))
+         return;
+
+      const VkCopyBufferToImageInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+         .srcBuffer = src,
+         .dstImage = pCopyMemoryInfo->image,
+         .dstImageLayout = region->imageLayout,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyBufferToImage2(commandBuffer, &info);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      VkBuffer dst;
+      VkBufferImageCopy2 copy;
+      if (!hk_memory_image_region(cmd, region, &dst, &copy))
+         return;
+
+      const VkCopyImageToBufferInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+         .srcImage = pCopyMemoryInfo->image,
+         .srcImageLayout = region->imageLayout,
+         .dstBuffer = dst,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyImageToBuffer2(commandBuffer, &info);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkDeviceAddressRangeKHR *pDstRange,
+                    VkAddressCommandFlagsKHR dstFlags, uint32_t data)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (!pDstRange->size)
+      return;
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
+                                          pDstRange->size, dstFlags, &offset_B);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdFillBuffer(commandBuffer, dst, offset_B, pDstRange->size, data);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags, VkDeviceSize dataSize,
+                      const void *pData)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (!dataSize)
+      return;
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
+                                          MAX2(pDstRange->size, dataSize),
+                                          dstFlags, &offset_B);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdUpdateBuffer(commandBuffer, dst, offset_B, dataSize, pData);
+}
