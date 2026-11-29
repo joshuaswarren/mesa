@@ -2295,11 +2295,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* The native M5 builder is available by default. Traversal is not
-    * implemented for this format, so ray queries and ray pipelines stay off. */
-   if (agx_chip_g17_m5(pdev->dev.chip)) {
+   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
+    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
+    * global loads in every stage, with no kernel feature. Ray pipelines stay
+    * off. */
+   if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
+      supported_extensions.KHR_ray_query = true;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */

@@ -4483,6 +4483,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             mesa_loge("Gen1 native ray query: unsupported shape or operation");
             return;
          }
+      } else if (dev->m5_native_as) {
+         /* Sequential queries share one state before it is expanded. */
+         NIR_PASS(_, nir, nir_opt_ray_queries);
+         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries);
       } else {
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
