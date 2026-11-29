@@ -3522,7 +3522,9 @@ agx_compile_variant(struct agx_device *dev,
       if (agx_chip_g17_m5(dev->chip))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
                   nir_metadata_control_flow, NULL);
-      NIR_PASS(_, nir, poly_nir_lower_tcs, true);
+      /* Tessellation levels are compact scalar arrays; see tcs_out_addr() in
+       * poly_nir_lower_tess.c. */
+      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, true, true);
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs,
                &gs_info);
