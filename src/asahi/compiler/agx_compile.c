@@ -2215,23 +2215,29 @@ nir_is_coherent(nir_intrinsic_instr *instr)
           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC);
 }
 
-/* Shared predicate for agx_emit_load() and agx_emit_alu() so both sites agree
- * on when pack_32_4x8(load_agx 8x4) consumes the raw packed W8 payload
- * directly. Scoped to AGX3C (non-G18G) to match agx_nir_opt_u8x4_hsum();
- * G18G (emit_agx3d) stays excluded until verified on G18G hardware. */
+/* Shared predicate for agx_emit_load(), agx_emit_local_load(), and
+ * agx_emit_alu() so both sites agree on when pack_32_4x8(load 8x4) consumes
+ * the raw packed W8 payload directly. Scoped to AGX3C (non-G18G) to match
+ * agx_nir_opt_u8x4_hsum(); G18G (emit_agx3d) stays excluded until verified on
+ * G18G hardware. */
 static bool
 agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
                                const nir_alu_instr *pack)
 {
    if (dev->encoding != AGX_ISA_ENCODING_AGX3C || dev->emit_agx3d ||
-       ld->intrinsic != nir_intrinsic_load_agx ||
-       agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
-       (nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
-                                  AGX_NIR_MEMORY_UNPACK_W8_WORD)) ||
        ld->def.num_components != 4 || ld->def.bit_size != 8 ||
        !list_is_singular(&ld->def.uses))
       return false;
+
+   if (ld->intrinsic == nir_intrinsic_load_agx) {
+      if (agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
+          (nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                     AGX_NIR_MEMORY_UNPACK_W8_WORD)))
+         return false;
+   } else if (ld->intrinsic != nir_intrinsic_load_shared) {
+      return false;
+   }
 
    if (pack->op != nir_op_pack_32_4x8 || pack->def.num_components != 1 ||
        pack->def.bit_size != 32 || pack->src[0].src.ssa != &ld->def)
@@ -3056,6 +3062,21 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 
    if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
        format == AGX_FORMAT_I8 && nr > 1) {
+      if (list_is_singular(&instr->def.uses)) {
+         nir_src *use = list_first_entry(&instr->def.uses, nir_src, use_link);
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->type == nir_instr_type_alu) {
+            nir_alu_instr *pack = nir_instr_as_alu(nir_src_use_instr(use));
+            if (agx_pack_32_4x8_zero_copy_load(&b->shader->key->dev, instr,
+                                               pack)) {
+               agx_local_load_to(b, agx_def_index(&pack->def), base, index,
+                                 format, mask)
+                  ->memory_is_packed = true;
+               return;
+            }
+         }
+      }
+
       /* LDTG returns packed bytes, not one byte in each half register.
        * Keep the vector memory transaction and unpack its physical payload. */
       const unsigned nr_halves = DIV_ROUND_UP(nr, 2);
@@ -9258,11 +9279,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
              nir_instr_as_intrinsic(nir_def_instr(src)), instr))
          return NULL;
 
-      /* pack_32_4x8 is only emitted by agx_nir_opt_u8x4_hsum() on AGX3C
-       * (non-G18G); G18G (emit_agx3d) stays excluded until verified on G18G
-       * hardware. */
-      assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !b->shader->key->dev.emit_agx3d);
+      /* pack_32_4x8 is emitted by agx_nir_opt_u8x4_hsum() and INT8
+       * cooperative matrix lowering on AGX3C (M5 and G18G). */
+      assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
       for (unsigned i = 0; i < 4; ++i)
          ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);

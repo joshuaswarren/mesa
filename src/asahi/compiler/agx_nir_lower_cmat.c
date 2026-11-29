@@ -384,13 +384,8 @@ pack_8x8_to_2x32(nir_builder *b, nir_def *v)
 {
    assert(v->bit_size == 8 && v->num_components == 8);
    nir_def *w[2];
-   for (unsigned i = 0; i < 2; ++i) {
-      nir_def *b0 = nir_u2u32(b, nir_channel(b, v, 4 * i + 0));
-      nir_def *b1 = nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, v, 4 * i + 1)), 8);
-      nir_def *b2 = nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, v, 4 * i + 2)), 16);
-      nir_def *b3 = nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, v, 4 * i + 3)), 24);
-      w[i] = nir_ior(b, nir_ior(b, b0, b1), nir_ior(b, b2, b3));
-   }
+   for (unsigned i = 0; i < 2; ++i)
+      w[i] = nir_pack_32_4x8(b, nir_channels(b, v, 0xfu << (4 * i)));
    return nir_vec2(b, w[0], w[1]);
 }
 
