@@ -931,11 +931,24 @@ check_m5_msaa_color(void)
    VkImageCreateInfo c = i;
    c.pNext = &i;
    CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
-   /* A mutable format is admitted here; hk_can_compress() then requires a
-    * format list of compatible views. Placed aliasing (ALIAS_BIT) is admitted
-    * on M5 just like single-sample colour/depth. */
+   const VkFormat qualified_views[] = {
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+   };
+   const VkFormat unsupported_views[] = {
+      VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UINT,
+   };
+   VkImageFormatListCreateInfo views = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = 2,
+      .pViewFormats = qualified_views,
+   };
    c = i; c.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
+   c.pNext = &views;
    CHECK(hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
+   c.format = VK_FORMAT_R16G16_SFLOAT;
+   views.pViewFormats = unsupported_views;
+   CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    c = i; c.flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
    CHECK(hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    c = i; c.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |

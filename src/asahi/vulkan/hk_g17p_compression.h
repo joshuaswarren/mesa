@@ -597,8 +597,8 @@ hk_m5_msaa_color_compression_format(VkFormat format)
 /* Qualified multisample metadata shapes. Placed aliasing (ALIAS_BIT, used by
  * vkd3d-proton on every placed resource) maps identical creation parameters to
  * identical layout and metadata, just as single-sample M5 colour does; a
- * mutable format is admitted and hk_can_compress() then requires a format list
- * of compression-compatible views.
+ * mutable format is admitted only with a view format list limited to the
+ * qualified MSAA formats. hk_can_compress() also checks channel compatibility.
  *
  * INPUT_ATTACHMENT_BIT is safe on M5 (unlike G17P): M5's 64 KiB tilebuffer
  * holds 64 B/sample at 4x MSAA (all 8 max targets x <= 8 B fit without
@@ -624,13 +624,27 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
       return false;
 
+   const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
       memcpy(&type, next, sizeof(type));
       if (type != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
          return false;
+      format_list = next;
       memcpy(&next, (const char *)next + offsetof(VkBaseInStructure, pNext),
              sizeof(next));
+   }
+
+   if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      if (!format_list || !format_list->viewFormatCount)
+         return false;
+
+      for (unsigned i = 0; i < format_list->viewFormatCount; ++i) {
+         VkFormat view = format_list->pViewFormats[i];
+         if (view != VK_FORMAT_UNDEFINED &&
+             !hk_m5_msaa_color_compression_format(view))
+            return false;
+      }
    }
 
    return !(info->flags & ~allowed_flags) &&
