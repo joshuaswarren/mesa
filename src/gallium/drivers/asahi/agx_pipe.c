@@ -941,10 +941,10 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
       batch->incoherent_writes = true;
 
       if (rsrc->base.b.target == PIPE_BUFFER) {
-         agx_batch_writes_range(batch, rsrc, image->u.buf.offset,
-                                image->u.buf.size);
+         agx_batch_writes_storage_range(batch, rsrc, image->u.buf.offset,
+                                        image->u.buf.size);
       } else {
-         agx_batch_writes(batch, rsrc, image->u.tex.level);
+         agx_batch_writes_storage(batch, rsrc, image->u.tex.level);
       }
    } else {
       agx_batch_reads(batch, rsrc);
@@ -2739,6 +2739,9 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_swtnl_destroy(ctx);
    agx_destroy_oq_heap_ctx(ctx);
 
+   for (unsigned i = 0; i < LIBAGX_NUM_PROGRAMS; ++i)
+      agx_g17p_compute_templates_free(&ctx->g17p_precomp_templates[i]);
+
    if (ctx->submit_quarantined) {
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -2767,6 +2770,8 @@ agx_destroy_context(struct pipe_context *pctx)
 
    drmSyncobjDestroy(dev->fd, ctx->in_sync_obj);
    drmSyncobjDestroy(dev->fd, ctx->dummy_syncobj);
+   if (ctx->last_submit_fence)
+      drmSyncobjDestroy(dev->fd, ctx->last_submit_fence);
    if (ctx->in_sync_fd != -1)
       close(ctx->in_sync_fd);
 
@@ -2789,6 +2794,12 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_cs);
 
    agx_destroy_command_queue(dev, ctx->queue_id);
+   for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
+      if (ctx->sib.id[i] != UINT32_MAX)
+         agx_destroy_command_queue(dev, ctx->sib.id[i]);
+   }
+   if (ctx->sib.anchor)
+      drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
 
    slab_destroy_child(&ctx->transfer_pool);
    slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -3000,6 +3011,27 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
                                     : PIPE_CONTEXT_PRIORITY_MEDIUM;
    ctx->virt_ring_idx = priority + 1;
 
+   /* Sibling kernel queues are created on first use (agx_batch.c). Without
+    * the private cumulative anchor that keeps completion ordered across
+    * them, the context keeps to its own queue. */
+   ctx->sib.id[0] = ctx->queue_id;
+   for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
+      ctx->sib.id[i] = UINT32_MAX;
+   ctx->sib.count = 1;
+   ctx->sib.priority = priority;
+   if (agx_sibling_compute_supported(agx_device(screen))) {
+      uint64_t first_point = 1;
+      if (!drmSyncobjCreate(agx_device(screen)->fd, 0, &ctx->sib.anchor) &&
+          !drmSyncobjTimelineSignal(agx_device(screen)->fd, &ctx->sib.anchor,
+                                    &first_point, 1)) {
+         ctx->sib.anchor_point = ctx->sib.anchor_signalled = first_point;
+         ctx->sib.count = AGX_SIBLING_COMPUTE_QUEUES;
+      } else if (ctx->sib.anchor) {
+         drmSyncobjDestroy(agx_device(screen)->fd, ctx->sib.anchor);
+         ctx->sib.anchor = 0;
+      }
+   }
+
    slab_create_child(&ctx->transfer_pool, &agx_screen(screen)->transfer_pool);
    slab_create_child(&ctx->transfer_pool_unsync,
                      &agx_screen(screen)->transfer_pool);
@@ -3014,6 +3046,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
       pctx->generate_mipmap = agx_generate_mipmap;
+   if (agx_chip_native_agx3(agx_device(screen)->chip))
+      pctx->image_copy_buffer = agx_image_copy_buffer;
    pctx->flush_resource = agx_flush_resource;
 
    pctx->buffer_map = u_transfer_helper_transfer_map;
@@ -3285,6 +3319,12 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    struct agx_screen *screen = agx_screen(pscreen);
 
    u_init_pipe_screen_caps(pscreen, 1);
+
+   /* kmsro and the shared DRI screen constructor (EGL, GLX, GBM) reject a
+    * screen without graphics and fall back to another driver (in the end
+    * software rendering).
+    */
+   caps->graphics = !agx_compute_only(agx_device(pscreen));
 
    /* G17G generates mipmaps on the CPU (agx_generate_mipmap_g17g); native
     * AGX3 generates uncompressed UNORM8x4 mipchains in one compute batch
@@ -3841,8 +3881,8 @@ agx_screen_create(int fd, struct renderonly *ro,
    /* parse driconf configuration now for device specific overrides */
    driParseConfigFiles(config->options, config->options_info,
                        &(driConfigFileParseParams) {
-                          .driverName = "aurora",
-                          .driverNameAlias = "asahi",
+                          .driverName = AGX_DRM_DRIVER_NAME,
+                          .driverNameAlias = AGX_DRM_DRIVER_NAME_LEGACY,
                        });
 
    agx_screen->dev.fd = fd;
@@ -3851,6 +3891,17 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Try to open an AGX device */
    if (!agx_open_device(agx_screen, &agx_screen->dev)) {
+      ralloc_free(agx_screen);
+      return NULL;
+   }
+
+   /* GL on a chip whose row says so runs through zink over Borealis, which
+    * the loader picks for it from the same row; this driver's paths have
+    * not run there (agx_chip_gl_through_zink()). */
+   if (agx_chip_gl_through_zink(agx_screen->dev.chip)) {
+      fprintf(stderr, "Apple %s: GL runs through zink\n",
+              agx_chip_name(agx_screen->dev.chip));
+      agx_close_device(&agx_screen->dev);
       ralloc_free(agx_screen);
       return NULL;
    }

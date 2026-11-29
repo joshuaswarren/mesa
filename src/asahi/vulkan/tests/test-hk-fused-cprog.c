@@ -95,6 +95,7 @@ init_base_fixture(struct hk_device *dev, struct hk_physical_device *pdev,
    p->exec_threads[1] = 16;
    p->exec_threads[2] = 1;
    p->root_va = UINT64_C(0x5a89abcde0);
+   p->root_size = sizeof(struct hk_root_descriptor_table);
 }
 
 static void
@@ -191,7 +192,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
     * byte-for-byte equality with what hk_emit_fused_compute_dispatch packed. */
    struct agx3_ioto_uniform_range range = {0};
    CHECK(hk_agx3_g17p_root_range(s.info.agx3_root_uniform, s.info.set_count,
-                                 p.root_va, &range));
+                                 p.root_va, hk_shader_root_size(&s), &range));
 
    struct hk_agx3_g17p_compute_program_desc expected_desc = {0};
    CHECK(agx3_cdm_direct_template_sources_compute(
@@ -229,6 +230,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
                                                expected));
    CHECK(ioto_used == expected->length);
+   CHECK(hk_fused_compute_ioto_bound(&dev, &s, &p) >= ioto_used);
    CHECK(memcmp(ioto_buf, expected->bytes, ioto_used) == 0);
 
    /* Confirm that omitting the constant program produces different bytes, so
@@ -280,7 +282,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
    p.root_va += 0x400;
    const uint64_t ioto_va2 = dev.dev.shader_base + 0x301000;
    CHECK(hk_agx3_g17p_root_range(s.info.agx3_root_uniform, s.info.set_count,
-                                 p.root_va, &range));
+                                 p.root_va, hk_shader_root_size(&s), &range));
    no_cprog_desc.program_va = ioto_va2;
    no_cprog_desc.uniform_ranges = &range;
    CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,

@@ -169,7 +169,9 @@ prim_vertices(const nir_shader *s)
 static bool
 agx_m5_mesh_unwelds(const struct agx_m5_mesh_varyings *varyings)
 {
-   if (varyings->lv)
+   /* A workgroup-uniform vertex layer (vertex_layer) is a word of each
+    * vertex, so the primitives keep their shared vertices. */
+   if (varyings->lv && !varyings->vertex_layer)
       return true;
    for (unsigned slot = 0; slot < 64; ++slot) {
       if (varyings->primitive_comps[slot])
@@ -217,8 +219,10 @@ mesh_layout(const nir_shader *s, const struct agx_m5_mesh_varyings *varyings)
          continue; /* packed from the layer/viewport words */
       int primitive_slot = -1;
       for (unsigned slot = 0; slot < 64; ++slot) {
+         /* A vertex layer (vertex_layer) is a vertex word like any other. */
          if ((varyings->primitive_comps[slot] ||
-              (varyings->lv && slot == VARYING_SLOT_LAYER)) &&
+              (varyings->lv && !varyings->vertex_layer &&
+               slot == VARYING_SLOT_LAYER)) &&
              plane >= varyings->first[slot] &&
              plane < varyings->first[slot] + varyings->components[slot])
             primitive_slot = slot;
@@ -256,8 +260,9 @@ mesh_layout(const nir_shader *s, const struct agx_m5_mesh_varyings *varyings)
  * API vertices take private provoking vertices. The slot count is the
  * largest that fits the threadgroup memory, between max(vertices,
  * primitives) and min(256, vertices + primitives). export_vertices is 0
- * when even the smallest does not fit. Layer and viewport words are not
- * taken: they keep the private-vertex form. */
+ * when even the smallest does not fit. Per-primitive layer and viewport
+ * words are not taken: they keep the private-vertex form. A vertex layer
+ * (vertex_layer) is an ordinary vertex word here. */
 static struct mesh_layout
 mesh_layout_provoking(const nir_shader *s,
                       const struct agx_m5_mesh_varyings *varyings)
@@ -363,6 +368,17 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
       const unsigned first=first_plane(layout->varyings,slot);
       unsigned component=nir_intrinsic_component(i);
       nir_def *value=widen_output(b,i,i->src[0].ssa);
+      if (slot == VARYING_SLOT_LAYER && !layout->unweld) {
+         /* vertex_layer: besides the flat user word for fragment reads,
+          * the vertex's layer/viewport word, layer low and viewport 0 high
+          * as agx_nir_lower_uvs packs the vertex-stage word. With private
+          * vertices, the export packs that word from the user word. */
+         assert(layout->varyings->vertex_layer);
+         nir_def *layer = nir_umin(b, value, nir_imm_int(b, 0xffff));
+         nir_store_shared(b, layer, nir_iadd_imm(b, element,
+            vertex_plane_address(layout, layout->varyings->lv_first)),
+            .write_mask = 1, .align_mul = 4);
+      }
       u_foreach_bit(c,nir_intrinsic_write_mask(i)) {
          nir_def *address=nir_iadd_imm(b,element,
             vertex_plane_address(layout,first+component+c));
@@ -509,6 +525,16 @@ agx_m5_mesh_gather_varyings(const nir_shader *s,
             }
             if (slot == VARYING_SLOT_POS)
                continue;
+            /* Only hk's multiview form: every vertex of the workgroup writes
+             * the view index as its layer (see vertex_layer). */
+            if (slot == VARYING_SLOT_LAYER) {
+               if (nir_intrinsic_component(i) != 0 ||
+                   nir_intrinsic_write_mask(i) != 1)
+                  return false;
+               varyings->vertex_layer = true;
+               varyings->lv = true;
+               continue;
+            }
             /* Point size also reaches the raster state of triangle and line
              * meshes (a shader object's polygon mode can be POINT). */
             if (slot == VARYING_SLOT_PSIZ) {
@@ -528,6 +554,11 @@ agx_m5_mesh_gather_varyings(const nir_shader *s,
          }
       }
    }
+   /* The vertex layer word holds no per-primitive layer or viewport. */
+   if (varyings->vertex_layer &&
+       (varyings->primitive_comps[VARYING_SLOT_LAYER] ||
+        varyings->primitive_comps[VARYING_SLOT_VIEWPORT]))
+      return false;
    for (unsigned slot = 0; slot < 64; ++slot) {
       if (!(MESH_PRIMITIVE_WORDS & BITFIELD64_BIT(slot)) ||
           !varyings->primitive_comps[slot])
@@ -617,7 +648,8 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
       user += v->components[slot];
    }
    if (v->lv != (v->primitive_comps[VARYING_SLOT_LAYER] ||
-                 v->primitive_comps[VARYING_SLOT_VIEWPORT]) ||
+                 v->primitive_comps[VARYING_SLOT_VIEWPORT] ||
+                 v->vertex_layer) ||
        (v->lv && !v->components[VARYING_SLOT_LAYER]))
       return false;
    return user + 4 + lv + v->clip_distance_count == v->size;
@@ -961,10 +993,12 @@ agx_nir_lower_m5_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyings
    if (varyings->cull_primitive)
       primitive_slots |= VARYING_BIT_CULL_PRIMITIVE;
    const bool unweld = agx_m5_mesh_unwelds(varyings);
-   /* Without layer or viewport words, per-primitive words can instead
-    * travel on the provoking vertex alone (mesh_layout_provoking), where
-    * private vertices for every corner do not fit. */
-   const bool provoking_ok = unweld && !varyings->lv;
+   /* Without per-primitive layer or viewport words, per-primitive words can
+    * instead travel on the provoking vertex alone (mesh_layout_provoking),
+    * where private vertices for every corner do not fit. A vertex layer
+    * (vertex_layer) is a vertex word, which the private copies take too. */
+   const bool provoking_ok = unweld &&
+      (!varyings->lv || varyings->vertex_layer);
    unsigned threads=s->info.workgroup_size[0]*s->info.workgroup_size[1]*
                     s->info.workgroup_size[2];
    if(s->info.stage!=MESA_SHADER_MESH || s->info.shared_size>32768 ||
@@ -986,6 +1020,7 @@ agx_nir_lower_m5_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyings
                                   (primitive_slots & (VARYING_BIT_LAYER|VARYING_BIT_VIEWPORT|
                                                       VARYING_BIT_CULL_PRIMITIVE|
                                                       VARYING_BIT_PRIMITIVE_ID)) |
+                                  (varyings->vertex_layer ? VARYING_BIT_LAYER : 0) |
                                   VARYING_BIT_PSIZ) ||
       /* Every primitive gets private vertices within the native
        * 256-vertex output limit, or its provoking vertex carries its words. */
@@ -1286,6 +1321,16 @@ agx_nir_lower_m5_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyings
             nir_def *value;
             if (varyings->lv && plane == varyings->lv_first) {
                nir_def *layer = nir_imm_int(&b, 0), *viewport = nir_imm_int(&b, 0);
+               if (varyings->vertex_layer) {
+                  /* The corner's API vertex carries it as its flat user word. */
+                  const int from =
+                     layout.vertex_plane[varyings->first[VARYING_SLOT_LAYER]];
+                  assert(from >= 0);
+                  layer = nir_umin(&b, nir_load_shared(&b, 1, 32,
+                     nir_iadd_imm(&b, source, layout.vertex_source +
+                                              layout.vertex_stride * from),
+                     .align_mul = 4), nir_imm_int(&b, 0xffff));
+               }
                if (layout.layer_plane >= 0)
                   layer = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, primitive,
                      layout.primitive_source + layout.primitive_stride * layout.layer_plane),
@@ -1338,6 +1383,30 @@ agx_nir_lower_m5_mesh(nir_shader *s, const struct agx_m5_mesh_varyings *varyings
    }
    nir_allocate_mesh_uvb_agx(&b,p,v);
    nir_def *lane=nir_load_subgroup_invocation(&b);
+   if (varyings->clip_m1_1) {
+      /* As agx_nir_lower_clip_m1_1, on the exported z and w. */
+      const unsigned z_plane = first_plane(varyings, VARYING_SLOT_POS) + 2;
+      const uint32_t fp = b.fp_math_ctrl;
+      b.fp_math_ctrl = nir_fp_no_reassoc | nir_fp_no_transform;
+      nir_def *c = nir_load_clip_z_coeff(&b);
+      for (unsigned vertex = 0; vertex < layout.export_vertices; vertex += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, v)));
+         nir_def *addr = nir_iadd_imm(&b, nir_imul_imm(&b, index, 4),
+                                      layout.position + layout.plane_stride * z_plane);
+         nir_def *z = nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+         nir_def *w = nir_load_shared(&b, 1, 32,
+            nir_iadd_imm(&b, addr, layout.plane_stride), .align_mul = 4);
+         nir_def *lerp = nir_ffma(&b, z, nir_fsub(&b, nir_imm_float(&b, 1.0f), c),
+                                  nir_fmul(&b, w, c));
+         nir_store_shared(&b, nir_bcsel(&b, nir_fneu(&b, c, nir_imm_float(&b, 0.0f)), lerp, z),
+                          addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      b.fp_math_ctrl = fp;
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
    nir_def *primitive_words=nir_udiv_imm(&b,
       nir_iadd_imm(&b,nir_imul_imm(&b,nir_u2u32(&b,p),prim_vertices(s)),3),4);
    for (unsigned word=0;word<DIV_ROUND_UP(prim_vertices(s)*s->info.mesh.max_primitives_out,4);word+=32) {
