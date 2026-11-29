@@ -1123,10 +1123,11 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          nir_def *idx = shader->info.shared_element_index_agx
                            ? nir_imm_intN_t(&b, a->base_bytes / 4, 16)
                            : nir_imm_int(&b, a->base_bytes);
+         /* The vector width does not establish alignment of the offset. */
          nir_store_shared(&b, exported_vals[k], idx,
                           .base = 0,
                           .write_mask = BITFIELD_MASK(a->num_components),
-                          .align_mul = a->elem_bytes);
+                          .align_mul = 1);
       }
       nir_pop_if(&b, NULL);
    }

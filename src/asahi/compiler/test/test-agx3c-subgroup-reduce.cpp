@@ -238,6 +238,42 @@ TEST(Agx3cSubgroupReduce, AllLanesReadSlot0PreservesSlot0StoreAndBarrier)
    ralloc_free(b.shader);
 }
 
+TEST(Agx3cSubgroupReduce, Vec3SlotZeroStoreWithAllLaneReaders)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "vec3-tree-reduce");
+   b.shader->info.workgroup_size[0] = 2;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 28;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *byte_offset = nir_imul_imm(&b, tid, 12);
+   nir_def *in = nir_load_global(&b, 3, 32, nir_u2u64(&b, byte_offset),
+                                 .align_mul = 4);
+   nir_store_shared(&b, in, nir_iadd_imm(&b, byte_offset, 4),
+                    .write_mask = 0x7, .align_mul = 4);
+   emit_shared_barrier(&b);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *lo = nir_load_shared(&b, 3, 32, nir_imm_int(&b, 4), .align_mul = 4);
+   nir_def *hi = nir_load_shared(&b, 3, 32, nir_imm_int(&b, 16), .align_mul = 4);
+   nir_store_shared(&b, nir_iadd(&b, lo, hi), nir_imm_int(&b, 4),
+                    .write_mask = 0x7, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   emit_shared_barrier(&b);
+
+   nir_def *result = nir_load_shared(&b, 3, 32, nir_imm_int(&b, 4), .align_mul = 4);
+   nir_store_global(&b, result, nir_u2u64(&b, byte_offset), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "vec3 slot zero read by all lanes");
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_shared), 1u);
+   ralloc_free(b.shader);
+}
+
 TEST(Agx3cSubgroupReduce, NegativeNonDeadIntermediateSlotRefused)
 {
    nir_builder b = build_tree_reduction(32, true, false, false, false, false);
