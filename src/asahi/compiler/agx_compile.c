@@ -16213,6 +16213,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, bool agx3_reg_float_consts,
+                         bool disable_sampled_cap,
                          bool opt_select_shifted_half,
                          bool *did_select_shifted_half)
 {
@@ -16237,6 +16238,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
+   ctx->disable_sampled_cap = disable_sampled_cap;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->agx3_reg_float_consts = agx3_reg_float_consts;
    if (ctx->is_preamble)
@@ -16599,6 +16601,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_validate(ctx, "agx_ra");
 
    if (ctx->ra_failed) {
+      /* If the optional sampled-compute occupancy cap tightened the file,
+       * drop it first and retry from the whole register file before giving
+       * up (including on RA_MEM exhaustion) or cutting the GPR budget. */
+      if (ctx->sampled_cap_applied) {
+         assert(!disable_sampled_cap && !ra_budget_cut);
+         ralloc_free(ctx);
+         binary->size = initial_binary_size;
+         *out = initial_out;
+         return agx_compile_function_nir(
+            nir, impl, key, binary, out, offset_out, 0,
+            agx3_reg_float_consts, true, opt_select_shifted_half,
+            did_select_shifted_half);
+      }
+
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
@@ -16612,12 +16628,28 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16, agx3_reg_float_consts,
-            opt_select_shifted_half, did_select_shifted_half);
+            disable_sampled_cap, opt_select_shifted_half,
+            did_select_shifted_half);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
       ralloc_free(ctx);
       return false;
+   }
+
+   /* The sampled-compute cap trades moderate static TPS spills for extra
+    * resident threads. If it caused a spill storm (too large a spill frame,
+    * too many scalar spills/fills, or loop-weighted spill traffic outpacing
+    * texture reads), drop the optional cap and retry from the whole file. */
+   if (ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
+      assert(!disable_sampled_cap && !ra_budget_cut);
+      ralloc_free(ctx);
+      binary->size = initial_binary_size;
+      *out = initial_out;
+      return agx_compile_function_nir(
+         nir, impl, key, binary, out, offset_out, 0,
+         agx3_reg_float_consts, true, opt_select_shifted_half,
+         did_select_shifted_half);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -16707,6 +16739,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                                   : AGX3_G17P_MAX_SPILL_B;
 
       if (frame_B > limit_B) {
+         if (ctx->sampled_cap_applied) {
+            assert(!disable_sampled_cap && !ra_budget_cut);
+            ralloc_free(ctx);
+            binary->size = initial_binary_size;
+            *out = initial_out;
+            return agx_compile_function_nir(
+               nir, impl, key, binary, out, offset_out, 0,
+               agx3_reg_float_consts, true, opt_select_shifted_half,
+               did_select_shifted_half);
+         }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
          binary->size = initial_binary_size;
@@ -21362,7 +21404,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       bool folded_shifted_half = false;
       bool compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                                &out->info, &offset, 0, false,
-                                               opt_select_shifted_half,
+                                               false, opt_select_shifted_half,
                                                &folded_shifted_half);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
@@ -21377,7 +21419,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                              &out->info, &offset, 0, false,
-                                             false, NULL);
+                                             false, false, NULL);
       }
 
       /* The G17G packer refuses shapes it has no grounded encoding for and
@@ -21393,7 +21435,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          folded_shifted_half = false;
          compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                              &out->info, &offset, 0, true,
-                                             opt_select_shifted_half,
+                                             false, opt_select_shifted_half,
                                              &folded_shifted_half);
          if (!compiled && folded_shifted_half) {
             if (agx_compiler_debug & AGX_DBG_SHADERS)
@@ -21405,7 +21447,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
             binary.size = saved_size;
             compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                                 &out->info, &offset, 0, true,
-                                                false, NULL);
+                                                false, false, NULL);
          }
       }
 
