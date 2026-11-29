@@ -221,6 +221,22 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           def->src[0].size == AGX_SIZE_16)
          continue;
 
+      /* The funop-family encodings keep a narrower operand domain than the
+       * arithmetic set: the rint/rounding group, sinc, and the fragment
+       * gradients admit full-width sources only, rsqrt is width-matched,
+       * and log2/exp2 take the 32-bit source-lifetime form on AGX3B.
+       * Folding a widened half into any of these produces a post-RA
+       * refusal, so the explicit widening stays. */
+      if (ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding) &&
+          (ins->op == AGX_OPCODE_FLOOR || ins->op == AGX_OPCODE_CEIL ||
+           ins->op == AGX_OPCODE_TRUNC || ins->op == AGX_OPCODE_ROUNDEVEN ||
+           ins->op == AGX_OPCODE_SINC_AGX3 || ins->op == AGX_OPCODE_DFDX ||
+           ins->op == AGX_OPCODE_DFDY || ins->op == AGX_OPCODE_RSQRT ||
+           ins->op == AGX_OPCODE_LOG2 || ins->op == AGX_OPCODE_EXP2) &&
+          src.size == AGX_SIZE_32 &&
+          def->src[0].size == AGX_SIZE_16)
+         continue;
+
       /* FLTNORM and RGB10A2 packing have only captured f32 sources. Keep
        * the explicit widening used by linked half-width fragment outputs
        * before normalized packing. */
@@ -625,9 +641,12 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * operands can (agx_lower_uniform_sources
        * copies back any placement the native form cannot encode). */
       if (def->src[0].size == AGX_SIZE_64 &&
-          !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) &&
-          !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1) &&
-          !(I->op == AGX_OPCODE_ATOMIC && s == 1) &&
+          !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0 &&
+            agx_g18g_uniform_device_base_ok(ctx)) &&
+          !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1 &&
+            agx_g18g_uniform_device_base_ok(ctx)) &&
+          !(I->op == AGX_OPCODE_ATOMIC && s == 1 &&
+            agx_g18g_uniform_device_base_ok(ctx)) &&
           !(I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4) &&
             ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             def->src[0].type == AGX_INDEX_UNIFORM))

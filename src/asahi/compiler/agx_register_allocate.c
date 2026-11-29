@@ -127,6 +127,10 @@ struct ra_ctx {
    /* SSA values read by G17P's 192-half f32log2 operand domain. */
    BITSET_WORD *log2_gpr;
 
+   /* SSA values consumed by the AGX3B/C extract_imm32 native form, whose
+    * destination and register-pair sources are bounded to halves 0..191. */
+   BITSET_WORD *alu192_gpr;
+
    /* SSA coordinates that must stay above CEM's fixed scratch register bank
     * or a fully occupied MRT store bank. */
    BITSET_WORD *high_gpr;
@@ -396,6 +400,11 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
        (I->op == AGX_OPCODE_LOG2 ||
         BITSET_TEST(rctx->log2_gpr, I->dest[d].value)))
       limit = MIN2(limit, 192);
+   if ((rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       ra_class_for_index(I->dest[d]) == RA_GPR &&
+       BITSET_TEST(rctx->alu192_gpr, I->dest[d].value))
+      limit = MIN2(limit, 192);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        rctx->tex_low128 &&
@@ -421,6 +430,7 @@ ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
    return BITSET_TEST(rctx->low_gpr, ssa) ||
           BITSET_TEST(rctx->texture_gpr, ssa) ||
           BITSET_TEST(rctx->log2_gpr, ssa) ||
+          BITSET_TEST(rctx->alu192_gpr, ssa) ||
           BITSET_TEST(rctx->high_gpr, ssa);
 }
 
@@ -2212,6 +2222,7 @@ agx_ra(agx_context *ctx)
    unsigned *split_source = calloc(ctx->alloc, sizeof(unsigned));
    BITSET_WORD *texture_gpr = BITSET_CALLOC(ctx->alloc);
    BITSET_WORD *log2_gpr = BITSET_CALLOC(ctx->alloc);
+   BITSET_WORD *alu192_gpr = BITSET_CALLOC(ctx->alloc);
    BITSET_WORD *high_gpr = BITSET_CALLOC(ctx->alloc);
    BITSET_WORD *tex_low128 = BITSET_CALLOC(ctx->alloc);
    unsigned max_ncomps = 1;
@@ -2310,6 +2321,21 @@ agx_ra(agx_context *ctx)
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+
+      /* extract_imm32 has the same halves-0..191 operand domain on AGX3B/C:
+       * the destination and both registers of the extracted pair must stay
+       * below half 192. Mark each web, the destination included, so high
+       * register pressure cannot produce a post-RA refusal. */
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+          I->op == AGX_OPCODE_EXTR) {
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].type == AGX_INDEX_NORMAL)
+               BITSET_SET(alu192_gpr, I->src[s].value);
+         }
+         agx_foreach_ssa_dest(I, d)
+            BITSET_SET(alu192_gpr, I->dest[d].value);
+      }
 
       /* G17P cube CEM rereads its XYZ vector after writing fixed scratch r0
        * and r7. Constrain the coordinate vector itself above that bank; its
@@ -2428,6 +2454,7 @@ agx_ra(agx_context *ctx)
          .tile_gpr_limit = tile_gpr_limit,
          .texture_gpr = texture_gpr,
          .log2_gpr = log2_gpr,
+         .alu192_gpr = alu192_gpr,
          .high_gpr = high_gpr,
          .tex_low128 = tex_low128,
          .bound[RA_GPR] = max_regs,

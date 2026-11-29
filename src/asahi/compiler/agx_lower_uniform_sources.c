@@ -399,9 +399,11 @@ agx_lower_uniform_sources_block(agx_context *ctx, agx_block *block)
              I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
              I->src[0].neg);
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
+         const bool copy_g18g_wide_base =
+            agx_g18g_copy_uniform_memory_base(ctx, I->op, s);
          if (I->src[s].type == AGX_INDEX_UNIFORM &&
              (s == first_uniform || copy_minmax || copy_float_uniforms || copy_float_modifier ||
-              copy_compare_uniform || copy_tex ||
+              copy_compare_uniform || copy_tex || copy_g18g_wide_base ||
               !(native_integer || uniform_imm_compare ||
                 (s < 4 && keep_isel_uniform[s]) ||
                 agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
@@ -436,7 +438,11 @@ agx_lower_uniform_sources_block(agx_context *ctx, agx_block *block)
                   materialized_to[materialized++] = split->dest[idx.value & 1];
                }
             } else {
-               agx_index copy = agx_mov(&b, idx);
+               agx_index copy = copy_g18g_wide_base
+                  ? agx_vec_temp(ctx, idx.size, agx_channels(idx))
+                  : agx_mov(&b, idx);
+               if (copy_g18g_wide_base)
+                  agx_mov_to(&b, copy, idx);
                agx_replace_src(I, s, copy);
                if (materialized < ARRAY_SIZE(materialized_from)) {
                   materialized_from[materialized] = idx;
