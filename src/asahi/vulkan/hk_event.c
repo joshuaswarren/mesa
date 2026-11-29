@@ -263,6 +263,8 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER))
+      hk_dispatch_imm_writes(cmd, cs);
    if (cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       if (src_kinds) {
@@ -326,6 +328,10 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
     * import could add such an address (hk_cmd_alias_scope()). */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      hk_dispatch_imm_writes(cmd, cs);
+      cs = cmd->current_cs.cs;
+   }
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
        hk_cmd_alias_scope(cmd) && hk_cdm_visibility_flush_needed(dev, cs, true)) {
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);

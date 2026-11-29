@@ -1614,6 +1614,63 @@ hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
    return cs;
 }
 
+bool
+hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd, struct hk_cs *post_gfx,
+                              uint8_t scope)
+{
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, scope, post_gfx, dep);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (dep[sq].cut && dep[sq].cut->sync.seq > post_gfx->sync.seq)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           uint8_t src_kinds)
+{
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, src_kinds | HK_SYNC_XFER, cs, dep);
+   hk_sync_stream_wait(cs, dep);
+   cs->sync.kind |= HK_SYNC_XFER | HK_SYNC_GFX_MEM;
+   note_last(cmd, cs);
+}
+
+struct hk_cs *
+hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd, uint8_t src_kinds)
+{
+   struct hk_cs *old_cs = cmd->current_cs.cs;
+   const uint8_t scope = src_kinds | HK_SYNC_XFER;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, scope, old_cs, dep);
+   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && cs != old_cs) {
+      /* Ending old_cs may have kept old_cs or drained its imm_writes onto a
+       * rotated helper stream (G18G), updating cmd->sync.last to the stream
+       * that actually emitted the earlier batch. Recompute the source
+       * dependency against the new stream so it waits on that carrier without
+       * touching a destroyed empty old_cs. */
+      struct hk_sync_dep after[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, scope, cs, after);
+      hk_sync_stream_wait(cs, after);
+   }
+   return cs;
+}
+
+void
+hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
+                       struct hk_cs *src)
+{
+   hk_sync_stream_wait(dst, src->sync.dep);
+   struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
+   prev[hk_sync_sq(src)].cut = src;
+   hk_sync_stream_wait(dst, prev);
+   dst->sync.kind |= src->sync.kind;
+   note_last(cmd, dst);
+}
+
 /*
  * Prepare the compute stream a query command (reset, result copy) records
  * into. Query state is updated in submission order without application
@@ -2349,6 +2406,70 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          return;
       }
 
+      /* If this render pass already recorded a buffer marker on post_gfx and
+       * the timestamp's first scope includes transfer work, attach the stamp
+       * to the current render's post_gfx ordered after the marker rather than
+       * on the render. If a mid-pass split ended the earlier render and its
+       * post_gfx, open a fresh post_gfx for the current render instead of
+       * reusing the already-ended marker stream. */
+      struct hk_cs *marker_cs = st->in_pass_marker_cs;
+      if ((src_kinds & HK_SYNC_XFER) && marker_cs) {
+         const uint8_t stamp_scope =
+            hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
+         if (cmd->current_cs.post_gfx &&
+             hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                           stamp_scope)) {
+            hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+            marker_cs = st->in_pass_marker_cs;
+         }
+         struct hk_cs *carrier = cmd->current_cs.post_gfx;
+         if (!carrier)
+            carrier = hk_cmd_buffer_get_cs_general(
+               cmd, &cmd->current_cs.post_gfx, true);
+         if (carrier && carrier->imm_writes.size) {
+            hk_dispatch_imm_writes(cmd, carrier);
+            carrier = cmd->current_cs.post_gfx;
+            marker_cs = st->in_pass_marker_cs;
+         }
+         if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
+             !carrier->imm_writes.size &&
+             agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip)) {
+            struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
+            if (scratch.gpu) {
+               hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,
+                                      scratch.gpu, 4, 0);
+               carrier = cmd->current_cs.post_gfx;
+            }
+         }
+         if (!carrier || vk_command_buffer_has_error(&cmd->vk))
+            return;
+         if (carrier != marker_cs && marker_cs) {
+            struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
+            prev[HK_SYNC_CDM].cut = marker_cs;
+            hk_sync_stream_wait(carrier, prev);
+         }
+         struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+         hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET,
+                         carrier, dep);
+         stamp_wait(cmd, carrier, dep);
+         if (carrier->timestamp.end.handle) {
+            if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
+               hk_sync_flush_stamp_copies(cmd);
+            if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
+               return;
+            assert(!carrier->timestamp.end.event);
+            st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
+               .dst = req,
+               .src = carrier->timestamp.end,
+            };
+            st->stamp_copy_after[HK_SYNC_CDM] =
+               hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], carrier);
+         } else {
+            carrier->timestamp.end = req;
+         }
+         return;
+      }
+
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET,
                       gfx, dep);
@@ -2430,6 +2551,12 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    }
 
    hk_sync_flush_pending_timestamp(cmd);
+
+   /* Drain queued immediate writes before choosing the timestamp carrier so a
+    * G18G stream rotation during drain cannot leave the end stamp on an
+    * earlier stream before the writes execute. */
+   if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+      hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
 
    const uint8_t scope = hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
    struct hk_cs *tail = last_stream(cmd);
@@ -2645,6 +2772,7 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    st->pass_start_seq = st->next_seq;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = resuming;
    st->heap_pass = false;
    st->pass_fp_count = 0;
@@ -2682,6 +2810,7 @@ hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending)
    st->in_pass = false;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = false;
    st->heap_pass = false;
 }
@@ -2728,6 +2857,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->pass_start_seq = cs->sync.seq - 2;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = cs;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = false;
    st->heap_pass = false;
    flush_pass_heap_slot(st);

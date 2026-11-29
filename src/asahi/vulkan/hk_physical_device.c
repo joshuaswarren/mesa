@@ -173,6 +173,7 @@ hk_get_device_extensions(const struct agx_device *dev,
    const bool has_shader_cores = agx_get_num_cores(dev) > 0;
 
    *ext = (struct vk_device_extension_table){
+      .AMD_buffer_marker = true,
       .AMD_shader_core_properties = has_shader_cores,
       .AMD_shader_core_properties2 = has_shader_cores,
       .KHR_8bit_storage = true,

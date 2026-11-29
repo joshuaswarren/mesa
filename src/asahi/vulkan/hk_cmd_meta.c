@@ -7101,6 +7101,46 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 }
 
 static void
+hk_append_imm_write_dedup(struct hk_cs *cs, uint64_t addr, uint32_t value,
+                          bool ordered)
+{
+   if (!cs->imm_writes.data)
+      cs->imm_writes = UTIL_DYNARRAY_INIT;
+
+   unsigned n =
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
+
+   /* Ordered batches (containing buffer markers) preserve exact submission
+    * order across distinct addresses via libagx_write_u32s_ordered(), so only
+    * coalesce back-to-back writes to the same address. Unordered 4B updates
+    * deduplicate across the batch while small, then switch to the ordered
+    * kernel to bound CPU scan cost without risking parallel write races. */
+   if (ordered || n >= 64)
+      cs->imm_writes_ordered = true;
+
+   if (cs->imm_writes_ordered) {
+      if (n > 0) {
+         struct libagx_imm_write *last =
+            util_dynarray_element(&cs->imm_writes, struct libagx_imm_write,
+                                  n - 1);
+         if (last->address == addr) {
+            last->value = value;
+            return;
+         }
+      }
+   } else {
+      util_dynarray_foreach(&cs->imm_writes, struct libagx_imm_write, w) {
+         if (w->address == addr) {
+            w->value = value;
+            return;
+         }
+      }
+   }
+   struct libagx_imm_write imm = {.address = addr, .value = value};
+   util_dynarray_append(&cs->imm_writes, imm);
+}
+
+static void
 hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    VkDeviceSize dstOffset, VkDeviceSize dstRange,
                    const void *pData)
@@ -7108,6 +7148,26 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
+   if (range == sizeof(uint32_t) && ((dstOffset & 3) == 0)) {
+      const bool saved_imm = cmd->state.imm_write_recording;
+      cmd->state.imm_write_recording = true;
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+      cmd->state.imm_write_recording = saved_imm;
+      if (cs) {
+         uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+         uint32_t val;
+         memcpy(&val, pData, sizeof(val));
+         hk_append_imm_write_dedup(cs, addr, val, false);
+         return;
+      }
+   }
+
+   if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+      hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -7116,8 +7176,6 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
    }
-
-   size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
 
    hk_cmd_copy(cmd,
                vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
@@ -7335,6 +7393,62 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
     * class for every recorded dependency. */
    hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + dstRange);
    hk_xfer_updatebuffer(commandBuffer, dstBuffer, dstOffset, dstRange, pData);
+   hk_sync_xfer_end(cmd);
+   cmd->state.deferred_clear_hold = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
+                            VkPipelineStageFlags2 stage, VkBuffer dstBuffer,
+                            VkDeviceSize dstOffset, uint32_t marker)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+
+   const uint8_t src_kinds = hk_sync_kinds_src(stage);
+   uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+   if (cmd->state.deferred_clear_count) {
+      if (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER))
+         hk_flush_deferred_clears(cmd);
+      else
+         hk_deferred_clears_hold_buffer(cmd, addr, sizeof(uint32_t));
+   }
+
+   if (cmd->sync.in_pass || cmd->current_cs.gfx) {
+      /* Inside an active render pass: coalesce into post_gfx without splitting
+       * the render pass or blocking suspend/resume. Record transfer history
+       * and any requested non-render source dependencies on post_gfx.
+       *
+       * If post_gfx already exists from before a lazily-created render stream
+       * (for example, a marker before the first draw of a resumed pass or
+       * after a mid-pass split) and this marker's source scope reaches a
+       * stream newer than post_gfx, close the earlier post_gfx first so the
+       * new marker stream follows both the newer source and the earlier
+       * marker batch in list order without creating a forward dependency. */
+      if (cmd->current_cs.post_gfx &&
+          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                        src_kinds | HK_SYNC_XFER))
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+      hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+      if (cs) {
+         hk_sync_note_marker_stream(cmd, cs, src_kinds);
+         cmd->sync.in_pass_marker_cs = cs;
+         hk_append_imm_write_dedup(cs, addr, marker, true);
+      }
+      hk_sync_xfer_end(cmd);
+      cmd->state.deferred_clear_hold = false;
+      return;
+   }
+
+   hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
+   const bool saved_imm = cmd->state.imm_write_recording;
+   cmd->state.imm_write_recording = true;
+   struct hk_cs *cs = hk_sync_get_marker_cs(cmd, src_kinds);
+   cmd->state.imm_write_recording = saved_imm;
+   if (cs)
+      hk_append_imm_write_dedup(cs, addr, marker, true);
    hk_sync_xfer_end(cmd);
    cmd->state.deferred_clear_hold = false;
 }

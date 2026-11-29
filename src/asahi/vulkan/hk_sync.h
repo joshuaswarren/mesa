@@ -425,6 +425,7 @@ struct hk_sync_state {
    bool resume_pending;
    bool heap_pass;
    struct hk_cs *pass_vdm;
+   struct hk_cs *in_pass_marker_cs;
 
    /* The open general compute stream must be re-validated against the
     * requirements before it receives more work. */
@@ -739,6 +740,14 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *post_gfx, uint8_t scope);
+void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                uint8_t src_kinds);
+struct hk_cs *hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd,
+                                    uint8_t src_kinds);
+void hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
+                            struct hk_cs *src);
 
 /* Every later stream of the given kinds waits on cs. */
 void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
