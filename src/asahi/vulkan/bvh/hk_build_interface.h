@@ -33,6 +33,28 @@ TYPE(hk_bvh_header, 4);
 #define VOID_REF  uint64_t
 #endif
 
+
+/* Software-format copies (soft_copy.comp). Pass 0 copies the image and, for
+ * a serialization, fills the serialization header sizes; pass 1 copies the
+ * instance BLAS addresses between a TLAS image and a serialized blob; pass 2
+ * writes one 64-bit acceleration-structure property to dst. */
+#define HK_SOFT_COPY_CLONE       0
+#define HK_SOFT_COPY_SERIALIZE   1
+#define HK_SOFT_COPY_DESERIALIZE 2
+
+#define HK_SOFT_PROP_COMPACTED_SIZE     0
+#define HK_SOFT_PROP_SERIALIZATION_SIZE 1
+#define HK_SOFT_PROP_INSTANCE_COUNT     2
+#define HK_SOFT_PROP_VALUE              3
+
+struct hk_soft_copy_args {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t value;
+   uint32_t mode;
+   uint32_t pass;
+};
+
 #include "../../libagx/gen1_as_metadata.h"
 #ifdef VULKAN
 TYPE(libagx_gen1_as_metadata, 8);

@@ -58,6 +58,11 @@ static const uint32_t write_spv[] = {
 #include "bvh/hk_bvh_write.spv.h"
 };
 
+static const uint32_t soft_copy_spv[] = {
+#include "bvh/hk_bvh_soft_copy.spv.h"
+};
+
+
 static const uint32_t vertex_table_spv[] = {
 #include "bvh/hk_vertex_table.spv.h"
 };
@@ -2017,7 +2022,22 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .encode = hk_encode,
 };
 
+/* PLOC merges clusters in rounds that workgroups wait on each other to
+ * finish, and Apple GPUs do not guarantee a waiting workgroup lets the
+ * others run: on the M3 a 16K-triangle PLOC build never finished and the
+ * GPU had to stop. H-PLOC builds the same kind of tree bottom-up without
+ * those waits; the native builder already uses it.
+ */
+static void
+hk_soft_build_config(VkDevice device,
+                     struct vk_acceleration_structure_build_state *state)
+{
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+}
+
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
+   .get_build_config = hk_soft_build_config,
    .get_as_size = hk_get_as_size,
    .get_encode_scratch_size = hk_get_encode_scratch_size,
    .encode = hk_encode,
@@ -2389,7 +2409,11 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       .morton_sort_kvs_per_thread = 2,
       .propagate_cull_flags = false,
       .has_update = dev->g17p_native_as,
-      .morton_phase_dispatch = dev->g17p_native_as,
+      /* One dispatch per sort pass. The single-dispatch sort has later
+       * workgroups wait on earlier ones' counts, and Apple GPUs do not
+       * guarantee a waiting workgroup lets an earlier one run: from about
+       * 16K leaves the build never finished on the M2 (software builder). */
+      .morton_phase_dispatch = true,
       /* On G17P the shuffle search is faster up to 4K leaves and slower
        * from 16K (gpubench rt.asbuild on the Neo). */
       .hploc_shuffle_max_leaves = dev->g17p_native_as ? 4096 : 0,
@@ -2628,6 +2652,96 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    free(range_ptrs);
 }
 
+/* Software-format (hk_bvh.h) copies and properties: see soft_copy.comp. */
+static const uint8_t hk_soft_as_format_uuid[VK_UUID_SIZE] = {
+   'b', 'o', 'r', 'e', 'a', 'l', 'i', 's', '-', 's', 'o', 'f', 't', 'b', 'v', '1',
+};
+
+static void
+hk_soft_as_dispatch(VkCommandBuffer commandBuffer,
+                    const struct hk_soft_copy_args *args, uint32_t threads)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkResult result = get_pipeline_spv(dev, "hk-bvh-soft-copy", soft_copy_spv,
+                                      sizeof(soft_copy_spv), sizeof(*args),
+                                      &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline);
+   vk_common_CmdPushConstants(commandBuffer, layout,
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*args),
+                              args);
+   hk_cmd_dispatch_unaligned(commandBuffer, MAX2(threads, 1), 1, 1);
+}
+
+/* One copy in the application's command buffer: its compute state survives. */
+static void
+hk_soft_as_copy(VkCommandBuffer commandBuffer, uint64_t src, uint64_t dst,
+                uint64_t image_size, uint32_t mode)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   if (mode == HK_SOFT_COPY_SERIALIZE) {
+      /* The blob identifies the driver build and the image format; the
+       * shader fills in the sizes. */
+      struct hk_physical_device *pdev =
+         hk_device_physical(hk_cmd_buffer_device(cmd));
+      uint8_t uuid[2 * VK_UUID_SIZE];
+      memcpy(uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
+      memcpy(uuid + VK_UUID_SIZE, hk_soft_as_format_uuid, VK_UUID_SIZE);
+      hk_write_buffer_cp(commandBuffer, dst, uuid, sizeof(uuid));
+   }
+
+   struct hk_soft_copy_args args = {.src = src, .dst = dst, .mode = mode};
+   hk_soft_as_dispatch(commandBuffer, &args,
+                       MIN2(DIV_ROUND_UP(image_size, 16), 64 * 1024));
+   if (mode != HK_SOFT_COPY_CLONE) {
+      /* A deserialization patches instance nodes the image copy wrote. */
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      args.pass = 1;
+      hk_soft_as_dispatch(commandBuffer, &args, 4096);
+   }
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
+void
+hk_soft_as_write_property(VkCommandBuffer commandBuffer,
+                          struct vk_acceleration_structure *as,
+                          VkQueryType type, uint64_t dst)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+   struct hk_soft_copy_args args = {
+      .src = vk_acceleration_structure_get_va(as),
+      .dst = dst,
+      .value = as->size,
+      .pass = 2,
+      .mode = type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                 ? HK_SOFT_PROP_COMPACTED_SIZE
+              : type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+                 ? HK_SOFT_PROP_SERIALIZATION_SIZE
+              : type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR
+                 ? HK_SOFT_PROP_INSTANCE_COUNT
+                 : HK_SOFT_PROP_VALUE,
+   };
+   hk_soft_as_dispatch(commandBuffer, &args, 1);
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_GetDeviceAccelerationStructureCompatibilityKHR(
    VkDevice _device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
@@ -2642,8 +2756,10 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_physical_device *pdev = hk_device_physical(dev);
 
-   const uint8_t format_uuid[VK_UUID_SIZE] = LIBAGX_GEN1_AS_SERIAL_FORMAT_UUID_BYTES;
-   bool compat = dev->g17p_native_as &&
+   const uint8_t gen1_uuid[VK_UUID_SIZE] = LIBAGX_GEN1_AS_SERIAL_FORMAT_UUID_BYTES;
+   const uint8_t *format_uuid =
+      dev->g17p_native_as ? gen1_uuid : hk_soft_as_format_uuid;
+   bool compat = (dev->g17p_native_as || dev->vk.as_build_ops == &hk_as_build_ops) &&
       memcmp(pVersionInfo->pVersionData, pdev->vk.properties.driverUUID, VK_UUID_SIZE) == 0 &&
       memcmp(pVersionInfo->pVersionData + VK_UUID_SIZE, format_uuid, VK_UUID_SIZE) == 0;
    *pCompatibility = compat
@@ -2690,6 +2806,14 @@ hk_CmdCopyAccelerationStructureKHR(
    VK_FROM_HANDLE(vk_acceleration_structure, src, info->src);
    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dst);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->g17p_native_as &&
+       (info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR ||
+        info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) {
+      hk_soft_as_copy(commandBuffer, vk_acceleration_structure_get_va(src),
+                      vk_acceleration_structure_get_va(dst), src->size,
+                      HK_SOFT_COPY_CLONE);
+      return;
+   }
    if (!dev->g17p_native_as ||
        (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
         info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) {
@@ -2789,6 +2913,13 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_acceleration_structure, src, info->src);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->g17p_native_as &&
+       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
+      hk_soft_as_copy(commandBuffer, vk_acceleration_structure_get_va(src),
+                      info->dst.deviceAddress, src->size,
+                      HK_SOFT_COPY_SERIALIZE);
+      return;
+   }
    if (!dev->g17p_native_as || info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -2824,6 +2955,13 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dst);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->g17p_native_as &&
+       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
+      hk_soft_as_copy(commandBuffer, info->src.deviceAddress,
+                      vk_acceleration_structure_get_va(dst), dst->size,
+                      HK_SOFT_COPY_DESERIALIZE);
+      return;
+   }
    if (!dev->g17p_native_as || info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;

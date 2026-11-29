@@ -22,6 +22,7 @@ hk_bvh_includes = files(
 # family.
 hk_bvh_spv = []
 foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
+             ['soft_copy.comp', 'hk_bvh_soft_copy'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode', '-DHK_AGX3_REFIT=1'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles', '-DHK_AGX3_REFIT_TRIANGLES=1'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles_direct', '-DHK_AGX3_REFIT_DIRECT=1'],
