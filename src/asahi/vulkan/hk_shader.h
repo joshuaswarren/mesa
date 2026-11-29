@@ -97,7 +97,14 @@ struct hk_shader_info {
           * device features. */
          uint8_t vertex_robustness;
          bool has_vertex_robustness;
-         uint8_t _pad[4];
+         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+          * gl_InstanceID separately: any instance read enters solely through
+          * gl_InstanceIndex (base_instance + instance_id). Consecutive
+          * indirect draws with identical vertex/index parameters and
+          * contiguous firstInstance can then coalesce into one instanced draw
+          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+         bool instance_index_only;
+         uint8_t _pad[3];
       } vs;
 
       struct {
@@ -190,6 +197,9 @@ struct hk_shader_info {
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
    uint64_t agx3_dynbuf_reads;
+   /* Bitmask of 32-bit root.push[] dwords read by this shader (UINT64_MAX on
+    * non-constant push indexing). Only meaningful when HK_ROOT_READS_PUSH is set. */
+   uint64_t agx3_push_read_dwords;
    /* Actual uniform address selected after stage and resource lowering. */
    unsigned agx3_root_uniform;
    bool agx3_txf_texture_valid;
@@ -261,6 +271,7 @@ struct hk_local_read_shader_meta {
    uint8_t set_count;
    uint8_t agx3_root_reads;
    uint64_t agx3_dynbuf_reads;
+   uint64_t agx3_push_read_dwords;
    bool g17p_colour_unit_range;
    bool static_tests;
    bool may_kill;
@@ -301,6 +312,8 @@ struct hk_shader {
    struct agx_shader_part b;
 
    struct hk_shader_info info;
+   /* Optional single-sample depth-only main with the test selector folded. */
+   struct hk_shader *static_tests_variant;
    /* G17P-only root prefix; serialized separately in its version-35 payload.
     * Keep hk_shader_info and version-34 payloads unchanged on other chips. */
    uint32_t root_descriptor_size;
@@ -332,9 +345,12 @@ struct hk_shader {
    uint64_t constant_data_id;
 
    /* BO for any uploaded shader part */
-   /* Code heap chunk holding the binary, at bo_offset. */
+   /* Code heap chunk holding the binary from byte bo_skip on, at bo_offset. */
    struct agx_bo *bo;
    uint32_t bo_offset;
+
+   /* Leading bytes of the binary left out of the upload (hk_upload_code()). */
+   uint32_t bo_skip;
 
    /* Cache of fast linked variants */
    struct {
@@ -380,6 +396,7 @@ struct hk_shader {
     * draw's colour epilog inlined. NULL when the shape is not eligible. */
    void *g17p_mono_nir;
    size_t g17p_mono_nir_size;
+   struct nir_shader *g17p_mono_postopt_nir;
    struct agx_shader_key g17p_mono_key;
    bool g17p_mono_preoptimized;
 
@@ -400,10 +417,12 @@ struct hk_shader {
    bool preamble_cs_attempted;
 };
 
+/* The address byte 0 of the binary would have. Only the bytes from bo_skip on
+ * are uploaded, so address no offset below that. */
 static inline uint64_t
 hk_shader_code_va(const struct hk_shader *s)
 {
-   return s->bo->va->addr + s->bo_offset;
+   return s->bo->va->addr + s->bo_offset - s->bo_skip;
 }
 
 enum hk_vs_variant {
@@ -537,6 +556,10 @@ struct hk_byte_stencil_variant {
 struct hk_2d_stencil_variant {
    struct hk_2d_stencil_plan plan;
    struct hk_shader shader;
+   /* For a Sobel plan, the fused Sobel + Canny NMS kernel
+    * (hk_nir_build_sobel_nms()) the queue may run in place of this Sobel
+    * and the NMS after it. */
+   struct hk_compute_pair_producer *sobel_nms;
 };
 
 struct hk_compute_opt_variant {
@@ -582,6 +605,16 @@ struct hk_api_shader {
     * needing it would have left out (serialized; such a binary is refused
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
+
+   /* Non-NULL for a shader compiled without image-view minLod emulation
+    * because the device had created no view with minLod > baseMipLevel: what
+    * its emulating twin compiles from, and the twin once built
+    * (hk_min_lod_twin). */
+   struct hk_border_source *min_lod_source;
+
+   /* Compiled with image-view minLod emulation that a device without a
+    * non-zero minLod view would have left out (serialized; refused there). */
+   bool min_lod_emulating;
 
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
@@ -632,6 +665,11 @@ nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
  * on first use. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
+
+/* The image-view-minLod-emulating twin of a shader with a min_lod source,
+ * built on first use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
+                                      struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
@@ -730,6 +768,8 @@ void hk_prelink_pipeline_fragment(struct hk_device *dev,
 void hk_prelink_object_fragment(struct hk_device *dev,
                                 struct hk_api_shader *fs);
 void hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs,
+                       const struct hk_api_shader *fs,
+                       const struct vk_graphics_pipeline_state *state,
                        bool hw_program, bool sw_program);
 
 static inline struct hk_shader *
@@ -796,6 +836,10 @@ struct hk_linked_shader {
    /* G17P stage programs of this executable, one per uniform-range layout,
     * patched with each draw's range addresses (struct hk_g17p_gfx_loader). */
    void *g17p_gfx_loaders;
+
+   /* Inline-immediate vertex Ioto programs for push-only vertex shaders
+    * (struct hk_g17p_inline_push_loader), published lock-free. */
+   void *g17p_inline_push_loaders;
 
    /* True if the VS prolog uses software indexing, either for geom/tess or
     * adjacency primitives.
@@ -1144,6 +1188,9 @@ void hk_g17p_lower_task_kernel(nir_shader *nir);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
+
+/* Lower naturally aligned robust2 UBO loads via 64-byte record bounds checks. */
+bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
