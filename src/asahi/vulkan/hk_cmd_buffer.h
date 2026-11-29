@@ -98,6 +98,8 @@ struct hk_g17p_bind_tail_dyn_state {
    uint32_t depth_bias_constant_raw;
    uint32_t depth_bias_clamp_raw;
    uint32_t depth_bias_slope_raw;
+   VkDepthClampRangeEXT depth_clamp_range;
+   VkDepthClampModeEXT depth_clamp_mode;
    uint8_t depth_bias_representation;
    uint8_t viewport_count;
    uint8_t scissor_count;

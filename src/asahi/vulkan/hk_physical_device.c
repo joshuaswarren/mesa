@@ -295,6 +295,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
+      .EXT_depth_clamp_control = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
        * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C); other HAL300
        * encodings such as AGX3D (G18G) stay off until qualified. */
@@ -794,6 +795,9 @@ hk_get_device_features(
       .leastRepresentableValueForceUnormRepresentation = true,
       .floatRepresentation = false,
       .depthBiasExact = true,
+
+      /* VK_EXT_depth_clamp_control */
+      .depthClampControl = true,
 
       /* VK_EXT_depth_clip_control */
       .depthClipControl = supported_extensions->EXT_depth_clip_control,
