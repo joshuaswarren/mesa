@@ -2420,3 +2420,46 @@ TEST(AGX3VisionOpts, BinaryTailRetainsUnprovenFallback)
       ralloc_free(opt);
    }
 }
+
+TEST(AGX3VisionOpts, BinaryTailRetainsInclusiveBoundFallback)
+{
+   for (bool is_unsigned : {false, true}) {
+      for (int step : {-1, 1}) {
+         const uint32_t extreme =
+            step > 0 ? (is_unsigned ? UINT32_MAX : INT32_MAX)
+                     : (is_unsigned ? 0 : (uint32_t)INT32_MIN);
+         const uint32_t start = extreme - 5 * step;
+         for (bool const_bound : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "unsigned=" << is_unsigned
+                         << " step=" << step << " const_bound=" << const_bound);
+            nir_shader *ref = build_counted_sum_shader(
+               is_unsigned, true, step, const_bound, extreme, true, start);
+            nir_shader *opt = nir_shader_clone(NULL, ref);
+            ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+            nir_validate_shader(opt, "inclusive bound keeps scalar tail");
+            EXPECT_EQ(count_loops(opt), 2u);
+
+            /* At the directional extreme, the inclusive test always
+             * continues. Check that both shaders continue past wrap. */
+            NirExecResult a = exec_loop_nir(ref, start, extreme, 64);
+            NirExecResult b = exec_loop_nir(opt, start, extreme, 64);
+            EXPECT_TRUE(a.hit_step_limit);
+            EXPECT_TRUE(b.hit_step_limit);
+            EXPECT_EQ(a.iters, b.iters);
+
+            if (!const_bound) {
+               const uint32_t finite_bound = start + 3 * step;
+               a = exec_loop_nir(ref, start, finite_bound);
+               b = exec_loop_nir(opt, start, finite_bound);
+               EXPECT_FALSE(a.hit_step_limit);
+               EXPECT_FALSE(b.hit_step_limit);
+               EXPECT_EQ(a.iters, 4u);
+               EXPECT_EQ(a.iters, b.iters);
+               EXPECT_EQ(a.out_sum, b.out_sum);
+            }
+            ralloc_free(ref);
+            ralloc_free(opt);
+         }
+      }
+   }
+}
