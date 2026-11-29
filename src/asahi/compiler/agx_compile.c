@@ -14923,6 +14923,62 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    return true;
 }
 
+/* Split and collect copies between the previous sample group's stores and
+ * this group's stores, but needed by none of this group's stores, move
+ * after this group's stores, keeping their relative order. Each group's
+ * stores are contiguous here. Copies have no side effects and their sources
+ * are defined earlier, so SSA dominance holds; a copy that a remaining
+ * instruction reads stays. Groups are visited in order, so a copy can move
+ * past several groups until it reaches its own.
+ */
+static bool
+agx3_sink_later_sample_payload_copies(agx_context *ctx, agx_block *tail,
+                                      agx_instr **stores, unsigned group_count,
+                                      unsigned group_size)
+{
+   agx_block *block = tail ? tail : agx_start_block(ctx);
+   BITSET_WORD *needed = calloc(BITSET_WORDS(ctx->alloc), sizeof(*needed));
+   if (!needed)
+      return false;
+
+   for (unsigned group = 0; group + 1 < group_count; ++group) {
+      agx_instr *first = stores[group * group_size];
+      agx_instr *last = stores[group * group_size + group_size - 1];
+      const agx_instr *previous =
+         group ? stores[group * group_size - 1] : NULL;
+
+      memset(needed, 0, BITSET_WORDS(ctx->alloc) * sizeof(*needed));
+      for (unsigned i = 0; i < group_size; ++i) {
+         agx_foreach_ssa_src(stores[group * group_size + i], s)
+            BITSET_SET(needed, stores[group * group_size + i]->src[s].value);
+      }
+
+      struct list_head *link = first->link.prev;
+      while (link != &block->instructions) {
+         agx_instr *I = list_entry(link, agx_instr, link);
+         if (I == previous)
+            break;
+         link = link->prev;
+
+         bool used = false;
+         agx_foreach_ssa_dest(I, d)
+            used |= BITSET_TEST(needed, I->dest[d].value);
+
+         if (!used &&
+             (I->op == AGX_OPCODE_SPLIT || I->op == AGX_OPCODE_COLLECT)) {
+            list_del(&I->link);
+            list_add(&I->link, &last->link);
+         } else {
+            agx_foreach_ssa_src(I, s)
+               BITSET_SET(needed, I->src[s].value);
+         }
+      }
+   }
+
+   free(needed);
+   return true;
+}
+
 static bool
 agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
 {
@@ -15330,6 +15386,17 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             list_addtail(&store->link, group_anchor[group]);
          }
       }
+
+      /* Sinking a sample's stores to its last store can carry them past a
+       * payload copy the scheduler placed for the next sample: four RGBA32
+       * targets at 4x then needed 40 bank halves, more than the 32 the
+       * background bank holds, and the shader was refused. Move each split
+       * or collect that the group does not need after the group's stores,
+       * so that sample's payloads become live only after this group is done.
+       */
+      if (!agx3_sink_later_sample_payload_copies(ctx, tail, stores,
+                                                 group_count, group_size))
+         return false;
    } else {
       for (unsigned i = 0; i < store_count; ++i) {
          list_del(&stores[i]->link);
