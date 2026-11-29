@@ -581,8 +581,23 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) +
       sizeof(cmd->state.gfx.g17p_spilled_rt_descs) -
       offsetof(struct hk_cmd_buffer, state);
+   /* The direct-draw fast path's payload arrays (ioto_bytes..push_inline_byte_off,
+    * ~7 KiB) are read only up to their own counts and lengths, which follow them
+    * and are zeroed with valid, so skip them as well. */
+   const size_t fast_payload =
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) -
+      offsetof(struct hk_cmd_buffer, state);
+   const size_t fast_payload_end =
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.push_inline_byte_off) +
+      sizeof(cmd->state.gfx.direct_draw_fast.push_inline_byte_off) -
+      offsetof(struct hk_cmd_buffer, state);
+   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) >
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
+                 "the fast-path payload follows the native graphics caches");
    memset(&cmd->state, 0, first);
-   memset((char *)&cmd->state + end, 0, sizeof(cmd->state) - end);
+   memset((char *)&cmd->state + end, 0, fast_payload - end);
+   memset((char *)&cmd->state + fast_payload_end, 0,
+          sizeof(cmd->state) - fast_payload_end);
    if (cmd->g17p_gfx_caches_used) {
       for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_ioto);
            ++stage) {
