@@ -158,22 +158,19 @@ hk_get_device_extensions(const struct agx_device *dev,
     * VK_KHR_ray_query and everything it depends on, through the software
     * traversal (hk_nir_lower_ray_queries.c) and the software BVH builder
     * (hk_as_build_ops): shader ALU and global loads only, no RT unit, no
-    * kernel feature. It serves every GPU that has no native ray tracing.
-    * Devices with the native GEN1 format (hk_gen1_as_enabled) or the native
-    * M5 builder use their own AS layout, which the software traversal cannot
-    * read, so they keep the native exposure set in hk_create_drm_physical_device.
+    * kernel feature. It is for GPUs that have no RT unit: the AGX2 ISA
+    * (M1, M2). AGX3 GPUs (M3 and later) have ray-tracing hardware and get
+    * ray queries from it (native GEN1 / M5 paths), never from this one.
     */
-   const bool ray_query = !hk_gen1_as_enabled(dev) &&
-                          hk_agx3_as_format_for_chip(dev->chip) !=
-                             HK_AGX3_AS_FORMAT_M5 &&
-                          /* No M6 has run the software path yet. */
-                          dev->chip != AGX_CHIP_G18G;
+   const bool ray_query =
+      agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX2 &&
+      !hk_gen1_as_enabled(dev);
 
    /*
     * VK_KHR_ray_tracing_pipeline compiles to one compute megakernel over the
-    * same software traversal. It stays off: on M1-M4 a launch of depth 16384
+    * same software traversal. It stays off: on M1/M2 a launch of depth 16384
     * returns wrong IDs, recursion at maxRayRecursionDepth does not finish, and
-    * long launches pass the 5 s firmware deadline on the M3.
+    * long launches can outlast a firmware deadline.
     */
    const bool ray_tracing_pipeline = false;
 
