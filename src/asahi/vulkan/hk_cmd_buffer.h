@@ -357,6 +357,13 @@ struct hk_root_descriptor_table {
     * and fits one launch as it is (hk_mesh_launch_whole()), so the mesh
     * workgroup IDs are the API's without reading the grid. */
    uint32_t mesh_whole;
+
+   /* [min, max] for a depth value the fragment shader writes
+    * (hk_nir_clamp_frag_depth). The viewport z bounds clamp only the
+    * interpolated depth, so with depth clamp on this is the API clamp range
+    * (hk_depth_clamp_bounds, the union over all viewports when there are
+    * several), and [0, 1] with it off. */
+   float fs_depth_clamp[2];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --

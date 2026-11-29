@@ -348,6 +348,54 @@ hk_fs_force_shader_depth_write(nir_shader *nir)
 }
 
 static bool
+hk_clamp_frag_depth_store(nir_builder *b, nir_intrinsic_instr *intr,
+                          void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DEPTH)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = intr->src[0].ssa;
+   nir_def *z = nir_channel(b, value, 0);
+   nir_def *range = nir_load_global_constant(
+      b, 2, 32,
+      nir_iadd_imm(b, nir_load_root_agx(b),
+                   hk_root_descriptor_offset(fs_depth_clamp)),
+      .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+   range = nir_f2fN(b, range, z->bit_size);
+
+   /* NaN passes through: the AGX2 depth-never emulation relies on it. */
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, z, nir_channel(b, range, 0)),
+                               nir_channel(b, range, 1));
+   clamped = nir_bcsel(b, nir_feq(b, z, z), clamped, z);
+
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, value, clamped, 0));
+   return true;
+}
+
+/*
+ * Vulkan clamps the fragment depth to [min(n, f), max(n, f)] of the viewport
+ * (or the VK_EXT_depth_clamp_control range) when depth clamp is enabled. The
+ * viewport z bounds in the scissor records clamp only the interpolated depth:
+ * on G17G a fragment shader writing 1.7 with depth clamp on and the viewport
+ * depth range [0.1, 0.9] stored 1.0, and one writing 0.9 into [0.1, 0.5]
+ * stored 0.9. Clamp the written value in the shader to the draw's range
+ * (root fs_depth_clamp). This also covers the pass-through FragDepth
+ * agx_nir_lower_frag_sidefx adds for side-effecting shaders.
+ */
+static bool
+hk_nir_clamp_frag_depth(nir_shader *nir)
+{
+   if (nir->info.internal ||
+       !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
+      return false;
+
+   return nir_shader_intrinsics_pass(nir, hk_clamp_frag_depth_store,
+                                     nir_metadata_control_flow, NULL);
+}
+
+static bool
 hk_cf_list_has_ray_query(struct exec_list *cf_list)
 {
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
@@ -6628,6 +6676,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
+      /* Before the depth store becomes store_zs_agx, and before the root
+       * footprint is measured below. */
+      NIR_PASS(_, nir, hk_nir_clamp_frag_depth);
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
       /* A shader that writes gl_SampleMask owns its coverage update. Apply
