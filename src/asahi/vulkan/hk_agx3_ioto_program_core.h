@@ -378,7 +378,7 @@ bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
 bool hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink);
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 bool hk_agx3_g17s_minimal_compute_program_prepare(
    enum agx_chip chip,

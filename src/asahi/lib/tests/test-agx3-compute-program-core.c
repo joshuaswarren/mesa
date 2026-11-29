@@ -243,6 +243,47 @@ test_g15_hal200_launch(void)
    };
    CHECK(agx3_g17p_native_compute_dispatch_append(&g16g, &grid, &g16g_sink));
    CHECK(memcmp(data, g16g_data, AGX3_CDM_DIRECT_LAUNCH_SIZE) == 0);
+
+   /* Indirect dispatch: its geometry helper is a direct launch and must take
+    * the same layout. A helper that reserves spill is refused on legacy
+    * firmware and packs the HAL200 bytes with the flag. */
+   const struct agx3_g17p_native_indirect_dispatch indirect = {
+      .helper_program = &spill,
+      .geometry_va = UINT64_C(0x1000020000),
+   };
+   struct agx3_compute_program legacy_helper = spill;
+   legacy_helper.g15_hal200_launch = false;
+   const struct agx3_g17p_native_indirect_dispatch legacy_indirect = {
+      .helper_program = &legacy_helper,
+      .geometry_va = indirect.geometry_va,
+   };
+   uint8_t ind[AGX3_NATIVE_INDIRECT_COMPUTE_DISPATCH_MAX_SIZE];
+   struct agx3_compute_dispatch_sink ind_sink = {
+      .data = ind, .capacity = sizeof(ind), .length = 0,
+   };
+   CHECK(!agx3_g17p_native_indirect_compute_dispatch_append(
+      &program, &legacy_indirect, &ind_sink));
+   CHECK(ind_sink.length == 0);
+   CHECK(agx3_g17p_native_indirect_compute_dispatch_append(
+      &program, &indirect, &ind_sink));
+   CHECK(ind_sink.length ==
+         agx3_native_indirect_compute_dispatch_size(AGX_CHIP_G15G));
+   /* The helper's launch is the first record: the same HAL200 words. */
+   CHECK(agx3_cmdstream_load_le32(ind + 4) == word1);
+   CHECK(agx3_cmdstream_load_le32(ind + 12) ==
+         (UINT32_C(0x40000000) | (uint32_t)((desc.program_va >> 40) & 0xff)));
+
+   /* Without spill, the legacy helper keeps the legacy layout (word 3 is the
+    * bare control 0x40). */
+   struct agx3_compute_program plain_helper = program;
+   const struct agx3_g17p_native_indirect_dispatch plain_indirect = {
+      .helper_program = &plain_helper,
+      .geometry_va = indirect.geometry_va,
+   };
+   ind_sink.length = 0;
+   CHECK(agx3_g17p_native_indirect_compute_dispatch_append(
+      &program, &plain_indirect, &ind_sink));
+   CHECK(agx3_cmdstream_load_le32(ind + 12) == UINT32_C(0x40));
    return true;
 }
 

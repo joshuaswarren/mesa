@@ -556,9 +556,22 @@ bool
 hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink)
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink)
 {
-   return agx3_g17p_native_indirect_compute_dispatch_append(program, dispatch,
+   if (!program || !dispatch || !dispatch->helper_program)
+      return false;
+
+   /* The geometry helper is a direct launch: it takes the device's launch
+    * layout like any other (the indirect main record has one form). */
+   struct agx3_compute_program main = *program;
+   struct agx3_compute_program helper = *dispatch->helper_program;
+   main.g15_hal200_launch = g15_hal200_launch;
+   helper.g15_hal200_launch = g15_hal200_launch;
+   const struct agx3_g17p_native_indirect_dispatch local = {
+      .helper_program = &helper,
+      .geometry_va = dispatch->geometry_va,
+   };
+   return agx3_g17p_native_indirect_compute_dispatch_append(&main, &local,
                                                              sink);
 }
 

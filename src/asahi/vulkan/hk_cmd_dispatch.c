@@ -1051,7 +1051,7 @@ hk_g17p_compute_shader_supported(const struct agx_device *adev,
            s->info.stage == MESA_SHADER_TESS_CTRL) &&
           linked->b.bo && linked->b.bo->va && linked->b.size != 0 &&
           linked->b.size <= UINT32_MAX && linked->b.nr_gprs != 0 &&
-          hk_agx3_compute_cprog_supported(chip, agx_dev_native_preamble(adev),
+          hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(adev),
                                           s->info.stage, &s->info,
                                           &s->b.info, max_spill_B) &&
           MAX2(s->b.info.scratch_size, s->b.info.agx3_spectpr_scratch_size) <=
@@ -1635,7 +1635,8 @@ hk_g17p_append_indirect_launch(
       .geometry_va = geometry.gpu,
    };
    if (!hk_agx3_g17p_native_indirect_compute_dispatch_append(
-          &program->launch, &dispatch, sink)) {
+          &program->launch, &dispatch, agx_dev_g15_spill_launch(&dev->dev),
+          sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
