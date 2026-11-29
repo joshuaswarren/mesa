@@ -7022,7 +7022,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
-      agx_chip_native_preamble(dev->dev.chip) &&
+      agx_dev_native_compute_preamble(&dev->dev) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
 
@@ -7103,14 +7103,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * the loop's uniform compare/early compare were lost). Descriptor
        * lowering above uses immediate native state slots, never the AGX2
        * texture/sampler-state-store protocol. Only G17P's constant program
-       * is qualified among the AGX3B chips; G15 never forms a preamble.
+       * is qualified among the AGX3B chips; G15 forms one only for compute,
+       * with the spill-carrying launch (agx_dev_native_compute_preamble()).
        * G18G never forms a preamble. */
       .agx3_native_cprog = compute_cprog,
       .no_preamble = dev->dev.chip == AGX_CHIP_G18G ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
           !m5_fs_cprog) ||
+         /* G15 with the spill-carrying launch forms a preamble only for a
+          * compute kernel (g17p_compute_cprog); its fragment shaders keep
+          * none. */
          (agx_chip_native_agx3(dev->dev.chip) &&
-          (!agx_chip_native_preamble(dev->dev.chip) ||
+          ((!agx_chip_native_preamble(dev->dev.chip) && !g17p_compute_cprog) ||
            (!fs_reads_descriptors && !g17p_compute_cprog))),
    };
 
@@ -7251,7 +7255,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * vertex shaders stay free of TPS and can overlap earlier fragment work
     * through stage prefixes (hk_allow_vs_cprog()). */
    const bool vs_cprog = hk_allow_vs_cprog(
-      dev->dev.chip, dev->dev.params.features, hw, nir->info.stage,
+      dev->dev.chip, agx_chip_native_preamble(dev->dev.chip),
+      dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
@@ -7273,7 +7278,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       const unsigned max_cprog_spill_B =
          g17p_compute_cprog ? AGX3_G17P_MAX_COMPUTE_SPILL_B : (1u << 16);
       const bool cprog_ok = hk_agx3_compute_cprog_supported(
-         dev->dev.chip, sw_stage, &shader->info, &shader->b.info,
+         dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev), sw_stage, &shader->info, &shader->b.info,
          max_cprog_spill_B);
       if (compiled && cprog_ok) {
          ralloc_free(nir);
@@ -7294,7 +7299,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                g17p_compute_cprog &&
                (cinfo->uses_ray_traversal ||
                 cinfo->uses_resource_info_query) &&
-               hk_agx3_compute_cprog_supported(dev->dev.chip, sw_stage,
+               hk_agx3_compute_cprog_supported(dev->dev.chip,
+                                               agx_dev_native_compute_preamble(&dev->dev),
+                                               sw_stage,
                                                &shader->info, &by_design_probe,
                                                max_cprog_spill_B);
 

@@ -989,7 +989,8 @@ hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
  * caps, or staging metadata) falls back cleanly to compiling without a
  * preamble. */
 static inline bool
-hk_agx3_compute_cprog_supported(enum agx_chip chip, mesa_shader_stage stage,
+hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
+                                mesa_shader_stage stage,
                                 const struct hk_shader_info *hk_info,
                                 const struct agx_shader_info *info,
                                 unsigned max_spill_B)
@@ -1007,7 +1008,7 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, mesa_shader_stage stage,
          hk_info->agx3_indexed_sampler_valid) &&
         info->sampler_state_count == 1));
 
-   return (agx_chip_g17_m5(chip) || agx_chip_native_preamble(chip)) &&
+   return (agx_chip_g17_m5(chip) || native_preamble) &&
           stage == MESA_SHADER_COMPUTE &&
           info->agx3_staging_known &&
           info->agx3_preamble_staging_known &&
@@ -1042,7 +1043,8 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, mesa_shader_stage stage,
  * full stage-prefix submission capability on M5, preserve the existing vertex
  * constant program. */
 static inline bool
-hk_allow_vs_cprog(enum agx_chip chip, uint64_t features, bool hw,
+hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
+                  bool hw,
                   mesa_shader_stage stage, bool agx3_gen1_fragment_rq)
 {
    const bool m5_stage_prefixes =
@@ -1051,7 +1053,7 @@ hk_allow_vs_cprog(enum agx_chip chip, uint64_t features, bool hw,
       (features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
                    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2));
    const bool m5_cprog = agx_chip_g17_m5(chip) && !m5_stage_prefixes;
-   return (agx_chip_native_preamble(chip) || m5_cprog) && hw &&
+   return (native_preamble || m5_cprog) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
