@@ -9,6 +9,7 @@
 
 #include "hk_private.h"
 #include "util/macros.h"
+#include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
 #include "util/cache_ops.h"
 
@@ -106,13 +107,14 @@ struct agx_device;
 struct agx_ptr;
 struct hk_device;
 
-/* G17P command-buffer memory (main/USC pools, VDM slabs, Ioto arenas) is
- * CPU-cached; recording cleans what it wrote before submission
- * (hk_cmd_buffer_publish_cached_uploads()). */
+/* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
+ * CPU-cached on chips with AGX_CAP_CACHED_CMD_MEMORY; recording cleans what it
+ * wrote before submission (hk_cmd_buffer_publish_cached_uploads()). */
 static inline bool
 hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P && util_has_cache_ops();
+   return agx_chip_has_cap(dev->chip, AGX_CAP_CACHED_CMD_MEMORY) &&
+          util_has_cache_ops();
 }
 
 struct hk_cmd_pool;
@@ -207,14 +209,20 @@ struct hk_cmd_pending;
 struct hk_queue;
 void hk_cmd_pending_init(struct hk_device *dev);
 VkResult hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
-                               struct agx_bo *const *extra_bos,
-                               unsigned extra_bo_count,
-                               struct hk_cmd_pending **out);
+                              struct agx_bo *const *extra_bos,
+                              unsigned extra_bo_count,
+                              struct hk_queue *reap_queue,
+                              bool *reap_done_valid, uint64_t *reap_done,
+                              bool already_reaped,
+                              struct hk_cmd_pending **out);
 uint32_t hk_cmd_pending_signal(struct hk_cmd_pending *pending);
 void hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *pending,
                         struct hk_queue *queue, VkResult result);
 void hk_cmd_pending_retain_lost(struct hk_device *dev,
                                 struct hk_cmd_buffer *cmd);
+void hk_cmd_pending_reap_cached(struct hk_device *dev,
+                                const struct hk_queue *cached_queue,
+                                bool *cached_valid, uint64_t *cached_done);
 void hk_cmd_pending_reap(struct hk_device *dev);
 void hk_cmd_pending_finish_queue(struct hk_device *dev, struct hk_queue *queue);
 void hk_cmd_pending_finish(struct hk_device *dev);
