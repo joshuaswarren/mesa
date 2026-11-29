@@ -60,29 +60,51 @@ Features opened to more generations
        runtime as G17P.
      - mesa#1327 (the ray-tracing commit from #577)
 
-G15 on HAL200 firmware
-----------------------
+G15 on 27.2 firmware
+--------------------
 
 Several G15 (M3) gates cite the older G15 command-stream generation (RTKit
 2419): no CDM thread-invariant spill field in the compute launch, so no
 native preamble, and none of the HAL200 compression contract. That reasoning
 holds for the legacy firmware. On macOS 27.2 firmware the kernel runs G15G
 on its g16 runtime (the HAL200 interface G16G uses), but still reports
-``gpu_hal_generation == DRM_ASAHI_GPU_HAL_LEGACY``, so userspace cannot yet
-tell the two firmwares apart. Measured on a MacBook Air M3 (J615) on 27.2,
-with the features forced on in test builds:
+``gpu_hal_generation == DRM_ASAHI_GPU_HAL_LEGACY``, so the HAL generation does
+not tell the two firmwares apart. With a default kernel command line the
+legacy M3 runtime does not start (it needs ``aurora.t8122_start=1``), so a
+G15G with a GPU is a G15G on 27.2 firmware.
 
-* The HAL200 compute launch layout is accepted, including launches that carry
-  thread-invariant spill.
-* Native preamble/CProg engages and is correct: 12,369 CTS cases Pass -> Pass.
-  On a uniform-heavy compute shader the main program drops from 130 to 11
-  instructions.
-* HAL200 lossless colour compression and tri-merge across side effects:
-  13,423 CTS cases Pass -> Pass, with colour targets confirmed compressed.
+.. list-table::
+   :header-rows: 1
 
-The plan is to have the kernel report the 27.2 firmware (HAL200 on the g16
-runtime's G15 rows, or a dedicated feature bit) and key these on that fact
-instead of the chip, so G15 on legacy firmware keeps today's paths.
+   * - Feature on G15G
+     - Gate basis
+     - Status
+   * - Native compute preambles and constant programs, HAL200 compute launch
+       layout
+     - ``DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH``, which the kernel reports
+       when the firmware takes the launch that carries thread-invariant spill
+       (``agx_dev_g15_spill_launch()``, ``agx_dev_native_compute_preamble()``).
+       Compute only: fragment preambles and render constant programs stay on
+       ``agx_chip_native_preamble()``.
+     - Kernel linux#3603, Vulkan mesa#1335. Gallium: open.
+   * - Colour compression in GL (private single-sample, single-level,
+       single-layer 2D colour, 8 bytes per pixel or less)
+     - Chip (``agx_chip_gen9_color_compression()``); see the note on firmware
+       above. Depth and stencil stay off: they carry their own ZLS metadata.
+     - mesa#1341
+   * - Triangle merging across fragment side effects
+     - Chip (``AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS``); same note.
+     - mesa#1347 (both drivers)
+   * - Colour compression in Vulkan (private 1x 2D colour)
+     - ``AGX_CAP_HAL200_COLOR_2D_COMPRESSION``, implied by the full HAL200
+       lossless capability. The shared DRM modifier stays on the full
+       capability.
+     - mesa#1352 (open)
+
+Measured on a MacBook Air M3 (J615) on 27.2, with no regressions on G16G
+(J713) or G17P rows. G15S and G15C (M3 Pro, M3 Max) are not measured yet and
+keep today's paths. If the legacy M3 runtime ever starts by default, the two
+chip-keyed rows need a firmware fact as well.
 
 Gates kept, with evidence
 -------------------------
