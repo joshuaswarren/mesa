@@ -13647,12 +13647,57 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* The attribute slots, numbered as agx_fill_velem_keys() numbers them, whose
+ * address or stride is not a multiple of the element their format is fetched
+ * with (agx_velem_key::unaligned). Only VK_EXT_legacy_vertex_attributes allows
+ * such attributes, with dynamic vertex input.
+ */
+static uint32_t
+hk_vi_unaligned_slots(const struct vk_vertex_input_state *vi,
+                      const uint16_t *vi_binding_strides,
+                      const struct hk_addr_range *vb, uint64_t attribs_read)
+{
+   uint32_t slots = 0;
+   u_foreach_bit(a, vi->attributes_valid) {
+      if (!(attribs_read & BITFIELD64_BIT(a)))
+         continue;
+
+      const struct vk_vertex_attribute_state attr = vi->attributes[a];
+      const enum pipe_format format = hk_format_to_pipe_format(attr.format);
+      const enum pipe_format fetch = agx_vbo_internal_format(format);
+      if (fetch == PIPE_FORMAT_NONE)
+         continue;
+
+      const unsigned align_B = util_format_get_blocksize(fetch);
+      const uint64_t bits = (vb[attr.binding].addr + attr.offset) |
+                            vi_binding_strides[attr.binding];
+      if (bits & (align_B - 1))
+         slots |=
+            BITFIELD_BIT(util_bitcount64(attribs_read & BITFIELD64_MASK(a)));
+   }
+   return slots;
+}
+
+static uint32_t
+hk_prolog_unaligned_slots(const struct agx_vs_prolog_key *prolog)
+{
+   uint32_t slots = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(prolog->attribs); ++i) {
+      if (prolog->attribs[i].unaligned)
+         slots |= BITFIELD_BIT(i);
+   }
+   return slots;
+}
+
+/* vb are the bound vertex buffers where VK_EXT_legacy_vertex_attributes is
+ * enabled, else NULL: no attribute is then unaligned. */
 static void
 hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                      enum mesa_prim prim, bool indexed,
                      enum agx_index_size index_size, bool restart,
                      const struct vk_vertex_input_state *vi,
                      const uint16_t *vi_binding_strides,
+                     const struct hk_addr_range *vb,
                      VkPipelineRobustnessBufferBehaviorEXT vi_robustness,
                      struct hk_fast_link_key_vs *key)
 {
@@ -13702,6 +13747,12 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                                          BITFIELD64_MASK(a));
          key->prolog.attribs[slot].stride =
             vi_binding_strides[vi->attributes[a].binding];
+      }
+
+      if (vb) {
+         u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
+                                                   sw_vs->info.vs.attribs_read))
+            key->prolog.attribs[slot].unaligned = true;
       }
    }
 }
@@ -13764,13 +13815,17 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
                          enum agx_index_size index_size, bool restart,
                          struct hk_fast_link_key_vs *key)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct hk_addr_range *vb =
+      dev->vk.enabled_features.legacyVertexAttributes ? cmd->state.gfx.vb
+                                                      : NULL;
 
-   hk_vs_link_key_build(hk_cmd_buffer_device(cmd), sw_vs, sw_vs == hw_vs,
+   hk_vs_link_key_build(dev, sw_vs, sw_vs == hw_vs,
                         vk_topology_to_mesa(dyn->ia.primitive_topology),
                         indexed, index_size, restart, dyn->vi,
-                        dyn->vi_binding_strides, dyn->vertex_input_robustness,
-                        key);
+                        dyn->vi_binding_strides, vb,
+                        dyn->vertex_input_robustness, key);
    hk_uvs_fs_masks(cmd, sw_vs, &key->uvs_flat, &key->uvs_linear);
 }
 
@@ -14396,9 +14451,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          const VkPipelineRobustnessBufferBehaviorEXT vi_robustness =
             state ? state->vertex_input_robustness
                   : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-         hk_vs_link_key_build(dev, hw, true, prim, false,
-                              AGX_INDEX_SIZE_U32, false, vi, vi_strides,
-                              vi_robustness, &key);
+         hk_vs_link_key_build(dev, hw, true, prim, false, AGX_INDEX_SIZE_U32,
+                              false, vi, vi_strides, NULL, vi_robustness, &key);
          if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
             key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
             key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
@@ -14411,7 +14465,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
    if (sw_program && sw->compiled && !sw->info.vs.attribs_read) {
       hk_vs_link_key_build(
          dev, sw, false, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32, false,
-         &no_vi, no_strides,
+         &no_vi, no_strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       hk_get_fast_linked(dev, sw, &key);
 
@@ -14420,7 +14474,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
          hk_vs_link_key_build(
             dev, sw, false, MESA_PRIM_TRIANGLES, true, sizes[i], false, &no_vi,
-            no_strides,
+            no_strides, NULL,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
          hk_get_fast_linked(dev, sw, &key);
       }
@@ -15100,11 +15154,20 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !native_mesh &&
       linked_prolog->robustness.level !=
          hk_vertex_robustness_level(dev, sw_vs, dyn->vertex_input_robustness);
+   /* Nor does a vertex buffer bound at a new offset, which can make an
+    * attribute unaligned (hk_vi_unaligned_slots()). */
+   const bool vi_unaligned_changed =
+      !native_mesh && dev->vk.enabled_features.legacyVertexAttributes &&
+      sw_vs->info.vs.use_prolog && (gfx->dirty & HK_DIRTY_VB) &&
+      hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                            sw_vs->info.vs.attribs_read) !=
+         hk_prolog_unaligned_slots(linked_prolog);
 
    if (!native_mesh && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
         IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
         vgt_dirty || !gfx->fast_link_vs.valid || sw_index_size_changed ||
-        vi_robustness_changed || hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
+        vi_robustness_changed || vi_unaligned_changed ||
+        hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
       struct hk_fast_link_key_vs key;
       hk_fill_fast_link_key_vs(cmd, sw_vs, hw_vs, draw.indexed,
                                draw.index_size, draw.restart, &key);
@@ -15693,6 +15756,17 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
    struct hk_shader *fs = hk_bound_fs(cmd);
    if (!hw_vs || !sw_vs || !fs || hw_vs != sw_vs)
+      return false;
+
+   /* A vertex buffer bound at a new offset can make an attribute unaligned
+    * (or aligned again) without any dynamic state becoming dirty. The VS
+    * prolog then needs relinking, which only the slow path does. */
+   if (unlikely((gfx->dirty & HK_DIRTY_VB) &&
+                dev->vk.enabled_features.legacyVertexAttributes &&
+                sw_vs->info.vs.use_prolog) &&
+       hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                             sw_vs->info.vs.attribs_read) !=
+          hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog))
       return false;
 
    if (linked_fs->g17p_layout)
