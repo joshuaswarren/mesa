@@ -9,7 +9,9 @@
 #include "asahi/lib/agx_ioto_preshader_core.h"
 #include "asahi/lib/agx_ioto_state_core.h"
 
-#define AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 6144u
+/* Software composer capacity, not a hardware limit: matches compute so a full
+ * 512-half uniform layout with odd-aligned constant-program TPS inputs fits. */
+#define AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
 /* Software composer capacity, not a hardware field: the Ioto loader bounds a
  * program by its total load chunks and body size, never by how many ranges
  * produced them. So this only has to cover every range the driver's collector
@@ -88,6 +90,13 @@ struct agx3_g17p_graphics_program_desc {
    const struct agx3_cprog_inputs *cprog_inputs;
 
    const struct agx_ioto_preshader_desc *preshader;
+
+   /* M5: the cluster count the USC window's code-container lead was built
+    * for, the kernel's num_clusters_total (agx3_build_m5_container_lead()).
+    * The program's profile loader points at that lead's helper-table group
+    * (agx3_m5_container_group_offset()); an M5 program is refused without
+    * it. Other paths ignore it. */
+   unsigned usc_clusters;
 };
 
 struct agx3_g17p_graphics_program {
@@ -145,6 +154,14 @@ bool agx3_g18g_tile_program_generate(
    const struct agx3_g17p_graphics_program_desc *desc, bool store,
    struct agx3_g17p_graphics_program *program);
 
+/* G18G general HAL300 tile shaders (any admitted M5 imageblock shape), emitted
+ * as single-cluster G17G canonical GPU1 so agx3_transcode_agx3d_ioto() doubles
+ * the SR14 helper base from 0x100 to the witnessed G18G 0x200 base regardless
+ * of the host device's cluster count. */
+bool agx3_g18g_general_tile_program_generate(
+   const struct agx3_g17p_graphics_program_desc *desc, bool store,
+   struct agx3_g17p_graphics_program *program);
+
 struct agx3_g17p_graphics_program_template {
    struct agx3_g17p_graphics_program program;
    struct agx_ioto_load_relocation
@@ -157,6 +174,14 @@ struct agx3_g17p_graphics_program_template {
 
 bool agx3_g17g_graphics_program_template_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+/* G18G: agx3_g18g_graphics_program_generate(), or _tps() for a program with
+ * a static TPS frame, recording where it materializes each range's base as
+ * agx3_g17g_graphics_program_template_generate() does. Canonical GPU1 output
+ * for agx3d re-encoding (agx3_reencode_template_create()). */
+bool agx3_g18g_graphics_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 
 /* Capture the exact address materializations of the normal M5 compute
@@ -283,6 +308,38 @@ bool agx3_g17p_graphics_program_template_relocate(
    const struct agx3_g17p_graphics_program_desc *target_desc,
    const struct agx3_g17p_graphics_program_template *program,
    void *output, size_t capacity, uint16_t *written);
+
+/* Maximum 32-bit uniform dwords materialized directly by LDIMM + COPY without
+ * an intermediate device-memory upload or LDDEV load. Each dword occupies a
+ * non-consecutive temp GPR (halves 8, 12, ..., 36) so profile helpers (halves
+ * 0..7) never clobber them and consecutive-GPR address detectors never treat
+ * arbitrary uniform values as 64-bit pointers. */
+#define AGX3_INLINE_IMM_MAX_DWORDS 8u
+#define AGX3_INLINE_IMM_MAX_PUSH_DWORDS 4u
+#define AGX3_INLINE_IMM_TEMP_BASE_HALF 8u
+#define AGX3_INLINE_IMM_TEMP_STRIDE_HALFS 4u
+
+struct agx3_inline_imm_program {
+   struct agx3_g17p_graphics_program program;
+   uint16_t ldimm_offset[AGX3_INLINE_IMM_MAX_DWORDS];
+   uint16_t ldimm_dest_half[AGX3_INLINE_IMM_MAX_DWORDS];
+   uint8_t dword_count;
+};
+
+/* Build a vertex Ioto program whose uniform inputs are 1..8 32-bit immediates
+ * loaded directly into non-consecutive temp GPRs with fixed 8-byte LDIMMs and
+ * copied into the requested even uniform halves. `initial_values`, when
+ * non-NULL, seeds each LDIMM (for immutable rodata constants); patching any
+ * ldimm_offset[i] updates that uniform dword without any device-memory load. */
+bool agx3_g17p_vertex_inline_imm_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
+
+bool agx3_g17g_vertex_inline_imm_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
 
 /* Write directly into command-buffer-private, unpublished storage. Unlike the
  * transactional object API above, output may be modified when this returns
