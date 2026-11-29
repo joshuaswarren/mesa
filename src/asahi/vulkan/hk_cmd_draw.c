@@ -9684,7 +9684,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * colour from a uniform buffer has a constant program already and keeps
     * its own key; the same terms reach that program here, and the result
     * launches with its own layout (hk_g17p_mono_own_layout()). */
-   bool uniform_exports = agx_chip_native_preamble(dev->dev.chip) &&
+   bool uniform_exports = agx_dev_native_preamble(&dev->dev) &&
                           shader->g17p_mono_key.no_preamble;
    if (uniform_exports) {
       nir_divergence_analysis(nir);

@@ -621,20 +621,28 @@ hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
 bool
 hk_agx3_g17p_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
+   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
    struct agx3_compute_dispatch_sink *sink)
 {
-   return agx3_g17p_native_compute_dispatch_append(program, grid, sink);
+   if (!program)
+      return false;
+   struct agx3_compute_program launch = *program;
+   launch.g15_hal200_launch = g15_hal200_launch;
+   return agx3_g17p_native_compute_dispatch_append(&launch, grid, sink);
 }
 
 bool
 hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink)
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink)
 {
+   if (!program)
+      return false;
+   struct agx3_compute_program launch = *program;
+   launch.g15_hal200_launch = g15_hal200_launch;
    return agx3_g17p_native_compute_dispatch_append_with_barrier(
-      program, grid, barrier_flags, sink);
+      &launch, grid, barrier_flags, sink);
 }
 
 bool

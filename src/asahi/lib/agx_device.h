@@ -692,6 +692,28 @@ agx_stream_sampler_state(const struct agx_device *dev)
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 
+/* G15 (M3) running firmware with the HAL200 interface (macOS 27): the kernel
+ * reports DRM_ASAHI_GPU_HAL_200. Its compute launch then takes the HAL200
+ * layout, whose word 1 carries thread-invariant spill, and native constant
+ * programs and preambles run as on G16G. Legacy G15 firmware (RTKit 2419)
+ * reports DRM_ASAHI_GPU_HAL_LEGACY and keeps the older launch layout and
+ * no preamble. Measured on J615 (G15G, 27.2); no other G15 part reports
+ * HAL200 today. */
+static inline bool
+agx_dev_g15_hal200(const struct agx_device *dev)
+{
+   return agx_chip_native_g15(dev->chip) &&
+          dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
+}
+
+/* Whether this device may form native preambles/constant programs: the
+ * chips qualified in the chip table, plus G15 on HAL200 firmware. */
+static inline bool
+agx_dev_native_preamble(const struct agx_device *dev)
+{
+   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_hal200(dev);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);

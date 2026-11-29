@@ -1431,16 +1431,28 @@ agx_chip_sampler_has_lod_bias(enum agx_chip chip)
  * Whether native shaders may carry an Ioto constant program (CProg) and a
  * shader preamble.  G16G and G17P share HAL200 (cs_generation = HAL200,
  * sampler_generation = GEN4_HAL200), AGX3B, and GPU0 Ioto and are both
- * hardware-qualified for native CProg.  G15* uses the older G15 (RTKit 2419)
- * command-stream generation (its direct CDM launch has no TI spill field for
- * agx_chip_query_ti_spill(), and native preambles have not been hardware-
- * qualified on M3/J615), so G15* remains excluded and compiles every stage
- * with no_preamble.
+ * hardware-qualified for native CProg.  G15* on legacy firmware (RTKit 2419)
+ * uses the older G15 command-stream generation, whose direct CDM launch has
+ * no TI spill field for agx_chip_query_ti_spill(), so the chip table leaves
+ * it out. G15 on HAL200 firmware forms preambles through the device-level
+ * agx_dev_native_preamble() (measured on J615, 27.2).
  */
 static inline bool
 agx_chip_native_preamble(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_PREAMBLE;
+}
+
+/*
+ * Whether the hardware can carry a native Ioto constant program at all: the
+ * chips above, plus G15*. On G15 whether the driver forms one depends on the
+ * firmware (agx_dev_native_preamble() in agx_device.h: HAL200 firmware only),
+ * so the packers and validators accept G15 and the device decides.
+ */
+static inline bool
+agx_chip_supports_cprog(enum agx_chip chip)
+{
+   return agx_chip_native_preamble(chip) || agx_chip_native_g15(chip);
 }
 
 /*
