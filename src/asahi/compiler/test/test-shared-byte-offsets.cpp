@@ -450,7 +450,7 @@ enum class DirectGemmCase {
 };
 
 static nir_builder
-build_direct_gemm_shader(DirectGemmCase tc)
+build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "gemm-direct");
@@ -532,7 +532,7 @@ build_direct_gemm_shader(DirectGemmCase tc)
       nir_def *b_ld = nir_load_agx(&b, 1, 32, b_base, b_idx,
                                    .access = b_access, .base = 0,
                                    .format = PIPE_FORMAT_R32_UINT,
-                                   .sign_extend = false);
+                                   .sign_extend = sign_extend);
       nir_store_shared(&b, b_ld, word, .base = b_bytes, .align_mul = 4);
    }
 
@@ -614,7 +614,7 @@ build_direct_gemm_shader(DirectGemmCase tc)
          nir_push_if(&b, in_bounds);
          nir_store_agx(&b, val, c_base, c_idx,
                        .access = (gl_access_qualifier)0, .base = 0,
-                       .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+                       .format = PIPE_FORMAT_R32_UINT, .sign_extend = sign_extend);
          nir_pop_if(&b, NULL);
          if (tc == DirectGemmCase::DirectCNonAdjacentGuardedIfs && row == 0) {
             nir_push_if(&b, nir_ine_imm(&b, m_limit, 0));
@@ -624,7 +624,7 @@ build_direct_gemm_shader(DirectGemmCase tc)
       } else {
          nir_store_agx(&b, val, c_base, c_idx,
                        .access = (gl_access_qualifier)0, .base = 0,
-                       .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+                       .format = PIPE_FORMAT_R32_UINT, .sign_extend = sign_extend);
       }
    }
 
@@ -651,6 +651,36 @@ TEST(GemmMatch, DirectBAndCUnguarded)
    ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
    nir_validate_shader(b.shader, "gemm-direct unguarded lowered");
    EXPECT_EQ(b.shader->info.shared_size, 4u * AGX_GEMM_TILE_WORDS);
+   ralloc_free(b.shader);
+}
+
+TEST(GemmMatch, DirectBAndCKeepSignedOffsets)
+{
+   nir_builder b = build_direct_gemm_shader(DirectGemmCase::UnguardedBC, true);
+   struct agx_gemm_match match = {};
+   ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+   ASSERT_TRUE(match.b_direct);
+   ASSERT_TRUE(match.c_direct);
+   ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+   nir_validate_shader(b.shader, "gemm-direct signed offsets");
+
+   unsigned direct_loads = 0, direct_stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_agx)
+            direct_loads++;
+         else if (intr->intrinsic == nir_intrinsic_store_agx)
+            direct_stores++;
+         else
+            continue;
+         EXPECT_TRUE(nir_intrinsic_sign_extend(intr));
+      }
+   }
+   EXPECT_GT(direct_loads, 0u);
+   EXPECT_GT(direct_stores, 0u);
    ralloc_free(b.shader);
 }
 

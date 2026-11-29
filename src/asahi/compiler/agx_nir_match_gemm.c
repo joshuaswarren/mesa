@@ -1494,6 +1494,7 @@ try_match_b_direct(nir_shader *shader, struct agx_gemm_match *m)
    nir_scalar row0_scalar = {0}, idx0_scalar = {0};
    enum gl_access_qualifier access = 0;
    bool is_const = false;
+   bool sign_extend = false;
 
    for (unsigned r = 0; r < AGX_GEMM_ROWS_PER_LANE; ++r) {
       if (!stores[r])
@@ -1534,9 +1535,11 @@ try_match_b_direct(nir_shader *shader, struct agx_gemm_match *m)
          idx0_scalar = ld_idx;
          access = ld_access;
          is_const = ld->intrinsic == nir_intrinsic_load_constant_agx;
+         sign_extend = nir_intrinsic_sign_extend(ld);
       } else {
          if (is_const != (ld->intrinsic == nir_intrinsic_load_constant_agx) ||
              access != ld_access ||
+             sign_extend != nir_intrinsic_sign_extend(ld) ||
              !same_preamble_or_def_64(r_base, base))
             return;
          bool ok = false;
@@ -1607,6 +1610,7 @@ try_match_b_direct(nir_shader *shader, struct agx_gemm_match *m)
 
    m->b_direct = true;
    m->b_constant = is_const;
+   m->b_sign_extend = sign_extend;
    m->b_access = access;
    m->b_base = base;
    m->b_stride = stride;
@@ -1989,6 +1993,9 @@ try_match_c_direct(nir_shader *shader, struct agx_gemm_match *m)
          .store_access = seeds[g].store_access,
          .bias_access = seeds[g].bias_access,
          .bias_constant = seeds[g].bias_constant,
+         .store_sign_extend = nir_intrinsic_sign_extend(seeds[g].store),
+         .bias_sign_extend = seeds[g].bias_load &&
+                             nir_intrinsic_sign_extend(seeds[g].bias_load),
          .c_base = seeds[g].c_base,
          .c_stride = seeds[g].stride_s,
          .bias_base = seeds[g].bias_base,
@@ -2028,6 +2035,7 @@ try_match_c_direct(nir_shader *shader, struct agx_gemm_match *m)
             if (groups[g].guarded != d.guarded ||
                 groups[g].bias_kind != d.bias_kind ||
                 groups[g].store_access != d.store_access ||
+                groups[g].store_sign_extend != nir_intrinsic_sign_extend(d.store) ||
                 groups[g].has_clamp != d.has_clamp ||
                 (d.has_clamp &&
                  (groups[g].clamp_agx != d.clamp_agx ||
@@ -2110,6 +2118,7 @@ try_match_c_direct(nir_shader *shader, struct agx_gemm_match *m)
             if (groups[g].bias_kind != AGX_GEMM_BIAS_NONE) {
                if (groups[g].bias_access != d.bias_access ||
                    groups[g].bias_constant != d.bias_constant ||
+                   groups[g].bias_sign_extend != nir_intrinsic_sign_extend(d.bias_load) ||
                    !same_preamble_or_def_64(groups[g].bias_base, d.bias_base))
                   continue;
                if (groups[g].bias_kind == AGX_GEMM_BIAS_ROW &&
@@ -2523,11 +2532,11 @@ emit_b_load(nir_builder *b, const struct agx_gemm_match *m, unsigned comps,
       ? nir_load_constant_agx(b, comps, 32, base, idx,
                               .access = m->b_access, .base = mem_base,
                               .format = PIPE_FORMAT_R32_UINT,
-                              .sign_extend = false)
+                              .sign_extend = m->b_sign_extend)
       : nir_load_agx(b, comps, 32, base, idx,
                      .access = m->b_access, .base = mem_base,
                      .format = PIPE_FORMAT_R32_UINT,
-                     .sign_extend = false);
+                     .sign_extend = m->b_sign_extend);
 }
 
 static nir_def *
@@ -2538,11 +2547,11 @@ emit_bias_load(nir_builder *b, const struct agx_gemm_c_group *cg, unsigned comps
       ? nir_load_constant_agx(b, comps, 32, base, idx,
                               .access = cg->bias_access, .base = mem_base,
                               .format = PIPE_FORMAT_R32_UINT,
-                              .sign_extend = false)
+                              .sign_extend = cg->bias_sign_extend)
       : nir_load_agx(b, comps, 32, base, idx,
                      .access = cg->bias_access, .base = mem_base,
                      .format = PIPE_FORMAT_R32_UINT,
-                     .sign_extend = false);
+                     .sign_extend = cg->bias_sign_extend);
 }
 
 static void
@@ -2583,7 +2592,8 @@ emit_c_direct_fast(nir_builder *b, const struct agx_gemm_match *m,
       nir_def *val = nir_vec2(b, v0, v1);
       nir_store_agx(b, val, c_base, c_idx,
                     .access = cg->store_access, .base = mem_base,
-                    .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+                    .format = PIPE_FORMAT_R32_UINT,
+                    .sign_extend = cg->store_sign_extend);
    }
 }
 
@@ -2759,7 +2769,7 @@ agx_nir_lower_gemm(nir_shader *shader, const struct agx_gemm_match *m)
                      nir_store_agx(&b, v, c_base, nir_iadd_imm(&b, c_idx0, off),
                                    .access = cg->store_access, .base = 0,
                                    .format = PIPE_FORMAT_R32_UINT,
-                                   .sign_extend = false);
+                                   .sign_extend = cg->store_sign_extend);
                      nir_pop_if(&b, col_if);
                   }
                }

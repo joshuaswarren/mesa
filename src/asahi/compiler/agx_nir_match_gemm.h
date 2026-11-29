@@ -26,6 +26,8 @@ struct agx_gemm_c_group {
    enum gl_access_qualifier store_access;
    enum gl_access_qualifier bias_access;
    bool bias_constant;
+   bool store_sign_extend;
+   bool bias_sign_extend;
    nir_def *c_base;
    nir_scalar c_stride;
    nir_def *bias_base;
@@ -59,6 +61,7 @@ struct agx_gemm_match {
     */
    bool b_direct;
    bool b_constant;
+   bool b_sign_extend;
    enum gl_access_qualifier b_access;
    nir_intrinsic_instr *b_stores[AGX_GEMM_ROWS_PER_LANE];
    nir_def *b_base;
