@@ -421,8 +421,10 @@ hk_get_device_features(
                      (agx_chip_g17_m5(dev->chip) &&
                       hk_m5_task_record(dev->params.features))),
       .meshShader = supported_extensions->EXT_mesh_shader,
-      /* G17P replays a multiview mesh draw per view, as other draws. */
-      .multiviewMeshShader = dev->chip == AGX_CHIP_G17P &&
+      /* G17P and M5 replay a multiview mesh draw per view, as other draws,
+       * with the view index as every vertex's layer (hk_lower_multiview). */
+      .multiviewMeshShader = (dev->chip == AGX_CHIP_G17P ||
+                              agx_chip_g17_m5(dev->chip)) &&
                              supported_extensions->EXT_mesh_shader,
       .primitiveFragmentShadingRateMeshShader = false,
       .meshShaderQueries = supported_extensions->EXT_mesh_shader,

@@ -3128,7 +3128,7 @@ hk_lower_multiview_fs_layer(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 static void
-hk_lower_multiview(nir_shader *nir, bool g17p)
+hk_lower_multiview(nir_shader *nir, bool mesh_vertex_layer)
 {
    /* If there's an existing layer ID write, ignore it. This avoids validation
     * splat with vk_meta.
@@ -3158,14 +3158,15 @@ hk_lower_multiview(nir_shader *nir, bool g17p)
                                      ? nir_before_impl(impl)
                                      : nir_after_impl(impl));
 
-   if (nir->info.stage == MESA_SHADER_MESH && g17p &&
+   if (nir->info.stage == MESA_SHADER_MESH && mesh_vertex_layer &&
        !nir_find_variable_with_location(nir, nir_var_shader_out,
                                         VARYING_SLOT_VIEWPORT)) {
-      /* The view is the same for the whole workgroup, so on G17P it goes to
-       * every vertex's layer word (agx_nir_lower_gen1_mesh, vertex_layer):
-       * a per-primitive layer would give each primitive private vertices
-       * and a primitive record. Stored first, before any early return: a
-       * vertex word nothing writes is undefined. */
+      /* The view is the same for the whole workgroup, so on G17P and M5 it
+       * goes to every vertex's layer word (agx_nir_lower_gen1_mesh and
+       * agx_nir_lower_m5_mesh, vertex_layer): a per-primitive layer would
+       * give each primitive private vertices (and on G17P a primitive
+       * record), which large meshes do not fit. Stored first, before any
+       * early return: a vertex word nothing writes is undefined. */
       const unsigned verts = nir->info.mesh.max_vertices_out;
       const unsigned threads = nir->info.workgroup_size[0] *
                                nir->info.workgroup_size[1] *
@@ -4039,7 +4040,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    if (is_multiview &&
        hk_lower_multiview_stage(nir->info.stage, next_stage_mask)) {
-      hk_lower_multiview(nir, dev->dev.chip == AGX_CHIP_G17P);
+      hk_lower_multiview(nir, dev->dev.chip == AGX_CHIP_G17P ||
+                                 agx_chip_g17_m5(dev->dev.chip));
       lowered_complex = true;
    }
 
