@@ -1316,12 +1316,15 @@ agx_chip_native_imageblock(enum agx_chip chip)
  * shows no compressed depth, multisampled or layered image, so those stay on
  * agx_chip_gen9_extended_compression().
  *
+ * G15G (M3): the same single-sample 2D colour descriptors, measured on J615
+ * (macOS 27.2 firmware). Depth and stencil carry their own ZLS compression
+ * metadata and stay off on G15, as do the extended shapes.
  * The selection is by chip because no device property reports compression.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
 }
 
 /*
