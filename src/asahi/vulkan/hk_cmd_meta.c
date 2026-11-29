@@ -2662,16 +2662,21 @@ hk_g17p_mip_pipeline(struct hk_device *dev, const struct hk_g17p_mip_key *key,
  * An exact 2x downsample into a compressed level of a HAL200 image, through
  * the compressed PBE.
  *
- * Each invocation samples the centre of its 2x2 source block once with a
- * linear filter, at pixel coordinates (2x + 1, 2y + 1) where both weights are
- * exactly one half, and writes the result to the workgroup's imageblock as an
- * 8-bit UNORM pixel. Each 32x32 workgroup, the compute imageblock's tile, then
- * writes its tile through the level's PBE in one block store. The PBE
+ * Each destination texel samples the centre of its 2x2 source block once with
+ * a linear filter, at pixel coordinates (2x + 1, 2y + 1) where both weights
+ * are exactly one half, and is written to the workgroup's imageblock as an
+ * 8-bit UNORM pixel. Each workgroup fills one 32x32 tile, the compute
+ * imageblock's tile, and writes it through the level's PBE in one block store.
+ * A 16x16 workgroup covers the tile with four texels per invocation, at the
+ * invocation's position and 16 texels right and down of it: the M4 Pro runs
+ * a 32x32 workgroup of one texel per invocation at half the speed (1280x720
+ * level about 76 us slower, gpubench transfer.ops mipchain). The PBE
  * converts, tiles and compresses the tile and writes its metadata, so the
  * level stays compressed for the next level's reads. Filter and conversion
  * are those of the render-pass blit, so the levels are bit-exact with it.
  */
 #define HK_G17P_BLOCK_MIP_TILE 32
+#define HK_G17P_BLOCK_MIP_WG   16
 
 struct hk_g17p_block_mip_key {
    enum hk_meta_object_key_type key_type;
@@ -2683,8 +2688,8 @@ build_g17p_block_mip_shader(void)
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "hk-g17p-block-mip");
    nir_builder *b = &build;
-   b->shader->info.workgroup_size[0] = HK_G17P_BLOCK_MIP_TILE;
-   b->shader->info.workgroup_size[1] = HK_G17P_BLOCK_MIP_TILE;
+   b->shader->info.workgroup_size[0] = HK_G17P_BLOCK_MIP_WG;
+   b->shader->info.workgroup_size[1] = HK_G17P_BLOCK_MIP_WG;
 
    nir_variable *texture = nir_variable_create(
       b->shader, nir_var_uniform,
@@ -2700,30 +2705,39 @@ build_g17p_block_mip_shader(void)
    image->data.binding = 1;
    image->data.access = ACCESS_NON_READABLE;
 
-   nir_def *gid = nir_trim_vector(b, nir_load_global_invocation_id(b, 32), 2);
    nir_def *lid = nir_trim_vector(b, nir_load_local_invocation_id(b), 2);
-   nir_def *u = nir_u2f32(
-      b, nir_ior_imm(b, nir_ishl_imm(b, nir_channel(b, gid, 0), 1), 1));
-   nir_def *v = nir_u2f32(
-      b, nir_ior_imm(b, nir_ishl_imm(b, nir_channel(b, gid, 1), 1), 1));
+   nir_def *tile = nir_imul_imm(
+      b, nir_trim_vector(b, nir_load_workgroup_id(b), 2), HK_G17P_BLOCK_MIP_TILE);
    nir_deref_instr *d = nir_build_deref_var(b, texture);
-   nir_def *texel = nir_tex(b, nir_vec2(b, u, v), .lod = nir_imm_float(b, 0.0),
-                            .texture_deref = d, .sampler_deref = d);
 
    /* The imageblock and the block store take the ISA format. */
    const enum pipe_format isa_format =
       ail_pixel_format[PIPE_FORMAT_R8G8B8A8_UNORM].renderable;
-   nir_store_local_pixel_agx(b, texel, nir_imm_intN_t(b, 1, 16),
-                             nir_u2u16(b, lid), .base = 0, .write_mask = 0xf,
-                             .format = isa_format, .explicit_coord = true);
+   for (unsigned y = 0; y < HK_G17P_BLOCK_MIP_TILE; y += HK_G17P_BLOCK_MIP_WG) {
+      for (unsigned x = 0; x < HK_G17P_BLOCK_MIP_TILE; x += HK_G17P_BLOCK_MIP_WG) {
+         nir_def *px = nir_iadd(b, lid, nir_imm_ivec2(b, x, y));
+         nir_def *pos = nir_iadd(b, tile, px);
+         nir_def *u = nir_u2f32(
+            b, nir_ior_imm(b, nir_ishl_imm(b, nir_channel(b, pos, 0), 1), 1));
+         nir_def *v = nir_u2f32(
+            b, nir_ior_imm(b, nir_ishl_imm(b, nir_channel(b, pos, 1), 1), 1));
+         nir_def *texel =
+            nir_tex(b, nir_vec2(b, u, v), .lod = nir_imm_float(b, 0.0),
+                    .texture_deref = d, .sampler_deref = d);
+         nir_store_local_pixel_agx(b, texel, nir_imm_intN_t(b, 1, 16),
+                                   nir_u2u16(b, px), .base = 0,
+                                   .write_mask = 0xf, .format = isa_format,
+                                   .explicit_coord = true);
+      }
+   }
    nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
 
-   /* The first invocation stores the tile at its own position, the tile's
-    * origin. Texels past the level's edge are clipped by the PBE. */
+   /* The first invocation stores the tile at its origin. Texels past the
+    * level's edge are clipped by the PBE. */
    nir_push_if(b, nir_ball(b, nir_ieq_imm(b, lid, 0)));
    {
       nir_image_deref_store_block_agx(
-         b, &nir_build_deref_var(b, image)->def, nir_imm_int(b, 0), gid,
+         b, &nir_build_deref_var(b, image)->def, nir_imm_int(b, 0), tile,
          .format = isa_format, .image_dim = GLSL_SAMPLER_DIM_2D,
          .image_array = false, .explicit_coord = true);
    }
