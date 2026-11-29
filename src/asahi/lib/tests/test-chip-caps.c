@@ -50,7 +50,11 @@ static const unsigned all_caps =
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_HAL200_LOSSLESS_COMPRESSION | AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION |
    AGX_CAP_SIGNED_ZERO_MINMAX_SELECT | AGX_CAP_CDM_OVERLAP_SPLIT |
-   AGX_CAP_CACHED_CMD_MEMORY;
+   AGX_CAP_CACHED_CMD_MEMORY | AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED |
+   AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_CDM_DEFER_FLUSH |
+   AGX_CAP_PREAMBLE_BASES_LOW |
+   AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS |
+   AGX_CAP_COMPUTE_COHERENT_STORE | AGX_CAP_PBE_QUEUED_BUFFER_COPY;
 #undef CAP_BIT
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
@@ -117,7 +121,9 @@ test_coalesce_pure_global_workgroups(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+      const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                            c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
                             c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) ==
                     expected,
@@ -125,31 +131,50 @@ test_coalesce_pure_global_workgroups(void)
    }
 }
 
-/* AGX_CAP_CDM_WAR_WEAK_BARRIER is enabled on G17P and M5 only. G15 and G16G
- * elide application dispatch barriers too but keep the flush at execution-only
- * and WAR barriers until hardware rows qualify them. */
+/* AGX_CAP_CDM_WAR_WEAK_BARRIER is enabled across native AGX3 and M5. */
 static void
 test_cdm_war_weak_barrier(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+      const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                            c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
                             c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_WAR_WEAK_BARRIER) == expected,
                  c);
    }
 }
 
-/* AGX_CAP_MOD3_REG_BANK_RA is enabled only on G17P until per-generation
- * hardware A/B benchmarks and CTS rows qualify other parts. */
+/* AGX_CAP_MOD3_REG_BANK_RA is qualified on G17P and M5 (G17G/G17S/G17C);
+ * G15, G16, G18G, and AGX2 stay off until per-generation hardware A/B
+ * benchmarks and CTS rows qualify them. */
 static void
 test_mod3_reg_bank_ra(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_MOD3_REG_BANK_RA) ==
-                    (c == AGX_CHIP_G17P),
-                 c);
+      const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                            c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                            c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_MOD3_REG_BANK_RA) == expected, c);
+   }
+}
+
+/* G17D partitions AGX_CAPS_M5 into measured and excluded capabilities so any
+ * new M5 capability fails this test until assigned to one set. */
+static void
+test_g17d_partitions_m5(void)
+{
+   CHECK((AGX_CAPS_G17D_MEASURED & AGX_CAPS_G17D_EXCLUDED) == 0);
+   CHECK((AGX_CAPS_G17D_MEASURED | AGX_CAPS_G17D_EXCLUDED) == AGX_CAPS_M5);
+   for (unsigned bit = 1; bit; bit <<= 1) {
+      if (!(all_caps & bit))
+         continue;
+      CHECK_CHIP(agx_chip_has_cap(AGX_CHIP_G17D, bit) ==
+                    ((AGX_CAPS_G17D_MEASURED & bit) != 0),
+                 AGX_CHIP_G17D);
    }
 }
 
@@ -161,7 +186,7 @@ test_gen10_2d_compression(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected = c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
-                            c == AGX_CHIP_G17C;
+                            c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN10_2D_COMPRESSION) == expected,
                  c);
    }
@@ -177,7 +202,7 @@ test_sparse_binding(void)
       const bool expected =
          c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G ||
          c == AGX_CHIP_G14X || c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_BINDING) == expected, c);
    }
 }
@@ -253,10 +278,102 @@ test_signed_zero_minmax_select(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+      const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                            c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
                             c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT) ==
                     expected,
+                 c);
+   }
+}
+
+/* AGX_CAP_CACHED_CMD_MEMORY is enabled across native AGX3 and M5; AGX2 keeps
+ * write-combined pools, and G18G/unadmitted chips keep it off until qualified. */
+static void
+test_cached_cmd_memory(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected =
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+         c == AGX_CHIP_G16G || c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CACHED_CMD_MEMORY) == expected, c);
+   }
+}
+
+/* AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED is enabled on the measured G13 rows
+ * (G13G, G13X) only; AGX_CAP_FOLD_SHARED_OFFSETS also covers G14X. */
+static void
+test_g13_compute_codegen_caps(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected_g13 = c == AGX_CHIP_G13G || c == AGX_CHIP_G13X;
+      const bool expected_fold = expected_g13 || c == AGX_CHIP_G14X;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED) ==
+                    expected_g13,
+                 c);
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FOLD_SHARED_OFFSETS) ==
+                    expected_fold,
+                 c);
+   }
+}
+
+/* AGX_CAP_CDM_DEFER_FLUSH is enabled on the measured G13 rows (G13G, G13X). */
+static void
+test_cdm_defer_flush(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected = c == AGX_CHIP_G13G || c == AGX_CHIP_G13X;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_DEFER_FLUSH) == expected, c);
+   }
+}
+
+/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G14X row only. */
+static void
+test_preamble_bases_low(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected = c == AGX_CHIP_G14X;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PREAMBLE_BASES_LOW) == expected,
+                 c);
+   }
+}
+
+/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P row only, and
+ * requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never AGX2 or
+ * AGX3D). */
+static void
+test_compute_coherent_store(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool has = agx_chip_has_cap(c, AGX_CAP_COMPUTE_COHERENT_STORE);
+      const bool expected = c == AGX_CHIP_G17P;
+      CHECK_CHIP(has == expected, c);
+      if (has) {
+         const enum agx_isa_encoding enc = agx_chip_isa_encoding(c);
+         CHECK_CHIP(enc == AGX_ISA_ENCODING_AGX3B ||
+                       enc == AGX_ISA_ENCODING_AGX3C,
+                    c);
+      }
+   }
+}
+
+/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C where queued >= 32 MiB
+ * PBE buffer copies have been hardware-qualified; G17P serializes queued PBE
+ * copies, and other M5 SKUs stay off until measured on hardware. */
+static void
+test_pbe_queued_buffer_copy(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
+                    (c == AGX_CHIP_G17C),
                  c);
    }
 }
@@ -270,6 +387,7 @@ main(void)
    test_coalesce_pure_global_workgroups();
    test_cdm_war_weak_barrier();
    test_mod3_reg_bank_ra();
+   test_g17d_partitions_m5();
    test_gen10_2d_compression();
    test_sparse_binding();
    test_zls_full_render_bounds();
@@ -277,6 +395,26 @@ main(void)
    test_hal200_lossless_compression();
    test_hal200_msaa_color_compression();
    test_signed_zero_minmax_select();
+   test_cached_cmd_memory();
+   test_g13_compute_codegen_caps();
+   test_cdm_defer_flush();
+   test_preamble_bases_low();
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected_smart_waits =
+         c == AGX_CHIP_G13G || c == AGX_CHIP_G14X;
+      const bool expected_hoist = c == AGX_CHIP_G14X;
+      CHECK_CHIP(
+         agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) ==
+            expected_smart_waits,
+         c);
+      CHECK_CHIP(
+         agx_chip_has_cap(c, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS) ==
+            expected_hoist,
+         c);
+   }
+   test_compute_coherent_store();
+   test_pbe_queued_buffer_copy();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,

@@ -14,6 +14,13 @@
 
 #include <string.h>
 
+static_assert(HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ==
+                 AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE,
+              "graphics Ioto program buffer size mismatch");
+static_assert(HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE ==
+                 AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
+              "compute Ioto program buffer size mismatch");
+
 bool
 hk_agx3_g17p_constant_program_from_binary(
    const void *binary, size_t binary_size, size_t offset, size_t size,
@@ -327,6 +334,7 @@ hk_agx3_g17p_shared_graphics_desc(
       .patchable = desc->patchable,
       .constant_program = desc->constant_program,
       .cprog_inputs = desc->cprog_inputs,
+      .usc_clusters = desc->usc_clusters,
    };
 }
 
@@ -383,6 +391,26 @@ hk_agx3_g17p_graphics_program_template_relocate(
    return agx3_g17p_graphics_program_template_relocate(
       chip, &shared_template, &shared_target, program, output, capacity,
       written);
+}
+
+bool
+hk_agx3_vertex_inline_imm_program_generate(
+   enum agx_chip chip,
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program)
+{
+   if (!desc)
+      return false;
+   const struct agx3_g17p_graphics_program_desc shared_desc =
+      hk_agx3_g17p_shared_graphics_desc(desc);
+   return agx_chip_g17_m5(chip)
+      ? agx3_g17g_vertex_inline_imm_program_generate(
+           chip, &shared_desc, uniform_halfs, initial_values, dword_count,
+           program)
+      : agx3_g17p_vertex_inline_imm_program_generate(
+           chip, &shared_desc, uniform_halfs, initial_values, dword_count,
+           program);
 }
 
 bool
@@ -465,16 +493,17 @@ hk_agx3_g17p_indexed_storage_pointers(
 
 bool
 hk_agx3_g17p_root_range(uint16_t start_halfs, uint8_t set_count,
-                        uint64_t root_va,
+                        uint64_t root_va, uint32_t root_size_B,
                         struct agx3_ioto_uniform_range *range)
 {
+   const uint32_t size_halfs = 4 * (1 + (uint32_t)set_count);
    if (!range || root_va == 0 || (start_halfs & 1) != 0 ||
-       set_count > HK_AGX3_G17P_MAX_ROOT_SETS)
+       set_count > HK_AGX3_G17P_MAX_ROOT_SETS || size_halfs * 2 > root_size_B)
       return false;
 
    *range = (struct agx3_ioto_uniform_range){
       .start_halfs = start_halfs,
-      .size_halfs = 4 * (1 + set_count),
+      .size_halfs = size_halfs,
       .address = root_va,
    };
    return true;
