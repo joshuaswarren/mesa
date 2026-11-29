@@ -364,16 +364,16 @@ test_compute_coherent_store(void)
    }
 }
 
-/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C where queued >= 32 MiB
- * PBE buffer copies have been hardware-qualified; G17P serializes queued PBE
- * copies, and other M5 SKUs stay off until measured on hardware. */
+/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C and G17G, where queued
+ * >= 32 MiB PBE buffer copies have been hardware-qualified; G17P serializes
+ * queued PBE copies, and the other M5 SKUs stay off until measured on hardware. */
 static void
 test_pbe_queued_buffer_copy(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17C || c == AGX_CHIP_G17G),
                  c);
    }
 }
