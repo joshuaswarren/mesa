@@ -89,6 +89,7 @@ hk_files = files(
   'hk_nir_tile_byte_stencil.c',
   'hk_nir_opt_compute_kernels.c',
   'hk_nir_lower_m5_ray_queries.c',
+  'hk_nir_m5_rt_packet.c',
   'hk_nir_lower_ray_queries.c',
   'hk_nir_lower_robust_image.c',
   'hk_nir_lower_robust_image.h',
@@ -895,6 +896,18 @@ if with_tests
       include_directories : [include_directories('.'), inc_asahi, inc_poly],
       dependencies : [idep_nir, idep_mesautil, idep_libpoly],
       link_with : [libpoly_nir, libasahi_compiler],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_m5_rt_packet',
+    executable(
+      'hk_m5_rt_packet_test',
+      files('tests/test-hk-m5-rt-packet.c', 'hk_nir_m5_rt_packet.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
