@@ -13711,6 +13711,20 @@ hk_fs_epilog_discards(const struct hk_shader *fs,
       nontrivial_force_early);
 }
 
+/* The link key and the read-only early reject must agree on this: the API
+ * sample mask goes to the epilog instead of the prolog. */
+static bool
+hk_fs_defers_api_sample_mask(const struct hk_device *dev,
+                             const struct hk_shader *fs, bool has_sample_mask,
+                             bool nontrivial_force_early,
+                             unsigned cull_distance_size)
+{
+   return has_sample_mask && !nontrivial_force_early &&
+          (agx_chip_native_agx3(dev->dev.chip) ||
+           (agx_chip_g17_m5(dev->dev.chip) && !fs->b.info.writes_sample_mask &&
+            !cull_distance_size));
+}
+
 /* Everything outside a fragment shader that its fast-link key depends on. */
 struct hk_fs_link_inputs {
    const struct hk_cmd_buffer *cmd;
@@ -14050,11 +14064,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs && (fs->b.info.early_fragment_tests &&
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
-   bool defer_api_sample_mask =
-      has_sample_mask && !nontrivial_force_early &&
-      (agx_chip_native_agx3(dev->dev.chip) ||
-       (agx_chip_g17_m5(dev->dev.chip) && !fs->b.info.writes_sample_mask &&
-        !in->cull_distance_size));
+   bool defer_api_sample_mask = hk_fs_defers_api_sample_mask(
+      dev, fs, has_sample_mask, nontrivial_force_early, in->cull_distance_size);
 
    const bool native_samples = agx_chip_agx3_path(dev->dev.chip);
    if (native_samples && fs->info.fs.uses_sample_shading &&
@@ -15253,13 +15264,9 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const bool early_reject_has_api_mask =
             (dyn->ms.sample_mask & early_reject_full_mask) !=
             early_reject_full_mask;
-         /* As hk_fs_link_key_build() defers it. */
-         const bool early_reject_defer_api_mask =
-            early_reject_has_api_mask && !nontrivial_force_early &&
-            (agx_chip_native_agx3(dev->dev.chip) ||
-             (agx_chip_g17_m5(dev->dev.chip) &&
-              !fs->b.info.writes_sample_mask &&
-              !hw_vs->info.cull_distance_array_size));
+         const bool early_reject_defer_api_mask = hk_fs_defers_api_sample_mask(
+            dev, fs, early_reject_has_api_mask, nontrivial_force_early,
+            hw_vs->info.cull_distance_array_size);
          const bool early_reject_prolog_discards =
             (early_reject_has_api_mask && !early_reject_defer_api_mask) ||
             hw_vs->info.cull_distance_array_size;
