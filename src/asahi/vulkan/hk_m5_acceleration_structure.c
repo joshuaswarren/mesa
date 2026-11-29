@@ -199,8 +199,10 @@ hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
                   p_atomic_set(&dev->m5_pending_as_count,
                      util_dynarray_num_elements(&dev->m5_pending_as_ids, uint32_t));
                }
-               *entry = ALIGN_POT(vk_acceleration_structure_get_va(as),
-                                  UINT64_C(1024));
+               /* A pending structure has no address until its buffer is
+                * bound; hk_m5_as_buffer_bound() publishes it then. */
+               *entry = pending ? 0 : ALIGN_POT(vk_acceleration_structure_get_va(as),
+                                                UINT64_C(1024));
                util_post_flush_fence();
                inserted = true;
             } else if (pending) {
