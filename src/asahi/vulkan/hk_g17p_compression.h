@@ -456,6 +456,18 @@ hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
    return agx_chip_g17_m5(chip);
 }
 
+/* Zeroed memory reads as zero through the image's compression: zero
+ * metadata over zero tiles. On M5 every compressed layout reads back zero
+ * from memory that held clears and arbitrary data before it was zeroed:
+ * colour and depth formats, mipmapped, layered and MSAA images.
+ * Elsewhere this is not known, so VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+ * images stay uncompressed there. */
+static inline bool
+hk_chip_zeroed_compression_reads_zero(enum agx_chip chip)
+{
+   return agx_chip_g17_m5(chip);
+}
+
 /* M5 lossless compression of colour render targets.
  *
  * The Gen10 compressed PBE (write) packet and texture (read) descriptor are
