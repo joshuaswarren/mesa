@@ -245,6 +245,43 @@ test_skips_non_hoistable_uniform_strides(void)
    }
 }
 
+/* A serial chain longer than the 16-step cap continues as a new chain whose
+ * base is the capped chain's last add. Rewriting that add must not leave the
+ * second chain reading it. */
+static void
+test_chain_past_step_cap(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "long_chain");
+   nir_def *base = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *stride = uniform_u32(&b, 0);
+   nir_def *v = base;
+   for (unsigned i = 0; i < 40; ++i)
+      v = nir_iadd(&b, v, stride);
+   nir_store_global(&b, v, nir_imm_int64(&b, 0x1000), .write_mask = 1,
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "before");
+
+   CHECK(agx_nir_opt_uniform_stride_chains(b.shader, false));
+   nir_validate_shader(b.shader, "after");
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after_dce");
+
+   /* 40 = 16 + 16 + 8 steps: the store reads base + 16s + 16s + 8s, three
+    * adds deep, not a 40-add serial chain. */
+   unsigned adds = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_iadd)
+            adds++;
+      }
+   }
+   CHECK(adds == 3);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -252,6 +289,7 @@ main(void)
    test_flattens_hoistable_uniform_stride_chain();
    test_skips_short_const_and_divergent_chains();
    test_skips_non_hoistable_uniform_strides();
+   test_chain_past_step_cap();
    glsl_type_singleton_decref();
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
