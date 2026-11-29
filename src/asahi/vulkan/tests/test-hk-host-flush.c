@@ -486,6 +486,29 @@ test_copy_host_read_in_stream(void)
      pipeline_barrier(c, &dc) == dispatch && c->sync.host_flush_kinds == 0);
 }
 
+/* A compute-stage host dependency must retain earlier compute work without
+ * speculating that the render subqueue held compute work. The dependency
+ * still follows the earlier CDM stream and its CDM prior. */
+static void
+test_compute_host_read_g17p(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   set_chip(c, AGX_CHIP_G17P);
+   add(c, false);
+   struct hk_cs *earlier = add(c, true);
+   struct hk_cs *dispatch = open_compute(c);
+   const VkMemoryBarrier2 b = mem(CS, S_W, HOST | CS, H_R | VK_ACCESS_2_SHADER_READ_BIT);
+   const VkDependencyInfo d = dep(&b, 1);
+
+   T("G17P compute host availability uses the open stream",
+     pipeline_barrier(c, &d) == dispatch && c->sync.host_flush_kinds == 0);
+   T("the compute prefix remains ordered",
+     dispatch->sync.dep[HK_SYNC_CDM].cut == earlier &&
+     (dispatch->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE));
+   T("the render subqueue has no compute prior",
+     dispatch->sync.dep[HK_SYNC_VDM].prior == 0);
+}
+
 /* Where the open compute stream cannot take the flush, it is deferred, and
  * the flush ending the submission follows the submission's last command on
  * each subqueue: behind a render it never names no render. */
@@ -813,6 +836,7 @@ main(void)
    test_render_barrier_render(true);
    test_render_barrier_render(false);
    test_copy_host_read_in_stream();
+   test_compute_host_read_g17p();
    test_deferred_behind_render();
    test_render_scope_in_stream();
    test_memory_write_earlier_submission();
