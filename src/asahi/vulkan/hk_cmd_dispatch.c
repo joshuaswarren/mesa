@@ -2238,7 +2238,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
        ((s->b.info.scratch_size || linked->b.scratch_size) &&
         !hk_compute_launch_takes_scratch(&dev->dev)) ||
-       s->b.info.uses_ray_traversal || s->info.agx3_txf_texture_valid ||
+       (s->b.info.uses_ray_traversal && !dev->m5_rt.enabled) ||
+       s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
@@ -2344,7 +2345,9 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       goto refused;
    }
    if (!agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
-                                                 false, false, &launch_desc.launch_sources))
+                                                 s->b.info.uses_ray_traversal,
+                                                 s->b.info.ray_traversal_depth_nonzero,
+                                                 &launch_desc.launch_sources))
       goto refused;
    /* A constant program's TPS frame is the launch's thread-invariant spill
     * buffer (word 1 bits 3..20): the loader publishes the CProg's inputs to
@@ -2419,9 +2422,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * with adjacent application dispatches too. Ray-tracing pipeline kernels
     * keep their barrier, and so does a kernel with a large per-thread scratch
     * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. */
+    * alone. Ray traversal kernels keep their barrier too: the next dispatch
+    * must not start while the intersector still runs this one's rays. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      !cmd->in_meta && !internal && !s->b.info.uses_ray_traversal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -2445,6 +2449,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
+   cs->m5_native_rq |= s->b.info.uses_ray_traversal;
    cs->stats.cmds++;
    return;
 refused:

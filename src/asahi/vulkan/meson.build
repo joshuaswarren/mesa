@@ -5,6 +5,7 @@ hk_files = files(
   'hk_barrier.h',
   'hk_acceleration_structure.c',
   'hk_m5_acceleration_structure.c',
+  'hk_m5_rt.c',
   'hk_host_as.c',
   'hk_acceleration_structure.h',
   'hk_buffer.c',
@@ -894,6 +895,18 @@ if with_tests
       include_directories : [include_directories('.'), inc_asahi, inc_poly],
       dependencies : [idep_nir, idep_mesautil, idep_libpoly],
       link_with : [libpoly_nir, libasahi_compiler],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_m5_rt_layout',
+    executable(
+      'hk_m5_rt_layout_test',
+      files('tests/test-hk-m5-rt-layout.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_nir_headers, idep_mesautil],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
