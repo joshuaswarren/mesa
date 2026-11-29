@@ -35,6 +35,7 @@
 #include "hk_private.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
+#include "hk_fragment_main_tests.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
 #include "hk_sync.h"
@@ -3599,8 +3600,17 @@ hk_bound_fs_obj(struct hk_graphics_state *gfx)
 static inline struct hk_shader *
 hk_bound_fs(struct hk_cmd_buffer *cmd)
 {
-   return hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx),
-                        cmd->vk.dynamic_graphics_state.ms.rasterization_samples);
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_shader *fs =
+      hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx), dyn->ms.rasterization_samples);
+   if (fs && fs->static_tests_variant && !fs->info.fs.has_input_attachments &&
+       hk_fragment_main_tests_for_draw(
+          dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
+          dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
+          dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS,
+          dyn->ds.depth.bounds_test.enable))
+      return fs->static_tests_variant;
+   return fs;
 }
 
 /* The root prefix a launch of s reads from: its trimmed size, or the whole
@@ -3970,7 +3980,7 @@ hk_pipeline_stat_addr(struct hk_cmd_buffer *cmd,
       assert(util_bitcount(stat) == 1 && "by construction");
 
       uint32_t index;
-      const bool present =
+      UNUSED const bool present =
          hk_pipeline_statistics_report_index(flags, stat, &index);
       assert(present && "enabled statistic has a compact report index");
 
@@ -4146,6 +4156,8 @@ void hk_cmd_print_upload_stats(struct hk_cmd_buffer *cmd);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);
+uint64_t hk_cmd_buffer_upload_compute_root(struct hk_cmd_buffer *cmd,
+                                           const struct hk_shader *s);
 
 void hk_reserve_scratch_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              struct hk_shader *s);

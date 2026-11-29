@@ -198,15 +198,16 @@ enum agx_chip_cap {
 
    /* Partition AGX2 compute async scoreboard slots by first-use distance and
     * avoid premature AGX_MAX_PENDING=8 slot-0 overflow stalls when early-use
-    * loads mix with late-use loads (agx_insert_waits). Measured on G13G (M1)
-    * and G14X (M2 Max); other chips keep the stock pass until measured on
-    * aurora-wip. */
+    * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1)
+    * and G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D; measured on G14C / M2
+    * Max); other chips keep the stock pass until measured on aurora-wip. */
    AGX_CAP_COMPUTE_SMART_WAITS = 1u << 28,
 
    /* Hoist non-coherent AGX2 compute device_loads together with pure SSA
     * address-producer chains (depth <= 4) up to 64 instructions earlier
-    * (agx_hoist_loads). Measured on G14X (M2 Max); other chips keep
-    * the stock schedule until measured on aurora-wip. */
+    * (agx_hoist_loads). Enabled on G14X (gen-14 Pro/Max/Ultra: G14S/G14C/G14D;
+    * measured on G14C / M2 Max); other chips keep the stock schedule until
+    * measured on aurora-wip. */
    AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS = 1u << 29,
 
    /* Compute device stores (`AGX_OPCODE_DEVICE_STORE` in MESA_SHADER_COMPUTE)
@@ -239,9 +240,10 @@ enum agx_chip_cap {
     * benefit from writing the destination through a linear RGBA32_UINT PBE
     * storage texel buffer instead of batched compute stores without serializing
     * across queued copies. Measured on G17C (+11.5% at d=8, parity at d=1/4,
-    * avoiding the 24-28 MiB SLC-edge regression); G17P serializes queued PBE
-    * copies (-2.27% at d=4, -7.14% at d=8), and other M5 SKUs (G17G, G17S,
-    * G17D) remain off until measured on hardware. */
+    * avoiding the 24-28 MiB SLC-edge regression) and on G17G (64 MiB: GPU time
+    * per copy -2.5% at d=1/4/8, +5% throughput at d=8, parity at d=1); G17P
+    * serializes queued PBE copies (-2.27% at d=4, -7.14% at d=8), and the
+    * other M5 SKUs (G17S, G17D) remain off until measured on hardware. */
    AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 27,
 };
 
@@ -330,7 +332,7 @@ enum agx_chip_cap {
    X(G16C, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
    X(G17A, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
-   X(G17G, AGX_CAPS_M5, __VA_ARGS__)                                           \
+   X(G17G, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17S, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17D, AGX_CAPS_G17D, __VA_ARGS__)                                         \

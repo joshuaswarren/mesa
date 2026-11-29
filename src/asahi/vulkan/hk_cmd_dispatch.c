@@ -975,10 +975,13 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
       return;
    }
 
+   /* Draw-feeding GS/tess compute prepasses run on current_cs.pre_gfx and must
+    * never defer their trailing flush; cs == current_cs.cs enforces this. */
    const bool defer =
       allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_DEFER_FLUSH);
+   assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
 
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER) &&
        cs->cmd->state.cs.cdm_barrier_pending) {
@@ -2241,7 +2244,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return;
    }
    const uint64_t root = internal ? cmd->state.gfx.root :
-      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_cmd_buffer_upload_compute_root(cmd, s);
    if (!root)
       return;
    const uint64_t texture_pointers = s->info.agx3_indexed_sampler_valid
@@ -2529,7 +2532,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const uint64_t root_ptr = internal_graphics
       ? cmd->state.gfx.root
-      : hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      : hk_cmd_buffer_upload_compute_root(cmd, s);
    if (!root_ptr) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
@@ -2898,7 +2901,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * its flags. This path passes 0, a barrier that orders the launches but
     * does not make the producer's writes visible to the consumer. Every other
     * compute path in the driver flushes: hk_dispatch_with_usc_launch() calls
-    * hk_cdm_cache_flush() after each AGX2 launch, and hk_dispatch_precomp_g17p()
+    * hk_cdm_cache_flush() after each AGX2 launch (or defers it until the next
+    * barrier, non-deferred launch, or stream close on AGX_CAP_CDM_DEFER_FLUSH
+    * chips), and hk_dispatch_precomp_g17p()
     * passes Apple's witnessed strong value 5 for AGX_BARRIER_ALL. So the
     * "flush after every launch" policy hk_cdm_cache_flush() documents is not
     * actually held on the one path every API dispatch and every vk_meta copy,
@@ -3029,7 +3034,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    const uint64_t root = internal
       ? cmd->state.gfx.root
-      : hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      : hk_cmd_buffer_upload_compute_root(cmd, s);
    uint64_t texture_pointers = 0;
    if (s->info.agx3_indexed_sampler_valid) {
       /* The sampled-image heap may be a chunked table (no single BO): its
@@ -3480,6 +3485,7 @@ hk_record_compute_pair(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memcpy(record.exec_local, selected->b.info.workgroup_size,
           sizeof(record.exec_local));
    record.root_va = desc->uploaded_root.gpu;
+   record.root_size = desc->uploaded_root.gpu ? desc->uploaded_root_size : 0;
    memcpy(record.root_sets, desc->root.sets, sizeof(record.root_sets));
    memcpy(record.push, desc->root.push, sizeof(record.push));
    record.cs_group_count_addr = desc->root.cs.group_count_addr;
@@ -3685,6 +3691,11 @@ hk_fused_compute_shader_eligible_ranges(
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
       return false;
+   const size_t required_root =
+      s->root_descriptor_size ? s->root_descriptor_size
+                              : sizeof(struct hk_root_descriptor_table);
+   if (p->root_size < required_root)
+      return false;
    if (!p->exec_threads[0] || !p->exec_threads[1] || !p->exec_threads[2])
       return false;
 
@@ -3741,10 +3752,19 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       return fallback;
 
    size_t body_bound = 0, chunk_count = 0;
-   if (range_count &&
-       !agx3_ioto_uniform_program_body_bound(dev->dev.chip, ranges, range_count,
-                                             &body_bound, &chunk_count))
-      return fallback;
+   if (range_count) {
+      const struct agx3_ioto_uniform_program_desc bound_desc = {
+         .ranges = ranges,
+         .range_count = range_count,
+         .cprog_inputs =
+            s->b.info.has_preamble && s->b.info.agx3_preamble_tps_inputs
+               ? &s->b.info.agx3_preamble_inputs
+               : NULL,
+      };
+      if (!agx3_ioto_uniform_program_desc_body_bound(
+             dev->dev.chip, &bound_desc, &body_bound, &chunk_count))
+         return fallback;
+   }
 
    /* Include state tail, profile suffix, external constant-program branch,
     * and potential independent-base relocation overhead. */
@@ -4237,6 +4257,7 @@ hk_record_copy4_pair(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(record->exec_local, selected->b.info.workgroup_size,
              sizeof(record->exec_local));
       record->root_va = desc->uploaded_root.gpu;
+      record->root_size = desc->uploaded_root.gpu ? desc->uploaded_root_size : 0;
       memcpy(record->root_sets, desc->root.sets, sizeof(record->root_sets));
       memcpy(record->push, desc->root.push, sizeof(record->push));
       record->cs_group_count_addr = desc->root.cs.group_count_addr;

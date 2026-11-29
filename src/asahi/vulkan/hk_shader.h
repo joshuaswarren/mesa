@@ -312,8 +312,11 @@ struct hk_shader {
    struct agx_shader_part b;
 
    struct hk_shader_info info;
-   /* G17P-only root prefix; serialized separately in its version-35 payload.
-    * Keep hk_shader_info and version-34 payloads unchanged on other chips. */
+   /* Optional single-sample depth-only main with the test selector folded. */
+   struct hk_shader *static_tests_variant;
+   /* Root table prefix a compute shader (or native HAL200 graphics shader)
+    * reads (whole table for other stages, zero when unmeasured); serialized
+    * after hk_shader_info. */
    uint32_t root_descriptor_size;
    /* G17P mesh: 32-bit words each varying slot takes in the per-primitive
     * record (agx_gen1_mesh_record_layout()), serialized like the root prefix.
@@ -1187,7 +1190,8 @@ void hk_g17p_lower_task_kernel(nir_shader *nir);
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
 
-/* Lower naturally aligned robust2 UBO loads via 64-byte record bounds checks. */
+/* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
+ * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
