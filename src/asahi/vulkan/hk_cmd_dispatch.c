@@ -1847,7 +1847,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    const uint8_t barrier_flags = (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
    if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
           &program.launch, &direct, barrier_flags,
-             agx_dev_g15_hal200(&dev->dev), &sink)) {
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -2137,7 +2137,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
       };
       if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
              &program.launch, &direct, 0,
-             agx_dev_g15_hal200(&dev->dev), &sink))
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -2955,7 +2955,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
           &program.launch, &direct, barrier_flags,
-             agx_dev_g15_hal200(&dev->dev), &sink)) {
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -3942,7 +3942,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
       launch.program_va = ioto_va;
       if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
              &launch, &direct, 0,
-             agx_dev_g15_hal200(&dev->dev), &sink))
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       memcpy(ioto_map, l->bytes, l->length);

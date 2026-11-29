@@ -220,6 +220,24 @@ if with_tests
     suite : ['asahi'],
   )
   test(
+    'asahi-agx-dev-native-preamble',
+    executable(
+      'asahi-agx-dev-native-preamble',
+      files('tests/test-agx-dev-native-preamble.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
     'asahi-userptr-limits',
     executable(
       'asahi-userptr-limits',

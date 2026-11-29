@@ -178,7 +178,8 @@ agx3_g17p_native_compute_launch_pack(
     * word 1 carries VA[47:32] in its high half, word 2 VA >> 6 and word 3
     * the bare control 0x40.  There is no room for template word 1, and the
     * template's subkernel bit stays set for one-dimensional grids too.
-    * G15 on HAL200 firmware (macOS 27) takes the HAL200 layout below; J615
+    * G15 whose firmware reports DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
+    * (27.2) takes the HAL200 layout below; J615
     * runs every launch in it, including ones that carry thread-invariant
     * spill. */
    if (agx_chip_native_g15(program->chip) && !program->g15_hal200_launch) {

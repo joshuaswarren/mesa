@@ -167,9 +167,9 @@ test_a18_pro_one_dimensional_launch(void)
 
 /* G15 (M3): legacy firmware (RTKit 2419) parses the older launch layout,
  * which has no room for template word 1, so a launch carrying
- * thread-invariant spill is refused there. On HAL200 firmware
- * (agx_dev_g15_hal200()) the device sets g15_hal200_launch and the launch
- * takes the HAL200 layout, decoding as G16G's does. */
+ * thread-invariant spill is refused there. With the spill-carrying launch
+ * (agx_dev_g15_spill_launch()) the device sets g15_hal200_launch and the
+ * launch takes the HAL200 layout, packing the same bytes as G16G's. */
 static bool
 test_g15_hal200_launch(void)
 {
@@ -216,7 +216,7 @@ test_g15_hal200_launch(void)
    CHECK(!agx3_g17p_native_compute_dispatch_append(&spill, &grid, &sink));
    CHECK(sink.length == 0);
 
-   /* Spill on HAL200 firmware: the HAL200 layout carries word 1. */
+   /* Spill with the spill-carrying launch: the HAL200 layout carries word 1. */
    spill.g15_hal200_launch = true;
    CHECK(agx3_g17p_native_compute_dispatch_append(&spill, &grid, &sink));
    CHECK(sink.length == AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);

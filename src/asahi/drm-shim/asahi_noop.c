@@ -1586,6 +1586,11 @@ shim_features(void)
    if (shim_env_on("ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION"))
       features &= ~(uint64_t)(DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
                               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
+   /* The g16 runtime's M3 on the 27.2 firmware: the spill-carrying direct
+    * compute launch (native constant programs on G15). */
+   if (shim_params() == &params_g15g &&
+       shim_env_on("ASAHI_SHIM_G15G_TI_SPILL_LAUNCH"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    /* The M6 (G18G) features (bits 31 and 32); only the G18G identity
     * reports them. */
    if (g18g_profile()) {
