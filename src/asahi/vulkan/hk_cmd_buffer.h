@@ -4553,3 +4553,19 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+/* VK_KHR_device_address_commands: the buffer and offset that the buffer
+ * commands use for the address range. A range that may lie in a sparse
+ * buffer (no FULLY_BOUND flag) is the sparse buffer itself, so its read-only
+ * shadow and residency map apply. Any other range is a buffer owned by the
+ * command buffer, placed at the address. VK_NULL_HANDLE on allocation failure,
+ * which is recorded as the command buffer's error. */
+VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
+                                 uint64_t size_B,
+                                 VkAddressCommandFlagsKHR flags,
+                                 uint64_t *offset_B);
+
+/* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
+ * hk_cmd_buffer.c. */
+VkBufferMemoryBarrier2 *hk_lower_range_barriers(const VkDependencyInfo *in,
+                                                VkDependencyInfo *out);

@@ -5591,12 +5591,10 @@ hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
    dispatch(cmd, agx_grid_indirect(address));
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset)
+static void
+hk_dispatch_indirect(struct hk_cmd_buffer *cmd, uint64_t dispatch_addr,
+                     uint64_t sparse_map_addr)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -5605,6 +5603,19 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    desc->root.cs.base_group[1] = 0;
    desc->root.cs.base_group[2] = 0;
 
+   assert(dispatch_addr != 0);
+   desc->root.cs.group_count_addr = dispatch_addr;
+   desc->root.cs.grid_helper_sparse_map_addr = sparse_map_addr;
+   dispatch(cmd, agx_grid_indirect(dispatch_addr));
+}
+
+/* The indirect dispatch arguments of buffer at offset: their address and the
+ * residency map the grid helper must consult, 0 for none. */
+static uint64_t
+hk_dispatch_indirect_buffer_addr(struct hk_device *dev,
+                                 const struct hk_buffer *buffer,
+                                 VkDeviceSize offset, uint64_t *sparse_map_addr)
+{
    /* Arguments are normally read through the sparse read-only shadow, so that
     * a sparse resident buffer honours sparseResidencyNonResidentStrict: an
     * unbound page reads as zero there, and a zero grid launches nothing.
@@ -5635,8 +5646,6 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
     * the strictness promise.  A sparse buffer without residency has no bitmap;
     * every page an application may legally read from it is bound.
     */
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
    /* A residency bitmap is only useful with the helper that reads it. That
     * helper is built, on chips with native indirect compute, for devices that
     * enabled sparseResidencyBuffer, which is the only way to create a buffer
@@ -5647,12 +5656,40 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       agx_chip_native_agx3(dev->dev.chip) && buffer->va &&
       (!buffer->sparse_map || have_sparse_helper);
 
-   uint64_t dispatch_addr = hk_buffer_address(buffer, offset, !use_primary);
-   assert(dispatch_addr != 0);
+   *sparse_map_addr = (use_primary && buffer->sparse_map)
+                         ? hk_buffer_sparse_map_addr(buffer)
+                         : 0;
+   return hk_buffer_address(buffer, offset, !use_primary);
+}
 
-   desc->root.cs.group_count_addr = dispatch_addr;
-   desc->root.cs.grid_helper_sparse_map_addr =
-      (use_primary && buffer->sparse_map) ? hk_buffer_sparse_map_addr(buffer)
-                                          : 0;
-   dispatch(cmd, agx_grid_indirect(dispatch_addr));
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                       VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   uint64_t sparse_map_addr;
+   const uint64_t addr =
+      hk_dispatch_indirect_buffer_addr(dev, buffer, offset, &sparse_map_addr);
+   hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                           const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Arguments in a sparse buffer are read as its buffer command reads them;
+    * any other address is bound memory, read directly. */
+   uint64_t offset = 0, sparse_map_addr = 0;
+   const struct hk_buffer *buffer = hk_address_command_buffer(
+      dev, pInfo->addressRange.address, pInfo->addressFlags, &offset);
+   const uint64_t addr = buffer ? hk_dispatch_indirect_buffer_addr(
+                                     dev, buffer, offset, &sparse_map_addr)
+                                : pInfo->addressRange.address;
+   hk_dispatch_indirect(cmd, addr, sparse_map_addr);
 }

@@ -3994,3 +3994,51 @@ hk_sync_resolve_submit(struct hk_queue *queue,
    return hk_sync_resolve_submit_ex(queue, cmdbufs, count, first_cdm_is_flush,
                                     chain_first, completed, out, NULL);
 }
+
+/* VK_KHR_device_address_commands: a VkMemoryRangeBarrierKHR is a buffer
+ * barrier without a buffer. The barrier code never reads
+ * VkBufferMemoryBarrier2::buffer, offset or size (an address range of one
+ * buffer is no narrower than the whole buffer to it), so a range becomes a
+ * whole-buffer barrier with the same scopes and queue families. Returns NULL
+ * when the dependency has no range barriers; else the lowered dependency in
+ * *out, whose buffer barriers the caller frees. */
+VkBufferMemoryBarrier2 *
+hk_lower_range_barriers(const VkDependencyInfo *in, VkDependencyInfo *out)
+{
+   const VkMemoryRangeBarriersInfoKHR *ranges =
+      vk_find_struct_const(in->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+   if (!ranges)
+      return NULL;
+
+   const uint32_t count =
+      in->bufferMemoryBarrierCount + ranges->memoryRangeBarrierCount;
+   VkBufferMemoryBarrier2 *b = malloc(MAX2(count, 1) * sizeof(*b));
+   if (!b)
+      return NULL;
+
+   if (in->bufferMemoryBarrierCount)
+      memcpy(b, in->pBufferMemoryBarriers,
+             in->bufferMemoryBarrierCount * sizeof(*b));
+   for (uint32_t i = 0; i < ranges->memoryRangeBarrierCount; ++i) {
+      const VkMemoryRangeBarrierKHR *r = &ranges->pMemoryRangeBarriers[i];
+      b[in->bufferMemoryBarrierCount + i] = (VkBufferMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = r->srcStageMask,
+         .srcAccessMask = r->srcAccessMask,
+         .dstStageMask = r->dstStageMask,
+         .dstAccessMask = r->dstAccessMask,
+         .srcQueueFamilyIndex = r->srcQueueFamilyIndex,
+         .dstQueueFamilyIndex = r->dstQueueFamilyIndex,
+         .buffer = VK_NULL_HANDLE,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+   }
+
+   *out = *in;
+   /* The driver honours no other structure in this chain. */
+   out->pNext = NULL;
+   out->bufferMemoryBarrierCount = count;
+   out->pBufferMemoryBarriers = b;
+   return b;
+}

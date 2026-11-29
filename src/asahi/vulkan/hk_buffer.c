@@ -136,6 +136,18 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    return page;
 }
 
+const struct hk_buffer *
+hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
+{
+   if (!p_atomic_read(&dev->sparse_buffers.count))
+      return NULL;
+
+   simple_mtx_lock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   return buffer;
+}
+
 bool
 hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
 {
