@@ -1123,9 +1123,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    /* AGX3 (native and M5) removes user varyings from fragmentless pipelines,
-    * so the same pre-rasterization shader compiles differently for a
-    * library. */
-   if (agx_chip_native_or_m5(((struct hk_physical_device *)device)->dev.chip) &&
+    * and every AGX3-path chip leaves the default layer out of a fragmentless
+    * pipeline's vertex shader, so the same pre-rasterization shader compiles
+    * differently for a library. */
+   if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
       _mesa_blake3_update(&blake3_ctx, &no_fragment_shader,
@@ -12129,9 +12130,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* A vertex shader compiled together with its fragment shader writes no
     * default layer when that fragment shader never reads gl_Layer: nothing
     * else consumes the output, and its UVS words would be stored for every
-    * vertex. A vertex shader compiled alone keeps it for whichever fragment
-    * shader it meets. */
-   bool fs_reads_layer = true, has_fragment = false;
+    * vertex. A complete pipeline without a fragment shader is the same case:
+    * it draws with the empty null_fs (hk_cmd_bind_graphics_shader()). A
+    * vertex shader compiled alone keeps it for whichever fragment shader it
+    * meets. */
+   bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
+   bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
          has_fragment = true;
