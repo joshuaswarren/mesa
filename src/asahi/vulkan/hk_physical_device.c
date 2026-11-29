@@ -330,6 +330,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_image_view_min_lod = instance->drirc.misc.image_view_min_lod,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
+      .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
@@ -876,6 +877,9 @@ hk_get_device_features(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = instance->drirc.misc.image_view_min_lod,
+
+      /* VK_EXT_legacy_vertex_attributes */
+      .legacyVertexAttributes = true,
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
@@ -1672,6 +1676,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
 
       /* VK_EXT_host_image_copy */
+
+      /* VK_EXT_legacy_vertex_attributes: an unaligned attribute is fetched a
+       * byte at a time (agx_nir_lower_vbo()). */
+      .nativeUnalignedPerformance = false,
 
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = 8,
