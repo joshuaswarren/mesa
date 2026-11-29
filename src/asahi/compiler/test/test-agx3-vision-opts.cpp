@@ -2614,6 +2614,58 @@ TEST(AGX3VisionOpts, Rotated8BitInnerNonZeroStart)
 /* --- Wave 8: AGX3B subgroup ballot/lt-mask & ufind_msb, signed pow2 idiv,
  * store_global vectorization, dominating bound guard & single-arm loop unswitch --- */
 
+TEST(AGX3VisionOpts, Wave8BallotRankUsesProducerMaskAndLowWord)
+{
+   enum class CountForm { Lowered, Exclusive, Inclusive };
+   for (CountForm form : {CountForm::Lowered, CountForm::Exclusive,
+                          CountForm::Inclusive}) {
+      SCOPED_TRACE(static_cast<unsigned>(form));
+      for (unsigned word : {0u, 1u}) {
+         SCOPED_TRACE(word);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_ballot_rank");
+         nir_def *lane = nir_load_subgroup_invocation(&b);
+         nir_def *ballot = nir_ballot(&b, 4, 32, nir_imm_true(&b));
+         nir_block *ballot_block = nir_def_instr(ballot)->block;
+         nir_def *mask_word = nir_channel(&b, ballot, word);
+
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0));
+         nir_def *count;
+         if (form == CountForm::Lowered) {
+            nir_def *lt_mask =
+               nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, -1), lane));
+            count = nir_bit_count(&b, nir_iand(&b, mask_word, lt_mask));
+         } else {
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_def *mask = nir_vec4(&b, mask_word, zero, zero, zero);
+            count = form == CountForm::Exclusive
+                     ? nir_ballot_bit_count_exclusive(&b, mask)
+                     : nir_ballot_bit_count_inclusive(&b, mask);
+         }
+         nir_store_global(&b, count, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+         nir_pop_if(&b, NULL);
+
+         agx_nir_lower_subgroups_g17p(b.shader);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         nir_validate_shader(b.shader, "wave8 ballot rank");
+
+         unsigned ranks = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_active_subgroup_invocation_agx) {
+                  EXPECT_EQ(block, ballot_block);
+                  ranks++;
+               }
+            }
+         }
+         EXPECT_EQ(ranks, word == 0 ? 1u : 0u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(AGX3VisionOpts, Wave8Agx3bSubgroupBallotLtMaskAndFirstInv)
 {
    /* Compute shader: bit_count(ballot(true) & ~(0xffffffff << (lane & 31)))

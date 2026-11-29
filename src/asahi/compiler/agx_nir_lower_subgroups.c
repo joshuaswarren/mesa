@@ -27,32 +27,31 @@ struct agx_subgroup_lower_options {
    bool emulates_ufind_msb;
 };
 
-static bool
-is_ballot_true_def(nir_def *def)
+static nir_intrinsic_instr *
+ballot_true_low_word(nir_scalar s)
 {
-   nir_scalar s = nir_scalar_resolved(def, 0);
-   if (nir_def_instr(s.def)->type != nir_instr_type_intrinsic)
-      return false;
+   if (s.comp != 0 || nir_def_instr(s.def)->type != nir_instr_type_intrinsic)
+      return NULL;
 
    nir_intrinsic_instr *ballot = nir_instr_as_intrinsic(nir_def_instr(s.def));
    if (ballot->intrinsic != nir_intrinsic_ballot ||
        !nir_src_is_const(ballot->src[0]) || !nir_src_as_bool(ballot->src[0]))
-      return false;
+      return NULL;
 
-   for (unsigned i = 1; i < def->num_components; ++i) {
-      nir_scalar c = nir_scalar_resolved(def, i);
-      if (c.def == s.def)
-         continue;
-      if (!nir_scalar_is_const(c) || nir_scalar_as_uint(c) != 0)
-         return false;
-   }
-   return true;
+   return ballot;
+}
+
+static nir_def *
+active_rank_at_ballot(nir_builder *b, nir_intrinsic_instr *ballot)
+{
+   /* A consumer in divergent control flow may have a narrower active mask. */
+   b->cursor = nir_before_instr(&ballot->instr);
+   return nir_u2u32(b, nir_load_active_subgroup_invocation_agx(b, 16));
 }
 
 static bool
-is_subgroup_invocation_mod32(nir_def *def)
+is_subgroup_invocation_mod32(nir_scalar s)
 {
-   nir_scalar s = nir_scalar_resolved(def, 0);
    if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
@@ -62,15 +61,14 @@ is_subgroup_invocation_mod32(nir_def *def)
          s = b;
    }
    nir_instr *instr = nir_def_instr(s.def);
-   return instr->type == nir_instr_type_intrinsic &&
+   return s.comp == 0 && instr->type == nir_instr_type_intrinsic &&
           nir_instr_as_intrinsic(instr)->intrinsic ==
              nir_intrinsic_load_subgroup_invocation;
 }
 
 static bool
-is_subgroup_lt_mask(nir_def *def)
+is_subgroup_lt_mask(nir_scalar s)
 {
-   nir_scalar s = nir_scalar_resolved(def, 0);
    if (!nir_scalar_is_alu(s))
       return false;
 
@@ -82,7 +80,7 @@ is_subgroup_lt_mask(nir_def *def)
          nir_scalar cnt = nir_scalar_chase_alu_src(sh, 1);
          if (nir_scalar_is_const(base) &&
              nir_scalar_as_uint(base) == UINT32_MAX &&
-             is_subgroup_invocation_mod32(cnt.def))
+             is_subgroup_invocation_mod32(cnt))
             return true;
       }
    }
@@ -97,7 +95,7 @@ is_subgroup_lt_mask(nir_def *def)
             nir_scalar base = nir_scalar_chase_alu_src(sh, 0);
             nir_scalar cnt = nir_scalar_chase_alu_src(sh, 1);
             if (nir_scalar_is_const(base) && nir_scalar_as_uint(base) == 1 &&
-                is_subgroup_invocation_mod32(cnt.def))
+                is_subgroup_invocation_mod32(cnt))
                return true;
          }
       }
@@ -124,14 +122,14 @@ opt_compute_ballot_lt_mask_count(nir_builder *b, nir_instr *instr,
 
    nir_scalar a = nir_scalar_chase_alu_src(s, 0);
    nir_scalar b_s = nir_scalar_chase_alu_src(s, 1);
-   bool match = (is_ballot_true_def(a.def) && is_subgroup_lt_mask(b_s.def)) ||
-                (is_ballot_true_def(b_s.def) && is_subgroup_lt_mask(a.def));
-   if (!match)
-      return false;
+   nir_intrinsic_instr *ballot = ballot_true_low_word(a);
+   if (!ballot || !is_subgroup_lt_mask(b_s)) {
+      ballot = ballot_true_low_word(b_s);
+      if (!ballot || !is_subgroup_lt_mask(a))
+         return false;
+   }
 
-   b->cursor = nir_before_instr(instr);
-   nir_def *active_id =
-      nir_u2u32(b, nir_load_active_subgroup_invocation_agx(b, 16));
+   nir_def *active_id = active_rank_at_ballot(b, ballot);
    nir_def_rewrite_uses(&alu->def, active_id);
    nir_instr_remove(instr);
    return true;
@@ -145,12 +143,24 @@ opt_compute_ballot_bit_count(nir_builder *b, nir_intrinsic_instr *intr,
        intr->intrinsic != nir_intrinsic_ballot_bit_count_inclusive)
       return false;
 
-   if (intr->def.bit_size != 32 || !is_ballot_true_def(intr->src[0].ssa))
+   if (intr->def.bit_size != 32)
       return false;
 
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *active_id =
-      nir_u2u32(b, nir_load_active_subgroup_invocation_agx(b, 16));
+   nir_def *mask = intr->src[0].ssa;
+   nir_intrinsic_instr *ballot =
+      ballot_true_low_word(nir_scalar_resolved(mask, 0));
+   if (!ballot)
+      return false;
+
+   for (unsigned i = 1; i < mask->num_components; ++i) {
+      nir_scalar c = nir_scalar_resolved(mask, i);
+      if (c.def == &ballot->def && c.comp != 0)
+         continue;
+      if (!nir_scalar_is_const(c) || nir_scalar_as_uint(c) != 0)
+         return false;
+   }
+
+   nir_def *active_id = active_rank_at_ballot(b, ballot);
    if (intr->intrinsic == nir_intrinsic_ballot_bit_count_inclusive)
       active_id = nir_iadd_imm(b, active_id, 1);
 
