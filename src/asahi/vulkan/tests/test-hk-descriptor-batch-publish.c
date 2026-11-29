@@ -31,10 +31,25 @@
 struct flush_record {
    void *start;
    size_t size;
+   /* update_seq of the seq_sets[] entry the clean starts in, else UINT32_MAX */
+   uint32_t seq;
 };
 
 static struct flush_record flushes[MAX_FLUSH_RECORDS];
 static unsigned flush_count;
+static struct hk_descriptor_set *seq_sets[2];
+
+static uint32_t
+seq_at(const void *start)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(seq_sets); ++i) {
+      const struct hk_descriptor_set *set = seq_sets[i];
+      if (set && (const uint8_t *)start >= (const uint8_t *)set->mapped_ptr &&
+          (const uint8_t *)start < (const uint8_t *)set->mapped_ptr + set->size)
+         return set->update_seq;
+   }
+   return UINT32_MAX;
+}
 
 void __wrap_util_flush_range_no_fence(void *start, size_t size);
 void
@@ -43,6 +58,7 @@ __wrap_util_flush_range_no_fence(void *start, size_t size)
    if (flush_count < MAX_FLUSH_RECORDS) {
       flushes[flush_count].start = start;
       flushes[flush_count].size = size;
+      flushes[flush_count].seq = seq_at(start);
    }
    flush_count++;
 }
@@ -1096,6 +1112,95 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
    destroy_env(e);
 }
 
+/* A set's update_seq moves only after its writes are cleaned: on a switch to
+ * another set mid-call, at the end of the call, and when the copy that
+ * switches sets cleans nothing itself (a dynamic buffer). */
+static void
+test_update_seq_after_publish(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, bindings, ARRAY_SIZE(bindings), NULL);
+   const uint32_t set_size = align64(layout->non_variable_descriptor_buffer_size,
+                                     HK_MIN_UBO_ALIGNMENT);
+
+   struct hk_descriptor_set *sets[3];
+   uint8_t *bufs[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      sets[i] = calloc(1, sizeof(*sets[i]) + sizeof(struct hk_buffer_address));
+      bufs[i] = calloc(1, set_size);
+      assert(sets[i] && bufs[i]);
+      init_set(sets[i], layout, bufs[i], set_size, true);
+   }
+   seq_sets[0] = sets[0];
+   seq_sets[1] = sets[1];
+
+   const VkDescriptorBufferInfo info = {
+      .buffer = hk_buffer_to_handle(&e->buffers[0]),
+      .offset = 0,
+      .range = 256,
+   };
+   VkWriteDescriptorSet w[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      w[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(sets[i]),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &info,
+      };
+   }
+
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, w, 0, NULL);
+   assert(flush_count == 2);
+   for (unsigned i = 0; i < flush_count; ++i)
+      assert(flushes[i].seq == 0);
+   assert(sets[0]->update_seq == 1 && sets[1]->update_seq == 1);
+
+   /* sets[2] is the copy source. */
+   const VkCopyDescriptorSet c[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(sets[2]),
+         .srcBinding = 0,
+         .dstSet = hk_descriptor_set_to_handle(sets[0]),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(sets[2]),
+         .srcBinding = 1,
+         .dstSet = hk_descriptor_set_to_handle(sets[1]),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+      },
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 0, NULL, 2, c);
+   assert(flush_count == 1 &&
+          flushes[0].start == bufs[0] + layout->binding[0].offset);
+   assert(flushes[0].seq == 1);
+   assert(sets[0]->update_seq == 2 && sets[1]->update_seq == 2);
+
+   seq_sets[0] = seq_sets[1] = NULL;
+   for (unsigned i = 0; i < 3; ++i) {
+      vk_object_base_finish(&sets[i]->base);
+      free(sets[i]);
+      free(bufs[i]);
+   }
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
+}
+
 int
 main(void)
 {
@@ -1107,6 +1212,7 @@ main(void)
    test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G17C, true);
    test_mutable_and_ycbcr_gap_safety();
    test_allocate_immutable_samplers_single_flush();
+   test_update_seq_after_publish();
    printf("PASS: batched descriptor array publication and 8e288e5db encoder parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

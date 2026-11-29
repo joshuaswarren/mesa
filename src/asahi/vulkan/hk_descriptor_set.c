@@ -82,6 +82,18 @@ hk_desc_publish_batch_flush(struct hk_desc_publish_batch *batch)
    }
 }
 
+/* Bump set's update_seq once its writes are published, so a reader that sees
+ * the new value finds the descriptors clean. The batch holds at most one
+ * set's span; another set's span stays batched. */
+static inline void
+hk_desc_publish_batch_bump(struct hk_desc_publish_batch *batch,
+                           struct hk_descriptor_set *set)
+{
+   if (batch->set == set)
+      hk_desc_publish_batch_flush(batch);
+   p_atomic_inc(&set->update_seq);
+}
+
 /* Coalesce contiguous CPU-cached writes within the same descriptor set into a
  * single cache-clean. Disjoint writes (including mutable or partial-plane
  * slots) flush the prior span immediately to keep each clean scoped to the
@@ -1305,7 +1317,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
 
       if (updated) {
          if (last_dst != NULL && last_dst != dst)
-            p_atomic_inc(&last_dst->update_seq);
+            hk_desc_publish_batch_bump(&batch, last_dst);
          last_dst = dst;
       }
    }
@@ -1332,7 +1344,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
 
       if (last_set != NULL && last_set != set) {
-         p_atomic_inc(&last_set->update_seq);
+         hk_desc_publish_batch_bump(&batch, last_set);
          last_set = NULL;
       }
 
@@ -1415,10 +1427,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
       last_set = set;
    }
+   hk_desc_publish_batch_flush(&batch);
    if (last_set != NULL)
       p_atomic_inc(&last_set->update_seq);
-
-   hk_desc_publish_batch_flush(&batch);
 
    if (descriptorCopyCount)
       hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies);
