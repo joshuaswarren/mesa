@@ -10052,8 +10052,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool agx2 =
          agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
 
-      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, agx2,
-               dev->dev.chip == AGX_CHIP_G17P);
+      /* Tessellation levels are compact scalar arrays on every chip; see
+       * tcs_out_addr() in poly_nir_lower_tess.c. */
+      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, agx2, true);
    }
 
    
