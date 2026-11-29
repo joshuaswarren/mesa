@@ -1386,6 +1386,12 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
+   /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
+    * zero from its zeroed memory. */
+   if (info->initialLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+       !hk_chip_zeroed_compression_reads_zero(dev->chip))
+      return false;
+
    /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
     * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
     * and M5 compress every image hk_g17p_compression.h admits. Other AGX3

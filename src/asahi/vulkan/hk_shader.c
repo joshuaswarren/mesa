@@ -195,7 +195,7 @@ static_assert(sizeof(struct hk_vs_key) == 260, "packed");
 
 struct hk_mesh_key {
    /** An M5 mesh shader compiled without a fragment shader: write a zero
-    * gl_PrimitiveLayerEXT for every primitive (hk_m5_mesh_default_layer()).
+    * layer for every vertex (hk_m5_mesh_default_layer()).
     */
    bool default_layer;
 };
@@ -1123,9 +1123,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    /* AGX3 (native and M5) removes user varyings from fragmentless pipelines,
-    * so the same pre-rasterization shader compiles differently for a
-    * library. */
-   if (agx_chip_native_or_m5(((struct hk_physical_device *)device)->dev.chip) &&
+    * and every AGX3-path chip leaves the default layer out of a fragmentless
+    * pipeline's vertex shader, so the same pre-rasterization shader compiles
+    * differently for a library. */
+   if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
       _mesa_blake3_update(&blake3_ctx, &no_fragment_shader,
@@ -5012,12 +5013,14 @@ hk_store_writes_slot(const nir_intrinsic_instr *intr, gl_varying_slot slot)
  * gl_PrimitiveLayerEXT nor gl_ViewportIndex has no such word. A vertex shader
  * compiled without its fragment shader gets a zero layer output for that
  * reason (agx_nir_lower_default_layer()). Give an M5 mesh shader compiled
- * without its fragment shader the same: store gl_PrimitiveLayerEXT = 0 for
- * every primitive the workgroup may output, as an application would, so that
- * agx_m5_mesh_gather_varyings() and agx_nir_lower_m5_mesh() treat it like an
- * application-written per-primitive layer. The stores come first in main,
- * where every invocation of the workgroup executes them. A written viewport
- * already exports a zero layer word.
+ * without its fragment shader the same: a zero layer for every vertex the
+ * workgroup may output. The layer is the same for the whole workgroup, so it
+ * takes the form hk_lower_multiview() gives the view index (vertex_layer in
+ * agx_nir_lower_m5_mesh()): a vertex word, which keeps the shader's shared
+ * vertices. A per-primitive layer would give every primitive private
+ * vertices. The stores come first in main, where every invocation of the
+ * workgroup executes them. A written viewport already exports a zero layer
+ * word.
  *
  * Runs on lowered I/O, after nir_lower_io_to_scalar(), and returns whether
  * it added the stores.
@@ -5025,13 +5028,13 @@ hk_store_writes_slot(const nir_intrinsic_instr *intr, gl_varying_slot slot)
 static bool
 hk_m5_mesh_default_layer(nir_shader *nir)
 {
-   const unsigned prims = nir->info.mesh.max_primitives_out;
+   const unsigned verts = nir->info.mesh.max_vertices_out;
    const unsigned threads = nir->info.workgroup_size[0] *
                             nir->info.workgroup_size[1] *
                             nir->info.workgroup_size[2];
    if (nir->info.stage != MESA_SHADER_MESH ||
        (nir->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ||
-       nir->info.workgroup_size_variable || prims == 0 || threads == 0)
+       nir->info.workgroup_size_variable || verts == 0 || threads == 0)
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -5046,29 +5049,27 @@ hk_m5_mesh_default_layer(nir_shader *nir)
       }
    }
 
-   /* Invocation i stores primitives i, i + threads, ... below prims. */
+   /* Invocation i stores vertices i, i + threads, ... below verts. */
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    nir_def *lane = nir_load_local_invocation_index(&b);
-   for (unsigned first = 0; first < prims; first += threads) {
-      nir_def *prim = nir_iadd_imm(&b, lane, first);
+   for (unsigned first = 0; first < verts; first += threads) {
+      nir_def *vertex = nir_iadd_imm(&b, lane, first);
       nir_if *partial = NULL;
-      if (first + threads > prims)
-         partial = nir_push_if(&b, nir_ult_imm(&b, prim, prims));
-      /* nir_lower_io's form of a gl_PrimitiveLayerEXT store. */
-      nir_store_per_primitive_output(&b, nir_imm_int(&b, 0), prim,
-                                     nir_imm_int(&b, 0), .base = 0,
-                                     .range = 1, .write_mask = 1,
-                                     .component = 0,
-                                     .src_type = nir_type_int32,
-                                     .io_semantics = {
-                                        .location = VARYING_SLOT_LAYER,
-                                        .num_slots = 1});
+      if (first + threads > verts)
+         partial = nir_push_if(&b, nir_ult_imm(&b, vertex, verts));
+      /* nir_lower_io's form of a per-vertex gl_Layer store. */
+      nir_store_per_vertex_output(&b, nir_imm_int(&b, 0), vertex,
+                                  nir_imm_int(&b, 0), .base = 0, .range = 1,
+                                  .write_mask = 1, .component = 0,
+                                  .src_type = nir_type_uint32,
+                                  .io_semantics = {
+                                     .location = VARYING_SLOT_LAYER,
+                                     .num_slots = 1});
       if (partial)
          nir_pop_if(&b, partial);
    }
 
    nir->info.outputs_written |= VARYING_BIT_LAYER;
-   nir->info.per_primitive_outputs |= VARYING_BIT_LAYER;
    return nir_progress(true, impl, nir_metadata_none);
 }
 
@@ -7021,7 +7022,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
-      agx_chip_native_preamble(dev->dev.chip) &&
+      agx_dev_native_compute_preamble(&dev->dev) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
 
@@ -7102,14 +7103,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * the loop's uniform compare/early compare were lost). Descriptor
        * lowering above uses immediate native state slots, never the AGX2
        * texture/sampler-state-store protocol. Only G17P's constant program
-       * is qualified among the AGX3B chips; G15 never forms a preamble.
+       * is qualified among the AGX3B chips; G15 forms one only for compute,
+       * with the spill-carrying launch (agx_dev_native_compute_preamble()).
        * G18G never forms a preamble. */
       .agx3_native_cprog = compute_cprog,
       .no_preamble = dev->dev.chip == AGX_CHIP_G18G ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
           !m5_fs_cprog) ||
+         /* G15 with the spill-carrying launch forms a preamble only for a
+          * compute kernel (g17p_compute_cprog); its fragment shaders keep
+          * none. */
          (agx_chip_native_agx3(dev->dev.chip) &&
-          (!agx_chip_native_preamble(dev->dev.chip) ||
+          ((!agx_chip_native_preamble(dev->dev.chip) && !g17p_compute_cprog) ||
            (!fs_reads_descriptors && !g17p_compute_cprog))),
    };
 
@@ -7250,7 +7255,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * vertex shaders stay free of TPS and can overlap earlier fragment work
     * through stage prefixes (hk_allow_vs_cprog()). */
    const bool vs_cprog = hk_allow_vs_cprog(
-      dev->dev.chip, dev->dev.params.features, hw, nir->info.stage,
+      dev->dev.chip, agx_chip_native_preamble(dev->dev.chip),
+      dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
@@ -7272,7 +7278,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       const unsigned max_cprog_spill_B =
          g17p_compute_cprog ? AGX3_G17P_MAX_COMPUTE_SPILL_B : (1u << 16);
       const bool cprog_ok = hk_agx3_compute_cprog_supported(
-         dev->dev.chip, sw_stage, &shader->info, &shader->b.info,
+         dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev), sw_stage, &shader->info, &shader->b.info,
          max_cprog_spill_B);
       if (compiled && cprog_ok) {
          ralloc_free(nir);
@@ -7293,7 +7299,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                g17p_compute_cprog &&
                (cinfo->uses_ray_traversal ||
                 cinfo->uses_resource_info_query) &&
-               hk_agx3_compute_cprog_supported(dev->dev.chip, sw_stage,
+               hk_agx3_compute_cprog_supported(dev->dev.chip,
+                                               agx_dev_native_compute_preamble(&dev->dev),
+                                               sw_stage,
                                                &shader->info, &by_design_probe,
                                                max_cprog_spill_B);
 
@@ -10133,9 +10141,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
       }
       const bool m5_mesh = agx_chip_g17_m5(dev->dev.chip);
-      /* The layer word gives every primitive private vertices, which must
-       * fit the native output limits (agx_nir_lower_m5_mesh()). Keep the
-       * shader as it was to compile instead where they do not. */
+      /* The layer word must fit the native output limits
+       * (agx_nir_lower_m5_mesh()). Keep the shader as it was to compile
+       * instead where it does not. */
       nir_shader *m5_without_layer = NULL;
       if (m5_mesh && key_tmp.mesh.default_layer) {
          m5_without_layer = nir_shader_clone(NULL, nir);
@@ -10275,7 +10283,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          const bool m5_default_layer = m5_without_layer != NULL;
          ralloc_free(m5_without_layer);
          if (m5_default_layer)
-            shader->info.mesh.primitive_outputs |= VARYING_BIT_LAYER;
+            shader->info.mesh.vertex_outputs |= VARYING_BIT_LAYER;
          /* A twin compiles with what this shader compiled with. */
          if (obj->border_source)
             obj->border_source->key.mesh.default_layer = m5_default_layer;
@@ -12129,9 +12137,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* A vertex shader compiled together with its fragment shader writes no
     * default layer when that fragment shader never reads gl_Layer: nothing
     * else consumes the output, and its UVS words would be stored for every
-    * vertex. A vertex shader compiled alone keeps it for whichever fragment
-    * shader it meets. */
-   bool fs_reads_layer = true, has_fragment = false;
+    * vertex. A complete pipeline without a fragment shader is the same case:
+    * it draws with the empty null_fs (hk_cmd_bind_graphics_shader()). A
+    * vertex shader compiled alone keeps it for whichever fragment shader it
+    * meets. */
+   bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
+   bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
          has_fragment = true;

@@ -692,6 +692,31 @@ agx_stream_sampler_state(const struct agx_device *dev)
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 
+/* G15 (M3) whose firmware takes the HAL200-form direct compute launch, the
+ * one that carries thread-invariant spill in word 1: the kernel reports
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH (the g16 runtime's M3 on the
+ * 27.2 firmware, measured on J615). Native constant programs and preambles
+ * then run as on G16G. The legacy G15 firmware (RTKit 2419) does not report
+ * it and keeps the older launch layout and no preamble. The HAL generation
+ * stays HAL_LEGACY on both, so it does not tell them apart. */
+static inline bool
+agx_dev_g15_spill_launch(const struct agx_device *dev)
+{
+   return agx_chip_native_g15(dev->chip) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
+}
+
+/* Whether this device may form native preambles/constant programs for
+ * COMPUTE work: the chips qualified in the chip table, plus G15 whose
+ * firmware takes the spill-carrying compute launch. The kernel bit says
+ * nothing about render work, so render-side constant programs, fragment
+ * preambles and epilog uniform exports stay on agx_chip_native_preamble(). */
+static inline bool
+agx_dev_native_compute_preamble(const struct agx_device *dev)
+{
+   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);

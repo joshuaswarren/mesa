@@ -1038,9 +1038,11 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
 }
 
 static bool
-hk_g17p_compute_shader_supported(enum agx_chip chip, struct hk_shader *s,
+hk_g17p_compute_shader_supported(const struct agx_device *adev,
+                                 struct hk_shader *s,
                                  struct hk_linked_shader *linked, unsigned max_spill_B)
 {
+   const enum agx_chip chip = adev->chip;
    /* poly_nir_lower_gs preserves the API geometry stage on the main kernel,
     * even though Borealis has always launched that binary through CDM. */
    return s && linked &&
@@ -1049,7 +1051,8 @@ hk_g17p_compute_shader_supported(enum agx_chip chip, struct hk_shader *s,
            s->info.stage == MESA_SHADER_TESS_CTRL) &&
           linked->b.bo && linked->b.bo->va && linked->b.size != 0 &&
           linked->b.size <= UINT32_MAX && linked->b.nr_gprs != 0 &&
-          hk_agx3_compute_cprog_supported(chip, s->info.stage, &s->info,
+          hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(adev),
+                                          s->info.stage, &s->info,
                                           &s->b.info, max_spill_B) &&
           MAX2(s->b.info.scratch_size, s->b.info.agx3_spectpr_scratch_size) <=
              max_spill_B &&
@@ -1450,7 +1453,7 @@ hk_g17p_prewarm_linked_compute_program_kind(
    enum agx_ioto_g17p_compute_ldshdr_f1 kind)
 {
    if (!agx_chip_native_agx3(dev->dev.chip) ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, s, linked,
+       !hk_g17p_compute_shader_supported(&dev->dev, s, linked,
                                          AGX3_G17P_MAX_COMPUTE_SPILL_B))
       return;
 
@@ -1540,7 +1543,7 @@ hk_g17p_indirect_launch_supported(struct hk_device *dev, struct agx_grid grid,
    struct hk_shader *helper =
       hk_g17p_indirect_helper(dev, grid, sparse_map_addr);
    if (grid.ptr == 0 || (grid.ptr & 3) != 0 ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, helper,
+       !hk_g17p_compute_shader_supported(&dev->dev, helper,
                                          helper ? helper->only_linked : NULL,
                                          agx_chip_g17_m5(dev->dev.chip)
                                             ? AGX3_G17P_MAX_SPILL_B
@@ -1632,7 +1635,8 @@ hk_g17p_append_indirect_launch(
       .geometry_va = geometry.gpu,
    };
    if (!hk_agx3_g17p_native_indirect_compute_dispatch_append(
-          &program->launch, &dispatch, sink)) {
+          &program->launch, &dispatch, agx_dev_g15_spill_launch(&dev->dev),
+          sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
@@ -1843,7 +1847,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
     * the four-byte tail of this dispatch. */
    const uint8_t barrier_flags = (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
    if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-          &program.launch, &direct, barrier_flags, &sink)) {
+          &program.launch, &direct, barrier_flags,
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -2132,7 +2137,8 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
          .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
       };
       if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-             &program.launch, &direct, 0, &sink))
+             &program.launch, &direct, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -2215,7 +2221,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
    if (!agx_chip_g17_m5(dev->dev.chip) || cs->type != HK_CS_CDM ||
        /* Static TPS addresses are 15-bit halfword offsets. */
-       !hk_g17p_compute_shader_supported(dev->dev.chip, s, linked, 1u << 16) ||
+       !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
        ((s->b.info.scratch_size || linked->b.scratch_size) &&
         !hk_compute_launch_takes_scratch(&dev->dev)) ||
        s->b.info.uses_ray_traversal || s->info.agx3_txf_texture_valid ||
@@ -2445,7 +2451,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  "G17P root range must cover every Honeykrisp set");
 
    if (!agx_chip_native_agx3(dev->dev.chip) || cs->type != HK_CS_CDM ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, s, linked,
+       !hk_g17p_compute_shader_supported(&dev->dev, s, linked,
                                          AGX3_G17P_MAX_COMPUTE_SPILL_B)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -2949,7 +2955,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-          &program.launch, &direct, barrier_flags, &sink)) {
+          &program.launch, &direct, barrier_flags,
+             agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -2989,7 +2996,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr != 0;
    if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != HK_CS_CDM ||
        (g18 && cs->g18_dispatch_sealed) ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, s, linked, max_spill) ||
+       !hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill) ||
        (!g18 && (internal || s->b.info.local_size)) ||
        (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size) ||
        (!g18 && agx_is_indirect(grid)) ||
@@ -3687,7 +3694,7 @@ hk_fused_compute_shader_eligible_ranges(
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
       is_m5 ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
-   if (!hk_g17p_compute_shader_supported(dev->dev.chip, s, linked, max_spill_B))
+   if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B))
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
       return false;
@@ -3935,7 +3942,8 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
       struct agx3_compute_program launch = l->launch;
       launch.program_va = ioto_va;
       if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-             &launch, &direct, 0, &sink))
+             &launch, &direct, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &sink))
          return false;
 
       memcpy(ioto_map, l->bytes, l->length);
@@ -4077,7 +4085,7 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (!alt || !info->im2col_vec4_ok ||
        info->push_bytes > HK_COMPUTE_OPT_PUSH_BYTES ||
        hk_im2col_push_offset(info->push_bytes) + sizeof(struct hk_im2col_push) > HK_MAX_PUSH_SIZE ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+       !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -4520,7 +4528,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       return normal;
    }
 
-   if (!alt || !hk_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+   if (!alt || !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
        !new_grid[0] || new_grid[0] > 65535u ||
        !new_grid[1] || new_grid[1] > 65535u ||
        !new_grid[2] || new_grid[2] > 65535u)
@@ -4558,7 +4566,7 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2])
       return normal;
-   if (!hk_g17p_compute_shader_supported(dev->dev.chip, copy, copy->only_linked, 1u << 16))
+   if (!hk_g17p_compute_shader_supported(&dev->dev, copy, copy->only_linked, 1u << 16))
       return normal;
 
    const struct hk_identity_copy4 *info = &api->identity_copy4_info;
@@ -4753,7 +4761,7 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (grid->mode != AGX_CDM_MODE_DIRECT ||
        !hk_nir_dispatch_zero_base(desc->root.cs.base_group))
       return normal;
-   if (!hk_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16) ||
+   if (!hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -4941,7 +4949,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       tile_n == 32 ? api->gemm_cmat32 :
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
-       !hk_g17p_compute_shader_supported(dev->dev.chip, alt, alt->only_linked, 1u << 16))
+       !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16))
       return normal;
 
    const uint64_t n_u = (uint32_t)n_i;
@@ -5044,7 +5052,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k64,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s64 &&
-             hk_g17p_compute_shader_supported(dev->dev.chip, s64,
+             hk_g17p_compute_shader_supported(&dev->dev, s64,
                                               s64->only_linked, 1u << 16)) {
             alt = s64;
             tile_n = 64u;
@@ -5056,7 +5064,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s48 &&
-             hk_g17p_compute_shader_supported(dev->dev.chip, s48,
+             hk_g17p_compute_shader_supported(&dev->dev, s48,
                                               s48->only_linked, 1u << 16)) {
             alt = s48;
             tile_n = 48u;
@@ -5072,7 +5080,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k_small,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s_sm &&
-             hk_g17p_compute_shader_supported(dev->dev.chip, s_sm,
+             hk_g17p_compute_shader_supported(&dev->dev, s_sm,
                                               s_sm->only_linked, 1u << 16)) {
             alt = s_sm;
             tile_n = hk_compute_pair_alt_gemm_tile_n(k_small);
@@ -5087,7 +5095,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (ug24 &&
-             hk_g17p_compute_shader_supported(dev->dev.chip, ug24,
+             hk_g17p_compute_shader_supported(&dev->dev, ug24,
                                               ug24->only_linked, 1u << 16)) {
             alt = ug24;
             tile_n = 24u;
