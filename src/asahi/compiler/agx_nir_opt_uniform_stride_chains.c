@@ -305,10 +305,19 @@ opt_block_add_chains(nir_builder *b, nir_block *block,
       if (arr[i].step < 2 || arr[arr[i].root].max_step < 3)
          continue;
       b->cursor = nir_before_instr(&arr[i].add->instr);
-      nir_def *base = nir_mov_scalar(b, arr[i].base);
+      /* Read the base from the root: a chain that starts where a capped
+       * chain ends has that chain's last add as its base, and the root's
+       * copy is the one updated when that add is replaced below. */
+      nir_def *base = nir_mov_scalar(b, arr[arr[i].root].base);
       nir_def *stride = nir_mov_scalar(b, arr[i].stride);
       nir_def *offset = nir_imul_imm(b, stride, arr[i].step);
-      nir_def_replace(&arr[i].add->def, nir_iadd(b, base, offset));
+      nir_def *old = &arr[i].add->def;
+      nir_def *repl = nir_iadd(b, base, offset);
+      nir_def_replace(old, repl);
+      for (unsigned j = i + 1; j < n; ++j) {
+         if (arr[j].root == j && arr[j].base.def == old)
+            arr[j].base = nir_get_scalar(repl, 0);
+      }
       progress = true;
    }
    return progress;
