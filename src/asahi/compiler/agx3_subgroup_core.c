@@ -316,6 +316,16 @@ agx3_subgroup_encode_shuffle_g18g(enum agx_isa_encoding enc,
    return encode_shuffle(enc, d, true, out, length);
 }
 
+bool
+agx3_subgroup_float_ballot_zero_encodable(enum agx_isa_encoding enc,
+                                          bool g18g, unsigned condition)
+{
+   if (enc != AGX_ISA_ENCODING_AGX3B && !(is_c(enc) && g18g))
+      return false;
+   return condition == 0 || condition == 1 || condition == 2 ||
+          condition == 5 || condition == 6;
+}
+
 static bool
 encode_ballot(enum agx_isa_encoding enc,
               const struct agx3_subgroup_ballot_desc *d, bool g18g,
@@ -432,8 +442,8 @@ encode_ballot(enum agx_isa_encoding enc,
    } else if (d->type == AGX3_SUBGROUP_BALLOT_INTEGER) {
       if (d->condition != 4 && d->condition != 5 && d->condition != 6)
          return false;
-   } else if (d->condition != 0 && d->condition != 1 && d->condition != 2 &&
-              d->condition != 5 && d->condition != 6) {
+   } else if (!agx3_subgroup_float_ballot_zero_encodable(enc, g18g,
+                                                          d->condition)) {
       return false;
    }
 
