@@ -584,6 +584,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
+      /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
+      if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+         flags |= AGX_BO_ZERO_ON_REUSE;
 
       /* A BO from the cache allocates nothing new. Fetch from the cache once
        * and run hk_system_memory_fits() only on a real miss (including after

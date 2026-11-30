@@ -456,7 +456,11 @@ test_cprog_publication_refusals(void)
    desc.fast_path_enabled = true;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
    desc.fast_path_enabled = false;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, workspace(&f), 1200));
+   /* No CProg on AGX2. G15 carries one (agx_chip_supports_cprog()); whether
+    * it forms one is the device's firmware decision. */
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 1200));
+   CHECK(agx3_ioto_uniform_program_desc_body_bound(
+      AGX_CHIP_G15G, &desc, &size, &chunks));
    CHECK(agx3_ioto_uniform_program_desc_body_bound(
       AGX_CHIP_G16G, &desc, &size, &chunks));
    struct agx3_ioto_uniform_program_workspace small = workspace(&f);
@@ -632,7 +636,7 @@ test_cprog_program_failures(void)
       .known = true, .uniform_halfs = {UINT64_C(1) << 20},
    };
    desc.preshader_inputs = &inputs;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, workspace(&f), 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 256));
    inputs.known = false;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
    inputs.known = true;

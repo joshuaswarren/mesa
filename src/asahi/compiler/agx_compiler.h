@@ -47,8 +47,9 @@ extern "C" {
 
 /* Representable spill-slot bitfield capacity in agx_index::reg (8192 halves =
  * 16 KiB). Actual RA spill allocation is bounded per-target and per-stage in
- * agx_register_allocate.c; AGX2 stays at AGX2_MAX_SPILL_SLOTS (4 KiB) to
- * preserve its per-core agx_scratch memory bound.
+ * agx_register_allocate.c; AGX2 defaults to AGX2_MAX_SPILL_SLOTS (4 KiB) when
+ * max_scratch_B is unset and honors larger max_scratch_B up to
+ * AGX_NUM_MODELED_REGS within its 64 KiB immediate stack offset ceiling.
  */
 #define AGX_NUM_MODELED_REGS_LOG2 (13)
 #define AGX_NUM_MODELED_REGS      (1 << AGX_NUM_MODELED_REGS_LOG2)
@@ -454,6 +455,12 @@ typedef struct {
    /* TODO: Handle tilebuffer ops more efficient */
    bool explicit_coords : 1;
 
+   /* AGX3B: this ld_tile is PIXINFO (nir_intrinsic_load_sample_groups_agx).
+    * Its source is the coverage word and its 16-bit destination the packed
+    * sample groups. It names no target bytes: the tile protocols give it the
+    * colour transaction of a first read, and nothing else. */
+   bool sample_groups : 1;
+
    /* Logical attachment identity, independent of the physical pixel_offset. */
    uint8_t colour_target;
 
@@ -523,6 +530,10 @@ typedef struct {
     * staging COPYs read each component where it lives, so no contiguous
     * coordinate vector has to be collected for the read. */
    bool agx3_split_coords : 1;
+
+   /* 32-bit right shift (BFEIL with zero base/mask, or ASR) whose dynamic
+    * shift amount was proven in NIR to be 0 or 16. */
+   bool shift_amount_zero_or_16 : 1;
 
 } agx_instr;
 
@@ -815,6 +826,12 @@ typedef struct {
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
    bool ra_mem_exhausted;
+   /* Disable the optional sampled-compute occupancy cap on a retry after a
+    * capped allocation failed (including on RA_MEM exhaustion). */
+   bool disable_sampled_cap;
+   /* Set by agx_ra_impl() when agx_sampled_compute_register_cap() actually
+    * lowered max_possible_regs on this attempt. */
+   bool sampled_cap_applied;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;
@@ -1332,6 +1349,9 @@ bool agx_eval_immediate_icond(agx_context *ctx, enum agx_icond icond,
 void agx_optimizer_backward(agx_context *ctx);
 void agx_lower_divergent_shuffle(agx_context *ctx);
 void agx_lower_pseudo(agx_context *ctx);
+bool agx_opt_select_shifted_half(agx_context *ctx);
+bool agx_compile_shader_nir_without_select_shifted_half(
+   nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
 void agx_lower_spill(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
@@ -1360,6 +1380,7 @@ void agx_opt_promote_constants(agx_context *ctx);
 void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
+void agx_hoist_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
@@ -1434,6 +1455,7 @@ bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
+bool agx_sampled_cap_spills_excessive(const agx_context *ctx);
 bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
                              unsigned *out);
@@ -1446,6 +1468,7 @@ bool agx_lower_agx3_widening_int(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
+void agx_compute_register_cache(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
@@ -1456,6 +1479,11 @@ void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
  * encoding. */
 bool agx3_g17p_interleaved_zs(const agx_context *ctx);
 bool agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission);
+/* The general M5 float select's encoder descriptor, as the packer builds it
+ * (agx3_pack_binary.c); `ssa` before register allocation. */
+struct agx3_fsel32_gpu1_desc;
+bool agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
+                               bool ssa, struct agx3_fsel32_gpu1_desc *d);
 /* agx3_pack_binary, packed once more for a G18G vertex shader whose texture
  * reads reach past AGX3_G18G_READ_STAGING_LIMIT, with its outputs above
  * them (agx3_pack_binary.c). */
@@ -1676,6 +1704,13 @@ bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
                                         bool load_bases);
+bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
+                                      unsigned exports_end,
+                                      unsigned *allocated_inout);
+bool agx_should_place_preamble_bases_low(const nir_shader *nir,
+                                         const struct agx_shader_key *key,
+                                         bool form_preamble,
+                                         unsigned push_count);
 agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);

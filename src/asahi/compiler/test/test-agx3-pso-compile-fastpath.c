@@ -1107,6 +1107,7 @@ test_postopt_fs_inline_equivalence(void)
 {
    nir_shader *src = build_test_fs_main(false);
    nir_shader *ref_src = nir_shader_clone(NULL, src);
+   const nir_shader_compiler_options *src_options = src->options;
 
    struct agx_shader_key cap_key = g17p_key(true);
    struct agx_shader_part standalone_part = {0};
@@ -1118,6 +1119,12 @@ test_postopt_fs_inline_equivalence(void)
       src, &cap_key, &standalone_part, &pre_preamble_blob, &post_opt_nir);
    ralloc_free(src);
    ok &= post_opt_nir != NULL && pre_preamble_blob.size > 0;
+   /* The capture outlives the compile: it must not keep the compiler's
+    * stack-local per-encoding options. */
+   if (post_opt_nir && post_opt_nir->options != src_options) {
+      fprintf(stderr, "postopt capture kept transient compiler options\n");
+      ok = false;
+   }
 
    struct agx_shader_part ref_part = {0}, fast_part = {0};
    if (ok) {
@@ -1193,6 +1200,34 @@ test_fp_math_ctrl_fast_paths(void)
    return ok;
 }
 
+static bool
+test_preoptimized_epilog_frag_coord(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_epilog_frag_coord");
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_export_agx(&b, x, .base = 0);
+
+   struct agx_shader_key key = g17p_key(false);
+   agx_prepare_preoptimized_epilog_nir(b.shader, &key);
+
+   bool lowered = false;
+   bool raw = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         lowered |= op == nir_intrinsic_load_pixel_coord;
+         raw |= op == nir_intrinsic_load_frag_coord;
+      }
+   }
+   ralloc_free(b.shader);
+   if (!lowered || raw)
+      fprintf(stderr, "preoptimized epilog did not lower fragment coordinates\n");
+   return lowered && !raw;
+}
+
 int
 main(void)
 {
@@ -1219,6 +1254,8 @@ main(void)
    ok &= test_postopt_fs_inline_equivalence();
    ok &= test_fp_math_ctrl_fast_paths();
    if (!ok)
+      return 1;
+   if (!test_preoptimized_epilog_frag_coord())
       return 1;
    puts("agx3_pso_compile_fastpath: PASS");
    return 0;

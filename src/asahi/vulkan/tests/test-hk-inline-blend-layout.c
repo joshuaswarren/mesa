@@ -163,9 +163,24 @@ test_extent(void)
    CHECK(!hk_g17p_inline_blend_own_layout(&none.b, &mono.b));
 }
 
+static void
+test_raster_samples(void)
+{
+   CHECK(hk_inline_blend_samples(0, 0) == 1);
+   CHECK(hk_inline_blend_samples(0, 1) == 1);
+   CHECK(hk_inline_blend_samples(0, 2) == 2);
+   CHECK(hk_inline_blend_samples(0, 4) == 4);
+   CHECK(hk_inline_blend_samples(0, 8) == 8);
+   CHECK(hk_inline_blend_samples(1, 0) == 1);
+   CHECK(hk_inline_blend_samples(4, 4) == 4);
+   CHECK(hk_inline_blend_samples(1, 4) == 0);
+   CHECK(hk_inline_blend_samples(4, 1) == 0);
+}
+
 int
 main(void)
 {
+   test_raster_samples();
    test_api_without_cprog();
    test_api_with_cprog();
    test_extent();

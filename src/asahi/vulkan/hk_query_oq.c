@@ -243,6 +243,10 @@ static void
 hk_move_oq_writes(struct hk_cs *dst, struct hk_cs *src)
 {
    util_dynarray_append_dynarray(&dst->imm_writes, &src->imm_writes);
+   if (src->imm_writes_need_flush)
+      dst->imm_writes_need_flush = true;
+   if (src->imm_writes_ordered)
+      dst->imm_writes_ordered = true;
    if (src->imm_write_query_untracked)
       dst->imm_write_query_untracked = true;
    util_dynarray_foreach(&src->imm_write_query_ranges,
@@ -381,11 +385,12 @@ hk_resolve_oq_reverse(struct hk_cmd_buffer *cmd)
 bool
 hk_oq_render_stamps_supported(enum agx_chip chip)
 {
-   /* Native HAL200 (G16G/G17P) and M5 (G17G/G17S/G17C) kernel runtimes publish
-    * a render's four stage timestamps only after full retirement (including
-    * end-of-render maintenance) before signalling the fence
+   /* Native HAL200 (G16G/G17P), M5 (G17G/G17S/G17C), and G18G kernel runtimes
+    * publish a render's four stage timestamps only after full retirement
+    * (including end-of-render maintenance) before signalling the fence
     * (g16/poll.rs, g17/queue/render/retirement.rs, g17/completion.rs). */
-   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 void
