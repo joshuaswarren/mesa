@@ -263,6 +263,8 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER))
+      hk_dispatch_imm_writes(cmd, cs);
    if (cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       if (src_kinds) {
@@ -307,6 +309,18 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (unlikely(pDependencyInfo->pNext)) {
+      VkDependencyInfo lowered;
+      VkBufferMemoryBarrier2 *b =
+         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      if (b) {
+         hk_CmdSetEvent2(commandBuffer, _event, &lowered);
+         free(b);
+         return;
+      }
+   }
+
    hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
@@ -326,6 +340,10 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
     * import could add such an address (hk_cmd_alias_scope()). */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      hk_dispatch_imm_writes(cmd, cs);
+      cs = cmd->current_cs.cs;
+   }
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
        hk_cmd_alias_scope(cmd) && hk_cdm_visibility_flush_needed(dev, cs, true)) {
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
@@ -378,6 +396,36 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* Range barriers are folded per event; every other dependency is used as
+    * given. */
+   for (uint32_t i = 0; i < eventCount; ++i) {
+      if (likely(!pDependencyInfos[i].pNext))
+         continue;
+
+      VkDependencyInfo *deps = malloc(eventCount * sizeof(*deps));
+      VkBufferMemoryBarrier2 **bs = calloc(eventCount, sizeof(*bs));
+      bool any = false;
+      if (deps && bs) {
+         for (uint32_t j = 0; j < eventCount; ++j) {
+            bs[j] = hk_lower_range_barriers(&pDependencyInfos[j], &deps[j]);
+            if (bs[j])
+               any = true;
+            else
+               deps[j] = pDependencyInfos[j];
+         }
+         if (any)
+            hk_CmdWaitEvents2(commandBuffer, eventCount, pEvents, deps);
+         for (uint32_t j = 0; j < eventCount; ++j)
+            free(bs[j]);
+      }
+      free(deps);
+      free(bs);
+      if (any)
+         return;
+      break;
+   }
+
    hk_flush_deferred_clears(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;

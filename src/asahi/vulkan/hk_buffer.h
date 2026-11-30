@@ -165,6 +165,59 @@ uint32_t hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
 uint32_t hk_sparse_map_page_at(struct hk_device *dev, uint64_t address);
 bool hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address);
 
+/* VK_KHR_device_address_commands names memory by address. The sparse buffer
+ * holding address (sparse resident or not), or NULL. A buffer an application
+ * can name an address of is in the list until vkDestroyBuffer(), and it
+ * outlives every command recorded with that address. */
+const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
+                                            uint64_t address);
+
+/* The buffer, if any, that a command given an address range must treat as
+ * the range's buffer: only a range the application does not promise to be
+ * fully bound can lie in a sparse buffer. *offset_B receives the address's
+ * offset in it. */
+static inline const struct hk_buffer *
+hk_address_command_buffer(struct hk_device *dev, uint64_t address,
+                          VkAddressCommandFlagsKHR flags, uint64_t *offset_B)
+{
+   if (!address || (flags & VK_ADDRESS_COMMAND_FULLY_BOUND_BIT_KHR))
+      return NULL;
+
+   const struct hk_buffer *buffer = hk_sparse_buffer_at(dev, address);
+   if (buffer)
+      *offset_B = address - vk_buffer_address(&buffer->vk, 0);
+   return buffer;
+}
+
+/* The address the buffer commands would use for this range: a read of a
+ * sparse resident buffer goes through its read-only shadow, as
+ * hk_buffer_address() does for a buffer. */
+static inline uint64_t
+hk_address_command_addr(struct hk_device *dev, uint64_t address,
+                        VkAddressCommandFlagsKHR flags, bool read_only)
+{
+   uint64_t offset_B = 0;
+   const struct hk_buffer *buffer =
+      read_only ? hk_address_command_buffer(dev, address, flags, &offset_B)
+                : NULL;
+   return buffer ? hk_buffer_address(buffer, offset_B, true) : address;
+}
+
+static inline struct hk_addr_range
+hk_address_command_range(struct hk_device *dev,
+                         const VkDeviceAddressRangeKHR *range,
+                         VkAddressCommandFlagsKHR flags, bool read_only)
+{
+   /* As hk_buffer_addr_range(): an empty range binds the zero page. */
+   if (!range->address || range->size == 0)
+      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0};
+
+   return (struct hk_addr_range){
+      .addr = hk_address_command_addr(dev, range->address, flags, read_only),
+      .range = range->size,
+   };
+}
+
 /* Publish a bound/unbound sparse buffer range to physical pointer reads. */
 VkResult hk_update_physical_sparse_map(struct hk_device *dev, uint64_t address,
                                        uint64_t size, bool nonresident);
