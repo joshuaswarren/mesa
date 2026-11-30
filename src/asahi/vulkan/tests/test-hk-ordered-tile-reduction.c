@@ -23,6 +23,7 @@ enum variant {
    VOLATILE_SHARED,
    EXPLICIT_LAYOUT,
    ZERO_INITIALIZED,
+   VECTOR_STAGE_GUARD,
    WRONG_SUBGROUP_SIZE,
 };
 
@@ -108,7 +109,17 @@ fixture(enum variant v)
    static const nir_op ops[3] = {nir_op_umin, nir_op_umax, nir_op_iadd};
    for (unsigned span = 128; span; span >>= 1) {
       unsigned limit = v == WRONG_STAGE_GUARD && span == 8 ? 9 : span;
-      nir_push_if(&b, nir_ult_imm(&b, logical, limit));
+      nir_def *guard = nir_ult_imm(&b, logical, limit);
+      /* The same stage guard written as a vector all(), which lowers to
+       * ball_iequal2: the pass must decline it without walking the vector
+       * sources one scalar at a time.
+       */
+      if (v == VECTOR_STAGE_GUARD && span == 8)
+         guard = nir_ball_iequal(&b,
+                                 nir_vec2(&b, nir_ushr_imm(&b, logical, 3),
+                                          nir_imm_int(&b, 0)),
+                                 nir_imm_ivec2(&b, 0, 0));
+      nir_push_if(&b, guard);
       for (unsigned c = 0; c < 3; c++) {
          unsigned distance = v == WRONG_STAGE_PARTNER && span == 8 ? 16 : span;
          nir_def *high_id = nir_iadd_imm(&b, logical, distance);

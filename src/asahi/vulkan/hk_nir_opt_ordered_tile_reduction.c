@@ -33,6 +33,30 @@ plain_alu(const nir_alu_instr *alu)
    return !alu->no_signed_wrap && !alu->no_unsigned_wrap;
 }
 
+/* The opcodes eval_local() can evaluate. All of them are per-component. */
+static bool
+eval_alu_supported(nir_op op)
+{
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ult:
+   case nir_op_uge:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Evaluate only wrapping, integer expressions in the logical local IDs.
  * Both the recursion and the number of evaluated instructions are bounded.
  */
@@ -81,6 +105,13 @@ eval_local(nir_scalar scalar, unsigned id, unsigned depth, unsigned *budget,
    if (nir_op_is_vec(alu->op))
       return eval_local(nir_scalar_chase_alu_src(scalar, scalar.comp), id,
                         depth - 1, budget, value);
+
+   /* Only per-component opcodes have sources that can be chased one scalar
+    * at a time. Reject everything else, such as the ball_iequal2 a vector
+    * all() guard lowers to, before walking its sources.
+    */
+   if (!eval_alu_supported(alu->op))
+      return false;
 
    const unsigned inputs = nir_op_infos[alu->op].num_inputs;
    uint32_t x, y = 0;
