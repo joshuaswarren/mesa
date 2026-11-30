@@ -5861,6 +5861,21 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
       linked->g17p_emrt_heap_base = key->epilog.fs.emrt_heap_base;
       linked->g17p_blend_constant_base = blend_constant_base;
       linked->inline_blend_fs = inline_fs;
+
+      /* A HAL300 fragment constant program keeps its TPS frame (the uniform
+       * inputs the program's loader publishes, agx3_lower_cprog_inputs(),
+       * and its spills) and its staging registers in thread-invariant
+       * storage, which the draw's PPP state reserves (agx_encode_g17g_state()
+       * and agx_encode_native_g17g_state()), as Borealis's does
+       * (hk_cmd_draw.c). Without it the loader's publication is lost and the
+       * constant program reads garbage inputs. */
+      const struct agx_shader_info *launched =
+         inline_fs ? &inline_fs->b.info : &key->main->b.info;
+      if (launched->has_preamble) {
+         linked->fragment_ti_spill_B = launched->preamble_scratch_size;
+         linked->fragment_ti_staging_B =
+            launched->agx3_preamble_staging_halfs * 2u;
+      }
    }
 
    /* Cache the fast linked program */
@@ -14012,6 +14027,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
 
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
       .fragment_program = fragment_program,
+      .fragment_ti_spill_B = fs->fragment_ti_spill_B,
+      .fragment_ti_staging_B = fs->fragment_ti_staging_B,
       .fragment_reads_depth = cf && cf->reads_z,
       .visibility_mode = visibility_mode,
       .visibility_index = query_index,
@@ -15223,6 +15240,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
 
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
       .fragment_program = fragment_program,
+      .fragment_ti_spill_B = fs->fragment_ti_spill_B,
+      .fragment_ti_staging_B = fs->fragment_ti_staging_B,
       .occlusion_query_mode = visibility,
       .occlusion_query_index = query_index,
       .scissor_enable = dev->chip == AGX_CHIP_G18G,
