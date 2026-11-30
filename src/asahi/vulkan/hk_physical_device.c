@@ -27,6 +27,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
+#include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
@@ -154,25 +155,29 @@ hk_get_device_extensions(const struct agx_device *dev,
                             agx_chip_g17_m5(dev->chip);
 
    /*
-    * VK_KHR_ray_query and everything it depends on.  Software traversal:
-    * grounded end to end in shader ALU and global loads, with no dependence
-    * on the partially mapped AGX3 intersect_ray SCS ABI -- but it has never
-    * executed on hardware, and an extension bit is a promise.  It stays off
-    * until the exact-result oracle passes on a real G17P.
+    * VK_KHR_ray_query and everything it depends on, through the software
+    * traversal (hk_nir_lower_ray_queries.c) and the software BVH builder
+    * (hk_as_build_ops): shader ALU and global loads only, no RT unit, no
+    * kernel feature. It is for GPUs that have no RT unit: the AGX2 ISA
+    * (M1, M2). AGX3 GPUs (M3 and later) have ray-tracing hardware and get
+    * ray queries from it (native GEN1 / M5 paths), never from this one.
     */
-   const bool ray_query = false;
+   const bool ray_query =
+      agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX2 &&
+      !hk_gen1_as_enabled(dev);
 
    /*
-    * VK_KHR_ray_tracing_pipeline.  The whole pipeline compiles to one compute
-    * megakernel over the same software traversal ray_query uses, so it needs
-    * exactly what ray_query needs and nothing more -- but it has never
-    * executed on hardware either, and an extension bit is a promise.
+    * VK_KHR_ray_tracing_pipeline compiles to one compute megakernel over the
+    * same software traversal. It stays off: on M1/M2 a launch of depth 16384
+    * returns wrong IDs, recursion at maxRayRecursionDepth does not finish, and
+    * long launches can outlast a firmware deadline.
     */
-   const bool ray_tracing_pipeline = ray_query;
+   const bool ray_tracing_pipeline = false;
 
    const bool has_shader_cores = agx_get_num_cores(dev) > 0;
 
    *ext = (struct vk_device_extension_table){
+      .AMD_buffer_marker = true,
       .AMD_shader_core_properties = has_shader_cores,
       .AMD_shader_core_properties2 = has_shader_cores,
       .KHR_8bit_storage = true,
@@ -191,6 +196,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_dedicated_allocation = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
+      .KHR_device_address_commands = true,
       .KHR_device_group = true,
       .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
@@ -290,6 +296,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
+      .EXT_depth_clamp_control = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
        * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C); other HAL300
        * encodings such as AGX3D (G18G) stay off until qualified. */
@@ -321,10 +328,11 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
-      .EXT_image_sliced_view_of_3d = false,
+      .EXT_image_sliced_view_of_3d = true,
       .EXT_image_view_min_lod = instance->drirc.misc.image_view_min_lod,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
+      .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
@@ -388,6 +396,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = false,
       .EXT_ycbcr_image_arrays = false,
+      .EXT_zero_initialize_device_memory = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&instance->vk, &instance->drirc.options),
@@ -421,12 +430,13 @@ hk_get_device_features(
                      (agx_chip_g17_m5(dev->chip) &&
                       hk_m5_task_record(dev->params.features))),
       .meshShader = supported_extensions->EXT_mesh_shader,
-      /* G17P replays a multiview mesh draw per view, as other draws. */
-      .multiviewMeshShader = dev->chip == AGX_CHIP_G17P &&
+      /* G17P and M5 replay a multiview mesh draw per view, as other draws,
+       * with the view index as every vertex's layer (hk_lower_multiview). */
+      .multiviewMeshShader = (dev->chip == AGX_CHIP_G17P ||
+                              agx_chip_g17_m5(dev->chip)) &&
                              supported_extensions->EXT_mesh_shader,
       .primitiveFragmentShadingRateMeshShader = false,
-      .meshShaderQueries =
-         !agx_chip_g17_m5(dev->chip) && supported_extensions->EXT_mesh_shader,
+      .meshShaderQueries = supported_extensions->EXT_mesh_shader,
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
@@ -568,14 +578,16 @@ hk_get_device_features(
        * extensions above.  Host-side builds stay off: they are unimplemented
        * and a conformant application therefore never reaches them. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
+      /* Capture/replay and host builds exist only for the native GEN1
+       * format; the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         !agx_chip_g17_m5(dev->chip) &&
+         hk_gen1_as_enabled(dev) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
          !agx_chip_g17_m5(dev->chip) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         !agx_chip_g17_m5(dev->chip) &&
+         hk_gen1_as_enabled(dev) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
@@ -633,6 +645,9 @@ hk_get_device_features(
 
       /* Vulkan 1.4 */
       .pushDescriptor = true,
+
+      /* VK_KHR_device_address_commands */
+      .deviceAddressCommands = true,
 
       /* VK_KHR_dynamic_rendering_local_read */
       .dynamicRenderingLocalRead = true,
@@ -785,6 +800,9 @@ hk_get_device_features(
       .floatRepresentation = false,
       .depthBiasExact = true,
 
+      /* VK_EXT_depth_clamp_control */
+      .depthClampControl = true,
+
       /* VK_EXT_depth_clip_control */
       .depthClipControl = supported_extensions->EXT_depth_clip_control,
 
@@ -858,7 +876,7 @@ hk_get_device_features(
       .sampler2DViewOf3D = true,
 
       /* VK_EXT_image_sliced_view_of_3d */
-      .imageSlicedViewOf3D = false,
+      .imageSlicedViewOf3D = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_KHR_swapchain_maintenance1 */
@@ -867,6 +885,9 @@ hk_get_device_features(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = instance->drirc.misc.image_view_min_lod,
+
+      /* VK_EXT_legacy_vertex_attributes */
+      .legacyVertexAttributes = true,
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
@@ -995,6 +1016,9 @@ hk_get_device_features(
 
       /* VK_EXT_ycbcr_image_arrays */
       .ycbcrImageArrays = false,
+
+      /* VK_EXT_zero_initialize_device_memory */
+      .zeroInitializeDeviceMemory = true,
 
       /* VK_KHR_shader_relaxed_extended_instruction */
       .shaderRelaxedExtendedInstruction = true,
@@ -1276,13 +1300,13 @@ hk_get_device_properties(const struct agx_device *dev,
        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-      .maxRayRecursionDepth = dev->chip == AGX_CHIP_G17P ?
+      .maxRayRecursionDepth = hk_gen1_rt_chip(dev) ?
          HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
       .maxRayDispatchInvocationCount = 1u << 30,
-      .shaderGroupHandleAlignment = dev->chip == AGX_CHIP_G17P ? 1 : 32,
+      .shaderGroupHandleAlignment = hk_gen1_rt_chip(dev) ? 1 : 32,
       .maxRayHitAttributeSize = HK_RAY_HIT_ATTRIBS_SIZE,
 
       .rayTracingInvocationReorderReorderingHint =
@@ -1466,7 +1490,8 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
-         dev->chip == AGX_CHIP_G17P && features->meshShader,
+         (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+         features->meshShader,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
       .maxMultiviewInstanceIndex = UINT32_MAX,
@@ -1659,6 +1684,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
 
       /* VK_EXT_host_image_copy */
+
+      /* VK_EXT_legacy_vertex_attributes: an unaligned attribute is fetched a
+       * byte at a time (agx_nir_lower_vbo()). */
+      .nativeUnalignedPerformance = false,
 
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = 8,
@@ -2266,7 +2295,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
-   if (hk_g16s_as_enabled(&pdev->dev)) {
+   if (hk_g16s_as_enabled(&pdev->dev) || hk_g16g_as_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
    }
@@ -2282,11 +2311,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* The native M5 builder is available by default. Traversal is not
-    * implemented for this format, so ray queries and ray pipelines stay off. */
-   if (agx_chip_g17_m5(pdev->dev.chip)) {
+   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
+    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
+    * global loads in every stage, with no kernel feature. Ray pipelines stay
+    * off. */
+   if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
+      supported_extensions.KHR_ray_query = true;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
@@ -2320,6 +2352,34 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.EXT_mesh_shader = true;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
+
+   /* A compute-only device has no graphics queue, and presenting can blit
+    * through the graphics meta path, which the kernel refuses there. Offer no
+    * swapchain or present extensions, nor their features.
+    */
+   if (agx_compute_only(&pdev->dev)) {
+      supported_extensions.KHR_swapchain = false;
+      supported_extensions.KHR_swapchain_maintenance1 = false;
+      supported_extensions.KHR_swapchain_mutable_format = false;
+      supported_extensions.EXT_swapchain_maintenance1 = false;
+      supported_extensions.KHR_incremental_present = false;
+      supported_extensions.KHR_present_id = false;
+      supported_extensions.KHR_present_id2 = false;
+      supported_extensions.KHR_present_wait = false;
+      supported_extensions.KHR_present_wait2 = false;
+      supported_extensions.EXT_display_control = false;
+      supported_extensions.EXT_hdr_metadata = false;
+      supported_extensions.EXT_present_timing = false;
+      supported_extensions.GOOGLE_display_timing = false;
+      supported_features.presentId = false;
+      supported_features.presentId2 = false;
+      supported_features.presentWait = false;
+      supported_features.presentWait2 = false;
+      supported_features.presentTiming = false;
+      supported_features.presentAtRelativeTime = false;
+      supported_features.presentAtAbsoluteTime = false;
+      supported_features.swapchainMaintenance1 = false;
+   }
 
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, &supported_features,
@@ -2423,6 +2483,11 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       if (pdev->vk.supported_features.sparseBinding)
          queue_flags |= VK_QUEUE_SPARSE_BINDING_BIT;
    }
+   /* The kernel refuses render commands: offer a compute queue only, so that
+    * graphics clients (zink among them) pass over this device.
+    */
+   if (agx_compute_only(&pdev->dev))
+      queue_flags &= ~VK_QUEUE_GRAPHICS_BIT;
 
    uint32_t queue_count = 1;
    /* Under virtio the simple-ioctl path forwards the request struct, not the
@@ -2520,6 +2585,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    result = hk_init_wsi(pdev);
    if (result != VK_SUCCESS)
       goto fail_disk_cache;
+
+   /* wsi_device_init() sets queue_supports_blit for any COMPUTE|TRANSFER
+    * family. Clear it on compute-only devices so surface-support queries
+    * report VK_FALSE consistently with the disabled present extensions.
+    */
+   if (agx_compute_only(&pdev->dev))
+      pdev->wsi_device.queue_supports_blit = 0;
 
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
    *pdev_out = &pdev->vk;

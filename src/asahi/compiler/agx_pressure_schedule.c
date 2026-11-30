@@ -2769,6 +2769,31 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
 
+   /* A compute loop that waits on many device loads every iteration may
+    * grow its load windows into the occupancy step after the program's own,
+    * as long as that step still holds one whole workgroup. */
+   signed next_step_cap = 0;
+   if (m5_compute && !ctx->key->dev.emit_agx3d && ctx->nir &&
+       !ctx->nir->info.workgroup_size_variable &&
+       program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN < AGX_ILP_M5_MAX_HALVES) {
+      const unsigned tpw = ctx->nir->info.workgroup_size[0] *
+                           ctx->nir->info.workgroup_size[1] *
+                           ctx->nir->info.workgroup_size[2];
+      const struct agx_occupancy cur = agx_occupancy_for_register_count(
+         program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN);
+      if (cur.max_registers < AGX_ILP_M5_MAX_HALVES) {
+         const struct agx_occupancy next =
+            agx_occupancy_for_register_count(cur.max_registers + 1);
+         if (tpw && next.max_threads >= tpw) {
+            next_step_cap =
+               (signed)next.max_registers - AGX_ILP_M5_OCCUPANCY_MARGIN;
+            if (dynamic)
+               next_step_cap = MIN2(next_step_cap,
+                                    (signed)budget - AGX_ILP_FS_SAMPLE_SLACK);
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       if (block->index >= nr_blocks)
          continue;
@@ -2855,15 +2880,19 @@ agx_ilp_schedule(agx_context *ctx)
                   ? ilp_dynamic_growth(program_peak, peak, budget,
                                        AGX_ILP_FS_SAMPLE_HALVES)
                   : MAX2(load_cap - peak, 0);
+               const bool m5_load_loop =
+                  m5_compute && !ctx->key->dev.emit_agx3d &&
+                  in_loop[block->index] && device_loads > 4;
+               const signed loop_load_cap =
+                  m5_load_loop ? MAX2(device_load_cap, next_step_cap)
+                               : device_load_cap;
                const bool wide_flat =
                   ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                     device_loads == loads && loads > 4 &&
                     device_load_cap > peak) ||
-                   (m5_compute && !ctx->key->dev.emit_agx3d &&
-                    in_loop[block->index] && device_loads > 4 &&
-                    device_load_cap > peak));
+                   (m5_load_loop && loop_load_cap > peak));
                const signed step_cap = small_loop_loads || !chained
-                                          ? device_load_cap : chained_step_cap;
+                                          ? loop_load_cap : chained_step_cap;
                /* Each window first tries interleaving independent ALU chains
                 * while loads are in flight, then the source order. */
                bool scheduled = false;

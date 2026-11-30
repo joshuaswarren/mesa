@@ -277,6 +277,19 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
    return cs;
 }
 
+bool
+hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
+{
+   /* Loop budgets change with completed GPU work. Leave those recordings on
+    * the ordinary packing path so each submission uses the current budget. */
+   if (!list_is_singular(&cmd->control_streams))
+      return false;
+
+   const struct hk_cs *cs =
+      list_first_entry(&cmd->control_streams, struct hk_cs, node);
+   return !cs->pack_loops;
+}
+
 static void
 hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
                  const struct hk_cs *cs, uint8_t render_kinds,
@@ -536,6 +549,24 @@ hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][HK_SYNC_CDM] = cs;
    packet->sync.last_any[HK_SYNC_CDM] = cs;
+}
+
+void
+hk_pack_relocate_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                      const struct hk_cs *old_cs)
+{
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (packet->sync.last_any[sq] == old_cs)
+         packet->sync.last_any[sq] = cs;
+      if (cs->sync.dep[sq].cut == old_cs)
+         cs->sync.dep[sq].cut = cs;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (packet->sync.last[k][sq] == old_cs)
+            packet->sync.last[k][sq] = cs;
+         if (packet->sync.req[k][sq].cut == old_cs)
+            packet->sync.req[k][sq].cut = cs;
+      }
+   }
 }
 
 bool

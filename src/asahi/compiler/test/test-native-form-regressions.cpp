@@ -3425,6 +3425,40 @@ TEST(NativeForms, RegisterValidationTracksPhiCopies)
    }
 }
 
+TEST(NativeForms, RegisterValidationAllowsNonRegSourceInSpilledPhi)
+{
+   EXPECT_EXIT({
+      std::signal(SIGABRT, +[](int) { std::_Exit(77); });
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *left = agx_test_block(b->shader);
+      agx_block *right = agx_test_block(b->shader);
+      agx_block *join = agx_test_block(b->shader);
+      agx_block_add_successor(entry, left);
+      agx_block_add_successor(entry, right);
+      agx_block_add_successor(left, join);
+      agx_block_add_successor(right, join);
+
+      b->cursor = agx_after_block(left);
+      agx_index spilled = validation_span_value(b, true, 80, AGX_SIZE_32, 1);
+
+      b->cursor = agx_after_block(join);
+      agx_index dest = agx_temp(b->shader, AGX_SIZE_32);
+      dest.memory = true;
+      dest.has_reg = true;
+      dest.reg = 80;
+      agx_instr *phi = agx_phi_to(b, dest, 2);
+      phi->src[0] = spilled;
+      phi->src[1] = agx_immediate(0);
+
+      agx_unit_test(b, dest);
+      agx_validate_ra(b->shader);
+      ralloc_free(mem);
+      std::_Exit(0);
+   }, ::testing::ExitedWithCode(0), "");
+}
+
 TEST(NativeForms, RegisterValidationRetainsLoopHeaderRules)
 {
    for (bool invalid_livein : {false, true}) {

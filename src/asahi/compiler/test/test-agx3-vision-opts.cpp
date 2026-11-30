@@ -3,6 +3,10 @@
 #include <cmath>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_constant_expressions.h"
+#include <functional>
+#include <unordered_map>
+#include <vector>
 #include "util/format/u_format.h"
 extern "C" {
 #include "agx_nir.h"
@@ -2107,4 +2111,355 @@ TEST(AGX3VisionOpts, FoldAlignedHighMasksAndShiftRoundtrips)
    /* s0 and s1 share CSEd ushr(x4, 1); neg_sh keeps its ushr(y, 2). */
    EXPECT_EQ(count_alu_op(b.shader, nir_op_ushr), 2u);
    ralloc_free(b.shader);
+}
+
+/* Runtime-loop interpreter and fixture adapted from 13a65a6e86b0. */
+namespace {
+
+struct NirExecResult {
+   uint32_t out_sum = 0;
+   uint32_t iters = 0;
+   bool hit_step_limit = false;
+};
+
+/* Minimal structured-CF NIR interpreter for testing runtime loop unrolling
+ * across arbitrary runtime inputs (push_constant[0] = start, [4] = bound). */
+static NirExecResult
+exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
+              unsigned max_iters = 512)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   std::unordered_map<nir_def *, uint64_t> vals;
+   std::unordered_map<nir_def *, uint64_t> regs;
+   NirExecResult res;
+   nir_block *prev_block = NULL;
+
+   auto get_val = [&](nir_def *d) -> uint64_t {
+      auto it = vals.find(d);
+      EXPECT_NE(it, vals.end()) << "missing SSA value";
+      return it != vals.end() ? it->second : 0;
+   };
+
+   std::function<bool(struct exec_list *)> run_list =
+      [&](struct exec_list *list) -> bool {
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         if (res.hit_step_limit)
+            return true;
+         switch (node->type) {
+         case nir_cf_node_block: {
+            nir_block *blk = nir_cf_node_as_block(node);
+            std::vector<std::pair<nir_def *, uint64_t>> phi_updates;
+            nir_foreach_instr(instr, blk) {
+               if (instr->type == nir_instr_type_phi) {
+                  nir_phi_instr *phi = nir_instr_as_phi(instr);
+                  nir_phi_src *ps = nir_phi_get_src_from_block(phi, prev_block);
+                  EXPECT_NE(ps, nullptr);
+                  if (ps)
+                     phi_updates.push_back({&phi->def, get_val(ps->src.ssa)});
+                  continue;
+               }
+               if (!phi_updates.empty()) {
+                  for (auto &kv : phi_updates)
+                     vals[kv.first] = kv.second;
+                  phi_updates.clear();
+               }
+               switch (instr->type) {
+               case nir_instr_type_load_const: {
+                  nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+                  vals[&lc->def] = nir_const_value_as_uint(lc->value[0], lc->def.bit_size);
+                  break;
+               }
+               case nir_instr_type_undef: {
+                  nir_undef_instr *u = nir_instr_as_undef(instr);
+                  vals[&u->def] = 0;
+                  break;
+               }
+               case nir_instr_type_alu: {
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  const nir_op_info *info = &nir_op_infos[alu->op];
+                  nir_const_value src_arr[4][NIR_MAX_VEC_COMPONENTS] = {};
+                  nir_const_value *srcs[4];
+                  for (unsigned i = 0; i < info->num_inputs; ++i) {
+                     unsigned bs = alu->src[i].src.ssa->bit_size;
+                     src_arr[i][0] = nir_const_value_for_uint(get_val(alu->src[i].src.ssa), bs);
+                     srcs[i] = src_arr[i];
+                  }
+                  unsigned eval_bs = 0;
+                  if (!nir_alu_type_get_type_size(info->output_type)) {
+                     eval_bs = alu->def.bit_size;
+                  } else {
+                     for (unsigned i = 0; i < info->num_inputs; ++i) {
+                        if (!nir_alu_type_get_type_size(info->input_types[i])) {
+                           eval_bs = alu->src[i].src.ssa->bit_size;
+                           break;
+                        }
+                     }
+                     if (!eval_bs)
+                        eval_bs = alu->def.bit_size;
+                  }
+                  nir_const_value dest[NIR_MAX_VEC_COMPONENTS] = {};
+                  uint16_t poison = 0;
+                  nir_eval_const_opcode(alu->op, dest, &poison, 1, eval_bs, srcs, 0);
+                  vals[&alu->def] = nir_const_value_as_uint(dest[0], alu->def.bit_size);
+                  break;
+               }
+               case nir_instr_type_intrinsic: {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  switch (intr->intrinsic) {
+                  case nir_intrinsic_load_push_constant: {
+                     uint32_t off = (uint32_t)get_val(intr->src[0].ssa) + nir_intrinsic_base(intr);
+                     vals[&intr->def] = (off == 0) ? start_val : bound_val;
+                     break;
+                  }
+                  case nir_intrinsic_load_preamble: {
+                     vals[&intr->def] = 0;
+                     break;
+                  }
+                  case nir_intrinsic_decl_reg: {
+                     regs[&intr->def] = 0;
+                     break;
+                  }
+                  case nir_intrinsic_load_reg: {
+                     vals[&intr->def] = regs[intr->src[0].ssa];
+                     break;
+                  }
+                  case nir_intrinsic_store_reg: {
+                     regs[intr->src[1].ssa] = get_val(intr->src[0].ssa);
+                     break;
+                  }
+                  case nir_intrinsic_load_agx: {
+                     /* Deterministic per-index payload: (idx * 2654435761u) ^ 0x5a5a5a5au. */
+                     uint32_t idx = (uint32_t)get_val(intr->src[1].ssa);
+                     res.iters++;
+                     if (res.iters > max_iters) {
+                        res.hit_step_limit = true;
+                        return true;
+                     }
+                     vals[&intr->def] = (idx * 2654435761u) ^ 0x5a5a5a5au;
+                     break;
+                  }
+                  case nir_intrinsic_store_agx: {
+                     res.out_sum = (uint32_t)get_val(intr->src[0].ssa);
+                     break;
+                  }
+                  default:
+                     ADD_FAILURE() << "unexpected intrinsic " << nir_intrinsic_infos[intr->intrinsic].name;
+                     break;
+                  }
+                  break;
+               }
+               case nir_instr_type_jump: {
+                  nir_jump_instr *j = nir_instr_as_jump(instr);
+                  EXPECT_EQ(j->type, nir_jump_break);
+                  prev_block = blk;
+                  return true;
+               }
+               default:
+                  ADD_FAILURE() << "unexpected instr type";
+                  break;
+               }
+            }
+            for (auto &kv : phi_updates)
+               vals[kv.first] = kv.second;
+            prev_block = blk;
+            break;
+         }
+         case nir_cf_node_if: {
+            nir_if *nif = nir_cf_node_as_if(node);
+            bool cond = (get_val(nif->condition.ssa) & 1u) != 0;
+            bool broke = run_list(cond ? &nif->then_list : &nif->else_list);
+            if (broke)
+               return true;
+            break;
+         }
+         case nir_cf_node_loop: {
+            nir_loop *lp = nir_cf_node_as_loop(node);
+            while (!res.hit_step_limit) {
+               if (run_list(&lp->body))
+                  break;
+            }
+            break;
+         }
+         default:
+            break;
+         }
+      }
+      return false;
+   };
+
+   run_list(&impl->body);
+   return res;
+}
+
+static nir_shader *
+build_counted_sum_shader(bool is_unsigned, bool inclusive, int step,
+                         bool const_bound, uint32_t bound_imm,
+                         bool const_start, uint32_t start_imm)
+{
+   nir_builder b = make_compute_shader("bin-tail-exec");
+   nir_def *in = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *start = const_start
+                       ? nir_imm_int(&b, start_imm)
+                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+   nir_def *tag = NULL;
+   nir_def *bound = const_bound
+                       ? nir_imm_int(&b, bound_imm)
+                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, i_var, start, 1);
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+
+   auto make_break_cond = [&](nir_def *v) -> nir_def * {
+      if (step > 0) {
+         if (inclusive)
+            return is_unsigned ? nir_ult(&b, bound, v) : nir_ilt(&b, bound, v);
+         return is_unsigned ? nir_uge(&b, v, bound) : nir_ige(&b, v, bound);
+      } else {
+         if (inclusive)
+            return is_unsigned ? nir_ult(&b, v, bound) : nir_ilt(&b, v, bound);
+         return is_unsigned ? nir_uge(&b, bound, v) : nir_ige(&b, bound, v);
+      }
+   };
+
+   nir_loop *lp = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      tag = nir_ixor(&b, bound, nir_imm_int(&b, 0x9e3779b9u));
+      nir_def *v = nir_load_agx(
+         &b, 1, 32, in, i,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+      nir_def *next_acc = nir_iadd(&b, nir_imul_imm(&b, nir_load_var(&b, acc_var), 3), v);
+      nir_def *next_i = nir_iadd_imm(&b, i, step);
+      nir_store_var(&b, acc_var, next_acc, 1);
+      nir_store_var(&b, i_var, next_i, 1);
+      nir_break_if(&b, make_break_cond(next_i));
+   }
+   nir_pop_loop(&b, lp);
+
+   nir_def *sum = nir_iadd(&b, nir_load_var(&b, acc_var), tag);
+   nir_store_agx(&b, sum, out, nir_imm_int(&b, 0),
+                 .access = ACCESS_NON_READABLE, .base = 0,
+                 .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   return b.shader;
+}
+
+} /* namespace */
+
+
+TEST(AGX3VisionOpts, BinaryTailExactLiveOuts)
+{
+   for (bool is_unsigned : {false, true}) {
+      for (int step : {-1, 1}) {
+         for (bool inclusive : {false, true}) {
+            for (uint32_t trips : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
+                                   8u, 9u, 15u, 16u, 17u, 33u}) {
+               const uint32_t start = 40;
+               const uint32_t bound = start + step * trips;
+               nir_shader *ref = build_counted_sum_shader(is_unsigned, inclusive,
+                   step, inclusive, bound, true, start);
+               nir_shader *opt = nir_shader_clone(NULL, ref);
+               SCOPED_TRACE(::testing::Message() << "unsigned=" << is_unsigned
+                            << " step=" << step << " inclusive=" << inclusive
+                            << " bound=" << bound);
+               ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+               nir_validate_shader(opt, "exact binary tail with two live-outs");
+               EXPECT_EQ(count_loops(opt), 1u);
+               NirExecResult a = exec_loop_nir(ref, start, bound);
+               NirExecResult b = exec_loop_nir(opt, start, bound);
+               EXPECT_FALSE(a.hit_step_limit);
+               EXPECT_FALSE(b.hit_step_limit);
+               EXPECT_EQ(a.iters, b.iters);
+               EXPECT_EQ(a.out_sum, b.out_sum);
+               ralloc_free(ref);
+               ralloc_free(opt);
+            }
+         }
+      }
+   }
+}
+
+TEST(AGX3VisionOpts, BinaryTailRetainsUnprovenFallback)
+{
+   struct {
+      bool is_unsigned;
+      int step;
+      uint32_t start;
+      uint32_t bound;
+      bool const_start;
+   } cases[] = {
+      {true, 1, UINT32_MAX, 5, true},
+      {true, -1, 0, UINT32_MAX - 5, true},
+      {false, 1, INT32_MAX, (uint32_t)INT32_MIN + 5, true},
+      {false, -1, (uint32_t)INT32_MIN, INT32_MAX - 5, true},
+      {true, 1, 40, 47, false},
+      {true, -1, 40, 33, false},
+   };
+   for (auto c : cases) {
+      nir_shader *ref = build_counted_sum_shader(c.is_unsigned, false, c.step,
+                                                 false, 0,
+                                                 c.const_start, c.start);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "unproven exact tail");
+      EXPECT_EQ(count_loops(opt), 2u);
+      NirExecResult a = exec_loop_nir(ref, c.start, c.bound);
+      NirExecResult b = exec_loop_nir(opt, c.start, c.bound);
+      EXPECT_FALSE(a.hit_step_limit);
+      EXPECT_FALSE(b.hit_step_limit);
+      EXPECT_EQ(a.iters, b.iters);
+      EXPECT_EQ(a.out_sum, b.out_sum);
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+}
+
+TEST(AGX3VisionOpts, BinaryTailRetainsInclusiveBoundFallback)
+{
+   for (bool is_unsigned : {false, true}) {
+      for (int step : {-1, 1}) {
+         const uint32_t extreme =
+            step > 0 ? (is_unsigned ? UINT32_MAX : INT32_MAX)
+                     : (is_unsigned ? 0 : (uint32_t)INT32_MIN);
+         const uint32_t start = extreme - 5 * step;
+         for (bool const_bound : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "unsigned=" << is_unsigned
+                         << " step=" << step << " const_bound=" << const_bound);
+            nir_shader *ref = build_counted_sum_shader(
+               is_unsigned, true, step, const_bound, extreme, true, start);
+            nir_shader *opt = nir_shader_clone(NULL, ref);
+            ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+            nir_validate_shader(opt, "inclusive bound keeps scalar tail");
+            EXPECT_EQ(count_loops(opt), 2u);
+
+            /* At the directional extreme, the inclusive test always
+             * continues. Check that both shaders continue past wrap. */
+            NirExecResult a = exec_loop_nir(ref, start, extreme, 64);
+            NirExecResult b = exec_loop_nir(opt, start, extreme, 64);
+            EXPECT_TRUE(a.hit_step_limit);
+            EXPECT_TRUE(b.hit_step_limit);
+            EXPECT_EQ(a.iters, b.iters);
+
+            if (!const_bound) {
+               const uint32_t finite_bound = start + 3 * step;
+               a = exec_loop_nir(ref, start, finite_bound);
+               b = exec_loop_nir(opt, start, finite_bound);
+               EXPECT_FALSE(a.hit_step_limit);
+               EXPECT_FALSE(b.hit_step_limit);
+               EXPECT_EQ(a.iters, 4u);
+               EXPECT_EQ(a.iters, b.iters);
+               EXPECT_EQ(a.out_sum, b.out_sum);
+            }
+            ralloc_free(ref);
+            ralloc_free(opt);
+         }
+      }
+   }
 }
