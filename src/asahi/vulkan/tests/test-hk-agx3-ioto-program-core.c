@@ -733,7 +733,7 @@ test_g17p_dynamic_compute_program(void)
       .capacity = sizeof(dispatch),
    };
    CHECK(hk_agx3_g17p_native_compute_dispatch_append(
-      &program.launch, &grid, &sink));
+      &program.launch, &grid, false, &sink));
    CHECK(sink.length == sizeof(expected_dispatch));
    CHECK(memcmp(dispatch, expected_dispatch, sizeof(expected_dispatch)) == 0);
    CHECK(dispatch[sink.length] == 0xb6);
@@ -745,7 +745,7 @@ test_g17p_dynamic_compute_program(void)
       .capacity = sizeof(strong_dispatch),
    };
    CHECK(hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-      &program.launch, &grid, 0x5, &strong_sink));
+      &program.launch, &grid, 0x5, false, &strong_sink));
    CHECK(strong_sink.length == sizeof(expected_dispatch));
    CHECK(memcmp(strong_dispatch, expected_dispatch,
                 AGX3_CDM_DIRECT_LAUNCH_SIZE) == 0);
@@ -2245,7 +2245,7 @@ test_g17p_precompiled_fill_program(void)
       .capacity = sizeof(dispatch),
    };
    CHECK(hk_agx3_g17p_native_compute_dispatch_append(&program.launch, &grid,
-                                                      &sink));
+                                                      false, &sink));
    CHECK(sink.length == sizeof(expected_dispatch));
    CHECK(memcmp(dispatch, expected_dispatch, sizeof(expected_dispatch)) == 0);
    CHECK(dispatch[sink.length] == 0xb6);

@@ -79,6 +79,10 @@ struct agx3_compute_program {
    bool m5_native_compute_live_bound;
    /* agx3_g17p_native_compute_program_desc::ordering_memory_scope */
    bool ordering_memory_scope;
+   /* G15 with the spill-carrying launch (agx_dev_g15_spill_launch()): the launch takes the
+    * HAL200 layout, which carries template word 1 (thread-invariant spill),
+    * instead of the legacy G15 layout. The device sets it per dispatch. */
+   bool g15_hal200_launch;
 
    /* Only the live G17S minimal-resource preparation path sets this.  Keep
     * research composers and the zero-relocation witness out of a command
