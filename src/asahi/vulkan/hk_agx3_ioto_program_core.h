@@ -71,9 +71,11 @@ struct hk_agx3_g17p_graphics_program_desc {
    bool patchable;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
+   /* agx3_g17p_graphics_program_desc::usc_clusters */
+   unsigned usc_clusters;
 };
 
-#define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 6144u
+#define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
 
 /*
  * The number of independently addressed uniform ranges a single graphics
@@ -126,6 +128,12 @@ bool hk_agx3_g17p_graphics_program_template_relocate(
    const struct hk_agx3_g17p_graphics_program_desc *target_desc,
    const struct agx3_g17p_graphics_program_template *program,
    void *output, size_t capacity, uint16_t *written);
+
+bool hk_agx3_vertex_inline_imm_program_generate(
+   enum agx_chip chip,
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   const uint16_t *uniform_halfs, const uint32_t *initial_values,
+   unsigned dword_count, struct agx3_inline_imm_program *program);
 
 struct hk_agx3_g17p_combined_sampler_heap {
    uint64_t descriptor_set_va;
@@ -309,7 +317,7 @@ bool hk_agx3_g17p_store_and_resolve_supported(
    const struct agx_tilebuffer_layout *tib,
    const struct hk_agx3_g17p_store_and_resolve_target *target);
 
-#define HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE 6144u
+#define HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE 12288u
 
 #define HK_AGX3_G17P_MAX_ROOT_SETS            16u
 
@@ -357,20 +365,20 @@ bool hk_agx3_g17p_compute_program_generate(
 
 bool hk_agx3_g17p_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
+   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
    struct agx3_compute_dispatch_sink *sink);
 
 bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink);
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 /* Byte bridge for the native main/grid-helper indirect record pair.  Helper
  * program and resource construction remain caller-owned. */
 bool hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink);
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 bool hk_agx3_g17s_minimal_compute_program_prepare(
    enum agx_chip chip,

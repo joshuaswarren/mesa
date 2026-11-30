@@ -51,4 +51,10 @@ uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
 
+/* Writes one 64-bit property of a software-format (M1-M4) acceleration
+ * structure to dst on the GPU (VkQueryType selects which). */
+void hk_soft_as_write_property(VkCommandBuffer commandBuffer,
+                               struct vk_acceleration_structure *as,
+                               VkQueryType type, uint64_t dst);
+
 #endif /* HK_ACCELERATION_STRUCTURE_H */

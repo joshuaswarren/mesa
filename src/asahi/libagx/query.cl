@@ -183,6 +183,13 @@ libagx_write_u32s(constant struct libagx_imm_write *p)
    *(p[id].address) = p[id].value;
 }
 
+KERNEL(1)
+libagx_write_u32s_ordered(constant struct libagx_imm_write *p, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; ++i)
+      *(p[i].address) = p[i].value;
+}
+
 /*
  * Copy earlier timestamps into later queries, one pair per thread, so a batch
  * of copies is one launch and one flush.

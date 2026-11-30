@@ -112,4 +112,8 @@ nir_def *hk_build_ray_traversal(nir_builder *b,
 
 bool hk_nir_lower_ray_queries(struct nir_shader *shader);
 
+/* VK_KHR_ray_query on the native M5 acceleration-structure format
+ * (hk_nir_lower_m5_ray_queries.c). */
+bool hk_nir_lower_m5_ray_queries(struct nir_shader *shader);
+
 #endif /* HK_NIR_RAY_TRACING_H */

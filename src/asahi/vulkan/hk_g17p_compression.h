@@ -179,9 +179,24 @@ static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                unsigned plane, const VkImageCreateInfo *info)
 {
-   if (!agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) || !info ||
+   const bool lossless =
+      agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION);
+   /* G15G: only the private 1x single-level single-layer 2D colour subset
+    * (AGX_CAP_HAL200_COLOR_2D_COMPRESSION); the common usage, flag,
+    * external/WSI and sparse checks below still apply. */
+   const bool color_2d_only =
+      !lossless && agx_chip_has_cap(chip, AGX_CAP_HAL200_COLOR_2D_COMPRESSION);
+   if ((!lossless && !color_2d_only) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
+      return false;
+   if (color_2d_only &&
+       (plane != 0 || !hk_g17p_compression_color_format(info->format) ||
+        info->imageType != VK_IMAGE_TYPE_2D ||
+        info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
+        info->arrayLayers != 1 || info->extent.depth != 1 ||
+        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+        (info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)))
       return false;
 
    /* Keep depth/stencil off the extended colour shapes: their mip chains and
@@ -452,6 +467,18 @@ hk_g17p_shared_compression_eligible(enum agx_chip chip, unsigned plane,
  * gate so they cannot drift apart. */
 static inline bool
 hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
+{
+   return agx_chip_g17_m5(chip);
+}
+
+/* Zeroed memory reads as zero through the image's compression: zero
+ * metadata over zero tiles. On M5 every compressed layout reads back zero
+ * from memory that held clears and arbitrary data before it was zeroed:
+ * colour and depth formats, mipmapped, layered and MSAA images.
+ * Elsewhere this is not known, so VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+ * images stay uncompressed there. */
+static inline bool
+hk_chip_zeroed_compression_reads_zero(enum agx_chip chip)
 {
    return agx_chip_g17_m5(chip);
 }

@@ -6,6 +6,7 @@
  * described in hk_sync.h.
  */
 #include "hk_sync.h"
+#include "util/u_atomic.h"
 
 #include <stdio.h>
 #include <inttypes.h>
@@ -14,6 +15,8 @@
 
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_image.h"
+#include "hk_query_oq.h"
 #include "hk_queue.h"
 
 #include "agx_chip_caps.h"
@@ -133,11 +136,22 @@ footprints_share_tile(const struct hk_sync_footprint *a,
           b->cy0 <= a->cy1;
 }
 
+/* Whether two footprints that share a tile share it only through a load:
+ * both cover whole tiles of every layer they name, so neither pass writes
+ * back a tile it does not own whole, and the later one reads what the
+ * earlier one stored. */
+static bool
+footprints_whole_tiles(const struct hk_sync_footprint *a,
+                       const struct hk_sync_footprint *b)
+{
+   return !a->partial && !b->partial;
+}
+
 void
 hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                        uint32_t level, uint32_t layer0, uint32_t layer1,
                        uint32_t level_width, uint32_t level_height,
-                       VkRect2D area, bool preserve_layers)
+                       VkRect2D area, bool preserve_layers, bool preserve_load)
 {
    struct hk_sync_state *st = &cmd->sync;
    const int64_t w = level_width, h = level_height;
@@ -152,16 +166,17 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
 
    /* Retain complete writes too: a later sparse multiview pass may reload
     * and store these layers even though its API writes are disjoint. */
-   const bool preserve = preserve_layers || x0 % cell || y0 % cell ||
-                         (x1 % cell && x1 != w) ||
-                         (y1 % cell && y1 != h);
+   const bool partial = preserve_layers || x0 % cell || y0 % cell ||
+                        (x1 % cell && x1 != w) ||
+                        (y1 % cell && y1 != h);
 
    assert(st->pass_fp_count < HK_SYNC_MAX_PASS_FOOTPRINTS);
    if (st->pass_fp_count >= HK_SYNC_MAX_PASS_FOOTPRINTS)
       return;
 
    st->pass_fp[st->pass_fp_count++] = (struct hk_sync_footprint){
-      .preserve = preserve,
+      .preserve = partial || preserve_load,
+      .partial = partial,
       .image = image,
       .level = level,
       .layer0 = layer0,
@@ -173,25 +188,53 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
    };
 }
 
+bool
+hk_sync_load_hazard_frag(const struct hk_device *dev)
+{
+   return dev && dev->load_hazard_frag;
+}
+
 void
 hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
 {
    struct hk_sync_state *st = &cmd->sync;
+   if (!cmd->sync_pass_records.size) {
+      memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+      st->pass_tile_wait_frag = NULL;
+      return;
+   }
+   const bool frag_ok = hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
    struct hk_cs *wait[HK_SYNC_NUM_SQ] = {0};
+   struct hk_cs *frag = NULL;
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, rec) {
       if (!rec->last)
          continue;
       const unsigned sq = hk_sync_sq(rec->last);
       if (wait[sq] && rec->last->sync.seq <= wait[sq]->sync.seq)
          continue;
+      /* A render that shares only whole, loaded tiles with the instance
+       * needs the fragment half ordered (hk_sync_stream_created()). */
+      bool shares = false, whole = true;
       for (unsigned i = 0; i < st->pass_fp_count; ++i) {
          if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
-            wait[sq] = rec->last;
-            break;
+            shares = true;
+            whole &= footprints_whole_tiles(&rec->fp, &st->pass_fp[i]);
          }
       }
+      if (!shares)
+         continue;
+      if (frag_ok && whole && rec->last->type == HK_CS_VDM)
+         frag = hk_sync_later(frag, rec->last);
+      else
+         wait[sq] = rec->last;
    }
    memcpy(st->pass_tile_wait, wait, sizeof(wait));
+   /* A wait of both halves on a later render covers it. */
+   st->pass_tile_wait_frag =
+      frag && (!wait[HK_SYNC_VDM] ||
+               frag->sync.seq > wait[HK_SYNC_VDM]->sync.seq)
+         ? frag
+         : NULL;
 }
 
 /* Record the footprints of the pass instance that ends, with its streams. */
@@ -215,15 +258,20 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
 
    st->pass_fp_count = 0;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+   st->pass_tile_wait_frag = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 }
 
 static void
 records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                       struct hk_cs *to)
+                       struct hk_cs *to, bool drop_singleton)
 {
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                          rec) {
+      if (drop_singleton && rec->first == from && rec->last == from) {
+         rec->first = rec->last = NULL;
+         continue;
+      }
       if (rec->first == from)
          rec->first = to;
       if (rec->last == from)
@@ -232,6 +280,15 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (cmd->sync.pass_tile_wait[sq] == from)
          cmd->sync.pass_tile_wait[sq] = to;
+   }
+   /* A render replaced by compute is no longer a render: wait on it whole. */
+   if (cmd->sync.pass_tile_wait_frag == from) {
+      cmd->sync.pass_tile_wait_frag = NULL;
+      if (to) {
+         const unsigned sq = hk_sync_sq(to);
+         cmd->sync.pass_tile_wait[sq] =
+            hk_sync_later(cmd->sync.pass_tile_wait[sq], to);
+      }
    }
    if (cmd->sync.pass_tile_first == from)
       cmd->sync.pass_tile_first = to;
@@ -510,14 +567,17 @@ brl_sync_transition_kinds(const VkDependencyInfo *info,
 
 static struct hk_cs *previous_on_sq(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
+static struct hk_cs *previous_on_sq_kinds(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *cs, uint8_t kinds);
 
 void
 hk_sync_src_dep(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                 struct hk_cs *self, struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 {
-   /* Graphics scope includes availability writes staged on the render.
-    * Materialize their post-graphics stream before taking the CDM cut. */
-   if ((src_kinds & HK_SYNC_GFX) && unlikely(cmd->state.oq_pending_render))
+   /* Query, timestamp, and event scopes include availability writes staged on
+    * the render (HK_SYNC_STAMP). Materialize their post-graphics stream before
+    * taking the CDM cut. */
+   if ((src_kinds & HK_SYNC_STAMP) && unlikely(cmd->state.oq_pending_render))
       hk_flush_oq_pending(cmd);
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -534,6 +594,20 @@ hk_sync_src_dep(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
 
 static void hk_sync_stream_wait(struct hk_cs *cs,
                                 const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
+
+static void stamp_wait(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
+
+/* What every timestamp write waits for, whatever its stage: the earlier
+ * resets of timestamp queries (HK_SYNC_QRESET), which are in no application
+ * dependency. A stamp written ahead of a reset of its query would be zeroed
+ * by it. */
+static void
+qreset_dep(struct hk_cmd_buffer *cmd, struct hk_cs *self,
+           struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
+{
+   hk_sync_src_dep(cmd, HK_SYNC_QRESET, self, dep);
+}
 
 /* G17P transfer writes: see hk_sync.h. Drop the notes of streams positioned
  * at or before seq on the compute subqueue: a dependency orders them. */
@@ -803,6 +877,8 @@ brl_sync_transition_prepare(struct hk_cmd_buffer *cmd, uint8_t src_kinds)
 void
 brl_sync_transition_begin(struct hk_cmd_buffer *cmd)
 {
+   if (unlikely(cmd->state.oq_pending_render))
+      hk_flush_oq_pending(cmd);
    struct hk_sync_state *st = &cmd->sync;
    assert(!st->brl_transition_active && !st->kind_override);
    st->brl_transition_active = true;
@@ -898,14 +974,67 @@ void
 hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    /* Requirements only grow when the epoch advances. */
-   if (cs->sync.vtx_images && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+      return;
+
+   cs->sync.vtx_images = true;
+   cs->sync.vtx_img_unsafe = true;
+   cs->sync.vtx_images_epoch = cmd->sync.epoch;
+   cs->sync.dep_ta[HK_SYNC_VDM].prior |= cs->sync.dep_ta_img_prior;
+   cs->sync.dep_ta_img_prior = 0;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
+   hk_sync_stream_wait(cs, dep);
+}
+
+void
+hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            uint64_t bloom)
+{
+   if (cs->sync.vtx_img_unsafe) {
+      hk_sync_vertex_images(cmd, cs);
+      return;
+   }
+   if (cs->sync.vtx_images && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
+       !(bloom & ~cs->sync.vtx_img_bloom))
       return;
 
    cs->sync.vtx_images = true;
    cs->sync.vtx_images_epoch = cmd->sync.epoch;
+   cs->sync.vtx_img_bloom |= bloom;
+
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
-   hk_sync_stream_wait(cs, dep);
+
+   /* Whole render / fragment half always keeps full HK_SYNC_GFX_IMG. */
+   stream_wait_frag(cs, dep);
+
+   /* Compute subqueue orders both halves anyway. */
+   if (dep[HK_SYNC_CDM].cut == cs) {
+      cs->sync.dep_ta[HK_SYNC_CDM].prior |= dep[HK_SYNC_CDM].prior;
+   } else {
+      dep_max(&cs->sync.dep_ta[HK_SYNC_CDM], &dep[HK_SYNC_CDM]);
+   }
+
+   /* Render subqueue: wait only on the latest in-CB render at or before the
+    * image-barrier cut that wrote memory or an attachment matching our bloom. */
+   struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
+   if (vdm_cut && vdm_cut != cs) {
+      struct hk_cs *best = NULL;
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it->type != HK_CS_VDM || it == cs ||
+             it->sync.seq > vdm_cut->sync.seq)
+            continue;
+         if (((it->sync.kind & HK_SYNC_GFX_MEM) ||
+              (it->sync.att_bloom & cs->sync.vtx_img_bloom)) &&
+             (!best || it->sync.seq > best->sync.seq))
+            best = it;
+      }
+      if (best)
+         cs->sync.dep_ta[HK_SYNC_VDM].cut =
+            hk_sync_later(cs->sync.dep_ta[HK_SYNC_VDM].cut, best);
+   }
+   cs->sync.dep_ta_img_prior |= dep[HK_SYNC_VDM].prior;
 }
 
 void
@@ -996,6 +1125,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * whether or not the stream records a draw. */
    if (!compute && cmd->state.gfx.render.m5_attachments_reach_memory)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
+   else if (!compute && cmd->state.gfx.render.m5_attachments_alias_image)
+      cs->sync.alias_image_render = true;
+   if (!compute)
+      cs->sync.att_bloom =
+         st->in_pass ? cmd->state.gfx.render.att_bloom : UINT64_MAX;
    cs->sync.prev_mem =
       st->last[util_logbase2(HK_SYNC_GFX_MEM)][hk_sync_sq(cs)];
 
@@ -1082,6 +1216,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             tile[sq].cut = st->pass_tile_wait[sq];
          hk_sync_stream_wait(cs, tile);
+
+         /* Except where the instance only loads whole tiles an earlier
+          * render stored: the kernel runs this render's fragment work after
+          * that one's, partial renders included, and tiling never writes a
+          * tile back (hk_sync_queue::load_hazard_frag). */
+         const struct hk_sync_dep load[HK_SYNC_NUM_SQ] = {
+            {.cut = st->pass_tile_wait_frag}, {0}};
+         stream_wait_frag(cs, load);
       }
       if (st->in_pass && (st->pass_tile_last || st->resume_pending)) {
          struct hk_sync_dep cont[HK_SYNC_NUM_SQ] = {0};
@@ -1124,9 +1266,22 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* The geometry heap is one device-wide bump allocator (hk_cmd_draw.c,
-    * hk_heap): a pass that uses it must not overlap any earlier stream. */
+    * hk_heap): a pass that uses it must not overlap any earlier stream.
+    * With multi-slot heap rings (pass_heap_slot > 0), only wait on the
+    * previous pass that used the same slot. */
    if (st->heap_pass && (!compute || pre_gfx || post_gfx))
       hk_sync_stream_wait_all(cmd, cs);
+   if (st->pass_heap_slot && (!compute || pre_gfx || post_gfx)) {
+      const uint8_t slot = st->pass_heap_slot - 1;
+      cs->sync.heap_slot = st->pass_heap_slot;
+      struct hk_sync_dep hdep[HK_SYNC_NUM_SQ] = {
+         {.cut = st->last_heap_slot[slot][HK_SYNC_VDM]},
+         {.cut = st->last_heap_slot[slot][HK_SYNC_CDM]},
+      };
+      hk_sync_stream_wait(cs, hdep);
+      const unsigned sq = hk_sync_sq(cs);
+      st->pass_heap_last[sq] = hk_sync_later(st->pass_heap_last[sq], cs);
+   }
 
    note_last(cmd, cs);
    if (st->brl_transition_active) {
@@ -1144,53 +1299,98 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              cs->sync.dep_ta[HK_SYNC_CDM].cut == cmd->current_cs.cs))
       st->cs_check_pending = true;
 
-   /* A top-of-pipe timestamp waiting for a command to ride on. */
+   /* A top-of-pipe timestamp waiting for a command to ride on. An ordered
+    * start stamp latches after the command's barriers, which then include the
+    * resets of timestamp queries; an unordered one is checked against them at
+    * submission (hk_queue.c). */
    if (st->pending_start_ts.handle) {
       cs->timestamp.start = st->pending_start_ts;
       cs->unordered_start_ts = st->pending_start_ts_unordered;
-      if (cs->unordered_start_ts)
+      if (cs->unordered_start_ts) {
          st->has_unordered_start_ts = true;
+      } else {
+         struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+         qreset_dep(cmd, cs, dep);
+         hk_sync_stream_wait(cs, dep);
+      }
       st->pending_start_ts = (struct agx_timestamp_req){0};
       st->pending_start_ts_unordered = false;
    }
+
+   /* The command buffer's leading timestamp rides on a first render stream's
+    * vertex end stamp (hk_sync_write_timestamp()), which waits for the
+    * stamp's first scope. A compute stream has no separate start-side end
+    * stamp, so hk_cmd_buffer_get_cs_general() flushes lead_ts into a
+    * preceding timestamp-only carrier before creating one. Nothing was
+    * recorded between the stamp and this stream, so the scope names the same
+    * earlier work it did then. */
+   if (st->lead_ts.handle) {
+      assert(cs->type == HK_CS_VDM);
+      assert(!cs->timestamp.vtx_end.handle);
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, st->lead_scope, cs, dep);
+      cs->timestamp.vtx_end = st->lead_ts;
+      hk_sync_stream_wait(cs, dep);
+      st->lead_ts = (struct agx_timestamp_req){0};
+      /* Later stamps recorded before this stream are copies of it. */
+      if (st->stamp_copy_count) {
+         st->stamp_copy_after[HK_SYNC_VDM] =
+            hk_sync_later(st->stamp_copy_after[HK_SYNC_VDM], cs);
+      }
+   }
 }
 
-/* Whether the compute stream cs already waits for every compute stream before
- * it: for the one before it, which covers the earlier ones as a prefix. */
+/* Whether the compute stream cs already waits for every earlier compute stream
+ * matching kinds: for the latest one before it, which covers the rest as a
+ * prefix. When kinds is HK_SYNC_STREAM_KINDS, every earlier compute stream
+ * counts; application requirements (HK_SYNC_ALL) ignore pure query-memory
+ * streams (HK_SYNC_STAMP, HK_SYNC_QRESET), which no application dependency
+ * names. */
 static bool
-cdm_waits_for_prefix(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+cdm_waits_for_prefix(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     uint8_t kinds)
 {
-   const struct hk_cs *prev = previous_on_sq(cmd, cs);
+   const struct hk_cs *prev =
+      kinds == HK_SYNC_STREAM_KINDS ? previous_on_sq(cmd, cs)
+                                    : previous_on_sq_kinds(cmd, cs, kinds);
    const struct hk_cs *cut = cs->sync.dep[HK_SYNC_CDM].cut;
    return !prev || (cut && cut != cs && cut->sync.seq >= prev->sync.seq);
 }
 
 /* Whether work recorded into the open compute stream cs meets the requirement
  * dep: every stream dep names must precede cs. A cut at cs itself names the
- * compute streams before cs as well as the work inside it. The stream orders
- * only its own work, and the kernel may run earlier compute streams of the
- * queue on other firmware channels (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL),
- * so that cut is met only if cs already waits for those streams. */
+ * earlier compute streams of prefix_kinds as well as the work inside cs. The
+ * stream orders only its own work, and the kernel may run earlier compute
+ * streams of the queue on other firmware channels
+ * (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL), so that cut is met only if cs
+ * already waits for those streams. */
 static bool
 cs_meets(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-         const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
+         const struct hk_sync_dep dep[HK_SYNC_NUM_SQ], uint8_t prefix_kinds)
 {
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (dep[sq].cut && dep[sq].cut->sync.seq > cs->sync.seq)
          return false;
    }
 
-   return dep[HK_SYNC_CDM].cut != cs || cdm_waits_for_prefix(cmd, cs);
+   return dep[HK_SYNC_CDM].cut != cs ||
+          cdm_waits_for_prefix(cmd, cs, prefix_kinds);
 }
 
 /* Whether the open general compute stream may receive work of the given
- * kinds (cs_meets()). */
+ * kinds (cs_meets()). Recorded requirements (cmd->sync.req) come from
+ * application dependencies and never name pure query-memory streams
+ * (HK_SYNC_STAMP, HK_SYNC_QRESET), so application work only needs the open
+ * stream to cover earlier HK_SYNC_ALL compute streams. */
 static bool
 cs_reusable(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t kinds)
 {
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, kinds, dep);
-   return cs_meets(cmd, cs, dep);
+   const uint8_t prefix_kinds =
+      (kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET)) ? HK_SYNC_STREAM_KINDS
+                                                 : HK_SYNC_ALL;
+   return cs_meets(cmd, cs, dep, prefix_kinds);
 }
 
 /* Whether the compute stream cs already waits for the render r: directly,
@@ -1400,17 +1600,75 @@ hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       dep_max(&full[sq], &dep[sq]);
 
-   if (cs && !cmd->sync.pin_cs && !cs_meets(cmd, cs, full))
+   if (cs && !cmd->sync.pin_cs && !cs_meets(cmd, cs, full, HK_SYNC_STREAM_KINDS))
       hk_cmd_buffer_end_compute(cmd);
 
    cs = hk_cmd_buffer_get_cs(cmd, true);
    if (cs) {
       /* A pinned stream stays open: it waits for the streams before it. */
-      if (full[HK_SYNC_CDM].cut == cs && !cdm_waits_for_prefix(cmd, cs))
+      if (full[HK_SYNC_CDM].cut == cs &&
+          !cdm_waits_for_prefix(cmd, cs, HK_SYNC_STREAM_KINDS))
          full[HK_SYNC_CDM].cut = previous_on_sq(cmd, cs);
       hk_sync_stream_wait(cs, full);
    }
    return cs;
+}
+
+bool
+hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd, struct hk_cs *post_gfx,
+                              uint8_t scope)
+{
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, scope, post_gfx, dep);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (dep[sq].cut && dep[sq].cut->sync.seq > post_gfx->sync.seq)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           uint8_t src_kinds)
+{
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, src_kinds | HK_SYNC_XFER, cs, dep);
+   hk_sync_stream_wait(cs, dep);
+   cs->sync.kind |= HK_SYNC_XFER | HK_SYNC_GFX_MEM;
+   note_last(cmd, cs);
+}
+
+struct hk_cs *
+hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd, uint8_t src_kinds)
+{
+   struct hk_cs *old_cs = cmd->current_cs.cs;
+   const uint8_t scope = src_kinds | HK_SYNC_XFER;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, scope, old_cs, dep);
+   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && cs != old_cs) {
+      /* Ending old_cs may have kept old_cs or drained its imm_writes onto a
+       * rotated helper stream (G18G), updating cmd->sync.last to the stream
+       * that actually emitted the earlier batch. Recompute the source
+       * dependency against the new stream so it waits on that carrier without
+       * touching a destroyed empty old_cs. */
+      struct hk_sync_dep after[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, scope, cs, after);
+      hk_sync_stream_wait(cs, after);
+   }
+   return cs;
+}
+
+void
+hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
+                       struct hk_cs *src)
+{
+   hk_sync_stream_wait(dst, src->sync.dep);
+   struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
+   prev[hk_sync_sq(src)].cut = src;
+   hk_sync_stream_wait(dst, prev);
+   dst->sync.kind |= src->sync.kind;
+   note_last(cmd, dst);
 }
 
 /*
@@ -1426,8 +1684,8 @@ hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
  * marks later streams as ordered after it where the command's semantics require
  * that.
  */
-struct hk_cs *
-hk_query_command_cs(struct hk_cmd_buffer *cmd)
+static struct hk_cs *
+query_cs(struct hk_cmd_buffer *cmd, uint8_t scope)
 {
    hk_sync_flush_pending_timestamp(cmd);
    /* Timestamps written as copies of earlier ones are query results too. */
@@ -1435,11 +1693,42 @@ hk_query_command_cs(struct hk_cmd_buffer *cmd)
    hk_sync_end_cs_if_timestamped(cmd);
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-   hk_sync_src_dep(cmd, HK_SYNC_QUERY_SCOPE, cmd->current_cs.cs, dep);
+   hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
    if (cs && agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
+}
+
+struct hk_cs *
+hk_query_command_cs(struct hk_cmd_buffer *cmd)
+{
+   return query_cs(cmd, HK_SYNC_QUERY_SCOPE);
+}
+
+/* A timestamp query reset is ordered only against the commands that
+ * reference the same queries (Vulkan 1.4, 17.2). Of those, timestamp writes
+ * and query commands name HK_SYNC_QRESET in their first scope
+ * (hk_sync_write_timestamp(), HK_SYNC_QUERY_SCOPE), so nothing else waits
+ * for the reset; and the reset waits for every earlier stream but other
+ * timestamp resets, which write the same values. */
+struct hk_cs *
+hk_query_reset_cs(struct hk_cmd_buffer *cmd)
+{
+   assert(cmd->sync.kind_override == HK_SYNC_QRESET);
+   return query_cs(cmd, HK_SYNC_QRESET_SCOPE);
+}
+
+/* The stream holding the reset is a reset stream whatever else it holds:
+ * later timestamps and query commands find it through cmd->sync.last. */
+void
+hk_sync_query_reset_done(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   cmd->sync.epoch++;
+   if (cs->sync.kind & HK_SYNC_QRESET)
+      return;
+   cs->sync.kind |= HK_SYNC_QRESET;
+   note_last(cmd, cs);
 }
 
 /* A host-availability flush is recorded at its dependency into the open
@@ -1552,6 +1841,21 @@ previous_on_sq(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    return NULL;
 }
 
+/* The latest stream of any of the given kinds on the same subqueue that
+ * precedes cs in the list. */
+static struct hk_cs *
+previous_on_sq_kinds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     uint8_t kinds)
+{
+   for (struct list_head *n = cs->node.prev; n != &cmd->control_streams;
+        n = n->prev) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      if (it->type == cs->type && (it->sync.kind & kinds))
+         return it;
+   }
+   return NULL;
+}
+
 static void
 replace_pointer(struct hk_cs **slot, struct hk_cs *from, struct hk_cs *to)
 {
@@ -1608,7 +1912,7 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
               (!prev || prev->sync.seq < st->pass_tile_first->sync.seq)) {
       st->pass_tile_last = st->pass_tile_first;
    }
-   records_replace_stream(cmd, cs, prev);
+   records_replace_stream(cmd, cs, prev, true);
 
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
       replace_pointer(&it->sync.dep[sq].cut, cs, prev);
@@ -1683,6 +1987,20 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   if (from->sync.heap_slot) {
+      assert(!into->sync.heap_slot ||
+             into->sync.heap_slot == from->sync.heap_slot);
+      into->sync.heap_slot = from->sync.heap_slot;
+   }
+   into->sync.att_bloom |= from->sync.att_bloom;
+   into->sync.vtx_images |= from->sync.vtx_images;
+   into->sync.vtx_img_bloom |= from->sync.vtx_img_bloom;
+   into->sync.dep_ta_img_prior |= from->sync.dep_ta_img_prior;
+   if (into->sync.vtx_img_unsafe || from->sync.vtx_img_unsafe) {
+      into->sync.vtx_img_unsafe = true;
+      into->sync.dep_ta[HK_SYNC_VDM].prior |= into->sync.dep_ta_img_prior;
+      into->sync.dep_ta_img_prior = 0;
+   }
 
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       replace_pointer(&st->last[k][sq], from, into);
@@ -1695,7 +2013,10 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    replace_pointer(&st->brl_transition_last[sq], from, into);
    replace_pointer(&st->brl_event_poll, from, into);
    replace_pointer(&st->stamp_copy_after[sq], from, into);
-   records_replace_stream(cmd, from, into);
+   replace_pointer(&st->pass_heap_last[sq], from, into);
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      replace_pointer(&st->last_heap_slot[hs][sq], from, into);
+   records_replace_stream(cmd, from, into, false);
    xfer_replace_stream(st, from, into);
 
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
@@ -1737,6 +2058,19 @@ cdm_stamp_queue_ordered(const struct hk_device *dev)
           !(features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
 
+/* Whether the kernel writes command timestamps on the host when it retires
+ * the command, which is what DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS exists for. A
+ * compute command that reads such a stamp before its writer has retired gets
+ * no DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS (hk_query_stamps_conflict()), and the
+ * kernel holds it, and every later command of the queue, until the writer is
+ * retired and its stamps are published: the compute queue drains to the
+ * host. */
+static inline bool
+stamps_host_published(const struct hk_device *dev)
+{
+   return dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+}
+
 /* An end stamp is written when a command completes, so ordering it after
  * earlier work orders that command's completion: for a render, its fragment
  * half alone. */
@@ -1769,6 +2103,23 @@ stamp_wait(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* An event set on a command's end stamp (hk_sync_stamp_event()) orders the
+ * event after its whole first scope, earlier submissions included: unlike a
+ * timestamp, it keeps the same-CDM dependency stamp_wait() drops on
+ * exact-prior queues. A primary-queue submission learns that it must wait for
+ * the sibling kernel queues only from that dependency's prior, so dropping it
+ * would let the event be set before an earlier submission's compute work
+ * running on a sibling has completed. A render carrier orders its fragment
+ * half, after which the kernel writes every retirement slot. */
+static void
+event_stamp_wait(struct hk_cs *cs, const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
+{
+   if (cs->type == HK_CS_CDM)
+      hk_sync_stream_wait(cs, dep);
+   else
+      stream_wait_frag(cs, dep);
+}
+
 /* G17P latches a command's start stamps when the firmware takes the command,
  * before its barriers resolve: a vkCmdResetQueryPool dispatch followed by a
  * full ALL_COMMANDS barrier still overwrites the next render's vertex start
@@ -1795,6 +2146,18 @@ last_stream(struct hk_cmd_buffer *cmd)
    if (list_is_empty(&cmd->control_streams))
       return NULL;
    return list_last_entry(&cmd->control_streams, struct hk_cs, node);
+}
+
+/* Whether tail is the stream of the open pass-merge candidate, still the
+ * latest stream with no dependency recorded since the instance ended: a
+ * stamp attached to it keeps the candidacy (hk_m5_pass_merge_begin()), a
+ * later stream ends it. */
+static bool
+pass_merge_tail(struct hk_cmd_buffer *cmd, const struct hk_cs *tail)
+{
+   return unlikely(cmd->pass_merge.valid) && tail &&
+          cmd->pass_merge.cs == tail && last_stream(cmd) == tail &&
+          cmd->sync.next_seq == cmd->pass_merge.next_seq;
 }
 
 /* A compute stream that carries timestamps alone, or copies them: it waits
@@ -1876,6 +2239,27 @@ stamp_only(const struct hk_cs *cs)
    return !(cs->sync.kind & HK_SYNC_ALL);
 }
 
+/* Whether tail ends HK_SYNC_STAMP_CARRIER_RUN timestamp streams in a row:
+ * streams created for timestamps alone (timestamp_only_stream()), each
+ * carrying one. Where a carrier needs an executable store
+ * (stamp_carrier_launch()), the store's launch adds its own kinds, so
+ * stamp_only() does not tell a carrier there. */
+static bool
+stamp_carrier_run_full(struct hk_cmd_buffer *cmd, struct hk_cs *tail)
+{
+   unsigned n = 0;
+   for (struct hk_cs *cs = tail;
+        cs && cs->type == HK_CS_CDM && (cs->sync.kind & HK_SYNC_STAMP) &&
+        cs->timestamp.end.handle;
+        cs = cs->node.prev == &cmd->control_streams
+                ? NULL
+                : list_entry(cs->node.prev, struct hk_cs, node)) {
+      if (++n >= HK_SYNC_STAMP_CARRIER_RUN)
+         return true;
+   }
+   return false;
+}
+
 /* Record the pending copies in cs, a timestamp-only compute stream that
  * follows the streams they read. The launch keeps it a timestamp stream. */
 static void
@@ -1912,9 +2296,18 @@ hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd)
    if (!st->stamp_copy_count)
       return;
 
+   /* Copies of a leading stamp that no render stream took yet read it after
+    * the command it then gets of its own. */
+   if (st->lead_ts.handle)
+      hk_sync_flush_lead_timestamp(cmd);
+
+   /* And the copies write timestamp queries: after their resets. */
    struct hk_sync_dep after[HK_SYNC_NUM_SQ];
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-      after[sq] = (struct hk_sync_dep){.cut = st->stamp_copy_after[sq]};
+   qreset_dep(cmd, NULL, after);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const struct hk_sync_dep read = {.cut = st->stamp_copy_after[sq]};
+      dep_max(&after[sq], &read);
+   }
 
    /* The copies wait for the commands whose stamps they read. Recorded in
     * an open stream that holds application work, they would make that work
@@ -1946,10 +2339,51 @@ sync_state_has_req(const struct hk_sync_state *st)
    return false;
 }
 
+/* A leading timestamp (hk_sync_state::lead_ts) that no render stream took: a
+ * command of its own, ordered after its first scope, as
+ * hk_sync_write_timestamp() records one. */
+void
+hk_sync_flush_lead_timestamp(struct hk_cmd_buffer *cmd)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   if (!st->lead_ts.handle)
+      return;
+
+   const struct agx_timestamp_req req = st->lead_ts;
+   st->lead_ts = (struct agx_timestamp_req){0};
+   st->epoch++;
+
+   /* The carrier belongs to the leading timestamp alone, not to an active
+    * transfer or layout transition whose compute stream triggered the flush. */
+   const bool brl = st->brl_transition_active;
+   const uint32_t xfer = st->xfer_depth;
+   st->brl_transition_active = false;
+   st->xfer_depth = 0;
+
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, st->lead_scope, NULL, dep);
+   struct hk_cs *cs = timestamp_only_stream(cmd, dep);
+   if (cs) {
+      assert(!cs->timestamp.end.handle);
+      cs->timestamp.end = req;
+      if (st->stamp_copy_count) {
+         st->stamp_copy_after[HK_SYNC_CDM] =
+            hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], cs);
+      }
+      stamp_carrier_launch(cmd);
+      hk_cmd_buffer_end_compute(cmd);
+   }
+
+   st->brl_transition_active = brl;
+   st->xfer_depth = xfer;
+}
+
 void
 hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd)
 {
    struct hk_sync_state *st = &cmd->sync;
+   if (st->lead_ts.handle)
+      hk_sync_flush_lead_timestamp(cmd);
    if (!st->pending_start_ts.handle)
       return;
 
@@ -1963,8 +2397,11 @@ hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd)
    st->epoch++;
 
    struct hk_cs *tail = last_stream(cmd);
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    if (tail && !tail->timestamp.end.handle) {
       tail->timestamp.end = req;
+      qreset_dep(cmd, tail, dep);
+      stamp_wait(cmd, tail, dep);
       if (tail == cmd->current_cs.cs) {
          stamp_carrier_launch(cmd);
          hk_cmd_buffer_end_compute(cmd);
@@ -1972,9 +2409,10 @@ hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd)
       return;
    }
 
-   /* Nothing to ride on: a command of its own, ordered after nothing. */
-   const struct hk_sync_dep none[HK_SYNC_NUM_SQ] = {{0}, {0}};
-   struct hk_cs *cs = timestamp_only_stream(cmd, none);
+   /* Nothing to ride on: a command of its own, ordered after nothing but
+    * the resets of timestamp queries. */
+   qreset_dep(cmd, NULL, dep);
+   struct hk_cs *cs = timestamp_only_stream(cmd, dep);
    if (!cs)
       return;
    cs->timestamp.start = req;
@@ -1991,7 +2429,7 @@ hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd)
    const struct hk_sync_state *st = &cmd->sync;
 
    return !last_stream(cmd) && !st->pending_start_ts.handle &&
-          !sync_state_has_req(st);
+          !st->lead_ts.handle && !sync_state_has_req(st);
 }
 
 void
@@ -2012,12 +2450,80 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
        * stamp is copied from the first after the render. */
       if (!src_kinds && !gfx->timestamp.start.handle &&
           !gfx->timestamp.end.handle && start_stamps_ordered(cmd)) {
+         struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+         qreset_dep(cmd, gfx, dep);
+         hk_sync_stream_wait(gfx, dep);
          gfx->timestamp.start = req;
          return;
       }
 
+      /* If this render pass already recorded a buffer marker on post_gfx and
+       * the timestamp's first scope includes transfer work, attach the stamp
+       * to the current render's post_gfx ordered after the marker rather than
+       * on the render. If a mid-pass split ended the earlier render and its
+       * post_gfx, open a fresh post_gfx for the current render instead of
+       * reusing the already-ended marker stream. */
+      struct hk_cs *marker_cs = st->in_pass_marker_cs;
+      if ((src_kinds & HK_SYNC_XFER) && marker_cs) {
+         const uint8_t stamp_scope =
+            hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
+         if (cmd->current_cs.post_gfx &&
+             hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                           stamp_scope)) {
+            hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+            marker_cs = st->in_pass_marker_cs;
+         }
+         struct hk_cs *carrier = cmd->current_cs.post_gfx;
+         if (!carrier)
+            carrier = hk_cmd_buffer_get_cs_general(
+               cmd, &cmd->current_cs.post_gfx, true);
+         if (carrier && carrier->imm_writes.size) {
+            hk_dispatch_imm_writes(cmd, carrier);
+            carrier = cmd->current_cs.post_gfx;
+            marker_cs = st->in_pass_marker_cs;
+         }
+         if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
+             !carrier->imm_writes.size &&
+             agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip)) {
+            struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
+            if (scratch.gpu) {
+               hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,
+                                      scratch.gpu, 4, 0);
+               carrier = cmd->current_cs.post_gfx;
+            }
+         }
+         if (!carrier || vk_command_buffer_has_error(&cmd->vk))
+            return;
+         if (carrier != marker_cs && marker_cs) {
+            struct hk_sync_dep prev[HK_SYNC_NUM_SQ] = {0};
+            prev[HK_SYNC_CDM].cut = marker_cs;
+            hk_sync_stream_wait(carrier, prev);
+         }
+         struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+         hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET,
+                         carrier, dep);
+         stamp_wait(cmd, carrier, dep);
+         if (carrier->timestamp.end.handle) {
+            if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
+               hk_sync_flush_stamp_copies(cmd);
+            if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
+               return;
+            assert(!carrier->timestamp.end.event);
+            st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
+               .dst = req,
+               .src = carrier->timestamp.end,
+            };
+            st->stamp_copy_after[HK_SYNC_CDM] =
+               hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], carrier);
+         } else {
+            carrier->timestamp.end = req;
+         }
+         return;
+      }
+
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-      hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds), gfx, dep);
+      hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET,
+                      gfx, dep);
       /* The render can only wait on streams positioned before it. The
        * latest stream of a kind may be this render's own post-graphics
        * stream (an in-pass stamp's copy, an occlusion query's availability
@@ -2041,6 +2547,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
             hk_sync_flush_stamp_copies(cmd);
          if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
             return;
+         assert(!gfx->timestamp.end.event);
          st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
             .dst = req,
             .src = gfx->timestamp.end,
@@ -2078,9 +2585,31 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       }
    }
 
+   /* Another stamp while the leading one still waits for the command
+    * buffer's first stream: a copy of it. The first stream carries the
+    * leading stamp after the first scopes of both, a valid later latch for
+    * the earlier one, and the copy launches after that stream
+    * (hk_sync_flush_stamp_copies()). Neither gets a command of its own. */
+   if (st->lead_ts.handle && st->stamp_copy_count < HK_SYNC_STAMP_COPIES) {
+      assert(!last_stream(cmd));
+      st->lead_scope |= src_kinds ? hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET
+                                  : HK_SYNC_QRESET;
+      st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
+         .dst = req,
+         .src = st->lead_ts,
+      };
+      return;
+   }
+
    hk_sync_flush_pending_timestamp(cmd);
 
-   const uint8_t scope = hk_sync_stamp_scope(src_kinds);
+   /* Drain queued immediate writes before choosing the timestamp carrier so a
+    * G18G stream rotation during drain cannot leave the end stamp on an
+    * earlier stream before the writes execute. */
+   if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+      hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+
+   const uint8_t scope = hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
    struct hk_cs *tail = last_stream(cmd);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, tail, dep);
@@ -2094,9 +2623,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       if (tail == cmd->current_cs.cs) {
          stamp_carrier_launch(cmd);
          hk_cmd_buffer_end_compute(cmd);
-      } else if (unlikely(cmd->pass_merge.valid) &&
-                 cmd->pass_merge.cs == tail && last_stream(cmd) == tail &&
-                 cmd->sync.next_seq == cmd->pass_merge.next_seq) {
+      } else if (pass_merge_tail(cmd, tail)) {
          /* Attaching an end timestamp to the open pass-merge candidate
           * preserves candidacy: a merged render latches it when the merged
           * pass finishes, still after every prior command. */
@@ -2107,8 +2634,21 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
 
    /* Nothing was recorded since tail took its end stamp and nothing this
     * stamp waits for is missing from it: copy that stamp instead of
-    * recording a command for this one alone. */
+    * recording a command for this one alone. Not where the kernel publishes
+    * tail's stamp on the host: the launch copying it would wait for tail to
+    * retire with the compute queue drained, where an empty carrier of its
+    * own costs one short command and no wait. Two exceptions keep the copy:
+    * after the open pass-merge candidate, as a carrier is a later stream,
+    * which ends the candidacy, so the next compatible render pass instance
+    * would start a stream of its own (the launch follows the merged render
+    * and waits for it on the compute queue only); and in a long run of
+    * stamps, past HK_SYNC_STAMP_CARRIER_RUN carriers, so the run costs one
+    * potential hold per copy batch instead of a command per stamp. */
+   const bool merge_tail = pass_merge_tail(cmd, tail);
    if (tail && st->stamp_copy_count < HK_SYNC_STAMP_COPIES &&
+       !tail->timestamp.end.event &&
+       (!stamps_host_published(hk_cmd_buffer_device(cmd)) || merge_tail ||
+        stamp_carrier_run_full(cmd, tail)) &&
        stamp_covered(cmd, tail, dep)) {
       const unsigned sq = hk_sync_sq(tail);
       st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
@@ -2116,19 +2656,34 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          .src = tail->timestamp.end,
       };
       st->stamp_copy_after[sq] = hk_sync_later(st->stamp_copy_after[sq], tail);
-      if (unlikely(cmd->pass_merge.valid) && cmd->pass_merge.cs == tail &&
-          last_stream(cmd) == tail &&
-          cmd->sync.next_seq == cmd->pass_merge.next_seq)
+      if (merge_tail)
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+      return;
+   }
+
+   /* A stamp ahead of every stream of the command buffer, on a chip whose
+    * start stamps latch before barriers resolve: a first render stream
+    * carries it on its vertex end stamp and waits for its first scope
+    * (hk_sync_state::lead_ts), avoiding a cross-engine carrier ahead of the
+    * render. If a compute stream is opened first instead, it flushes lead_ts
+    * into a preceding carrier (hk_sync_flush_lead_timestamp()). A top-of-pipe
+    * stamp keeps the wait on the resets of timestamp queries alone, as its
+    * first scope is empty.
+    */
+   if (!tail && !start_stamps_ordered(cmd)) {
+      st->lead_ts = req;
+      st->lead_scope = src_kinds ? scope : HK_SYNC_QRESET;
       return;
    }
 
    /* A command of its own, after every earlier stream in the first scope,
     * tail included: tail is no stream this stamp rides on. */
+   hk_sync_end_cs_if_timestamped(cmd);
    hk_sync_src_dep(cmd, scope, NULL, dep);
    struct hk_cs *cs = timestamp_only_stream(cmd, dep);
    if (!cs)
       return;
+   assert(!cs->timestamp.end.handle);
    cs->timestamp.end = req;
    /* The pending copies ride on it when it follows the stamps they read. */
    if (st->stamp_copy_count && stamp_only(cs) && stamp_copies_follow(cmd, cs))
@@ -2137,21 +2692,152 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    hk_cmd_buffer_end_compute(cmd);
 }
 
+/*
+ * Stamp a vkCmdSetEvent2 directly onto the last recorded stream's kernel
+ * retirement timestamp on HAL200/M5 when it covers the event's first scope
+ * and has a free host-written retirement slot. Avoids opening a standalone
+ * CDM store stream and the cross-engine VDM->CDM->VDM stalls it causes.
+ */
+bool
+hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
+                    uint8_t src_kinds)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_sync_state *st = &cmd->sync;
+
+   if (!dev || !req.handle || !src_kinds || st->in_pass ||
+       !hk_oq_render_stamps_supported(dev->dev.chip) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
+       st->host_flush_kinds || cmd->state.oq_pending_render)
+      return false;
+
+   if (st->lead_ts.handle)
+      return false;
+
+   /* Flush any earlier stamp copies and pending top-of-pipe timestamps so
+    * tail is positioned after them before we inspect it. */
+   hk_sync_flush_stamp_copies(cmd);
+   hk_sync_flush_pending_timestamp(cmd);
+
+   struct hk_cs *tail = last_stream(cmd);
+   if (!tail)
+      return false;
+
+   if (tail->type == HK_CS_VDM) {
+      /* Only use the kernel retirement-written slots (vertex end, fragment
+       * start, vertex start); never fragment end (hk_query_oq.h).
+       *
+       * The kernel publishes a render's timestamps on the host in slot order
+       * (vertex start, vertex end, fragment start, fragment end). A host
+       * polling vkGetEventStatus() may read any query in the event's first
+       * scope once it sees the event set, so the event takes a slot after
+       * every slot already holding a query of this render: a fragment-end
+       * timestamp query rules out all three. The same holds when the event
+       * already rides on this render and is set again. */
+      const bool used[4] = {
+         tail->timestamp.start.handle || tail->oq_stamp[0].handle,
+         tail->timestamp.vtx_end.handle || tail->oq_stamp[1].handle,
+         tail->oq_stamp[2].handle,
+         tail->timestamp.end.handle || tail->oq_stamp[3].handle,
+      };
+      int same = -1, last_query = -1;
+      for (unsigned s = 0; s < ARRAY_SIZE(used); ++s) {
+         if (tail->oq_stamp[s].handle == req.handle &&
+             tail->oq_stamp[s].offset_B == req.offset_B)
+            same = (int)s;
+         else if (used[s])
+            last_query = (int)s;
+      }
+
+      int slot = -1;
+      if (same >= 0) {
+         slot = same > last_query ? same : -1;
+      } else {
+         const unsigned order[] = {1, 2, 0};
+         for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+            if ((int)order[i] > last_query && !used[order[i]]) {
+               slot = (int)order[i];
+               break;
+            }
+         }
+      }
+      if (slot < 0)
+         return false;
+
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds), tail, dep);
+      event_stamp_wait(tail, dep);
+      tail->oq_stamp[slot] = req;
+      cmd->pass_merge.valid = false;
+      const unsigned stamp_k = util_logbase2(HK_SYNC_STAMP);
+      st->last[stamp_k][HK_SYNC_VDM] =
+         hk_sync_later(st->last[stamp_k][HK_SYNC_VDM], tail);
+      st->epoch++;
+      return true;
+   }
+
+   if (tail->type == HK_CS_CDM) {
+      /* A compute command has a start and an end slot: the event takes the
+       * end, after any start-stamp query, or shares it with an earlier set
+       * of the same event. */
+      if (tail->oq_avail_deferred)
+         return false;
+      if (tail->timestamp.end.handle &&
+          (tail->timestamp.end.handle != req.handle ||
+           tail->timestamp.end.offset_B != req.offset_B))
+         return false;
+
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+      hk_sync_src_dep(cmd, hk_sync_stamp_scope(src_kinds), tail, dep);
+      event_stamp_wait(tail, dep);
+      tail->timestamp.end = req;
+      const unsigned stamp_k = util_logbase2(HK_SYNC_STAMP);
+      st->last[stamp_k][HK_SYNC_CDM] =
+         hk_sync_later(st->last[stamp_k][HK_SYNC_CDM], tail);
+      st->epoch++;
+      if (tail == cmd->current_cs.cs) {
+         stamp_carrier_launch(cmd);
+         hk_cmd_buffer_end_compute(cmd);
+      }
+      return true;
+   }
+
+   return false;
+}
+
+static void
+flush_pass_heap_slot(struct hk_sync_state *st)
+{
+   if (!st->pass_heap_slot)
+      return;
+   const uint8_t slot = st->pass_heap_slot - 1;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (st->pass_heap_last[sq])
+         st->last_heap_slot[slot][sq] =
+            hk_sync_later(st->last_heap_slot[slot][sq], st->pass_heap_last[sq]);
+      st->pass_heap_last[sq] = NULL;
+   }
+   st->pass_heap_slot = 0;
+}
+
 void
 hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
 {
    struct hk_sync_state *st = &cmd->sync;
    if (resuming && st->pending_start_ts_unordered)
       hk_sync_flush_pending_timestamp(cmd);
+   flush_pass_heap_slot(st);
    st->epoch++;
    st->in_pass = true;
    st->pass_start_seq = st->next_seq;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = resuming;
    st->heap_pass = false;
    st->pass_fp_count = 0;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+   st->pass_tile_wait_frag = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 
    /* A resuming instance is the same render pass instance as the suspended
@@ -2177,12 +2863,14 @@ void
 hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending)
 {
    struct hk_sync_state *st = &cmd->sync;
+   flush_pass_heap_slot(st);
    st->epoch++;
    st->suspended_last = suspending ? st->pass_tile_last : NULL;
    pass_footprints_commit(cmd);
    st->in_pass = false;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = false;
    st->heap_pass = false;
 }
@@ -2210,10 +2898,16 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_sync_stream_wait(cs, st->internal);
    /* The reopened stream's earlier draws read images in its vertex half,
     * which also runs the continuation's draws. */
+   cs->sync.att_bloom |= cmd->state.gfx.render.att_bloom;
    if (cs->sync.vtx_images) {
-      struct hk_sync_dep img[HK_SYNC_NUM_SQ];
-      req_for_mask(cmd, HK_SYNC_GFX_IMG, img);
-      hk_sync_stream_wait(cs, img);
+      if (cs->sync.vtx_img_unsafe) {
+         struct hk_sync_dep img[HK_SYNC_NUM_SQ];
+         req_for_mask(cmd, HK_SYNC_GFX_IMG, img);
+         hk_sync_stream_wait(cs, img);
+         cs->sync.vtx_images_epoch = cmd->sync.epoch;
+      } else {
+         hk_sync_vertex_images_bloom(cmd, cs, cs->sync.vtx_img_bloom);
+      }
    }
 
    /* As hk_sync_begin_rendering() followed by the creation of cs: the
@@ -2223,10 +2917,13 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->pass_start_seq = cs->sync.seq - 2;
    memset(st->pass_req, 0, sizeof(st->pass_req));
    st->pass_vdm = cs;
+   st->in_pass_marker_cs = NULL;
    st->resume_pending = false;
    st->heap_pass = false;
+   flush_pass_heap_slot(st);
    st->pass_fp_count = 0;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+   st->pass_tile_wait_frag = NULL;
    st->pass_tile_first = st->pass_tile_last = cs;
    st->suspended_last = NULL;
 }
@@ -2246,8 +2943,49 @@ hk_sync_heap_used(struct hk_cmd_buffer *cmd)
       hk_sync_stream_wait_all(cmd, cmd->current_cs.gfx);
    if (cmd->current_cs.pre_gfx)
       hk_sync_stream_wait_all(cmd, cmd->current_cs.pre_gfx);
-   if (cmd->current_cs.post_gfx)
-      hk_sync_stream_wait_all(cmd, cmd->current_cs.post_gfx);
+   if (cmd->current_cs.post_gfx) {
+      /* A post-graphics stream opened for query availability alone carries
+       * HK_SYNC_STAMP. Once this pass uses the geometry heap, hk_heap()
+       * appends the heap-reset write to it, so promote it to HK_SYNC_GFX so
+       * later heap passes and graphics barriers wait for the reset. */
+      struct hk_cs *post = cmd->current_cs.post_gfx;
+      if (!(post->sync.kind & HK_SYNC_GFX)) {
+         post->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         note_last(cmd, post);
+      }
+      hk_sync_stream_wait_all(cmd, post);
+   }
+}
+
+void
+hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot)
+{
+   assert(slot < HK_HEAP_SLOTS);
+   if (unlikely(cmd->state.oq_pending_render))
+      hk_flush_oq_pending(cmd);
+   struct hk_sync_state *st = &cmd->sync;
+   flush_pass_heap_slot(st);
+   st->pass_heap_slot = slot + 1;
+   st->epoch++;
+
+   struct hk_sync_dep hdep[HK_SYNC_NUM_SQ] = {
+      {.cut = st->last_heap_slot[slot][HK_SYNC_VDM]},
+      {.cut = st->last_heap_slot[slot][HK_SYNC_CDM]},
+   };
+   struct hk_cs *streams[3] = {
+      cmd->current_cs.pre_gfx,
+      cmd->current_cs.gfx,
+      cmd->current_cs.post_gfx,
+   };
+   for (unsigned i = 0; i < 3; ++i) {
+      struct hk_cs *s = streams[i];
+      if (!s)
+         continue;
+      s->sync.heap_slot = slot + 1;
+      hk_sync_stream_wait(s, hdep);
+      const unsigned sq = hk_sync_sq(s);
+      st->pass_heap_last[sq] = hk_sync_later(st->pass_heap_last[sq], s);
+   }
 }
 
 void
@@ -2276,6 +3014,79 @@ hk_sync_resolve_end(struct hk_cmd_buffer *cmd)
    st->internal[0] = (struct hk_sync_dep){0};
    st->internal[1] = (struct hk_sync_dep){0};
    st->kind_override = 0;
+}
+
+void
+hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     const struct hk_image *dst_image, uint32_t level,
+                     uint32_t layer, uint32_t width, uint32_t height)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   assert(!st->in_pass && cs->type == HK_CS_VDM);
+   assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
+   st->epoch++;
+
+   /* Apply pending transfer requirements to cs's fragment half. If an
+    * intervening render->transfer barrier overwrote the VDM cut with cs
+    * itself, conservatively preserve ordering against the latest VDM stream
+    * strictly before cs so earlier passes touching dst_image stay ordered. */
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_mask(cmd, HK_SYNC_XFER, dep);
+   if (dep[HK_SYNC_VDM].cut == cs)
+      dep[HK_SYNC_VDM].cut = latest_before(cmd, HK_SYNC_VDM, cs);
+   stream_wait_frag(cs, dep);
+   if (st->internal_active)
+      stream_wait_frag(cs, st->internal);
+
+   const struct hk_sync_footprint fp = {
+      .preserve = false,
+      .image = &dst_image->vk,
+      .level = level,
+      .layer0 = layer,
+      .layer1 = layer + 1,
+      .cx0 = 0,
+      .cx1 = (int32_t)((width - 1) >> HK_SYNC_TILE_CELL_LOG2),
+      .cy0 = 0,
+      .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
+   };
+   struct hk_sync_dep tile_wait[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                         rec) {
+      if (!rec->last || rec->last == cs)
+         continue;
+      if (footprints_share_tile(&rec->fp, &fp)) {
+         const unsigned sq = hk_sync_sq(rec->last);
+         tile_wait[sq].cut = hk_sync_later(tile_wait[sq].cut, rec->last);
+      }
+   }
+   stream_wait_frag(cs, tile_wait);
+
+   const struct hk_sync_pass_record rec = {
+      .fp = fp,
+      .first = cs,
+      .last = cs,
+   };
+   util_dynarray_append(&cmd->sync_pass_records, rec);
+
+   const VkImageCreateFlags unsafe_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   if (dst_image->plane_count == 0 || dst_image->swapchain_memory ||
+       dst_image->vk.external_handle_types ||
+       (dst_image->vk.create_flags & unsafe_flags) ||
+       dst_image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
+       !dst_image->planes[0].addr) {
+      cs->sync.att_bloom = UINT64_MAX;
+   } else {
+      cs->sync.att_bloom |= hk_sync_image_bloom(dst_image->planes[0].addr);
+   }
+
+   cs->sync.kind |= HK_SYNC_XFER;
+   u_foreach_bit(k, HK_SYNC_XFER)
+      st->last[k][HK_SYNC_VDM] = cs;
+   st->last_any[HK_SYNC_VDM] = cs;
+   if (dst_image->vk.tiling == VK_IMAGE_TILING_LINEAR)
+      hk_sync_note_memory_write(cmd, cs);
 }
 
 /*
@@ -2309,6 +3120,7 @@ struct submit_state {
    /* Global index of the last stream of each kind on each subqueue among the
     * command buffers already processed. */
    hk_sync_value last[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   hk_sync_value last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    /* Requirement every later stream of each kind carries. */
    hk_sync_value carry[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t carry_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
@@ -2398,6 +3210,7 @@ hk_sync_host_flush_prefix(struct hk_sync_queue *q, uint8_t kinds,
             v = MAX2(v, q->last_absolute[k][sq]);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
             v = MAX2(v, q->tail[k][sq]);
+         v = MAX2(v, q->wait_floor[sq]);
          if (count[sq])
             v = MAX2(v, base[sq] + count[sq]);
          if (v > base[sq] && v - base[sq] < DRM_ASAHI_BARRIER_NONE)
@@ -2478,10 +3291,72 @@ hk_sync_submit_needs_completed(const struct hk_queue *queue,
    return false;
 }
 
+bool
+hk_sync_submit_has_unretired_priors(const struct hk_queue *queue)
+{
+   const struct hk_sync_queue *q = &queue->sync;
+   return q->exact_prior && q->retired_count > 0 &&
+          (q->submitted[HK_SYNC_VDM] > q->retired_ord[HK_SYNC_VDM] ||
+           q->submitted[HK_SYNC_CDM] > q->retired_ord[HK_SYNC_CDM]);
+}
+
+static void
+sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
+{
+   const uint32_t n = MIN2(q->retired_count, HK_SYNC_RETIRED_RING);
+   for (uint32_t i = 0; i < n; ++i) {
+      if (q->retired[i].point && q->retired[i].point <= completed) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            q->retired_ord[sq] = MAX2(q->retired_ord[sq], q->retired[i].ord[sq]);
+      }
+   }
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const uint64_t ret = q->retired_ord[sq];
+      if (!ret)
+         continue;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (q->last_absolute[k][sq] <= ret)
+            q->last_absolute[k][sq] = 0;
+         if (q->tail[k][sq] <= ret)
+            q->tail[k][sq] = 0;
+      }
+   }
+}
+
+static void
+sync_record_retired(struct hk_sync_queue *q, uint64_t point)
+{
+   if (!point)
+      return;
+   q->retired[q->retired_next].point = point;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      q->retired[q->retired_next].ord[sq] = q->submitted[sq];
+   q->retired_next = (q->retired_next + 1) % HK_SYNC_RETIRED_RING;
+   q->retired_count = MIN2(q->retired_count + 1, HK_SYNC_RETIRED_RING);
+}
+
+/* Whether a footprint of an earlier render on the render subqueue that
+ * shares a tile with fp needs only fp's fragment half ordered after it
+ * (hk_sync_queue::load_hazard_frag). */
+static bool
+load_hazard_frag(const struct hk_sync_queue *q, enum hk_sync_sq sq,
+                 const struct hk_sync_footprint *earlier,
+                 const struct hk_sync_footprint *fp)
+{
+   return q->load_hazard_frag && sq == HK_SYNC_VDM &&
+          footprints_whole_tiles(earlier, fp);
+}
+
+/* The subqueues a possibly still running earlier submission shares a tile of
+ * fp on, and in *frag_only those whose shared tiles all need only fp's
+ * fragment half ordered (load_hazard_frag()). */
 static uint8_t
 recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *fp,
-                uint64_t completed, const struct recent_tile_index *index)
+                uint64_t completed, const struct recent_tile_index *index,
+                uint8_t *frag_only)
 {
+   *frag_only = 0;
    if (!recent_may_run(q, completed))
       return false;
    if (q->precise_tile_evictions && !fp->preserve && !q->last_preserve)
@@ -2494,24 +3369,33 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
       ? q->evicted_preserve : q->evicted;
    if (evicted > completed)
       return BITFIELD_MASK(HK_SYNC_NUM_SQ);
-   uint8_t engines = 0;
+   uint8_t engines = 0, whole = 0;
    if (index) {
       for (uint16_t i = index->head[tile_bucket(fp)]; i != UINT16_MAX;
            i = index->next[i]) {
-         const uint8_t engine = BITFIELD_BIT(q->recent[i].sq);
-         if (!(engines & engine) &&
-             footprints_share_tile(&q->recent[i].fp, fp))
+         const struct hk_sync_recent *r = &q->recent[i];
+         const uint8_t engine = BITFIELD_BIT(r->sq);
+         if ((whole & engine) || !footprints_share_tile(&r->fp, fp))
+            continue;
+         if (load_hazard_frag(q, r->sq, &r->fp, fp))
             engines |= engine;
+         else
+            whole |= engine;
       }
-      return engines;
+   } else {
+      const uint32_t n = MIN2(q->recent_count, HK_SYNC_RECENT_FOOTPRINTS);
+      for (uint32_t i = 0; i < n; ++i) {
+         const struct hk_sync_recent *r = &q->recent[i];
+         if (r->point <= completed || !footprints_share_tile(&r->fp, fp))
+            continue;
+         if (load_hazard_frag(q, r->sq, &r->fp, fp))
+            engines |= BITFIELD_BIT(r->sq);
+         else
+            whole |= BITFIELD_BIT(r->sq);
+      }
    }
-   const uint32_t n = MIN2(q->recent_count, HK_SYNC_RECENT_FOOTPRINTS);
-   for (uint32_t i = 0; i < n; ++i) {
-      if (q->recent[i].point > completed &&
-          footprints_share_tile(&q->recent[i].fp, fp))
-         engines |= BITFIELD_BIT(q->recent[i].sq);
-   }
-   return engines;
+   *frag_only = engines & ~whole;
+   return engines | whole;
 }
 
 static void
@@ -2556,6 +3440,60 @@ struct submit_footprint {
    uint32_t next_by_image;
 };
 
+static void
+vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal, uint64_t att_bloom)
+{
+   struct hk_sync_vdm_att *slot = &q->recent_vdm_att[q->recent_vdm_att_next];
+   if (q->recent_vdm_att_count >= HK_SYNC_RECENT_VDM_ATT)
+      q->recent_vdm_att_evicted =
+         MAX2(q->recent_vdm_att_evicted, slot->ordinal);
+   *slot = (struct hk_sync_vdm_att){
+      .ordinal = ordinal,
+      .att_bloom = att_bloom,
+   };
+   q->recent_vdm_att_next =
+      (q->recent_vdm_att_next + 1) % HK_SYNC_RECENT_VDM_ATT;
+   q->recent_vdm_att_count =
+      MIN2(q->recent_vdm_att_count + 1, HK_SYNC_RECENT_VDM_ATT);
+}
+
+static uint64_t
+resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
+                           const struct hk_cs *cs,
+                           const struct hk_sync_dep *t)
+{
+   const struct hk_sync_queue *q = &ss->queue->sync;
+   const uint64_t base = q->submitted[HK_SYNC_VDM];
+
+   uint64_t v_base = resolve_absolute(ss, t, HK_SYNC_VDM);
+   u_foreach_bit(k, cs->sync.kind)
+      v_base = MAX2(v_base, ss->carry_absolute[k][HK_SYNC_VDM]);
+
+   uint64_t v_img_cap =
+      ss->carry_absolute[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM];
+   u_foreach_bit(k, cs->sync.dep_ta_img_prior) {
+      const uint64_t earlier = ss->last[k][HK_SYNC_VDM] > 0
+                                  ? base + ss->last[k][HK_SYNC_VDM]
+                                  : q->last_absolute[k][HK_SYNC_VDM];
+      v_img_cap = MAX2(v_img_cap, earlier);
+   }
+
+   uint64_t v_need = v_base;
+   if (v_img_cap > v_base && cs->sync.vtx_img_bloom) {
+      if (q->recent_vdm_att_evicted)
+         v_need = MAX2(v_need, MIN2(v_img_cap, q->recent_vdm_att_evicted));
+      const uint32_t n = MIN2(q->recent_vdm_att_count, HK_SYNC_RECENT_VDM_ATT);
+      for (uint32_t j = 0; j < n; ++j) {
+         const struct hk_sync_vdm_att *e = &q->recent_vdm_att[j];
+         if (e->ordinal > v_need && e->ordinal <= v_img_cap &&
+             (e->att_bloom & cs->sync.vtx_img_bloom))
+            v_need = e->ordinal;
+      }
+   }
+
+   return v_need;
+}
+
 /* The barrier and prior fields of one requirement on subqueue sq, with the
  * carried requirements of the given destination classes. */
 static void
@@ -2568,6 +3506,7 @@ resolve_one(const struct submit_state *ss, unsigned sq,
       uint64_t v = resolve_absolute(ss, dep, sq);
       u_foreach_bit(k, kinds)
          v = MAX2(v, ss->carry_absolute[k][sq]);
+      v = MAX2(v, ss->queue->sync.wait_floor[sq]);
       const uint64_t base = ss->queue->sync.submitted[sq];
       /* A command too far back for the 16-bit field is in an earlier ioctl
        * of this submission (at most max_commands_per_submit() each), already
@@ -2619,6 +3558,8 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
          if (queue->sync.submitted[sq] > UINT64_MAX - added[sq])
             return false;
       }
+      if (completed)
+         sync_advance_retired(&queue->sync, completed);
    }
 
    bool indexed = !queue->sync.precise_tile_evictions ||
@@ -2666,6 +3607,10 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
          ss.carry_absolute[k][sq] = queue->sync.tail[k][sq];
       }
    }
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         ss.last_heap_slot[hs][sq] = HK_SYNC_NONE;
+   }
 
    if (first_cdm_is_flush) {
       /* A sparse-binding flush opens the payload; it is a compute command
@@ -2705,10 +3650,17 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
     * occurrence, and saves it to out, before the next one starts. */
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = cmdbufs[i];
+      const bool alias_mem_stale =
+         cmd->sync.has_alias_image_render &&
+         cmd->sync.buffer_alias_mem_gen !=
+            p_atomic_read(&hk_cmd_buffer_device(cmd)->buffer_alias_mem_gen);
 
       /* Positions first: cuts point at streams of this command buffer. */
-      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
          cs->sync.index = ++ss.count[hk_sync_sq(cs)];
+         if (unlikely(alias_mem_stale) && cs->sync.alias_image_render)
+            cs->sync.kind |= HK_SYNC_GFX_MEM;
+      }
 
       list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -2733,6 +3685,10 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
              * destination classes, its vertex half on those of its kinds. A
              * layout transition waits on those of its first scope alone. */
             const uint8_t carry = stream_carry(cs);
+            const bool exact_vdm_bloom =
+               sq == HK_SYNC_VDM && queue->sync.exact_prior &&
+               !cs->sync.brl_transition && cs->sync.vtx_images &&
+               !cs->sync.vtx_img_unsafe;
             const uint8_t ta_carry =
                cs->sync.brl_transition
                   ? cs->sync.brl_carry
@@ -2740,12 +3696,61 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
                        (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
             resolve_one(&ss, sq, d, carry, &cs->sync.barrier[sq],
                         &cs->sync.prior[sq]);
-            if (ta_carry == carry && t->cut == d->cut && t->prior == d->prior) {
+            if (exact_vdm_bloom) {
+               const uint64_t v_need = resolve_exact_vdm_ta_bloom(&ss, cs, t);
+               const uint64_t base = queue->sync.submitted[HK_SYNC_VDM];
+               if (v_need > base && v_need - base < DRM_ASAHI_BARRIER_NONE) {
+                  cs->sync.barrier_ta[HK_SYNC_VDM] = (uint16_t)(v_need - base);
+                  cs->sync.prior_ta[HK_SYNC_VDM] = 0;
+               } else {
+                  cs->sync.barrier_ta[HK_SYNC_VDM] = DRM_ASAHI_BARRIER_NONE;
+                  cs->sync.prior_ta[HK_SYNC_VDM] = v_need;
+               }
+            } else {
+               struct hk_sync_dep t_eff = *t;
+               if (sq == HK_SYNC_VDM && cs->sync.dep_ta_img_prior)
+                  t_eff.prior |= cs->sync.dep_ta_img_prior;
+               if (ta_carry == carry && t_eff.cut == d->cut &&
+                   t_eff.prior == d->prior) {
+                  cs->sync.barrier_ta[sq] = cs->sync.barrier[sq];
+                  cs->sync.prior_ta[sq] = cs->sync.prior[sq];
+               } else {
+                  resolve_one(&ss, sq, &t_eff, ta_carry,
+                              &cs->sync.barrier_ta[sq],
+                              &cs->sync.prior_ta[sq]);
+               }
+            }
+            if (unlikely(alias_mem_stale) && cs->type != HK_CS_CDM &&
+                sq == HK_SYNC_VDM) {
                cs->sync.barrier_ta[sq] = cs->sync.barrier[sq];
                cs->sync.prior_ta[sq] = cs->sync.prior[sq];
-            } else {
-               resolve_one(&ss, sq, t, ta_carry, &cs->sync.barrier_ta[sq],
-                           &cs->sync.prior_ta[sq]);
+            }
+            if (cs->sync.heap_slot > 0) {
+               const unsigned hs = cs->sync.heap_slot - 1;
+               if (ss.last_heap_slot[hs][sq] > 0) {
+                  const hk_sync_value hv = ss.last_heap_slot[hs][sq];
+                  barrier_at_least(queue, sq, &cs->sync.barrier[sq],
+                                   &cs->sync.prior[sq], hv);
+                  if (cs->sync.barrier[sq] != DRM_ASAHI_BARRIER_NONE)
+                     cs->sync.prior[sq] = 0;
+                  barrier_at_least(queue, sq, &cs->sync.barrier_ta[sq],
+                                   &cs->sync.prior_ta[sq], hv);
+                  if (cs->sync.barrier_ta[sq] != DRM_ASAHI_BARRIER_NONE)
+                     cs->sync.prior_ta[sq] = 0;
+               } else if (queue->sync.exact_prior &&
+                          queue->sync.last_heap_slot[hs][sq]) {
+                  const uint64_t prev = queue->sync.last_heap_slot[hs][sq];
+                  if (cs->sync.barrier[sq] == DRM_ASAHI_BARRIER_NONE)
+                     cs->sync.prior[sq] = MAX2(cs->sync.prior[sq], prev);
+                  if (cs->sync.barrier_ta[sq] == DRM_ASAHI_BARRIER_NONE)
+                     cs->sync.prior_ta[sq] = MAX2(cs->sync.prior_ta[sq], prev);
+               } else if (!queue->sync.exact_prior &&
+                          (queue->sync.heap_slot_ever[sq] & BITFIELD_BIT(hs))) {
+                  barrier_at_least(queue, sq, &cs->sync.barrier[sq],
+                                   &cs->sync.prior[sq], 0);
+                  barrier_at_least(queue, sq, &cs->sync.barrier_ta[sq],
+                                   &cs->sync.prior_ta[sq], 0);
+               }
             }
          }
       }
@@ -2756,52 +3761,73 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
        * before this submission (before this ioctl on queues without exact
        * prior ordinals). Within the command buffer the recorded
        * dependency already orders it. The vertex half waits too, as for the
-       * in-pass hazard (hk_sync_stream_created()). */
+       * in-pass hazard (hk_sync_stream_created()), unless every such tile is
+       * a whole tile an earlier render stored and this one loads
+       * (load_hazard_frag()): then the fragment half alone (vf). */
       util_dynarray_foreach(&cmd->sync_pass_records,
                             struct hk_sync_pass_record, rec) {
          if (!rec->first || !rec->last)
             continue;
          hk_sync_value v[HK_SYNC_NUM_SQ] = {HK_SYNC_NONE, HK_SYNC_NONE};
+         hk_sync_value vf[HK_SYNC_NUM_SQ] = {HK_SYNC_NONE, HK_SYNC_NONE};
+#define SUBMITTED_CONFLICT(e)                                                  \
+   do {                                                                        \
+      if (footprints_share_tile(&(e)->fp, &rec->fp)) {                          \
+         hk_sync_value *slot =                                                 \
+            load_hazard_frag(&queue->sync, (e)->sq, &(e)->fp, &rec->fp)         \
+               ? &vf[(e)->sq]                                                  \
+               : &v[(e)->sq];                                                  \
+         *slot = value_max(*slot, (e)->index);                                 \
+      }                                                                        \
+   } while (0)
          if (indexed) {
             for (uint32_t j = submitted_head[tile_bucket(&rec->fp)];
                  j != TILE_INDEX_NONE;) {
                const struct submit_footprint *e = util_dynarray_element(
                   &submitted, struct submit_footprint, j);
-               if (e->index > v[e->sq] &&
-                   footprints_share_tile(&e->fp, &rec->fp))
-                  v[e->sq] = e->index;
+               SUBMITTED_CONFLICT(e);
                j = e->next_by_image;
             }
          } else {
-            util_dynarray_foreach(&submitted, struct submit_footprint, e) {
-               if (e->index > v[e->sq] && footprints_share_tile(&e->fp, &rec->fp))
-                  v[e->sq] = e->index;
-            }
+            util_dynarray_foreach(&submitted, struct submit_footprint, e)
+               SUBMITTED_CONFLICT(e);
          }
-         const uint8_t recent = recent_conflict(
-            &queue->sync, &rec->fp, completed, indexed ? &recent_index : NULL);
+#undef SUBMITTED_CONFLICT
+         uint8_t recent_frag;
+         const uint8_t recent =
+            recent_conflict(&queue->sync, &rec->fp, completed,
+                            indexed ? &recent_index : NULL, &recent_frag);
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             struct hk_sync_stream *s = &rec->first->sync;
-            if (v[sq] == HK_SYNC_NONE && (recent & BITFIELD_BIT(sq))) {
-               if (queue->sync.exact_prior) {
-                  /* Everything before this submission, by its ordinal: a
-                   * zero barrier would name everything before the ioctl
-                   * that carries the render, which for a later ioctl of a
-                   * split submission is more than the whole render's
-                   * prefix may name. */
-                  const uint64_t start = queue->sync.submitted[sq];
+            const bool earlier = recent & BITFIELD_BIT(sq);
+            const bool earlier_ta =
+               earlier && !(recent_frag & BITFIELD_BIT(sq));
+            /* A prefix in this submission also covers every earlier one. */
+            hk_sync_value whole = value_max(v[sq], vf[sq]);
+            hk_sync_value ta = v[sq];
+            if (queue->sync.exact_prior) {
+               /* Everything before this submission, by its ordinal: a zero
+                * barrier would name everything before the ioctl that
+                * carries the render, which for a later ioctl of a split
+                * submission is more than the whole render's prefix may
+                * name. */
+               const uint64_t start = queue->sync.submitted[sq];
+               if (whole == HK_SYNC_NONE && earlier)
                   s->prior[sq] = MAX2(s->prior[sq], start);
+               if (ta == HK_SYNC_NONE && earlier_ta)
                   s->prior_ta[sq] = MAX2(s->prior_ta[sq], start);
-                  continue;
-               }
-               v[sq] = 0;
+            } else {
+               if (whole == HK_SYNC_NONE && earlier)
+                  whole = 0;
+               if (ta == HK_SYNC_NONE && earlier_ta)
+                  ta = 0;
             }
-            if (v[sq] != HK_SYNC_NONE) {
+            if (whole != HK_SYNC_NONE)
                barrier_at_least(queue, sq, &s->barrier[sq], &s->prior[sq],
-                                v[sq]);
+                                whole);
+            if (ta != HK_SYNC_NONE)
                barrier_at_least(queue, sq, &s->barrier_ta[sq],
-                                &s->prior_ta[sq], v[sq]);
-            }
+                                &s->prior_ta[sq], ta);
          }
       }
       util_dynarray_foreach(&cmd->sync_pass_records,
@@ -2843,6 +3869,35 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
                ss.last[k][sq] = value_max(ss.last[k][sq], last->sync.index);
          }
       }
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->sync.heap_slot > 0) {
+            const unsigned hs = cs->sync.heap_slot - 1;
+            const unsigned sq = hk_sync_sq(cs);
+            ss.last_heap_slot[hs][sq] =
+               value_max(ss.last_heap_slot[hs][sq], cs->sync.index);
+         }
+      }
+      if (unlikely(alias_mem_stale)) {
+         const unsigned mem_k = util_logbase2(HK_SYNC_GFX_MEM);
+         list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+            if (cs->sync.alias_image_render) {
+               const unsigned sq = hk_sync_sq(cs);
+               ss.last[mem_k][sq] = value_max(ss.last[mem_k][sq], cs->sync.index);
+            }
+         }
+      }
+
+      if (queue->sync.exact_prior) {
+         const uint64_t vdm_base = queue->sync.submitted[HK_SYNC_VDM];
+         list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+            if (cs->type != HK_CS_VDM)
+               continue;
+            const uint64_t bloom =
+               (cs->sync.kind & HK_SYNC_GFX_MEM) ? UINT64_MAX
+                                                 : cs->sync.att_bloom;
+            vdm_att_ring_add(&queue->sync, vdm_base + cs->sync.index, bloom);
+         }
+      }
 
       list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
          if (chain) {
@@ -2869,6 +3924,21 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
 
             if (covers && covered[sq] == 0)
                covered[sq] = cs->sync.index;
+         }
+
+         /* Prune exact historical priors already retired on the queue timeline
+          * before computing ta_split so stale ordinals (e.g. an old GFX_MEM
+          * render) do not block fragment-only barriers or direct submission. */
+         if (queue->sync.exact_prior) {
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               const uint64_t ret = queue->sync.retired_ord[sq];
+               if (ret) {
+                  if (cs->sync.prior[sq] <= ret)
+                     cs->sync.prior[sq] = 0;
+                  if (cs->sync.prior_ta[sq] <= ret)
+                     cs->sync.prior_ta[sq] = 0;
+               }
+            }
          }
 
          /* A render's vertex half may wait for less than its fragment half
@@ -2943,10 +4013,25 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
                   queue->sync.submitted[sq] + ss.last[k][sq];
          }
       }
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            if (ss.last_heap_slot[hs][sq] > 0)
+               queue->sync.last_heap_slot[hs][sq] =
+                  queue->sync.submitted[sq] + ss.last_heap_slot[hs][sq];
+         }
+      }
       if (tail_raised_out)
          *tail_raised_out = tail_raised;
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
          queue->sync.submitted[sq] += ss.count[sq];
+      if (ss.count[HK_SYNC_VDM] || ss.count[HK_SYNC_CDM])
+         sync_record_retired(&queue->sync, queue->drm.timeline_value);
+   }
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         if (ss.last_heap_slot[hs][sq] > 0)
+            queue->sync.heap_slot_ever[sq] |= BITFIELD_BIT(hs);
+      }
    }
 
    /* This queue has now run these kinds. */
@@ -2968,4 +4053,52 @@ hk_sync_resolve_submit(struct hk_queue *queue,
 {
    return hk_sync_resolve_submit_ex(queue, cmdbufs, count, first_cdm_is_flush,
                                     chain_first, completed, out, NULL);
+}
+
+/* VK_KHR_device_address_commands: a VkMemoryRangeBarrierKHR is a buffer
+ * barrier without a buffer. The barrier code never reads
+ * VkBufferMemoryBarrier2::buffer, offset or size (an address range of one
+ * buffer is no narrower than the whole buffer to it), so a range becomes a
+ * whole-buffer barrier with the same scopes and queue families. Returns NULL
+ * when the dependency has no range barriers; else the lowered dependency in
+ * *out, whose buffer barriers the caller frees. */
+VkBufferMemoryBarrier2 *
+hk_lower_range_barriers(const VkDependencyInfo *in, VkDependencyInfo *out)
+{
+   const VkMemoryRangeBarriersInfoKHR *ranges =
+      vk_find_struct_const(in->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+   if (!ranges)
+      return NULL;
+
+   const uint32_t count =
+      in->bufferMemoryBarrierCount + ranges->memoryRangeBarrierCount;
+   VkBufferMemoryBarrier2 *b = malloc(MAX2(count, 1) * sizeof(*b));
+   if (!b)
+      return NULL;
+
+   if (in->bufferMemoryBarrierCount)
+      memcpy(b, in->pBufferMemoryBarriers,
+             in->bufferMemoryBarrierCount * sizeof(*b));
+   for (uint32_t i = 0; i < ranges->memoryRangeBarrierCount; ++i) {
+      const VkMemoryRangeBarrierKHR *r = &ranges->pMemoryRangeBarriers[i];
+      b[in->bufferMemoryBarrierCount + i] = (VkBufferMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = r->srcStageMask,
+         .srcAccessMask = r->srcAccessMask,
+         .dstStageMask = r->dstStageMask,
+         .dstAccessMask = r->dstAccessMask,
+         .srcQueueFamilyIndex = r->srcQueueFamilyIndex,
+         .dstQueueFamilyIndex = r->dstQueueFamilyIndex,
+         .buffer = VK_NULL_HANDLE,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+   }
+
+   *out = *in;
+   /* The driver honours no other structure in this chain. */
+   out->pNext = NULL;
+   out->bufferMemoryBarrierCount = count;
+   out->pBufferMemoryBarriers = b;
+   return b;
 }

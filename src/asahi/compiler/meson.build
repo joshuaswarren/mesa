@@ -13,6 +13,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_address.c',
   'agx_nir_lower_denorm_preserve.c',
   'agx_nir_lower_fma_rte.c',
+  'agx_nir_lower_bitfield_u2f.c',
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
@@ -427,6 +428,25 @@ if with_tests
   )
 
   test(
+    'agx3c_fsel_uniform',
+    executable(
+      'agx3c_fsel_uniform_test',
+      files(
+        'agx3_alu_core.c',
+        'agx3_falu_mod_core.c',
+        'agx3_binder.c',
+        'agx3_pack.c',
+        'test/test-agx3c-fsel-uniform.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG'],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_g17p_producers',
     executable(
       'agx3_g17p_producers_test',
@@ -782,6 +802,7 @@ if with_tests
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
          'test/test-byte-swap.cpp',
+         'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
@@ -796,6 +817,7 @@ if with_tests
          'test/test-lower-divmod64.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
+         'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
          'test/test-opt-licm.cpp',
@@ -804,6 +826,7 @@ if with_tests
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
          'test/test-rt-register-pressure.cpp',
+         'test/test-sampled-compute-register-cap.cpp',
          'test/test-uniform-remat.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
@@ -814,9 +837,11 @@ if with_tests
          'test/test-preamble-speculative-buffer.cpp',
          'test/test-preamble-modifiers.cpp',
          'test/test-preamble-texture-policy.cpp',
+        'test/test-preamble-bases.cpp',
          'test/test-cprog-cleanup.cpp',
          'test/test-m5-packed-lod.cpp',
          'test/test-preamble-half-exports.cpp',
+         'test/test-preamble-half-loop-operands.cpp',
          'test/test-demote-early-kill.cpp',
          'test/test-preamble-half-word-exports.cpp',
          'test/test-preamble-hoist.cpp',
@@ -864,6 +889,7 @@ if with_tests
          'test/test-fold-narrowed-half.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
+         'test/test-select-shifted-half.cpp',
          'test/test-m5-copy-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
@@ -876,6 +902,8 @@ if with_tests
          'test/test-shared-phase-cse.cpp',
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
+         'test/test-hoist-loads.cpp',
+      'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
          # in libasahi_lib, which this test does not link.
          '../lib/agx_chip.c',
