@@ -199,6 +199,15 @@ struct hk_stamp_copy {
 /* Copies one recording waits with before it records them in one launch. */
 #define HK_SYNC_STAMP_COPIES 64
 
+/* Back-to-back stamps that get timestamp-only carriers of their own where
+ * stamps are host-published, before the rest of the run copies the stamp of
+ * the last carrier. Each carrier is one more command for the queue (and the
+ * kernel's per-submission command limit); each launch of a batch of copies
+ * (HK_SYNC_STAMP_COPIES) may instead wait for its source stamp to be
+ * published, so a long run costs one potential hold per copy batch. A small
+ * bound that keeps a run's carriers well inside one submission. */
+#define HK_SYNC_STAMP_CARRIER_RUN 8
+
 /*
  * Tile hazards. A render pass instance's load, store and resolve operations
  * only affect pixels inside its render area (Vulkan 1.4, "Render Pass Load
@@ -425,6 +434,7 @@ struct hk_sync_state {
    bool resume_pending;
    bool heap_pass;
    struct hk_cs *pass_vdm;
+   struct hk_cs *in_pass_marker_cs;
 
    /* The open general compute stream must be re-validated against the
     * requirements before it receives more work. */
@@ -739,6 +749,14 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *post_gfx, uint8_t scope);
+void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                uint8_t src_kinds);
+struct hk_cs *hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd,
+                                    uint8_t src_kinds);
+void hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
+                            struct hk_cs *src);
 
 /* Every later stream of the given kinds waits on cs. */
 void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,

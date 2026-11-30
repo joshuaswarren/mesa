@@ -23,10 +23,19 @@
 #include "hk_build_interface.h"
 
 layout(local_size_x = 8) in;
+#ifdef HK_M5_LEAF_BATCHED
+/* The restored jobs of every update of a build call (hk_m5_leaf_batch_args). */
+layout(push_constant) uniform CONSTS
+{
+   hk_m5_leaf_batch_args batch;
+};
+hk_agx3_leaf_args args;
+#else
 layout(push_constant) uniform CONSTS
 {
    hk_agx3_leaf_args args;
 };
+#endif
 
 shared vec3 vertices[24];
 shared vec3 lower[8], upper[8];
@@ -209,7 +218,25 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
 void
 main()
 {
+#ifdef HK_M5_LEAF_BATCHED
+   /* The last update whose first job is at or before this workgroup. */
+   uint w = gl_WorkGroupID.x, lo = 0, hi = batch.count;
+   while (hi - lo > 1) {
+      uint mid = (lo + hi) / 2;
+      if (DEREF(INDEX(uint32_t, batch.bases, mid)) <= w)
+         lo = mid;
+      else
+         hi = mid;
+   }
+   uint first = DEREF(INDEX(uint32_t, batch.bases, lo));
+   hk_m5_leaf_task task = DEREF(INDEX(hk_m5_leaf_task, batch.tasks, lo));
+   args.jobs = REF(hk_agx3_leaf_job)(task.jobs);
+   args.status = task.status;
+   args.job_count = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
+   uint id = w - first, lane = gl_LocalInvocationID.x;
+#else
    uint id = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+#endif
    if (id >= args.job_count)
       return;
    hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.jobs, id));
