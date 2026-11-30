@@ -2053,6 +2053,19 @@ cdm_stamp_queue_ordered(const struct hk_device *dev)
           (dev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
 }
 
+/* Whether the kernel writes command timestamps on the host when it retires
+ * the command, which is what DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS exists for. A
+ * compute command that reads such a stamp before its writer has retired gets
+ * no DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS (hk_query_stamps_conflict()), and the
+ * kernel holds it, and every later command of the queue, until the writer is
+ * retired and its stamps are published: the compute queue drains to the
+ * host. */
+static inline bool
+stamps_host_published(const struct hk_device *dev)
+{
+   return dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+}
+
 /* An end stamp is written when a command completes, so ordering it after
  * earlier work orders that command's completion: for a render, its fragment
  * half alone. */
@@ -2128,6 +2141,18 @@ last_stream(struct hk_cmd_buffer *cmd)
    if (list_is_empty(&cmd->control_streams))
       return NULL;
    return list_last_entry(&cmd->control_streams, struct hk_cs, node);
+}
+
+/* Whether tail is the stream of the open pass-merge candidate, still the
+ * latest stream with no dependency recorded since the instance ended: a
+ * stamp attached to it keeps the candidacy (hk_m5_pass_merge_begin()), a
+ * later stream ends it. */
+static bool
+pass_merge_tail(struct hk_cmd_buffer *cmd, const struct hk_cs *tail)
+{
+   return unlikely(cmd->pass_merge.valid) && tail &&
+          cmd->pass_merge.cs == tail && last_stream(cmd) == tail &&
+          cmd->sync.next_seq == cmd->pass_merge.next_seq;
 }
 
 /* A compute stream that carries timestamps alone, or copies them: it waits
@@ -2207,6 +2232,27 @@ static bool
 stamp_only(const struct hk_cs *cs)
 {
    return !(cs->sync.kind & HK_SYNC_ALL);
+}
+
+/* Whether tail ends HK_SYNC_STAMP_CARRIER_RUN timestamp streams in a row:
+ * streams created for timestamps alone (timestamp_only_stream()), each
+ * carrying one. Where a carrier needs an executable store
+ * (stamp_carrier_launch()), the store's launch adds its own kinds, so
+ * stamp_only() does not tell a carrier there. */
+static bool
+stamp_carrier_run_full(struct hk_cmd_buffer *cmd, struct hk_cs *tail)
+{
+   unsigned n = 0;
+   for (struct hk_cs *cs = tail;
+        cs && cs->type == HK_CS_CDM && (cs->sync.kind & HK_SYNC_STAMP) &&
+        cs->timestamp.end.handle;
+        cs = cs->node.prev == &cmd->control_streams
+                ? NULL
+                : list_entry(cs->node.prev, struct hk_cs, node)) {
+      if (++n >= HK_SYNC_STAMP_CARRIER_RUN)
+         return true;
+   }
+   return false;
 }
 
 /* Record the pending copies in cs, a timestamp-only compute stream that
@@ -2572,9 +2618,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       if (tail == cmd->current_cs.cs) {
          stamp_carrier_launch(cmd);
          hk_cmd_buffer_end_compute(cmd);
-      } else if (unlikely(cmd->pass_merge.valid) &&
-                 cmd->pass_merge.cs == tail && last_stream(cmd) == tail &&
-                 cmd->sync.next_seq == cmd->pass_merge.next_seq) {
+      } else if (pass_merge_tail(cmd, tail)) {
          /* Attaching an end timestamp to the open pass-merge candidate
           * preserves candidacy: a merged render latches it when the merged
           * pass finishes, still after every prior command. */
@@ -2585,18 +2629,29 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
 
    /* Nothing was recorded since tail took its end stamp and nothing this
     * stamp waits for is missing from it: copy that stamp instead of
-    * recording a command for this one alone. */
+    * recording a command for this one alone. Not where the kernel publishes
+    * tail's stamp on the host: the launch copying it would wait for tail to
+    * retire with the compute queue drained, where an empty carrier of its
+    * own costs one short command and no wait. Two exceptions keep the copy:
+    * after the open pass-merge candidate, as a carrier is a later stream,
+    * which ends the candidacy, so the next compatible render pass instance
+    * would start a stream of its own (the launch follows the merged render
+    * and waits for it on the compute queue only); and in a long run of
+    * stamps, past HK_SYNC_STAMP_CARRIER_RUN carriers, so the run costs one
+    * potential hold per copy batch instead of a command per stamp. */
+   const bool merge_tail = pass_merge_tail(cmd, tail);
    if (tail && st->stamp_copy_count < HK_SYNC_STAMP_COPIES &&
-       !tail->timestamp.end.event && stamp_covered(cmd, tail, dep)) {
+       !tail->timestamp.end.event &&
+       (!stamps_host_published(hk_cmd_buffer_device(cmd)) || merge_tail ||
+        stamp_carrier_run_full(cmd, tail)) &&
+       stamp_covered(cmd, tail, dep)) {
       const unsigned sq = hk_sync_sq(tail);
       st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
          .dst = req,
          .src = tail->timestamp.end,
       };
       st->stamp_copy_after[sq] = hk_sync_later(st->stamp_copy_after[sq], tail);
-      if (unlikely(cmd->pass_merge.valid) && cmd->pass_merge.cs == tail &&
-          last_stream(cmd) == tail &&
-          cmd->sync.next_seq == cmd->pass_merge.next_seq)
+      if (merge_tail)
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       return;
    }
