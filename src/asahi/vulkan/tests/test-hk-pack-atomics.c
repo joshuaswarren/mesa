@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hk_compute_kick.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -36,6 +37,12 @@ init_queue(struct hk_device *dev, struct hk_queue *queue, uint32_t family,
 int
 main(void)
 {
+   unsigned pending = 0;
+   CHECK(hk_compute_kick_take_due(&pending, 1, true) == 0);
+   CHECK(hk_compute_kick_take_due(&pending, 2, true) == 0);
+   CHECK(hk_compute_kick_take_due(&pending, 0, false) == 3);
+   CHECK(hk_compute_kick_take_due(&pending, 0, false) == 0);
+
    unsetenv("HK_PACK_ATOMICS");
    unsetenv("ASAHI_M5_PACK_ATOMICS");
 

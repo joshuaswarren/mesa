@@ -8,6 +8,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Remember each due class until already accepted packed atomics retire. */
+static inline unsigned
+hk_compute_kick_take_due(unsigned *pending, unsigned due, bool packed_active)
+{
+   *pending |= due;
+   if (packed_active)
+      return 0;
+
+   unsigned ready = *pending;
+   *pending = 0;
+   return ready;
+}
+
 struct hk_device;
 struct hk_queue;
 

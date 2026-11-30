@@ -257,6 +257,7 @@ hk_compute_kick_thread(void *data)
    struct hk_compute_kick *k = data;
    const int fd = k->dev->dev.fd;
 
+   unsigned pending_kicks = 0;
    u_thread_setname("hk-compute-kick");
 
    mtx_lock(&k->lock);
@@ -326,28 +327,24 @@ hk_compute_kick_thread(void *data)
       }
 
       if (!count) {
+         pending_kicks = 0;
          k->idle = true;
          u_cnd_monotonic_wait(&k->wake, &k->lock);
          k->idle = false;
          continue;
       }
 
-      /* Never activate or submit a concurrent kick queue while a bounded
-       * packed global-atomic submission is being built or executing on this
-       * device: wait for it to retire first. Once no packed atomic work is in
-       * flight and a kick is due, publish compute_kick_queues under k->lock
-       * before unlocking so no new submission packs atomics beside the kick. */
-      if (packed_atomics_active) {
-         due = 0;
-      } else if (due) {
-         u_foreach_bit(class, due) {
-            if (!k->class[class].counted && k->class[class].queue &&
-                !k->class[class].failed) {
-               k->class[class].counted = true;
-               p_atomic_inc(&k->dev->compute_kick_queues);
-            }
+      /* Close admission under the same lock as pack_atomics_begin. Existing
+       * packets can retire, but a later submission cannot extend their point.
+       */
+      u_foreach_bit(class, due) {
+         if (!k->class[class].counted && k->class[class].queue &&
+             !k->class[class].failed) {
+            k->class[class].counted = true;
+            p_atomic_inc(&k->dev->compute_kick_queues);
          }
       }
+      due = hk_compute_kick_take_due(&pending_kicks, due, packed_atomics_active);
 
       mtx_unlock(&k->lock);
 
