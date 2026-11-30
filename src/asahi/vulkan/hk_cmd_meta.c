@@ -3072,7 +3072,7 @@ hk_g17p_block_upload_supported(struct hk_device *dev,
                                const struct hk_image *image,
                                const VkCopyBufferToImageInfo2 *info)
 {
-   if (!hk_g17p_block_mip_supported(dev) || info->regionCount == 0 ||
+   if (!hk_g17p_block_mip_supported(dev->dev.chip) || info->regionCount == 0 ||
        image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        (image->vk.format != VK_FORMAT_R8G8B8A8_UNORM &&
