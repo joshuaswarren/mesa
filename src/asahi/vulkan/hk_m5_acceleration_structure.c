@@ -805,7 +805,17 @@ hk_update_scratch_size(VkDevice device,
    struct hk_agx3_as_layout layout;
    if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout))
       return 0;
-   return (VkDeviceSize)state->scratch.size + (uint64_t)layout.node_bound * 16;
+   /* The refit's records start at the end of the update's own scratch
+    * layout, which reserves LBVH node space. A size query may describe a
+    * PLOC build instead (a top-level structure), whose layout can reserve
+    * less, so cover the LBVH node space as well. */
+   const bool lbvh_layout =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH ||
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
+   const uint64_t lbvh_nodes = lbvh_layout ? 0 :
+      (uint64_t)sizeof(struct lbvh_node_info) * state->internal_node_count;
+   return (VkDeviceSize)state->scratch.size + lbvh_nodes +
+          (uint64_t)layout.node_bound * 16;
 }
 
 static void
@@ -1088,6 +1098,11 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 2,
       .propagate_cull_flags = false,
+      /* The native builder refits updates in place (hk_update_as). Without
+       * this, the common code reports the build scratch size for updates,
+       * and the refit's parent records land past the application's
+       * update scratch. */
+      .has_update = dev->m5_native_as,
    };
 
    dev->vk.as_build_ops = dev->m5_native_as ? &hk_native_batched_leaf_build_ops
