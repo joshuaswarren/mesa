@@ -57,6 +57,9 @@ struct hk_oq_end {
 /* Record the queue timeline point that the submission of cmd signals. */
 void hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                           uint64_t point);
+/* Forget it again when the kernel refused that submission. */
+void hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
+                            uint64_t point);
 
 void hk_query_stamps_init(struct hk_device *dev);
 void hk_query_stamps_finish(struct hk_device *dev);

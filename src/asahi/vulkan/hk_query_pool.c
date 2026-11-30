@@ -1320,6 +1320,19 @@ hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
    }
 }
 
+/* The submission at point was refused before the kernel took it: its
+ * occlusion queries are pending in no submission again. */
+void
+hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
+                       uint64_t point)
+{
+   util_dynarray_foreach(&cmd->oq_ends, struct hk_oq_end, e) {
+      struct hk_oq_submit *s = &e->pool->oq_submit[e->query];
+      if (p_atomic_read(&s->queue) == queue && p_atomic_read(&s->point) == point)
+         p_atomic_set(&s->point, 0);
+   }
+}
+
 struct hk_pending_query_stamp {
    uint32_t handle;
    uint64_t offset_B;

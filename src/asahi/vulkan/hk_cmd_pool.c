@@ -994,6 +994,15 @@ hk_cmd_pending_signal(struct hk_cmd_pending *p)
    return p->signals[p->attempted++];
 }
 
+/* The kernel refused the submission's first ioctl and took none of it
+ * (hk_drm_submit_refusal()): its signal syncobj and memory were never used. */
+void
+hk_cmd_pending_untried(struct hk_cmd_pending *p)
+{
+   if (p)
+      p->attempted = 0;
+}
+
 /* Called by the queue's serialized submission, after its last ioctl. */
 void
 hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,

@@ -221,6 +221,7 @@ VkResult hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
                               bool already_reaped,
                               struct hk_cmd_pending **out);
 uint32_t hk_cmd_pending_signal(struct hk_cmd_pending *pending);
+void hk_cmd_pending_untried(struct hk_cmd_pending *pending);
 void hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *pending,
                         struct hk_queue *queue, VkResult result);
 void hk_cmd_pending_retain_lost(struct hk_device *dev,
