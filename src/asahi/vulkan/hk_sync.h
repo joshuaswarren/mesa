@@ -199,6 +199,15 @@ struct hk_stamp_copy {
 /* Copies one recording waits with before it records them in one launch. */
 #define HK_SYNC_STAMP_COPIES 64
 
+/* Back-to-back stamps that get timestamp-only carriers of their own where
+ * stamps are host-published, before the rest of the run copies the stamp of
+ * the last carrier. Each carrier is one more command for the queue (and the
+ * kernel's per-submission command limit); each launch of a batch of copies
+ * (HK_SYNC_STAMP_COPIES) may instead wait for its source stamp to be
+ * published, so a long run costs one potential hold per copy batch. A small
+ * bound that keeps a run's carriers well inside one submission. */
+#define HK_SYNC_STAMP_CARRIER_RUN 8
+
 /*
  * Tile hazards. A render pass instance's load, store and resolve operations
  * only affect pixels inside its render area (Vulkan 1.4, "Render Pass Load

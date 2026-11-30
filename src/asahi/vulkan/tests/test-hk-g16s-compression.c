@@ -120,8 +120,10 @@ check_shape(VkFormat format, bool is_zs)
    /* Chip and plane. */
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(g16s_eligible((enum agx_chip)chip, 0, &base) ==
-            agx_chip_has_cap((enum agx_chip)chip,
-                             AGX_CAP_HAL200_LOSSLESS_COMPRESSION));
+            (agx_chip_has_cap((enum agx_chip)chip,
+                              AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
+             agx_chip_has_cap((enum agx_chip)chip,
+                              AGX_CAP_HAL200_COLOR_2D_COMPRESSION)));
    /* Plane 1 is the stencil plane of D32_SFLOAT_S8_UINT alone. */
    CHECK(g16s_eligible(AGX_CHIP_G17P, 1, &base) ==
          (format == VK_FORMAT_D32_SFLOAT_S8_UINT));

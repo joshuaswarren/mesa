@@ -196,6 +196,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_dedicated_allocation = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
+      .KHR_device_address_commands = true,
       .KHR_device_group = true,
       .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
@@ -295,6 +296,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
+      .EXT_depth_clamp_control = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
        * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C); other HAL300
        * encodings such as AGX3D (G18G) stay off until qualified. */
@@ -330,6 +332,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_image_view_min_lod = instance->drirc.misc.image_view_min_lod,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
+      .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
@@ -643,6 +646,9 @@ hk_get_device_features(
       /* Vulkan 1.4 */
       .pushDescriptor = true,
 
+      /* VK_KHR_device_address_commands */
+      .deviceAddressCommands = true,
+
       /* VK_KHR_dynamic_rendering_local_read */
       .dynamicRenderingLocalRead = true,
 
@@ -794,6 +800,9 @@ hk_get_device_features(
       .floatRepresentation = false,
       .depthBiasExact = true,
 
+      /* VK_EXT_depth_clamp_control */
+      .depthClampControl = true,
+
       /* VK_EXT_depth_clip_control */
       .depthClipControl = supported_extensions->EXT_depth_clip_control,
 
@@ -876,6 +885,9 @@ hk_get_device_features(
 
       /* VK_EXT_image_view_min_lod */
       .minLod = instance->drirc.misc.image_view_min_lod,
+
+      /* VK_EXT_legacy_vertex_attributes */
+      .legacyVertexAttributes = true,
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
@@ -1673,6 +1685,10 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_EXT_host_image_copy */
 
+      /* VK_EXT_legacy_vertex_attributes: an unaligned attribute is fetched a
+       * byte at a time (agx_nir_lower_vbo()). */
+      .nativeUnalignedPerformance = false,
+
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = 8,
 
@@ -2295,11 +2311,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* The native M5 builder is available by default. Traversal is not
-    * implemented for this format, so ray queries and ray pipelines stay off. */
-   if (agx_chip_g17_m5(pdev->dev.chip)) {
+   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
+    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
+    * global loads in every stage, with no kernel feature. Ray pipelines stay
+    * off. */
+   if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
+      supported_extensions.KHR_ray_query = true;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */

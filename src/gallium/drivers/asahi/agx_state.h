@@ -7,6 +7,7 @@
 #pragma once
 
 #include <xf86drm.h>
+#include "util/u_memory.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/genxml/agx_pack.h"
@@ -625,6 +626,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint32_t syncobj;
+   /* A GL fence that took the private output of this exact submission. */
+   struct pipe_fence_handle *exported_fence;
    /* Failed waits retain these fences and all batch resources until exit. */
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
@@ -1161,6 +1164,8 @@ struct agx_context {
 
    /* Incremented by every memory barrier. */
    uint64_t memory_barrier_epoch;
+   /* Epoch of the last barrier ordering all earlier shader memory accesses. */
+   uint64_t shader_barrier_epoch;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
@@ -1322,6 +1327,8 @@ struct agx_context {
    /* Private output of the last successful submit, owned until a GL fence
     * takes it or another submission replaces it. */
    uint32_t last_submit_fence;
+   struct agx_batch *last_submit_batch;
+   bool last_submit_complete;
    int in_sync_fd;
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
@@ -1594,6 +1601,13 @@ struct agx_screen {
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
    struct agx_bo *rodata;
+
+   /* Empty handles occupy the front and returned handles the back. */
+   struct {
+      simple_mtx_t lock;
+      uint32_t handles[MESA_CACHE_LINE_SIZE / sizeof(uint32_t)];
+      unsigned ready, returned;
+   } submit_syncobjs;
 
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
