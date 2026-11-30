@@ -46,6 +46,7 @@ static const unsigned all_caps =
    (0 CAPS(CAP_BIT)) | AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |
    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS | AGX_CAP_CDM_WAR_WEAK_BARRIER |
    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_MOD3_REG_BANK_RA |
+   AGX_CAP_HAL200_COLOR_2D_COMPRESSION |
    AGX_CAP_GEN10_2D_COMPRESSION | AGX_CAP_SPARSE_BINDING |
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_HAL200_LOSSLESS_COMPRESSION | AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION |
@@ -344,16 +345,16 @@ test_preamble_bases_low(void)
    }
 }
 
-/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P row only, and
- * requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never AGX2 or
- * AGX3D). */
+/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P and G16G
+ * rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never
+ * AGX2 or AGX3D). */
 static void
 test_compute_coherent_store(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool has = agx_chip_has_cap(c, AGX_CAP_COMPUTE_COHERENT_STORE);
-      const bool expected = c == AGX_CHIP_G17P;
+      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G;
       CHECK_CHIP(has == expected, c);
       if (has) {
          const enum agx_isa_encoding enc = agx_chip_isa_encoding(c);
@@ -364,16 +365,16 @@ test_compute_coherent_store(void)
    }
 }
 
-/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C where queued >= 32 MiB
- * PBE buffer copies have been hardware-qualified; G17P serializes queued PBE
- * copies, and other M5 SKUs stay off until measured on hardware. */
+/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled only on G17C and G17G, where queued
+ * >= 32 MiB PBE buffer copies have been hardware-qualified; G17P serializes
+ * queued PBE copies, and the other M5 SKUs stay off until measured on hardware. */
 static void
 test_pbe_queued_buffer_copy(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17C || c == AGX_CHIP_G17G),
                  c);
    }
 }

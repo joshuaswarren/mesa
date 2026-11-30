@@ -27,6 +27,7 @@ working as before.
    :maxdepth: 1
 
    asahi-barriers
+   asahi-capability-gates
 
 Wrap (macOS only)
 -----------------

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <xf86drm.h>
+#include "util/u_memory.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/genxml/agx_pack.h"
@@ -625,6 +626,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint32_t syncobj;
+   /* A GL fence that took the private output of this exact submission. */
+   struct pipe_fence_handle *exported_fence;
    /* Failed waits retain these fences and all batch resources until exit. */
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
@@ -1161,6 +1164,8 @@ struct agx_context {
 
    /* Incremented by every memory barrier. */
    uint64_t memory_barrier_epoch;
+   /* Epoch of the last barrier ordering all earlier shader memory accesses. */
+   uint64_t shader_barrier_epoch;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
@@ -1322,6 +1327,8 @@ struct agx_context {
    /* Private output of the last successful submit, owned until a GL fence
     * takes it or another submission replaces it. */
    uint32_t last_submit_fence;
+   struct agx_batch *last_submit_batch;
+   bool last_submit_complete;
    int in_sync_fd;
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
@@ -1533,6 +1540,18 @@ struct agx_query {
    struct agx_ptr ptr;
 };
 
+enum agx_native_sampler_entry {
+   /* The sampler itself; with a custom border colour it clamps to one. */
+   AGX_NATIVE_SAMPLER_API,
+   /* Custom border colour: the companion that clamps to zero, and where the
+    * chip takes it, the probe without a comparison. */
+   AGX_NATIVE_SAMPLER_CLAMP,
+   AGX_NATIVE_SAMPLER_PROBE,
+   /* The entry a LOD query reads: the sampler with its LOD bias. */
+   AGX_NATIVE_SAMPLER_QUERY_LOD,
+   AGX_NATIVE_SAMPLER_ENTRIES,
+};
+
 struct agx_sampler_state {
    struct pipe_sampler_state base;
 
@@ -1554,6 +1573,12 @@ struct agx_sampler_state {
 
    /* LOD bias packed as fp16, the form we'll pass to the shader */
    uint16_t lod_bias_as_fp16;
+
+   /* The entries a native per-stage sampler table can hold for this sampler
+    * (agx_upload_samplers()), packed once here. native_packed has a bit for
+    * each entry the chip's sampler layout could express. */
+   struct agx_gallium_sampler_descriptor native[AGX_NATIVE_SAMPLER_ENTRIES];
+   uint8_t native_packed;
 };
 
 struct agx_sampler_view {
@@ -1576,6 +1601,13 @@ struct agx_screen {
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
    struct agx_bo *rodata;
+
+   /* Empty handles occupy the front and returned handles the back. */
+   struct {
+      simple_mtx_t lock;
+      uint32_t handles[MESA_CACHE_LINE_SIZE / sizeof(uint32_t)];
+      unsigned ready, returned;
+   } submit_syncobjs;
 
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
