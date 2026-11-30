@@ -348,8 +348,6 @@ struct hk_device {
       uint64_t heap;
    } rodata;
 
-   uint32_t heap_next_slot;
-
    struct hk_internal_shaders prolog_epilog;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
@@ -441,11 +439,20 @@ struct hk_device {
    struct vk_device_dispatch_table cmd_dispatch;
 
    /* Heaps used for GPU-side memory allocation for geometry/tessellation and
-    * software index robustness. Each ring slot lazily allocates a full 128 MiB
-    * buffer on first use so per-pass capacity is never reduced while distinct
-    * slots execute without global serialization.
+    * software index robustness. Each ring slot is a full 128 MiB buffer, so
+    * per-pass capacity is never reduced while distinct slots execute without
+    * global serialization. Slots are leased to command buffers
+    * (hk_cmd_lease_heap_slot()); slots other than 0 exist only while leased
+    * or recently so. heap_lock guards the fields below.
     */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
+   /* Live command buffers holding each slot. */
+   uint16_t heap_leases[HK_HEAP_SLOTS];
+   /* When each slot's last lease ended. */
+   int64_t heap_idle_ns[HK_HEAP_SLOTS];
+   /* Allocated slots other than 0 that no command buffer holds; read without
+    * the lock to skip trimming on command buffer reset. */
+   uint32_t heap_idle_extra;
    simple_mtx_t heap_lock;
 
    struct {
@@ -670,6 +677,11 @@ void hk_device_finish_meta(struct hk_device *dev);
 /* Force the geometry/tessellation heap to exist now rather than inside the
  * first draw that needs it.  Idempotent and safe to call from any thread. */
 VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
+
+struct hk_cmd_buffer;
+/* Return the geometry heap ring slots a command buffer leases. Called when it
+ * is reset or freed, so no submission of it is pending. */
+void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
                              const struct hk_native_sampler_descriptor *desc,
