@@ -333,13 +333,13 @@ test_cdm_defer_flush(void)
    }
 }
 
-/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G14X row only. */
+/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G13X and G14X rows. */
 static void
 test_preamble_bases_low(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G14X;
+      const bool expected = c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PREAMBLE_BASES_LOW) == expected,
                  c);
    }
@@ -403,8 +403,8 @@ main(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected_smart_waits =
-         c == AGX_CHIP_G13G || c == AGX_CHIP_G14X;
-      const bool expected_hoist = c == AGX_CHIP_G14X;
+         c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
+      const bool expected_hoist = c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
       CHECK_CHIP(
          agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) ==
             expected_smart_waits,
