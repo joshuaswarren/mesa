@@ -59,6 +59,12 @@ Features opened to more generations
        (acceleration structures only with ``BOUNDED_AS_BUILD``). Same GEN1
        runtime as G17P.
      - mesa#1327 (the ray-tracing commit from #577)
+   * - CDM overlap split and coherent compute stores on G16G (M4)
+     - Capability rows (``AGX_CAP_CDM_OVERLAP_SPLIT``,
+       ``AGX_CAP_COMPUTE_COHERENT_STORE``), as on G17P. G16G is AGX3B, so
+       every ``stdev`` form has the coherent bit. Measured on a MacBook Air
+       M4 (J713): no CTS transitions, compute gpubench 0.1-1.4% faster.
+     - mesa#1369
 
 G15 on 27.2 firmware
 --------------------
@@ -143,7 +149,8 @@ Still to measure
   unverified.
 * ``VK_NV_cooperative_matrix2`` on AGX3B: the lowering exists only for AGX3C
   (M5).
-* CDM overlap split, coherent compute stores and Gen9 2D compression on G16G:
-  no regressions on an older kernel; a current-kernel row is pending.
+* Gen9 2D (depth) compression on G16G: compute rows show no change, but the
+  depth and render rows need a current kernel (the measured J713 kernel loses
+  the device in those groups on both arms).
 * Hardware ray tracing on G15: the M3 kernel runtime has no ray-query
   work-item state yet.
