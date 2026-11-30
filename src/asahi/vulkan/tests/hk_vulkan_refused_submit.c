@@ -13,7 +13,7 @@
  * Submit 1 fills a buffer with 1 and signals timeline value 1, the refused
  * submit 2 fills 2 and signals 2, then submit 2 is retried and submit 3
  * fills 3 and signals 3. Needs the GPU; run as
- * hk-vulkan-refused-submit enomem|enospc|published|eio.
+ * hk-vulkan-refused-submit enomem|enospc|published|eio|multi|temporary.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -31,6 +31,7 @@
 #include "drm-uapi/asahi_drm.h"
 
 static int fail_errno;
+static unsigned refuse_at = 2;
 static bool fail_publish;
 static int submits;
 
@@ -63,7 +64,7 @@ ioctl(int fd, unsigned long req, ...)
       return real(fd, req, arg);
 
    struct drm_asahi_submit *s = arg;
-   if (++submits == 2) {
+   if (++submits == refuse_at) {
       if (fail_publish) {
          struct drm_asahi_sync *syncs = (void *)(uintptr_t)s->syncs;
          for (unsigned i = s->in_sync_count;
@@ -98,19 +99,24 @@ static VkBuffer buf;
 static VkSemaphore sem;
 
 static VkResult
-submit_fill(uint32_t value, uint64_t signal)
+record_fill(uint32_t value, VkCommandBuffer *cb)
 {
-   VkCommandBuffer cb;
-   vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1}, &cb);
-   vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO});
-   vkCmdFillBuffer(cb, buf, 0, VK_WHOLE_SIZE, value);
-   vkEndCommandBuffer(cb);
-   VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-      .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &signal};
-   return vkQueueSubmit(q, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti,
-      .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &sem},
-      VK_NULL_HANDLE);
+   VkResult result = vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+      .commandBufferCount = 1}, cb);
+   if (result != VK_SUCCESS)
+      return result;
+   result = vkBeginCommandBuffer(*cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO});
+   if (result != VK_SUCCESS)
+      return result;
+   vkCmdFillBuffer(*cb, buf, 0, VK_WHOLE_SIZE, value);
+   VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+   vkCmdPipelineBarrier(*cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 1, &barrier, 0, NULL, 0, NULL);
+   return vkEndCommandBuffer(*cb);
 }
 
 int
@@ -118,12 +124,18 @@ main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "";
    const char *expect;
+   const bool multi = !strcmp(mode, "multi");
+   const bool temporary = !strcmp(mode, "temporary");
    if (!strcmp(mode, "enomem")) {
       fail_errno = ENOMEM;
       expect = "refused-host";
    } else if (!strcmp(mode, "enospc")) {
       fail_errno = ENOSPC;
       expect = "refused-device";
+   } else if (multi || temporary) {
+      fail_errno = ENOMEM;
+      refuse_at = multi ? 3 : 2;
+      expect = multi ? "lost" : "refused-host";
    } else if (!strcmp(mode, "published")) {
       fail_errno = ENOMEM;
       fail_publish = true;
@@ -132,7 +144,7 @@ main(int argc, char **argv)
       fail_errno = EIO;
       expect = "lost";
    } else {
-      fprintf(stderr, "usage: %s enomem|enospc|published|eio\n", argv[0]);
+      fprintf(stderr, "usage: %s enomem|enospc|published|eio|multi|temporary\n", argv[0]);
       return 2;
    }
    VkInstance inst;
@@ -144,7 +156,12 @@ main(int argc, char **argv)
    vkEnumeratePhysicalDevices(inst, &n, &pd);
    float prio = 1;
    CK(vkCreateDevice(pd, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &(VkPhysicalDeviceVulkan12Features){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .timelineSemaphore = VK_TRUE},
+      .pNext = &(VkPhysicalDeviceVulkan12Features){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .timelineSemaphore = VK_TRUE,
+         .pNext = &(VkPhysicalDeviceVulkan13Features){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .synchronization2 = VK_TRUE}},
+      .enabledExtensionCount = temporary ? 1 : 0,
+      .ppEnabledExtensionNames = (const char *[]){VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME},
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueCount = 1, .pQueuePriorities = &prio}}, NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &q);
@@ -156,9 +173,13 @@ main(int argc, char **argv)
    VkPhysicalDeviceMemoryProperties mp;
    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
    uint32_t type = 0;
-   while (!(mr.memoryTypeBits & (1u << type)) ||
-          !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+   while (type < mp.memoryTypeCount && (!(mr.memoryTypeBits & (1u << type)) ||
+          (mp.memoryTypes[type].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) != (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)))
       type++;
+   if (type == mp.memoryTypeCount)
+      return 2;
    VkDeviceMemory mem;
    CK(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = mr.size, .memoryTypeIndex = type}, NULL, &mem));
@@ -169,35 +190,67 @@ main(int argc, char **argv)
       .pNext = &(VkSemaphoreTypeCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
          .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE}}, NULL, &sem));
 
-   uint64_t v = 0;
-   VkResult r1 = submit_fill(1, 1);
-   VkResult w1 = vkWaitSemaphores(dev, &(VkSemaphoreWaitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-      .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &(uint64_t){1}}, 5000000000ull);
-   printf("submit 1: %d wait %d word %u\n", r1, w1, map[0]);
+   VkSemaphore binary = VK_NULL_HANDLE;
+   if (temporary) {
+      CK(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, NULL, &binary));
+      PFN_vkImportSemaphoreFdKHR import_fd =
+         (PFN_vkImportSemaphoreFdKHR)vkGetDeviceProcAddr(dev, "vkImportSemaphoreFdKHR");
+      if (!import_fd)
+         return 2;
+      /* -1 imports a signaled sync fd. The permanent payload is unsignaled. */
+      CK(import_fd(dev, &(VkImportSemaphoreFdInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+         .semaphore = binary, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = -1}));
+   }
 
-   VkResult r2 = submit_fill(2, 2);   /* the shim refuses this one */
-   uint64_t v2 = 0;
-   vkGetSemaphoreCounterValue(dev, sem, &v2);
-   printf("submit 2: %d semaphore %lu word %u\n", r2, (unsigned long)v2, map[0]);
+   VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = binary, .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+   VkCommandBufferSubmitInfo commands[3];
+   VkSemaphoreSubmitInfo signals[3];
+   VkSubmitInfo2 batches[3];
+   for (unsigned i = 0; i < 3; i++) {
+      commands[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+      CK(record_fill(i + 1, &commands[i].commandBuffer));
+      signals[i] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+         .semaphore = sem, .value = i + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+      batches[i] = (VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .commandBufferInfoCount = 1, .pCommandBufferInfos = &commands[i],
+         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signals[i]};
+   }
+   if (temporary) {
+      batches[1].waitSemaphoreInfoCount = 1;
+      batches[1].pWaitSemaphoreInfos = &wait;
+   }
+   VkFence fence;
+   CK(vkCreateFence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+                    NULL, &fence));
+   CK(vkQueueSubmit2(q, 1, &batches[0], VK_NULL_HANDLE));
+   VkSemaphoreWaitInfo host_wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+      .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &signals[0].value};
+   CK(vkWaitSemaphores(dev, &host_wait, 5000000000ull));
+   if (map[0] != 1)
+      return 1;
 
-   VkResult r3 = submit_fill(2, 2);   /* retry */
-   VkResult r4 = submit_fill(3, 3);
-   VkResult w4 = vkWaitSemaphores(dev, &(VkSemaphoreWaitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-      .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &(uint64_t){3}}, 5000000000ull);
-   VkResult idle = vkDeviceWaitIdle(dev);
-   vkGetSemaphoreCounterValue(dev, sem, &v);
-   printf("retry: %d next: %d wait %d idle %d semaphore %lu word %u\n", r3, r4, w4, idle,
-          (unsigned long)v, map[0]);
-
-   bool ok;
-   if (!strcmp(expect, "lost"))
-      ok = r1 == VK_SUCCESS && r2 == VK_ERROR_DEVICE_LOST;
-   else
-      ok = r1 == VK_SUCCESS && w1 == VK_SUCCESS &&
-           r2 == (!strcmp(expect, "refused-host") ? VK_ERROR_OUT_OF_HOST_MEMORY
-                                                  : VK_ERROR_OUT_OF_DEVICE_MEMORY) &&
-           v2 == 1 && r3 == VK_SUCCESS && r4 == VK_SUCCESS && w4 == VK_SUCCESS && idle == VK_SUCCESS &&
-           v == 3 && map[0] == 3;
-   printf("%s: %s\n", expect, ok ? "OK" : "FAIL");
-   return !ok;
+   VkResult result = vkQueueSubmit2(q, multi ? 2 : 1, &batches[1], fence);
+   if (!strcmp(expect, "lost")) {
+      printf("%s: submit returned %d\n", mode, result);
+      return result != VK_ERROR_DEVICE_LOST;
+   }
+   uint64_t value;
+   CK(vkGetSemaphoreCounterValue(dev, sem, &value));
+   if (result != (fail_errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY :
+                                         VK_ERROR_OUT_OF_DEVICE_MEMORY) ||
+       map[0] != 1 || value != 1 || vkGetFenceStatus(dev, fence) != VK_NOT_READY)
+      return 1;
+   CK(vkQueueSubmit2(q, 1, &batches[1], fence));
+   CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
+   if (map[0] != 2)
+      return 1;
+   CK(vkQueueSubmit2(q, 1, &batches[2], VK_NULL_HANDLE));
+   host_wait.pValues = &signals[2].value;
+   CK(vkWaitSemaphores(dev, &host_wait, 5000000000ull));
+   printf("%s: final word %u\n", mode, map[0]);
+   return map[0] != 3;
 }

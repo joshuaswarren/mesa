@@ -306,6 +306,10 @@ struct vk_queue_submit {
    /* Set once the signals of a submission that never reached the driver were
     * signalled on the CPU (lost queue); see vk_queue_submit_signal_dropped. */
    bool _signals_dropped;
+   /* Borrowed handles, used only to roll back an unsubmitted immediate wait. */
+   struct vk_semaphore **_wait_owners;
+   uint8_t *_previous_cmd_states;
+   bool _cannot_rollback;
    struct vk_sync **_wait_temps;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

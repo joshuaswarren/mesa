@@ -23,7 +23,8 @@ static int pending_wait_items;
 static int reset_calls;
 static int driver_submit_calls;
 static int alloc_calls;
-static bool fail_next_submit_oom;
+static unsigned submits_until_oom;
+static unsigned allocations_until_oom;
 static int track_allocs;
 
 /* Gate for holding a submit inside driver_submit, the way a real submit
@@ -52,6 +53,8 @@ static void *VKAPI_CALL
 counting_alloc(void *user_data, size_t size, size_t alignment,
                VkSystemAllocationScope scope)
 {
+   if (allocations_until_oom && --allocations_until_oom == 0)
+      return NULL;
    if (p_atomic_read(&track_allocs))
       p_atomic_inc(&alloc_calls);
    return vk_default_allocator()->pfnAllocation(user_data, size, alignment, scope);
@@ -240,10 +243,8 @@ release_gate_later(void *data)
 static VkResult
 mock_driver_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
 {
-   if (fail_next_submit_oom) {
-      fail_next_submit_oom = false;
+   if (submits_until_oom && --submits_until_oom == 0)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
 
    const int mode = p_atomic_read(&gate_mode);
    if (mode == GATE_BEFORE_SIGNAL && submit->signal_count)
@@ -527,7 +528,7 @@ main(void)
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &sig30,
    };
-   fail_next_submit_oom = true;
+   submits_until_oom = 1;
    require(vk_common_QueueSubmit2(vk_queue_to_handle(&q0), 1, &s_oom,
                                   VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY,
            "injected OOM was not returned");
@@ -762,6 +763,69 @@ main(void)
            "stale token marked a cleared binary sync pending");
    printf("binary signal consumed inside driver_submit: PASS\n");
    destroy_sem(&device, x);
+
+   /* A temporary import survives a first-batch refusal and is consumed by
+    * the retry. Use an immediate queue so the driver result reaches the API. */
+   struct vk_semaphore *imported = create_sem(&device, VK_SEMAPHORE_TYPE_BINARY, 0, 0);
+   struct vk_sync *payload;
+   require(vk_sync_create(&device, &mock_sync_type, 0, 1, &payload) == VK_SUCCESS,
+           "create imported binary payload");
+   imported->temporary = payload;
+   VkSemaphoreSubmitInfo wait_import = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(imported),
+   };
+   VkSemaphoreSubmitInfo first = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(bin_out),
+   };
+   VkSemaphoreSubmitInfo second = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(bin),
+   };
+   VkSubmitInfo2 prepared[] = {
+      {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait_import,
+       .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &first},
+      {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &first,
+       .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &second},
+      {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &second},
+   };
+   int calls_before_refusal = p_atomic_read(&driver_submit_calls);
+   allocations_until_oom = 3;
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q0), 3, prepared,
+                                  VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY,
+           "preparing third batch should report OOM");
+   require(p_atomic_read(&driver_submit_calls) == calls_before_refusal &&
+           imported->temporary == payload, "partial submit on preparation failure");
+   printf("whole-call preparation rollback: PASS\n");
+   submits_until_oom = 1;
+   require(submit_binary(&q0, imported, NULL) == VK_ERROR_OUT_OF_HOST_MEMORY,
+           "temporary wait refusal");
+   require(imported->temporary == payload, "temporary payload lost on refusal");
+   require(submit_binary(&q0, imported, NULL) == VK_SUCCESS &&
+           !imported->temporary, "temporary wait retry");
+   destroy_sem(&device, imported);
+   printf("temporary binary wait rollback: PASS\n");
+
+   /* The signal in the first batch precedes the wait in the second, so the
+    * two batches cannot merge. A refusal after that signal loses the device. */
+   VkSemaphoreSubmitInfo signal = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(bin),
+   };
+   VkSubmitInfo2 batches[] = {
+      {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal},
+      {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+       .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &signal},
+   };
+   submits_until_oom = 2;
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q0), 2, batches, VK_NULL_HANDLE)
+              == VK_ERROR_DEVICE_LOST, "recoverable refusal after an accepted batch");
+   printf("accepted batch before refusal: PASS\n");
 
    vk_queue_finish(&q1);
    vk_queue_finish(&q0);

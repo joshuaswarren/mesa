@@ -174,6 +174,9 @@ vk_queue_submit_alloc(struct vk_queue *queue,
    VK_MULTIALLOC_DECL(&ma, struct vk_sync_signal, signals, signal_count);
    VK_MULTIALLOC_DECL(&ma, struct vk_sync *, wait_temps, wait_count);
 
+   VK_MULTIALLOC_DECL(&ma, struct vk_semaphore *, wait_owners, wait_count);
+   VK_MULTIALLOC_DECL(&ma, uint8_t, previous_cmd_states, command_buffer_count);
+
    struct vk_sync_timeline_point **wait_points = NULL, **signal_points = NULL;
    if (queue->base.device->timeline_mode == VK_DEVICE_TIMELINE_MODE_EMULATED) {
       vk_multialloc_add(&ma, &wait_points,
@@ -196,6 +199,8 @@ vk_queue_submit_alloc(struct vk_queue *queue,
    submit->_bind_entries = bind_entries;
    submit->_image_bind_entries = image_bind_entries;
    submit->_wait_temps     = wait_temps;
+   submit->_wait_owners    = wait_owners;
+   submit->_previous_cmd_states = previous_cmd_states;
    submit->_wait_points    = wait_points;
    submit->_signal_points  = signal_points;
    submit->is_protected    = is_protected;
@@ -280,6 +285,20 @@ vk_queue_submit_free(struct vk_queue *queue,
    vk_free(&queue->base.device->alloc, submit);
 }
 
+/* Called on the API thread only, before a batch has been accepted. Binary
+ * imports revert to their permanent payload only after a successful wait. */
+static void
+vk_queue_restore_imported_waits(struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      if (submit->_wait_owners && submit->_wait_owners[i]) {
+         assert(submit->_wait_owners[i]->temporary == NULL);
+         submit->_wait_owners[i]->temporary = submit->_wait_temps[i];
+         submit->_wait_temps[i] = NULL;
+      }
+   }
+}
+
 static void
 vk_queue_submit_destroy(struct vk_queue *queue,
                         struct vk_queue_submit *submit)
@@ -316,6 +335,7 @@ vk_queue_submit_add_semaphore_wait(struct vk_queue *queue,
    struct vk_sync *sync;
    if (semaphore->temporary) {
       assert(semaphore->type == VK_SEMAPHORE_TYPE_BINARY);
+      submit->_wait_owners[submit->wait_count] = semaphore;
       sync = submit->_wait_temps[submit->wait_count] = semaphore->temporary;
       semaphore->temporary = NULL;
    } else {
@@ -408,7 +428,6 @@ vk_queue_submit_add_command_buffer(struct vk_queue *queue,
    assert(cmd_buffer->state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL ||
           cmd_buffer->state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE ||
           cmd_buffer->state == MESA_VK_COMMAND_BUFFER_STATE_PENDING);
-   cmd_buffer->state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
 
    submit->command_buffers[submit->command_buffer_count++] = cmd_buffer;
 }
@@ -566,8 +585,12 @@ vk_queue_submits_merge(struct vk_queue *queue,
           first->_image_bind_entry_count + second->_image_bind_entry_count);
 
    merged->_has_binary_permanent_semaphore_wait =
-      first->_has_binary_permanent_semaphore_wait;
+      first->_has_binary_permanent_semaphore_wait ||
+      second->_has_binary_permanent_semaphore_wait;
 
+   typed_memcpy(merged->_wait_owners, first->_wait_owners, first->wait_count);
+   typed_memcpy(merged->_wait_owners + first->wait_count, second->_wait_owners,
+                second->wait_count);
    typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
    typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
 
@@ -606,6 +629,8 @@ vk_queue_push_submit(struct vk_queue *queue,
       mtx_unlock(&queue->submit.mutex);
       return;
    }
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++)
+      submit->command_buffers[i]->state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
    list_addtail(&submit->link, &queue->submit.submits);
    cnd_signal(&queue->submit.push);
    mtx_unlock(&queue->submit.mutex);
@@ -713,6 +738,8 @@ vk_queue_submit_final(struct vk_queue *queue,
       if (wait_count < i) {
          submit->waits[wait_count] = submit->waits[i];
          submit->_wait_temps[wait_count] = submit->_wait_temps[i];
+         if (submit->_wait_owners)
+            submit->_wait_owners[wait_count] = submit->_wait_owners[i];
          if (submit->_wait_points)
             submit->_wait_points[wait_count] = submit->_wait_points[i];
       }
@@ -739,9 +766,20 @@ vk_queue_submit_final(struct vk_queue *queue,
     * state, and any concurrent consume wins over vk_sync_note_pending().
     */
    STACK_ARRAY(uint64_t, pending_tokens, submit->signal_count);
+   if (unlikely(!pending_tokens))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       pending_tokens[i] = submit->signals[i].sync != NULL ?
                           vk_sync_pending_begin(submit->signals[i].sync) : 0;
+   }
+
+   /* A completed submit may release the buffers before the ioctl returns. */
+   const uint32_t state_count = queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE
+                                ? submit->command_buffer_count : 0;
+   uint8_t *old_states = submit->_previous_cmd_states;
+   for (uint32_t i = 0; i < state_count; i++) {
+      old_states[i] = submit->command_buffers[i]->state;
+      submit->command_buffers[i]->state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
    }
 
    /* For queues participating in emulation, redirect the submission to the
@@ -769,10 +807,13 @@ vk_queue_submit_final(struct vk_queue *queue,
        * returns its error with the semaphores untouched, as vkQueueSubmit
        * requires; the deferred and threaded callers lose the queue anyway.
        */
-      if (result == VK_ERROR_DEVICE_LOST || vk_queue_is_lost(queue) ||
+      if (submit->_cannot_rollback || result == VK_ERROR_DEVICE_LOST || vk_queue_is_lost(queue) ||
           queue->submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE) {
          result = vk_queue_set_lost(queue, "queue::driver_submit failed");
          vk_queue_submit_signal_dropped(queue, submit);
+      } else {
+         for (uint32_t i = state_count; i > 0; i--)
+            submit->command_buffers[i - 1]->state = old_states[i - 1];
       }
       for (uint32_t i = 0; i < submit->signal_count; i++) {
          if (submit->signals[i].sync != NULL)
@@ -891,6 +932,8 @@ vk_queue_wait_pending(struct vk_device *device,
       return VK_SUCCESS;
 
    STACK_ARRAY(struct vk_sync_wait, pending_waits, wait_count - first_unknown);
+   if (unlikely(!pending_waits))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    uint32_t pending_count = 0;
    for (uint32_t i = first_unknown; i < wait_count; i++) {
       if (!vk_sync_wait_is_known_pending(waits[i].sync, waits[i].wait_value))
@@ -1136,6 +1179,8 @@ vk_queue_submit_create(struct vk_queue *queue,
    return VK_SUCCESS;
 
 fail:
+   if (result != VK_ERROR_DEVICE_LOST)
+      vk_queue_restore_imported_waits(submit);
    vk_queue_submit_destroy(queue, submit);
    return result;
 }
@@ -1225,6 +1270,7 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
       if (unlikely(result != VK_SUCCESS))
          return result;
 
+      submit->_cannot_rollback = true;
       result = vk_sync_move(device, submit->_wait_temps[i],
                             submit->waits[i].sync);
       if (unlikely(result != VK_SUCCESS))
@@ -1272,7 +1318,7 @@ vk_queue_reset_binary_waits(struct vk_queue *queue,
          VkResult result = vk_sync_reset(queue->base.device,
                                          submit->waits[i].sync);
          if (unlikely(result != VK_SUCCESS))
-            return result;
+            return vk_queue_set_lost(queue, "Failed to reset an accepted binary wait");
       }
    }
 
@@ -1354,6 +1400,12 @@ vk_queue_submit(struct vk_queue *queue,
    UNREACHABLE("Invalid submit mode");
 
 fail:
+   if (submit->_cannot_rollback && result != VK_ERROR_DEVICE_LOST) {
+      result = vk_queue_set_lost(queue, "Queue submission partially accepted");
+      vk_queue_submit_signal_dropped(queue, submit);
+   }
+   if (result != VK_ERROR_DEVICE_LOST)
+      vk_queue_restore_imported_waits(submit);
    vk_queue_submit_destroy(queue, submit);
    return result;
 }
@@ -1530,11 +1582,13 @@ vk_common_QueueSubmit2(VkQueue _queue,
          struct vk_sync_wait waits[4];
          struct vk_sync *wait_temps[4] = { NULL };
          struct vk_command_buffer *cmd_bufs[4];
+         uint8_t old_states[4];
          struct vk_sync_signal signals[4];
          struct vk_queue_submit stack_submit = {
             .waits = waits,
             ._wait_temps = wait_temps,
             .command_buffers = cmd_bufs,
+            ._previous_cmd_states = old_states,
             .signals = signals,
             .is_protected = !!(pSubmits[0].flags & VK_SUBMIT_PROTECTED_BIT),
          };
@@ -1572,6 +1626,10 @@ vk_common_QueueSubmit2(VkQueue _queue,
       }
    }
 
+   /* Prepare every batch before submitting the first. Keep signal boundaries
+    * that the driver cannot express in a single submission. */
+   struct list_head batches;
+   list_inithead(&batches);
    struct vk_queue_submit *last_submit = NULL;
    for (uint32_t i = 0; i < submitCount; i++) {
       struct vulkan_submit_info info = {
@@ -1588,20 +1646,48 @@ vk_common_QueueSubmit2(VkQueue _queue,
       struct vk_queue_submit *submit;
       result = vk_queue_submit_create(queue, &info, &submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         goto fail_batches;
 
-      result = vk_queue_merge_submit(queue, &last_submit, submit);
-      if (unlikely(result != VK_SUCCESS))
-         return result;
+      struct vk_queue_submit *merged = last_submit ?
+         vk_queue_submits_merge(queue, last_submit, submit) : NULL;
+      if (merged) {
+         last_submit = merged;
+      } else {
+         if (last_submit)
+            list_addtail(&last_submit->link, &batches);
+         last_submit = submit;
+      }
    }
 
-   if (last_submit != NULL) {
-      result = vk_queue_submit(queue, last_submit);
+   list_addtail(&last_submit->link, &batches);
+   last_submit = NULL;
+   bool accepted = false;
+   while (!list_is_empty(&batches)) {
+      struct vk_queue_submit *submit =
+         list_first_entry(&batches, struct vk_queue_submit, link);
+      list_del(&submit->link);
+      submit->_cannot_rollback = accepted;
+      result = vk_queue_submit(queue, submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         goto fail_batches;
+      accepted = true;
    }
-
    return VK_SUCCESS;
+
+fail_batches:
+   if (last_submit)
+      list_addtail(&last_submit->link, &batches);
+   while (!list_is_empty(&batches)) {
+      struct vk_queue_submit *submit =
+         list_first_entry(&batches, struct vk_queue_submit, link);
+      list_del(&submit->link);
+      if (result == VK_ERROR_DEVICE_LOST)
+         vk_queue_submit_signal_dropped(queue, submit);
+      else
+         vk_queue_restore_imported_waits(submit);
+      vk_queue_submit_destroy(queue, submit);
+   }
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
