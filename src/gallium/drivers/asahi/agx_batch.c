@@ -18,6 +18,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_range.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 #include "vdrm.h"
 
@@ -2094,7 +2095,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    uint32_t compute_syncobj = 0;
    uint32_t submit_syncobj = 0;
-   int create_ret = drmSyncobjCreate(dev->fd, 0, &submit_syncobj);
+   int create_ret = agx_acquire_submit_syncobj(screen, &submit_syncobj);
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
@@ -2781,7 +2782,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    /* Record the last syncobj for fence creation */
    ctx->syncobj = batch->syncobj;
    if (ctx->last_submit_fence)
-      drmSyncobjDestroy(dev->fd, ctx->last_submit_fence);
+      agx_recycle_submit_syncobj(screen, ctx->last_submit_fence);
    ctx->last_submit_fence = submit_syncobj;
 
    /* Update the last seqid in the context (must only happen if the submit

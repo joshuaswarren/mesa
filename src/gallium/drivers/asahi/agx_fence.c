@@ -22,6 +22,50 @@
 #include "util/os_time.h"
 #include "util/u_inlines.h"
 
+int
+agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle)
+{
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   uint32_t *handles = screen->submit_syncobjs.handles;
+
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.returned == capacity) {
+      /* An empty output distinguishes failure before publication from a
+       * newly published fence. Reset all returned handles before reuse.
+       */
+      if (drmSyncobjReset(screen->dev.fd, handles, capacity) == 0) {
+         screen->submit_syncobjs.ready = capacity;
+      } else {
+         for (unsigned i = 0; i < capacity; ++i)
+            drmSyncobjDestroy(screen->dev.fd, handles[i]);
+      }
+      screen->submit_syncobjs.returned = 0;
+   }
+
+   if (screen->submit_syncobjs.ready) {
+      *handle = handles[--screen->submit_syncobjs.ready];
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return 0;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   return drmSyncobjCreate(screen->dev.fd, 0, handle);
+}
+
+void
+agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle)
+{
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.ready + screen->submit_syncobjs.returned < capacity) {
+      unsigned index = capacity - ++screen->submit_syncobjs.returned;
+      screen->submit_syncobjs.handles[index] = handle;
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   drmSyncobjDestroy(screen->dev.fd, handle);
+}
+
 void
 agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                     struct pipe_fence_handle *fence)
@@ -33,7 +77,9 @@ agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                       fence ? &fence->reference : NULL)) {
       tc_unflushed_batch_token_reference(&old->tc_token, NULL);
       util_queue_fence_destroy(&old->ready);
-      if (old->syncobj)
+      if (old->owns_private_handle)
+         agx_recycle_submit_syncobj(agx_screen(pscreen), old->syncobj);
+      else if (old->syncobj)
          drmSyncobjDestroy(dev->fd, old->syncobj);
       free(old);
    }
@@ -295,6 +341,7 @@ agx_fence_create(struct agx_context *ctx)
    pipe_reference_init(&f->reference, 1);
    util_queue_fence_init(&f->ready);
    f->syncobj = syncobj;
+   f->owns_private_handle = true;
    return f;
 }
 
@@ -317,10 +364,12 @@ void
 agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
    uint32_t syncobj = 0;
-   if (agx_fence_snapshot_syncobj(ctx, &syncobj))
+   if (agx_fence_snapshot_syncobj(ctx, &syncobj)) {
       f->syncobj = syncobj;
-   else
+      f->owns_private_handle = true;
+   } else {
       f->faulted = true;
+   }
 
    util_queue_fence_signal(&f->ready);
 }

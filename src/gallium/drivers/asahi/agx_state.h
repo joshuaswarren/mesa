@@ -7,6 +7,7 @@
 #pragma once
 
 #include <xf86drm.h>
+#include "util/u_memory.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/genxml/agx_pack.h"
@@ -1596,6 +1597,13 @@ struct agx_screen {
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
    struct agx_bo *rodata;
+
+   /* Empty handles occupy the front and returned handles the back. */
+   struct {
+      simple_mtx_t lock;
+      uint32_t handles[MESA_CACHE_LINE_SIZE / sizeof(uint32_t)];
+      unsigned ready, returned;
+   } submit_syncobjs;
 
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
