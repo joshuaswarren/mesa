@@ -196,6 +196,16 @@ enum agx_chip_cap {
     * stock preamble order until measured on aurora-wip. */
    AGX_CAP_PREAMBLE_BASES_LOW = 1u << 30,
 
+   /* The private single-sample colour subset of the HAL200/Gen9 lossless
+    * compression in Borealis: plane 0 of an optimal 1x 2D image with one level
+    * and one layer in a 1-8B colour format, no cube compatibility, no
+    * import/WSI. Depth/stencil (ZLS carries its own compression metadata),
+    * MSAA, layered, 3D, mip chains, 16-byte formats, shared modifiers and
+    * compressed storage stay off. AGX_CAP_HAL200_LOSSLESS_COMPRESSION
+    * implies it. G15G (M3), measured on J615 with the macOS 27.2 firmware;
+    * G15S/G15C unmeasured. */
+   AGX_CAP_HAL200_COLOR_2D_COMPRESSION = 1u << 31,
+
    /* Partition AGX2 compute async scoreboard slots by first-use distance and
     * avoid premature AGX_MAX_PENDING=8 slot-0 overflow stalls when early-use
     * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1)
@@ -317,7 +327,9 @@ enum agx_chip_cap {
         AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
      __VA_ARGS__)                                                              \
    X(G15P, 0, __VA_ARGS__)                                                     \
-   X(G15G, AGX_CAPS_NATIVE | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,           \
+   X(G15G,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,                                  \
      __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
