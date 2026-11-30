@@ -136,6 +136,18 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    return page;
 }
 
+const struct hk_buffer *
+hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
+{
+   if (!p_atomic_read(&dev->sparse_buffers.count))
+      return NULL;
+
+   simple_mtx_lock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   return buffer;
+}
+
 bool
 hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
 {
@@ -690,6 +702,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
    for (uint32_t i = 0; i < bindInfoCount; ++i) {
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_buffer, buffer, pBindInfos[i].buffer);
+
+      if (mem && !p_atomic_read(&mem->has_buffer_binding)) {
+         VK_FROM_HANDLE(hk_device, dev, device);
+         p_atomic_set(&mem->has_buffer_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_image_binding))
+            p_atomic_inc(&dev->buffer_alias_mem_gen);
+      }
 
       if (buffer->va) {
          VK_FROM_HANDLE(hk_device, dev, device);

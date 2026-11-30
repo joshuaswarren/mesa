@@ -2739,6 +2739,9 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_swtnl_destroy(ctx);
    agx_destroy_oq_heap_ctx(ctx);
 
+   for (unsigned i = 0; i < LIBAGX_NUM_PROGRAMS; ++i)
+      agx_g17p_compute_templates_free(&ctx->g17p_precomp_templates[i]);
+
    if (ctx->submit_quarantined) {
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -3010,19 +3013,22 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. */
+    * them, the context keeps to its own queue. A kernel that overlaps
+    * independent compute on the context's own queue needs the anchor alone. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
    ctx->sib.count = 1;
    ctx->sib.priority = priority;
-   if (agx_sibling_compute_supported(agx_device(screen))) {
+   const bool siblings = agx_sibling_compute_supported(agx_device(screen));
+   if (siblings ||
+       agx_kernel_compute_overlap_supported(agx_device(screen))) {
       uint64_t first_point = 1;
       if (!drmSyncobjCreate(agx_device(screen)->fd, 0, &ctx->sib.anchor) &&
           !drmSyncobjTimelineSignal(agx_device(screen)->fd, &ctx->sib.anchor,
                                     &first_point, 1)) {
          ctx->sib.anchor_point = ctx->sib.anchor_signalled = first_point;
-         ctx->sib.count = AGX_SIBLING_COMPUTE_QUEUES;
+         ctx->sib.count = siblings ? AGX_SIBLING_COMPUTE_QUEUES : 1;
       } else if (ctx->sib.anchor) {
          drmSyncobjDestroy(agx_device(screen)->fd, ctx->sib.anchor);
          ctx->sib.anchor = 0;
@@ -3043,6 +3049,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
       pctx->generate_mipmap = agx_generate_mipmap;
+   if (agx_chip_native_agx3(agx_device(screen)->chip))
+      pctx->image_copy_buffer = agx_image_copy_buffer;
    pctx->flush_resource = agx_flush_resource;
 
    pctx->buffer_map = u_transfer_helper_transfer_map;
@@ -3314,6 +3322,12 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    struct agx_screen *screen = agx_screen(pscreen);
 
    u_init_pipe_screen_caps(pscreen, 1);
+
+   /* kmsro and the shared DRI screen constructor (EGL, GLX, GBM) reject a
+    * screen without graphics and fall back to another driver (in the end
+    * software rendering).
+    */
+   caps->graphics = !agx_compute_only(agx_device(pscreen));
 
    /* G17G generates mipmaps on the CPU (agx_generate_mipmap_g17g); native
     * AGX3 generates uncompressed UNORM8x4 mipchains in one compute batch
@@ -3870,8 +3884,8 @@ agx_screen_create(int fd, struct renderonly *ro,
    /* parse driconf configuration now for device specific overrides */
    driParseConfigFiles(config->options, config->options_info,
                        &(driConfigFileParseParams) {
-                          .driverName = "aurora",
-                          .driverNameAlias = "asahi",
+                          .driverName = AGX_DRM_DRIVER_NAME,
+                          .driverNameAlias = AGX_DRM_DRIVER_NAME_LEGACY,
                        });
 
    agx_screen->dev.fd = fd;
@@ -3880,6 +3894,17 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Try to open an AGX device */
    if (!agx_open_device(agx_screen, &agx_screen->dev)) {
+      ralloc_free(agx_screen);
+      return NULL;
+   }
+
+   /* GL on a chip whose row says so runs through zink over Borealis, which
+    * the loader picks for it from the same row; this driver's paths have
+    * not run there (agx_chip_gl_through_zink()). */
+   if (agx_chip_gl_through_zink(agx_screen->dev.chip)) {
+      fprintf(stderr, "Apple %s: GL runs through zink\n",
+              agx_chip_name(agx_screen->dev.chip));
+      agx_close_device(&agx_screen->dev);
       ralloc_free(agx_screen);
       return NULL;
    }

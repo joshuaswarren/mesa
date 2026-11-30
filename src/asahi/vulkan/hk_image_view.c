@@ -217,6 +217,21 @@ format_for_plane(struct hk_image_view *view, unsigned view_plane)
    return p_format;
 }
 
+/* Whether a storage descriptor of this view addresses a slice range of its 3D
+ * image (VK_EXT_image_sliced_view_of_3d) rather than every slice of its level.
+ * A slice of a 3D image is a layer of its layout, so the descriptor starts at
+ * the first slice's layer and is storage.z_slice_count slices deep at the
+ * view's single level. */
+static bool
+hk_storage_view_is_sliced(const struct hk_image_view *view,
+                          enum hk_desc_usage usage)
+{
+   return usage == HK_DESC_USAGE_STORAGE &&
+          view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D &&
+          (view->vk.storage.z_slice_offset != 0 ||
+           view->vk.storage.z_slice_count != view->vk.extent.depth);
+}
+
 static bool
 pack_texture(struct hk_device *dev, struct hk_image_view *view,
              unsigned view_plane, enum hk_desc_usage usage,
@@ -261,10 +276,27 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       if (integer != PIPE_FORMAT_NONE)
          p_format = integer;
    }
+   struct hk_3d denom = view_denominator(view);
+
+   /* On M5, uncompressed R11G11B10_FLOAT colour attachments have the same
+    * 32-bit element layout as R32_UINT and live as one raw 32-bit word in the
+    * tilebuffer. Reloading them through a raw R32_UINT descriptor avoids both
+    * float3 unpack in the texture unit and PACK_RGB10A2 repack in the shader,
+    * while preserving exact bit patterns. */
+   const bool raw32_bg =
+      (usage == HK_DESC_USAGE_BG_EOT ||
+       usage == HK_DESC_USAGE_LAYERED_BG_EOT) &&
+      agx_chip_g17_m5(dev->dev.chip) && !layout->compressed &&
+      view->vk.image->samples == 1 &&
+      p_format == PIPE_FORMAT_R11G11B10_FLOAT &&
+      denom.x == 1 && denom.y == 1;
+   if (raw32_bg) {
+      p_format = PIPE_FORMAT_R32_UINT;
+      view->planes[view_plane].background_raw32 = true;
+   }
+
    const struct util_format_description *desc =
       util_format_description(p_format);
-
-   struct hk_3d denom = view_denominator(view);
 
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
@@ -305,7 +337,11 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    };
 
    unsigned layers = view->vk.layer_count;
-   if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
+   const bool sliced = hk_storage_view_is_sliced(view, usage);
+   if (sliced) {
+      layer = view->vk.storage.z_slice_offset;
+      layers = view->vk.storage.z_slice_count;
+   } else if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
       layers = DIV_ROUND_UP(layout->depth_px, denom.z);
    } else if (!cubes_to_2d &&
               (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
@@ -315,6 +351,12 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    }
 
    util_format_compose_swizzles(format_swizzle, view_swizzle, out_swizzle);
+   if (raw32_bg) {
+      out_swizzle[0] = PIPE_SWIZZLE_X;
+      out_swizzle[1] = PIPE_SWIZZLE_0;
+      out_swizzle[2] = PIPE_SWIZZLE_0;
+      out_swizzle[3] = PIPE_SWIZZLE_1;
+   }
 
    struct AGX_TEXTURE cfg = {AGX_TEXTURE_header};
    {
@@ -426,7 +468,9 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cfg.extended = true;
       } else {
          assert((layout->tiling != AIL_TILING_LINEAR) || (layers == 1));
-         cfg.depth = layers;
+         /* A 3D depth is that of level zero: scale the slice count of a
+          * sliced view so that, at its level, the depth is that count. */
+         cfg.depth = sliced ? layers << cfg.first_level : layers;
       }
 
       if (view->vk.image->samples > 1) {
@@ -515,6 +559,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    unsigned layers = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
                         ? image->vk.extent.depth
                         : view->vk.layer_count;
+   const bool sliced = hk_storage_view_is_sliced(view, usage);
+   if (sliced) {
+      layer = view->vk.storage.z_slice_offset;
+      layers = view->vk.storage.z_slice_count;
+   }
    /* A non-layered auxiliary program addresses only layer zero, even when
     * the attachment view spans more layers. Keep the linear extension and
     * native layer count consistent with its 2D descriptor dimension. */
@@ -529,15 +578,16 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          translate_image_view_type(view->vk.view_type, msaa, layers > 1,
                                    usage, usage != HK_DESC_USAGE_SAMPLED);
 
-      /* The M5 and M5 Pro (G17G, G17S) write a layered image as 3D, with the
-       * layer in the z coordinate (agx3_pack_binary.c); only the M5 Max
-       * (G17C) takes a layer operand. Describe those stores as 3D, as
-       * Gallium does: a slice of a 3D image is a layer of the 2D array.
+      /* The M5 parts but the M5 Max write a layered image as 3D, with the
+       * layer in the z coordinate (agx3_pack_binary.c); the M5 Max (G17C)
+       * takes a layer operand (agx_chip_m5_layer_operand()). Describe those
+       * stores as 3D, as Gallium does: a slice of a 3D image is a layer of
+       * the 2D array.
        * End-of-tile stores use block access and keep their own dimension.
        */
       const bool layers_as_3d =
          generation == 10 && agx_chip_g17_m5(dev->dev.chip) &&
-         dev->dev.chip != AGX_CHIP_G17C && !eot &&
+         !agx_chip_m5_layer_operand(dev->dev.chip) && !eot &&
          layout->tiling != AIL_TILING_LINEAR &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
 
@@ -676,7 +726,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             /* A 3D image's depth shrinks with the selected level, the layer
              * count of an array does not: scale the depth so that, at this
              * level, it still bounds every layer of the view. */
-            if (store_3d && cfg.level)
+            if ((store_3d || sliced) && cfg.level)
                cfg.layers = MIN2((uint64_t)layers << cfg.level, 1u << 16);
          }
 
@@ -776,6 +826,34 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    return packed;
 }
 
+bool
+hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
+                      uint32_t mip_level, uint32_t base_layer,
+                      struct hk_native_pbe_descriptor *out)
+{
+   if (image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       mip_level >= image->vk.mip_levels ||
+       base_layer >= image->vk.array_layers)
+      return false;
+
+   struct hk_image_view view = {
+      .vk = {
+         .image = &image->vk,
+         .view_type = VK_IMAGE_VIEW_TYPE_2D,
+         .format = image->vk.format,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .base_mip_level = mip_level,
+         .level_count = 1,
+         .base_array_layer = base_layer,
+         .layer_count = 1,
+      },
+      .planes = {
+         [0] = { .image_plane = 0 },
+      },
+   };
+   return pack_pbe(dev, &view, 0, HK_DESC_USAGE_BG_EOT, out, NULL, NULL);
+}
+
 /* Put a view texture in the device heap: at the captured index when the view
  * replays (VK_EXT_descriptor_buffer), else anywhere. *index is 0 on failure,
  * so the destroy path never frees an index the view does not own. */
@@ -842,6 +920,12 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
    const float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
    view->sampled_min_lod_fp16 = _mesa_float_to_half(min_lod);
    view->sampled_min_lod_uint16 = min_lod;
+   if (unlikely(min_lod > 0.0f)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->min_lod_emulation) &&
+          p_atomic_cmpxchg(&pdev->min_lod_emulation, 0, 1) == 0)
+         hk_min_lod_emulation_remember(pdev);
+   }
 
    {
       const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
