@@ -107,7 +107,7 @@ check_split(bool dynamic_count, bool instances)
    };
    nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre_gs, &info, &layout,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre_gs, &info, &layout, false,
                          POLY_GS_SIDE_EFFECTS_REPLAY, NULL));
    CHECK(rast && rast->info.stage == MESA_SHADER_VERTEX);
    CHECK(!!count == dynamic_count);
@@ -122,10 +122,16 @@ check_split(bool dynamic_count, bool instances)
    return true;
 }
 
+static bool has_loop(nir_shader *nir);
+static unsigned count_intrinsics(nir_shader *nir, nir_intrinsic_op op);
+
 /* CTS elects one invocation with CAS, then increments only on a successful
- * query. The geometry prepass must not claim that election. */
+ * query. The geometry prepass must not claim that election. m5 lowers the
+ * query with the M5 software traversal after the split
+ * (binding_model.mutable_descriptor.single.acceleration_structure_khr.*.geom).
+ */
 static bool
-check_atomic_guard(bool native, bool instances,
+check_atomic_guard(bool native, bool m5, bool instances,
                    enum poly_gs_side_effects side_effects)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -191,7 +197,7 @@ check_atomic_guard(bool native, bool instances,
       .graphics_stage = true,
    };
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info,
-                         native ? &layout : NULL, side_effects,
+                         native ? &layout : NULL, m5, side_effects,
                          NULL));
    CHECK(!count);
    unsigned atomics = 0, queries = 0;
@@ -206,8 +212,12 @@ check_atomic_guard(bool native, bool instances,
          }
       }
    }
-   if (native) {
+   if (native || m5) {
+      /* Without the query only its election would be left, and that has no
+       * other use in the main kernel. */
       CHECK(atomics == 0 && queries == 0);
+      if (m5)
+         CHECK(!has_loop(b.shader));
    } else {
       /* The default/software profile must retain the default Poly side-effect
        * rules. Its queries have not yet been lowered when Poly runs. */
@@ -233,7 +243,15 @@ check_atomic_guard(bool native, bool instances,
    nir_validate_shader(rast, "GS replay retains query election and success");
    if (native)
       CHECK(check_variant(rast, true, true, instances));
-   printf("GS query election: native=%u instances=%u PASS\n", native, instances);
+   if (m5) {
+      /* The replay keeps the election and runs the lowered traversal. */
+      CHECK(count_intrinsics(rast, nir_intrinsic_rq_initialize) == 0);
+      CHECK(count_intrinsics(rast, nir_intrinsic_rq_proceed) == 0);
+      CHECK(rast->info.ray_queries == 0 && b.shader->info.ray_queries == 0);
+      CHECK(has_loop(rast));
+   }
+   printf("GS query election: native=%u m5=%u instances=%u PASS\n", native,
+          m5, instances);
    ralloc_free(b.shader); ralloc_free(count); ralloc_free(rast); ralloc_free(pre);
    return true;
 }
@@ -364,7 +382,7 @@ check_main_side_effects(bool emit_vertices, bool dynamic_emit)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(rast);
    CHECK(!!count == (emit_vertices && dynamic_emit));
@@ -434,7 +452,7 @@ check_independent_fallback_atomic_reorder(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS atomic reorder fallback main");
@@ -521,7 +539,7 @@ check_independent_fallback_mutable_read(unsigned kind)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS mutable read fallback main");
@@ -538,14 +556,28 @@ check_independent_fallback_mutable_read(unsigned kind)
    return true;
 }
 
-/* Under POLY_GS_SIDE_EFFECTS_MAIN (M5), an unused atomic alongside a separate
- * SSBO read controlling emission keeps executing once in main, never repeated
- * in count or per-vertex rast. */
+/* Under explicit POLY_GS_SIDE_EFFECTS_MAIN, an unused atomic alongside a
+ * separate SSBO read controlling emission keeps executing once in main, never
+ * repeated in count or per-vertex rast. Also verify chip policy selection
+ * routes M5 (G17G/G17S/G17C), native AGX3, and AGX2 to MAIN_IF_INDEPENDENT,
+ * while G18G stays on REPLAY. */
 static bool
-check_m5_unused_atomic_with_ssbo_read(void)
+check_main_mode_unused_atomic_with_ssbo_read(void)
 {
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G17G) ==
+         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G17S) ==
+         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G17C) ==
+         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G17P) ==
+         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G13G) ==
+         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   CHECK(hk_gs_side_effects_mode(AGX_CHIP_G18G) == POLY_GS_SIDE_EFFECTS_REPLAY);
+
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS M5 atomic plus SSBO read");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS MAIN atomic plus SSBO read");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
    b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -575,7 +607,7 @@ check_m5_unused_atomic_with_ssbo_read(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN, NULL));
    CHECK(count && rast);
    nir_validate_shader(b.shader, "GS M5 atomic + SSBO read main");
@@ -611,12 +643,17 @@ check_main_side_effects_fence_strip(void)
    b.shader->info.outputs_written = VARYING_BIT_POS;
 
    const uint64_t atomic_addr = 0x10009000000ull;
+   const uint64_t count_addr = 0x1000a000000ull;
+   /* A run-time trip count, so no unroll limit can remove the loop before
+    * the GS lowering sees it. */
+   nir_def *trips = nir_load_global(&b, 1, 32, nir_imm_int64(&b, count_addr),
+                                    .align_mul = 4);
    nir_variable *iter = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
    nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
    nir_push_loop(&b);
    {
       nir_def *i = nir_load_var(&b, iter);
-      nir_break_if(&b, nir_uge_imm(&b, i, 64));
+      nir_break_if(&b, nir_uge(&b, i, trips));
       nir_global_atomic(&b, 32, nir_imm_int64(&b, atomic_addr),
                         nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
       nir_fence_mem_to_tex_agx(&b);
@@ -634,7 +671,7 @@ check_main_side_effects_fence_strip(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(rast);
    nir_validate_shader(b.shader, "GS fence strip main");
@@ -687,7 +724,7 @@ check_independent_fallback_subgroup(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS subgroup fallback main");
@@ -746,7 +783,7 @@ check_independent_fallback_barrier(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(rast);
    nir_validate_shader(b.shader, "GS barrier fallback main");
@@ -800,7 +837,7 @@ check_independent_fallback_quad_ballot(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS quad_ballot_agx fallback main");
@@ -881,7 +918,7 @@ check_independent_fallback_unroll_mismatch(void)
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL, false,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS unroll mismatch main");
@@ -906,11 +943,13 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
-   bool valid = check_atomic_guard(false, false, POLY_GS_SIDE_EFFECTS_REPLAY);
-   valid &= check_atomic_guard(true, false, POLY_GS_SIDE_EFFECTS_REPLAY);
-   valid &= check_atomic_guard(true, true, POLY_GS_SIDE_EFFECTS_REPLAY);
-   valid &= check_atomic_guard(true, false, POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
-   valid &= check_atomic_guard(true, true, POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   bool valid = check_atomic_guard(false, false, false, POLY_GS_SIDE_EFFECTS_REPLAY);
+   valid &= check_atomic_guard(true, false, false, POLY_GS_SIDE_EFFECTS_REPLAY);
+   valid &= check_atomic_guard(true, false, true, POLY_GS_SIDE_EFFECTS_REPLAY);
+   valid &= check_atomic_guard(true, false, false, POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   valid &= check_atomic_guard(true, false, true, POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
+   valid &= check_atomic_guard(false, true, false, POLY_GS_SIDE_EFFECTS_REPLAY);
+   valid &= check_atomic_guard(false, true, false, POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
    for (unsigned dynamic = 0; dynamic < 2; ++dynamic)
       for (unsigned instances = 0; instances < 2; ++instances)
          valid &= check_split(dynamic, instances);
@@ -920,7 +959,7 @@ main(void)
    valid &= check_independent_fallback_atomic_reorder();
    for (unsigned kind = 0; kind < 4; ++kind)
       valid &= check_independent_fallback_mutable_read(kind);
-   valid &= check_m5_unused_atomic_with_ssbo_read();
+   valid &= check_main_mode_unused_atomic_with_ssbo_read();
    valid &= check_main_side_effects_fence_strip();
    valid &= check_independent_fallback_subgroup();
    valid &= check_independent_fallback_barrier();
