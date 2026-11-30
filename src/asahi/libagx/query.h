@@ -18,14 +18,8 @@ enum libagx_imm_write_kind {
    /* *address = value. */
    LIBAGX_IMM_WRITE_STORE = 0,
 
-   /* address is a poly_heap's bottom: free the heap (bottom = 0). The heap's
-    * allocators bump bottom before they check the allocation fits
-    * (poly_heap_alloc_offs(), poly_heap_try_alloc_offs()), so bottom > size
-    * (the next word) means one ran past the heap since the last reset; the
-    * uint32_t value bytes after address is then set to 1 first.
-    *
-    * shortcut: failed requests summing past 4 GiB in one pass wrap bottom and
-    * go unreported; the aborting allocators still report through printf. */
+   /* Reset the heap cursor. On exhaustion, first set the device status word
+    * at the byte offset in value relative to the cursor. */
    LIBAGX_IMM_WRITE_HEAP_RESET = 1,
 };
 

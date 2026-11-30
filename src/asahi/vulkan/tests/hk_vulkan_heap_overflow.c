@@ -7,7 +7,7 @@
  * setup allocates the vertex shader's outputs for every point from the heap
  * (poly_heap_try_alloc_offs()). 1024 points fit and must render; 32M points
  * keep at least 16 bytes each, 512 MiB, more than a 128 MiB slot (and far
- * from wrapping the 32-bit size), and vkQueueWaitIdle must then report
+ * from wrapping the 32-bit size), and the fence wait must then report
  * VK_ERROR_DEVICE_LOST. The overflowing draw writes nothing, so the
  * GPU never runs on unallocated memory. Needs the GPU.
  */
@@ -67,8 +67,11 @@ module(const uint32_t *code, size_t size)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   bool fit_only = argc == 2 && !strcmp(argv[1], "--fit-only");
+   if (argc != 1 && !fit_only)
+      return 2;
    VkInstance inst;
    CK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -76,8 +79,9 @@ main(void)
          .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
          .apiVersion = VK_API_VERSION_1_3}}, NULL, &inst));
    uint32_t n = 1;
-   CK(vkEnumeratePhysicalDevices(inst, &n, &pd) < 0 ? VK_ERROR_INITIALIZATION_FAILED
-                                                    : VK_SUCCESS);
+   VkResult enumerate = vkEnumeratePhysicalDevices(inst, &n, &pd);
+   if (!n || (enumerate != VK_SUCCESS && enumerate != VK_INCOMPLETE))
+      return 2;
    float prio = 1;
    CK(vkCreateDevice(pd, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -89,7 +93,7 @@ main(void)
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueCount = 1, .pQueuePriorities = &prio},
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
-         .geometryShader = VK_TRUE, .multiDrawIndirect = VK_FALSE}},
+         .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE}},
       NULL, &dev));
    VkQueue q;
    vkGetDeviceQueue(dev, 0, 0, &q);
@@ -101,7 +105,7 @@ main(void)
       .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
       .extent = {1, 1, 1}, .mipLevels = 1, .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT}, NULL, &img));
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT}, NULL, &img));
    VkMemoryRequirements mr;
    vkGetImageMemoryRequirements(dev, img, &mr);
    CK(vkBindImageMemory(dev, img, bind(mr, 0), 0));
@@ -115,16 +119,19 @@ main(void)
    VkBuffer ind;
    CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = 2 * sizeof(VkDrawIndirectCommand),
-      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT}, NULL, &ind));
+      .size = 2 * sizeof(VkDrawIndirectCommand) + 4,
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &ind));
    vkGetBufferMemoryRequirements(dev, ind, &mr);
    VkDeviceMemory ind_mem = bind(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
    CK(vkBindBufferMemory(dev, ind, ind_mem, 0));
    VkDrawIndirectCommand *cmds;
    CK(vkMapMemory(dev, ind_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cmds));
-   cmds[0] = (VkDrawIndirectCommand){.vertexCount = 1024, .instanceCount = 1};
+   cmds[0] = (VkDrawIndirectCommand){.vertexCount = 1024, .instanceCount = 1, .firstVertex = 1};
    cmds[1] = (VkDrawIndirectCommand){.vertexCount = 32u << 20, .instanceCount = 1};
+
+   uint32_t *pixel = (uint32_t *)&cmds[2];
+   *pixel = 0;
 
    VkPipelineLayout layout;
    CK(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -179,6 +186,15 @@ main(void)
          .commandPool = pool, .commandBufferCount = 1}, &cb));
       CK(vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+      VkImageMemoryBarrier image_barrier = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .image = img,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
       vkCmdBeginRendering(cb, &(VkRenderingInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
          .renderArea = {{0, 0}, {1, 1}}, .layerCount = 1,
@@ -191,11 +207,39 @@ main(void)
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
       vkCmdDrawIndirect(cb, ind, i * sizeof(VkDrawIndirectCommand), 1, 0);
       vkCmdEndRendering(cb);
+      if (i == 0) {
+         image_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+         image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         image_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+         image_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
+         vkCmdCopyImageToBuffer(cb, img, image_barrier.newLayout, ind, 1,
+            &(VkBufferImageCopy){.bufferOffset = 2 * sizeof(*cmds),
+               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+               .imageExtent = {1, 1, 1}});
+         VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &host, 0, NULL, 0, NULL);
+      }
       CK(vkEndCommandBuffer(cb));
+      VkFence fence;
+      CK(vkCreateFence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+                       NULL, &fence));
       VkResult r = vkQueueSubmit(q, 1, &(VkSubmitInfo){
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
-         .pCommandBuffers = &cb}, VK_NULL_HANDLE);
-      results[i] = r == VK_SUCCESS ? vkQueueWaitIdle(q) : r;
+         .pCommandBuffers = &cb}, fence);
+      results[i] = r == VK_SUCCESS ? vkWaitForFences(dev, 1, &fence, VK_TRUE, 10000000000ull) : r;
+      if (i == 0 && (results[0] != VK_SUCCESS || *pixel != UINT32_MAX)) {
+         fprintf(stderr, "fitting draw returned %d, pixel %#x (expected white)\n",
+                 results[0], *pixel);
+         return 1;
+      }
+      if (fit_only) {
+         puts("fitting draw: white RGBA8 pixel");
+         return 0;
+      }
       printf("%s draw (%u points): %d\n", i ? "overflowing" : "fitting",
              cmds[i].vertexCount, results[i]);
    }
