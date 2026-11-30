@@ -148,7 +148,13 @@ struct agx_velem_key {
    uint32_t divisor;
    uint16_t stride;
    uint8_t format;
-   bool instanced;
+   bool instanced : 1;
+
+   /* The attribute's address or stride is not a multiple of the element its
+    * format is fetched with, as VK_EXT_legacy_vertex_attributes allows: fetch
+    * it a byte at a time (agx_nir_lower_vbo()).
+    */
+   bool unaligned : 1;
 };
 
 struct agx_vs_prolog_key {

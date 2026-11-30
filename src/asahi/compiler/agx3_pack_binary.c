@@ -6247,9 +6247,12 @@ agx3_translate_local(enum agx_isa_encoding enc, const agx_instr *I,
    d->shift = d->width;
 
    const agx_index data = is_store ? I->src[0] : I->dest[0];
-   const enum agx_size expected =
-      d->width == AGX3_MEM_W32 ? AGX_SIZE_32 : AGX_SIZE_16;
    const bool packed_bytes = d->width == AGX3_MEM_W8 && I->memory_is_packed;
+   const bool packed_byte_load_32 =
+      !is_store && packed_bytes && I->mask == 0xf && data.size == AGX_SIZE_32;
+   const enum agx_size expected =
+      (d->width == AGX3_MEM_W32 || packed_byte_load_32) ? AGX_SIZE_32
+                                                       : AGX_SIZE_16;
    const unsigned halves = packed_bytes ? DIV_ROUND_UP(util_bitcount(I->mask), 2)
       : agx_size_align_16(expected) * util_bitcount(I->mask);
    if (!agx3_src_is_register(data) || data.memory || data.size != expected ||
@@ -20056,6 +20059,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              (I->dest[0].size==AGX_SIZE_16 || I->dest[0].size==AGX_SIZE_32) &&
              I->src[2].type==AGX_INDEX_IMMEDIATE && I->src[3].type==AGX_INDEX_IMMEDIATE &&
              I->src[2].value<=255 && I->src[3].value<=255 &&
+             !I->src[0].abs && !I->src[1].abs &&
              ((I->src[0].type==AGX_INDEX_IMMEDIATE && I->src[0].value==0 && agx3_vary_reg32(I->src[1])) ||
               (I->src[1].type==AGX_INDEX_IMMEDIATE && I->src[1].value==0 && agx3_vary_reg32(I->src[0])))) {
             const bool zero_first=I->src[0].type==AGX_INDEX_IMMEDIATE;
