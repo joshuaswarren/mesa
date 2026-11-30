@@ -115,33 +115,23 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
    size_t size = binary->b.info.binary_size;
 
-   if (uncompiled->type == MESA_SHADER_VERTEX ||
-       uncompiled->type == MESA_SHADER_TESS_EVAL ||
-       uncompiled->type == MESA_SHADER_FRAGMENT) {
+   /* Graphics mains are fast-linked from their CPU copy, and G17P's native
+    * compute Ioto program is built from the shader bytes at dispatch time.
+    * Every variant keeps the copy while its upload may still be retried. */
+   const bool keep_binary = uncompiled->type == MESA_SHADER_VERTEX ||
+                            uncompiled->type == MESA_SHADER_TESS_EVAL ||
+                            uncompiled->type == MESA_SHADER_FRAGMENT ||
+                            agx_chip_native_or_m5(screen->dev.chip);
 
+   if (size || keep_binary) {
       binary->b.binary = malloc(size);
       blob_copy_bytes(blob, binary->b.binary, size);
+   }
 
-      if (size) {
-         binary->bo = agx_bo_create(&screen->dev, size, 0,
-                                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-         memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
-      }
-   } else if (size) {
-      /* G17P's native compute Ioto program is built from the shader bytes at
-       * dispatch time, so a cached compute shader needs the CPU copy as well
-       * as its executable BO.  Keeping only the BO made the uncached dispatch
-       * work and the identical cached dispatch fail descriptor validation. */
-      binary->bo = agx_bo_create(&screen->dev, size, 0,
-                                 AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-      if (agx_chip_native_or_m5(screen->dev.chip)) {
-         /* Native compute Ioto programs need the cached CPU shader bytes. */
-         binary->b.binary = malloc(size);
-         blob_copy_bytes(blob, binary->b.binary, size);
-         memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
-      } else {
-         blob_copy_bytes(blob, agx_bo_map(binary->bo), size);
-      }
+   if (size && agx_upload_compiled_shader(&screen->dev, binary) &&
+       !keep_binary) {
+      free(binary->b.binary);
+      binary->b.binary = NULL;
    }
 
    blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
@@ -181,6 +171,11 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
 
       if (blob_read_uint8(blob))
          binary->gs_count = read_shader(screen, blob, uncompiled, false);
+
+      /* As agx_compile_variant(): the variant is only as usable as its parts */
+      binary->failed |= binary->pre_gs->failed ||
+                        (binary->gs_copy && binary->gs_copy->failed) ||
+                        (binary->gs_count && binary->gs_count->failed);
    }
 
    return binary;

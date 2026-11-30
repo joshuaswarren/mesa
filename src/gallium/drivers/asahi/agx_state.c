@@ -3238,13 +3238,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
    agx2_stats_util_debug(debug, _mesa_shader_stage_to_abbrev(nir->info.stage),
                          &compiled->b.info.stats);
 
-   if (compiled->b.info.binary_size && !secondary) {
-      compiled->bo = agx_bo_create(dev, compiled->b.info.binary_size, 0,
-                                   AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-
-      memcpy(agx_bo_map(compiled->bo), compiled->b.binary,
-             compiled->b.info.binary_size);
-   }
+   if (compiled->b.info.binary_size && !secondary)
+      agx_upload_compiled_shader(dev, compiled);
 
    agx_compute_shader_upload_sizes(compiled);
    return compiled;
@@ -3256,6 +3251,28 @@ agx_build_meta_shader_internal(struct agx_context *ctx,
                                size_t data_size, bool prolog, bool epilog,
                                unsigned cf_base, unsigned nr_samples,
                                bool internal_kernel);
+
+/* Out of memory, the variant is skipped like a refused one until a use
+ * retries the upload (asahi_fast_link, agx_drop_for_unusable_program). The
+ * variant is shared by every context of a share group, so a retry publishes
+ * the filled BO once and readers test the BO (agx_program_usable). */
+bool
+agx_upload_compiled_shader(struct agx_device *dev,
+                           struct agx_compiled_shader *cs)
+{
+   struct agx_bo *bo = agx_bo_create(dev, cs->b.info.binary_size, 0,
+                                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+   if (!bo) {
+      cs->upload_failed = true;
+      return false;
+   }
+
+   memcpy(agx_bo_map(bo), cs->b.binary, cs->b.info.binary_size);
+   if (p_atomic_cmpxchg(&cs->bo, NULL, bo) != NULL)
+      agx_bo_unreference(dev, bo);
+
+   return true;
+}
 
 static void
 agx_gallium_preprocess_nir(struct agx_device *dev, nir_shader *nir)
@@ -5282,7 +5299,8 @@ agx_update_shader(struct agx_context *ctx, struct agx_compiled_shader **out,
 static bool
 agx_program_usable(const struct agx_compiled_shader *cs)
 {
-   return cs != NULL && !cs->failed;
+   return cs != NULL && !cs->failed &&
+          (!cs->upload_failed || p_atomic_read(&cs->bo));
 }
 
 /*
@@ -5295,6 +5313,9 @@ agx_drop_for_unusable_program(struct agx_context *ctx,
                               struct agx_compiled_shader *cs, bool linked,
                               const char *stage)
 {
+   if (cs && cs->upload_failed && !p_atomic_read(&cs->bo))
+      agx_upload_compiled_shader(agx_device(ctx->base.screen), cs);
+
    if (agx_program_usable(cs) && linked)
       return false;
 
@@ -5305,12 +5326,14 @@ agx_drop_for_unusable_program(struct agx_context *ctx,
          cs->refusal_reported = true;
 
       mesa_loge("asahi: dropping work: the %s program is unusable (%s). This "
-                "is a driver gap; run with AGX_MESA_DEBUG=shaders to see the "
-                "instruction the backend refused.",
+                "is a driver gap unless out of memory; run with "
+                "AGX_MESA_DEBUG=shaders to see the instruction the backend "
+                "refused.",
                 stage,
-                cs == NULL     ? "no compiled variant"
-                : cs->failed   ? "the backend refused to encode it"
-                               : "it could not be linked");
+                cs == NULL                     ? "no compiled variant"
+                : cs->upload_failed && !cs->bo ? "no memory for its executable"
+                : cs->failed ? "the backend refused to encode it"
+                             : "it could not be linked");
    }
 
    return true;
@@ -5785,7 +5808,10 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
     * runs no API code at all. Refusing here keeps ctx->linked.* NULL, which
     * the draw path already treats as "this draw cannot be issued".
     */
-   if (key->main == NULL || key->main->failed)
+   if (key->main && key->main->upload_failed && !p_atomic_read(&key->main->bo))
+      agx_upload_compiled_shader(agx_device(ctx->base.screen), key->main);
+
+   if (!agx_program_usable(key->main))
       return NULL;
 
    struct agx_compiled_shader *prolog = NULL, *epilog = NULL;

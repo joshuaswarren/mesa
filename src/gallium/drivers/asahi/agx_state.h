@@ -302,6 +302,12 @@ struct agx_compiled_shader {
     */
    bool failed;
 
+   /* The executable BO could not be allocated. Until bo is set the variant
+    * is unusable (agx_program_usable); the binary is kept and
+    * agx_upload_compiled_shader() retried when the program is used.
+    */
+   bool upload_failed;
+
    /* Set once the draw/dispatch path has reported that this program is
     * unusable, so a refused shader logs once instead of once per draw.
     */
@@ -1398,6 +1404,9 @@ typedef void (*meta_shader_builder_t)(struct nir_builder *b, const void *key);
 void agx_init_meta_shaders(struct agx_context *ctx);
 
 void agx_destroy_meta_shaders(struct agx_context *ctx);
+
+bool agx_upload_compiled_shader(struct agx_device *dev,
+                                struct agx_compiled_shader *cs);
 
 struct agx_compiled_shader *agx_build_meta_shader(struct agx_context *ctx,
                                                   meta_shader_builder_t builder,
