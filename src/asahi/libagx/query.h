@@ -13,12 +13,28 @@ struct libagx_xfb_counter_copy {
    DEVICE(uint32_t) src[4];
 };
 
+/* What libagx_write_u32s does with an entry. */
+enum libagx_imm_write_kind {
+   /* *address = value. */
+   LIBAGX_IMM_WRITE_STORE = 0,
+
+   /* address is a poly_heap's bottom: free the heap (bottom = 0). The heap's
+    * allocators bump bottom before they check the allocation fits
+    * (poly_heap_alloc_offs(), poly_heap_try_alloc_offs()), so bottom > size
+    * (the next word) means one ran past the heap since the last reset; the
+    * uint32_t value bytes after address is then set to 1 first.
+    *
+    * shortcut: failed requests summing past 4 GiB in one pass wrap bottom and
+    * go unreported; the aborting allocators still report through printf. */
+   LIBAGX_IMM_WRITE_HEAP_RESET = 1,
+};
+
 struct libagx_imm_write {
    DEVICE(uint32_t) address;
    uint32_t value;
-   /* i386 aligns uint64_t to 4 bytes in structs: without this word the host
-    * packs 12-byte elements while libagx_write_u32s reads 16-byte ones. */
-   uint32_t pad;
+   /* enum libagx_imm_write_kind. It also keeps the element 16 bytes on i386,
+    * which aligns uint64_t to 4 bytes in structs. */
+   uint32_t kind;
 };
 static_assert(sizeof(struct libagx_imm_write) == 16,
               "struct libagx_imm_write must match the device layout");

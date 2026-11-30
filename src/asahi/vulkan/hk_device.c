@@ -186,8 +186,9 @@ hk_upload_rodata(struct hk_device *dev)
     * own buffer object so the sampler table next to the texel-fetch sampler
     * never changes after device creation.
     */
+   const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
-                                       HK_HEAP_SLOTS * sizeof(struct poly_heap),
+                                       heap_descs_B + sizeof(uint32_t),
                                        0, 0, "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
@@ -195,8 +196,11 @@ hk_upload_rodata(struct hk_device *dev)
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, HK_HEAP_SLOTS * sizeof(struct poly_heap));
+   memset(heap_map, 0, heap_descs_B + sizeof(uint32_t));
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
+   dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
+   dev->rodata.heap_overflow =
+      (const uint32_t *)((const uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -587,6 +591,21 @@ static VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
+   /* A geometry, tessellation or index pass needed more of the geometry heap
+    * than its slot holds: the pass dropped draws or ran on unwritten
+    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
+    * if it printed one, comes first. Checked first: running on unwritten
+    * parameters may also have failed the VM, but this is the cause. */
+   if (dev->rodata.heap_overflow &&
+       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
+      /* vk_device_set_lost() logs only to debug messengers in release
+       * builds; this line always reaches stderr, once. */
+      mesa_loge("geometry heap overflow: a geometry, tessellation or index "
+                "pass needed more than its %u MiB heap slot; device lost",
+                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
+      return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+   }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */

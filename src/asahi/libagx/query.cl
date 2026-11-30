@@ -180,7 +180,15 @@ KERNEL(32)
 libagx_write_u32s(constant struct libagx_imm_write *p)
 {
    uint id = cl_global_id.x;
-   *(p[id].address) = p[id].value;
+   global uint32_t *address = p[id].address;
+   if (p[id].kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
+      /* poly_heap's size follows bottom (hk_queue_reset_heap()). */
+      if (address[0] > address[1])
+         *(global uint32_t *)((global uchar *)address + p[id].value) = 1;
+      *address = 0;
+   } else {
+      *address = p[id].value;
+   }
 }
 
 KERNEL(1)

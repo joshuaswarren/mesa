@@ -131,6 +131,9 @@ struct hk_gen1_as_window {
 struct hk_frame_anatomy;
 struct hk_compute_kick;
 
+/* Size of one geometry heap slot (hk_cmd_draw.c). */
+#define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -346,6 +349,10 @@ struct hk_device {
        * mutation cannot reach the sampler table above. */
       struct agx_bo *heap_bo;
       uint64_t heap;
+      /* After the heap descriptors: set by the GPU when a pass ran past its
+       * heap (hk_queue_reset_heap()), read by hk_check_status(). */
+      uint64_t heap_overflow_addr;
+      const uint32_t *heap_overflow;
    } rodata;
 
    uint32_t heap_next_slot;
