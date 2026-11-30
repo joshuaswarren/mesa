@@ -29,6 +29,132 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    }
 }
 
+/*
+ * Build a GPU-authored AGX3 VDM sub-stream (and per-draw Ioto vertex programs
+ * when the vertex shader reads base parameters or draw ID) for multi-draw
+ * indirect and indirect-count draws. Four consecutive lanes cooperate on each
+ * draw record using 128-bit coalesced transfers with in-register patching; draw
+ * `count` writes the returning VDM Stream Link so culled slots above `count`
+ * are never parsed by the VDM.
+ */
+KERNEL(128)
+libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc)
+{
+   libagx_build_indirect_vdm_sublane(desc, cl_global_id.x);
+}
+
+static inline uint32_t
+libagx_wg_scan_exclusive_u32(uint32_t val, local uint32_t *sh_sg_sums,
+                             local uint32_t *sh_total, uint32_t *total_out)
+{
+   const uint32_t sg_id = get_sub_group_id();
+   const uint32_t sg_lid = get_sub_group_local_id();
+   const uint32_t sg_size = get_sub_group_size();
+   const uint32_t sg_count = get_num_sub_groups();
+
+   const uint32_t sg_off = sub_group_scan_exclusive_add(val);
+   if (sg_lid == sg_size - 1u)
+      sh_sg_sums[sg_id] = sg_off + val;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (sg_id == 0u) {
+      const uint32_t v = sg_lid < sg_count ? sh_sg_sums[sg_lid] : 0u;
+      const uint32_t off = sub_group_scan_exclusive_add(v);
+      if (sg_lid < sg_count)
+         sh_sg_sums[sg_lid] = off;
+      if (sg_lid == sg_count - 1u)
+         *sh_total = off + v;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   *total_out = *sh_total;
+   return sh_sg_sums[sg_id] + sg_off;
+}
+
+/*
+ * Multi-workgroup parallel chunked coalescing indirect VDM builder: each
+ * 256-thread workgroup handles one 256-draw chunk (1 draw/lane), compacts
+ * non-empty draws, merges contiguous runs in O(1) subgroup+shared scans,
+ * stamps its chunk VDM slice and per-run Ioto vertex programs, and appends a
+ * VDM Stream Link to the next active chunk (or directly to return_link_compact
+ * on the last active chunk). Tail workgroups past `count` exit immediately.
+ */
+KERNEL(256)
+libagx_build_indirect_vdm_coalesce(
+   constant struct libagx_indirect_vdm_coalesce_desc *desc)
+{
+   local struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
+   local uint32_t sh_total;
+
+   const uint32_t lid = cl_local_id.x;
+   const uint32_t wg = cl_group_id.x;
+   const uint32_t count = libagx_indirect_vdm_coalesce_count(desc);
+   const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+
+   if (wg_start >= count) {
+      if (wg == 0u && lid == 0u) {
+         global uint32_t *vdm_out = (global uint32_t *)(uintptr_t)desc->base.sub_vdm;
+         const uint64_t target = desc->base.return_link_compact;
+         vdm_out[0] = 0x80000000u | (uint32_t)(target >> 32);
+         vdm_out[1] = (uint32_t)target;
+      }
+      return;
+   }
+
+   struct libagx_indirect_cmd_u32 cmd = {0};
+   const uint32_t nonempty =
+      libagx_indirect_vdm_coalesce_chunk_load(desc, wg, lid, count, &cmd);
+   uint32_t num_nonempty = 0u;
+   const uint32_t compact_idx =
+      libagx_wg_scan_exclusive_u32(nonempty, sh_sg_sums, &sh_total, &num_nonempty);
+
+   if (num_nonempty == 0u) {
+      libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, 0u, sh_cmd,
+                                              sh_run_start, sh_run_end);
+      return;
+   }
+
+   if (nonempty)
+      sh_cmd[compact_idx] = cmd;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   uint32_t is_start = 0u, is_end = 0u;
+   libagx_indirect_vdm_coalesce_chunk_classify(sh_cmd, lid, num_nonempty,
+                                               &is_start, &is_end);
+   uint32_t num_runs = 0u;
+   const uint32_t run_id =
+      libagx_wg_scan_exclusive_u32(is_start, sh_sg_sums, &sh_total, &num_runs);
+
+   if (is_start)
+      sh_run_start[run_id] = (uint16_t)lid;
+   if (is_end)
+      sh_run_end[(run_id + is_start) - 1u] = (uint16_t)lid;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
+                                           sh_cmd, sh_run_start, sh_run_end);
+}
+
+/*
+ * Fast path for drawIndirectCount: instead of copying and predicating every
+ * indirect command and letting VDM execute all maxDrawCount records, patch a
+ * non-returning VDM_STREAM_LINK over draw `*draw_count`'s first 8 bytes so VDM
+ * jumps straight past the remaining records.
+ */
+KERNEL(1)
+libagx_patch_vdm_indirect_count(
+   global struct libagx_vdm_truncate_state *state,
+   constant struct libagx_vdm_draw_span *spans, constant uint32_t *draw_count,
+   uint32_t num_spans, uint32_t max_draw_count, uint32_t link_w0,
+   uint32_t link_w1)
+{
+   libagx_vdm_patch_indirect_count_impl(state, spans, draw_count, num_spans,
+                                        max_draw_count, link_w0, link_w1);
+}
+
 /* VK_EXT_transform_feedback exposes the byte count written by streamout as a
  * draw source.  Generate the complete VkDrawIndirectCommand on the GPU so a
  * producer earlier in this command buffer never needs CPU readback. */
@@ -81,6 +207,28 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    record[1] = enabled ? grid[1] * local_y : local_y;
    record[2] = enabled ? grid[2] * local_z : local_z;
    *flag = enabled ? 1 : 0;
+}
+
+/* Account for one view's task dispatch. An indirect or conditional draw
+ * publishes its effective predicate in libagx_m5_task_dispatch. */
+KERNEL(1)
+libagx_m5_count_task_invocations(constant uint32_t *grid,
+                                 constant uint32_t *execute,
+                                 global uint32_t *statistic,
+                                 uint32_t local_size)
+{
+   if (execute && !*execute)
+      return;
+
+   /* A single legal task draw can reach 2^32 invocations. Accumulate the
+    * 64-bit report using native 32-bit atomics, including the carry when
+    * earlier draws have already incremented the low word. */
+   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
+   uint32_t low = invocations;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (invocations >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
 }
 
 /*
@@ -392,15 +540,21 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                                ushort restart, uint32_t restart_index,
                                enum agx_chip chip, enum agx_primitive topology,
-                               enum agx_index_size index_size__3)
+                               enum agx_index_size index_size__3,
+                               uint32_t batch_count)
 {
-   constant struct libagx_robust_index_draw *draw = draws + get_group_id(0);
+   uint g = get_group_id(0);
+   constant struct libagx_robust_index_draw *draw = draws + g;
+   uint64_t empty_draw_jump =
+      get_sub_group_local_id() == 0
+         ? libagx_robust_index_coalesce_empty_jump(draws, g, batch_count, chip)
+         : 0;
    libagx_draw_robust_index_impl(
       (global uint32_t *)draw->vdm, heap, printf_buffer,
       (constant VkDrawIndexedIndirectCommand *)draw->command, in_buf_ptr,
       in_buf_range_B, restart, restart_index, chip, topology,
-      draw->draw_state_offset,
-      draw->render_state_emitted, draw->empty_draw_jump, index_size__3);
+      draw->draw_state_offset, draw->render_state_emitted, empty_draw_jump,
+      index_size__3);
 }
 
 /*
@@ -436,6 +590,25 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
  * be copied to for the kernels to read, or zero when the record already holds
  * them.  `handles` lists each kernel's raygen handle index.
  */
+/* Same non-wrapping round-up as hk_rt_launch_group_count: 8x4 tiles for 2D/3D
+ * launches (height > 1) with 32-lane workgroups, 32x1 strips for 1D launches. */
+static inline uint2
+libagx_trace_rays_group_count(uint32_t width, uint32_t height,
+                              uint32_t local_size_x_log2)
+{
+   if (local_size_x_log2 == 5u && height > 1u) {
+      return (uint2)(
+         (width >> 3u) + ((width & 7u) ? 1u : 0u),
+         (height >> 2u) + ((height & 3u) ? 1u : 0u)
+      );
+   }
+   const uint32_t mask = (1u << local_size_x_log2) - 1u;
+   return (uint2)(
+      (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u),
+      height
+   );
+}
+
 KERNEL(1)
 libagx_trace_rays_select_setup(constant uint64_t *record,
                                global uint32_t *out_record_dims,
@@ -455,11 +628,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   /* Same non-wrapping round-up as libagx_trace_rays_indirect_setup and
-    * hk_rt_launch_group_count. */
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
-   const uint32_t groups_x =
-      (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u);
+   const uint2 groups_xy =
+      libagx_trace_rays_group_count(width, height, local_size_x_log2);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
    const uint32_t selected = *raygen_handle;
@@ -467,8 +637,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
    for (uint32_t k = 0; k < kernel_count; ++k) {
       const bool run = handles[k] == selected;
       out_groups[k] = (VkDispatchIndirectCommand){
-         .x = run ? groups_x : 0u,
-         .y = run ? height : 0u,
+         .x = run ? groups_xy.x : 0u,
+         .y = run ? groups_xy.y : 0u,
          .z = run ? depth : 0u,
       };
    }
@@ -509,9 +679,10 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
-   const uint32_t groups_x =
-      (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u);
+   const uint2 groups_xy =
+      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint32_t groups_x = groups_xy.x;
+   const uint32_t groups_y = groups_xy.y;
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
    const uint32_t selected = *raygen_handle;
@@ -522,23 +693,23 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
          chosen = k;
    }
 
-   const bool run = chosen < kernel_count && groups_x && height && depth;
+   const bool run = chosen < kernel_count && groups_x && groups_y && depth;
    *out_groups = (VkDispatchIndirectCommand){
       .x = run ? groups_x : 0u,
-      .y = run ? height : 0u,
+      .y = run ? groups_y : 0u,
       .z = run ? depth : 0u,
    };
 
    constant uint32_t *t = templates + 11u * (run ? chosen : 0u);
    uint32_t word0 = t[0];
-   if (!run || (height < 2u && depth < 2u))
+   if (!run || (groups_y < 2u && depth < 2u))
       word0 &= 0xfff1ffffu;
    slot[1] = word0;
    slot[2] = t[1];
    slot[3] = t[2];
    slot[4] = t[3];
    slot[5] = run ? (groups_x << local_size_x_log2) : 0u;
-   slot[6] = run ? height : 0u;
+   slot[6] = run ? groups_y : 0u;
    slot[7] = run ? depth : 0u;
    slot[8] = run ? t[7] : 0u;
    slot[9] = run ? t[8] : 0u;
@@ -578,10 +749,73 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
     * test-hk-ray-tracing-core pins the two together at the top of the range;
     * the first version of this kernel used the wrapping form and that test is
     * what caught it. */
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
+   const uint2 groups_xy =
+      libagx_trace_rays_group_count(width, height, local_size_x_log2);
    *out_groups = (VkDispatchIndirectCommand){
-      .x = (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u),
-      .y = height,
+      .x = groups_xy.x,
+      .y = groups_xy.y,
       .z = depth,
    };
+}
+
+/* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G
+ * so an indirect compute stream never submits an empty or zero-sized launch. */
+KERNEL(1)
+libagx_g18_noop(global uint32_t *scratch)
+{
+   *scratch = 0u;
+}
+
+/* Materialize a 48-byte sealed G18G direct CDM stream (40-byte direct launch +
+ * 4-byte strong barrier + 4-byte terminate) from an indirect grid buffer.
+ * mode_local == 0 (INDIRECT_GLOBAL): in_grid[0..2] are group counts, local size
+ * comes from local_{x,y,z}; in_grid[3..5] are not read.
+ * mode_local != 0 (INDIRECT_LOCAL): in_grid[0..2] are global thread counts and
+ * in_grid[3..5] are local sizes.
+ * If any dimension is zero, emit the pre-built 1-thread no-op launch instead. */
+KERNEL(1)
+libagx_g18_indirect_launch(constant uint32_t *in_grid,
+                           constant uint32_t *tmpl,
+                           constant uint32_t *noop_tmpl,
+                           global uint32_t *out_stream,
+                           uint32_t local_x,
+                           uint32_t local_y,
+                           uint32_t local_z,
+                           uint32_t mode_local)
+{
+   uint32_t gx = in_grid[0];
+   uint32_t gy = in_grid[1];
+   uint32_t gz = in_grid[2];
+   uint32_t lx = local_x;
+   uint32_t ly = local_y;
+   uint32_t lz = local_z;
+   if (mode_local) {
+      lx = in_grid[3];
+      ly = in_grid[4];
+      lz = in_grid[5];
+   }
+
+   uint32_t tx = mode_local ? gx : (gx * lx);
+   uint32_t ty = mode_local ? gy : (gy * ly);
+   uint32_t tz = mode_local ? gz : (gz * lz);
+   bool run = (gx != 0u) && (gy != 0u) && (gz != 0u) &&
+              (lx != 0u) && (ly != 0u) && (lz != 0u);
+
+   constant uint32_t *src = run ? tmpl : noop_tmpl;
+   uint32_t word0 = src[0];
+   if (run && ty < 2u && tz < 2u)
+      word0 &= 0xfff1ffffu;
+
+   out_stream[0] = word0;
+   out_stream[1] = src[1];
+   out_stream[2] = src[2];
+   out_stream[3] = src[3];
+   out_stream[4] = run ? tx : src[4];
+   out_stream[5] = run ? ty : src[5];
+   out_stream[6] = run ? tz : src[6];
+   out_stream[7] = run ? lx : src[7];
+   out_stream[8] = run ? ly : src[8];
+   out_stream[9] = run ? lz : src[9];
+   out_stream[10] = src[10];
+   out_stream[11] = src[11];
 }

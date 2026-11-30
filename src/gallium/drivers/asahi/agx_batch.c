@@ -18,6 +18,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_range.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 #include "vdrm.h"
 
@@ -173,7 +174,7 @@ agx_encoder_bind_vdm_alias(struct agx_device *dev, struct agx_encoder *encoder)
    assert(encoder->g17p_vdm_alias);
 }
 
-static void
+void
 agx_encoder_cleanup(struct agx_device *dev, struct agx_encoder *encoder)
 {
    agx_bo_unreference(dev, encoder->bo);
@@ -275,19 +276,25 @@ agx_append_m5_compute_resources(struct agx_device *dev,
 /* Compute commands for the recorded dispatches first..end-1 of the batch's
  * count, one command each (see agx_batch_submit()). Each waits on the one
  * before it in its submission, the first on the queue's earlier submissions
- * (barrier 0). The batch's compute timestamps bracket all of its commands,
- * across submissions. */
+ * (barrier 0), or, when the batch is unordered, on nothing: the kernel may
+ * then run it beside them (agx_kernel_compute_overlap_supported()). The
+ * batch's compute timestamps bracket all of its commands, across
+ * submissions. */
 static void
 agx_append_m5_compute_commands(struct agx_batch *batch,
                                const struct drm_asahi_cmd_compute *compute,
                                unsigned first, unsigned end, unsigned count,
-                               struct util_dynarray *cmdbuf)
+                               bool unordered, struct util_dynarray *cmdbuf)
 {
    const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
    for (unsigned i = first; i < end; ++i) {
-      struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, i - first);
+      struct drm_asahi_cmd_header header =
+         unordered && i == first
+            ? agx_cmd_header(true, DRM_ASAHI_BARRIER_NONE,
+                             DRM_ASAHI_BARRIER_NONE)
+            : agx_cmd_header(true, 0, i - first);
       struct drm_asahi_cmd_compute one = *compute;
       one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
       one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
@@ -359,12 +366,22 @@ agx_batch_init(struct agx_context *ctx,
     * copy (agx_blit) reloads from the single-sample image. */
    batch->g17p_resolve_reload = false;
    batch->g17p_resolve_preserve = key->resolve != NULL;
+   batch->g17g_mrt_resident = false;
+   batch->g17p_resolve_blit_attached = false;
    batch->seqnum = ++ctx->batches.seqnum;
    batch->g17p_fragment_program = 0;
    batch->vs_root_valid = false;
+   batch->uploaded_attribs = 0;
+   memset(batch->uniforms.attrib_base, 0, sizeof(batch->uniforms.attrib_base));
+   memset(batch->uniforms.attrib_clamp, 0, sizeof(batch->uniforms.attrib_clamp));
    batch->g17p_emrt_heap = 0;
    batch->g17p_fragment_shader = NULL;
    batch->g17p_fragment_linked = NULL;
+   batch->g17p_bind_tail_latched = false;
+   batch->g17p_have_latched_vs = false;
+   batch->g17p_latched_vs_shader = NULL;
+   batch->repeat.valid = false;
+   batch->repeat.program_ok = false;
 
    agx_bo_reference(screen->rodata);
    agx_pool_init(&batch->pool, dev, "Batch pool", 0, true);
@@ -383,6 +400,13 @@ agx_batch_init(struct agx_context *ctx,
       _mesa_hash_table_clear(batch->bo_list.ranges, NULL);
       util_dynarray_clear(&batch->bo_list.range_list);
    }
+   memset(batch->bo_list.recent_bos, 0, sizeof(batch->bo_list.recent_bos));
+   batch->bo_list.recent_bo_next = 0;
+   memset(batch->bo_list.recent_range_bos, 0,
+          sizeof(batch->bo_list.recent_range_bos));
+   memset(batch->bo_list.recent_range_idx, 0,
+          sizeof(batch->bo_list.recent_range_idx));
+   batch->bo_list.recent_range_next = 0;
 
    if (agx_batch_is_compute(batch)) {
       batch->cdm = agx_encoder_allocate(batch, dev);
@@ -412,6 +436,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->feedback = 0;
    memset(batch->uploaded_clear_color, 0, sizeof(batch->uploaded_clear_color));
    memset(batch->clear_color, 0, sizeof(batch->clear_color));
+   batch->zero_sink = 0;
    batch->clear_depth = 0;
    batch->clear_stencil = 0;
    batch->varyings = 0;
@@ -424,6 +449,13 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
    batch->incoherent_writes = false;
+   batch->coherent_writes = false;
+   batch->storage_dispatches = 0;
+   batch->compute_internal = false;
+   batch->storage_min_threads = UINT64_MAX;
+   batch->barrier_epoch = ctx->memory_barrier_epoch;
+   batch->storage_only = false;
+   batch->vtx_needs_render_barrier = false;
    agx_bo_unreference(dev, batch->sampler_heap.bo);
    batch->sampler_heap.bo = NULL;
    batch->sampler_heap.count = 0;
@@ -508,6 +540,11 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
+   if (ctx->last_submit_batch == batch)
+      ctx->last_submit_batch = NULL;
+   if (batch->exported_fence)
+      agx_fence_reference(ctx->base.screen, &batch->exported_fence, NULL);
+
    assert(batch->ctx == ctx);
    assert(!batch->submit_quarantined);
    assert(agx_batch_is_submitted(batch));
@@ -557,7 +594,7 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
                  "nonzero=%zu full=%zu samples=%u first=0x%zx last=0x%zx "
                  "quarters=%zu,%zu,%zu,%zu residues4=%zu,%zu,%zu,%zu\n",
                  (unsigned long long)agx_map_gpu(rt), size, nonzero, full,
-                 util_res_sample_count(&rt->base), first, last,
+                 util_res_sample_count(&rt->base.b), first, last,
                  quarters[0], quarters[1], quarters[2], quarters[3],
                  residues[0], residues[1], residues[2], residues[3]);
       }
@@ -647,6 +684,22 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
       ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
 }
 
+static void
+agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
+                 bool completed)
+{
+   agx_check_batch_fence(ctx, batch);
+
+   if (completed) {
+      if (batch->exported_fence)
+         p_atomic_set(&batch->exported_fence->signaled, true);
+      if (ctx->last_submit_batch == batch)
+         ctx->last_submit_complete = true;
+   }
+
+   agx_batch_cleanup(ctx, batch, false);
+}
+
 int
 agx_cleanup_batches(struct agx_context *ctx)
 {
@@ -662,8 +715,14 @@ agx_cleanup_batches(struct agx_context *ctx)
       if (ctx->batches.slots[i].submit_quarantined)
          continue;
 
-      batches[count] = &ctx->batches.slots[i];
-      syncobjs[count++] = ctx->batches.slots[i].syncobj;
+      struct agx_batch *batch = &ctx->batches.slots[i];
+      if (batch->exported_fence && p_atomic_read(&batch->exported_fence->signaled)) {
+         agx_retire_batch(ctx, batch, true);
+         return i;
+      }
+
+      batches[count] = batch;
+      syncobjs[count++] = batch->syncobj;
    }
 
    if (!count)
@@ -675,8 +734,7 @@ agx_cleanup_batches(struct agx_context *ctx)
       return -1;
 
    assert(first < AGX_MAX_BATCHES);
-   agx_check_batch_fence(ctx, batches[first]);
-   agx_batch_cleanup(ctx, batches[first], false);
+   agx_retire_batch(ctx, batches[first], true);
    return agx_batch_idx(batches[first]);
 }
 
@@ -796,24 +854,41 @@ static void
 agx_batch_note_range(struct agx_batch *batch, struct agx_resource *rsrc,
                      uint64_t start, uint64_t end)
 {
-   if (rsrc->base.target != PIPE_BUFFER)
+   if (rsrc->base.b.target != PIPE_BUFFER)
       return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(batch->bo_list.recent_range_bos); ++i) {
+      if (batch->bo_list.recent_range_bos[i] == rsrc->bo) {
+         struct agx_bo_range *r = util_dynarray_element(
+            &batch->bo_list.range_list, struct agx_bo_range,
+            batch->bo_list.recent_range_idx[i]);
+         r->start = MIN2(r->start, start);
+         r->end = MAX2(r->end, end);
+         return;
+      }
+   }
 
    struct hash_entry *e =
       _mesa_hash_table_search(batch->bo_list.ranges, rsrc->bo);
    if (e) {
+      unsigned idx = (uintptr_t)e->data - 1;
       struct agx_bo_range *r = util_dynarray_element(
-         &batch->bo_list.range_list, struct agx_bo_range,
-         (uintptr_t)e->data - 1);
+         &batch->bo_list.range_list, struct agx_bo_range, idx);
       r->start = MIN2(r->start, start);
       r->end = MAX2(r->end, end);
+      unsigned slot = batch->bo_list.recent_range_next++ & 3u;
+      batch->bo_list.recent_range_bos[slot] = rsrc->bo;
+      batch->bo_list.recent_range_idx[slot] = idx;
    } else {
       struct agx_bo_range r = {start, end};
       util_dynarray_append(&batch->bo_list.range_list, r);
-      _mesa_hash_table_insert(
-         batch->bo_list.ranges, rsrc->bo,
-         (void *)(uintptr_t)util_dynarray_num_elements(
-            &batch->bo_list.range_list, struct agx_bo_range));
+      unsigned count = util_dynarray_num_elements(&batch->bo_list.range_list,
+                                                  struct agx_bo_range);
+      _mesa_hash_table_insert(batch->bo_list.ranges, rsrc->bo,
+                              (void *)(uintptr_t)count);
+      unsigned slot = batch->bo_list.recent_range_next++ & 3u;
+      batch->bo_list.recent_range_bos[slot] = rsrc->bo;
+      batch->bo_list.recent_range_idx[slot] = count - 1;
    }
 }
 
@@ -825,7 +900,7 @@ agx_batch_touches_range(struct agx_batch *batch, struct agx_resource *rsrc,
 {
    if (!agx_batch_uses_bo(batch, rsrc->bo))
       return false;
-   if (rsrc->base.target != PIPE_BUFFER || (start == 0 && end == AGX_RANGE_ALL))
+   if (rsrc->base.b.target != PIPE_BUFFER || (start == 0 && end == AGX_RANGE_ALL))
       return true;
 
    struct hash_entry *e =
@@ -959,6 +1034,30 @@ static void agx_batch_reads_internal(struct agx_batch *batch,
                                      uint64_t start, uint64_t end);
 
 void
+agx_batch_note_vtx_read(struct agx_batch *batch, struct agx_resource *rsrc)
+{
+   if (batch->vtx_needs_render_barrier || !rsrc || !rsrc->bo)
+      return;
+
+   struct agx_bo *bo = rsrc->bo;
+   struct agx_batch *writer = agx_writer_get(batch->ctx, bo->handle);
+   if ((writer && writer != batch) || (bo->flags & AGX_BO_SHARED) ||
+       agx_bo_writer_syncobj(p_atomic_read(&bo->writer)) != 0) {
+      batch->vtx_needs_render_barrier = true;
+      return;
+   }
+
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo) {
+      struct agx_bo *sbo = rsrc->separate_stencil->bo;
+      struct agx_batch *swriter = agx_writer_get(batch->ctx, sbo->handle);
+      if ((swriter && swriter != batch) || (sbo->flags & AGX_BO_SHARED) ||
+          agx_bo_writer_syncobj(p_atomic_read(&sbo->writer)) != 0) {
+         batch->vtx_needs_render_barrier = true;
+      }
+   }
+}
+
+void
 agx_batch_reads(struct agx_batch *batch, struct agx_resource *rsrc)
 {
    agx_batch_reads_internal(batch, rsrc, 0, AGX_RANGE_ALL);
@@ -985,7 +1084,7 @@ agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
       agx_batch_add_bo(batch, rsrc->separate_stencil->bo);
 
    /* Don't hazard track fake resources internally created for meta */
-   if (!rsrc->base.screen)
+   if (!rsrc->base.b.screen)
       return;
 
    batch_debug(batch, "Reads BO @ 0x%" PRIx64 " (%s)", rsrc->bo->va->addr,
@@ -995,8 +1094,10 @@ agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
     * with its own writer (a stencil-only blit renders to it alone), and the
     * BO was just added to this batch, so its writer is a hazard too.
     */
-   agx_flush_writer_except(batch->ctx, rsrc, batch, "Read from another batch",
-                            false);
+   struct agx_batch *writer = agx_writer_get(batch->ctx, rsrc->bo->handle);
+   if (unlikely(writer && writer != batch))
+      agx_flush_writer_except(batch->ctx, rsrc, batch, "Read from another batch",
+                              false);
 
    /* A combined depth/stencil read also retains the separate stencil BO.
     * Its writer may differ after a plane-by-plane blit, so resolve that
@@ -1008,17 +1109,21 @@ agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
 
 static void
 agx_batch_writes_internal(struct agx_batch *batch, struct agx_resource *rsrc,
-                          unsigned level, uint64_t start, uint64_t end)
+                          unsigned level, uint64_t start, uint64_t end,
+                          bool storage)
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
 
    assert(batch->initialized);
 
+   if (!storage)
+      batch->coherent_writes = true;
+
    agx_flush_readers_except_range(ctx, rsrc, batch, "Write from other batch",
                                   false, start, end);
 
-   BITSET_SET(rsrc->data_valid, level);
+   agx_resource_set_valid(rsrc, level);
 
    /* Nothing to do if we're already writing */
    if (writer == batch) {
@@ -1047,27 +1152,59 @@ agx_batch_writes_internal(struct agx_batch *batch, struct agx_resource *rsrc,
                rsrc->bo->label ? rsrc->bo->label : "unlabelled");
 }
 
+static void
+agx_batch_writes_whole(struct agx_batch *batch, struct agx_resource *rsrc,
+                       unsigned level, bool storage)
+{
+   agx_batch_writes_internal(batch, rsrc, level, 0, AGX_RANGE_ALL, storage);
+
+   if (rsrc->base.b.target == PIPE_BUFFER) {
+      /* Assume BOs written by the GPU are fully valid */
+      agx_valid_buffer_range_set_full(rsrc);
+   }
+}
+
+static void
+agx_batch_writes_buffer_range(struct agx_batch *batch,
+                              struct agx_resource *rsrc, unsigned offset,
+                              unsigned size, bool storage)
+{
+   assert(rsrc->base.b.target == PIPE_BUFFER);
+   agx_batch_writes_internal(batch, rsrc, 0, offset, (uint64_t)offset + size,
+                             storage);
+   agx_valid_buffer_range_add(rsrc, offset, offset + size);
+}
+
 void
 agx_batch_writes(struct agx_batch *batch, struct agx_resource *rsrc,
                  unsigned level)
 {
-   agx_batch_writes_internal(batch, rsrc, level, 0, AGX_RANGE_ALL);
-
-   if (rsrc->base.target == PIPE_BUFFER) {
-      /* Assume BOs written by the GPU are fully valid */
-      rsrc->valid_buffer_range.start = 0;
-      rsrc->valid_buffer_range.end = ~0;
-   }
+   agx_batch_writes_whole(batch, rsrc, level, false);
 }
 
 void
 agx_batch_writes_range(struct agx_batch *batch, struct agx_resource *rsrc,
                        unsigned offset, unsigned size)
 {
-   assert(rsrc->base.target == PIPE_BUFFER);
-   agx_batch_writes_internal(batch, rsrc, 0, offset, (uint64_t)offset + size);
-   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset,
-                  offset + size);
+   agx_batch_writes_buffer_range(batch, rsrc, offset, size, false);
+}
+
+/* Writes through a shader storage binding: SSBOs, images and global
+ * buffers. GL orders them against later commands only at a memory barrier.
+ */
+void
+agx_batch_writes_storage(struct agx_batch *batch, struct agx_resource *rsrc,
+                         unsigned level)
+{
+   agx_batch_writes_whole(batch, rsrc, level, true);
+}
+
+void
+agx_batch_writes_storage_range(struct agx_batch *batch,
+                               struct agx_resource *rsrc, unsigned offset,
+                               unsigned size)
+{
+   agx_batch_writes_buffer_range(batch, rsrc, offset, size, true);
 }
 
 static bool
@@ -1077,24 +1214,37 @@ agx_get_in_sync(struct agx_context *ctx, uint32_t *syncobj)
    *syncobj = 0;
 
    if (ctx->in_sync_fd >= 0) {
+      /* A submission's input fence does not order the start of later work
+       * that skips queue barriers. Keep pending acquires as inputs to later
+       * submissions too, so they cannot take either compute overlap path.
+       * Keeping the sync file also lets fence_server_sync merge a new wait
+       * with acquires that have already been submitted but are still pending.
+       */
+      if (!sync_wait(ctx->in_sync_fd, 0)) {
+         close(ctx->in_sync_fd);
+         ctx->in_sync_fd = -1;
+         return true;
+      }
+
       int ret =
          drmSyncobjImportSyncFile(dev->fd, ctx->in_sync_obj, ctx->in_sync_fd);
+
+      if (!ret) {
+         *syncobj = ctx->in_sync_obj;
+         return true;
+      }
 
       /* A native-fence import can fail under transient kernel allocation
        * pressure. Waiting on the original sync file preserves the acquire
        * ordering without losing the submission or poisoning the context. */
-      if (ret && agx_fallback_wait(ctx->in_sync_fd, "acquire import failed")) {
-         agx_msg("native acquire fence import and fallback wait failed\n");
-         close(ctx->in_sync_fd);
-         ctx->in_sync_fd = -1;
-         return false;
-      }
-
+      ret = agx_fallback_wait(ctx->in_sync_fd, "acquire import failed");
       close(ctx->in_sync_fd);
       ctx->in_sync_fd = -1;
 
-      if (!ret)
-         *syncobj = ctx->in_sync_obj;
+      if (ret) {
+         agx_msg("native acquire fence import and fallback wait failed\n");
+         return false;
+      }
    }
 
    return true;
@@ -1171,13 +1321,51 @@ agx_wait_failed_submit(struct agx_device *dev, uint32_t syncobj, bool accepted)
    return ret == 0;
 }
 
+/* A refused submission still gets an error fence on every output, including
+ * the context's cumulative sibling anchor. Replacing the anchor prevents a
+ * later submission from chaining that error into its own outputs, but earlier
+ * sibling work on the old anchor must finish first so no ordering is lost. */
+static bool
+agx_reset_sibling_anchor(struct agx_device *dev, struct agx_context *ctx)
+{
+   uint64_t wait_point = ctx->sib.anchor_point;
+   if (wait_point > 1) {
+      int ret;
+      do {
+         ret = drmSyncobjTimelineWait(dev->fd, &ctx->sib.anchor, &wait_point, 1,
+                                      INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      } while (ret == -EINTR);
+      if (ret)
+         return false;
+   }
+
+   uint32_t fresh = 0;
+   uint64_t first_point = 1;
+   if (drmSyncobjCreate(dev->fd, 0, &fresh) ||
+       drmSyncobjTimelineSignal(dev->fd, &fresh, &first_point, 1)) {
+      if (fresh)
+         drmSyncobjDestroy(dev->fd, fresh);
+      return false;
+   }
+
+   drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
+   ctx->sib.anchor = fresh;
+   ctx->sib.anchor_point = first_point;
+   ctx->sib.anchor_signalled = first_point;
+   ctx->sib.pending_point = 0;
+   ctx->sib.anchored = false;
+   return true;
+}
+
 static void
 agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
                          struct drm_asahi_sync *syncs,
                          struct agx_shared_bo_sync *shared_bos,
                          unsigned shared_bo_count, void *extres,
                          struct util_dynarray *cmdbuf, int error,
-                         uint32_t accepted_syncobj, uint32_t error_syncobj)
+                         uint32_t accepted_syncobj, uint32_t error_syncobj,
+                         uint64_t anchor_point)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
 
@@ -1211,6 +1399,8 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
    bool complete = refused || agx_wait_failed_submit(dev, error_syncobj, false);
    if (!refused)
       complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
+   if (complete && anchor_point && (refused || g17_refused))
+      complete = agx_reset_sibling_anchor(dev, ctx);
 
    /* Never put resources in the BO cache on an inconclusive wait. Keep the
     * entire batch, its fences, context and screen until process exit. This
@@ -1233,18 +1423,28 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
       agx_batch_cleanup(ctx, batch, false);
    } else {
+      unsigned idx = agx_batch_idx(batch);
       batch->submit_quarantined = true;
       batch->failed_syncobjs[0] = accepted_syncobj;
       batch->failed_syncobjs[1] = error_syncobj;
       ctx->submit_quarantined = true;
       p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
+
+      simple_mtx_lock(&ctx->query_lock);
+      ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+      ctx->batches.query_state[idx].submitted = true;
+      ctx->batches.query_state[idx].quarantined = true;
+      ctx->batches.query_state[idx].has_cdm = false;
+      ctx->batches.query_state[idx].has_vdm = false;
+      simple_mtx_unlock(&ctx->query_lock);
+
       agx_msg("submit completion unknown; quarantining context resources\n");
    }
 
    /* A refused batch is lost on its own; the context stays usable. */
-   if (!refused && !(g17_refused && complete)) {
+   if (!((refused || g17_refused) && complete)) {
       const bool first_fault = !ctx->any_faults;
-      ctx->any_faults = true;
+      p_atomic_set(&ctx->any_faults, true);
       if (first_fault && ctx->reset.reset)
          ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
    }
@@ -1264,7 +1464,7 @@ agx_batch_retire_faulted(struct agx_context *ctx, struct agx_batch *batch)
 
    assert(ctx->any_faults);
    agx_retire_failed_submit(ctx, batch, NULL, NULL, 0, NULL, &cmdbuf, EIO, 0,
-                            0);
+                            0, 0);
 }
 
 static void
@@ -1414,6 +1614,94 @@ agx_g18_indirect_empty(struct agx_batch *batch,
 
    *empty = !dims[0] || !dims[1] || !dims[2];
    return 0;
+}
+
+/* Whether no in-flight batch of this context has to finish before this one
+ * starts. A shader storage or image barrier orders later stores and atomics
+ * after all earlier memory accesses, including reads on disjoint BOs. Other
+ * barriers order storage writes to shared BOs. Without an intervening barrier,
+ * storage-only batches may overlap each other.
+ */
+static bool
+agx_batch_independent(struct agx_context *ctx, struct agx_batch *batch)
+{
+   unsigned i;
+   foreach_submitted(ctx, i) {
+      struct agx_batch *other = &ctx->batches.slots[i];
+
+      if (other->barrier_epoch < ctx->shader_barrier_epoch)
+         return false;
+
+      if (other->storage_only &&
+          other->barrier_epoch == ctx->memory_barrier_epoch)
+         continue;
+
+      AGX_BATCH_FOREACH_BO(batch, entry) {
+         if (agx_batch_uses_bo(other, *entry))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+/* Whether at least AGX_SIBLING_COMPUTE_MIN_IN_FLIGHT earlier submissions of
+ * this context are still running, read from the cumulative anchor. */
+static bool
+agx_sibling_deep(struct agx_device *dev, struct agx_context *ctx)
+{
+   const uint64_t submitted = ctx->sib.anchor_point;
+
+   if (submitted - ctx->sib.anchor_signalled < AGX_SIBLING_COMPUTE_MIN_IN_FLIGHT)
+      return false;
+
+   uint64_t done = 0;
+   if (drmSyncobjQuery(dev->fd, &ctx->sib.anchor, &done, 1))
+      return false;
+
+   ctx->sib.anchor_signalled = MAX2(ctx->sib.anchor_signalled, done);
+   return submitted - ctx->sib.anchor_signalled >=
+          AGX_SIBLING_COMPUTE_MIN_IN_FLIGHT;
+}
+
+/* The kernel queue for an independent storage-only compute batch: round-robin
+ * over the context's queue and its siblings, which the firmware runs at the
+ * same time, so back-to-back dispatch streams overlap their launch and drain.
+ * Returns 0 (the context's own queue) to keep the batch there. */
+static unsigned
+agx_batch_sibling_queue(struct agx_device *dev, struct agx_context *ctx,
+                        struct agx_batch *batch)
+{
+   if ((dev->debug & (AGX_DBG_SYNC | AGX_DBG_TRACE | AGX_DBG_STATS)) ||
+       !agx_sibling_deep(dev, ctx))
+      return 0;
+
+   unsigned target = ctx->sib.next;
+   ctx->sib.next = (ctx->sib.next + 1) % ctx->sib.count;
+
+   if (target && ctx->sib.id[target] == UINT32_MAX) {
+      bool async = false;
+      uint32_t id =
+         agx_create_async_command_queue(dev, ctx->sib.priority, &async);
+
+      if (id != UINT32_MAX && async != ctx->async_submit) {
+         agx_destroy_command_queue(dev, id);
+         id = UINT32_MAX;
+      }
+
+      if (id == UINT32_MAX) {
+         /* Out of kernel queues: keep the siblings already created. */
+         ctx->sib.count = target;
+         ctx->sib.next = 0;
+         if (target == 1 && !ctx->sib.pending_point)
+            ctx->sib.anchored = false;
+         return 0;
+      }
+
+      ctx->sib.id[target] = id;
+   }
+
+   return target;
 }
 
 void
@@ -1570,11 +1858,12 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     * inter-context input fences. The submission then appends two output
     * fences and a private publication fence, all needing full records.
     */
-   const bool split_compute = dev->chip == AGX_CHIP_G17P && compute && render &&
-                             dev->params.max_commands_per_submission < 2;
+   const bool split_compute =
+      agx_chip_native_hal200(dev->chip) && compute && render &&
+      dev->params.max_commands_per_submission < 2;
    unsigned bo_count = util_dynarray_num_elements(&batch->bo_list.list,
                                                   struct agx_bo *);
-   unsigned sync_capacity = bo_count + 5 + split_compute;
+   unsigned sync_capacity = bo_count + 7 + split_compute;
    unsigned in_sync_count = 0;
    unsigned shared_bo_count = 0;
    struct drm_asahi_sync *syncs =
@@ -1585,7 +1874,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    if (!syncs || !shared_bos || ctx->any_faults) {
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos, 0, NULL,
-                               &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0, 0);
+                               &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0, 0,
+                               0);
       return;
    }
 
@@ -1663,7 +1953,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             u_rwlock_rdunlock(&screen->destroy_lock);
             agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                      shared_bo_count, virt.extres, &cmdbuf,
-                                     sync_errno, 0, 0);
+                                     sync_errno, 0, 0, 0);
             return;
          }
 
@@ -1703,7 +1993,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       if (!virt.extres) {
          u_rwlock_rdunlock(&screen->destroy_lock);
          agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
-                                  shared_bo_count, NULL, &cmdbuf, ENOMEM, 0, 0);
+                                  shared_bo_count, NULL, &cmdbuf, ENOMEM, 0, 0,
+                                  0);
          return;
       }
 
@@ -1729,7 +2020,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       u_rwlock_rdunlock(&screen->destroy_lock);
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                shared_bo_count, virt.extres, &cmdbuf,
-                               sync_errno, 0, 0);
+                               sync_errno, 0, 0, 0);
       return;
    }
    agx_add_sync(syncs, &in_sync_count, explicit_syncobj);
@@ -1743,6 +2034,67 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          .handle = screen->flush_syncobj,
          .timeline_value = wait_seqid,
       };
+   }
+
+   /* A compute-only batch whose every dispatch is a plain application launch
+    * and whose every write goes through shader storage may overlap later
+    * independent storage-only work (agx_batch_independent). Such a batch may
+    * run on a sibling kernel queue. Ordered work waits for the sibling work
+    * submitted before it, the context's own queue ordering the rest.
+    */
+   const bool m5_compute_commands = agx_m5_render_resources(dev) && compute;
+   const bool m5_split_prepass =
+      agx_chip_m5_paths(dev->chip) && compute && !m5_compute_commands;
+
+   /* A kernel that overlaps one queue's compute itself runs an independent
+    * batch unordered on the context's own queue instead of on a sibling: its
+    * first command waits on nothing. Only a batch that fits one submission,
+    * whose chained commands then all follow that first one. */
+   const bool kernel_overlap =
+      ctx->sib.anchor && agx_kernel_compute_overlap_supported(dev);
+   const bool m5_one_submission =
+      cdm_dispatch_count <= MAX2(dev->params.max_commands_per_submission, 2);
+
+   batch->storage_only =
+      compute && !render && !split_compute &&
+      (!m5_compute_commands || (kernel_overlap && m5_one_submission)) &&
+      !m5_split_prepass && !batch->coherent_writes && !batch->cs_scratch &&
+      !batch->timestamps.size && batch->storage_dispatches &&
+      !batch->compute_internal;
+
+   unsigned sib_target = 0;
+   uint64_t sib_waited = 0;
+   bool m5_unordered = false;
+   if (ctx->sib.count > 1 || kernel_overlap) {
+      const bool independent = batch->storage_only && !in_sync_count &&
+                               agx_batch_independent(ctx, batch);
+
+      if (independent &&
+          batch->storage_min_threads >= AGX_SIBLING_COMPUTE_MIN_THREADS) {
+         /* The first candidate starts the anchor on the context's own queue,
+          * which orders it after all earlier work; later ones may use the
+          * siblings, or run unordered. Contexts without such work never pay
+          * for the anchor. A kernel that fans the work out itself needs no
+          * depth threshold: on its channels a batch beside one earlier batch
+          * loses nothing, and beside more it gains. */
+         if (!ctx->sib.anchored)
+            ctx->sib.anchored = true;
+         else if (ctx->sib.count > 1)
+            sib_target = agx_batch_sibling_queue(dev, ctx, batch);
+         else
+            m5_unordered =
+               m5_compute_commands &&
+               !(dev->debug & (AGX_DBG_SYNC | AGX_DBG_TRACE | AGX_DBG_STATS));
+      } else if (!independent && ctx->sib.pending_point) {
+         batch_debug(batch, "Waits on sibling queue point %" PRIu64,
+                     ctx->sib.pending_point);
+         syncs[in_sync_count++] = (struct drm_asahi_sync){
+            .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+            .handle = ctx->sib.anchor,
+            .timeline_value = ctx->sib.pending_point,
+         };
+         sib_waited = ctx->sib.pending_point;
+      }
    }
 
    /* Subtle concurrency note: Since we assign seqids atomically and do
@@ -1769,13 +2121,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    uint32_t compute_syncobj = 0;
    uint32_t submit_syncobj = 0;
-   int create_ret = drmSyncobjCreate(dev->fd, 0, &submit_syncobj);
+   int create_ret = agx_acquire_submit_syncobj(screen, &submit_syncobj);
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                shared_bo_count, virt.extres, &cmdbuf,
-                               error, 0, 0);
+                               error, 0, 0, 0);
       return;
    }
    if (unlikely(dev->debug & AGX_DBG_PERF)) {
@@ -1834,7 +2186,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          u_rwlock_rdunlock(&screen->destroy_lock);
          agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                   shared_bo_count, virt.extres, &cmdbuf,
-                                  compute_errno, 0, compute_syncobj);
+                                  compute_errno, 0, compute_syncobj, 0);
          return;
       }
 
@@ -1843,7 +2195,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    }
 
    struct drm_asahi_sync *out_syncs = syncs + in_sync_count;
-   assert(in_sync_count + 3 <= sync_capacity);
+   assert(in_sync_count + 4 <= sync_capacity);
 
    out_syncs[0] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
@@ -1868,6 +2220,21 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (late_point)
       out_syncs[1] = out_syncs[2];
 
+   /* With sibling queues, completion follows submission order through the
+    * context's cumulative anchor: every output of this submission also
+    * covers all earlier submissions of the context, whichever kernel queue
+    * ran them. Advance ctx->sib.anchor_point only once the submit succeeds. */
+   unsigned out_sync_count = late_point ? 2 : 3;
+   uint64_t anchor_point = 0;
+   if (ctx->sib.anchored) {
+      anchor_point = ctx->sib.anchor_point + 1;
+      out_syncs[out_sync_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE,
+         .handle = ctx->sib.anchor,
+         .timeline_value = anchor_point,
+      };
+   }
+
    /* G18G's bring-up submit path, like the M5 kernel it follows, admits
     * exactly one hardware command per submission, so every batch that needs
     * a compute prepass before its render -- which is every geometry-shader
@@ -1888,9 +2255,6 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     * does G17G where it runs on that runtime (agx_m5_render_resources); only
     * on the M5 runtime of older kernels does it take one dispatch per
     * submission. */
-   const bool m5_compute_commands = agx_m5_render_resources(dev) && compute;
-   const bool m5_split_prepass =
-      agx_chip_m5_paths(dev->chip) && compute && !m5_compute_commands;
    const unsigned m5_split_count =
       !m5_split_prepass  ? 0
       : render           ? cdm_dispatch_count
@@ -1940,7 +2304,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                agx_append_m5_compute_resources(dev, batch, &chunk);
             assert(encoded);
             agx_append_m5_compute_commands(batch, compute, first, first + n,
-                                           cdm_dispatch_count, &chunk);
+                                           cdm_dispatch_count, false, &chunk);
 
             struct drm_asahi_submit chunk_submit = {
                .flags = 0,
@@ -1974,7 +2338,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                      shared_bo_count, virt.extres, &cmdbuf,
                                      chunk_errno, first ? compute_syncobj : 0,
-                                     first ? 0 : compute_syncobj);
+                                     first ? 0 : compute_syncobj, 0);
             return;
          }
          first += n;
@@ -1984,7 +2348,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          agx_append_m5_compute_resources(dev, batch, &cmdbuf);
       assert(encoded);
       agx_append_m5_compute_commands(batch, compute, first, cdm_dispatch_count,
-                                     cdm_dispatch_count, &cmdbuf);
+                                     cdm_dispatch_count,
+                                     m5_unordered && first == 0, &cmdbuf);
       compute_commands = cdm_dispatch_count - first;
    } else if (compute && !split_compute) {
       /* Barrier on previous submission */
@@ -2030,7 +2395,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0);
+                                        error, 0, 0, 0);
                return;
             }
             in_sync_count = 0;
@@ -2046,7 +2411,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0);
+                                        error, 0, 0, 0);
                return;
             }
             if (empty)
@@ -2082,7 +2447,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        prepass_errno, 0, 0);
+                                        prepass_errno, 0, 0, 0);
                return;
             }
          }
@@ -2103,7 +2468,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0);
+                                        error, 0, 0, 0);
                return;
             }
             struct drm_asahi_cmd_compute one = *compute;
@@ -2180,6 +2545,19 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       struct drm_asahi_cmd_header header = agx_cmd_header(
          false, compute_here ? DRM_ASAHI_BARRIER_NONE : 0,
          compute_here ? compute_commands : 0);
+
+      /* Overlap the next render's tiling with the previous render's fragment
+       * stage when the kernel preserves tiling order under
+       * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (non-classic submission models) and
+       * this batch's tiling/vertex work has no dependency on prior GPU writes.
+       */
+      if ((dev->params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
+          agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC &&
+          !compute && in_sync_count == 0 &&
+          header.vdm_barrier != DRM_ASAHI_BARRIER_NONE &&
+          !batch->vtx_needs_render_barrier) {
+         render->flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+      }
       /* G18G takes the full drm_asahi_cmd_render. */
       header.size = dev->chip == AGX_CHIP_G18G
                        ? sizeof(struct drm_asahi_cmd_render)
@@ -2208,9 +2586,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    struct drm_asahi_submit submit = {
       .flags = 0,
-      .queue_id = ctx->queue_id,
+      .queue_id = ctx->sib.id[sib_target],
       .in_sync_count = in_sync_count,
-      .out_sync_count = late_point ? 2 : 3,
+      .out_sync_count = out_sync_count,
       .syncs = (uint64_t)(uintptr_t)(m5_split_prepass ? out_syncs : syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
       .cmdbuf_size = cmdbuf.size,
@@ -2275,14 +2653,28 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                shared_bo_count, virt.extres, &cmdbuf,
-                               submit_errno, compute_syncobj, submit_syncobj);
+                               submit_errno, compute_syncobj, submit_syncobj,
+                               anchor_point);
       return;
    }
 
    /* Successful enqueue retains the fences in the kernel. */
    if (compute_syncobj)
       drmSyncobjDestroy(dev->fd, compute_syncobj);
-   drmSyncobjDestroy(dev->fd, submit_syncobj);
+
+   if (anchor_point)
+      ctx->sib.anchor_point = anchor_point;
+
+   /* Work on the context's own queue after this batch is ordered after it,
+    * and through it after the sibling work it waited for. */
+   if (sib_waited && ctx->sib.pending_point == sib_waited)
+      ctx->sib.pending_point = 0;
+
+   if (sib_target) {
+      batch_debug(batch, "Ran on sibling queue %u at point %" PRIu64,
+                  sib_target, anchor_point);
+      ctx->sib.pending_point = anchor_point;
+   }
 
    /* Add the screen point held back above. Failing that, finish the batch on
     * the CPU and keep the older point: later work is ordered after it anyway. */
@@ -2334,7 +2726,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             agx_msg("shared BO release-fence fallback wait failed: %s\n",
                     strerror(ret < -1 ? -ret : (errno ? errno : EIO)));
             const bool first_fault = !ctx->any_faults;
-            ctx->any_faults = true;
+            p_atomic_set(&ctx->any_faults, true);
             if (first_fault && ctx->reset.reset)
                ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
          }
@@ -2400,10 +2792,26 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    util_dynarray_fini(&cmdbuf);
    agx_batch_mark_submitted(batch);
 
+   unsigned idx = agx_batch_idx(batch);
+   simple_mtx_lock(&ctx->query_lock);
+   ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+   ctx->batches.query_state[idx].syncobj = batch->syncobj;
+   ctx->batches.query_state[idx].submitted = true;
+   ctx->batches.query_state[idx].quarantined = false;
+   ctx->batches.query_state[idx].has_cdm =
+      batch->cdm.bo && !batch->compute_dropped;
+   ctx->batches.query_state[idx].has_vdm = batch->vdm.bo != NULL;
+   simple_mtx_unlock(&ctx->query_lock);
+
    free(virt.extres);
 
    /* Record the last syncobj for fence creation */
    ctx->syncobj = batch->syncobj;
+   if (ctx->last_submit_fence)
+      agx_recycle_submit_syncobj(screen, ctx->last_submit_fence);
+   ctx->last_submit_fence = submit_syncobj;
+   ctx->last_submit_batch = batch;
+   ctx->last_submit_complete = false;
 
    /* Update the last seqid in the context (must only happen if the submit
     * succeeded, otherwise the timeline point would not be valid).
@@ -2436,8 +2844,7 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (ret)
       return false;
 
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, true);
    return true;
 }
 
@@ -2459,8 +2866,7 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
    assert(batch->syncobj);
    int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
    assert(!ret);
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, !ret);
 }
 
 void
@@ -2520,21 +2926,27 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
    }
 }
 
-/*
- * To implement a memory barrier conservatively, flush any batch that contains
- * an incoherent memory write (requiring a memory barrier to synchronize). This
- * could be further optimized.
- */
 void
 agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pctx);
+   const bool order_accesses =
+      ctx->sib.anchor && (flags & (PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE));
 
+   /* Submit earlier incoherent writes for visibility. With compute overlap,
+    * also submit earlier readers so the queue can order them before later
+    * shader stores and atomics. */
    unsigned i;
    foreach_active(ctx, i) {
       struct agx_batch *batch = &ctx->batches.slots[i];
 
-      if (batch->incoherent_writes)
+      if (order_accesses || batch->incoherent_writes)
          agx_flush_batch_for_reason(ctx, batch, "Memory barrier");
    }
+
+   /* Work recorded from now on is ordered after every storage write before
+    * the barrier (agx_batch_independent). */
+   ctx->memory_barrier_epoch++;
+   if (order_accesses)
+      ctx->shader_barrier_epoch = ctx->memory_barrier_epoch;
 }
