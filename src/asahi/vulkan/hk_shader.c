@@ -4807,6 +4807,17 @@ hk_upload_code(struct hk_device *dev, struct hk_shader *s)
 static VkResult
 hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
+   /* Both fresh and deserialized executables pass here. A software vertex
+    * shader running on the compute engine uses its own scratch protocol. */
+   const struct agx_shader_info *info = &shader->b.info;
+   if (info->stage == MESA_SHADER_VERTEX &&
+       (info->scratch_size || info->preamble_scratch_size) &&
+       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_SCHEDULED_QUEUES) &&
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH))
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "scheduled render queue cannot provide vertex scratch");
+
    /* Allocator addresses can be recycled after a shader is destroyed while
     * earlier commands still own an upload of its constants. Do not key those
     * uploads by a shader or malloc pointer. This is not serialized. */
