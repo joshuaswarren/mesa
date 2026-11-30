@@ -531,6 +531,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
 
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
+   memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
 
    cmd->uploader.main.current_bo = NULL;
    cmd->uploader.main.map = NULL;
@@ -763,6 +764,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       const VkCommandBuffer *pCommandBuffers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    const struct vk_device_dispatch_table *disp =
       cmd->vk.base.device->command_dispatch_table;
@@ -792,6 +794,8 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
+      /* Copies queued by the secondary end with it. */
+      hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
 
@@ -1509,6 +1513,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
           "must end rendering before ending the command buffer");
@@ -1842,6 +1847,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Queued buffer copies stay open across a dependency between transfers
+    * (hk_cmd_meta.c); any other dependency may name them. */
+   if (unlikely(cmd->copy_pending.batch.count)) {
+      if (hk_copy_pending_barrier_keeps(pDependencyInfo))
+         cmd->copy_pending.crossed_barrier = true;
+      else
+         hk_copy_pending_flush(cmd);
+   }
 
    if (HK_PERF(dev, NOBARRIER))
       return;

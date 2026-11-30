@@ -2832,6 +2832,34 @@ struct hk_ioto_arena {
 
 #define HK_MAX_DEFERRED_CLEARS 8
 
+/* Several buffer copy regions in one compute dispatch (hk_cmd_meta.c). */
+#define HK_COPY_BATCH_REGIONS 10
+
+struct hk_meta_copy_batch_info {
+   uint64_t src_addr[HK_COPY_BATCH_REGIONS];
+   uint64_t dst_addr[HK_COPY_BATCH_REGIONS];
+   uint32_t size[HK_COPY_BATCH_REGIONS];
+};
+
+struct hk_copy_batch {
+   struct hk_meta_copy_batch_info info;
+   uint32_t count;
+   uint32_t chunk_size;
+   uint32_t max_groups;
+   uint64_t groups;
+};
+
+/* The copy batch of the vkCmdCopyBuffer2 calls recorded since the last
+ * command that may observe them. dst_lo/dst_hi bound the destinations for
+ * the transfer write tracking; crossed_barrier is set once a transfer-only
+ * barrier was recorded after some of the regions. */
+struct hk_copy_pending {
+   struct hk_copy_batch batch;
+   uint64_t dst_lo, dst_hi;
+   bool device_address;
+   bool crossed_barrier;
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -3161,6 +3189,10 @@ struct hk_cmd_buffer {
    /* The push descriptor sets hk_meta_begin() saves, each only as long as
     * its layout, stacked in the order nested meta operations begin. */
    struct util_dynarray meta_push_saves;
+
+   /* Buffer copy regions recorded but not yet dispatched, so consecutive
+    * vkCmdCopyBuffer2 calls share one copy dispatch (hk_cmd_meta.c). */
+   struct hk_copy_pending copy_pending;
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;
@@ -3698,6 +3730,22 @@ void hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd,
 uint64_t hk_default_sample_positions(unsigned nr_samples);
 
 void hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why);
+
+/* Dispatch the buffer copies queued by vkCmdCopyBuffer2 (hk_copy_pending).
+ * Called on entry to every command that is not such a copy and may record
+ * work or a dependency, before it changes any state. */
+void hk_copy_pending_flush(struct hk_cmd_buffer *cmd);
+
+static inline void
+hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->copy_pending.batch.count))
+      hk_copy_pending_flush(cmd);
+}
+
+/* A dependency that only orders transfer commands among themselves keeps
+ * the queued copies open (hk_cmd_meta.c). */
+bool hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep);
 #define hk_flush_deferred_clears(cmd) hk_flush_deferred_clears_why(cmd, __func__)
 
 /* As hk_flush_deferred_clears(), for the deferred clears a render pass that

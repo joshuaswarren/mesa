@@ -4666,18 +4666,12 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
  * early. No source region of a copy command may overlap a destination region
  * (VUID-VkCopyBufferInfo2-pRegions-00117) and overlapping destinations go to
  * separate dispatches, so any order of a batch's chunks writes the same
- * bytes. */
-#define HK_COPY_BATCH_REGIONS 10
-
+ * bytes. Consecutive vkCmdCopyBuffer2 calls share a batch as well
+ * (hk_copy_pending); a region that reads or writes bytes another region of
+ * the batch writes, or writes bytes it reads, starts a new batch. */
 struct hk_meta_copy_batch_key {
    enum hk_meta_object_key_type key_type;
    uint32_t chunk_size;
-};
-
-struct hk_meta_copy_batch_info {
-   uint64_t src_addr[HK_COPY_BATCH_REGIONS];
-   uint64_t dst_addr[HK_COPY_BATCH_REGIONS];
-   uint32_t size[HK_COPY_BATCH_REGIONS];
 };
 static_assert(sizeof(struct hk_meta_copy_batch_info) <= HK_MAX_PUSH_SIZE,
               "copy batch push data must fit the push constants");
@@ -4768,14 +4762,6 @@ get_copy_batch_pipeline(struct hk_device *dev,
    return result;
 }
 
-struct hk_copy_batch {
-   struct hk_meta_copy_batch_info info;
-   uint32_t count;
-   uint32_t chunk_size;
-   uint32_t max_groups;
-   uint64_t groups;
-};
-
 static uint32_t
 hk_copy_chunk_size(uint64_t src, uint64_t dst, uint64_t size)
 {
@@ -4820,23 +4806,56 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
    batch->groups = 0;
 }
 
+static inline bool
+hk_ranges_overlap(uint64_t a, uint64_t b, uint64_t size_a, uint64_t size_b)
+{
+   return a < b + size_b && b < a + size_a;
+}
+
+/* The region writes bytes a queued region reads or writes, or reads bytes a
+ * queued region writes: the two must stay in order. */
 static bool
-hk_copy_batch_overlaps_dst(const struct hk_copy_batch *batch, uint64_t dst,
-                           uint64_t size)
+hk_copy_batch_conflicts(const struct hk_copy_batch *batch, uint64_t src,
+                        uint64_t dst, uint64_t size)
 {
    for (unsigned i = 0; i < batch->count; i++) {
-      if (dst < batch->info.dst_addr[i] + batch->info.size[i] &&
-          batch->info.dst_addr[i] < dst + size)
+      const uint64_t qsrc = batch->info.src_addr[i];
+      const uint64_t qdst = batch->info.dst_addr[i];
+      const uint64_t qsize = batch->info.size[i];
+      if (hk_ranges_overlap(dst, qdst, size, qsize) ||
+          hk_ranges_overlap(src, qdst, size, qsize) ||
+          hk_ranges_overlap(dst, qsrc, size, qsize))
          return true;
    }
    return false;
 }
 
-/* Queues one region. A region joins the open batch when it has the batch's
- * chunk size, does not overlap a queued destination (so overlapping
- * destinations keep their order) and the batch stays dense: the launched
- * workgroups (widest region times the rows) at most twice the ones that copy,
- * plus one 64-group row of slack (empty groups cost ~2 ns each). */
+/* The region can join the open batch: it has the batch's chunk size, does
+ * not conflict with a queued region (so overlapping regions keep their
+ * order) and the batch stays dense: the launched workgroups (widest region
+ * times the rows) at most twice the ones that copy, plus one 64-group row of
+ * slack (empty groups cost ~2 ns each). */
+static bool
+hk_copy_batch_fits(const struct hk_device *dev,
+                   const struct hk_copy_batch *batch, uint64_t src,
+                   uint64_t dst, uint64_t size)
+{
+   if (!batch->count)
+      return true;
+
+   const uint32_t chunk_size = hk_copy_chunk_size(src, dst, size);
+   const uint64_t bytes_per_group =
+      vk_meta_buffer_access_wg_size(&dev->meta, chunk_size) * chunk_size;
+   const uint64_t groups = DIV_ROUND_UP(size, bytes_per_group);
+   const uint64_t max_groups = MAX2(batch->max_groups, groups);
+   return chunk_size == batch->chunk_size &&
+          batch->count < HK_COPY_BATCH_REGIONS &&
+          max_groups * (batch->count + 1) <= 2 * (batch->groups + groups) + 64 &&
+          !hk_copy_batch_conflicts(batch, src, dst, size);
+}
+
+/* Queues one region, dispatching the open batch first when the region
+ * cannot join it (hk_copy_batch_fits()). */
 static void
 hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
                   uint64_t src, uint64_t dst, uint64_t size)
@@ -4860,14 +4879,8 @@ hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
       vk_meta_buffer_access_wg_size(&dev->meta, chunk_size) * chunk_size;
    const uint64_t groups = DIV_ROUND_UP(size, bytes_per_group);
 
-   if (batch->count) {
-      const uint64_t max_groups = MAX2(batch->max_groups, groups);
-      if (chunk_size != batch->chunk_size ||
-          batch->count == HK_COPY_BATCH_REGIONS ||
-          max_groups * (batch->count + 1) > 2 * (batch->groups + groups) + 64 ||
-          hk_copy_batch_overlaps_dst(batch, dst, size))
-         hk_copy_batch_flush(cmd, batch);
-   }
+   if (!hk_copy_batch_fits(dev, batch, src, dst, size))
+      hk_copy_batch_flush(cmd, batch);
 
    const uint32_t i = batch->count++;
    batch->chunk_size = chunk_size;
@@ -9445,6 +9458,7 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
                  const VkBlitImageInfo2 *pBlitImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -9458,6 +9472,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
@@ -9469,13 +9484,180 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_sync_xfer_end(cmd);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
+/* Queued buffer copies (hk_copy_pending).
+ *
+ * vkd3d-proton records one vkCmdCopyBuffer2 per D3D12 CopyBufferRegion, so a
+ * frame can hold a hundred small copies in a row, each its own dispatch with
+ * a fixed cost of ~1.5 us. Small regions of consecutive calls are queued in
+ * the command buffer and dispatched together (hk_copy_batch) when a command
+ * that is not such a copy is recorded: every command entry point that may
+ * record work or a dependency drains the queue first, before it changes any
+ * state (hk_copy_pending_drain()), as do vkEndCommandBuffer and
+ * vkCmdExecuteCommands. A copy that does not queue drains it too, so copies
+ * still run in the order they were recorded relative to every other command.
+ *
+ * A pipeline barrier whose stages are all transfer stages, with no image
+ * barrier and no ownership transfer, orders transfers only among themselves.
+ * The queue stays open across it: the barrier is recorded in place as usual
+ * and orders everything before it, and a region that conflicts with a queued
+ * one (hk_copy_batch_conflicts()) starts a new batch. When a batch that
+ * crossed such a barrier is dispatched, a transfer-to-transfer barrier
+ * follows it, so the copies it holds are ordered before every later transfer
+ * as the application's barrier required. */
+#define HK_COPY_QUEUE_MAX_SIZE (1u << 20)
+
+#define HK_COPY_QUEUE_STAGES                                                   \
+   (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |      \
+    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |           \
+    VK_PIPELINE_STAGE_2_CLEAR_BIT)
+
+bool
+hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep)
+{
+   if (dep->pNext || dep->imageMemoryBarrierCount)
+      return false;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
+                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
+                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES) ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+         return false;
+   }
+   return true;
+}
+
+void
+hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   struct hk_copy_pending pending = cmd->copy_pending;
+   memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
+   if (!pending.batch.count)
+      return;
+
+   perf_debug(cmd, "Queued buffer copies: %u regions in one dispatch%s",
+              pending.batch.count,
+              pending.crossed_barrier ? ", across a transfer barrier" : "");
+
+   /* As hk_CmdCopyBuffer2() would for one call writing every destination. */
+   hk_sync_xfer_begin_dst(cmd, pending.dst_lo, pending.dst_hi,
+                          pending.device_address);
+   struct hk_meta_save save;
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_copy_batch_flush(cmd, &pending.batch);
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_sync_xfer_end(cmd);
+
+   if (pending.crossed_barrier) {
+      const VkMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+         .dstAccessMask =
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &barrier,
+      };
+      hk_CmdPipelineBarrier2(vk_command_buffer_to_handle(&cmd->vk), &dep);
+   }
+}
+
+static void
+hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
+                    uint64_t size, bool device_address)
+{
+   struct hk_copy_pending *p = &cmd->copy_pending;
+
+   if (!size)
+      return;
+   if (!hk_copy_batch_fits(hk_cmd_buffer_device(cmd), &p->batch, src, dst,
+                           size))
+      hk_copy_pending_flush(cmd);
+
+   if (!p->batch.count) {
+      p->dst_lo = dst;
+      p->dst_hi = dst + size;
+   } else {
+      p->dst_lo = MIN2(p->dst_lo, dst);
+      p->dst_hi = MAX2(p->dst_hi, dst + size);
+   }
+   p->device_address |= device_address;
+   /* An empty batch takes any region of at most HK_COPY_QUEUE_MAX_SIZE
+    * without dispatching. */
+   hk_copy_batch_add(cmd, &p->batch, src, dst, size);
+}
+
+/* The buffer's bytes have one GPU address in this device: the buffer is
+ * bound to memory of this device alone and is addressed through it. The
+ * queue's conflict check (hk_copy_batch_conflicts()) compares addresses, so
+ * it holds only between such buffers. Not so for a sparse buffer or a
+ * capture/replay address, which map the memory a second time at an address
+ * of the buffer's own, nor for memory that is imported or can be exported
+ * (fd, dma-buf, host pointer): two imports of the same pages have different
+ * addresses. hk_BindBufferMemory2() sets storage_backing_handle for exactly
+ * the first kind. */
+static bool
+hk_copy_buffer_has_one_address(const struct hk_buffer *buffer)
+{
+   return !buffer->va && buffer->storage_backing_handle;
+}
+
+/* Queue the copy instead of dispatching it, if it is one small region
+ * between ordinary buffers outside any other operation. A call with several
+ * regions keeps the region coalescing and the large-copy path of
+ * hk_xfer_copybuffer2(). */
+static bool
+hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
+
+   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+       cmd->state.deferred_clear_count || info->regionCount != 1 ||
+       info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
+       !hk_copy_buffer_has_one_address(src_buffer) ||
+       !hk_copy_buffer_has_one_address(dst_buffer))
+      return false;
+
+   /* As hk_xfer_begin_buffer() */
+   const bool device_address =
+      (dst_buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
+      dst_buffer->va;
+
+   VkBufferCopy2 region = info->pRegions[0];
+   uint64_t src = hk_buffer_address_rw(src_buffer, region.srcOffset);
+   uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
+                                         region.dstOffset, region.size);
+   /* The aligned 16-byte bulk and its scalar tail, as
+    * hk_xfer_copybuffer2(). */
+   if (region.size > 16 && ((src | dst) & 15) == 0 &&
+       (region.size & 15) != 0) {
+      const VkDeviceSize tail = region.size & 15;
+      hk_copy_pending_add(cmd, src, dst, region.size - tail, device_address);
+      src += region.size - tail;
+      dst += region.size - tail;
+      region.size = tail;
+   }
+   hk_copy_pending_add(cmd, src, dst, region.size, device_address);
+   return true;
+}
+
+/* Dispatches the copy now. Nothing may be queued (hk_copy_pending_drain()). */
+static void
+hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-
-   if (!info->regionCount)
-      return;
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, src, info->srcBuffer);
@@ -9503,10 +9685,25 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (!info->regionCount)
+      return;
+
+   if (hk_copy_buffer_queue(cmd, info))
+      return;
+   hk_copy_pending_drain(cmd);
+   hk_copy_buffer_now(commandBuffer, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -9520,6 +9717,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -9533,6 +9731,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
                  const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -9546,6 +9745,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -9573,6 +9773,7 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    const void *pData)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -9594,6 +9795,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
                             VkDeviceSize dstOffset, uint32_t marker)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
 
    const uint8_t src_kinds = hk_sync_kinds_src(stage);
@@ -9696,6 +9898,10 @@ hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
+   /* Raw address ranges are never queued: nothing says which buffer's bytes
+    * an address reaches, so the queue could not tell two of them apart. */
+   hk_copy_pending_drain(cmd);
+
    for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
       const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
       const uint64_t size_B = region->srcRange.size;
@@ -9723,7 +9929,7 @@ hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
          .regionCount = 1,
          .pRegions = &copy,
       };
-      hk_CmdCopyBuffer2(commandBuffer, &info);
+      hk_copy_buffer_now(commandBuffer, &info);
    }
 }
 
@@ -9753,6 +9959,7 @@ hk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
                            const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
       const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
@@ -9778,6 +9985,7 @@ hk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
                            const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
       const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
@@ -9804,6 +10012,7 @@ hk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
                     VkAddressCommandFlagsKHR dstFlags, uint32_t data)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (!pDstRange->size)
       return;
@@ -9822,6 +10031,7 @@ hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
                       const void *pData)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (!dataSize)
       return;
