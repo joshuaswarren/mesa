@@ -572,6 +572,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
+      /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
+      if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+         flags |= AGX_BO_ZERO_ON_REUSE;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =

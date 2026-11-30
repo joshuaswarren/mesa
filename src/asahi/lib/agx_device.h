@@ -550,6 +550,15 @@ agx_has_soft_fault(const struct agx_device *dev)
           !(dev->debug & AGX_DBG_NOSOFT);
 }
 
+/* The kernel refuses render commands on this device (for example G14 on GPU
+ * firmware 27.2). It must not be offered for graphics, only for compute.
+ */
+static inline bool
+agx_compute_only(const struct agx_device *dev)
+{
+   return dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+}
+
 /*
  * Whether every M5 compute barrier takes memory scope: every launch's ordering
  * record (0x6000017c) and every flush recorded for a dependency, whatever
@@ -685,6 +694,31 @@ agx_stream_sampler_state(const struct agx_device *dev)
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 
+/* G15 (M3) whose firmware takes the HAL200-form direct compute launch, the
+ * one that carries thread-invariant spill in word 1: the kernel reports
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH (the g16 runtime's M3 on the
+ * 27.2 firmware, measured on J615). Native constant programs and preambles
+ * then run as on G16G. The legacy G15 firmware (RTKit 2419) does not report
+ * it and keeps the older launch layout and no preamble. The HAL generation
+ * stays HAL_LEGACY on both, so it does not tell them apart. */
+static inline bool
+agx_dev_g15_spill_launch(const struct agx_device *dev)
+{
+   return agx_chip_native_g15(dev->chip) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
+}
+
+/* Whether this device may form native preambles/constant programs for
+ * COMPUTE work: the chips qualified in the chip table, plus G15 whose
+ * firmware takes the spill-carrying compute launch. The kernel bit says
+ * nothing about render work, so render-side constant programs, fragment
+ * preambles and epilog uniform exports stay on agx_chip_native_preamble(). */
+static inline bool
+agx_dev_native_compute_preamble(const struct agx_device *dev)
+{
+   return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);
@@ -734,6 +768,22 @@ agx_sibling_compute_supported(const struct agx_device *dev)
    return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) &&
           (dev->params.features & required) == required &&
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
+}
+
+/* Whether the kernel overlaps a context's independent compute commands on its
+ * own queue (COMPUTE_MULTI_CHANNEL: a command without barriers may run beside
+ * the ones before it) and userspace can keep completion ordered with the same
+ * cumulative anchor the sibling queues use. A barrier of 0 still waits on
+ * every earlier command of the queue, on whichever channel it ran.
+ */
+static inline bool
+agx_kernel_compute_overlap_supported(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                             DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                             DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) &&
+          (dev->params.features & required) == required;
 }
 
 /*

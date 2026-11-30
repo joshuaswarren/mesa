@@ -2704,7 +2704,7 @@ test_draw_indirect_scope(void)
    }
 }
 
-/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G17P and M5) keep independent
+/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G16G, G17P, M5) keep independent
  * compute streams split so later barriers do not retroactively stall earlier
  * compute behind a render or delay a graphics consumer behind independent
  * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
@@ -2865,8 +2865,8 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15, G16G, G17D) do not enable compute overlap splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17D};
+   /* Unmeasured chips (G15, G17D) do not enable compute overlap splits yet. */
+   const enum agx_chip excluded[] = {AGX_CHIP_G15G, AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);
