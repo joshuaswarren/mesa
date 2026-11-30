@@ -250,20 +250,72 @@ struct hk_agx3_refit_args {
 };
 
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
- * GEN1 uses hk_agx3_refit_args and the current retained-job protocol. */
+ * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
+ *
+ * An updatable M5 structure keeps two things from its build, after its
+ * image: the IR header and internal nodes (the topology), and then the
+ * build's plan: the plan state, the envelope job, the IR parent of every IR
+ * node and the node jobs. An update refits the IR from the topology and
+ * re-encodes the same jobs into the same slots, so it never plans.
+ *
+ * Phases (agx3_m5_legacy_refit.comp):
+ *  - SAVE_IR, at a build: copy the IR header and internal nodes into the
+ *    structure.
+ *  - PREPARE, at an update before its leaves: copy them back into scratch,
+ *    reset the bounds and the active leaf count, and clear the arrival
+ *    counters.
+ *  - SAVE_PLAN, at a build after planning: copy the plan into the
+ *    structure (the parents from the plan nodes).
+ *  - REFIT, at an update after its leaves: recompute the bounds of the IR
+ *    internal nodes bottom up, and restore the plan into encode scratch
+ *    with this update's IR and image addresses.
+ *  - COPY_PLAN, at an update into another structure: copy the plan.
+ */
+#define HK_M5_REFIT_SAVE_IR   0u
+#define HK_M5_REFIT_PREPARE   1u
+#define HK_M5_REFIT_SAVE_PLAN 2u
+#define HK_M5_REFIT_REFIT     3u
+#define HK_M5_REFIT_COPY_PLAN 4u
+
+/* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
+ * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
+ * node (~0 for the root and for leaves in no node), then node_bound
+ * hk_agx3_leaf_jobs (their IR and image addresses are stale). */
+#define HK_M5_PLAN_STATE    0u
+#define HK_M5_PLAN_ENVELOPE 32u
+#define HK_M5_PLAN_PARENTS  80u
+#define HK_M5_PLAN_JOBS(node_bound)                                            \
+   ((HK_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
+#define HK_M5_PLAN_BYTES(node_bound)                                           \
+   (HK_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+
 struct hk_m5_refit_args {
+   /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
    VOID_REF retained;
    VOID_REF metadata;
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
+   /* PREPARE and REFIT: an arrival counter per IR node, 16 bytes apart. */
    VOID_REF parents;
    uint32_t root_offset;
    uint32_t leaf_bound;
    uint32_t node_bound;
    uint32_t phase;
+   /* SAVE_PLAN: the plan nodes. */
    VOID_REF plan_nodes;
+   /* SAVE_PLAN: the plan to save; REFIT: where to restore it. */
    VOID_REF plan_jobs;
    VOID_REF plan_state;
+   VOID_REF plan_envelope;
+   /* The retained plan: SAVE_PLAN's destination, REFIT's and COPY_PLAN's
+    * source. */
+   VOID_REF plan;
+   /* COPY_PLAN: the destination structure's retained plan. */
+   VOID_REF plan_copy;
+   /* REFIT: the native image and its structure's ID. */
+   VOID_REF output_bvh;
+   uint32_t resource_id;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */
