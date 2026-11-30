@@ -302,6 +302,92 @@ byte_lane_of_index(nir_builder *b, nir_scalar idx)
 }
 
 static bool
+fold_invariant_polarity(nir_def *byte, nir_def **words, unsigned num_words,
+                        nir_block *pre)
+{
+   if (!list_is_singular(&byte->uses))
+      return false;
+
+   nir_src *use = list_first_entry(&byte->uses, nir_src, use_link);
+   if (nir_src_is_if(use))
+      return false;
+   nir_instr *instr = nir_src_use_instr(use);
+   nir_block *block = nir_def_block(byte);
+   if (instr->type != nir_instr_type_alu || instr->block != block)
+      return false;
+   nir_alu_instr *sub = nir_instr_as_alu(instr);
+   if (sub->op != nir_op_isub || sub->def.bit_size != 32 ||
+       sub->def.num_components != 1 || sub->src[0].swizzle[0] ||
+       sub->src[1].swizzle[0])
+      return false;
+
+   const bool byte_is_rhs = sub->src[1].src.ssa == byte;
+   nir_def *centre = sub->src[byte_is_rhs ? 0 : 1].src.ssa;
+   if (centre->num_components != 1)
+      return false;
+
+   nir_scalar value = nir_scalar_chase_movs(nir_get_scalar(centre, 0));
+   bool byte_range = nir_scalar_is_const(value)
+      ? nir_scalar_as_uint(value) <= 255
+      : nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == nir_op_u2u32 &&
+        nir_scalar_chase_alu_src(value, 0).def->bit_size == 8;
+   if (!byte_range || !nir_block_dominates(nir_def_block(centre), pre))
+      return false;
+
+   nir_alu_instr *neg = NULL, *select = NULL;
+   nir_foreach_use_including_if(s, &sub->def) {
+      if (nir_src_is_if(s))
+         return false;
+      nir_instr *consumer = nir_src_use_instr(s);
+      if (consumer->block != block || consumer->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(consumer);
+      if (alu->op == nir_op_ineg && !neg && alu->def.num_components == 1 &&
+          !alu->src[0].swizzle[0])
+         neg = alu;
+      else if (alu->op == nir_op_bcsel && !select && alu->def.num_components == 1)
+         select = alu;
+      else
+         return false;
+   }
+   if (!neg || !select || !list_is_singular(&neg->def.uses) ||
+       select->src[0].swizzle[0] || select->src[1].swizzle[0] ||
+       select->src[2].swizzle[0])
+      return false;
+
+   const bool neg_when_true = select->src[1].src.ssa == &neg->def;
+   if (select->src[neg_when_true ? 2 : 1].src.ssa != &sub->def ||
+       select->src[neg_when_true ? 1 : 2].src.ssa != &neg->def)
+      return false;
+   nir_def *condition = select->src[0].src.ssa;
+   if (condition->num_components != 1 ||
+       !nir_block_dominates(nir_def_block(condition), pre))
+      return false;
+
+   /* Complement every byte and the centre before the loop to exchange the
+    * subtraction operands. This retains the current packed LUT and extract. */
+   nir_builder b = nir_builder_at(nir_after_block_before_jump(pre));
+   const bool flip_when_true = byte_is_rhs != neg_when_true;
+   nir_def *mask = nir_bcsel(&b, condition,
+                            nir_imm_int(&b, flip_when_true ? -1 : 0),
+                            nir_imm_int(&b, flip_when_true ? 0 : -1));
+   for (unsigned i = 0; i < num_words; ++i) {
+      nir_def *adjusted = nir_ixor(&b, words[i], mask);
+      nir_foreach_use_safe(word_use, words[i]) {
+         if (!nir_src_is_if(word_use) && nir_src_use_instr(word_use)->block == block)
+            nir_src_rewrite(word_use, adjusted);
+      }
+   }
+   nir_def *adjusted_centre =
+      nir_ixor(&b, centre, nir_iand_imm(&b, mask, 255));
+   b.cursor = nir_before_instr(&select->instr);
+   nir_def_replace(&select->def, nir_isub(&b, byte, adjusted_centre));
+   nir_instr_remove(&neg->instr);
+   nir_instr_remove(&sub->instr);
+   return true;
+}
+
+static bool
 try_pack_lut_select(nir_alu_instr *root, nir_loop *loop, nir_block *pre,
                     struct set *visited)
 {
@@ -479,6 +565,7 @@ try_pack_lut_select(nir_alu_instr *root, nir_loop *loop, nir_block *pre,
                                               : nir_u2u8(&b, val32));
       nir_def_replace(&root->def, res);
    }
+   fold_invariant_polarity(val32, words, num_words, pre);
    return true;
 }
 

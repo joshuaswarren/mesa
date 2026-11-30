@@ -26,6 +26,12 @@ reset_obj(struct zink_screen *screen, struct zink_batch_state *bs, struct zink_r
 {
    /* if this is the only batch usage, this resource is considered fully idle */
    struct zink_bo *bo = obj->bo;
+
+   /* Every cached index belongs to a referenced BO. Clear its hint while
+    * retiring the reference so small batches only touch the buckets they used.
+    */
+   bs->buffer_indices_hashlist[bo->unique_id & (BUFFER_HASHLIST_SIZE - 1)] = -1;
+
    if ((!bo->reads.u || zink_batch_usage_matches(bo->reads.u, bs)) &&
        (!bo->writes.u || zink_batch_usage_matches(bo->writes.u, bs))) {
       /* the resource is idle, so reset all access/reordering info */
@@ -79,8 +85,6 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
       struct zink_resource_object *obj = util_dynarray_pop(&bs->swapchain_obj, struct zink_resource_object*);
       reset_obj(screen, bs, obj);
    }
-
-   memset(&bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
 
    util_dynarray_foreach(&bs->dead_querypools, VkQueryPool, pool)
       VKSCR(DestroyQueryPool)(screen->dev, *pool, NULL);

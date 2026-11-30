@@ -366,20 +366,20 @@ check_sampler_cache(struct pipe_screen *screen, unsigned ctx_flags)
    CHECK(s2->uses_custom_border);
 
    if (!agx3) {
-      CHECK(s0->native_desc_valid == 0);
-      CHECK(s1->native_desc_valid == 0);
-      CHECK(s2->native_desc_valid == 0);
+      CHECK(s0->native_packed == 0);
+      CHECK(s1->native_packed == 0);
+      CHECK(s2->native_packed == 0);
    } else {
       const uint8_t expected_std =
-         AGX_NATIVE_SAMPLER_DESC |
-         (native && has_lod_bias ? AGX_NATIVE_SAMPLER_QUERY_LOD : 0);
+         BITFIELD_BIT(AGX_NATIVE_SAMPLER_API) |
+         (native && has_lod_bias ? BITFIELD_BIT(AGX_NATIVE_SAMPLER_QUERY_LOD) : 0);
       const uint8_t expected_custom =
-         expected_std | AGX_NATIVE_SAMPLER_CLAMP |
-         (native && shadow_gather ? AGX_NATIVE_SAMPLER_PROBE : 0);
+         expected_std | BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP) |
+         (native && shadow_gather ? BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE) : 0);
 
-      CHECK(s0->native_desc_valid == expected_std);
-      CHECK(s1->native_desc_valid == expected_custom);
-      CHECK(s2->native_desc_valid == expected_custom);
+      CHECK(s0->native_packed == expected_std);
+      CHECK(s1->native_packed == expected_custom);
+      CHECK(s2->native_packed == expected_custom);
    }
 
    struct pipe_resource *tex0 = create_tex2d(
@@ -415,20 +415,20 @@ check_sampler_cache(struct pipe_screen *screen, unsigned ctx_flags)
          batch, batch->samplers[MESA_SHADER_FRAGMENT],
          stride * batch->sampler_count[MESA_SHADER_FRAGMENT]);
 
-      CHECK(!memcmp(table + stride * 1, &s0->native_desc, stride));
-      CHECK(!memcmp(table + stride * 2, &s1->native_desc, stride));
-      CHECK(!memcmp(table + stride * 3, &s2->native_desc, stride));
+      CHECK(!memcmp(table + stride * 1, &s0->native[AGX_NATIVE_SAMPLER_API], stride));
+      CHECK(!memcmp(table + stride * 2, &s1->native[AGX_NATIVE_SAMPLER_API], stride));
+      CHECK(!memcmp(table + stride * 3, &s2->native[AGX_NATIVE_SAMPLER_API], stride));
       CHECK(!memcmp(table + stride * (AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE + 1),
-                    &s1->native_clamp_desc, stride));
+                    &s1->native[AGX_NATIVE_SAMPLER_CLAMP], stride));
       CHECK(!memcmp(table + stride * (AGX_GALLIUM_G17P_CUSTOM_BORDER_BASE + 2),
-                    &s2->native_clamp_desc, stride));
+                    &s2->native[AGX_NATIVE_SAMPLER_CLAMP], stride));
       if (native && shadow_gather) {
          CHECK(!memcmp(
             table + stride * (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + 1),
-            &s1->native_probe_desc, stride));
+            &s1->native[AGX_NATIVE_SAMPLER_PROBE], stride));
          CHECK(!memcmp(
             table + stride * (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + 2),
-            &s2->native_probe_desc, stride));
+            &s2->native[AGX_NATIVE_SAMPLER_PROBE], stride));
       }
    }
 
@@ -446,14 +446,14 @@ check_sampler_cache(struct pipe_screen *screen, unsigned ctx_flags)
          batch, batch->samplers[MESA_SHADER_FRAGMENT],
          stride * batch->sampler_count[MESA_SHADER_FRAGMENT]);
       const struct agx_gallium_sampler_descriptor *expected_q0 =
-         has_lod_bias ? &s0->native_query_lod_desc : &s0->native_desc;
+         has_lod_bias ? &s0->native[AGX_NATIVE_SAMPLER_QUERY_LOD] : &s0->native[AGX_NATIVE_SAMPLER_API];
       CHECK(!memcmp(table + stride * (AGX_GALLIUM_G17P_QUERY_LOD_BASE + 0),
                     expected_q0, stride));
       if (has_lod_bias) {
          /* Non-compare sampler s0 has non-zero lod_bias=1.5: query-LOD
           * descriptor must differ from ordinary descriptor (which keeps
           * lod_bias=0 for software bias summation). */
-         CHECK(memcmp(&s0->native_query_lod_desc, &s0->native_desc, stride) !=
+         CHECK(memcmp(&s0->native[AGX_NATIVE_SAMPLER_QUERY_LOD], &s0->native[AGX_NATIVE_SAMPLER_API], stride) !=
                0);
 
          /* For an unbound (!sampler) slot (samplers[3] == NULL), copying

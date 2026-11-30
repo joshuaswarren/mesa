@@ -2009,6 +2009,26 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
    util_dynarray_fini(&read);
 }
 
+/* Rebuild the derefs from root to deref on top of lowered.
+ *
+ * Use the parent chain, not nir_deref_path: the path leaves out casts that
+ * keep the type, and such a cast can still set the pointer stride. An untyped
+ * pointer is cast to a byte pointer that way (ptr_stride 0 to 1), so a
+ * ptr_as_array rebuilt from the path would index with stride 0 and drop its
+ * offset.
+ */
+static nir_deref_instr *
+rebuild_buffer_deref(nir_builder *b, nir_deref_instr *lowered,
+                     nir_deref_instr *root, nir_deref_instr *deref)
+{
+   if (deref == root)
+      return lowered;
+
+   nir_deref_instr *parent =
+      rebuild_buffer_deref(b, lowered, root, nir_deref_instr_parent(deref));
+   return nir_build_deref_follower(b, parent, deref);
+}
+
 static bool
 lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
                           void *_data)
@@ -2140,8 +2160,7 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       b, lowered_addr, root->modes, root->type, root->cast.ptr_stride,
       root->cast.align_mul, root->cast.align_offset);
 
-   for (unsigned i = 1; path.path[i] != NULL; ++i)
-      lowered = nir_build_deref_follower(b, lowered, path.path[i]);
+   lowered = rebuild_buffer_deref(b, lowered, root, leaf);
 
    nir_src_rewrite(&intr->src[0], &lowered->def);
    nir_deref_path_finish(&path);
