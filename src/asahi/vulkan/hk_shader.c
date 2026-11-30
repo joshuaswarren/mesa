@@ -4517,10 +4517,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* A TES likewise has a hardware vertex variant and a CDM variant, so its
     * native queries are lowered per variant in hk_compile_nir().
     */
+   /* A GS on the M5 software traversal waits for the split too: lowered
+    * before it, the traversal loop is control flow Poly cannot delete, so an
+    * atomic whose result only guards a query stays in the main kernel and
+    * runs once more than the replayed invocation (hk_nir_lower_gs()).
+    */
    if (nir->info.ray_queries > 0 &&
        !(dev->gen1_native_rq &&
          (nir->info.stage == MESA_SHADER_GEOMETRY ||
-          nir->info.stage == MESA_SHADER_TESS_EVAL))) {
+          nir->info.stage == MESA_SHADER_TESS_EVAL)) &&
+       !(!dev->gen1_native_rq && dev->m5_native_as &&
+         nir->info.stage == MESA_SHADER_GEOMETRY)) {
       lowered_complex = true;
       if(dev->gen1_native_rq) {
          NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -10498,10 +10505,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       rq_layout.graphics_stage = dev->gen1_native_graphics_rq;
       const enum poly_gs_side_effects side_effects =
          hk_gs_side_effects_mode(dev->dev.chip);
+      /* M5 software queries are lowered per variant by the split (see
+       * hk_lower_nir_ex()). */
+      const bool m5_gs_queries = !dev->gen1_native_rq && dev->m5_native_as &&
+                                 nir->info.ray_queries > 0;
       if (!hk_nir_lower_gs(nir, &count, &rast, &pre_gs,
                            &count_variant->info.gs,
                            hk_native_rq_profile(dev) ? &rq_layout : NULL,
-                           side_effects, NULL)) {
+                           m5_gs_queries, side_effects, NULL)) {
          ralloc_free(nir);
          ralloc_free(count);
          ralloc_free(rast);
@@ -10516,6 +10527,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       agx_preprocess_nir_for_encoding(count, gs_encoding);
       agx_preprocess_nir_for_encoding(rast, gs_encoding);
       agx_preprocess_nir_for_encoding(pre_gs, gs_encoding);
+      /* A query the main kernel still needs left its traversal stack and ALU
+       * there after the frontend preprocessing; give it the same pass as
+       * the variants cloned from it. */
+      if (m5_gs_queries)
+         agx_preprocess_nir_for_encoding(nir, gs_encoding);
 
       /* The raster variant is a hardware vertex shader. On M5, match the
        * ordinary VS/TES default when the geometry producer has no point-size
