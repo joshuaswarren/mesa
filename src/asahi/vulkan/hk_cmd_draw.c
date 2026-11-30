@@ -18865,6 +18865,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
    }
+   if (task && !cmd->in_meta) {
+      uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
+      if (hk_stat_enabled(stat)) {
+         /* A native object program can execute more than once for the same
+          * API workgroup. Count the effective launch once per view. */
+         const uint32_t *size = task->info.mesh.local_size;
+         libagx_m5_count_task_invocations(cmd, agx_1d(1),
+            AGX_BARRIER_ALL | AGX_PREGFX, grid, task_flag, stat,
+            size[0] * size[1] * size[2]);
+      }
+   }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
