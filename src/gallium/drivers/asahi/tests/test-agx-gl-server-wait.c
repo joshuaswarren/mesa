@@ -1,5 +1,5 @@
 /* Copyright 2026 Aurora Silicon
- * SPDX-License-Identifier: GPL-2.0-only
+ * SPDX-License-Identifier: MIT
  */
 
 /* EGL/GLES readback for the server-wait sequence. The submit shim test
