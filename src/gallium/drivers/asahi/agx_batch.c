@@ -540,6 +540,11 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
+   if (ctx->last_submit_batch == batch)
+      ctx->last_submit_batch = NULL;
+   if (batch->exported_fence)
+      agx_fence_reference(ctx->base.screen, &batch->exported_fence, NULL);
+
    assert(batch->ctx == ctx);
    assert(!batch->submit_quarantined);
    assert(agx_batch_is_submitted(batch));
@@ -679,6 +684,22 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
       ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
 }
 
+static void
+agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
+                 bool completed)
+{
+   agx_check_batch_fence(ctx, batch);
+
+   if (completed) {
+      if (batch->exported_fence)
+         p_atomic_set(&batch->exported_fence->signaled, true);
+      if (ctx->last_submit_batch == batch)
+         ctx->last_submit_complete = true;
+   }
+
+   agx_batch_cleanup(ctx, batch, false);
+}
+
 int
 agx_cleanup_batches(struct agx_context *ctx)
 {
@@ -694,8 +715,14 @@ agx_cleanup_batches(struct agx_context *ctx)
       if (ctx->batches.slots[i].submit_quarantined)
          continue;
 
-      batches[count] = &ctx->batches.slots[i];
-      syncobjs[count++] = ctx->batches.slots[i].syncobj;
+      struct agx_batch *batch = &ctx->batches.slots[i];
+      if (batch->exported_fence && p_atomic_read(&batch->exported_fence->signaled)) {
+         agx_retire_batch(ctx, batch, true);
+         return i;
+      }
+
+      batches[count] = batch;
+      syncobjs[count++] = batch->syncobj;
    }
 
    if (!count)
@@ -707,8 +734,7 @@ agx_cleanup_batches(struct agx_context *ctx)
       return -1;
 
    assert(first < AGX_MAX_BATCHES);
-   agx_check_batch_fence(ctx, batches[first]);
-   agx_batch_cleanup(ctx, batches[first], false);
+   agx_retire_batch(ctx, batches[first], true);
    return agx_batch_idx(batches[first]);
 }
 
@@ -2784,6 +2810,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (ctx->last_submit_fence)
       agx_recycle_submit_syncobj(screen, ctx->last_submit_fence);
    ctx->last_submit_fence = submit_syncobj;
+   ctx->last_submit_batch = batch;
+   ctx->last_submit_complete = false;
 
    /* Update the last seqid in the context (must only happen if the submit
     * succeeded, otherwise the timeline point would not be valid).
@@ -2816,8 +2844,7 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (ret)
       return false;
 
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, true);
    return true;
 }
 
@@ -2839,8 +2866,7 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
    assert(batch->syncobj);
    int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
    assert(!ret);
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, !ret);
 }
 
 void

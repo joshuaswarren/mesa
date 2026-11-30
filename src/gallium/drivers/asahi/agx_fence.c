@@ -211,7 +211,7 @@ err_free_fence:
 }
 
 static bool
-agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
+agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    int fd = -1, ret;
@@ -226,7 +226,17 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       /* The private submit output already contains an immutable snapshot.
        * Further fences on the same batch can snapshot its reusable syncobj. */
       if (ctx->last_submit_fence) {
-         *out_syncobj = ctx->last_submit_fence;
+         f->syncobj = ctx->last_submit_fence;
+         /* Both outputs were attached to the same successful submit.
+          * Only its private snapshot may share this batch's completion.
+          */
+         if (ctx->last_submit_batch) {
+            agx_fence_reference(ctx->base.screen,
+                                &ctx->last_submit_batch->exported_fence, f);
+         } else if (ctx->last_submit_complete) {
+            p_atomic_set(&f->signaled, true);
+         }
+         ctx->last_submit_batch = NULL;
          ctx->last_submit_fence = 0;
          return true;
       }
@@ -241,7 +251,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
 
       ret = drmSyncobjTransfer(dev->fd, syncobj, 0, ctx->syncobj, 0, 0);
       if (!ret) {
-         *out_syncobj = syncobj;
+         f->syncobj = syncobj;
          return true;
       }
 
@@ -321,26 +331,25 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       return false;
    }
 
-   *out_syncobj = syncobj;
+   f->syncobj = syncobj;
    return true;
 }
 
 struct pipe_fence_handle *
 agx_fence_create(struct agx_context *ctx)
 {
-   uint32_t syncobj = 0;
-   if (!agx_fence_snapshot_syncobj(ctx, &syncobj))
-      return NULL;
-
    struct pipe_fence_handle *f = calloc(1, sizeof(*f));
-   if (!f) {
-      drmSyncobjDestroy(agx_device(ctx->base.screen)->fd, syncobj);
+   if (!f)
       return NULL;
-   }
 
    pipe_reference_init(&f->reference, 1);
    util_queue_fence_init(&f->ready);
-   f->syncobj = syncobj;
+   if (!agx_fence_snapshot_syncobj(ctx, f)) {
+      util_queue_fence_destroy(&f->ready);
+      free(f);
+      return NULL;
+   }
+
    f->owns_private_handle = true;
    return f;
 }
@@ -363,9 +372,7 @@ agx_fence_create_unflushed(struct pipe_context *pctx,
 void
 agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
-   uint32_t syncobj = 0;
-   if (agx_fence_snapshot_syncobj(ctx, &syncobj)) {
-      f->syncobj = syncobj;
+   if (agx_fence_snapshot_syncobj(ctx, f)) {
       f->owns_private_handle = true;
    } else {
       f->faulted = true;

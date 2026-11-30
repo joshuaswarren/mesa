@@ -626,6 +626,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint32_t syncobj;
+   /* A GL fence that took the private output of this exact submission. */
+   struct pipe_fence_handle *exported_fence;
    /* Failed waits retain these fences and all batch resources until exit. */
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
@@ -1325,6 +1327,8 @@ struct agx_context {
    /* Private output of the last successful submit, owned until a GL fence
     * takes it or another submission replaces it. */
    uint32_t last_submit_fence;
+   struct agx_batch *last_submit_batch;
+   bool last_submit_complete;
    int in_sync_fd;
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
