@@ -470,17 +470,27 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          for (unsigned i = 0; i < count; i += 4) {
             nir_deref_instr *first = matrix_memory(b, intr, i);
             nir_def *col = matrix_col(b, lane, desc, i);
-            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(
-               b, nir_deref_instr_parent(first),
-               nir_u2uN(b, nir_iand_imm(b, col, ~1), first->def.bit_size));
+            /* Index the row in words, so the byte offset is a multiple of
+             * the word size term by term: the shared offset then divides
+             * into a word index exactly, and the constant offsets of the
+             * other rows and steps stay foldable into the load.
+             */
+            nir_deref_instr *row = nir_deref_instr_parent(first);
+            nir_deref_instr *ptr = nir_build_deref_cast_with_alignment(
+               b, &row->def, row->modes, glsl_uint_type(), 4, 4, 0);
+            ptr = nir_build_deref_ptr_as_array(
+               b, ptr, nir_u2uN(b, nir_ushr_imm(b, col, 1), row->def.bit_size));
             ptr = nir_build_deref_cast_with_alignment(
                b, &ptr->def, ptr->modes, glsl_vector_type(GLSL_TYPE_UINT, 4),
                0, 4, 0);
             nir_def *words = nir_load_deref(b, ptr);
-            nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, col, 1), 4);
+            /* A select of a half per element, never a shift of the word. */
+            nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, col, 1), 0);
             for (unsigned e = 0; e < 4; ++e) {
-               nir_def *word = nir_ushr(b, nir_channel(b, words, e), shift);
-               values[i + e] = nir_unpack_32_2x16_split_x(b, word);
+               nir_def *word = nir_channel(b, words, e);
+               values[i + e] = nir_bcsel(b, odd,
+                                         nir_unpack_32_2x16_split_y(b, word),
+                                         nir_unpack_32_2x16_split_x(b, word));
             }
          }
          store_matrix(b, intr->src[0], nir_vec(b, values, count));
