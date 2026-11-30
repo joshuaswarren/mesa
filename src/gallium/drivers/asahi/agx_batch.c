@@ -1590,11 +1590,10 @@ agx_g18_indirect_empty(struct agx_batch *batch,
 }
 
 /* Whether no in-flight batch of this context has to finish before this one
- * starts. GL orders shader storage writes (SSBO, image, global) against later
- * commands only at a memory barrier, so a storage-only batch submitted since
- * the last barrier never has to be waited for. Any other in-flight batch is
- * a dependency when it shares a BO with this one. Only a storage-only batch
- * may be checked: its own writes need no ordering against earlier readers.
+ * starts. A shader storage or image barrier orders later stores and atomics
+ * after all earlier memory accesses, including reads on disjoint BOs. Other
+ * barriers order storage writes to shared BOs. Without an intervening barrier,
+ * storage-only batches may overlap each other.
  */
 static bool
 agx_batch_independent(struct agx_context *ctx, struct agx_batch *batch)
@@ -1602,6 +1601,9 @@ agx_batch_independent(struct agx_context *ctx, struct agx_batch *batch)
    unsigned i;
    foreach_submitted(ctx, i) {
       struct agx_batch *other = &ctx->batches.slots[i];
+
+      if (other->barrier_epoch < ctx->shader_barrier_epoch)
+         return false;
 
       if (other->storage_only &&
           other->barrier_epoch == ctx->memory_barrier_epoch)
@@ -2008,11 +2010,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    }
 
    /* A compute-only batch whose every dispatch is a plain application launch
-    * and whose every write goes through shader storage never has to be
-    * waited for by later storage-only work (agx_batch_independent). Such a
-    * batch may run on a sibling kernel queue. Anything else waits for the
-    * sibling work submitted before it, the context's own queue ordering the
-    * rest.
+    * and whose every write goes through shader storage may overlap later
+    * independent storage-only work (agx_batch_independent). Such a batch may
+    * run on a sibling kernel queue. Ordered work waits for the sibling work
+    * submitted before it, the context's own queue ordering the rest.
     */
    const bool m5_compute_commands = agx_m5_render_resources(dev) && compute;
    const bool m5_split_prepass =
@@ -2898,25 +2899,27 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
    }
 }
 
-/*
- * To implement a memory barrier conservatively, flush any batch that contains
- * an incoherent memory write (requiring a memory barrier to synchronize). This
- * could be further optimized.
- */
 void
 agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pctx);
+   const bool order_accesses =
+      ctx->sib.anchor && (flags & (PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE));
 
+   /* Submit earlier incoherent writes for visibility. With compute overlap,
+    * also submit earlier readers so the queue can order them before later
+    * shader stores and atomics. */
    unsigned i;
    foreach_active(ctx, i) {
       struct agx_batch *batch = &ctx->batches.slots[i];
 
-      if (batch->incoherent_writes)
+      if (order_accesses || batch->incoherent_writes)
          agx_flush_batch_for_reason(ctx, batch, "Memory barrier");
    }
 
    /* Work recorded from now on is ordered after every storage write before
     * the barrier (agx_batch_independent). */
    ctx->memory_barrier_epoch++;
+   if (order_accesses)
+      ctx->shader_barrier_epoch = ctx->memory_barrier_epoch;
 }

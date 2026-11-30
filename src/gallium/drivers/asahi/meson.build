@@ -469,6 +469,7 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_submit_test = executable(
     'asahi-submit',
     files('tests/test-agx-submit.c'),
+    link_args : ['-Wl,--wrap=drmSyncobjWait'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
@@ -565,6 +566,16 @@ if with_tests and with_tools.contains('drm-shim')
       env : ['ASAHI_SHIM_CHIP=' + chip],
       suite : ['asahi'],
     )
+    foreach prior : ['read', 'write']
+      test(
+        'asahi-' + chip + '-gallium-memory-barrier-after-' + prior,
+        prog_python,
+        args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
+                'memory-barrier', prior],
+        env : ['ASAHI_SHIM_CHIP=' + chip],
+        suite : ['asahi'],
+      )
+    endforeach
   endforeach
 
   asahi_threaded_context_test = executable(

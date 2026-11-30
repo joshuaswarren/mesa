@@ -1161,6 +1161,8 @@ struct agx_context {
 
    /* Incremented by every memory barrier. */
    uint64_t memory_barrier_epoch;
+   /* Epoch of the last barrier ordering all earlier shader memory accesses. */
+   uint64_t shader_barrier_epoch;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
