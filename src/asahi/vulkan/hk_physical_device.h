@@ -47,7 +47,7 @@ struct hk_heap_usage {
 };
 
 struct hk_memory_heap {
-   uint64_t size;
+   uint64_t size, allocation_limit;
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
    p_atomic_uint64_t *cached;
@@ -143,7 +143,7 @@ void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 
-uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev);
+uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
 
 /* Size Borealis's UMA system-memory heap from the kernel's exported memacct
  * admission capacities (drm_asahi_params_global::memory_limit and

@@ -310,16 +310,24 @@ test_memory_budget_multi_pdev(void)
 
    pdev_b.dev.has_memory_limits = false;
 
-   pdev_a.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_a);
+   pdev_a.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_a, &pdev_a.mem_heaps[0].allocation_limit);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_b);
+   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
 
    assert(pdev_a.mem_heaps[0].size ==
           ROUND_DOWN_TO(pdev_a.dev.params.client_memory_limit, MIB(1)));
    assert(pdev_b.mem_heaps[0].size == GIB(64));
+   assert(pdev_a.mem_heaps[0].allocation_limit == pdev_a.mem_heaps[0].size);
+   assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
+   pdev_b.dev.has_memory_limits = true;
+   pdev_b.dev.params.memory_limit = pdev_b.dev.params.client_memory_limit = 0;
+   assert(hk_get_sysmem_heap_size(&pdev_b, &pdev_b.mem_heaps[0].allocation_limit) == GIB(64));
+   assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
    assert(near_f(pdev_a.sysmem_heap_percent, 0.82f, 0.002f));
    assert(pdev_b.sysmem_heap_percent == 1.0f);
 
@@ -361,16 +369,15 @@ test_memory_budget_multi_pdev(void)
       uint64_t expected_b = vk_physical_device_heap_budget(
          fake_avail_ram_B, 0.9f * 1.0f, pdev_b.mem_heaps[0].size,
          usage_b.used[0]);
-      assert(budget_b.heapBudget[0] == expected_b);
-      /* pdev_a's 82% kernel limit scales its budget below pdev_b's. */
-      assert(budget_a.heapBudget[0] < budget_b.heapBudget[0]);
+      assert(budget_b.heapBudget[0] == MIN2(expected_b, GIB(32)));
    }
 
    /* HK_SYSMEM override also populates sysmem_heap_percent so the fallback
     * branch when used >= sysmem still reports a non-zero budget.
     */
    pdev_b.sysmem = GIB(8);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_b);
+   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
    assert(pdev_b.mem_heaps[0].size == GIB(8));
    assert(pdev_b.sysmem_heap_percent == 0.125f);
    usage_b.used[0] = GIB(8);
