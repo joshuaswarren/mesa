@@ -10,6 +10,7 @@
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
 #include "hk_nir_match_pointwise_clamp.h"
+#include "hk_nir_opt_ordered_tile_reduction.h"
 #include "hk_shader_upload_core.h"
 #include "hk_buffer.h"
 #include "hk_frame_anatomy.h"
@@ -195,7 +196,7 @@ static_assert(sizeof(struct hk_vs_key) == 260, "packed");
 
 struct hk_mesh_key {
    /** An M5 mesh shader compiled without a fragment shader: write a zero
-    * gl_PrimitiveLayerEXT for every primitive (hk_m5_mesh_default_layer()).
+    * layer for every vertex (hk_m5_mesh_default_layer()).
     */
    bool default_layer;
 };
@@ -345,6 +346,54 @@ hk_fs_force_shader_depth_write(nir_shader *nir)
       .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
 
    nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+}
+
+static bool
+hk_clamp_frag_depth_store(nir_builder *b, nir_intrinsic_instr *intr,
+                          void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DEPTH)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = intr->src[0].ssa;
+   nir_def *z = nir_channel(b, value, 0);
+   nir_def *range = nir_load_global_constant(
+      b, 2, 32,
+      nir_iadd_imm(b, nir_load_root_agx(b),
+                   hk_root_descriptor_offset(fs_depth_clamp)),
+      .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+   range = nir_f2fN(b, range, z->bit_size);
+
+   /* NaN passes through: the AGX2 depth-never emulation relies on it. */
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, z, nir_channel(b, range, 0)),
+                               nir_channel(b, range, 1));
+   clamped = nir_bcsel(b, nir_feq(b, z, z), clamped, z);
+
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, value, clamped, 0));
+   return true;
+}
+
+/*
+ * Vulkan clamps the fragment depth to [min(n, f), max(n, f)] of the viewport
+ * (or the VK_EXT_depth_clamp_control range) when depth clamp is enabled. The
+ * viewport z bounds in the scissor records clamp only the interpolated depth:
+ * on G17G a fragment shader writing 1.7 with depth clamp on and the viewport
+ * depth range [0.1, 0.9] stored 1.0, and one writing 0.9 into [0.1, 0.5]
+ * stored 0.9. Clamp the written value in the shader to the draw's range
+ * (root fs_depth_clamp). This also covers the pass-through FragDepth
+ * agx_nir_lower_frag_sidefx adds for side-effecting shaders.
+ */
+static bool
+hk_nir_clamp_frag_depth(nir_shader *nir)
+{
+   if (nir->info.internal ||
+       !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
+      return false;
+
+   return nir_shader_intrinsics_pass(nir, hk_clamp_frag_depth_store,
+                                     nir_metadata_control_flow, NULL);
 }
 
 static bool
@@ -625,8 +674,20 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, agx_nir_lower_fma_rte,
             ((struct hk_physical_device *)vk_pdev)->dev.chip);
 
-   /* Optimize but allow copies because we haven't lowered them yet */
    const enum agx_chip pre_chip = ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   /* AGX3C encodes the pass's relative shuffles natively. The pass prepares
+    * its own full subgroups and reconverged shuffle regions.
+    */
+   if (agx_chip_isa_encoding(pre_chip) == AGX_ISA_ENCODING_AGX3C &&
+       vk_pdev->properties.subgroupSize == 32 &&
+       vk_pdev->properties.minSubgroupSize == 32 &&
+       vk_pdev->properties.maxSubgroupSize == 32 &&
+       (vk_pdev->properties.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+       (vk_pdev->properties.subgroupSupportedOperations &
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT))
+      NIR_PASS(_, nir, hk_nir_opt_ordered_tile_reduction);
+
+   /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
       if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
@@ -1123,9 +1184,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    /* AGX3 (native and M5) removes user varyings from fragmentless pipelines,
-    * so the same pre-rasterization shader compiles differently for a
-    * library. */
-   if (agx_chip_native_or_m5(((struct hk_physical_device *)device)->dev.chip) &&
+    * and every AGX3-path chip leaves the default layer out of a fragmentless
+    * pipeline's vertex shader, so the same pre-rasterization shader compiles
+    * differently for a library. */
+   if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
       _mesa_blake3_update(&blake3_ctx, &no_fragment_shader,
@@ -1920,20 +1982,82 @@ ubo_root_always_valid(nir_def *desc_vec)
           (nir_intrinsic_access(desc) & ACCESS_BUFFER_DESCRIPTOR_AGX);
 }
 
+/* A bounded load of a field at a constant displacement from an indexed
+ * record: offset = uadd_sat(index, field), with room in the zero page for an
+ * out-of-bounds access of the whole field at its promised alignment.
+ */
+static bool
+bounded_field_parts(nir_intrinsic_instr *intr, nir_scalar *index,
+                    unsigned *field)
+{
+   nir_scalar offset = nir_scalar_resolved(intr->src[1].ssa, 0);
+   nir_def *bound = intr->src[2].ssa;
+   unsigned bytes = intr->def.num_components * (intr->def.bit_size / 8);
+   unsigned align_offset = nir_intrinsic_align_offset(intr);
+
+   if (!is_op(offset, nir_op_uadd_sat) || offset.def->bit_size != 32 ||
+       bound->bit_size != 32 || align_offset > AGX_ZERO_PAGE_SIZE - bytes ||
+       nir_intrinsic_align_mul(intr) > AGX_ZERO_PAGE_SIZE)
+      return false;
+
+   nir_scalar x = nir_scalar_chase_alu_src(offset, 0);
+   nir_scalar y = nir_scalar_chase_alu_src(offset, 1);
+   if (!nir_scalar_is_const(x) && !nir_scalar_is_const(y))
+      return false;
+
+   *field = nir_scalar_as_uint(nir_scalar_is_const(x) ? x : y);
+   *index = nir_scalar_is_const(x) ? y : x;
+   return *field <= AGX_ZERO_PAGE_SIZE - bytes;
+}
+
+/* Fold the constant field displacement into the bounds check so adjacent
+ * fields can share their base-plus-index address.
+ */
+static nir_def *
+bounded_field_address(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   nir_scalar index_s;
+   unsigned field;
+   if (!bounded_field_parts(intr, &index_s, &field))
+      return NULL;
+
+   nir_def *bound = intr->src[2].ssa;
+   unsigned bytes = intr->def.num_components * (intr->def.bit_size / 8);
+   unsigned align_offset = nir_intrinsic_align_offset(intr);
+
+   /* index + field + bytes <= bound, including when the offset saturates. */
+   nir_def *index = nir_mov_scalar(b, index_s);
+   nir_def *limit = nir_usub_sat(b, bound, nir_imm_int(b, field + bytes - 1));
+   nir_def *record = nir_iadd(b, intr->src[0].ssa, nir_u2u64(b, index));
+
+   /* Adding the displacement must land at the promised alignment even for
+    * an out-of-bounds access.
+    */
+   nir_def *zero = nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS +
+                                    (uint64_t)align_offset - field);
+   return nir_iadd_imm(b, nir_bcsel(b, nir_ult(b, index, limit), record, zero),
+                       field);
+}
+
 static void
-lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
+lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
+                          bool fold_field)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *orig_base = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
    nir_def *orig_bound = intr->src[2].ssa;
    unsigned load_size = (intr->def.bit_size / 8) * intr->num_components;
+   nir_def *address = fold_field ? bounded_field_address(b, intr) : NULL;
 
-   /* Bounds check compatibly with the hardware address mode */
-   nir_def *valid = check_in_bounds(b, intr);
-   nir_def *base =
-      nir_bcsel(b, valid, orig_base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-   offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0), load_size);
+   if (!address) {
+      /* Bounds check compatibly with the hardware address mode */
+      nir_def *valid = check_in_bounds(b, intr);
+      nir_def *base =
+         nir_bcsel(b, valid, orig_base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+      offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0), load_size);
+      address = nir_iadd(b, base, nir_u2u64(b, offset));
+   }
 
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
 
@@ -1947,8 +2071,6 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
        bounded_descriptor_always_valid(orig_base, orig_bound)) {
       access |= ACCESS_CAN_SPECULATE;
    }
-
-   nir_def *address = nir_iadd(b, base, nir_u2u64(b, offset));
    nir_def *val =
       intr->intrinsic == nir_intrinsic_load_global_constant_bounded
          ? nir_load_global_constant(
@@ -2248,6 +2370,17 @@ hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask)
 }
 
 struct global_load_lowering {
+   /* Share the record address where the unfolded check pays a 64-bit add
+    * per load anyway. On AGX3B the compiler gives device loads an unscaled
+    * 32-bit byte index register (agx_optimize_nir()'s byte_indices), so the
+    * unfolded check needs no 64-bit add and a folded record address would
+    * add one (low add, carry, high add) for every record. */
+   bool fold_field;
+   /* The bounded field loads to fold: those whose record (base, index and
+    * bound) at least one other bounded field load in the same block also
+    * reads. A record read by one field load has no address to share, and
+    * folding it alone costs an instruction more than the unfolded check. */
+   struct set *shared_fields;
    bool soft_fault;
    /* With soft faults, storage-buffer loads use the soft-fault form as well:
     * load, then zero the value when the access is out of bounds. */
@@ -2434,17 +2567,95 @@ lower_sparse_texel_buffer_residency(nir_builder *b, nir_instr *instr,
    return true;
 }
 
+/* Whether lower_load_global_bounded() lowers this load: the hard-fault form
+ * of a bounded load.
+ */
+static bool
+takes_bounded_check(const nir_intrinsic_instr *intrin,
+                    const struct global_load_lowering *state)
+{
+   return (intrin->intrinsic == nir_intrinsic_load_global_bounded &&
+           !(state->soft_fault && state->storage_result_select)) ||
+          (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
+           !state->soft_fault);
+}
+
+/* The record of a bounded field load, within one block: loads of one record
+ * in one block can share the record address, which the block's first load
+ * computes. Base and bound are compared by SSA def, so this expects the
+ * shader to be CSE'd first.
+ */
+struct bounded_record_key {
+   nir_block *block;
+   nir_def *base, *bound, *index;
+   unsigned index_comp;
+};
+
+static uint32_t
+bounded_record_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct bounded_record_key));
+}
+
+static bool
+bounded_record_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct bounded_record_key));
+}
+
+/* Collect the bounded field loads that share their record with another one
+ * in the same block into state->shared_fields.
+ */
+static void
+find_shared_fields(nir_shader *nir, struct global_load_lowering *state)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *records = _mesa_hash_table_create(
+      mem_ctx, bounded_record_key_hash, bounded_record_key_equal);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_scalar index;
+            unsigned field;
+            if (!takes_bounded_check(intr, state) ||
+                !bounded_field_parts(intr, &index, &field))
+               continue;
+
+            struct bounded_record_key key;
+            memset(&key, 0, sizeof(key));
+            key.block = block;
+            key.base = intr->src[0].ssa;
+            key.bound = intr->src[2].ssa;
+            key.index = index.def;
+            key.index_comp = index.comp;
+
+            struct hash_entry *entry = _mesa_hash_table_search(records, &key);
+            if (!entry) {
+               _mesa_hash_table_insert(
+                  records, ralloc_memdup(mem_ctx, &key, sizeof(key)), intr);
+            } else {
+               _mesa_set_add(state->shared_fields, entry->data);
+               _mesa_set_add(state->shared_fields, intr);
+            }
+         }
+      }
+   }
+   ralloc_free(mem_ctx);
+}
+
 static bool
 lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
 {
    const struct global_load_lowering *state = data;
-   if ((intrin->intrinsic == nir_intrinsic_load_global_bounded &&
-        !(state->soft_fault && state->storage_result_select)) ||
-       (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
-        !state->soft_fault)) {
-
-      lower_load_global_bounded(b, intrin);
+   if (takes_bounded_check(intrin, state)) {
+      lower_load_global_bounded(
+         b, intrin,
+         state->fold_field && _mesa_set_search(state->shared_fields, intrin));
       return true;
    }
 
@@ -3863,7 +4074,7 @@ hk_native_rq_profile(const struct hk_device *dev)
 bool
 hk_tes_ray_queries_in_compute(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P &&
+   return agx_chip_gen1_rt(dev->dev.chip) &&
           dev->gen1_native_rq && dev->gen1_native_graphics_rq;
 }
 
@@ -4319,10 +4530,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* A TES likewise has a hardware vertex variant and a CDM variant, so its
     * native queries are lowered per variant in hk_compile_nir().
     */
+   /* A GS on the M5 software traversal waits for the split too: lowered
+    * before it, the traversal loop is control flow Poly cannot delete, so an
+    * atomic whose result only guards a query stays in the main kernel and
+    * runs once more than the replayed invocation (hk_nir_lower_gs()).
+    */
    if (nir->info.ray_queries > 0 &&
        !(dev->gen1_native_rq &&
          (nir->info.stage == MESA_SHADER_GEOMETRY ||
-          nir->info.stage == MESA_SHADER_TESS_EVAL))) {
+          nir->info.stage == MESA_SHADER_TESS_EVAL)) &&
+       !(!dev->gen1_native_rq && dev->m5_native_as &&
+         nir->info.stage == MESA_SHADER_GEOMETRY)) {
       lowered_complex = true;
       if(dev->gen1_native_rq) {
          NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -4333,6 +4551,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             mesa_loge("Gen1 native ray query: unsupported shape or operation");
             return;
          }
+      } else if (dev->m5_native_as) {
+         /* Sequential queries share one state before it is expanded. */
+         NIR_PASS(_, nir, nir_opt_ray_queries);
+         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries);
       } else {
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
@@ -4356,9 +4579,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * lower_load_global_constant_offset_instr has special optimizations for
     * constant offsets, so we want as many offsets to be constant as possible.
     */
+   const bool soft_fault = agx_has_soft_fault(&dev->dev);
+   const enum agx_isa_encoding isa_enc = agx_chip_isa_encoding(dev->dev.chip);
    struct global_load_lowering global_loads = {
-      .soft_fault = agx_has_soft_fault(&dev->dev),
-      .storage_result_select = agx_has_soft_fault(&dev->dev),
+      /* On soft-fault targets, takes_bounded_check() rejects both bounded load
+       * forms, so keep fold_field off to skip pre-bounds CSE and scanning. */
+      .fold_field = !soft_fault &&
+                    (isa_enc == AGX_ISA_ENCODING_AGX2 ||
+                     isa_enc == AGX_ISA_ENCODING_AGX3C ||
+                     isa_enc == AGX_ISA_ENCODING_AGX3D),
+      .soft_fault = soft_fault,
+      .storage_result_select = soft_fault,
    };
    const bool need_pre_bounds_opt =
       !already_preprocessed || lowered_desc || lowered_global_io ||
@@ -4391,24 +4622,35 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
       NIR_PASS(_, nir, nir_opt_move, opts);
 
-      if (global_loads.storage_result_select && global_loads.soft_fault &&
-          m5_has_mergeable_buffer_words(nir)) {
+      const bool merge_words =
+         global_loads.storage_result_select && global_loads.soft_fault &&
+         m5_has_mergeable_buffer_words(nir);
+      if (merge_words) {
          /* Lower provably non-overflowing uadd_sat(aligned, k) before CSE
           * and word merging so robust structured-buffer fields coalesce. */
          NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
+      }
+      if (merge_words || global_loads.fold_field) {
          /* Reads of one descriptor share its base and size only after CSE. */
          NIR_PASS(_, nir, nir_opt_cse);
-         NIR_PASS(_, nir, hk_nir_merge_buffer_words);
       }
+      if (merge_words)
+         NIR_PASS(_, nir, hk_nir_merge_buffer_words);
    } else if (lowered_push_const) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   if (global_loads.fold_field) {
+      global_loads.shared_fields = _mesa_pointer_set_create(NULL);
+      find_shared_fields(nir, &global_loads);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none,
             &global_loads);
+   if (global_loads.shared_fields)
+      _mesa_set_destroy(global_loads.shared_fields, NULL);
 
    if (global_loads.soft_fault) {
       NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
@@ -4844,12 +5086,14 @@ hk_store_writes_slot(const nir_intrinsic_instr *intr, gl_varying_slot slot)
  * gl_PrimitiveLayerEXT nor gl_ViewportIndex has no such word. A vertex shader
  * compiled without its fragment shader gets a zero layer output for that
  * reason (agx_nir_lower_default_layer()). Give an M5 mesh shader compiled
- * without its fragment shader the same: store gl_PrimitiveLayerEXT = 0 for
- * every primitive the workgroup may output, as an application would, so that
- * agx_m5_mesh_gather_varyings() and agx_nir_lower_m5_mesh() treat it like an
- * application-written per-primitive layer. The stores come first in main,
- * where every invocation of the workgroup executes them. A written viewport
- * already exports a zero layer word.
+ * without its fragment shader the same: a zero layer for every vertex the
+ * workgroup may output. The layer is the same for the whole workgroup, so it
+ * takes the form hk_lower_multiview() gives the view index (vertex_layer in
+ * agx_nir_lower_m5_mesh()): a vertex word, which keeps the shader's shared
+ * vertices. A per-primitive layer would give every primitive private
+ * vertices. The stores come first in main, where every invocation of the
+ * workgroup executes them. A written viewport already exports a zero layer
+ * word.
  *
  * Runs on lowered I/O, after nir_lower_io_to_scalar(), and returns whether
  * it added the stores.
@@ -4857,13 +5101,13 @@ hk_store_writes_slot(const nir_intrinsic_instr *intr, gl_varying_slot slot)
 static bool
 hk_m5_mesh_default_layer(nir_shader *nir)
 {
-   const unsigned prims = nir->info.mesh.max_primitives_out;
+   const unsigned verts = nir->info.mesh.max_vertices_out;
    const unsigned threads = nir->info.workgroup_size[0] *
                             nir->info.workgroup_size[1] *
                             nir->info.workgroup_size[2];
    if (nir->info.stage != MESA_SHADER_MESH ||
        (nir->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ||
-       nir->info.workgroup_size_variable || prims == 0 || threads == 0)
+       nir->info.workgroup_size_variable || verts == 0 || threads == 0)
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -4878,29 +5122,27 @@ hk_m5_mesh_default_layer(nir_shader *nir)
       }
    }
 
-   /* Invocation i stores primitives i, i + threads, ... below prims. */
+   /* Invocation i stores vertices i, i + threads, ... below verts. */
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    nir_def *lane = nir_load_local_invocation_index(&b);
-   for (unsigned first = 0; first < prims; first += threads) {
-      nir_def *prim = nir_iadd_imm(&b, lane, first);
+   for (unsigned first = 0; first < verts; first += threads) {
+      nir_def *vertex = nir_iadd_imm(&b, lane, first);
       nir_if *partial = NULL;
-      if (first + threads > prims)
-         partial = nir_push_if(&b, nir_ult_imm(&b, prim, prims));
-      /* nir_lower_io's form of a gl_PrimitiveLayerEXT store. */
-      nir_store_per_primitive_output(&b, nir_imm_int(&b, 0), prim,
-                                     nir_imm_int(&b, 0), .base = 0,
-                                     .range = 1, .write_mask = 1,
-                                     .component = 0,
-                                     .src_type = nir_type_int32,
-                                     .io_semantics = {
-                                        .location = VARYING_SLOT_LAYER,
-                                        .num_slots = 1});
+      if (first + threads > verts)
+         partial = nir_push_if(&b, nir_ult_imm(&b, vertex, verts));
+      /* nir_lower_io's form of a per-vertex gl_Layer store. */
+      nir_store_per_vertex_output(&b, nir_imm_int(&b, 0), vertex,
+                                  nir_imm_int(&b, 0), .base = 0, .range = 1,
+                                  .write_mask = 1, .component = 0,
+                                  .src_type = nir_type_uint32,
+                                  .io_semantics = {
+                                     .location = VARYING_SLOT_LAYER,
+                                     .num_slots = 1});
       if (partial)
          nir_pop_if(&b, partial);
    }
 
    nir->info.outputs_written |= VARYING_BIT_LAYER;
-   nir->info.per_primitive_outputs |= VARYING_BIT_LAYER;
    return nir_progress(true, impl, nir_metadata_none);
 }
 
@@ -6459,6 +6701,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
+      /* Before the depth store becomes store_zs_agx, and before the root
+       * footprint is measured below. */
+      NIR_PASS(_, nir, hk_nir_clamp_frag_depth);
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
       /* A shader that writes gl_SampleMask owns its coverage update. Apply
@@ -6853,7 +7098,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
-      agx_chip_native_preamble(dev->dev.chip) &&
+      agx_dev_native_compute_preamble(&dev->dev) &&
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
 
@@ -6903,6 +7148,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
       .has_scratch = !nir->info.internal,
       .max_scratch_B = max_scratch_B,
+      .optional_spills =
+         !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
+         hk_compute_launch_takes_scratch(&dev->dev),
       .promote_constants = true,
       .promote_textures = true,
       /* hk_buffer_addr_format() and hk_ubo_addr_format() bound robust
@@ -6931,14 +7179,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * the loop's uniform compare/early compare were lost). Descriptor
        * lowering above uses immediate native state slots, never the AGX2
        * texture/sampler-state-store protocol. Only G17P's constant program
-       * is qualified among the AGX3B chips; G15 never forms a preamble.
+       * is qualified among the AGX3B chips; G15 forms one only for compute,
+       * with the spill-carrying launch (agx_dev_native_compute_preamble()).
        * G18G never forms a preamble. */
       .agx3_native_cprog = compute_cprog,
       .no_preamble = dev->dev.chip == AGX_CHIP_G18G ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
           !m5_fs_cprog) ||
+         /* G15 with the spill-carrying launch forms a preamble only for a
+          * compute kernel (g17p_compute_cprog); its fragment shaders keep
+          * none. */
          (agx_chip_native_agx3(dev->dev.chip) &&
-          (!agx_chip_native_preamble(dev->dev.chip) ||
+          ((!agx_chip_native_preamble(dev->dev.chip) && !g17p_compute_cprog) ||
            (!fs_reads_descriptors && !g17p_compute_cprog))),
    };
 
@@ -7079,7 +7331,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * vertex shaders stay free of TPS and can overlap earlier fragment work
     * through stage prefixes (hk_allow_vs_cprog()). */
    const bool vs_cprog = hk_allow_vs_cprog(
-      dev->dev.chip, dev->dev.params.features, hw, nir->info.stage,
+      dev->dev.chip, agx_chip_native_preamble(dev->dev.chip),
+      dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
@@ -7101,7 +7354,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       const unsigned max_cprog_spill_B =
          g17p_compute_cprog ? AGX3_G17P_MAX_COMPUTE_SPILL_B : (1u << 16);
       const bool cprog_ok = hk_agx3_compute_cprog_supported(
-         dev->dev.chip, sw_stage, &shader->info, &shader->b.info,
+         dev->dev.chip, agx_dev_native_compute_preamble(&dev->dev), sw_stage, &shader->info, &shader->b.info,
          max_cprog_spill_B);
       if (compiled && cprog_ok) {
          ralloc_free(nir);
@@ -7122,7 +7375,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                g17p_compute_cprog &&
                (cinfo->uses_ray_traversal ||
                 cinfo->uses_resource_info_query) &&
-               hk_agx3_compute_cprog_supported(dev->dev.chip, sw_stage,
+               hk_agx3_compute_cprog_supported(dev->dev.chip,
+                                               agx_dev_native_compute_preamble(&dev->dev),
+                                               sw_stage,
                                                &shader->info, &by_design_probe,
                                                max_cprog_spill_B);
 
@@ -8737,33 +8992,6 @@ hk_lower_mesh_queries(nir_shader *nir, bool invocations)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
-/* M5 task shaders run natively, one API workgroup per object workgroup, so
- * the shader itself counts its invocations, as hk_lower_mesh_queries() does
- * for mesh shaders. Inserted ahead of hk_m5_task_predicate()'s check, which
- * then runs first: a disabled draw counts nothing. */
-static void
-hk_m5_task_queries(nir_shader *nir)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   const unsigned threads = nir->info.workgroup_size[0] *
-                            nir->info.workgroup_size[1] *
-                            nir->info.workgroup_size[2];
-   nir_def *flags = hk_mesh_query_root(
-      &b, 32, hk_root_descriptor_offset(draw.pipeline_stats_flags));
-   nir_def *first = nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0);
-   nir_push_if(&b, nir_iand(&b, first, nir_ine_imm(&b, nir_iand_imm(&b, flags,
-      VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT), 0)));
-   {
-      nir_def *addr = nir_load_stat_query_address_poly(
-         &b, .base = PIPE_STAT_QUERY_TS_INVOCATIONS);
-      nir_global_atomic(&b, 32, addr, nir_imm_int(&b, threads),
-                        .atomic_op = nir_atomic_op_iadd);
-   }
-   nir_pop_if(&b, NULL);
-   nir_progress(true, impl, nir_metadata_none);
-}
-
 /* A mesh shader used with a task stage reads its child grid
  * (gl_NumWorkGroups) from the native object->mesh record, not the API grid in
  * the draw root. Run before hk_lower_nir, which would lower it to the root.
@@ -9884,8 +10112,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool agx2 =
          agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
 
-      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, agx2,
-               dev->dev.chip == AGX_CHIP_G17P);
+      /* Tessellation levels are compact scalar arrays on every chip; see
+       * tcs_out_addr() in poly_nir_lower_tess.c. */
+      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, agx2, true);
    }
 
    
@@ -9964,9 +10193,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
       }
       const bool m5_mesh = agx_chip_g17_m5(dev->dev.chip);
-      /* The layer word gives every primitive private vertices, which must
-       * fit the native output limits (agx_nir_lower_m5_mesh()). Keep the
-       * shader as it was to compile instead where they do not. */
+      /* The layer word must fit the native output limits
+       * (agx_nir_lower_m5_mesh()). Keep the shader as it was to compile
+       * instead where it does not. */
       nir_shader *m5_without_layer = NULL;
       if (m5_mesh && key_tmp.mesh.default_layer) {
          m5_without_layer = nir_shader_clone(NULL, nir);
@@ -10106,7 +10335,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          const bool m5_default_layer = m5_without_layer != NULL;
          ralloc_free(m5_without_layer);
          if (m5_default_layer)
-            shader->info.mesh.primitive_outputs |= VARYING_BIT_LAYER;
+            shader->info.mesh.vertex_outputs |= VARYING_BIT_LAYER;
          /* A twin compiles with what this shader compiled with. */
          if (obj->border_source)
             obj->border_source->key.mesh.default_layer = m5_default_layer;
@@ -10219,7 +10448,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * addressing and child-grid UVSW, never as a CDM mesh producer.
        * taskShader is advertised only with the kernel's task mesh storage
        * (hk_m5_task_record). */
-      hk_m5_task_queries(nir);
+      /* The native object workgroup may be padded; the draw counts the
+       * original API invocations for pipeline statistics. */
+      for (unsigned i = 0; i < 3; ++i)
+         obj->variants[0].info.mesh.local_size[i] = nir->info.workgroup_size[i];
       hk_m5_task_predicate(nir);
       const bool grid_record =
          hk_m5_task_record(dev->dev.params.features) && !m5_no_grid_record;
@@ -10265,10 +10497,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       rq_layout.graphics_stage = dev->gen1_native_graphics_rq;
       const enum poly_gs_side_effects side_effects =
          hk_gs_side_effects_mode(dev->dev.chip);
+      /* M5 software queries are lowered per variant by the split (see
+       * hk_lower_nir_ex()). */
+      const bool m5_gs_queries = !dev->gen1_native_rq && dev->m5_native_as &&
+                                 nir->info.ray_queries > 0;
       if (!hk_nir_lower_gs(nir, &count, &rast, &pre_gs,
                            &count_variant->info.gs,
                            hk_native_rq_profile(dev) ? &rq_layout : NULL,
-                           side_effects, NULL)) {
+                           m5_gs_queries, side_effects, NULL)) {
          ralloc_free(nir);
          ralloc_free(count);
          ralloc_free(rast);
@@ -10283,6 +10519,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       agx_preprocess_nir_for_encoding(count, gs_encoding);
       agx_preprocess_nir_for_encoding(rast, gs_encoding);
       agx_preprocess_nir_for_encoding(pre_gs, gs_encoding);
+      /* A query the main kernel still needs left its traversal stack and ALU
+       * there after the frontend preprocessing; give it the same pass as
+       * the variants cloned from it. */
+      if (m5_gs_queries)
+         agx_preprocess_nir_for_encoding(nir, gs_encoding);
 
       /* The raster variant is a hardware vertex shader. On M5, match the
        * ordinary VS/TES default when the geometry producer has no point-size
@@ -11960,9 +12201,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* A vertex shader compiled together with its fragment shader writes no
     * default layer when that fragment shader never reads gl_Layer: nothing
     * else consumes the output, and its UVS words would be stored for every
-    * vertex. A vertex shader compiled alone keeps it for whichever fragment
-    * shader it meets. */
-   bool fs_reads_layer = true, has_fragment = false;
+    * vertex. A complete pipeline without a fragment shader is the same case:
+    * it draws with the empty null_fs (hk_cmd_bind_graphics_shader()). A
+    * vertex shader compiled alone keeps it for whichever fragment shader it
+    * meets. */
+   bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
+   bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
          has_fragment = true;

@@ -286,6 +286,10 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
       !nocompress &&
       agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION);
    const bool m5 = !nocompress && agx_chip_g17_m5(chip);
+   /* G15G: the private 1x 2D colour subset only. */
+   const bool color_2d =
+      !nocompress &&
+      agx_chip_has_cap(chip, AGX_CAP_HAL200_COLOR_2D_COMPRESSION);
    const VkImageUsageFlags color_rt =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -310,7 +314,7 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
 
    assert(query_hic_detects_compression(pdev, VK_FORMAT_R8G8B8A8_UNORM, 0,
                                         VK_IMAGE_USAGE_SAMPLED_BIT) ==
-          (hal200 || m5));
+          (hal200 || m5 || color_2d));
 
    /* Single-sample depth (d32f, d32s8) compresses across HAL200 and M5. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT, 0,
@@ -495,13 +499,14 @@ main(void)
 
    /* Native HAL200 (G16G, G17P) and every M5 SKU compress normal 2D colour
     * render targets and drop compression when
-    * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present. G15* (M3) and G18G keep 2D
-    * colour render targets plain in both queries. */
+    * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present (G15G included, 1x 2D colour
+    * only). G15S/G15C and G18G keep 2D colour render targets plain in both
+    * queries. */
    const struct {
       enum agx_chip chip;
       bool expect_feedback_disables;
    } cases[] = {
-      { AGX_CHIP_G15G, false },
+      { AGX_CHIP_G15G, true },
       { AGX_CHIP_G15S, false },
       { AGX_CHIP_G15C, false },
       { AGX_CHIP_G16G, true },

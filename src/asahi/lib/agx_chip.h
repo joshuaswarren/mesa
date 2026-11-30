@@ -318,7 +318,8 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
+        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17, __VA_ARGS__)                                   \
@@ -959,6 +960,18 @@ agx_chip_has_native_render_context(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_RENDER_CONTEXT;
 }
 
+/* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
+ * intersect_ray/continue_ray encodings (whose witnessed chip lists in
+ * agx3_pack.c name both), GEN1 acceleration-structure nodes and the HAL200
+ * records. G17P is where the runtime was grounded and is qualified. Exposure
+ * is Borealis's decision, and it requires the kernel's ray-query or bounded
+ * AS-build features (hk_g17p_rt_enabled(), hk_g16g_as_enabled()). */
+static inline bool
+agx_chip_gen1_rt(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+}
+
 /* Whether the native indirect compute pair (grid helper plus the 24-byte
  * mode-2 launch) is qualified.  G15 reads the same mode-2 record and the same
  * six-word geometry (three global thread counts, three local sizes); other
@@ -1304,12 +1317,15 @@ agx_chip_native_imageblock(enum agx_chip chip)
  * shows no compressed depth, multisampled or layered image, so those stay on
  * agx_chip_gen9_extended_compression().
  *
+ * G15G (M3): the same single-sample 2D colour descriptors, measured on J615
+ * (macOS 27.2 firmware). Depth and stencil carry their own ZLS compression
+ * metadata and stay off on G15, as do the extended shapes.
  * The selection is by chip because no device property reports compression.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
 }
 
 /*
@@ -1359,8 +1375,9 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Apple's G17P metadata leaves the bit clear for both; on other
- * chips it is unverified, so they keep the linker's conservative bit. */
+ * operations. Apple's G17P metadata leaves the bit clear for both; G16G and
+ * G15G (measured on J615) take the same; other chips keep the linker's
+ * conservative bit. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
@@ -1431,16 +1448,28 @@ agx_chip_sampler_has_lod_bias(enum agx_chip chip)
  * Whether native shaders may carry an Ioto constant program (CProg) and a
  * shader preamble.  G16G and G17P share HAL200 (cs_generation = HAL200,
  * sampler_generation = GEN4_HAL200), AGX3B, and GPU0 Ioto and are both
- * hardware-qualified for native CProg.  G15* uses the older G15 (RTKit 2419)
- * command-stream generation (its direct CDM launch has no TI spill field for
- * agx_chip_query_ti_spill(), and native preambles have not been hardware-
- * qualified on M3/J615), so G15* remains excluded and compiles every stage
- * with no_preamble.
+ * hardware-qualified for native CProg.  G15* on legacy firmware (RTKit 2419)
+ * uses the older G15 command-stream generation, whose direct CDM launch has
+ * no TI spill field for agx_chip_query_ti_spill(), so the chip table leaves
+ * it out. G15 whose firmware takes the spill-carrying launch forms preambles
+ * for compute through agx_dev_native_compute_preamble() (measured on J615, 27.2).
  */
 static inline bool
 agx_chip_native_preamble(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_PREAMBLE;
+}
+
+/*
+ * Whether the hardware can carry a native Ioto constant program at all: the
+ * chips above, plus G15*. On G15 whether the driver forms one depends on the
+ * firmware (agx_dev_native_compute_preamble() in agx_device.h),
+ * so the packers and validators accept G15 and the device decides.
+ */
+static inline bool
+agx_chip_supports_cprog(enum agx_chip chip)
+{
+   return agx_chip_native_preamble(chip) || agx_chip_native_g15(chip);
 }
 
 /*

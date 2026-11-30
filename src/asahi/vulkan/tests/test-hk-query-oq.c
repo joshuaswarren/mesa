@@ -1398,11 +1398,18 @@ test_event_stamp_not_copied(void)
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned exact = 0; exact < 2; ++exact) {
-         for (unsigned control = 0; control < 2; ++control) {
+         /* 0: as recorded on a kernel that publishes stamps on the host;
+          * 1: the same, with host publication cleared once the event is
+          * stamped, so the event guard alone refuses the copy; 2: control. */
+         for (unsigned variant = 0; variant < 3; ++variant) {
+            const bool isolate = variant == 1, control = variant == 2;
             test_chip = chips[c];
             struct hk_cmd_buffer *cmd = new_cmd();
+            /* The control copies a stamp, which only kernels that do not
+             * publish stamps on the host allow; the event path needs
+             * COMPUTE_NO_QUERY_ACCESS. */
             hk_cmd_buffer_device(cmd)->dev.params.features |=
-               DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+               (control ? 0 : DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) |
                (exact ? DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS : 0);
             allow_copies = true;
             recorded_copies = null_copies = 0;
@@ -1440,6 +1447,9 @@ test_event_stamp_not_copied(void)
             set_event(cmd, &event, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             T("event rides on the query copy stream's end stamp",
               copy->timestamp.end.handle == 61 && !copy->timestamp.end.addr);
+            if (isolate)
+               hk_cmd_buffer_device(cmd)->dev.params.features &=
+                  ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
             hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                     ts_query(5));
@@ -1455,15 +1465,25 @@ test_event_stamp_not_copied(void)
                  ts->timestamp.end.addr == ts_query(5).addr &&
                  !ts->timestamp.end.event);
 
-            /* A second timestamp still copies the first: queries coalesce. */
+            /* A second timestamp: where the kernel publishes stamps on the
+             * host it gets a carrier of its own too, as a copy of the first
+             * would wait for it to retire; otherwise it copies the
+             * timestamp query's stamp (never the event's). */
             hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                     ts_query(6));
-            T("a later timestamp still copies the query stamp",
-              cmd->sync.stamp_copy_count == 1 &&
-                 cmd->sync.stamp_copies[0].src.addr == ts_query(5).addr);
+            struct hk_cs *ts2 = last_cs(cmd);
+            if (isolate) {
+               T("event guard alone: a later timestamp copies the query stamp",
+                 cmd->sync.stamp_copy_count == 1 && ts2 == ts &&
+                    cmd->sync.stamp_copies[0].src.addr == ts_query(5).addr);
+            } else {
+               T("a later timestamp gets a carrier of its own",
+                 !cmd->sync.stamp_copy_count && ts2 != ts &&
+                    ts2->timestamp.end.addr == ts_query(6).addr);
+            }
             hk_sync_flush_stamp_copies(cmd);
             T("no copy reads address zero",
-              recorded_copies == 1 && !null_copies);
+              recorded_copies == (isolate ? 1u : 0u) && !null_copies);
          }
       }
    }

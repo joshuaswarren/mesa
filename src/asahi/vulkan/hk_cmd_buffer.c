@@ -196,8 +196,8 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    if (p_atomic_read(&cmd->alias_patched) || !cmd->alias_sites.size)
       return;
 
-   const bool cached =
-      hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
    util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
       __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
       if (cached)
@@ -208,6 +208,8 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    if (util_has_cache_ops())
       util_post_flush_fence();
    p_atomic_set(&cmd->alias_patched, 1);
+   if (p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
 
 void
@@ -374,6 +376,9 @@ hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word)
 static void
 hk_cmd_buffer_patch_sparse_sites(struct hk_cmd_buffer *cmd)
 {
+   if (!cmd->sparse_sites.size)
+      return;
+
    const bool cpu_cached =
       hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev);
    util_dynarray_foreach(&cmd->sparse_sites, struct hk_sparse_site, site) {
@@ -385,6 +390,10 @@ hk_cmd_buffer_patch_sparse_sites(struct hk_cmd_buffer *cmd)
    __sync_synchronize();
    if (cpu_cached || util_has_cache_ops())
       util_post_flush_fence();
+   if (p_atomic_read(&cmd->pack_gen)) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+   }
 }
 
 void
@@ -411,6 +420,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
 {
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   p_atomic_set(&cmd->pack_gen, 0);
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
    hk_cmd_pending_reap(dev);
@@ -581,8 +591,23 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) +
       sizeof(cmd->state.gfx.g17p_spilled_rt_descs) -
       offsetof(struct hk_cmd_buffer, state);
+   /* The direct-draw fast path's payload arrays (ioto_bytes..push_inline_byte_off,
+    * ~7 KiB) are read only up to their own counts and lengths, which follow them
+    * and are zeroed with valid, so skip them as well. */
+   const size_t fast_payload =
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) -
+      offsetof(struct hk_cmd_buffer, state);
+   const size_t fast_payload_end =
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.push_inline_byte_off) +
+      sizeof(cmd->state.gfx.direct_draw_fast.push_inline_byte_off) -
+      offsetof(struct hk_cmd_buffer, state);
+   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) >
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
+                 "the fast-path payload follows the native graphics caches");
    memset(&cmd->state, 0, first);
-   memset((char *)&cmd->state + end, 0, sizeof(cmd->state) - end);
+   memset((char *)&cmd->state + end, 0, fast_payload - end);
+   memset((char *)&cmd->state + fast_payload_end, 0,
+          sizeof(cmd->state) - fast_payload_end);
    if (cmd->g17p_gfx_caches_used) {
       for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_ioto);
            ++stage) {
@@ -1076,6 +1101,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       hk_reset_cmd_buffer(&cmd->vk, 0);
    cmd->g17p_pristine = false;
    cmd->usage_flags = pBeginInfo->flags;
+   p_atomic_set(&cmd->pack_gen, 0);
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->state.compute_pair_simultaneous =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
@@ -1338,7 +1364,10 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_render_pack_end_cmd(cmd);
 
    hk_cmd_print_upload_stats(cmd);
-   return vk_command_buffer_end(&cmd->vk);
+   VkResult res = vk_command_buffer_end(&cmd->vk);
+   if (res == VK_SUCCESS)
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+   return res;
 }
 
 /* Whether any barrier in the dependency requests write availability (source
@@ -1575,6 +1604,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (HK_PERF(dev, NOBARRIER))
       return;
 
+   if (unlikely(pDependencyInfo->pNext)) {
+      VkDependencyInfo lowered;
+      VkBufferMemoryBarrier2 *b =
+         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      if (b) {
+         hk_CmdPipelineBarrier2(commandBuffer, &lowered);
+         free(b);
+         return;
+      }
+   }
+
    cmd->suspended_pass.valid = false;
 
    perf_debug(cmd, "Pipeline barrier");
@@ -1629,6 +1669,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the previous launch's trailing barrier word in place (hk_cmd_dispatch.c).
        * Non-AGX2 command streams (such as G18G/HAL300), fullcdmbarrier, and
        * open graphics batches still end the compute stream as on the base. */
+      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size) {
+         uint8_t src_kinds, dst_kinds;
+         hk_sync_dependency_kinds(pDependencyInfo, false, &src_kinds,
+                                  &dst_kinds);
+         if (src_kinds & HK_SYNC_XFER)
+            hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+      }
       if (hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo))
          hk_cmd_buffer_end_compute(cmd);
 
@@ -1710,6 +1757,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * scope (hk_cdm_alias_scope()); where a later host import could add one,
     * the record is a patch site. */
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      hk_dispatch_imm_writes(cmd, cs);
+      cs = cmd->current_cs.cs;
+   }
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
@@ -6008,6 +6059,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          return;
       }
 
+      if (*target && (*target)->imm_writes.size && !cmd->sync.pin_cs)
+         hk_dispatch_imm_writes(cmd, *target);
       if (*target && (*target)->stats.cmds > 0 &&
           !(*target)->g18_dispatch_sealed && (*target)->imm_writes.size == 0)
          *target = NULL;
@@ -6896,6 +6949,28 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Flush inline occlusion availability before replacing and destroying cs. */
    if (unlikely(cmd->state.oq_pending_render == cs))
       hk_flush_oq_pending(cmd);
+
+   /* An in-pass buffer marker (and any in-pass timestamp moved onto post_gfx)
+    * depends on this render completing first. Keep the VDM render intact when
+    * it has clears or resolves to execute (process_empty_tiles); otherwise
+    * remove the genuinely empty stream and transfer its incoming dependencies
+    * onto post_gfx so we neither submit an empty VDM nor defer clears past
+    * post_gfx. */
+   if (cmd->sync.in_pass_marker_cs) {
+      if (cs->cr.process_empty_tiles) {
+         if (native_eot)
+            hk_init_empty_vdm_render_state(cs);
+         return false;
+      }
+      if (cmd->current_cs.post_gfx) {
+         hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep);
+         hk_sync_apply_dep(cmd, cmd->current_cs.post_gfx, cs->sync.dep_ta);
+      }
+      hk_sync_forget_stream(cmd, cs);
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+      return true;
+   }
 
    /* Fold whole-image single-sample clear-only render passes into deferred
     * clears so a following pass that loads (or re-clears) the attachment
