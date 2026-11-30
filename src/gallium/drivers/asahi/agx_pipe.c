@@ -3761,6 +3761,13 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
 
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   for (unsigned i = 0; i < capacity; ++i) {
+      if (i < screen->submit_syncobjs.ready ||
+          i >= capacity - screen->submit_syncobjs.returned)
+         drmSyncobjDestroy(screen->dev.fd, screen->submit_syncobjs.handles[i]);
+   }
+   simple_mtx_destroy(&screen->submit_syncobjs.lock);
    drmSyncobjDestroy(screen->dev.fd, screen->flush_syncobj);
 
    if (screen->dev.ro)
@@ -3926,6 +3933,7 @@ agx_screen_create(int fd, struct renderonly *ro,
       drmSyncobjCreate(agx_device(screen)->fd, 0, &agx_screen->flush_syncobj);
    assert(!ret);
 
+   simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);
