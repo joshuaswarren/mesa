@@ -16,6 +16,7 @@
 #include "agx_linker.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_ppp.h"
+#include "agx_hal200_draw_state.h"
 #include "agx_ppp_hal200_graphics_core.h"
 #include "agx_ppp_hal300_graphics_core.h"
 #include "hk_ppp_state.h"
@@ -24,11 +25,9 @@
 #include "util/half_float.h"
 #include "util/format_r11g11b10f.h"
 #include "agx_vdm_state_core.h"
-#include "agx_ppp_hal200_raster_core.h"
 #include "agx_ppp_hal300_depth_bias_scissor_core.h"
 #include "agx_ppp_hal300_graphics_core.h"
 #include "agx_ppp_viewport_payload_core.h"
-#include "agx_ppp_w_clamp_cull2_core.h"
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
 #include "agx_uvs.h"
@@ -6702,6 +6701,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
 
+   const bool suspending = (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
    uint32_t clear_count = 0;
    VkClearAttachment clear_att[HK_MAX_RTS + 1];
    bool resolved_clear = false, resolved_clear_z = false,
@@ -6728,7 +6728,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       memcpy(render->color_att[i].clear_colour, &att_info->clearValue,
              sizeof(att_info->clearValue));
 
-      const bool stored = is_attachment_stored(att_info);
+      const bool stored = suspending || is_attachment_stored(att_info);
       if (!render->tilebuffer.spilled[i] && stored) {
          const uint32_t end_B =
             agx_tilebuffer_offset_B(&render->tilebuffer, i) +
@@ -6755,7 +6755,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       render->depth_att.clear_colour[0] =
          fui(attach_z->clearValue.depthStencil.depth);
 
-      resolved_clear_z = is_attachment_stored(attach_z);
+      resolved_clear_z = suspending || is_attachment_stored(attach_z);
    }
 
    if (attach_s != NULL && attach_s->imageView != VK_NULL_HANDLE &&
@@ -6768,7 +6768,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       render->stencil_att.clear_colour[1] =
          attach_s->clearValue.depthStencil.stencil;
 
-      resolved_clear_s = is_attachment_stored(attach_s);
+      resolved_clear_s = suspending || is_attachment_stored(attach_s);
    }
 
    if (clear_att[clear_count].aspectMask != 0)
@@ -6964,8 +6964,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (cs) {
-      cs->cr.eot.main = render->cr.eot.main;
-      cs->g17p_pass_ends = !(render->flags & VK_RENDERING_SUSPENDING_BIT);
+      if (!suspending_pass)
+         cs->cr.eot.main = render->cr.eot.main;
+      cs->g17p_pass_ends = !suspending_pass;
       hk_g17p_elide_untouched_color(cmd, cs);
 
       /* Precise depth store: see hk_pack_zls_control_final(). A
@@ -10858,6 +10859,48 @@ hk_effective_viewport_count(struct hk_cmd_buffer *cmd)
    return MAX2(dyn->vp.viewport_count, 1);
 }
 
+/* Hardware depth clamp bounds for one viewport. The PPP depth clamp flag is
+ * the inverse of depth clip (see hk_flush_ppp_state), so with API depth clamp
+ * off the bounds stay [0, 1]. VK_EXT_depth_clamp_control replaces the viewport
+ * range with a user range; without depthRangeUnrestricted it lies in [0, 1].
+ */
+static inline void
+hk_depth_clamp_bounds(const struct vk_dynamic_graphics_state *dyn,
+                      const VkViewport *vp, float *min_z, float *max_z)
+{
+   if (!dyn->rs.depth_clamp_enable) {
+      *min_z = 0.0f;
+      *max_z = 1.0f;
+   } else if (dyn->vp.depth_clamp_mode ==
+              VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+      *min_z = dyn->vp.depth_clamp_range.minDepthClamp;
+      *max_z = dyn->vp.depth_clamp_range.maxDepthClamp;
+   } else {
+      *min_z = MIN2(vp->minDepth, vp->maxDepth);
+      *max_z = MAX2(vp->minDepth, vp->maxDepth);
+   }
+}
+
+/* Range for a depth value the fragment shader writes (root fs_depth_clamp).
+ * The fragment shader does not know which viewport its primitive used, so with
+ * several viewports this is the union of their clamp ranges: exact for one
+ * viewport, for a user-defined clamp range, and for viewports sharing a depth
+ * range. */
+static void
+hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
+                        float range[2])
+{
+   const unsigned count = MAX2(dyn->vp.viewport_count, 1);
+
+   hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[0], &range[0], &range[1]);
+   for (unsigned i = 1; i < count; ++i) {
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[i], &min_z, &max_z);
+      range[0] = MIN2(range[0], min_z);
+      range[1] = MAX2(range[1], max_z);
+   }
+}
+
 static void
 hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
                             uint32_t fb_width, uint32_t fb_height,
@@ -10956,12 +10999,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
        *
        * TODO: Reverse-engineer the finer interactions here.
        */
-      const float min_z = dyn->rs.depth_clamp_enable
-                             ? MIN2(vp->minDepth, vp->maxDepth)
-                             : 0.0f;
-      const float max_z = dyn->rs.depth_clamp_enable
-                             ? MAX2(vp->minDepth, vp->maxDepth)
-                             : 1.0f;
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, vp, &min_z, &max_z);
       uint8_t *record = scissors + i * AGX_SCISSOR_LENGTH;
 
       if (hal300) {
@@ -11282,6 +11321,8 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
       dyn->vp.depth_clip_negative_one_to_one;
    out->rasterizer_discard_enable = dyn->rs.rasterizer_discard_enable;
    out->depth_clamp_enable = dyn->rs.depth_clamp_enable;
+   out->depth_clamp_mode = dyn->vp.depth_clamp_mode;
+   out->depth_clamp_range = dyn->vp.depth_clamp_range;
    out->depth_bias_enable = dyn->rs.depth_bias.enable;
    out->depth_bias_exact = dyn->rs.depth_bias.exact;
    out->depth_test_enable = dyn->ds.depth.test_enable;
@@ -11302,6 +11343,14 @@ hk_g17p_bind_tail_viewport_dyn_matches(
        snap->depth_clamp_enable != dyn->rs.depth_clamp_enable ||
        snap->depth_clip_enable != dyn->rs.depth_clip_enable ||
        snap->depth_bias_enable != dyn->rs.depth_bias.enable)
+      return false;
+
+   if (dyn->rs.depth_clamp_enable &&
+       (snap->depth_clamp_mode != dyn->vp.depth_clamp_mode ||
+        (dyn->vp.depth_clamp_mode ==
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT &&
+         memcmp(&snap->depth_clamp_range, &dyn->vp.depth_clamp_range,
+                sizeof(snap->depth_clamp_range)) != 0)))
       return false;
 
    if (dyn->rs.depth_bias.enable &&
@@ -11411,6 +11460,300 @@ hk_g17p_bind_tail_viewport_matches(
                                                   &gfx->g17p_bind_tail_dyn));
 }
 
+/* This draw's state block in the terms of agx_hal200_draw_state_pack(),
+ * except the viewport half (hk_g17p_draw_state_viewports()). fs and vs are
+ * the programs the draw launches; fragment_program is fs's stage program.
+ * False for state the HAL200 records cannot express. */
+static bool
+hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
+                   const struct hk_linked_shader *linked_fs,
+                   const struct hk_shader *vs, uint64_t fragment_program,
+                   struct agx_hal200_draw_state *state)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct hk_rendering_state *render = &gfx->render;
+
+   if (dyn->ds.depth.bounds_test.enable ||
+       (fs->b.info.has_preamble && !fs->b.info.agx3_preamble_staging_known))
+      return false;
+
+   /* Every field up to the viewports is assigned or zero; the viewport half
+    * is assigned by hk_g17p_draw_state_viewports(). */
+   memset(state, 0, offsetof(struct agx_hal200_draw_state, viewports));
+
+   agx_unpack(NULL, &linked_fs->b.fragment_control, FRAGMENT_CONTROL, fc);
+   fc.pass_type = gfx->effective_fragment_pass_type;
+
+   /* The rasterizer clips x/y at about +-1.5 NDC, and only bit 26 clear
+    * stitches the pieces back into whole quads. Native keeps bit 26 for
+    * every punch-through (type 2) draw, so Metal splits those quads too.
+    * Single-sample type 3 is the native state with bit 26 clear (Metal emits
+    * it for discard with early fragment tests, without blending), so a
+    * shader that needs full quads is promoted to it. A derivative shader
+    * keeps bit 26 regardless (shader_tri_merge_disable), so it stays type 2
+    * and keeps hidden-surface removal. */
+   if (fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH &&
+       render->tilebuffer.nr_samples == 1 && fs->b.info.needs_full_quads &&
+       !fs->b.info.needs_quad_derivatives) {
+      fc.pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+   }
+   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE &&
+       fc.pass_type != AGX_PASS_TYPE_TRANSLUCENT &&
+       fc.pass_type != AGX_PASS_TYPE_PUNCH_THROUGH &&
+       fc.pass_type != AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)
+      return false;
+
+   struct agx_fragment_control_packed fc_packed;
+   agx_pack(&fc_packed, FRAGMENT_CONTROL, cfg) {
+      cfg = fc;
+   }
+
+   state->fragment_program = fragment_program;
+   state->varying_table = gfx->varyings;
+   state->fragment_control = fc_packed.opaque[0];
+   state->nr_bindings = linked_fs->b.cf.nr_bindings;
+   state->fragment_reads_z = linked_fs->b.cf.reads_z;
+
+   /* UNCHANGED permits early depth rejection. DEPTHF shaders must publish
+    * their actual depth contract here, including the forced-ANY contract of
+    * late side effects. This is independent of pass type and triangle
+    * merging. */
+   state->conservative_depth =
+      agx_translate_depth_layout(fs->b.info.depth_layout);
+   state->early_fragment_tests = fs->b.info.early_fragment_tests;
+   state->fragment_writes_memory = fs->info.fs.writes_memory;
+   state->fragment_ti_resources = fs->b.info.has_preamble;
+   state->fragment_ti_spill_bytes = fs->b.info.preamble_scratch_size;
+   state->fragment_ti_largest_ipr_bytes =
+      fs->b.info.agx3_preamble_staging_halfs * 2u;
+
+   /* Apple G17P shader metadata leaves bit26 clear for texture gradients,
+    * storage writes, framebuffer fetch, sample-rate execution, and shadows.
+    * Multisampled depth/depth-stencil variants set it.
+    *
+    * A shader that takes implicit quad derivatives still needs it on this
+    * stack. Triangle merging shades a 2x2 quad straddling the shared edge
+    * of two primitives once, with its lanes interpolated from two different
+    * plane equations, so an implicit-LOD sample on that quad derives its
+    * mip level across the seam.
+    *
+    * Measured on G17P: without this term all 30
+    * dEQP-VK.texture.mipmap.{2d,3d,cubemap}.projected.* cases fail and
+    * every invalid pixel lies exactly on the shared diagonal of the test's
+    * two triangles (31/31 in the decoded error mask of
+    * 2d.projected.nearest_linear_clamp); with it, all 30 pass and the 18
+    * basic/affine siblings are unchanged. Those siblings pass either way
+    * because both of their triangles carry the same affine texcoord map, so
+    * the cross-seam derivative equals the correct one.
+    *
+    * AGX2 never had the defect: agx_compile.c derives disable_tri_merging
+    * from needs_coarse_quad_helper_invocations, which nir_gather_info sets
+    * for every implicit-derivative texture op; agx_linker.c ORs it across
+    * the shader parts into the linked FRAGMENT_CONTROL bit 26; and
+    * hk_flush_ppp_state() merges that word into the secondary control.
+    * G17P never reaches it -- the draw path calls hk_flush_ppp_state() only
+    * `if (!g17p_native_bind_tail_emitted)` -- so the whole control comes
+    * from this record instead, and agx_ppp_hal200_fragment_controls_pack()
+    * deliberately masks bit 26 out of the original and rebuilds it from the
+    * three fields below. The helper-invocation term was dropped in that
+    * re-derivation and nothing else carried it.
+    *
+    * Whether Apple's own driver disables merging here or keeps quads
+    * coherent some other way is NOT established; only that this stack needs
+    * the bit. Kept narrower than the linker's bit 26, which also fires on
+    * memory writes and wide subgroup intrinsics -- neither needs quad
+    * coherence, and Apple's metadata leaves bit 26 clear for both. */
+   state->shader_tri_merge_disable =
+      fs->b.info.needs_quad_derivatives ||
+      (render->tilebuffer.nr_samples > 1 && fs->info.fs.epilog_key.write_z) ||
+      /* The linker's own merge-disable bit. */
+      (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
+       fc.disable_tri_merging);
+
+   /* Native forces bit26 for type 2, and for type 3 only in a multisampled
+    * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
+    * state tried, and a 1x/4x pair differs in this bit alone. */
+   state->coverage_tri_merge_disable =
+      fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+      (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
+       render->tilebuffer.nr_samples > 1);
+
+   /* This describes the program actually launched by the Index List.
+    * Ordinary draws use the API vertex shader, while GS/XFB draws use the
+    * geometry raster-copy variant. Taking the API VS unconditionally makes
+    * the HAL200 output contract disagree with the live VertexProgramVariant
+    * as soon as interstage optimization changes their UVS footprints. */
+   const bool mesh_primitive_page =
+      dev->dev.chip == AGX_CHIP_G17P && vs->info.stage == MESA_SHADER_MESH &&
+      vs->info.uvs.mesh_primitive_page;
+   state->vertex_output_select = vs->info.uvs.osel.opaque[0];
+   state->vertex_output_size = vs->info.uvs.size;
+   if (mesh_primitive_page) {
+      state->mesh_primitive_words =
+         DIV_ROUND_UP(vs->info.mesh.primitive_stride_B, 4);
+      state->mesh_primitive_address = vs->info.mesh.primitive_stride_B != 0;
+   }
+   state->generate_primitive_id = gfx->generate_primitive_id;
+   state->varying_counts_32 = gfx->linked_varyings.counts_32.opaque[0];
+   state->varying_counts_16 = gfx->linked_varyings.counts_16.opaque[0];
+
+   state->depth_test = render->depth_att.iview && dyn->ds.depth.test_enable;
+   state->depth_write = dyn->ds.depth.write_enable;
+   /* A shader with side effects under VK_COMPARE_OP_NEVER emulates the test
+    * by exporting NaN depth (agx_nir_lower_frag_sidefx); the hardware test
+    * must then pass everything, as FRAGMENT_FACE does, or the fragments
+    * never run (rasterization.frag_side_effects.*.depth_never). */
+   state->depth_compare = gfx->descriptors.root.draw.force_never_in_shader
+                             ? VK_COMPARE_OP_ALWAYS
+                             : dyn->ds.depth.compare_op;
+
+   state->stencil_test = hk_stencil_test_enabled(cmd);
+   const struct vk_stencil_test_face_state *api_faces[2] = {
+      &dyn->ds.stencil.front, &dyn->ds.stencil.back,
+   };
+   struct agx_hal200_stencil_face *faces[2] = {
+      &state->stencil_front, &state->stencil_back,
+   };
+   for (unsigned i = 0; i < 2; ++i) {
+      *faces[i] = (struct agx_hal200_stencil_face){
+         .enabled = state->stencil_test,
+         .compare = api_faces[i]->op.compare,
+         .fail = api_faces[i]->op.fail,
+         .depth_fail = api_faces[i]->op.depth_fail,
+         .pass = api_faces[i]->op.pass,
+         .compare_mask = api_faces[i]->compare_mask,
+         .write_mask = api_faces[i]->write_mask,
+         .reference = api_faces[i]->reference,
+      };
+   }
+
+   state->line_width = agx_pack_line_width(dyn->rs.line.width);
+   state->polygon_mode = dyn->rs.polygon_mode;
+   state->object_type = gfx->object_type;
+   state->cull_mode = dyn->rs.cull_mode;
+   /* Software tessellation emits its own winding; fold the domain's
+    * orientation into the front face as the common CULL packet does
+    * (shader_object.misc.state.*.vert_tess_frag.cull.*). */
+   state->front_face_ccw = hk_g17p_front_face_ccw(cmd);
+   state->provoking = gfx->provoking;
+   state->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   state->rasterizer_discard = hk_rast_discard(cmd);
+   state->bresenham_lines =
+      gfx->object_type == AGX_OBJECT_TYPE_LINE &&
+      dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
+
+   state->occlusion_mode = gfx->occlusion.mode;
+   state->occlusion_index = gfx->occlusion.index;
+   state->viewport_count = MAX2(dyn->vp.viewport_count, 1);
+   return true;
+}
+
+/* The viewport half of hk_g17p_draw_state(): scissor_enable, the depth
+ * bias and the viewports. */
+static void
+hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
+                             struct agx_hal200_draw_state *state)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct hk_rendering_state *render = &gfx->render;
+
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   const struct hk_image_view *color = render->color_att_count == 1
+                                         ? render->color_att[0].iview : NULL;
+   const VkRect2D api_scissor = dyn->vp.scissor_count
+                                  ? dyn->vp.scissors[0] : (VkRect2D){0};
+   const struct hk_g17p_full_frame_scissor full_frame = {
+      .width = render->cr.width,
+      .height = render->cr.height,
+      .area_x = render->area.offset.x,
+      .area_y = render->area.offset.y,
+      .area_width = render->area.extent.width,
+      .area_height = render->area.extent.height,
+      .scissor_x = api_scissor.offset.x,
+      .scissor_y = api_scissor.offset.y,
+      .scissor_width = api_scissor.extent.width,
+      .scissor_height = api_scissor.extent.height,
+      .viewport_x = vp->x,
+      .viewport_y = vp->y,
+      .viewport_width = vp->width,
+      .viewport_height = vp->height,
+      .min_depth = vp->minDepth,
+      .max_depth = vp->maxDepth,
+      .viewport_count = dyn->vp.viewport_count,
+      .scissor_count = dyn->vp.scissor_count,
+      .single_color_layer_sample =
+         color && !render->depth_att.iview && !render->stencil_att.iview &&
+         render->layer_count == 1 && !render->view_mask &&
+         render->tilebuffer.nr_samples == 1 &&
+         u_minify(color->vk.image->extent.width, color->vk.base_mip_level) ==
+            render->cr.width &&
+         u_minify(color->vk.image->extent.height, color->vk.base_mip_level) ==
+            render->cr.height,
+      .default_depth =
+         state->depth_clip && !dyn->rs.depth_clamp_enable &&
+         !dyn->vp.depth_clip_negative_one_to_one &&
+         !dyn->rs.depth_bias.enable && !state->rasterizer_discard,
+   };
+   state->scissor_enable = dyn->vp.viewport_count > 0 &&
+                           !hk_g17p_full_frame_scissor_can_elide(&full_frame);
+
+   state->depth_bias_enable = dyn->rs.depth_bias.enable &&
+                              gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
+   if (state->depth_bias_enable) {
+      const bool force_unorm =
+         dyn->rs.depth_bias.representation ==
+         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+      state->depth_bias_raw =
+         fui(dyn->rs.depth_bias.constant_factor /
+             hk_depth_bias_factor(render->depth_att.vk_format,
+                                  dyn->rs.depth_bias.exact, force_unorm));
+      state->slope_scale_raw = fui(dyn->rs.depth_bias.slope_factor);
+      state->depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
+   }
+
+   for (unsigned i = 0; i < state->viewport_count; ++i) {
+      const VkViewport *v = &dyn->vp.viewports[i];
+      unsigned minx = MIN2(v->x, v->x + v->width);
+      unsigned miny = MIN2(v->y, v->y + v->height);
+      unsigned maxx = MAX2(v->x, v->x + v->width);
+      unsigned maxy = MAX2(v->y, v->y + v->height);
+      minx = MIN2(minx, render->cr.width);
+      miny = MIN2(miny, render->cr.height);
+      maxx = MIN2(maxx, render->cr.width);
+      maxy = MIN2(maxy, render->cr.height);
+      if (i < dyn->vp.scissor_count) {
+         const VkRect2D *s = &dyn->vp.scissors[i];
+         minx = MAX2(minx, s->offset.x);
+         miny = MAX2(miny, s->offset.y);
+         maxx = MIN2(maxx, s->offset.x + s->extent.width);
+         maxy = MIN2(maxy, s->offset.y + s->extent.height);
+      }
+
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
+      state->viewports[i] = (struct agx_hal200_viewport){
+         .min_x = minx,
+         .min_y = miny,
+         .max_x = maxx,
+         .max_y = maxy,
+         .min_z_raw = fui(min_z),
+         .max_z_raw = fui(max_z),
+         .transform = {
+            .translate_x = fui(v->x + 0.5f * v->width),
+            .scale_x = fui(v->width * 0.5f),
+            .translate_y = fui(v->y + 0.5f * v->height),
+            .scale_y = fui(v->height * 0.5f),
+            .translate_z = fui(v->minDepth),
+            .scale_z = fui(v->maxDepth - v->minDepth),
+         },
+      };
+   }
+}
+
 static bool
 hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
                                struct hk_g17p_prepared_bind_tail *prepared)
@@ -11501,8 +11844,8 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
              memo_state_size);
       memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
       if (cull_differs)
-         memcpy((uint8_t *)memo_state.cpu + 0x6c, memo_cull_record.bytes,
-                memo_cull_record.length);
+         memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_CULL_OFFSET,
+                memo_cull_record.bytes, memo_cull_record.length);
 
       const uint32_t delta =
          (uint32_t)memo_state.gpu - gfx->g17p_bind_tail_memo.state_compact;
@@ -11556,189 +11899,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    if ((linked_fs->b.cf.nr_bindings != 0) != (gfx->varyings != 0))
       return hk_g17p_bind_tail_refused(__LINE__);
 
-   /* This record describes the program actually launched by the Index List.
-    * Ordinary draws use the API vertex shader, while GS/XFB draws use the
-    * geometry raster-copy variant. Taking the API VS unconditionally makes
-    * the HAL200 output contract disagree with the live VertexProgramVariant
-    * as soon as interstage optimization changes their UVS footprints. */
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
    if (!vs)
       return hk_g17p_bind_tail_refused(__LINE__);
-
-   uint32_t output_size;
-   if (!agx_ppp_hal200_output_size_pack(vs->info.uvs.size, 0, &output_size))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   uint32_t output_select;
-   if (!agx_ppp_hal200_output_select_pack(
-          dev->dev.chip, vs->info.uvs.osel.opaque[0],
-          linked_fs->b.cf.nr_bindings != 0, linked_fs->b.cf.reads_z,
-          &output_select))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   struct agx_ppp_hal200_graphics_core fs_record;
-   struct agx_ppp_hal200_fragment_fields fs_fields = {
-      /* The HAL200 fragment record puts the iteration count at bit 16.
-       * The packer merges the complete VIT address, including its high bits. */
-      .resource_counts = linked_fs->b.cf.nr_bindings << 16,
-      .varying_table = gfx->varyings,
-      .unknown_0c = 0,
-      .stage_program = fragment_program,
-      .stage_program_template = 0,
-      .flags = 0,
-   };
-   if (fs->b.info.has_preamble &&
-       (!fs->b.info.agx3_preamble_staging_known ||
-        !agx_ppp_hal200_fragment_ti_resources(
-          dev->dev.chip, fs->b.info.preamble_scratch_size,
-          fs->b.info.agx3_preamble_staging_halfs * 2u, &fs_fields)))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   struct agx_ppp_hal200_graphics_core output_record;
-   struct agx_ppp_hal200_graphics_fields output_fields = {
-      /* The vertex state holds zero and viewport_count-1; both are zero for
-       * this single-viewport layout. VIT supplies interpolation. Output-select
-       * bit16 is set for nonempty iteration metadata in the fragment program.
-       */
-      .words = {output_select,
-                0, 0, output_size,
-                AGX_PPP_HAL200_PRIMARY_FACE_HEADER, 0},
-   };
-   if (!agx_ppp_hal200_viewport_count_pack(
-          dev->dev.chip, viewport_count, &output_fields.words[2]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   if (dev->dev.chip == AGX_CHIP_G17P && vs->info.stage == MESA_SHADER_MESH &&
-       vs->info.uvs.mesh_primitive_page)
-      output_fields.words[1] = DIV_ROUND_UP(vs->info.mesh.primitive_stride_B, 4);
-
-   struct agx_ppp_hal200_graphics_core primary_record;
-   struct agx_ppp_hal200_graphics_fields primary_fields = {
-      .words = {0, UINT32_C(0x07200f00),
-                UINT32_C(0x0e000000), UINT32_C(0x07200f00),
-                UINT32_C(0x0e000000), 0},
-   };
-
-   /* Each draw already owns its complete PRIMARY_FACE record. Native depth
-    * control only changes these two words; retain the allocation and staging
-    * layout and do not add launches, cache flushes or device-global state. */
-   const bool depth_test = render->depth_att.iview && dyn->ds.depth.test_enable;
-   /* A shader with side effects under VK_COMPARE_OP_NEVER emulates the test
-    * by exporting NaN depth (agx_nir_lower_frag_sidefx); the hardware test
-    * must then pass everything, as FRAGMENT_FACE does, or the fragments
-    * never run (rasterization.frag_side_effects.*.depth_never). */
-   const VkCompareOp depth_compare =
-      gfx->descriptors.root.draw.force_never_in_shader
-         ? VK_COMPARE_OP_ALWAYS : dyn->ds.depth.compare_op;
-   if (dyn->ds.depth.bounds_test.enable ||
-       !agx_ppp_hal200_depth_face_pack(
-          dev->dev.chip, depth_test, dyn->ds.depth.write_enable,
-          depth_compare, primary_fields.words[1],
-          &primary_fields.words[1]) ||
-       !agx_ppp_hal200_depth_face_pack(
-          dev->dev.chip, depth_test, dyn->ds.depth.write_enable,
-          depth_compare, primary_fields.words[3],
-          &primary_fields.words[3]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   const bool stencil_test = hk_stencil_test_enabled(cmd);
-   const struct vk_stencil_test_face_state stencil_faces[2] = {
-      dyn->ds.stencil.front, dyn->ds.stencil.back,
-   };
-   for (unsigned i = 0; i < 2; ++i) {
-      const struct vk_stencil_test_face_state *face = &stencil_faces[i];
-      const unsigned face_word = 1 + 2 * i;
-      /* Native458734/458740 updates only the low reference byte. */
-      primary_fields.words[face_word] =
-         (primary_fields.words[face_word] & ~0xffu) | (face->reference & 0xffu);
-      primary_fields.words[face_word + 1] = agx_ppp_hal200_stencil_pack(
-         stencil_test, face->op.compare, face->op.fail, face->op.depth_fail,
-         face->op.pass, face->compare_mask, face->write_mask);
-   }
-
-   struct agx_ppp_hal200_graphics_core secondary_record;
-   struct agx_ppp_hal200_graphics_fields secondary_fields = {
-      .words = {UINT32_C(0x00000200), UINT32_C(0x07e00000),
-                UINT32_C(0x07e00000), UINT32_C(0x0001ffff)},
-   };
-
-   /* UNCHANGED permits early depth rejection. DEPTHF shaders must publish
-    * their actual depth contract here, including the forced-ANY contract of
-    * late side effects. This is independent of pass type and triangle merging. */
-   const unsigned conservative_depth =
-      agx_translate_depth_layout(fs->b.info.depth_layout);
-   for (unsigned face = 1; face <= 2; ++face) {
-      if (!agx_ppp_hal200_fragment_face_depth_pack(
-             dev->dev.chip, conservative_depth, fs->b.info.early_fragment_tests,
-             fs->info.fs.writes_memory, secondary_fields.words[face],
-             &secondary_fields.words[face]))
-         return hk_g17p_bind_tail_refused(__LINE__);
-   }
-
-   const unsigned line_width = agx_pack_line_width(dyn->rs.line.width);
-   const unsigned polygon_mode = dyn->rs.polygon_mode;
-   const unsigned object_type = gfx->object_type;
-   if (!agx_ppp_hal200_fragment_face_raster_pack(
-          dev->dev.chip, line_width, polygon_mode, primary_fields.words[1],
-          &primary_fields.words[1]) ||
-       !agx_ppp_hal200_fragment_face_raster_pack(
-          dev->dev.chip, line_width, polygon_mode, primary_fields.words[3],
-          &primary_fields.words[3]) ||
-       !agx_ppp_hal200_fragment_face_object_pack(
-          dev->dev.chip, object_type, secondary_fields.words[1],
-          &secondary_fields.words[1]) ||
-       !agx_ppp_hal200_fragment_face_object_pack(
-          dev->dev.chip, object_type, secondary_fields.words[2],
-          &secondary_fields.words[2]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   struct agx_ppp_hal200_graphics_core cull_record;
-   struct agx_ppp_hal200_graphics_fields cull_fields = {
-      .words = {UINT32_C(0x00000480)},
-   };
-   /* Software tessellation emits its own winding; fold the domain's
-    * orientation into the front face as the common CULL packet does
-    * (shader_object.misc.state.*.vert_tess_frag.cull.*). */
-   const bool front_face_ccw = hk_g17p_front_face_ccw(cmd);
-   if (!agx_ppp_hal200_cull_mode_pack(
-          dev->dev.chip, dyn->rs.cull_mode, front_face_ccw,
-          cull_fields.words[0], &cull_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   if (!agx_ppp_hal200_cull_provoking_pack(dev->dev.chip, gfx->provoking,
-                                         cull_fields.words[0],
-                                         &cull_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   if (!agx_ppp_hal200_depth_clip_pack(
-          dev->dev.chip,
-          vk_rasterization_state_depth_clip_enable(&dyn->rs),
-          cull_fields.words[0], &cull_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   const bool rasterizer_discard = hk_rast_discard(cmd);
-   if (!agx_ppp_hal200_rasterizer_discard_pack(
-          dev->dev.chip, rasterizer_discard, secondary_fields.words[0],
-          cull_fields.words[0], &secondary_fields.words[0],
-          &cull_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   if (!agx_ppp_hal200_primitive_msaa_pack(
-          dev->dev.chip,
-          object_type == AGX_OBJECT_TYPE_LINE &&
-             dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR,
-          cull_fields.words[0], &cull_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   struct agx_ppp_w_clamp_cull2_core w_cull2_record;
-   const bool native_mesh_primitive_address_enabled =
-      dev->dev.chip == AGX_CHIP_G17P &&
-      vs->info.stage == MESA_SHADER_MESH &&
-      vs->info.uvs.mesh_primitive_page &&
-      vs->info.mesh.primitive_stride_B != 0;
-   const struct agx_ppp_w_clamp_cull2_fields w_cull2_fields = {
-      .w_clamp_raw = 0,
-      /* The generated primitive-ID coefficient needs its rasterizer input
-       * enabled as well as the matching VDM producer and output slot. */
-      .cull2_raw = UINT32_C(0x80) |
-                   (gfx->generate_primitive_id ? UINT32_C(0x1000) : 0) |
-                   (native_mesh_primitive_address_enabled ? UINT32_C(0x2000) : 0),
-   };
 
    /* When only material state (shaders, depth/stencil, blend, occlusion,
     * cull) changed and every viewport/scissor/depth-bias/render-area input
@@ -11749,324 +11912,44 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       gfx->g17p_bind_tail_memo.state_cpu &&
       gfx->g17p_bind_tail_memo.viewport_length &&
       hk_g17p_bind_tail_viewport_matches(cmd, prepared);
-   const uint8_t *cached_viewport_bytes =
-      reuse_viewport
-         ? gfx->g17p_bind_tail_memo.state_cpu + AGX_G17P_BIND_GROUP_BYTES
-         : NULL;
-   const size_t cached_viewport_length =
-      reuse_viewport ? gfx->g17p_bind_tail_memo.viewport_length : 0;
 
-   /* Only the first viewport_count entries are written and read when
-    * !reuse_viewport. */
-   struct agx_ppp_viewport_payload_fields viewport_fields;
-   unsigned minx[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   unsigned miny[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   unsigned maxx[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   unsigned maxy[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   struct agx_ppp_hal200_raster_state
-      raster_states[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   uint32_t raster_fragment_control;
+   struct agx_hal200_draw_state draw_state;
+   struct agx_hal200_draw_state_packed packed;
+   struct agx_ppp_hal200_fragment_fields fs_fields;
+   if (!hk_g17p_draw_state(cmd, fs, linked_fs, vs, fragment_program,
+                           &draw_state))
+      return hk_g17p_bind_tail_refused(__LINE__);
 
+   const uint8_t *viewport_bytes;
+   size_t viewport_length;
    if (reuse_viewport) {
-      raster_fragment_control =
-         gfx->g17p_bind_tail_memo.raster_fragment_control;
+      packed.raster_control = gfx->g17p_bind_tail_memo.raster_fragment_control;
+      viewport_bytes =
+         gfx->g17p_bind_tail_memo.state_cpu + AGX_G17P_BIND_GROUP_BYTES;
+      viewport_length = gfx->g17p_bind_tail_memo.viewport_length;
    } else {
-      viewport_fields.viewport_count = viewport_count;
-      viewport_fields.viewport_control_raw = 0;
-      for (unsigned i = 0; i < viewport_count; ++i) {
-         const VkViewport *vp = &dyn->vp.viewports[i];
-         minx[i] = MIN2(vp->x, vp->x + vp->width);
-         miny[i] = MIN2(vp->y, vp->y + vp->height);
-         maxx[i] = MAX2(vp->x, vp->x + vp->width);
-         maxy[i] = MAX2(vp->y, vp->y + vp->height);
-         minx[i] = MIN2(minx[i], render->cr.width);
-         miny[i] = MIN2(miny[i], render->cr.height);
-         maxx[i] = MIN2(maxx[i], render->cr.width);
-         maxy[i] = MIN2(maxy[i], render->cr.height);
-         if (i < dyn->vp.scissor_count) {
-            const VkRect2D *s = &dyn->vp.scissors[i];
-            minx[i] = MAX2(minx[i], s->offset.x);
-            miny[i] = MAX2(miny[i], s->offset.y);
-            maxx[i] = MIN2(maxx[i], s->offset.x + s->extent.width);
-            maxy[i] = MIN2(maxy[i], s->offset.y + s->extent.height);
-         }
-      }
-
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      const struct hk_image_view *color = render->color_att_count == 1
-                                            ? render->color_att[0].iview : NULL;
-      const VkRect2D api_scissor = dyn->vp.scissor_count
-                                     ? dyn->vp.scissors[0] : (VkRect2D){0};
-      const struct hk_g17p_full_frame_scissor full_frame = {
-         .width = render->cr.width,
-         .height = render->cr.height,
-         .area_x = render->area.offset.x,
-         .area_y = render->area.offset.y,
-         .area_width = render->area.extent.width,
-         .area_height = render->area.extent.height,
-         .scissor_x = api_scissor.offset.x,
-         .scissor_y = api_scissor.offset.y,
-         .scissor_width = api_scissor.extent.width,
-         .scissor_height = api_scissor.extent.height,
-         .viewport_x = vp->x,
-         .viewport_y = vp->y,
-         .viewport_width = vp->width,
-         .viewport_height = vp->height,
-         .min_depth = vp->minDepth,
-         .max_depth = vp->maxDepth,
-         .viewport_count = dyn->vp.viewport_count,
-         .scissor_count = dyn->vp.scissor_count,
-         .single_color_layer_sample =
-            color && !render->depth_att.iview && !render->stencil_att.iview &&
-            render->layer_count == 1 && !render->view_mask &&
-            render->tilebuffer.nr_samples == 1 &&
-            u_minify(color->vk.image->extent.width, color->vk.base_mip_level) ==
-               render->cr.width &&
-            u_minify(color->vk.image->extent.height, color->vk.base_mip_level) ==
-               render->cr.height,
-         .default_depth =
-            vk_rasterization_state_depth_clip_enable(&dyn->rs) &&
-            !dyn->rs.depth_clamp_enable &&
-            !dyn->vp.depth_clip_negative_one_to_one &&
-            !dyn->rs.depth_bias.enable && !rasterizer_discard,
-      };
-      const bool scissor_enable = dyn->vp.viewport_count > 0 &&
-                                 !hk_g17p_full_frame_scissor_can_elide(&full_frame);
-      const bool depth_bias_enable =
-         dyn->rs.depth_bias.enable &&
-         gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
-      const bool exact = dyn->rs.depth_bias.exact;
-      const bool force_unorm =
-         dyn->rs.depth_bias.representation ==
-         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
-      const float depth_bias =
-         depth_bias_enable
-            ? dyn->rs.depth_bias.constant_factor /
-                 hk_depth_bias_factor(render->depth_att.vk_format, exact,
-                                      force_unorm)
-            : 0.0f;
-      for (unsigned i = 0; i < viewport_count; ++i) {
-         const VkViewport *current_vp = &dyn->vp.viewports[i];
-         const float min_z = dyn->rs.depth_clamp_enable
-                                ? MIN2(current_vp->minDepth, current_vp->maxDepth)
-                                : 0.0f;
-         const float max_z = dyn->rs.depth_clamp_enable
-                                ? MAX2(current_vp->minDepth, current_vp->maxDepth)
-                                : 1.0f;
-         const struct agx_ppp_hal200_raster_fields raster_fields = {
-            .scissor_enable = scissor_enable,
-            .depth_bias_enable = depth_bias_enable,
-            .max_x = MIN2(maxx[i], UINT16_MAX),
-            .min_x = MIN2(minx[i], UINT16_MAX),
-            .max_y = MIN2(maxy[i], UINT16_MAX),
-            .min_y = MIN2(miny[i], UINT16_MAX),
-            .min_z_raw = fui(min_z),
-            .max_z_raw = fui(max_z),
-            .depth_bias_raw = fui(depth_bias),
-            .slope_scale_raw =
-               depth_bias_enable ? fui(dyn->rs.depth_bias.slope_factor) : 0,
-            .clamp_raw = depth_bias_enable ? fui(dyn->rs.depth_bias.clamp) : 0,
-         };
-         if (!agx_ppp_hal200_raster_state_build(
-                dev->dev.chip, &raster_fields, &raster_states[i]))
-            return hk_g17p_bind_tail_refused(__LINE__);
-      }
-      raster_fragment_control = raster_states[0].fragment_control;
+      hk_g17p_draw_state_viewports(cmd, &draw_state);
+      if (!agx_hal200_draw_state_pack_viewports(dev->dev.chip, &draw_state,
+                                                &packed))
+         return hk_g17p_bind_tail_refused(__LINE__);
+      viewport_bytes = packed.viewport.bytes;
+      viewport_length = packed.viewport.length;
    }
-
-   /* The pass type goes in SECONDARY header 0x02000048's first payload word,
-    * within the 0xe6600000 field mask and ORed with 0x200. It is not the
-    * older-generation FRAGMENT_CONTROL location in our PRIMARY record.
-    */
-   agx_unpack(NULL, &linked_fs->b.fragment_control, FRAGMENT_CONTROL, fc);
-   fc.pass_type = gfx->effective_fragment_pass_type;
-
-   /* The rasterizer clips x/y at about +-1.5 NDC, and only bit 26 clear
-    * stitches the pieces back into whole quads. Native keeps bit 26 for
-    * every punch-through (type 2) draw, so Metal splits those quads too.
-    * Single-sample type 3 is the native state with bit 26 clear (Metal emits
-    * it for discard with early fragment tests, without blending), so a
-    * shader that needs full quads is promoted to it. A derivative shader
-    * keeps bit 26 regardless (shader_tri_merge_disable), so it stays type 2
-    * and keeps hidden-surface removal. */
-   if (fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH &&
-       render->tilebuffer.nr_samples == 1 && fs->b.info.needs_full_quads &&
-       !fs->b.info.needs_quad_derivatives) {
-      fc.pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
-   }
-   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE &&
-       fc.pass_type != AGX_PASS_TYPE_TRANSLUCENT &&
-       fc.pass_type != AGX_PASS_TYPE_PUNCH_THROUGH &&
-       fc.pass_type != AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   struct agx_fragment_control_packed fc_packed;
-   agx_pack(&fc_packed, FRAGMENT_CONTROL, cfg) {
-      cfg = fc;
-   }
-   const uint32_t linked_fragment_control = fc_packed.opaque[0];
-   /* Native458934..45896c retains both stencil-control bits in the
-    * same per-draw record as depth. No extra state allocation or launch. */
-   uint32_t fragment_control = raster_fragment_control |
-      (stencil_test ? UINT32_C(0x000c0000) : 0);
-   const struct agx_ppp_hal200_fragment_control_fields control_fields = {
-      .linked_control = linked_fragment_control,
-
-      /* Apple G17P shader metadata leaves bit26 clear for texture gradients,
-       * storage writes, framebuffer fetch, sample-rate execution, and shadows.
-       * Multisampled depth/depth-stencil variants set it.
-       *
-       * A shader that takes implicit quad derivatives still needs it on this
-       * stack. Triangle merging shades a 2x2 quad straddling the shared edge
-       * of two primitives once, with its lanes interpolated from two different
-       * plane equations, so an implicit-LOD sample on that quad derives its
-       * mip level across the seam.
-       *
-       * Measured on G17P: without this term all 30
-       * dEQP-VK.texture.mipmap.{2d,3d,cubemap}.projected.* cases fail and
-       * every invalid pixel lies exactly on the shared diagonal of the test's
-       * two triangles (31/31 in the decoded error mask of
-       * 2d.projected.nearest_linear_clamp); with it, all 30 pass and the 18
-       * basic/affine siblings are unchanged. Those siblings pass either way
-       * because both of their triangles carry the same affine texcoord map, so
-       * the cross-seam derivative equals the correct one.
-       *
-       * AGX2 never had the defect: agx_compile.c derives disable_tri_merging
-       * from needs_coarse_quad_helper_invocations, which nir_gather_info sets
-       * for every implicit-derivative texture op; agx_linker.c ORs it across
-       * the shader parts into the linked FRAGMENT_CONTROL bit 26; and
-       * hk_flush_ppp_state() merges that word into the secondary control.
-       * G17P never reaches it -- the draw path calls hk_flush_ppp_state() only
-       * `if (!g17p_native_bind_tail_emitted)` -- so the whole control comes
-       * from this record instead, and agx_ppp_hal200_fragment_controls_pack()
-       * deliberately masks bit 26 out of the original and rebuilds it from the
-       * three fields below. The helper-invocation term was dropped in that
-       * re-derivation and nothing else carried it.
-       *
-       * Whether Apple's own driver disables merging here or keeps quads
-       * coherent some other way is NOT established; only that this stack needs
-       * the bit. Kept narrower than the linker's bit 26, which also fires on
-       * memory writes and wide subgroup intrinsics -- neither needs quad
-       * coherence, and Apple's metadata leaves bit 26 clear for both. */
-      .shader_tri_merge_disable =
-         fs->b.info.needs_quad_derivatives ||
-         (render->tilebuffer.nr_samples > 1 &&
-          fs->info.fs.epilog_key.write_z) ||
-         /* The linker's own merge-disable bit. */
-         (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
-          fc.disable_tri_merging),
-
-      /* Native forces bit26 for type 2, and for type 3 only in a multisampled
-       * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
-       * state tried, and a 1x/4x pair differs in this bit alone. */
-      .coverage_tri_merge_disable =
-         fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-         (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
-          render->tilebuffer.nr_samples > 1),
-
-      /* The ISP primitive type selects the runtime override for points,
-       * lines, and non-filled triangles, then applies it to both controls. */
-      .primitive_tri_merge_disable =
-         object_type != AGX_OBJECT_TYPE_TRIANGLE ||
-         polygon_mode != VK_POLYGON_MODE_FILL,
-   };
-   if (!agx_ppp_hal200_fragment_controls_pack(
-          dev->dev.chip, &control_fields, fragment_control,
-          secondary_fields.words[0], &fragment_control,
-          &secondary_fields.words[0]))
-      return hk_g17p_bind_tail_refused(__LINE__);
-
-   uint32_t occlusion_query;
-   if (!agx_ppp_hal200_occlusion_pack(
-          dev->dev.chip, gfx->occlusion.mode, gfx->occlusion.index,
-          fragment_control, &fragment_control, &occlusion_query))
-      return hk_g17p_bind_tail_refused(__LINE__);
-   output_fields.words[5] = fragment_control;
-   primary_fields.words[0] = fragment_control;
-   primary_fields.words[5] = occlusion_query;
-   if (!agx_ppp_hal200_fragment_core_pack(dev->dev.chip, &fs_fields,
-                                          &fs_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_OUTPUT, &output_fields,
-          &output_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE,
-          &primary_fields, &primary_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_SECONDARY_FACE,
-          &secondary_fields, &secondary_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_CULL, &cull_fields,
-          &cull_record) ||
-       !agx_ppp_w_clamp_cull2_core_pack(dev->dev.chip, &w_cull2_fields,
-                                         &w_cull2_record))
+   if (!agx_hal200_draw_state_pack_bind_group(dev->dev.chip, &draw_state,
+                                              &packed) ||
+       !agx_hal200_draw_state_fragment_fields(dev->dev.chip, &draw_state,
+                                              &fs_fields))
       return hk_g17p_bind_tail_refused(__LINE__);
 
    if (!reuse_viewport) {
       gfx->g17p_bind_tail_memo.viewport_valid = false;
-      for (unsigned i = 0; i < viewport_count; ++i) {
-         static_assert(sizeof(prepared->scissors[i]) ==
-                       sizeof(raster_states[i].scissor));
-         static_assert(sizeof(prepared->depth_bias[i]) ==
-                       sizeof(raster_states[i].depth_bias));
-         memcpy(prepared->scissors[i], raster_states[i].scissor,
-                sizeof(prepared->scissors[i]));
-         memcpy(prepared->depth_bias[i], raster_states[i].depth_bias,
-                sizeof(prepared->depth_bias[i]));
-      }
-   }
-
-   /* Preserve the physical +0x00..+0x73 layout from Metal.  The complete
-    * 28-byte FS record occupies +0x00..+0x1b; in particular, +0x14 is the
-    * low stage-program word and must not be overlaid by the old anonymous
-    * metadata guess.  The output window at +0x1c intentionally overlaps the
-    * primary header/control at +0x30/+0x34.
-    */
-   static_assert(AGX_PPP_HAL200_FS_LENGTH == 0x1c,
-                 "HAL200 FS must end where the output record begins");
-   uint8_t bind_group[0x80] = {0};
-   memcpy(&bind_group[0x00], fs_record.bytes, fs_record.length);
-   memcpy(&bind_group[0x1c], output_record.bytes, output_record.length);
-   memcpy(&bind_group[0x30], primary_record.bytes, primary_record.length);
-   memcpy(&bind_group[0x4c], secondary_record.bytes, secondary_record.length);
-   memcpy(&bind_group[0x60], w_cull2_record.bytes, w_cull2_record.length);
-   memcpy(&bind_group[0x6c], cull_record.bytes, cull_record.length);
-
-   struct agx_ppp_viewport_payload_core viewport_record;
-   const uint8_t *viewport_bytes;
-   size_t viewport_length;
-   if (reuse_viewport) {
-      viewport_bytes = cached_viewport_bytes;
-      viewport_length = cached_viewport_length;
-   } else {
-      for (unsigned i = 0; i < viewport_count; ++i) {
-         uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
-         agx_pack(region_clip, REGION_CLIP, cfg) {
-            cfg.enable = true;
-            cfg.min_x = minx[i] / 32;
-            cfg.min_y = miny[i] / 32;
-            cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
-            cfg.max_y = DIV_ROUND_UP(MAX2(maxy[i], 1), 32);
-         }
-         memcpy(&viewport_fields.region_clip_raw[i], region_clip,
-                sizeof(region_clip));
-         const VkViewport *current_vp = &dyn->vp.viewports[i];
-         viewport_fields.viewports[i] =
-            (struct agx_ppp_viewport_transform_raw){
-               .translate_x = fui(current_vp->x + 0.5f * current_vp->width),
-               .scale_x = fui(current_vp->width * 0.5f),
-               .translate_y = fui(current_vp->y + 0.5f * current_vp->height),
-               .scale_y = fui(current_vp->height * 0.5f),
-               .translate_z = fui(current_vp->minDepth),
-               .scale_z = fui(current_vp->maxDepth - current_vp->minDepth),
-            };
-      }
-
-      if (!agx_ppp_viewport_payload_core_pack(dev->dev.chip, &viewport_fields,
-                                              &viewport_record))
-         return hk_g17p_bind_tail_refused(__LINE__);
-      viewport_bytes = viewport_record.bytes;
-      viewport_length = viewport_record.length;
+      static_assert(sizeof(prepared->scissors) == sizeof(packed.scissors), "");
+      static_assert(sizeof(prepared->depth_bias) == sizeof(packed.depth_bias),
+                    "");
+      memcpy(prepared->scissors, packed.scissors,
+             viewport_count * sizeof(packed.scissors[0]));
+      memcpy(prepared->depth_bias, packed.depth_bias,
+             viewport_count * sizeof(packed.depth_bias[0]));
    }
 
    /* A VDM fetch happens after recording. Never point earlier draws at a
@@ -12077,11 +11960,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    struct hk_g17p_bind_state_upload uploaded;
    if (!state_size || !state.cpu ||
        !hk_g17p_upload_bind_state(state.cpu, state_size, state.gpu,
-                                  bind_group, viewport_bytes,
-                                  viewport_length,
-                                  gfx->linked_varyings.counts_32.opaque[0],
-                                  gfx->linked_varyings.counts_16.opaque[0],
-                                  &uploaded))
+                                  packed.bind_group, viewport_bytes,
+                                  viewport_length, packed.varying_counts_32,
+                                  packed.varying_counts_16, &uploaded))
       return hk_g17p_bind_tail_refused(__LINE__);
 
    prepared->tail = uploaded.tail;
@@ -12106,7 +11987,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    prepared->fragment_dma_set_index = hk_g17p_dma_set_index(fs);
    prepared->fragment_dma_set_base =
       hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
-   prepared->cull_word = cull_fields.words[0];
+   prepared->cull_word = packed.cull;
    prepared->render_color0 = render->color_att_count == 1
       ? render->color_att[0].iview : NULL;
    prepared->render_depth = render->depth_att.iview;
@@ -12136,14 +12017,14 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    prepared->generate_primitive_id = gfx->generate_primitive_id;
    prepared->force_never_in_shader =
       gfx->descriptors.root.draw.force_never_in_shader;
-   prepared->rasterizer_discard = rasterizer_discard;
+   prepared->rasterizer_discard = draw_state.rasterizer_discard;
    prepared->in_meta = cmd->in_meta;
    prepared->valid = true;
    prepared->fs_record_in_tail_valid = true;
 
    gfx->g17p_bind_tail_memo.fs_fields = fs_fields;
-   gfx->g17p_bind_tail_memo.cull_word = cull_fields.words[0];
-   gfx->g17p_bind_tail_memo.raster_fragment_control = raster_fragment_control;
+   gfx->g17p_bind_tail_memo.cull_word = packed.cull;
+   gfx->g17p_bind_tail_memo.raster_fragment_control = packed.raster_control;
    gfx->g17p_bind_tail_memo.viewport_length = viewport_length;
    gfx->g17p_bind_tail_memo.fs = fs;
    gfx->g17p_bind_tail_memo.hw_vs = vs;
@@ -13816,12 +13697,57 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* The attribute slots, numbered as agx_fill_velem_keys() numbers them, whose
+ * address or stride is not a multiple of the element their format is fetched
+ * with (agx_velem_key::unaligned). Only VK_EXT_legacy_vertex_attributes allows
+ * such attributes, with dynamic vertex input.
+ */
+static uint32_t
+hk_vi_unaligned_slots(const struct vk_vertex_input_state *vi,
+                      const uint16_t *vi_binding_strides,
+                      const struct hk_addr_range *vb, uint64_t attribs_read)
+{
+   uint32_t slots = 0;
+   u_foreach_bit(a, vi->attributes_valid) {
+      if (!(attribs_read & BITFIELD64_BIT(a)))
+         continue;
+
+      const struct vk_vertex_attribute_state attr = vi->attributes[a];
+      const enum pipe_format format = hk_format_to_pipe_format(attr.format);
+      const enum pipe_format fetch = agx_vbo_internal_format(format);
+      if (fetch == PIPE_FORMAT_NONE)
+         continue;
+
+      const unsigned align_B = util_format_get_blocksize(fetch);
+      const uint64_t bits = (vb[attr.binding].addr + attr.offset) |
+                            vi_binding_strides[attr.binding];
+      if (bits & (align_B - 1))
+         slots |=
+            BITFIELD_BIT(util_bitcount64(attribs_read & BITFIELD64_MASK(a)));
+   }
+   return slots;
+}
+
+static uint32_t
+hk_prolog_unaligned_slots(const struct agx_vs_prolog_key *prolog)
+{
+   uint32_t slots = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(prolog->attribs); ++i) {
+      if (prolog->attribs[i].unaligned)
+         slots |= BITFIELD_BIT(i);
+   }
+   return slots;
+}
+
+/* vb are the bound vertex buffers where VK_EXT_legacy_vertex_attributes is
+ * enabled, else NULL: no attribute is then unaligned. */
 static void
 hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                      enum mesa_prim prim, bool indexed,
                      enum agx_index_size index_size, bool restart,
                      const struct vk_vertex_input_state *vi,
                      const uint16_t *vi_binding_strides,
+                     const struct hk_addr_range *vb,
                      VkPipelineRobustnessBufferBehaviorEXT vi_robustness,
                      struct hk_fast_link_key_vs *key)
 {
@@ -13871,6 +13797,12 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                                          BITFIELD64_MASK(a));
          key->prolog.attribs[slot].stride =
             vi_binding_strides[vi->attributes[a].binding];
+      }
+
+      if (vb) {
+         u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
+                                                   sw_vs->info.vs.attribs_read))
+            key->prolog.attribs[slot].unaligned = true;
       }
    }
 }
@@ -13933,13 +13865,17 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
                          enum agx_index_size index_size, bool restart,
                          struct hk_fast_link_key_vs *key)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct hk_addr_range *vb =
+      dev->vk.enabled_features.legacyVertexAttributes ? cmd->state.gfx.vb
+                                                      : NULL;
 
-   hk_vs_link_key_build(hk_cmd_buffer_device(cmd), sw_vs, sw_vs == hw_vs,
+   hk_vs_link_key_build(dev, sw_vs, sw_vs == hw_vs,
                         vk_topology_to_mesa(dyn->ia.primitive_topology),
                         indexed, index_size, restart, dyn->vi,
-                        dyn->vi_binding_strides, dyn->vertex_input_robustness,
-                        key);
+                        dyn->vi_binding_strides, vb,
+                        dyn->vertex_input_robustness, key);
    hk_uvs_fs_masks(cmd, sw_vs, &key->uvs_flat, &key->uvs_linear);
 }
 
@@ -14032,8 +13968,11 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs && (fs->b.info.early_fragment_tests &&
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
-   bool defer_api_sample_mask = agx_chip_native_agx3(dev->dev.chip) &&
-                                has_sample_mask && !nontrivial_force_early;
+   bool defer_api_sample_mask =
+      has_sample_mask && !nontrivial_force_early &&
+      (agx_chip_native_agx3(dev->dev.chip) ||
+       (agx_chip_g17_m5(dev->dev.chip) && !fs->b.info.writes_sample_mask &&
+        !in->cull_distance_size));
 
    const bool native_samples = agx_chip_agx3_path(dev->dev.chip);
    if (native_samples && fs->info.fs.uses_sample_shading &&
@@ -14185,7 +14124,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
          has_masked_rt = true;
 
-      if (agx_chip_native_agx3(dev->dev.chip) && !write_enable) {
+      if (agx_chip_native_or_m5(dev->dev.chip) && !write_enable) {
          key->epilog.preserve_rt |= BITFIELD_BIT(i);
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = BITFIELD_MASK(4),
@@ -14562,9 +14501,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          const VkPipelineRobustnessBufferBehaviorEXT vi_robustness =
             state ? state->vertex_input_robustness
                   : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-         hk_vs_link_key_build(dev, hw, true, prim, false,
-                              AGX_INDEX_SIZE_U32, false, vi, vi_strides,
-                              vi_robustness, &key);
+         hk_vs_link_key_build(dev, hw, true, prim, false, AGX_INDEX_SIZE_U32,
+                              false, vi, vi_strides, NULL, vi_robustness, &key);
          if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
             key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
             key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
@@ -14577,7 +14515,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
    if (sw_program && sw->compiled && !sw->info.vs.attribs_read) {
       hk_vs_link_key_build(
          dev, sw, false, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32, false,
-         &no_vi, no_strides,
+         &no_vi, no_strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       hk_get_fast_linked(dev, sw, &key);
 
@@ -14586,7 +14524,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
          hk_vs_link_key_build(
             dev, sw, false, MESA_PRIM_TRIANGLES, true, sizes[i], false, &no_vi,
-            no_strides,
+            no_strides, NULL,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
          hk_get_fast_linked(dev, sw, &key);
       }
@@ -15167,6 +15105,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
+      float clamp[2];
+      hk_fs_depth_clamp_range(dyn, clamp);
+      if (memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp))) {
+         memcpy(desc->root.fs_depth_clamp, clamp, sizeof(clamp));
+         hk_root_mark_dirty(desc);
+      }
+   }
+
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
          dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
@@ -15217,8 +15165,11 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool early_reject_has_api_mask =
       (dyn->ms.sample_mask & early_reject_full_mask) != early_reject_full_mask;
    const bool early_reject_defer_api_mask =
-      agx_chip_native_agx3(dev->dev.chip) && early_reject_has_api_mask &&
-      !nontrivial_force_early;
+      early_reject_has_api_mask && !nontrivial_force_early &&
+      (agx_chip_native_agx3(dev->dev.chip) ||
+       (agx_chip_g17_m5(dev->dev.chip) &&
+        (!fs || !fs->b.info.writes_sample_mask) &&
+        !hw_vs->info.cull_distance_array_size));
    const bool early_reject_prolog_discards =
       (early_reject_has_api_mask && !early_reject_defer_api_mask) ||
       hw_vs->info.cull_distance_array_size;
@@ -15263,11 +15214,20 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !native_mesh &&
       linked_prolog->robustness.level !=
          hk_vertex_robustness_level(dev, sw_vs, dyn->vertex_input_robustness);
+   /* Nor does a vertex buffer bound at a new offset, which can make an
+    * attribute unaligned (hk_vi_unaligned_slots()). */
+   const bool vi_unaligned_changed =
+      !native_mesh && dev->vk.enabled_features.legacyVertexAttributes &&
+      sw_vs->info.vs.use_prolog && (gfx->dirty & HK_DIRTY_VB) &&
+      hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                            sw_vs->info.vs.attribs_read) !=
+         hk_prolog_unaligned_slots(linked_prolog);
 
    if (!native_mesh && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
         IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
         vgt_dirty || !gfx->fast_link_vs.valid || sw_index_size_changed ||
-        vi_robustness_changed || hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
+        vi_robustness_changed || vi_unaligned_changed ||
+        hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
       struct hk_fast_link_key_vs key;
       hk_fill_fast_link_key_vs(cmd, sw_vs, hw_vs, draw.indexed,
                                draw.index_size, draw.restart, &key);
@@ -15556,7 +15516,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       IS_DIRTY(VP_SCISSORS) || IS_DIRTY(VP_SCISSOR_COUNT) ||
       IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
       IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-      IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE)) {
+      IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) ||
+      IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
 
       /* TODO: Do less often? */
       hk_reserve_scratch(cmd, cs, hw_vs);
@@ -15776,7 +15737,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) ||
        IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-       IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE))) {
+       IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) ||
+       IS_DIRTY(VP_DEPTH_CLAMP_RANGE))) {
 
       hk_flush_vp_state(cmd, cs, &out);
       if (vk_command_buffer_has_error(&cmd->vk)) {
@@ -15856,6 +15818,17 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
    struct hk_shader *fs = hk_bound_fs(cmd);
    if (!hw_vs || !sw_vs || !fs || hw_vs != sw_vs)
+      return false;
+
+   /* A vertex buffer bound at a new offset can make an attribute unaligned
+    * (or aligned again) without any dynamic state becoming dirty. The VS
+    * prolog then needs relinking, which only the slow path does. */
+   if (unlikely((gfx->dirty & HK_DIRTY_VB) &&
+                dev->vk.enabled_features.legacyVertexAttributes &&
+                sw_vs->info.vs.use_prolog) &&
+       hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                             sw_vs->info.vs.attribs_read) !=
+          hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog))
       return false;
 
    if (linked_fs->g17p_layout)
@@ -17175,8 +17148,11 @@ hk_g17p_emit_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t *out,
           draw.index_buffer >= limit || !range_B ||
           range_B > limit - draw.index_buffer || !draw.b.count[0] ||
           offset_B >= range_B ||
-          (!zero_indices && count_B > range_B - offset_B))
+          (!zero_indices && count_B > range_B - offset_B)) {
+         mesa_loge("native G17P indexed draw requires a valid "
+                   "uint8/uint16/uint32 range");
          goto refused;
+      }
 
       const uint64_t ib = draw.index_buffer + offset_B;
       const uint64_t rem_B = range_B - offset_B;
@@ -18166,8 +18142,17 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    const bool software_index_fetch =
       cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] ||
       cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL];
+   /* A direct draw of a topology without adjacency reaches
+    * hk_g17p_emit_draw() with these very values, unless it turns out to
+    * need index robustness (hk_flush_gfx_state()) and takes the robust path
+    * instead. hk_g17p_emit_draw() checks the range as it encodes it, so
+    * checking it here as well, and evaluating robustness for that, would do
+    * both twice for every such draw. */
    if (agx_chip_native_agx3(dev->dev.chip) && draw_.indexed &&
-       !software_index_fetch) {
+       !software_index_fetch &&
+       (agx_is_indirect(draw_.b) ||
+        mesa_prim_has_adjacency(
+           vk_topology_to_mesa(dyn->ia.primitive_topology)))) {
       uint64_t address;
       uint32_t size_word;
       const bool valid_index_size =
@@ -18881,6 +18866,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
    }
+   if (task && !cmd->in_meta) {
+      uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
+      if (hk_stat_enabled(stat)) {
+         /* A native object program can execute more than once for the same
+          * API workgroup. Count the effective launch once per view. */
+         const uint32_t *size = task->info.mesh.local_size;
+         libagx_m5_count_task_invocations(cmd, agx_1d(1),
+            AGX_BARRIER_ALL | AGX_PREGFX, grid, task_flag, stat,
+            size[0] * size[1] * size[2]);
+      }
+   }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -18913,13 +18910,17 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
                               VkDeviceSize offset, uint32_t drawCount,
                               uint32_t stride)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
-   hk_foreach_view(cmd) {
-      for (unsigned i = 0; i < drawCount; ++i)
-         hk_draw_mesh_native(cmd, hk_buffer_address_rw(src, offset + (uint64_t)i * stride),
-                             NULL, i, 0);
-   }
+   const VkDrawIndirect2InfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+      .addressRange =
+         {
+            .address = hk_buffer_address_rw(src, offset),
+            .stride = stride,
+         },
+      .drawCount = drawCount,
+   };
+   hk_CmdDrawMeshTasksIndirect2EXT(commandBuffer, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -18928,15 +18929,23 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
                                    VkDeviceSize countBufferOffset,
                                    uint32_t maxDrawCount, uint32_t stride)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    VK_FROM_HANDLE(hk_buffer, count, countBuffer);
-   const uint64_t count_address = hk_buffer_address_rw(count, countBufferOffset);
-   hk_foreach_view(cmd) {
-      for (unsigned i = 0; i < maxDrawCount; ++i)
-         hk_draw_mesh_native(cmd, hk_buffer_address_rw(src, offset + (uint64_t)i * stride),
-                             NULL, i, count_address);
-   }
+   const VkDrawIndirectCount2InfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+      .addressRange =
+         {
+            .address = hk_buffer_address_rw(src, offset),
+            .stride = stride,
+         },
+      .countAddressRange =
+         {
+            .address = hk_buffer_address_rw(count, countBufferOffset),
+            .size = sizeof(uint32_t),
+         },
+      .maxDrawCount = maxDrawCount,
+   };
+   hk_CmdDrawMeshTasksIndirectCount2EXT(commandBuffer, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -20873,11 +20882,10 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * error), or false to fall back to the generic libagx_predicate_indirect path.
  */
 static bool
-hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd,
-                                    struct hk_buffer *buffer,
-                                    VkDeviceSize offset, uint64_t in,
-                                    uint64_t count_addr, uint32_t maxDrawCount,
-                                    uint32_t stride, bool indexed)
+hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
+                                    uint64_t in_size_B, uint64_t count_addr,
+                                    uint32_t maxDrawCount, uint32_t stride,
+                                    bool indexed)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -20893,10 +20901,9 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd,
       return false;
 
    /* Require every recorded indirect-command address to lie within the bound
-    * buffer so no VDM record references out-of-range GPU addresses. */
-   if (offset > buffer->vk.size ||
-       (uint64_t)stride * (maxDrawCount - 1) + out_stride >
-          buffer->vk.size - offset)
+    * buffer (in_size_B bytes from in) so no VDM record references
+    * out-of-range GPU addresses. */
+   if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
       return false;
 
    /* Exclude draws that dispatch per-draw pre-graphics compute work, split the
@@ -21260,14 +21267,11 @@ out:
  * indirect draws.
  */
 static void
-hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset, VkBuffer countBuffer,
-                       VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
-                       uint32_t stride, bool indexed)
+hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
+                       uint64_t in_size_B, uint64_t count_addr,
+                       uint32_t maxDrawCount, uint32_t stride, bool indexed)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
 
    perf_debug(cmd, "Draw indirect count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect count draw");
@@ -21280,8 +21284,6 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       return;
 
    size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
-   uint64_t in = hk_buffer_address_ro(buffer, offset);
-   uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 
    /* The pre-graphics compute builder, the VDM truncation patcher and the
     * predicate all read both buffers before the draw is recorded. */
@@ -21307,7 +21309,7 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    /* Draws the GPU builder does not take, and every chip it does not cover,
     * stop the VDM at the runtime count instead of predicating all
     * maxDrawCount records. */
-   if (hk_draw_indirect_count_vdm_truncate(cmd, buffer, offset, in, count_addr,
+   if (hk_draw_indirect_count_vdm_truncate(cmd, in, in_size_B, count_addr,
                                            maxDrawCount, stride, indexed))
       return;
 
@@ -21332,8 +21334,14 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                         VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
                         uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, false);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(
+      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      offset < buffer->vk.size ? buffer->vk.size - offset : 0,
+      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21342,8 +21350,14 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                VkDeviceSize countBufferOffset,
                                uint32_t maxDrawCount, uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, true);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(
+      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      offset < buffer->vk.size ? buffer->vk.size - offset : 0,
+      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21392,10 +21406,12 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    }
 }
 
+/* counter_addrs[i] is the counter of binding firstCounterBuffer + i, 0 for
+ * none. */
 static void
 hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-                 const VkDeviceSize *pCounterBufferOffsets, bool begin)
+                 uint32_t counterBufferCount, const uint64_t *counter_addrs,
+                 bool begin)
 
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
@@ -21420,15 +21436,11 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       }
    }
 
-   /* pCounterBuffers may be NULL with a non-zero count: no counter buffers. */
-   for (unsigned i = 0; pCounterBuffers && i < counterBufferCount; ++i) {
-      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+   for (unsigned i = 0; i < counterBufferCount; ++i) {
+      if (!counter_addrs[i])
          continue;
 
-      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
-
-      uint64_t offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
-      uint64_t cb_addr = hk_buffer_address_rw(buffer, offset);
+      uint64_t cb_addr = counter_addrs[i];
       uint32_t cmd_idx = firstCounterBuffer + i;
 
       if (begin) {
@@ -21452,6 +21464,27 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    }
 }
 
+static void
+hk_xfb_counter_buffer_addrs(uint32_t firstCounterBuffer,
+                            uint32_t counterBufferCount,
+                            const VkBuffer *pCounterBuffers,
+                            const VkDeviceSize *pCounterBufferOffsets,
+                            uint64_t *addrs)
+{
+   assert(firstCounterBuffer + counterBufferCount <= MAX_XFB_BUFFERS);
+
+   /* pCounterBuffers may be NULL with a non-zero count: no counter buffers. */
+   for (uint32_t i = 0; i < counterBufferCount; ++i) {
+      VK_FROM_HANDLE(hk_buffer, buffer,
+                     pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
+      addrs[i] =
+         buffer
+            ? hk_buffer_address_rw(
+                 buffer, pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0)
+            : 0;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 uint32_t firstCounterBuffer,
@@ -21459,8 +21492,11 @@ hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 const VkBuffer *pCounterBuffers,
                                 const VkDeviceSize *pCounterBufferOffsets)
 {
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_buffer_addrs(firstCounterBuffer, counterBufferCount,
+                               pCounterBuffers, pCounterBufferOffsets, addrs);
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, true);
+                    addrs, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21470,8 +21506,11 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                               const VkBuffer *pCounterBuffers,
                               const VkDeviceSize *pCounterBufferOffsets)
 {
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_buffer_addrs(firstCounterBuffer, counterBufferCount,
+                               pCounterBuffers, pCounterBufferOffsets, addrs);
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, false);
+                    addrs, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21511,4 +21550,250 @@ hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    *conditional = (struct hk_conditional_render_state){
       .inherited = inherited,
    };
+}
+
+/*
+ * VK_KHR_device_address_commands. Each command takes the address the buffer
+ * command takes for the same memory (hk_address_command_addr(): a read of a
+ * sparse resident buffer still goes through its read-only shadow) and
+ * records the same way.
+ */
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                          const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
+
+   cmd->state.gfx.index = (struct hk_index_buffer_state){
+      .buffer = hk_address_command_range(dev, &pInfo->addressRange,
+                                         pInfo->addressFlags, true),
+      .size =
+         agx_translate_index_size(vk_index_type_to_bytes(pInfo->indexType)),
+   };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+                            uint32_t firstBinding, uint32_t bindingCount,
+                            const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      const VkBindVertexBuffer3InfoKHR *info = &pBindingInfos[i];
+      const VkDeviceAddressRangeKHR range = {
+         .address = info->addressRange.address,
+         .size = info->addressRange.size,
+      };
+
+      if (info->setStride) {
+         const VkDeviceSize stride = info->addressRange.stride;
+         vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding + i, 1,
+                                           &stride);
+      }
+
+      hk_cmd_bind_vertex_buffer(
+         cmd, firstBinding + i,
+         hk_address_command_range(dev, &range, info->addressFlags, true));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+                       const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indirect_inner(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->drawCount, pInfo->addressRange.stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+                              const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indexed_indirect_inner(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->drawCount, pInfo->addressRange.stride, true);
+}
+
+static void
+hk_draw_indirect_count2(VkCommandBuffer commandBuffer,
+                        const VkDrawIndirectCount2InfoKHR *pInfo, bool indexed)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indirect_count(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->addressRange.size,
+      hk_address_command_addr(dev, pInfo->countAddressRange.address,
+                              pInfo->countAddressFlags, true),
+      pInfo->maxDrawCount, pInfo->addressRange.stride, indexed);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                            const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count2(commandBuffer, pInfo, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                                   const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count2(commandBuffer, pInfo, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const uint64_t base = pInfo->addressRange.address;
+   const uint64_t stride = pInfo->addressRange.stride;
+
+   hk_foreach_view(cmd) {
+      for (unsigned i = 0; i < pInfo->drawCount; ++i)
+         hk_draw_mesh_native(cmd, base + i * stride, NULL, i, 0);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const uint64_t base = pInfo->addressRange.address;
+   const uint64_t stride = pInfo->addressRange.stride;
+   const uint64_t count_address = pInfo->countAddressRange.address;
+
+   hk_foreach_view(cmd) {
+      for (unsigned i = 0; i < pInfo->maxDrawCount; ++i)
+         hk_draw_mesh_native(cmd, base + i * stride, NULL, i, count_address);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectByteCount2EXT(
+   VkCommandBuffer commandBuffer, uint32_t instanceCount,
+   uint32_t firstInstance,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
+   uint32_t counterOffset, uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   perf_debug(cmd, "Draw indirect byte count");
+   hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
+
+   const uint64_t draw =
+      hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4).gpu;
+   const uint64_t count =
+      hk_address_command_addr(dev, pCounterInfo->addressRange.address,
+                              pCounterInfo->addressFlags, true);
+
+   libagx_draw_indirect_byte_count(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                                   draw, count, counterOffset, vertexStride,
+                                   instanceCount, firstInstance);
+
+   hk_draw_indirect_inner(commandBuffer, draw, 1, sizeof(VkDrawIndirectCommand),
+                          false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindTransformFeedbackBuffers2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      gfx->xfb[firstBinding + i] =
+         hk_address_command_range(dev, &pBindingInfos[i].addressRange,
+                                  pBindingInfos[i].addressFlags, false);
+   }
+}
+
+static void
+hk_xfb_counter_range_addrs(uint32_t firstCounterRange,
+                           uint32_t counterRangeCount,
+                           const VkBindTransformFeedbackBuffer2InfoEXT *infos,
+                           uint64_t *addrs)
+{
+   assert(firstCounterRange + counterRangeCount <= MAX_XFB_BUFFERS);
+
+   /* pCounterInfos may be NULL with a non-zero count: no counters. A zero
+    * address is no counter for that binding. */
+   for (uint32_t i = 0; i < counterRangeCount; ++i)
+      addrs[i] = infos ? infos[i].addressRange.address : 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
+                              pCounterInfos, addrs);
+   hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
+                    true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdEndTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
+                              pCounterInfos, addrs);
+   hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
+                    false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginConditionalRendering2EXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   /* Predicated draws patch their records in pre-graphics compute. */
+   hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
+   hk_flush_deferred_clears(cmd);
+   struct hk_conditional_render_state *conditional = &cmd->state.conditional;
+
+   assert(!conditional->active);
+   conditional->address = hk_address_command_addr(
+      dev, pConditionalRenderingBegin->addressRange.address,
+      pConditionalRenderingBegin->addressFlags, true);
+   conditional->active = true;
+   conditional->inverted = pConditionalRenderingBegin->flags &
+                           VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+
+   if (!conditional->address)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
