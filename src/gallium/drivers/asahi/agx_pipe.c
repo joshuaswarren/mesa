@@ -64,6 +64,7 @@
 uint64_t agx_best_modifiers[] = {
    DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
    DRM_FORMAT_MOD_APPLE_GPU_TILED,
+   DRM_FORMAT_MOD_APPLE_INTERCHANGE,
    DRM_FORMAT_MOD_LINEAR,
 };
 
@@ -90,6 +91,7 @@ void agx_init_state_functions(struct pipe_context *ctx);
 const static char *s_tiling[] = {
    [AIL_TILING_LINEAR] = "LINR",
    [AIL_TILING_GPU] = "GPU",
+   [AIL_TILING_INTERCHANGE] = "INTR",
 };
 
 #define rsrc_debug(res, ...)                                                   \
@@ -212,6 +214,18 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
     * gracefully so the app can handle the error.
     */
    if (rsc->modifier == DRM_FORMAT_MOD_LINEAR && (whandle->stride % 16) != 0) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   if (rsc->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       (!agx_dmabuf_modifier_supported(
+           dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, rsc->modifier,
+           templat->format) ||
+        templat->target != PIPE_TEXTURE_2D || templat->last_level ||
+        templat->depth0 != 1 || templat->array_size > 1 ||
+        templat->nr_samples > 1 || templat->width0 < 16 ||
+        templat->height0 < 16)) {
       FREE(rsc);
       return NULL;
    }
@@ -479,8 +493,8 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
        templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
        templ->nr_samples <= 1);
 
-   return dev->chip == AGX_CHIP_G17P && target_ok &&
-          templ->depth0 == 1 && templ->last_level == 0 &&
+   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
+          target_ok && templ->depth0 == 1 && templ->last_level == 0 &&
           (templ->format == PIPE_FORMAT_Z32_FLOAT ||
            templ->format == PIPE_FORMAT_Z16_UNORM) &&
           templ->width0 >= 16 && templ->height0 >= 16 &&
@@ -553,6 +567,88 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
    return false;
 }
 
+/* The colour formats the Gen10 compressed 2x/4x multisample PBE encodes
+ * (agx_pbe_agx3_2d_multisample_pack()): RGBA8/BGRA8 UNORM and sRGB, RGBA16
+ * FLOAT and UINT, and R32 UINT.
+ */
+static bool
+agx_gen10_msaa_compression_color_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R32_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* AGX_CAP_GEN10_2D_COMPRESSION colour: a private, single-level,
+ * single-layer 2D image, at 1x of agx_g17p_compression_color_format() and at
+ * 2x/4x of agx_gen10_msaa_compression_color_format(). It is written by the
+ * compressed Gen10 2D or 2x/4x multisample PBE (end-of-tile stores, blits,
+ * staging uploads) and read by the compressed texture descriptor. As on
+ * Gen9, nothing decompresses it in place: a spilling MRT framebuffer,
+ * feedback loop or shader-image binding reallocates it uncompressed through
+ * agx_decompress().
+ */
+static bool
+agx_gen10_private_compression_allowed(const struct agx_device *dev,
+                                      const struct pipe_resource *templ)
+{
+   const bool msaa = templ->nr_samples > 1;
+
+   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
+          templ->array_size <= 1 && templ->last_level == 0 &&
+          (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
+          templ->width0 >= 16 && templ->height0 >= 16 &&
+          !(templ->bind &
+            ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
+          (msaa ? agx_gen10_msaa_compression_color_format(templ->format)
+                : agx_g17p_compression_color_format(templ->format));
+}
+
+/* AGX_CAP_GEN10_2D_COMPRESSION depth: a private, single-level, single-layer
+ * 2D depth buffer (including the separated Z32_FLOAT plane of Z32F_S8 and
+ * Z24S8), Z32_FLOAT or Z16_UNORM at 1x and Z32_FLOAT at 2x/4x.
+ *
+ * The M5 kernel validates every render's ZLS form. It admits compressed
+ * depth on a single-layer 2x/4x render only when it reports
+ * DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION, and refuses the submission
+ * with EOPNOTSUPP otherwise, so without that bit a multisample depth buffer
+ * stays plain. Borealis checks the same bit
+ * (hk_m5_depth_msaa_compression_eligible()).
+ */
+static bool
+agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
+                                            const struct pipe_resource *templ)
+{
+   const bool format_ok =
+      templ->nr_samples <= 1
+         ? templ->format == PIPE_FORMAT_Z32_FLOAT ||
+              templ->format == PIPE_FORMAT_Z16_UNORM
+         : (templ->nr_samples == 2 || templ->nr_samples == 4) &&
+              templ->format == PIPE_FORMAT_Z32_FLOAT &&
+              (dev->params.features &
+               DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
+
+   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
+          templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
+          templ->width0 >= 16 && templ->height0 >= 16 &&
+          !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL));
+}
+
 static bool
 agx_compression_allowed(const struct agx_resource *pres)
 {
@@ -569,13 +665,17 @@ agx_compression_allowed(const struct agx_resource *pres)
    /* Compression changes both the image allocation and every write
     * descriptor of it. AGX2 handles any compressed image, decompressing in
     * place where needed (agx_gallium_shared_compression_supported()). AGX3
-    * has no in-place decompression, so it compresses only the G17P images
-    * that never need it.
+    * has no in-place decompression, so it compresses only the private images
+    * that never need it: those admitted by agx_chip_gen9_color_compression()
+    * (G16G/G17P colour) and AGX_CAP_GEN9_2D_COMPRESSION (G17P depth), and by
+    * AGX_CAP_GEN10_2D_COMPRESSION (M5 colour and depth).
     */
    if (agx_gallium_descriptor_generation_is_agx3(generation)) {
       if (!agx_g17p_private_compression_allowed(dev, &pres->base.b) &&
-          !agx_g17p_private_depth_compression_allowed(dev, &pres->base.b)) {
-         rsrc_debug(pres, "No compression: outside the G17P policy\n");
+          !agx_g17p_private_depth_compression_allowed(dev, &pres->base.b) &&
+          !agx_gen10_private_compression_allowed(dev, &pres->base.b) &&
+          !agx_gen10_private_depth_compression_allowed(dev, &pres->base.b)) {
+         rsrc_debug(pres, "No compression: outside the private AGX3 policy\n");
          return false;
       }
    } else if (!agx_gallium_shared_compression_supported(generation)) {
@@ -606,6 +706,26 @@ agx_compression_allowed(const struct agx_resource *pres)
    return true;
 }
 
+/* The compressed layout DCP scans out: one plain 32-bit 2D level. */
+static bool
+agx_interchange_allowed(const struct agx_resource *pres)
+{
+   struct agx_device *dev = agx_device(pres->base.b.screen);
+
+   if (!agx_interchange_modifier_supported(dev->chip, pres->base.b.format) ||
+       (dev->debug & AGX_DBG_NOCOMPRESS))
+      return false;
+   if (pres->base.b.target != PIPE_TEXTURE_2D || pres->base.b.last_level ||
+       pres->base.b.array_size > 1 || pres->base.b.nr_samples > 1 ||
+       pres->base.b.width0 < 16 || pres->base.b.height0 < 16)
+      return false;
+   if (pres->base.b.bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_LINEAR |
+                            PIPE_BIND_DISPLAY_TARGET))
+      return false;
+
+   return true;
+}
+
 static uint64_t
 agx_select_modifier_from_list(const struct agx_resource *pres,
                               const uint64_t *modifiers, int count)
@@ -618,6 +738,12 @@ agx_select_modifier_from_list(const struct agx_resource *pres,
    if (agx_twiddled_allowed(pres) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED, modifiers, count))
       return DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+   /* Only wins against LINEAR, in a display list that cannot take GPU tiling. */
+   if (agx_interchange_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_INTERCHANGE, modifiers,
+                         count))
+      return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
 
    if (agx_linear_allowed(pres) &&
        drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count))
@@ -707,6 +833,17 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    pipe_reference_init(&nresource->base.b.reference, 1);
 
    ail_make_miptree(&nresource->layout);
+
+   /* appledrm sizes interchange metadata from power-of-two dimensions. */
+   if (nresource->layout.tiling == AIL_TILING_INTERCHANGE) {
+      uint64_t meta_B =
+         (uint64_t)DIV_ROUND_UP(util_next_power_of_two(templ->width0), 16) *
+         DIV_ROUND_UP(util_next_power_of_two(templ->height0), 16) * 8;
+
+      nresource->layout.size_B =
+         MAX2(nresource->layout.size_B,
+              ALIGN_POT(nresource->layout.metadata_offset_B + meta_B, AIL_CACHELINE));
+   }
 
    /* Fail Piglit's obnoxious allocations */
    if (nresource->layout.size_B >= (1ull << 32)) {
@@ -808,10 +945,10 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
       batch->incoherent_writes = true;
 
       if (rsrc->base.b.target == PIPE_BUFFER) {
-         agx_batch_writes_range(batch, rsrc, image->u.buf.offset,
-                                image->u.buf.size);
+         agx_batch_writes_storage_range(batch, rsrc, image->u.buf.offset,
+                                        image->u.buf.size);
       } else {
-         agx_batch_writes(batch, rsrc, image->u.tex.level);
+         agx_batch_writes_storage(batch, rsrc, image->u.tex.level);
       }
    } else {
       agx_batch_reads(batch, rsrc);
@@ -852,7 +989,7 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    /* If a resource is (or could be) shared, shadowing would desync across
     * processes. (It's also not what this path is for.)
     */
-   if (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))
+   if (agx_resource_is_shared(rsrc))
       return false;
 
    /* Do not shadow resources that are too large */
@@ -1032,7 +1169,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
    }
 
    /* Shadowing doesn't work separate stencil or shared resources */
-   if (rsrc->separate_stencil || (rsrc->bo->flags & AGX_BO_SHARED))
+   if (rsrc->separate_stencil || agx_resource_is_shared(rsrc))
       usage &= ~PIPE_MAP_DISCARD_WHOLE_RESOURCE;
 
    /* If the access is unsynchronized, there's nothing to do */
@@ -1705,7 +1842,9 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
    assert(new_res);
-   assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) && "cannot swap BOs if shared");
+   assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
+          !agx_resource_is_shared_interchange(rsrc) &&
+          "cannot swap BOs if shared");
 
    int level;
    BITSET_FOREACH_SET(level, rsrc->data_valid, PIPE_MAX_TEXTURE_LEVELS) {
@@ -1744,6 +1883,17 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
+   /* A shared compressed Interchange resource cannot be reallocated to a new
+    * BO: swapping rsrc->bo would detach it from the display or peer holding
+    * the dma-buf. Callers fail closed at descriptor upload instead.
+    */
+   if (agx_resource_is_shared_interchange(rsrc)) {
+      perf_debug_ctx(
+         ctx, "Refusing to reallocate shared interchange resource due to %s",
+         reason);
+      return;
+   }
+
    if (rsrc->layout.compressed) {
       perf_debug_ctx(ctx, "Decompressing resource due to %s", reason);
    } else if (!rsrc->layout.writeable_image) {
@@ -2317,9 +2467,22 @@ agx_fast_clear_surface_eligible(const struct agx_batch *batch,
                                 unsigned first_layer, unsigned last_layer,
                                 enum pipe_format pack_fmt)
 {
+   const struct agx_device *dev = agx_device(batch->ctx->base.screen);
+
    if (!rsrc || rsrc->base.b.target == PIPE_BUFFER ||
        rsrc->base.b.target == PIPE_TEXTURE_3D ||
        !ail_is_level_logically_compressed(&rsrc->layout, level))
+      return false;
+
+   /* libagx_fast_clear targets GPU-tiled compressed layouts and packs
+    * void-alpha channels (X8/X2) as zero via util_format_pack_rgba(). Keep
+    * Interchange scanout and AGX3 shared compressed BOs on the VDM+PBE clear
+    * path so display scanout gets PBE-encoded compression with opaque void
+    * alpha. */
+   if (rsrc->layout.tiling != AIL_TILING_GPU ||
+       (agx_resource_is_shared(rsrc) &&
+        !agx_gallium_shared_compression_supported(
+           agx_chip_descriptor_generation(dev->chip))))
       return false;
 
    if (batch->key.width != u_minify(rsrc->base.b.width0, level) ||
@@ -2581,6 +2744,9 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_swtnl_destroy(ctx);
    agx_destroy_oq_heap_ctx(ctx);
 
+   for (unsigned i = 0; i < LIBAGX_NUM_PROGRAMS; ++i)
+      agx_g17p_compute_templates_free(&ctx->g17p_precomp_templates[i]);
+
    if (ctx->submit_quarantined) {
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -2609,6 +2775,8 @@ agx_destroy_context(struct pipe_context *pctx)
 
    drmSyncobjDestroy(dev->fd, ctx->in_sync_obj);
    drmSyncobjDestroy(dev->fd, ctx->dummy_syncobj);
+   if (ctx->last_submit_fence)
+      drmSyncobjDestroy(dev->fd, ctx->last_submit_fence);
    if (ctx->in_sync_fd != -1)
       close(ctx->in_sync_fd);
 
@@ -2631,6 +2799,12 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_cs);
 
    agx_destroy_command_queue(dev, ctx->queue_id);
+   for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
+      if (ctx->sib.id[i] != UINT32_MAX)
+         agx_destroy_command_queue(dev, ctx->sib.id[i]);
+   }
+   if (ctx->sib.anchor)
+      drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
 
    slab_destroy_child(&ctx->transfer_pool);
    slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -2843,6 +3017,30 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
                                     : PIPE_CONTEXT_PRIORITY_MEDIUM;
    ctx->virt_ring_idx = priority + 1;
 
+   /* Sibling kernel queues are created on first use (agx_batch.c). Without
+    * the private cumulative anchor that keeps completion ordered across
+    * them, the context keeps to its own queue. A kernel that overlaps
+    * independent compute on the context's own queue needs the anchor alone. */
+   ctx->sib.id[0] = ctx->queue_id;
+   for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
+      ctx->sib.id[i] = UINT32_MAX;
+   ctx->sib.count = 1;
+   ctx->sib.priority = priority;
+   const bool siblings = agx_sibling_compute_supported(agx_device(screen));
+   if (siblings ||
+       agx_kernel_compute_overlap_supported(agx_device(screen))) {
+      uint64_t first_point = 1;
+      if (!drmSyncobjCreate(agx_device(screen)->fd, 0, &ctx->sib.anchor) &&
+          !drmSyncobjTimelineSignal(agx_device(screen)->fd, &ctx->sib.anchor,
+                                    &first_point, 1)) {
+         ctx->sib.anchor_point = ctx->sib.anchor_signalled = first_point;
+         ctx->sib.count = siblings ? AGX_SIBLING_COMPUTE_QUEUES : 1;
+      } else if (ctx->sib.anchor) {
+         drmSyncobjDestroy(agx_device(screen)->fd, ctx->sib.anchor);
+         ctx->sib.anchor = 0;
+      }
+   }
+
    slab_create_child(&ctx->transfer_pool, &agx_screen(screen)->transfer_pool);
    slab_create_child(&ctx->transfer_pool_unsync,
                      &agx_screen(screen)->transfer_pool);
@@ -2857,6 +3055,8 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
       pctx->generate_mipmap = agx_generate_mipmap;
+   if (agx_chip_native_agx3(agx_device(screen)->chip))
+      pctx->image_copy_buffer = agx_image_copy_buffer;
    pctx->flush_resource = agx_flush_resource;
 
    pctx->buffer_map = u_transfer_helper_transfer_map;
@@ -2943,6 +3143,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
       &(struct threaded_context_options){
          .create_fence = agx_fence_create_unflushed,
          .unsynchronized_get_device_reset_status = true,
+         .inline_idle_flush = true,
       },
       &ctx->tc);
 
@@ -3127,6 +3328,12 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    struct agx_screen *screen = agx_screen(pscreen);
 
    u_init_pipe_screen_caps(pscreen, 1);
+
+   /* kmsro and the shared DRI screen constructor (EGL, GLX, GBM) reject a
+    * screen without graphics and fall back to another driver (in the end
+    * software rendering).
+    */
+   caps->graphics = !agx_compute_only(agx_device(pscreen));
 
    /* G17G generates mipmaps on the CPU (agx_generate_mipmap_g17g); native
     * AGX3 generates uncompressed UNORM8x4 mipchains in one compute batch
@@ -3479,14 +3686,21 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 static bool
 agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier)
 {
-   /* AGX3 samples imported compressed images, but a shared compressed
-    * render target may need in-place decompression, which has no AGX3 build
-    * (agx_gallium_shared_compression_supported()). Keep the modifier
-    * sample-only there.
-    */
-   return modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
-          !agx_gallium_shared_compression_supported(
-             agx_chip_descriptor_generation(agx_device(screen)->chip));
+   return agx_gallium_dmabuf_modifier_external_only(
+      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier);
+}
+
+/* The modifiers of agx_best_modifiers the device can use for this format.
+ * Interchange is only offered where agx_interchange_allowed() could pick it.
+ */
+static bool
+agx_dmabuf_modifier_usable(struct pipe_screen *screen, uint64_t modifier,
+                           enum pipe_format format)
+{
+   const struct agx_device *dev = agx_device(screen);
+
+   return agx_dmabuf_modifier_supported(
+      dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, modifier, format);
 }
 
 static void
@@ -3494,23 +3708,28 @@ agx_query_dmabuf_modifiers(struct pipe_screen *screen, enum pipe_format format,
                            int max, uint64_t *modifiers,
                            unsigned int *external_only, int *out_count)
 {
-   int i;
+   int n = 0;
 
-   if (max == 0) {
-      *out_count = ARRAY_SIZE(agx_best_modifiers);
-      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); i++) {
+      if (!agx_dmabuf_modifier_usable(screen, agx_best_modifiers[i], format))
+         continue;
+
+      if (max != 0) {
+         if (n >= max)
+            break;
+
+         if (external_only)
+            external_only[n] = agx_dmabuf_modifier_external_only(
+               screen, agx_best_modifiers[i]);
+
+         modifiers[n] = agx_best_modifiers[i];
+      }
+
+      n++;
    }
 
-   for (i = 0; i < ARRAY_SIZE(agx_best_modifiers) && i < max; i++) {
-      if (external_only)
-         external_only[i] =
-            agx_dmabuf_modifier_external_only(screen, agx_best_modifiers[i]);
-
-      modifiers[i] = agx_best_modifiers[i];
-   }
-
-   /* Return the number of modifiers copied */
-   *out_count = i;
+   /* The count of modifiers, or the number copied */
+   *out_count = n;
 }
 
 static bool
@@ -3518,7 +3737,8 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
                                  enum pipe_format format, bool *external_only)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); ++i) {
-      if (agx_best_modifiers[i] == modifier) {
+      if (agx_best_modifiers[i] == modifier &&
+          agx_dmabuf_modifier_usable(screen, modifier, format)) {
          if (external_only)
             *external_only =
                agx_dmabuf_modifier_external_only(screen, modifier);
@@ -3547,6 +3767,13 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
 
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   for (unsigned i = 0; i < capacity; ++i) {
+      if (i < screen->submit_syncobjs.ready ||
+          i >= capacity - screen->submit_syncobjs.returned)
+         drmSyncobjDestroy(screen->dev.fd, screen->submit_syncobjs.handles[i]);
+   }
+   simple_mtx_destroy(&screen->submit_syncobjs.lock);
    drmSyncobjDestroy(screen->dev.fd, screen->flush_syncobj);
 
    if (screen->dev.ro)
@@ -3670,8 +3897,8 @@ agx_screen_create(int fd, struct renderonly *ro,
    /* parse driconf configuration now for device specific overrides */
    driParseConfigFiles(config->options, config->options_info,
                        &(driConfigFileParseParams) {
-                          .driverName = "aurora",
-                          .driverNameAlias = "asahi",
+                          .driverName = AGX_DRM_DRIVER_NAME,
+                          .driverNameAlias = AGX_DRM_DRIVER_NAME_LEGACY,
                        });
 
    agx_screen->dev.fd = fd;
@@ -3680,6 +3907,17 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Try to open an AGX device */
    if (!agx_open_device(agx_screen, &agx_screen->dev)) {
+      ralloc_free(agx_screen);
+      return NULL;
+   }
+
+   /* GL on a chip whose row says so runs through zink over Borealis, which
+    * the loader picks for it from the same row; this driver's paths have
+    * not run there (agx_chip_gl_through_zink()). */
+   if (agx_chip_gl_through_zink(agx_screen->dev.chip)) {
+      fprintf(stderr, "Apple %s: GL runs through zink\n",
+              agx_chip_name(agx_screen->dev.chip));
+      agx_close_device(&agx_screen->dev);
       ralloc_free(agx_screen);
       return NULL;
    }
@@ -3701,6 +3939,7 @@ agx_screen_create(int fd, struct renderonly *ro,
       drmSyncobjCreate(agx_device(screen)->fd, 0, &agx_screen->flush_syncobj);
    assert(!ret);
 
+   simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);

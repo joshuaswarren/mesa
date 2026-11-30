@@ -43,6 +43,101 @@ libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc)
    libagx_build_indirect_vdm_sublane(desc, cl_global_id.x);
 }
 
+static inline uint32_t
+libagx_wg_scan_exclusive_u32(uint32_t val, local uint32_t *sh_sg_sums,
+                             local uint32_t *sh_total, uint32_t *total_out)
+{
+   const uint32_t sg_id = get_sub_group_id();
+   const uint32_t sg_lid = get_sub_group_local_id();
+   const uint32_t sg_size = get_sub_group_size();
+   const uint32_t sg_count = get_num_sub_groups();
+
+   const uint32_t sg_off = sub_group_scan_exclusive_add(val);
+   if (sg_lid == sg_size - 1u)
+      sh_sg_sums[sg_id] = sg_off + val;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (sg_id == 0u) {
+      const uint32_t v = sg_lid < sg_count ? sh_sg_sums[sg_lid] : 0u;
+      const uint32_t off = sub_group_scan_exclusive_add(v);
+      if (sg_lid < sg_count)
+         sh_sg_sums[sg_lid] = off;
+      if (sg_lid == sg_count - 1u)
+         *sh_total = off + v;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   *total_out = *sh_total;
+   return sh_sg_sums[sg_id] + sg_off;
+}
+
+/*
+ * Multi-workgroup parallel chunked coalescing indirect VDM builder: each
+ * 256-thread workgroup handles one 256-draw chunk (1 draw/lane), compacts
+ * non-empty draws, merges contiguous runs in O(1) subgroup+shared scans,
+ * stamps its chunk VDM slice and per-run Ioto vertex programs, and appends a
+ * VDM Stream Link to the next active chunk (or directly to return_link_compact
+ * on the last active chunk). Tail workgroups past `count` exit immediately.
+ */
+KERNEL(256)
+libagx_build_indirect_vdm_coalesce(
+   constant struct libagx_indirect_vdm_coalesce_desc *desc)
+{
+   local struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
+   local uint32_t sh_total;
+
+   const uint32_t lid = cl_local_id.x;
+   const uint32_t wg = cl_group_id.x;
+   const uint32_t count = libagx_indirect_vdm_coalesce_count(desc);
+   const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+
+   if (wg_start >= count) {
+      if (wg == 0u && lid == 0u) {
+         global uint32_t *vdm_out = (global uint32_t *)(uintptr_t)desc->base.sub_vdm;
+         const uint64_t target = desc->base.return_link_compact;
+         vdm_out[0] = 0x80000000u | (uint32_t)(target >> 32);
+         vdm_out[1] = (uint32_t)target;
+      }
+      return;
+   }
+
+   struct libagx_indirect_cmd_u32 cmd = {0};
+   const uint32_t nonempty =
+      libagx_indirect_vdm_coalesce_chunk_load(desc, wg, lid, count, &cmd);
+   uint32_t num_nonempty = 0u;
+   const uint32_t compact_idx =
+      libagx_wg_scan_exclusive_u32(nonempty, sh_sg_sums, &sh_total, &num_nonempty);
+
+   if (num_nonempty == 0u) {
+      libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, 0u, sh_cmd,
+                                              sh_run_start, sh_run_end);
+      return;
+   }
+
+   if (nonempty)
+      sh_cmd[compact_idx] = cmd;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   uint32_t is_start = 0u, is_end = 0u;
+   libagx_indirect_vdm_coalesce_chunk_classify(sh_cmd, lid, num_nonempty,
+                                               &is_start, &is_end);
+   uint32_t num_runs = 0u;
+   const uint32_t run_id =
+      libagx_wg_scan_exclusive_u32(is_start, sh_sg_sums, &sh_total, &num_runs);
+
+   if (is_start)
+      sh_run_start[run_id] = (uint16_t)lid;
+   if (is_end)
+      sh_run_end[(run_id + is_start) - 1u] = (uint16_t)lid;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
+                                           sh_cmd, sh_run_start, sh_run_end);
+}
+
 /*
  * Fast path for drawIndirectCount: instead of copying and predicating every
  * indirect command and letting VDM execute all maxDrawCount records, patch a
@@ -112,6 +207,28 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    record[1] = enabled ? grid[1] * local_y : local_y;
    record[2] = enabled ? grid[2] * local_z : local_z;
    *flag = enabled ? 1 : 0;
+}
+
+/* Account for one view's task dispatch. An indirect or conditional draw
+ * publishes its effective predicate in libagx_m5_task_dispatch. */
+KERNEL(1)
+libagx_m5_count_task_invocations(constant uint32_t *grid,
+                                 constant uint32_t *execute,
+                                 global uint32_t *statistic,
+                                 uint32_t local_size)
+{
+   if (execute && !*execute)
+      return;
+
+   /* A single legal task draw can reach 2^32 invocations. Accumulate the
+    * 64-bit report using native 32-bit atomics, including the carry when
+    * earlier draws have already incremented the low word. */
+   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
+   uint32_t low = invocations;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (invocations >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
 }
 
 /*
@@ -423,15 +540,21 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                                ushort restart, uint32_t restart_index,
                                enum agx_chip chip, enum agx_primitive topology,
-                               enum agx_index_size index_size__3)
+                               enum agx_index_size index_size__3,
+                               uint32_t batch_count)
 {
-   constant struct libagx_robust_index_draw *draw = draws + get_group_id(0);
+   uint g = get_group_id(0);
+   constant struct libagx_robust_index_draw *draw = draws + g;
+   uint64_t empty_draw_jump =
+      get_sub_group_local_id() == 0
+         ? libagx_robust_index_coalesce_empty_jump(draws, g, batch_count, chip)
+         : 0;
    libagx_draw_robust_index_impl(
       (global uint32_t *)draw->vdm, heap, printf_buffer,
       (constant VkDrawIndexedIndirectCommand *)draw->command, in_buf_ptr,
       in_buf_range_B, restart, restart_index, chip, topology,
-      draw->draw_state_offset,
-      draw->render_state_emitted, draw->empty_draw_jump, index_size__3);
+      draw->draw_state_offset, draw->render_state_emitted, empty_draw_jump,
+      index_size__3);
 }
 
 /*
@@ -633,4 +756,66 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
       .y = groups_xy.y,
       .z = depth,
    };
+}
+
+/* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G
+ * so an indirect compute stream never submits an empty or zero-sized launch. */
+KERNEL(1)
+libagx_g18_noop(global uint32_t *scratch)
+{
+   *scratch = 0u;
+}
+
+/* Materialize a 48-byte sealed G18G direct CDM stream (40-byte direct launch +
+ * 4-byte strong barrier + 4-byte terminate) from an indirect grid buffer.
+ * mode_local == 0 (INDIRECT_GLOBAL): in_grid[0..2] are group counts, local size
+ * comes from local_{x,y,z}; in_grid[3..5] are not read.
+ * mode_local != 0 (INDIRECT_LOCAL): in_grid[0..2] are global thread counts and
+ * in_grid[3..5] are local sizes.
+ * If any dimension is zero, emit the pre-built 1-thread no-op launch instead. */
+KERNEL(1)
+libagx_g18_indirect_launch(constant uint32_t *in_grid,
+                           constant uint32_t *tmpl,
+                           constant uint32_t *noop_tmpl,
+                           global uint32_t *out_stream,
+                           uint32_t local_x,
+                           uint32_t local_y,
+                           uint32_t local_z,
+                           uint32_t mode_local)
+{
+   uint32_t gx = in_grid[0];
+   uint32_t gy = in_grid[1];
+   uint32_t gz = in_grid[2];
+   uint32_t lx = local_x;
+   uint32_t ly = local_y;
+   uint32_t lz = local_z;
+   if (mode_local) {
+      lx = in_grid[3];
+      ly = in_grid[4];
+      lz = in_grid[5];
+   }
+
+   uint32_t tx = mode_local ? gx : (gx * lx);
+   uint32_t ty = mode_local ? gy : (gy * ly);
+   uint32_t tz = mode_local ? gz : (gz * lz);
+   bool run = (gx != 0u) && (gy != 0u) && (gz != 0u) &&
+              (lx != 0u) && (ly != 0u) && (lz != 0u);
+
+   constant uint32_t *src = run ? tmpl : noop_tmpl;
+   uint32_t word0 = src[0];
+   if (run && ty < 2u && tz < 2u)
+      word0 &= 0xfff1ffffu;
+
+   out_stream[0] = word0;
+   out_stream[1] = src[1];
+   out_stream[2] = src[2];
+   out_stream[3] = src[3];
+   out_stream[4] = run ? tx : src[4];
+   out_stream[5] = run ? ty : src[5];
+   out_stream[6] = run ? tz : src[6];
+   out_stream[7] = run ? lx : src[7];
+   out_stream[8] = run ? ly : src[8];
+   out_stream[9] = run ? lz : src[9];
+   out_stream[10] = src[10];
+   out_stream[11] = src[11];
 }

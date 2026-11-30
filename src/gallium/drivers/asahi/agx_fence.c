@@ -22,6 +22,50 @@
 #include "util/os_time.h"
 #include "util/u_inlines.h"
 
+int
+agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle)
+{
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   uint32_t *handles = screen->submit_syncobjs.handles;
+
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.returned == capacity) {
+      /* An empty output distinguishes failure before publication from a
+       * newly published fence. Reset all returned handles before reuse.
+       */
+      if (drmSyncobjReset(screen->dev.fd, handles, capacity) == 0) {
+         screen->submit_syncobjs.ready = capacity;
+      } else {
+         for (unsigned i = 0; i < capacity; ++i)
+            drmSyncobjDestroy(screen->dev.fd, handles[i]);
+      }
+      screen->submit_syncobjs.returned = 0;
+   }
+
+   if (screen->submit_syncobjs.ready) {
+      *handle = handles[--screen->submit_syncobjs.ready];
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return 0;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   return drmSyncobjCreate(screen->dev.fd, 0, handle);
+}
+
+void
+agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle)
+{
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   simple_mtx_lock(&screen->submit_syncobjs.lock);
+   if (screen->submit_syncobjs.ready + screen->submit_syncobjs.returned < capacity) {
+      unsigned index = capacity - ++screen->submit_syncobjs.returned;
+      screen->submit_syncobjs.handles[index] = handle;
+      simple_mtx_unlock(&screen->submit_syncobjs.lock);
+      return;
+   }
+   simple_mtx_unlock(&screen->submit_syncobjs.lock);
+   drmSyncobjDestroy(screen->dev.fd, handle);
+}
+
 void
 agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                     struct pipe_fence_handle *fence)
@@ -33,7 +77,9 @@ agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                       fence ? &fence->reference : NULL)) {
       tc_unflushed_batch_token_reference(&old->tc_token, NULL);
       util_queue_fence_destroy(&old->ready);
-      if (old->syncobj)
+      if (old->owns_private_handle)
+         agx_recycle_submit_syncobj(agx_screen(pscreen), old->syncobj);
+      else if (old->syncobj)
          drmSyncobjDestroy(dev->fd, old->syncobj);
       free(old);
    }
@@ -165,7 +211,7 @@ err_free_fence:
 }
 
 static bool
-agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
+agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    int fd = -1, ret;
@@ -180,11 +226,26 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       return false;
 
    /* Common path with no deferred server-wait fence: snapshot ctx->syncobj
-    * directly into a fresh syncobj via DRM_IOCTL_SYNCOBJ_TRANSFER, avoiding
-    * sync_file allocation and fd install/close on every glFenceSync().
-    * agx_fence_get_fd() exports a sync_file lazily only when requested.
-    */
+    * without allocating a sync_file. */
    if (ctx->in_sync_fd < 0) {
+      /* The private submit output already contains an immutable snapshot.
+       * Further fences on the same batch can snapshot its reusable syncobj. */
+      if (ctx->last_submit_fence) {
+         f->syncobj = ctx->last_submit_fence;
+         /* Both outputs were attached to the same successful submit.
+          * Only its private snapshot may share this batch's completion.
+          */
+         if (ctx->last_submit_batch) {
+            agx_fence_reference(ctx->base.screen,
+                                &ctx->last_submit_batch->exported_fence, f);
+         } else if (ctx->last_submit_complete) {
+            p_atomic_set(&f->signaled, true);
+         }
+         ctx->last_submit_batch = NULL;
+         ctx->last_submit_fence = 0;
+         return true;
+      }
+
       uint32_t syncobj = 0;
 
       ret = drmSyncobjCreate(dev->fd, 0, &syncobj);
@@ -195,7 +256,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
 
       ret = drmSyncobjTransfer(dev->fd, syncobj, 0, ctx->syncobj, 0, 0);
       if (!ret) {
-         *out_syncobj = syncobj;
+         f->syncobj = syncobj;
          return true;
       }
 
@@ -215,9 +276,8 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       return false;
    }
 
-   /* fence_server_sync() defers an imported native fence until the next GPU
-    * submission.  A fence-only flush has no batch to consume that dependency,
-    * but the newly exported fence is still ordered after the server wait.  In
+   /* A fence-only flush can have a server wait that has yet to reach a GPU
+    * submission. The newly exported fence must still follow that wait. In
     * particular, Wayland explicit-sync clients use exactly this sequence when
     * forwarding an acquire fence to a release fence without drawing.
     *
@@ -276,26 +336,26 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       return false;
    }
 
-   *out_syncobj = syncobj;
+   f->syncobj = syncobj;
    return true;
 }
 
 struct pipe_fence_handle *
 agx_fence_create(struct agx_context *ctx)
 {
-   uint32_t syncobj = 0;
-   if (!agx_fence_snapshot_syncobj(ctx, &syncobj))
-      return NULL;
-
    struct pipe_fence_handle *f = calloc(1, sizeof(*f));
-   if (!f) {
-      drmSyncobjDestroy(agx_device(ctx->base.screen)->fd, syncobj);
+   if (!f)
       return NULL;
-   }
 
    pipe_reference_init(&f->reference, 1);
    util_queue_fence_init(&f->ready);
-   f->syncobj = syncobj;
+   if (!agx_fence_snapshot_syncobj(ctx, f)) {
+      util_queue_fence_destroy(&f->ready);
+      free(f);
+      return NULL;
+   }
+
+   f->owns_private_handle = true;
    return f;
 }
 
@@ -317,11 +377,11 @@ agx_fence_create_unflushed(struct pipe_context *pctx,
 void
 agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
-   uint32_t syncobj = 0;
-   if (agx_fence_snapshot_syncobj(ctx, &syncobj))
-      f->syncobj = syncobj;
-   else
+   if (agx_fence_snapshot_syncobj(ctx, f)) {
+      f->owns_private_handle = true;
+   } else {
       f->faulted = true;
+   }
 
    util_queue_fence_signal(&f->ready);
 }

@@ -3663,14 +3663,9 @@ hk_init_ray_tracing_groups(
       /* Library stages are appended to the local stage array before group
        * initialization. Newly declared groups may reference any stage in
        * that combined array, including a shader-only library's stages. */
-      const struct hk_ray_tracing_group *g = pipeline->groups + i;
       const uint32_t total_stage_count = pipeline->stage_count;
-      if ((g->recursive_index != VK_SHADER_UNUSED_KHR &&
-           g->recursive_index >= total_stage_count) ||
-          (g->ahit_index != VK_SHADER_UNUSED_KHR &&
-           g->ahit_index >= total_stage_count) ||
-          (g->isec_index != VK_SHADER_UNUSED_KHR &&
-           g->isec_index >= total_stage_count)) {
+      if (!hk_rt_group_indices_valid(pipeline->groups + i,
+                                     total_stage_count)) {
          return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                           "ray tracing group %u names a shader index past "
                           "combined stageCount %u",
@@ -3904,7 +3899,7 @@ hk_compile_rt_kernel(
     * a substitute for the advertised depth bound. Legacy generations are
     * unchanged.
     */
-   if (dev->dev.chip == AGX_CHIP_G17P &&
+   if (hk_gen1_rt_chip(&dev->dev) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -3962,7 +3957,7 @@ hk_compile_rt_kernel(
    hk_rt_optimize_nir(b->shader);
 
    if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
-       dev->dev.chip == AGX_CHIP_G17P) {
+       hk_gen1_rt_chip(&dev->dev)) {
       bool indirect = false;
       nir_foreach_function_impl(impl, b->shader) {
          nir_foreach_block(block, impl) {
@@ -4112,7 +4107,7 @@ enum hk_rt_binary_executable {
 static bool
 hk_rt_binaries_native(const struct hk_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->dev.chip);
+   return hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip);
 }
 
 static void
@@ -4228,11 +4223,12 @@ hk_rt_binary_serialize(struct hk_device *dev,
    return !blob->out_of_memory;
 }
 
-/* RT pipelines use the pipeline cache on G17P, where they are tested. */
+/* RT pipelines use the pipeline cache on G17P, where they are tested, and on
+ * an opted-in G16G, which compiles them the same way. */
 static bool
 hk_rt_cache_supported(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P;
+   return hk_gen1_rt_chip(&dev->dev);
 }
 
 static struct vk_pipeline_cache *
@@ -4385,6 +4381,35 @@ hk_GetPipelineKeyKHR(VkDevice device, const VkPipelineCreateInfoKHR *info,
    return VK_SUCCESS;
 }
 
+/* The groups of a loaded pipeline are the stored data's, not groups built
+ * from create info: hold them to the index bounds creation applies, and to
+ * shaders of the stages their slots take. */
+static bool
+hk_rt_loaded_groups_valid(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   VkShaderStageFlagBits *stages =
+      malloc(MAX2(pipeline->stage_count, 1) * sizeof(*stages));
+   if (!stages)
+      return false;
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      /* The stored NIR names its own stage; only the six ray tracing stages
+       * belong in the pipeline, and the conversion needs a valid enum. */
+      const mesa_shader_stage stage = pipeline->stages[i]->nir->info.stage;
+      if (!mesa_shader_stage_is_rt(stage)) {
+         free(stages);
+         return false;
+      }
+      stages[i] = mesa_to_vk_shader_stage(stage);
+   }
+
+   bool valid = true;
+   for (uint32_t i = 0; valid && i < pipeline->group_count; ++i)
+      valid = hk_rt_group_stages_valid(&pipeline->groups[i],
+                                       pipeline->stage_count, stages);
+   free(stages);
+   return valid;
+}
+
 /* Fill a newly allocated pipeline from hk_rt_binary_serialize() data. On
  * failure the pipeline holds partial state and must be destroyed. */
 static VkResult
@@ -4453,6 +4478,8 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
          goto done;
       }
    }
+   if (!hk_rt_loaded_groups_valid(pipeline))
+      goto done;
    if (executable == HK_RT_BINARY_MEGAKERNEL) {
       struct vk_shader *shader = NULL;
       result = dev->vk.shader_ops->deserialize(
@@ -4626,7 +4653,7 @@ hk_create_ray_tracing_pipeline(
 
    /* Keep the existing defensive ceiling before key construction or NIR
     * cloning. G17P advertises 31 levels; legacy generations three. */
-   const uint32_t max_depth = dev->dev.chip == AGX_CHIP_G17P ?
+   const uint32_t max_depth = hk_gen1_rt_chip(&dev->dev) ?
       HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
    if (create_info->maxPipelineRayRecursionDepth > max_depth)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,

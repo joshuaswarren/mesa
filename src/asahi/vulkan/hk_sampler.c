@@ -262,8 +262,11 @@ hk_CreateSampler(VkDevice device,
    VkResult result;
 
    VkSamplerCreateInfo d3d_info;
-   if (hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-       info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+   const float api_mip_lod_bias = info->mipLodBias;
+   const bool d3d_nearest_mip =
+      hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   if (d3d_nearest_mip) {
       d3d_info = *info;
       d3d_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
       info = &d3d_info;
@@ -289,15 +292,29 @@ hk_CreateSampler(VkDevice device,
    sampler->min_filter = info->minFilter;
    sampler->mag_filter = info->magFilter;
    sampler->mip_lod_bias = info->mipLodBias;
+   /* With nearest-mip filtering and zero API bias, hk_d3d_nearest_mip's +1/64
+    * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
+    * view minLod clamp, both clamp either to the same value or into [0, 1/64],
+    * which always selects mip level 0. When magnification and minification
+    * share one isotropic, non-comparison, normalized, weighted-average filter
+    * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
+   sampler->d3d_nearest_mip_noop_at_zero =
+      d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
+      info->magFilter == info->minFilter &&
+      !info->anisotropyEnable &&
+      !info->compareEnable &&
+      !info->unnormalizedCoordinates &&
+      sampler->vk.ycbcr_conversion == NULL &&
+      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
    if (sampler->vk.ycbcr_conversion) {
       sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
-      /* Packed 4:2:2 views on native AGX3 are backed by plain RGBA word
+      /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
        * textures (see hk_image_view.c) and lowered via lower_ycbcr_explicit() /
        * lower_packed_ycbcr_center(), since nir_vk_lower_ycbcr_tex() skips
        * packed formats. Keep this internal lowering flag enabled regardless of
        * advertised CHROMA_RECONSTRUCTION_EXPLICIT format features.
        */
-      if (agx_chip_native_agx3(dev->dev.chip) &&
+      if (agx_chip_has_packed_ycbcr(dev->dev.chip) &&
           hk_packed_ycbcr_bits(sampler->ycbcr.format))
          sampler->ycbcr.force_explicit_reconstruction = true;
       /* Explicit nearest chroma maps luma (i,j) to (i/2,j/2), independent
@@ -380,7 +397,7 @@ hk_CreateSampler(VkDevice device,
    /* Packed conversion fetches raw words; chroma filtering runs in the
     * shader and does not consume a second sampler/descriptor plane. */
    if (sampler->vk.ycbcr_conversion &&
-       !(agx_chip_native_agx3(dev->dev.chip) &&
+       !(agx_chip_has_packed_ycbcr(dev->dev.chip) &&
          hk_packed_ycbcr_bits(sampler->ycbcr.format))) {
       assert(!uses_border(info) &&
              "consequence of VUID-VkSamplerCreateInfo-addressModeU-01646");
