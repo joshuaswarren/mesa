@@ -17,6 +17,7 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "pool.h"
+#include "agx_scratch.h"
 
 #define MIB (1024ull * 1024ull)
 
@@ -39,6 +40,8 @@ struct mock_state {
    unsigned munmap_calls;
    bool alloc_va;
    bool alloc_fail;
+   bool map_fail;
+   bool real_maps;
 };
 
 static struct mock_state mock;
@@ -88,12 +91,19 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 {
    assert(bo->_map == NULL);
    mock.mmap_calls++;
+   if (mock.map_fail)
+      return;
    if (!bo->has_mmap_offset) {
       mock.mmap_offset_queries++;
       bo->mmap_offset = UINT64_C(0x100000000) + (uint64_t)bo->handle * 0x10000ull;
       bo->has_mmap_offset = true;
    }
    bo->_map_size = length ?: bo->size;
+   if (mock.real_maps) {
+      bo->_map = calloc(1, bo->_map_size);
+      assert(bo->_map != NULL);
+      return;
+   }
    bo->_map = fixed_addr ? fixed_addr : (void *)(uintptr_t)(0x20000000ull + bo->handle * 0x10000ull);
 }
 
@@ -101,6 +111,8 @@ static void
 mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
 {
    mock.munmap_calls++;
+   if (mock.real_maps)
+      free(bo->_map);
    bo->_map_size = 0;
 }
 
@@ -767,12 +779,45 @@ test_pool_alloc_failure(void)
    static uint8_t data[1024 * 1024];
    assert(agx_pool_upload_aligned(&pool, data, sizeof(data), 64) == 0);
 
+   assert(util_dynarray_num_elements(&pool.host, void *) == 1);
    mock.alloc_fail = false;
+   mock.map_fail = true;
+   assert(agx_pool_upload_aligned(&pool, data, sizeof(data), 64) == 0);
+   assert(util_dynarray_num_elements(&pool.host, void *) == 1);
+   assert(pool.transient_bo->va->addr == ok.gpu);
+   mock.map_fail = false;
    pool.failed = false;
    struct agx_ptr again = agx_pool_alloc_aligned_with_bo(&pool, big, 64, &bo);
    assert(bo && again.gpu && !pool.failed);
 
    agx_pool_cleanup(&pool);
+   finish_mock_device(&dev);
+}
+
+static void
+test_scratch_map_failure(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+   mock.real_maps = true;
+   dev.params.num_cores_per_cluster = dev.params.num_clusters_total = 1;
+   dev.params.core_masks[0] = 1;
+
+   struct agx_scratch scratch;
+   agx_scratch_init(&dev, &scratch);
+   assert(agx_scratch_alloc(&scratch, 8, 1));
+   struct agx_bo *old = scratch.buf;
+   void *old_header = scratch.header;
+   unsigned old_size = scratch.size_dwords;
+   mock.map_fail = true;
+   assert(!agx_scratch_alloc(&scratch, old_size * 2, 2));
+   assert(scratch.buf == old && scratch.header == old_header);
+   assert(scratch.size_dwords == old_size && scratch.subgroups == 1);
+   mock.map_fail = false;
+   assert(agx_scratch_alloc(&scratch, old_size * 2, 2));
+   assert(scratch.buf != old);
+   agx_scratch_fini(&scratch);
    finish_mock_device(&dev);
 }
 
@@ -790,6 +835,7 @@ main(void)
    test_large_buckets_flag_isolation_and_cross_pot_reuse();
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
+   test_scratch_map_failure();
 
    printf("agx bo cache: ok\n");
    return 0;

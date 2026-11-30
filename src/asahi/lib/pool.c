@@ -26,6 +26,11 @@ agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz)
    if (unlikely(bo == NULL))
       return NULL;
 
+   if (!agx_bo_map(bo)) {
+      agx_bo_unreference(pool->dev, bo);
+      return NULL;
+   }
+
    util_dynarray_append(&pool->bos, bo);
    pool->transient_bo = bo;
    pool->transient_offset = 0;
@@ -83,8 +88,8 @@ agx_pool_fail(struct agx_pool *pool, size_t sz)
    return mem;
 }
 
-struct agx_ptr
-agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
+static struct agx_ptr
+agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
                                unsigned alignment, struct agx_bo **out_bo)
 {
    assert(alignment == util_next_power_of_two(alignment));
@@ -102,7 +107,8 @@ agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          if (out_bo)
             *out_bo = NULL;
 
-         return (struct agx_ptr){.cpu = agx_pool_fail(pool, sz), .gpu = 0};
+         pool->failed = true;
+         return (struct agx_ptr){0};
       }
 
       bo = fresh;
@@ -122,6 +128,17 @@ agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
    return ret;
 }
 
+struct agx_ptr
+agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
+                               unsigned alignment, struct agx_bo **out_bo)
+{
+   struct agx_ptr ptr =
+      agx_pool_try_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+   if (!ptr.cpu)
+      ptr.cpu = agx_pool_fail(pool, sz);
+   return ptr;
+}
+
 uint64_t
 agx_pool_upload(struct agx_pool *pool, const void *data, size_t sz)
 {
@@ -136,7 +153,10 @@ agx_pool_upload_aligned_with_bo(struct agx_pool *pool, const void *data,
    struct agx_bo *local_bo = NULL;
    struct agx_bo **out_bo = bo != NULL ? bo : &local_bo;
    struct agx_ptr transfer =
-      agx_pool_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+      agx_pool_try_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+   if (!transfer.cpu)
+      return 0;
+
    memcpy(transfer.cpu, data, sz);
    if (*out_bo)
       agx_bo_assert_range(*out_bo, transfer.gpu - (*out_bo)->va->addr, sz);

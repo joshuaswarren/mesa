@@ -302,7 +302,8 @@ struct agx_compiled_shader {
     */
    bool failed;
 
-   /* The executable BO could not be allocated. Until bo is set the variant
+   /* Set before publishing a variant whose first executable upload failed.
+    * Retries publish only bo. Until bo is set the variant
     * is unusable (agx_program_usable); the binary is kept and
     * agx_upload_compiled_shader() retried when the program is used.
     */

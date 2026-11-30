@@ -113,25 +113,27 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    if (!buf)
       return false;
 
-   agx_bo_unreference(scratch->dev, scratch->buf);
-   scratch->buf = buf;
-   void *map = agx_bo_map(scratch->buf);
+   void *map = agx_bo_map(buf);
+   if (!map) {
+      agx_bo_unreference(scratch->dev, buf);
+      return false;
+   }
+
    memset(map, 0, blocks_off);
 
    struct agx_helper_header *hdr = map;
-   scratch->header = hdr;
 
-   uint64_t blocklist_gpu = scratch->buf->va->addr + blocklist_off;
+   uint64_t blocklist_gpu = buf->va->addr + blocklist_off;
    struct agx_helper_block *blocklist_cpu =
       (struct agx_helper_block *)((uint8_t *)map + blocklist_off);
 
 #ifdef SCRATCH_DEBUG
    scratch->blocklist = blocklist_cpu;
-   scratch->data = scratch->buf->map + blocks_off;
+   scratch->data = (uint8_t *)map + blocks_off;
    scratch->core_size = block_size_bytes * block_count * scratch->subgroups;
 #endif
 
-   uint64_t blocks_gpu = scratch->buf->va->addr + blocks_off;
+   uint64_t blocks_gpu = buf->va->addr + blocks_off;
 
    hdr->subgroups = scratch->subgroups;
 
@@ -176,6 +178,9 @@ agx_scratch_realloc(struct agx_scratch *scratch)
       blocklist_gpu += sizeof(struct agx_helper_block) * scratch->subgroups;
       blocklist_cpu += scratch->subgroups;
    }
+   agx_bo_unreference(scratch->dev, scratch->buf);
+   scratch->buf = buf;
+   scratch->header = hdr;
    scratch->max_core_id = core_id;
    assert(num_cores == scratch->num_cores);
    (void)num_cores;

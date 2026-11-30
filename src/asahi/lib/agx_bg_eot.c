@@ -89,7 +89,8 @@ agx_g17p_rt0_eot_text_supported(const struct agx_shader_part *bin)
 static bool
 agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
                        const struct agx_shader_part *bin,
-                       struct agx_bg_eot_shader *res)
+                       struct agx_bg_eot_shader *res,
+                       enum agx_bg_eot_error *error)
 {
    /* Match the standalone allocation lead already used for G17P main
     * shaders. Native packed CODE blocks do not each own such a lead. */
@@ -122,8 +123,10 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
 
    const size_t size = lead_size + block_size;
    uint8_t *image = malloc(size);
-   if (!image)
+   if (!image) {
+      *error = AGX_BG_EOT_HOST_OOM;
       return false;
+   }
 
    if (cache->dev->chip == AGX_CHIP_G18G) {
       if (!agx3_build_g18g_container_lead(image, lead_size)) {
@@ -153,6 +156,8 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
                                          &res->bo)
       : 0;
    if (!allocation) {
+      if (built)
+         *error = AGX_BG_EOT_DEVICE_OOM;
       free(image);
       return false;
    }
@@ -289,8 +294,19 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
 }
 
 static struct agx_bg_eot_shader *
+agx_alloc_bg_eot_shader(struct agx_bg_eot_cache *cache,
+                        enum agx_bg_eot_error *error)
+{
+   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
+   if (!res)
+      *error = AGX_BG_EOT_HOST_OOM;
+   return res;
+}
+
+static struct agx_bg_eot_shader *
 agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
-                       struct agx_shader_part *bin, bool check_rt0_eot)
+                       struct agx_shader_part *bin, bool check_rt0_eot,
+                       enum agx_bg_eot_error *error)
 {
    if (check_rt0_eot && agx_chip_native_agx3(cache->dev->chip) &&
        !agx_g17p_rt0_eot_text_supported(bin)) {
@@ -298,10 +314,14 @@ agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
       return NULL;
    }
 
-   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
+   struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+   if (!res) {
+      free(bin->binary);
+      return NULL;
+   }
    res->info = bin->info;
    if (agx_chip_agx3_path(cache->dev->chip)) {
-      if (!agx_g17p_upload_bg_eot(cache, bin, res)) {
+      if (!agx_g17p_upload_bg_eot(cache, bin, res, error)) {
          free(bin->binary);
          ralloc_free(res);
          return NULL;
@@ -312,8 +332,9 @@ agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
    }
    free(bin->binary);
 
-   /* Out of memory (agx_pool_fail): do not cache a 0 address */
+   /* Do not cache a failed upload. */
    if (!res->ptr) {
+      *error = AGX_BG_EOT_DEVICE_OOM;
       ralloc_free(res);
       return NULL;
    }
@@ -324,12 +345,13 @@ agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
 static struct agx_bg_eot_shader *
 agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
                           struct agx_shader_key *key,
-                          struct agx_tilebuffer_layout *tib)
+                          struct agx_tilebuffer_layout *tib,
+                          enum agx_bg_eot_error *error)
 {
    struct agx_shader_part bin = {0};
    if (!agx_compile_bg_eot_nir(cache->dev, shader, key, tib, &bin))
       return NULL;
-   return agx_upload_bg_eot_part(cache, &bin, tib == NULL);
+   return agx_upload_bg_eot_part(cache, &bin, tib == NULL, error);
 }
 
 static nir_def *
@@ -553,7 +575,8 @@ agx_compile_background_shader(const struct agx_device *dev,
 
 static struct agx_bg_eot_shader *
 agx_build_background_shader(struct agx_bg_eot_cache *cache,
-                            struct agx_bg_eot_key *key)
+                            struct agx_bg_eot_key *key,
+                            enum agx_bg_eot_error *error)
 {
    const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
    if (agx_chip_hal300_path(cache->dev->chip) && !key->tib.sample_size_B &&
@@ -593,8 +616,8 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
             },
          };
          struct agx_bg_eot_shader *res =
-            rzalloc(cache->ht, struct agx_bg_eot_shader);
-         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
+            agx_alloc_bg_eot_shader(cache, error);
+         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
             ralloc_free(res);
             return NULL;
          }
@@ -606,12 +629,13 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
    struct agx_shader_part bin = {0};
    if (!agx_compile_background_shader(cache->dev, key, &bin))
       return NULL;
-   return agx_upload_bg_eot_part(cache, &bin, false);
+   return agx_upload_bg_eot_part(cache, &bin, false, error);
 }
 
 static struct agx_bg_eot_shader *
 agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
-                             struct agx_bg_eot_key *key)
+                             struct agx_bg_eot_key *key,
+                             enum agx_bg_eot_error *error)
 {
    const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
    const unsigned g18_mrt = cache->dev->chip == AGX_CHIP_G18G
@@ -733,8 +757,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(m5_stores),
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
+      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
          ralloc_free(res);
          return NULL;
       }
@@ -767,8 +791,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = native.staging_halfs,
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
+      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
+      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
          ralloc_free(res);
          return NULL;
       }
@@ -968,12 +992,13 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       agx_chip_native_agx3(cache->dev->chip) &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL);
+   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, error);
 }
 
 static struct agx_bg_eot_shader *
 agx_get_bg_eot_shader_locked(struct agx_bg_eot_cache *cache,
-                             struct agx_bg_eot_key *key)
+                             struct agx_bg_eot_key *key,
+                             enum agx_bg_eot_error *error)
 {
    struct hash_entry *ent = _mesa_hash_table_search(cache->ht, key);
    if (ent)
@@ -985,13 +1010,13 @@ agx_get_bg_eot_shader_locked(struct agx_bg_eot_cache *cache,
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
       if (key->op[rt] == AGX_EOT_STORE) {
          has_store = true;
-         ret = agx_build_end_of_tile_shader(cache, key);
+         ret = agx_build_end_of_tile_shader(cache, key, error);
          break;
       }
    }
 
    if (!ret && !has_store)
-      ret = agx_build_background_shader(cache, key);
+      ret = agx_build_background_shader(cache, key, error);
 
    if (!ret)
       return NULL;
@@ -1010,8 +1035,20 @@ struct agx_bg_eot_shader *
 agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
                       struct agx_bg_eot_key *key)
 {
+   return agx_get_bg_eot_shader_checked(cache, key, NULL);
+}
+
+struct agx_bg_eot_shader *
+agx_get_bg_eot_shader_checked(struct agx_bg_eot_cache *cache,
+                              struct agx_bg_eot_key *key,
+                              enum agx_bg_eot_error *error)
+{
    simple_mtx_lock(&cache->lock);
-   struct agx_bg_eot_shader *ret = agx_get_bg_eot_shader_locked(cache, key);
+   enum agx_bg_eot_error lookup_error = AGX_BG_EOT_NO_ERROR;
+   struct agx_bg_eot_shader *ret =
+      agx_get_bg_eot_shader_locked(cache, key, &lookup_error);
+   if (error)
+      *error = lookup_error;
    simple_mtx_unlock(&cache->lock);
    return ret;
 }

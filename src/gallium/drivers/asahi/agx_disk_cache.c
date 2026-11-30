@@ -128,8 +128,8 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
       blob_copy_bytes(blob, binary->b.binary, size);
    }
 
-   if (size && agx_upload_compiled_shader(&screen->dev, binary) &&
-       !keep_binary) {
+   binary->upload_failed = size && !agx_upload_compiled_shader(&screen->dev, binary);
+   if (size && !binary->upload_failed && !keep_binary) {
       free(binary->b.binary);
       binary->b.binary = NULL;
    }

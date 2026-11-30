@@ -3239,7 +3239,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                          &compiled->b.info.stats);
 
    if (compiled->b.info.binary_size && !secondary)
-      agx_upload_compiled_shader(dev, compiled);
+      compiled->upload_failed = !agx_upload_compiled_shader(dev, compiled);
 
    agx_compute_shader_upload_sizes(compiled);
    return compiled;
@@ -3262,12 +3262,16 @@ agx_upload_compiled_shader(struct agx_device *dev,
 {
    struct agx_bo *bo = agx_bo_create(dev, cs->b.info.binary_size, 0,
                                      AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-   if (!bo) {
-      cs->upload_failed = true;
+   if (!bo)
+      return false;
+
+   void *map = agx_bo_map(bo);
+   if (!map) {
+      agx_bo_unreference(dev, bo);
       return false;
    }
 
-   memcpy(agx_bo_map(bo), cs->b.binary, cs->b.info.binary_size);
+   memcpy(map, cs->b.binary, cs->b.info.binary_size);
    if (p_atomic_cmpxchg(&cs->bo, NULL, bo) != NULL)
       agx_bo_unreference(dev, bo);
 
@@ -5331,7 +5335,7 @@ agx_drop_for_unusable_program(struct agx_context *ctx,
                 "refused.",
                 stage,
                 cs == NULL                     ? "no compiled variant"
-                : cs->upload_failed && !cs->bo ? "no memory for its executable"
+                : cs->upload_failed && !p_atomic_read(&cs->bo) ? "no memory for its executable"
                 : cs->failed ? "the backend refused to encode it"
                              : "it could not be linked");
    }

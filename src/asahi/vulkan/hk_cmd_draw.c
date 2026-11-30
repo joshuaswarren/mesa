@@ -411,6 +411,19 @@ is_attachment_stored(const VkRenderingAttachmentInfo *att)
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
 
+static struct agx_bg_eot_shader *
+hk_get_bg_eot_shader(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key)
+{
+   enum agx_bg_eot_error error;
+   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader_checked(
+      &hk_cmd_buffer_device(cmd)->bg_eot, key, &error);
+   if (error == AGX_BG_EOT_HOST_OOM)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   else if (error == AGX_BG_EOT_DEVICE_OOM)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return shader;
+}
+
 /* LDSHDR's fetch span saturates from 321 bytes of text on, so a longer
  * program, such as a multi-target mixed-format reload, loads exactly like the
  * main fragment shaders of any size. */
@@ -552,7 +565,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
    if (clears)
       key.reserved_preamble = 4 + 8 * count;
 
-   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+   struct agx_bg_eot_shader *shader = hk_get_bg_eot_shader(cmd, &key);
    if (!hk_g17p_bg_eot_shader_supported(shader) ||
        (!store && (shader->info.push_count != key.reserved_preamble ||
                    shader->info.uses_txf != (reloads > 0)))) {
@@ -1371,12 +1384,12 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                              attachment_count == 1 && !dual_mrt_active &&
                              !multi_mrt_active;
    struct agx_bg_eot_shader *shader =
-      agx_get_bg_eot_shader(&dev->bg_eot, key);
+      hk_get_bg_eot_shader(cmd, key);
    if (key->store_and_resolve && !hk_g17p_bg_eot_shader_supported(shader)) {
       /* Without the two-output program the pass stores its samples and
        * resolves them after the pass, as it did before the fused path. */
       key->store_and_resolve = false;
-      shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+      shader = hk_get_bg_eot_shader(cmd, key);
    }
    const bool shader_resources_match =
       shader &&
@@ -2433,7 +2446,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    const unsigned clear_base = loads ? 8 : 4;
    if (clears)
       key->reserved_preamble = clear_base + 8 * count;
-   shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+   shader = hk_get_bg_eot_shader(cmd, key);
    if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
        shader->info.scratch_size || shader->info.has_preamble ||
        shader->info.push_count != key->reserved_preamble ||
@@ -2588,7 +2601,7 @@ hk_build_m5_empty_bg_eot(struct hk_cmd_buffer *cmd,
    shader_key.tib.tile_size = 32 * 32;
    shader_key.tib.layered = false;
    struct agx_bg_eot_shader *shader =
-      agx_get_bg_eot_shader(&dev->bg_eot, &shader_key);
+      hk_get_bg_eot_shader(cmd, &shader_key);
    if (!shader || shader->info.binary_size != 4 ||
        shader->info.nr_gprs != 2 || !shader->info.agx3_staging_known ||
        shader->info.agx3_staging_halfs || shader->info.scratch_size ||
@@ -2738,7 +2751,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       (agx_tilebuffer_offset_B(&key->tib, 0) & 3) == 0 ? 1u : 0u;
    if (op == AGX_BG_CLEAR)
       key->reserved_preamble = AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
-   shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+   shader = hk_get_bg_eot_shader(cmd, key);
    if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
        shader->info.scratch_size || shader->info.has_preamble)
       goto unsupported;
@@ -3181,7 +3194,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* Get the shader */
    key.reserved_preamble = uniforms;
    /* XXX: locking? */
-   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+   struct agx_bg_eot_shader *shader = hk_get_bg_eot_shader(cmd, &key);
    if (!shader) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return (struct hk_bg_eot){0};
@@ -7341,7 +7354,7 @@ hk_build_agx3_store_and_resolve_eot(
 
       key.store_and_resolve = true;
       struct agx_bg_eot_shader *shader =
-         agx_get_bg_eot_shader(&dev->bg_eot, &key);
+         hk_get_bg_eot_shader(cmd, &key);
       if (!hk_g17p_bg_eot_shader_supported(shader))
          return (struct hk_bg_eot){0};
 
@@ -7404,7 +7417,7 @@ hk_build_agx3_store_and_resolve_eot(
 
       key.m5_store_and_resolve = true;
       struct agx_bg_eot_shader *shader =
-         agx_get_bg_eot_shader(&dev->bg_eot, &key);
+         hk_get_bg_eot_shader(cmd, &key);
       if (!shader || !shader->info.nr_gprs ||
           !shader->info.agx3_staging_known || shader->info.scratch_size ||
           shader->info.has_preamble)
