@@ -962,6 +962,9 @@ extern const struct vk_device_shader_ops hk_device_shader_ops;
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
+bool hk_vertex_scratch_needs_compute(const struct agx_device *dev,
+                                     const struct hk_shader *shader);
+
 uint32_t
 hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage);
 

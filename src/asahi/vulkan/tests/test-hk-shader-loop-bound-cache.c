@@ -209,14 +209,14 @@ check_vertex_scratch(struct hk_device *dev, struct hk_shader *in,
       uint64_t features;
       mesa_shader_stage hw_stage;
       unsigned main_bytes, preamble_bytes;
-      VkResult result;
+      bool compute;
    } cases[] = {
-      {0, MESA_SHADER_VERTEX, 16, 0, VK_SUCCESS},
-      {scheduled, MESA_SHADER_VERTEX, 0, 0, VK_SUCCESS},
-      {scheduled, MESA_SHADER_COMPUTE, 16, 0, VK_SUCCESS},
-      {scheduled, MESA_SHADER_VERTEX, 16, 0, VK_ERROR_OUT_OF_DEVICE_MEMORY},
-      {scheduled, MESA_SHADER_VERTEX, 0, 16, VK_ERROR_OUT_OF_DEVICE_MEMORY},
-      {scheduled | scratch, MESA_SHADER_VERTEX, 16, 0, VK_SUCCESS},
+      {0, MESA_SHADER_VERTEX, 16, 0, false},
+      {scheduled, MESA_SHADER_VERTEX, 0, 0, false},
+      {scheduled, MESA_SHADER_COMPUTE, 16, 0, false},
+      {scheduled, MESA_SHADER_VERTEX, 16, 0, true},
+      {scheduled, MESA_SHADER_VERTEX, 0, 16, true},
+      {scheduled | scratch, MESA_SHADER_VERTEX, 16, 0, false},
    };
 
    in->info.stage = MESA_SHADER_VERTEX;
@@ -230,9 +230,9 @@ check_vertex_scratch(struct hk_device *dev, struct hk_shader *in,
       struct blob_reader reader;
       blob_reader_init(&reader, blob.data, blob.size);
       memset(out, 0, sizeof(*out));
-      assert(hk_deserialize_shader(dev, &reader, out, false, false) ==
-             cases[i].result);
-      assert(out->compiled == (cases[i].result == VK_SUCCESS));
+      assert(hk_deserialize_shader(dev, &reader, out, false, false) == VK_SUCCESS);
+      assert(out->compiled);
+      assert(hk_vertex_scratch_needs_compute(&dev->dev, out) == cases[i].compute);
       _mesa_hash_table_destroy(out->linked.ht, NULL);
       simple_mtx_destroy(&out->linked.lock);
       blob_finish(&blob);

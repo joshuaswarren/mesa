@@ -16406,11 +16406,10 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-   /* The TES decides as well, and the primitive the passthrough consumes
-    * comes from the merged TCS/TES state. */
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY) &&
-       (hk_cmd_buffer_device(cmd)->dev.chip != AGX_CHIP_G17P ||
-        (!IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL))))
+       !IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL) &&
+       !(gs && gs->is_passthrough && IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)))
       return;
 
    /* If there's an application geometry shader, there's nothing to un/bind */
@@ -16428,7 +16427,13 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                        last_sw->info.agx3_gen1_fragment_rq &&
                        hk_tes_ray_queries_in_compute(
                           hk_cmd_buffer_device(cmd));
-   bool needs_gs = xfb_outputs || tes_rq;
+   /* A spilling VS/TES on a queue without vertex scratch runs once on the
+    * compute engine. The passthrough rasterizes its saved outputs. */
+   const struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
+                                      gfx->shaders[MESA_SHADER_VERTEX];
+   bool needs_gs = xfb_outputs || tes_rq ||
+      hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
+                                      &last->variants[HK_VS_VARIANT_HW]);
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
@@ -16698,7 +16703,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 
    /* TODO: Try to reduce draw overhead of this */
-   if (unlikely(gfx->shaders_dirty) && !gfx->shaders[MESA_SHADER_MESH])
+   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)) &&
+       !gfx->shaders[MESA_SHADER_MESH])
       hk_handle_passthrough_gs(cmd, *draw);
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
