@@ -423,8 +423,10 @@ test_wide_multiply_shaders(void)
       nir_def *x = nir_load_preamble(&b, 1, 32, .base = 8);
       nir_def *y = nir_load_preamble(&b, 1, 32, .base = 10);
       nir_store_global(&b, nir_umul_2x32_64(&b, x, y), out, .align_mul = 8);
-      nir_store_global(&b, nir_imul_2x32_64(&b, x, y),
-                       nir_iadd_imm(&b, out, 8), .align_mul = 8);
+      __auto_type _ao85 = nir_imul_2x32_64(&b, x, y);
+      __auto_type _ao86 = nir_iadd_imm(&b, out, 8);
+      nir_store_global(&b, _ao85,
+                       _ao86, .align_mul = 8);
       agx_preprocess_nir(b.shader);
       compile_compute(b.shader, "32x32->64 multiply");
    }
@@ -436,8 +438,10 @@ test_wide_multiply_shaders(void)
       nir_def *x = nir_load_preamble(&b, 1, 32, .base = 8);
       nir_def *y = nir_load_preamble(&b, 1, 32, .base = 10);
       nir_store_global(&b, nir_umul_high(&b, x, y), out, .align_mul = 4);
-      nir_store_global(&b, nir_imul_high(&b, x, y),
-                       nir_iadd_imm(&b, out, 4), .align_mul = 4);
+      __auto_type _ao83 = nir_imul_high(&b, x, y);
+      __auto_type _ao84 = nir_iadd_imm(&b, out, 4);
+      nir_store_global(&b, _ao83,
+                       _ao84, .align_mul = 4);
       agx_preprocess_nir(b.shader);
       compile_compute(b.shader, "high-word multiply");
    }
@@ -454,9 +458,13 @@ test_wide_multiply_shaders(void)
       nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
       nir_def *x = nir_load_preamble(&b, 1, 32, .base = 8);
       nir_store_global(&b, nir_udiv_imm(&b, x, 3), out, .align_mul = 4);
-      nir_store_global(&b, nir_umod_imm(&b, x, 3), nir_iadd_imm(&b, out, 4),
+      __auto_type _ao81 = nir_umod_imm(&b, x, 3);
+      __auto_type _ao82 = nir_iadd_imm(&b, out, 4);
+      nir_store_global(&b, _ao81, _ao82,
                        .align_mul = 4);
-      nir_store_global(&b, nir_idiv(&b, x, nir_imm_int(&b, 3)), nir_iadd_imm(&b, out, 8),
+      __auto_type _ao87 = nir_idiv(&b, x, nir_imm_int(&b, 3));
+      __auto_type _ao88 = nir_iadd_imm(&b, out, 8);
+      nir_store_global(&b, _ao87, _ao88,
                        .align_mul = 4);
       agx_preprocess_nir(b.shader);
       compile_compute(b.shader, "constant integer division");

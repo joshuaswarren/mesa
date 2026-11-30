@@ -65,7 +65,9 @@ check_shared_store_compute(enum agx_isa_encoding encoding)
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
    b.shader->info.shared_size = 4;
-   nir_store_shared(&b, nir_imm_int(&b, 0x12345678), nir_imm_int(&b, 0),
+   __auto_type _ao8 = nir_imm_int(&b, 0x12345678);
+   __auto_type _ao9 = nir_imm_int(&b, 0);
+   nir_store_shared(&b, _ao8, _ao9,
                     .align_mul = 4);
    agx_preprocess_nir(b.shader);
 
@@ -108,14 +110,18 @@ check_g17p_shared_byte_vectors(void)
       nir_def *values[4];
       for (unsigned c = 0; c < channels; ++c)
          values[c] = nir_imm_intN_t(&b, 0x35 + c * 0x31, 8);
-      nir_store_shared(&b, nir_vec(&b, values, channels), nir_imm_int(&b, 1),
+      __auto_type _ao67 = nir_vec(&b, values, channels);
+      __auto_type _ao68 = nir_imm_int(&b, 1);
+      nir_store_shared(&b, _ao67, _ao68,
                        .align_mul = 1, .write_mask = BITFIELD_MASK(channels),
                        .access = ACCESS_VOLATILE);
       nir_def *loaded = nir_load_shared(
          &b, channels, 8, nir_imm_int(&b, 1), .align_mul = 1,
          .access = ACCESS_VOLATILE);
-      nir_store_global(&b, nir_u2u32(&b, loaded),
-                       nir_imm_int64(&b, UINT64_C(0x2000000000)),
+      __auto_type _ao59 = nir_u2u32(&b, loaded);
+      __auto_type _ao60 = nir_imm_int64(&b, UINT64_C(0x2000000000));
+      nir_store_global(&b, _ao59,
+                       _ao60,
                        .align_mul = 4);
       agx_preprocess_nir_g17p(b.shader);
       struct agx_shader_key key = {
@@ -303,9 +309,13 @@ check_local_id_compute(enum agx_isa_encoding encoding)
    b.shader->info.shared_size = sizeof(uint32_t);
 
    nir_def *id = nir_load_local_invocation_id(&b);
+   __auto_type _ao0 = nir_channel(&b, id, 0);
+   __auto_type _ao1 = nir_channel(&b, id, 1);
+   __auto_type _ao10 = nir_iadd(&b, _ao0, _ao1);
+   __auto_type _ao11 = nir_channel(&b, id, 2);
    nir_def *sum = nir_iadd(
-      &b, nir_iadd(&b, nir_channel(&b, id, 0), nir_channel(&b, id, 1)),
-      nir_channel(&b, id, 2));
+      &b, _ao10,
+      _ao11);
    nir_store_shared(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
    agx_preprocess_nir(b.shader);
 
@@ -347,8 +357,10 @@ check_subgroup_id_compute(enum agx_isa_encoding encoding)
    b.shader->info.workgroup_size[2] = 1;
    b.shader->info.shared_size = sizeof(uint32_t);
 
-   nir_def *sum = nir_iadd(&b, nir_load_subgroup_invocation(&b),
-                           nir_load_subgroup_id(&b));
+   __auto_type _ao6 = nir_load_subgroup_invocation(&b);
+   __auto_type _ao7 = nir_load_subgroup_id(&b);
+   nir_def *sum = nir_iadd(&b, _ao6,
+                           _ao7);
    nir_store_shared(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
    agx_preprocess_nir(b.shader);
 
@@ -631,7 +643,9 @@ check_g17p_quad_broadcast_dynamic_lane(unsigned bits)
                           .align_mul = sizeof(uint32_t)),
       3);
    nir_def *broadcast = nir_quad_broadcast(&b, value, lane);
-   nir_store_global(&b, nir_u2u32(&b, broadcast), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao40 = nir_u2u32(&b, broadcast);
+   __auto_type _ao41 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao40, _ao41,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -708,7 +722,9 @@ check_active_count_lowering(bool g17p)
    b.shader->info.workgroup_size[2] = 1;
 
    nir_def *mask = nir_ballot(&b, 1, 32, nir_imm_true(&b));
-   nir_store_global(&b, nir_bit_count(&b, mask), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao32 = nir_bit_count(&b, mask);
+   __auto_type _ao33 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao32, _ao33,
                     .align_mul = sizeof(uint32_t));
    if (g17p)
       agx_preprocess_nir_g17p(b.shader);
@@ -755,8 +771,10 @@ check_elect_broadcast_first_compute(enum agx_isa_encoding encoding)
    nir_push_if(&b, nir_ine_imm(&b, value, 0));
    nir_def *first = nir_read_first_invocation(&b, value);
    nir_def *elected = nir_b2i32(&b, nir_elect(&b, 1));
-   nir_store_global(&b, nir_iadd(&b, first, elected),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao61 = nir_iadd(&b, first, elected);
+   __auto_type _ao62 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao61,
+                    _ao62,
                     .align_mul = sizeof(uint32_t));
    nir_pop_if(&b, NULL);
    agx_preprocess_nir(b.shader);
@@ -942,8 +960,10 @@ check_shared_atomic_compute(enum agx_isa_encoding encoding)
    b.shader->info.workgroup_size[2] = 1;
    b.shader->info.shared_size = sizeof(uint32_t);
 
-   nir_def *old = nir_shared_atomic(&b, 32, nir_imm_int(&b, 0),
-                                    nir_imm_int(&b, 1),
+   __auto_type _ao65 = nir_imm_int(&b, 0);
+   __auto_type _ao66 = nir_imm_int(&b, 1);
+   nir_def *old = nir_shared_atomic(&b, 32, _ao65,
+                                    _ao66,
                                     .atomic_op = nir_atomic_op_iadd);
    nir_store_shared(&b, old, nir_imm_int(&b, 0),
                     .align_mul = sizeof(uint32_t));
@@ -1457,8 +1477,10 @@ build_constant_array_compute(void)
    nir_deref_instr *array = nir_build_deref_var(&b, var);
 
    for (unsigned i = 0; i < n; ++i) {
-      nir_store_deref(&b, nir_build_deref_array_imm(&b, array, i),
-                      nir_imm_int(&b, 3 + i), 0x1);
+      __auto_type _ao12 = nir_build_deref_array_imm(&b, array, i);
+      __auto_type _ao13 = nir_imm_int(&b, 3 + i);
+      nir_store_deref(&b, _ao12,
+                      _ao13, 0x1);
    }
 
    nir_def *index = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -1468,10 +1490,12 @@ build_constant_array_compute(void)
       &b, 1, 64, nir_load_preamble(&b, 1, 64, .base = 4), .align_mul = 8,
       .access = ACCESS_CAN_SPECULATE);
 
+   __auto_type _ao69 = nir_iadd(&b, nir_iadd_imm(&b, index, 0x12340000), delta);
+   __auto_type _ao70 = nir_iadd(&b, output,
+               nir_u2u64(&b, nir_imul_imm(&b, index, sizeof(uint32_t))));
    nir_store_global(
-      &b, nir_iadd(&b, nir_iadd_imm(&b, index, 0x12340000), delta),
-      nir_iadd(&b, output,
-               nir_u2u64(&b, nir_imul_imm(&b, index, sizeof(uint32_t)))),
+      &b, _ao69,
+      _ao70,
       .align_mul = 4);
 
    return b;
@@ -1618,8 +1642,10 @@ check_mixed_fma_neg_compute(void)
    nir_def *lane = nir_u2f32(&b, nir_load_local_invocation_index(&b));
    nir_def *half = nir_f2f16(&b, nir_fadd_imm(&b, lane, 0.5f));
    nir_def *half32 = nir_f2f32(&b, half);
-   nir_def *result = nir_ffma(&b, nir_fneg(&b, lane), half32,
-                              nir_imm_float(&b, 1.0f));
+   __auto_type _ao4 = nir_fneg(&b, lane);
+   __auto_type _ao5 = nir_imm_float(&b, 1.0f);
+   nir_def *result = nir_ffma(&b, _ao4, half32,
+                              _ao5);
    nir_store_shared(&b, result, nir_imm_int(&b, 0),
                     .align_mul = 4);
    agx_preprocess_nir(b.shader);
@@ -1653,7 +1679,9 @@ check_half_add_compute(void)
    nir_def *left = nir_f2f16(&b, nir_channel(&b, input, 0));
    nir_def *right = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *sum = nir_fadd(&b, left, right);
-   nir_store_global(&b, nir_f2f32(&b, sum), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao18 = nir_f2f32(&b, sum);
+   __auto_type _ao19 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao18, _ao19,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -1687,7 +1715,9 @@ check_half_fma_compute(void)
    nir_def *right = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *addend = nir_f2f16(&b, nir_channel(&b, input, 2));
    nir_def *result = nir_ffma(&b, left, right, addend);
-   nir_store_global(&b, nir_f2f32(&b, result), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao20 = nir_f2f32(&b, result);
+   __auto_type _ao21 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao20, _ao21,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -1768,7 +1798,9 @@ check_half_fms_compute(void)
    nir_def *right = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *subtrahend = nir_f2f16(&b, nir_channel(&b, input, 2));
    nir_def *result = nir_ffma(&b, left, right, nir_fneg(&b, subtrahend));
-   nir_store_global(&b, nir_f2f32(&b, result), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao22 = nir_f2f32(&b, result);
+   __auto_type _ao23 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao22, _ao23,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -1805,7 +1837,9 @@ check_half_abs_compute(void)
     * reached the packer as an unencodable fadd d16, abs(src16), -0. */
    nir_store_global(&b, absolute, nir_imm_int64(&b, 0x3000),
                     .align_mul = sizeof(uint16_t));
-   nir_store_global(&b, nir_f2f32(&b, absolute), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao34 = nir_f2f32(&b, absolute);
+   __auto_type _ao35 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao34, _ao35,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -1836,7 +1870,9 @@ check_half_min_compute(void)
    nir_def *a = nir_f2f16(&b, nir_channel(&b, input, 0));
    nir_def *c = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *minimum = nir_fmin(&b, a, c);
-   nir_store_global(&b, nir_f2f32(&b, minimum), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao24 = nir_f2f32(&b, minimum);
+   __auto_type _ao25 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao24, _ao25,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -1865,7 +1901,9 @@ check_half_neg_compute(void)
       .align_mul = sizeof(uint32_t));
    nir_def *half = nir_f2f16(&b, input);
    nir_def *negated = nir_fneg(&b, half);
-   nir_store_global(&b, nir_f2f32(&b, negated), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao26 = nir_f2f32(&b, negated);
+   __auto_type _ao27 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao26, _ao27,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
@@ -1896,7 +1934,9 @@ check_half_max_compute(void)
    nir_def *a = nir_f2f16(&b, nir_channel(&b, input, 0));
    nir_def *c = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *maximum = nir_fmax(&b, a, c);
-   nir_store_global(&b, nir_f2f32(&b, maximum), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao28 = nir_f2f32(&b, maximum);
+   __auto_type _ao29 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao28, _ao29,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0}; key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
@@ -1921,7 +1961,9 @@ check_half_clamp_compute(void)
    nir_def *low = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *high = nir_f2f16(&b, nir_channel(&b, input, 2));
    nir_def *clamped = nir_fclamp(&b, x, low, high);
-   nir_store_global(&b, nir_f2f32(&b, clamped), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao30 = nir_f2f32(&b, clamped);
+   __auto_type _ao31 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao30, _ao31,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0}; key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
@@ -1945,7 +1987,9 @@ check_half_divide_compute(void)
    nir_def *a = nir_f2f16(&b, nir_channel(&b, input, 0));
    nir_def *c = nir_f2f16(&b, nir_channel(&b, input, 1));
    nir_def *quotient = nir_fdiv(&b, a, c);
-   nir_store_global(&b, nir_f2f32(&b, quotient), nir_imm_int64(&b, 0x2000),
+   __auto_type _ao36 = nir_f2f32(&b, quotient);
+   __auto_type _ao37 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao36, _ao37,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0}; key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
@@ -1974,8 +2018,10 @@ check_half_compare_select_compute(void)
    /* frexp compares against an absolute half before selecting a mantissa. */
    nir_def *selected =
       nir_bcsel(&b, nir_flt(&b, a, nir_fabs(&b, c)), if_true, if_false);
-   nir_store_global(&b, nir_f2f32(&b, selected),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao55 = nir_f2f32(&b, selected);
+   __auto_type _ao56 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao55,
+                    _ao56,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -2024,8 +2070,10 @@ check_half_isnan_isinf_compute(void)
                              nir_imm_floatN_t(&b, INFINITY, 16));
    b.fp_math_ctrl = fp_math_ctrl;
 
-   nir_def *result = nir_iadd(&b, nir_b2i32(&b, is_nan),
-                              nir_b2i32(&b, is_inf));
+   __auto_type _ao2 = nir_b2i32(&b, is_nan);
+   __auto_type _ao3 = nir_b2i32(&b, is_inf);
+   nir_def *result = nir_iadd(&b, _ao2,
+                              _ao3);
    nir_store_global(&b, result, nir_imm_int64(&b, 0x2000),
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir_g17p(b.shader);
@@ -2057,9 +2105,12 @@ check_f32_abs_zero_compare_select_compute(void)
                                     nir_imm_int64(&b, 0x1000),
                                     .align_mul = sizeof(uint32_t));
    nir_def *absolute = nir_fabs(&b, nir_channel(&b, input, 0));
+   __auto_type _ao44 = nir_flt(&b, nir_imm_float(&b, 0.0f), absolute);
+   __auto_type _ao45 = nir_channel(&b, input, 1);
+   __auto_type _ao46 = nir_channel(&b, input, 2);
    nir_def *selected = nir_bcsel(
-      &b, nir_flt(&b, nir_imm_float(&b, 0.0f), absolute),
-      nir_channel(&b, input, 1), nir_channel(&b, input, 2));
+      &b, _ao44,
+      _ao45, _ao46);
    nir_store_global(&b, selected, nir_imm_int64(&b, 0x2000),
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
@@ -2102,7 +2153,9 @@ check_mixed_compare_half_select_compute(void)
       nir_def *cond = variant & 2 ? nir_flt(&b, wide, other)
                                   : nir_feq(&b, wide, other);
       nir_def *selected = nir_bcsel(&b, cond, h[1], nir_imm_float16(&b, 0.0f));
-      nir_store_global(&b, nir_f2f32(&b, selected), nir_imm_int64(&b, 0x2000),
+      __auto_type _ao42 = nir_f2f32(&b, selected);
+      __auto_type _ao43 = nir_imm_int64(&b, 0x2000);
+      nir_store_global(&b, _ao42, _ao43,
                        .align_mul = sizeof(uint32_t));
       agx_preprocess_nir(b.shader);
 
@@ -2136,8 +2189,10 @@ check_imad_negated_addend_compute(void)
    for (unsigned i = 0; i < 3; ++i)
       v[i] = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000 + 8 * i),
                              .align_mul = sizeof(uint32_t));
-   nir_store_global(&b, nir_isub(&b, nir_imul(&b, v[0], v[1]), v[2]),
-                    nir_imm_int64(&b, 0x2000), .align_mul = sizeof(uint32_t));
+   __auto_type _ao57 = nir_isub(&b, nir_imul(&b, v[0], v[1]), v[2]);
+   __auto_type _ao58 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao57,
+                    _ao58, .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 
    struct agx_shader_key key = {0};
@@ -2164,8 +2219,10 @@ check_half_sqrt_compute(void)
                                     .align_mul = sizeof(uint32_t));
    nir_def *half = nir_f2f16(&b, input);
    nir_def *root = nir_fsqrt(&b, half);
-   nir_store_global(&b, nir_f2f32(&b, root),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao47 = nir_f2f32(&b, root);
+   __auto_type _ao48 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao47,
+                    _ao48,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -2194,8 +2251,10 @@ check_half_rsqrt_compute(void)
                                     .align_mul = sizeof(uint32_t));
    nir_def *half = nir_f2f16(&b, input);
    nir_def *root = nir_frsq(&b, half);
-   nir_store_global(&b, nir_f2f32(&b, root),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao49 = nir_f2f32(&b, root);
+   __auto_type _ao50 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao49,
+                    _ao50,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -2224,8 +2283,10 @@ check_half_exp2_compute(void)
                                     .align_mul = sizeof(uint32_t));
    nir_def *half = nir_f2f16(&b, input);
    nir_def *result = nir_fexp2(&b, half);
-   nir_store_global(&b, nir_f2f32(&b, result),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao51 = nir_f2f32(&b, result);
+   __auto_type _ao52 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao51,
+                    _ao52,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -2254,8 +2315,10 @@ check_half_log2_compute(void)
                                     .align_mul = sizeof(uint32_t));
    nir_def *half = nir_f2f16(&b, input);
    nir_def *result = nir_flog2(&b, half);
-   nir_store_global(&b, nir_f2f32(&b, result),
-                    nir_imm_int64(&b, 0x2000),
+   __auto_type _ao53 = nir_f2f32(&b, result);
+   __auto_type _ao54 = nir_imm_int64(&b, 0x2000);
+   nir_store_global(&b, _ao53,
+                    _ao54,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {0};
@@ -2281,7 +2344,9 @@ check_half_floor_compute(void)
                                    .align_mul=sizeof(uint32_t));
    /* modf lowers through floor(abs(x)) for its magnitude path. */
    nir_def *result=nir_ffloor(&b,nir_fabs(&b,nir_f2f16(&b,input)));
-   nir_store_global(&b,nir_f2f32(&b,result),nir_imm_int64(&b,0x2000),
+   __auto_type _ao14 = nir_f2f32(&b,result);
+   __auto_type _ao15 = nir_imm_int64(&b,0x2000);
+   nir_store_global(&b,_ao14,_ao15,
                     .align_mul=sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key={0}; key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
@@ -2302,7 +2367,9 @@ check_half_ceil_compute(void)
    nir_def *input=nir_load_global(&b,1,32,nir_imm_int64(&b,0x1000),
                                    .align_mul=sizeof(uint32_t));
    nir_def *result=nir_fceil(&b,nir_f2f16(&b,input));
-   nir_store_global(&b,nir_f2f32(&b,result),nir_imm_int64(&b,0x2000),
+   __auto_type _ao16 = nir_f2f32(&b,result);
+   __auto_type _ao17 = nir_imm_int64(&b,0x2000);
+   nir_store_global(&b,_ao16,_ao17,
                     .align_mul=sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key={0}; key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
@@ -2352,8 +2419,10 @@ check_deep_loop_break_compute(unsigned enclosing_ifs)
             nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1008 + 8 * i),
                             .align_mul = sizeof(uint32_t));
          opened[i] = nir_push_if(&b, nir_ine_imm(&b, v, 0));
-         nir_store_global(&b, nir_imm_int(&b, i + 1),
-                          nir_imm_int64(&b, 0x2000 + 8 * i),
+         __auto_type _ao63 = nir_imm_int(&b, i + 1);
+         __auto_type _ao64 = nir_imm_int64(&b, 0x2000 + 8 * i);
+         nir_store_global(&b, _ao63,
+                          _ao64,
                           .align_mul = sizeof(uint32_t));
       }
       nir_jump(&b, nir_jump_break);
@@ -2362,7 +2431,9 @@ check_deep_loop_break_compute(unsigned enclosing_ifs)
    }
    nir_pop_loop(&b, loop);
 
-   nir_store_global(&b, nir_imm_int(&b, 0xfeed), nir_imm_int64(&b, 0x3000),
+   __auto_type _ao38 = nir_imm_int(&b, 0xfeed);
+   __auto_type _ao39 = nir_imm_int64(&b, 0x3000);
+   nir_store_global(&b, _ao38, _ao39,
                     .align_mul = sizeof(uint32_t));
    agx_preprocess_nir(b.shader);
 

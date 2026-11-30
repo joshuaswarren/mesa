@@ -79,16 +79,26 @@ check_g17p_compile(void)
       &b, 1, 64, nir_iadd_imm(&b, input, 8), .align_mul = 8);
    nir_def *shift = nir_load_preamble(&b, 1, 32, .base = 8);
    nir_store_global(&b, nir_iadd(&b, x, y), output, .align_mul = 8);
-   nir_store_global(&b, nir_imul(&b, x, y),
-                    nir_iadd_imm(&b, output, 8), .align_mul = 8);
-   nir_store_global(&b, nir_imul_imm(&b, x, UINT64_C(0xfedcba9876543211)),
-                    nir_iadd_imm(&b, output, 16), .align_mul = 8);
-   nir_store_global(&b, nir_ishl(&b, x, shift),
-                    nir_iadd_imm(&b, output, 24), .align_mul = 8);
-   nir_store_global(&b, nir_ushr(&b, x, shift),
-                    nir_iadd_imm(&b, output, 32), .align_mul = 8);
-   nir_store_global(&b, nir_ishr(&b, x, shift),
-                    nir_iadd_imm(&b, output, 40), .align_mul = 8);
+   __auto_type _ao71 = nir_imul(&b, x, y);
+   __auto_type _ao72 = nir_iadd_imm(&b, output, 8);
+   nir_store_global(&b, _ao71,
+                    _ao72, .align_mul = 8);
+   __auto_type _ao79 = nir_imul_imm(&b, x, UINT64_C(0xfedcba9876543211));
+   __auto_type _ao80 = nir_iadd_imm(&b, output, 16);
+   nir_store_global(&b, _ao79,
+                    _ao80, .align_mul = 8);
+   __auto_type _ao73 = nir_ishl(&b, x, shift);
+   __auto_type _ao74 = nir_iadd_imm(&b, output, 24);
+   nir_store_global(&b, _ao73,
+                    _ao74, .align_mul = 8);
+   __auto_type _ao75 = nir_ushr(&b, x, shift);
+   __auto_type _ao76 = nir_iadd_imm(&b, output, 32);
+   nir_store_global(&b, _ao75,
+                    _ao76, .align_mul = 8);
+   __auto_type _ao77 = nir_ishr(&b, x, shift);
+   __auto_type _ao78 = nir_iadd_imm(&b, output, 40);
+   nir_store_global(&b, _ao77,
+                    _ao78, .align_mul = 8);
    agx_preprocess_nir(b.shader);
 
    struct agx_shader_key key = {
