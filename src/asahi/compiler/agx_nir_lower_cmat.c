@@ -7,6 +7,8 @@
 
 #include "asahi/lib/agx_abi.h"
 #include "agx_nir.h"
+#include "agx_debug.h"
+#include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "util/set.h"
@@ -99,10 +101,54 @@ store_matrix(nir_builder *b, nir_src dst, nir_def *value)
    nir_build_store_deref(b, dst.ssa, value, .write_mask = BITFIELD_MASK(value->num_components));
 }
 
+static bool
+k_relabel_candidate(struct glsl_cmat_description desc)
+{
+   return (desc.use == GLSL_CMAT_USE_A || desc.use == GLSL_CMAT_USE_B) &&
+          desc.rows == 16 && desc.cols == 16 && desc.scope == SCOPE_SUBGROUP &&
+          glsl_base_type_bit_size(desc.element_type) == 16;
+}
+
+/* Whether K is relabelled in the 16x16 16-bit A and B operands
+ * (k_relabel_candidate()) of the shader agx_nir_lower_cmat() is lowering,
+ * which k_relabel_legal() decides, and whether its B operands also take the
+ * transpose_b layout (b_transposed()). Set only while that shader is lowered;
+ * every other pass sees the usual layouts.
+ */
+static _Thread_local struct {
+   bool active;
+   bool b_transposed;
+} cmatk;
+
+static bool
+k_relabelled(struct glsl_cmat_description desc)
+{
+   return cmatk.active && k_relabel_candidate(desc);
+}
+
+/* Whether a K-relabelled B operand is kept in the register layout a 16x16
+ * GEMM with transpose_b reads (layout_16_btk), where K is placed as in A.
+ */
+static bool
+b_transposed(struct glsl_cmat_description desc)
+{
+   return cmatk.b_transposed && k_relabelled(desc) &&
+          desc.use == GLSL_CMAT_USE_B;
+}
+
+struct cmat_layout;
+static const struct cmat_layout *
+matrix_layout(struct glsl_cmat_description desc);
+static nir_def *
+layout_coord(nir_builder *b, const struct cmat_layout *l, nir_def *lane,
+             unsigned element, bool col);
+
 static nir_def *
 matrix_row(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (k_relabelled(desc))
+      return layout_coord(b, matrix_layout(desc), lane, element, false);
    if (desc.rows == 16) {
       nir_def *base = nir_ior(b, nir_iand_imm(b, lane, 6),
                               nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 8));
@@ -116,6 +162,8 @@ static nir_def *
 matrix_col(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
+   if (k_relabelled(desc))
+      return layout_coord(b, matrix_layout(desc), lane, element, true);
    if (desc.cols == 16) {
       if (desc.use == GLSL_CMAT_USE_A) {
          nir_def *base = nir_ior(b,
@@ -159,6 +207,36 @@ static const struct cmat_layout layout_16_a = {
 static const struct cmat_layout layout_16 = {
    3, {COL(0), COL(1), ROW(0)}, {COL(2), ROW(1), ROW(2), COL(3), ROW(3)},
 };
+/*
+ * The B operand of a 16x16 GEMM with transpose_b set holds, in element e of
+ * lane l,
+ *
+ *    k = ((l >> 3) & 1) | ((e & 3) << 1) | ((l & 1) << 3)
+ *    n = ((l >> 1) & 3) | ((l >> 2) & 4) | ((e >> 2) << 3)
+ *
+ * that is {ROW(1), ROW(2), COL(3)}, {ROW(3), COL(0), COL(1), ROW(0), COL(2)}:
+ * K is placed exactly as layout_16_a places it, and N where layout_16_a has
+ * its rows, rotated by one. A lane holds K = k0, k0 + 2, k0 + 4, k0 + 6 of
+ * columns n0 and n0 + 8, so a column-major B is read like a row-major A.
+ * The GEMM reads B the usual way (layout_16) without transpose_b.
+ *
+ * The layouts with K relabelled (k_relabelled()): the GEMM pairs the K of
+ * A's column bits with the K of B's row bits register by register, so
+ * renaming the bits of K the same way in both operands leaves every product
+ * as it was. Bits 1, 2, 0 and 3 of K become bits 0, 1, 2 and 3, which puts a
+ * lane's four K at four consecutive places: a row of a row-major A, a column
+ * of a column-major B with transpose_b (layout_16_btk) and a row of a
+ * row-major B without it (layout_16_bk) are each one four-element load.
+ */
+static const struct cmat_layout layout_16_ak = {
+   3, {COL(0), COL(1), ROW(0)}, {COL(3), ROW(1), ROW(2), COL(2), ROW(3)},
+};
+static const struct cmat_layout layout_16_bk = {
+   3, {COL(0), COL(1), ROW(2)}, {COL(2), ROW(0), ROW(1), COL(3), ROW(3)},
+};
+static const struct cmat_layout layout_16_btk = {
+   3, {ROW(0), ROW(1), COL(3)}, {ROW(3), COL(0), COL(1), ROW(2), COL(2)},
+};
 static const struct cmat_layout layout_8 = {
    1, {COL(0)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
 };
@@ -169,6 +247,11 @@ matrix_layout(struct glsl_cmat_description desc)
    assert((desc.rows == 8 || desc.rows == 16) && desc.cols == desc.rows);
    if (desc.rows == 8)
       return &layout_8;
+   if (k_relabelled(desc)) {
+      if (desc.use == GLSL_CMAT_USE_A)
+         return &layout_16_ak;
+      return b_transposed(desc) ? &layout_16_btk : &layout_16_bk;
+   }
    return desc.use == GLSL_CMAT_USE_A ? &layout_16_a : &layout_16;
 }
 
@@ -411,6 +494,126 @@ convert_matrix_value(nir_builder *b, nir_def *value,
    return nir_build_alu1(b, op, value);
 }
 
+/* The run of a lane's elements along memory of a K-relabelled layout: the
+ * element bit that holds bit 0 of the coordinate memory runs along, and the
+ * next one if it holds bit 1, as `width` elements `step` apart.
+ */
+static void
+layout_run(const struct cmat_layout *l, bool row_major, unsigned *width,
+           unsigned *step)
+{
+   const unsigned inner = row_major ? COL(0) : ROW(0);
+   *width = 1;
+   *step = 1;
+   int i = find_element_bit(l, inner);
+   if (i < 0)
+      return;
+   *width = 2;
+   *step = 1 << i;
+   if (i == 0 && l->element[1] == inner + 1)
+      *width = 4;
+}
+
+static bool
+type_has_k_candidate(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   if (glsl_type_is_struct(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         if (type_has_k_candidate(glsl_get_struct_field(type, i)))
+            return true;
+      }
+      return false;
+   }
+   return glsl_type_is_cmat(type) &&
+          k_relabel_candidate(*glsl_get_cmat_description(type));
+}
+
+static bool
+src_has_k_candidate(nir_src *src, void *data)
+{
+   if (nir_src_is_deref(*src) &&
+       type_has_k_candidate(nir_src_as_deref(*src)->type)) {
+      *(bool *)data = true;
+      return false;
+   }
+   return true;
+}
+
+/*
+ * Whether K may be relabelled in the 16x16 16-bit A and B operands of a
+ * shader (k_relabelled()), and whether its B operands are then better in the
+ * transpose_b layout (*b_bt).
+ *
+ * A relabelling of K is a renaming of the bits of K in the layouts, so every
+ * access that goes through matrix_layout() still finds each element where it
+ * is. What the layouts cannot carry is the pairing of A's columns with B's
+ * rows inside the GEMM: that holds only where every product's A and B are
+ * relabelled alike, so the shader takes the relabelling for all of its
+ * candidates or for none. Beyond that it is taken only where a candidate is
+ * reached by nothing but coopMatLoad, products, construction, copies and
+ * elementwise operations, none of which tells K order: no store, element
+ * access, conversion, transpose, bitcast, reduction, tensor access or call,
+ * and every product has both operands candidates or neither.
+ *
+ * B takes the transpose_b layout, where a column is four consecutive K like
+ * a row of A, where all of its loads are column-major; otherwise the usual
+ * layout, where a row is four consecutive N.
+ */
+static bool
+k_relabel_legal(nir_shader *nir, bool *b_bt)
+{
+   bool any = false, b_col = false, b_row = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            bool touches = false;
+            if (instr->type == nir_instr_type_deref)
+               continue;
+            nir_foreach_src(instr, src_has_k_candidate, &touches);
+            if (!touches)
+               continue;
+            any = true;
+            if (instr->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_cmat_load: {
+               struct glsl_cmat_description d = matrix_desc(intr->src[0]);
+               if (d.use == GLSL_CMAT_USE_B) {
+                  if (nir_intrinsic_matrix_layout(intr) ==
+                      GLSL_MATRIX_LAYOUT_COLUMN_MAJOR)
+                     b_col = true;
+                  else
+                     b_row = true;
+               }
+               break;
+            }
+            case nir_intrinsic_cmat_muladd:
+               if (k_relabel_candidate(matrix_desc(intr->src[1])) !=
+                   k_relabel_candidate(matrix_desc(intr->src[2])))
+                  return false;
+               break;
+            case nir_intrinsic_cmat_construct:
+            case nir_intrinsic_cmat_copy:
+            case nir_intrinsic_cmat_length:
+            case nir_intrinsic_cmat_unary_op:
+            case nir_intrinsic_cmat_binary_op:
+            case nir_intrinsic_cmat_scalar_op:
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_copy_deref:
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   *b_bt = b_col && !b_row;
+   return any;
+}
+
 static nir_def *
 pack_8x8_to_2x32(nir_builder *b, nir_def *v)
 {
@@ -449,9 +652,26 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
       bool row_major = nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+      /* A lane's elements of a row of a row-major 16x16 A operand are every
+       * other one of seven consecutive columns (the loads below), unless K
+       * is relabelled.
+       */
+      const bool alternate = desc.rows == 16 && row_major &&
+                             desc.use == GLSL_CMAT_USE_A && !k_relabelled(desc);
       unsigned width = desc.rows == 8 ? (row_major ? 2 : 1)
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
+      /* A K-relabelled layout (k_relabelled()) loads its runs along memory
+       * as they are: four consecutive elements of each of two rows of a
+       * row-major A, of each of two columns of a column-major B with
+       * transpose_b, and of each of two rows of a row-major B in the usual
+       * layout. The runs start a multiple of their length into a row
+       * (column), and coopMatLoad's pointer and stride are aligned to 16
+       * bytes, so each run is aligned to its size, as the loop below already
+       * takes for a row-major B in the usual layout.
+       */
+      if (k_relabelled(desc))
+         layout_run(matrix_layout(desc), row_major, &width, &component_step);
       unsigned component_mask = (width - 1) * component_step;
       /* Where rows start 4-byte aligned, the seven columns a lane reads of a
        * row (below) are among the eight elements of four 32-bit words that
@@ -462,8 +682,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * the order of the operand registers: half the loads of the 16-bit
        * loads below.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A &&
+      if (!store && alternate &&
           glsl_base_type_bit_size(desc.element_type) == 16 &&
           matrix_rows_aligned(b->shader, intr, 4)) {
          nir_def *lane = nir_load_subgroup_invocation(b);
@@ -503,8 +722,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * Neither reads outside the lane's seven columns. A store cannot
        * overlap its neighbours' columns and stays scalar.
        */
-      if (!store && desc.rows == 16 && row_major &&
-          desc.use == GLSL_CMAT_USE_A) {
+      if (!store && alternate) {
          unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
          for (unsigned i = 0; i < count; i += 4) {
             for (unsigned half = 0; half < 2; ++half) {
@@ -623,7 +841,9 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
          input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
          .src_type2 = input_b == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
-         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16);
+         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
+         .saturate = b_transposed(matrix_desc(intr->src[2]))
+                        ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
          value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result);
       store_matrix(b, intr->src[0], value);
@@ -715,6 +935,10 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
+   bool b_bt = false;
+   cmatk.active = !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
+                  k_relabel_legal(nir, &b_bt);
+   cmatk.b_transposed = cmatk.active && b_bt;
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
       var->type = remap_matrix_type(types, var->type);
@@ -729,6 +953,8 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       }
       nir_progress(true, impl, nir_metadata_control_flow);
    }
+   cmatk.active = false;
+   cmatk.b_transposed = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
 }
