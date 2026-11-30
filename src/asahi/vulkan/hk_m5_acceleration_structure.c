@@ -223,8 +223,10 @@ hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
                   p_atomic_set(&dev->m5_pending_as_count,
                      util_dynarray_num_elements(&dev->m5_pending_as_ids, uint32_t));
                }
-               *entry = ALIGN_POT(vk_acceleration_structure_get_va(as),
-                                  UINT64_C(1024));
+               /* A pending structure has no address until its buffer is
+                * bound; hk_m5_as_buffer_bound() publishes it then. */
+               *entry = pending ? 0 : ALIGN_POT(vk_acceleration_structure_get_va(as),
+                                                UINT64_C(1024));
                util_post_flush_fence();
                inserted = true;
             } else if (pending) {
@@ -1137,6 +1139,9 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
 /* ---------------------------------------------------------------- */
 /* Entry points                                                      */
 
+/* minAccelerationStructureScratchOffsetAlignment */
+#define HK_M5_EMPTY_SCRATCH_B 128
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_GetAccelerationStructureBuildSizesKHR(
    VkDevice _device, VkAccelerationStructureBuildTypeKHR buildType,
@@ -1154,8 +1159,11 @@ hk_m5_backend_GetAccelerationStructureBuildSizesKHR(
          struct hk_agx3_as_layout layout;
          hk_agx3_as_layout_init(0, &layout);
          pSizeInfo->accelerationStructureSize = layout.as_bytes;
-         pSizeInfo->buildScratchSize = 0;
-         pSizeInfo->updateScratchSize = 0;
+         /* An empty build writes only the header and uses no scratch, but
+          * applications size buffers from these, and a buffer cannot be
+          * empty: report one scratch alignment unit. */
+         pSizeInfo->buildScratchSize = HK_M5_EMPTY_SCRATCH_B;
+         pSizeInfo->updateScratchSize = HK_M5_EMPTY_SCRATCH_B;
          return;
       }
    }
