@@ -1613,32 +1613,6 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
    if (lib & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) {
       needs |= MESA_VK_GRAPHICS_STATE_VERTEX_INPUT_BIT;
       needs |= MESA_VK_GRAPHICS_STATE_INPUT_ASSEMBLY_BIT;
-
-      VkPipelineRobustnessBufferBehaviorEXT vi_rob =
-         device->robustness_state.vertex_inputs;
-      const VkPipelineRobustnessCreateInfoEXT *rob_info =
-         vk_find_struct_const(info->pNext,
-                              PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
-      if (rob_info &&
-          rob_info->vertexInputs !=
-             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
-         vi_rob = rob_info->vertexInputs;
-
-      if (allowed_stages & VK_SHADER_STAGE_VERTEX_BIT) {
-         for (uint32_t i = 0; i < info->stageCount; i++) {
-            if (info->pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) {
-               const VkPipelineRobustnessCreateInfoEXT *vs_rob =
-                  vk_find_struct_const(info->pStages[i].pNext,
-                                       PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
-               if (vs_rob &&
-                   vs_rob->vertexInputs !=
-                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
-                  vi_rob = vs_rob->vertexInputs;
-               break;
-            }
-         }
-      }
-      state->vi_robustness = vi_rob;
    }
 
    if (lib & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
@@ -1930,6 +1904,27 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
       }
    }
 
+   if (lib & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) {
+      const VkPipelineRobustnessCreateInfoEXT *pipeline_robustness =
+         vk_find_struct_const(info->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+      const VkPipelineRobustnessCreateInfoEXT *vs_robustness = NULL;
+      for (uint32_t i = 0; i < info->stageCount; i++) {
+         if (info->pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) {
+            vs_robustness =
+               vk_find_struct_const(info->pStages[i].pNext,
+                                    PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+            break;
+         }
+      }
+      const VkPipelineRobustnessCreateInfoEXT *vi_robustness =
+         vs_robustness ? vs_robustness : pipeline_robustness;
+      if (vi_robustness &&
+          vi_robustness->vertexInputs !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT) {
+         state->vertex_input_robustness = vi_robustness->vertexInputs;
+      }
+   }
+
    return VK_SUCCESS;
 }
 
@@ -1950,11 +1945,9 @@ vk_graphics_pipeline_state_merge(struct vk_graphics_pipeline_state *dst,
    dst->pipeline_flags |= src->pipeline_flags;
    dst->feedback_loop_not_input_only |= src->feedback_loop_not_input_only;
    dst->rasterization_order_access |= src->rasterization_order_access;
-   if (dst->vi_robustness ==
-          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT &&
-       src->vi_robustness !=
-          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
-      dst->vi_robustness = src->vi_robustness;
+   if (dst->vertex_input_robustness ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
+      dst->vertex_input_robustness = src->vertex_input_robustness;
 
    /* Render pass state needs special care because a render pass state may be
     * incomplete (view mask only).  See vk_render_pass_state_init().
@@ -2051,7 +2044,7 @@ vk_graphics_pipeline_state_copy(const struct vk_device *device,
    state->feedback_loop_not_input_only =
       old_state->feedback_loop_not_input_only;
    state->rasterization_order_access = old_state->rasterization_order_access;
-   state->vi_robustness = old_state->vi_robustness;
+   state->vertex_input_robustness = old_state->vertex_input_robustness;
 
    vk_graphics_pipeline_state_validate(state);
    return VK_SUCCESS;
@@ -2176,7 +2169,7 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
    dyn->feedback_loops = 0;
 
    dyn->rasterization_order_access = p->rasterization_order_access;
-   dyn->vi_robustness = p->vi_robustness;
+   dyn->vertex_input_robustness = p->vertex_input_robustness;
 
    get_dynamic_state_groups(dyn->set, groups);
 
@@ -2447,16 +2440,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
     */
    dst->rasterization_order_access |= src->rasterization_order_access;
 
-   /* Vertex input robustness belongs to the vertex input interface pipeline
-    * state and may differ between pipelines that share the same vertex shader
-    * library and attribute layout.
-    */
-   if (src->vi_robustness !=
-          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT &&
-       dst->vi_robustness != src->vi_robustness) {
-      dst->vi_robustness = src->vi_robustness;
-      BITSET_SET(dst->dirty, MESA_VK_DYNAMIC_VI);
-      BITSET_SET(dst->changed_since_pipeline_bind, MESA_VK_DYNAMIC_VI);
+   if (dst->vertex_input_robustness != src->vertex_input_robustness) {
+      dst->vertex_input_robustness = src->vertex_input_robustness;
       dst->generation++;
    }
 
@@ -2494,6 +2479,65 @@ vk_common_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
    struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+
+   if (dyn->vi != NULL &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VI) &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VI_BINDING_STRIDES) &&
+       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) &&
+       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) &&
+       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES)) {
+      bool same = true;
+      uint32_t bindings_valid = 0;
+      for (uint32_t i = 0; i < vertexBindingDescriptionCount; i++) {
+         const VkVertexInputBindingDescription2EXT *desc =
+            &pVertexBindingDescriptions[i];
+
+         assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
+         assert(desc->stride <= MESA_VK_MAX_VERTEX_BINDING_STRIDE);
+         assert(desc->inputRate <= UINT8_MAX);
+
+         const uint32_t b = desc->binding;
+         bindings_valid |= BITFIELD_BIT(b);
+         if (!(dyn->vi->bindings_valid & BITFIELD_BIT(b)) ||
+             dyn->vi->bindings[b].stride != desc->stride ||
+             dyn->vi->bindings[b].input_rate != desc->inputRate ||
+             dyn->vi->bindings[b].divisor != desc->divisor ||
+             dyn->vi_binding_strides[b] != desc->stride) {
+            same = false;
+            break;
+         }
+      }
+
+      if (same && (bindings_valid != dyn->vi->bindings_valid ||
+                   bindings_valid != dyn->vi_bindings_valid))
+         same = false;
+
+      if (same) {
+         uint32_t attributes_valid = 0;
+         for (uint32_t i = 0; i < vertexAttributeDescriptionCount; i++) {
+            const VkVertexInputAttributeDescription2EXT *desc =
+               &pVertexAttributeDescriptions[i];
+
+            assert(desc->location < MESA_VK_MAX_VERTEX_ATTRIBUTES);
+            assert(desc->binding < MESA_VK_MAX_VERTEX_BINDINGS);
+            assert(bindings_valid & BITFIELD_BIT(desc->binding));
+
+            const uint32_t a = desc->location;
+            attributes_valid |= BITFIELD_BIT(a);
+            if (!(dyn->vi->attributes_valid & BITFIELD_BIT(a)) ||
+                dyn->vi->attributes[a].binding != desc->binding ||
+                dyn->vi->attributes[a].format != desc->format ||
+                dyn->vi->attributes[a].offset != desc->offset) {
+               same = false;
+               break;
+            }
+         }
+
+         if (same && attributes_valid == dyn->vi->attributes_valid)
+            return;
+      }
+   }
 
    uint32_t bindings_valid = 0;
    for (uint32_t i = 0; i < vertexBindingDescriptionCount; i++) {

@@ -33,6 +33,28 @@ TYPE(hk_bvh_header, 4);
 #define VOID_REF  uint64_t
 #endif
 
+
+/* Software-format copies (soft_copy.comp). Pass 0 copies the image and, for
+ * a serialization, fills the serialization header sizes; pass 1 copies the
+ * instance BLAS addresses between a TLAS image and a serialized blob; pass 2
+ * writes one 64-bit acceleration-structure property to dst. */
+#define HK_SOFT_COPY_CLONE       0
+#define HK_SOFT_COPY_SERIALIZE   1
+#define HK_SOFT_COPY_DESERIALIZE 2
+
+#define HK_SOFT_PROP_COMPACTED_SIZE     0
+#define HK_SOFT_PROP_SERIALIZATION_SIZE 1
+#define HK_SOFT_PROP_INSTANCE_COUNT     2
+#define HK_SOFT_PROP_VALUE              3
+
+struct hk_soft_copy_args {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t value;
+   uint32_t mode;
+   uint32_t pass;
+};
+
 #include "../../libagx/gen1_as_metadata.h"
 #ifdef VULKAN
 TYPE(libagx_gen1_as_metadata, 8);
@@ -150,6 +172,34 @@ struct hk_agx3_refit_state {
 
 #define HK_AGX3_REFIT_PROPAGATE_DISPATCH 24u /* bytes into hk_agx3_refit_state */
 #define HK_AGX3_REFIT_GROUP_SIZE 64u
+/* Single-workgroup fused inner-level + envelope pass (bvh/agx3_refit.comp). */
+#define HK_AGX3_REFIT_TOP_GROUP_SIZE 256u
+#define HK_AGX3_REFIT_TOP_KEEP_RETAINED 1u
+#define HK_AGX3_REFIT_TOP_NO_LEAVES 2u
+
+struct hk_agx3_refit_top_args {
+   /* Nonzero: refit state written by prepare; zero: read retained jobs from
+    * metadata directly (in-place update that skipped prepare). */
+   VOID_REF refit;
+   VOID_REF counters;
+   VOID_REF bounds;
+   VOID_REF output_bvh;
+   REF(uint32_t) status;
+   REF(uint32_t) envelope_status;
+   VOID_REF metadata;
+   REF(vk_ir_header) header;
+   uint64_t retained_offset;
+   uint32_t leaf_bound;
+   uint32_t node_bound;
+   uint32_t slot_bias;
+   uint32_t resource_id;
+   uint32_t geometry_type;
+   uint32_t build_flags;
+   /* Number of top levels (0 .. top_levels - 1) encoded by this pass. When
+    * equal to HK_AGX3_REFIT_LEVELS, also handles any deeper levels inline. */
+   uint32_t top_levels;
+   uint32_t flags;
+};
 
 #ifdef VULKAN
 TYPE(hk_agx3_refit_state, 8);
@@ -200,20 +250,112 @@ struct hk_agx3_refit_args {
 };
 
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
- * GEN1 uses hk_agx3_refit_args and the current retained-job protocol. */
+ * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
+ *
+ * An updatable M5 structure keeps two things from its build, after its
+ * image: the IR header and internal nodes (the topology), and then the
+ * build's plan: the plan state, the envelope job, the IR parent of every IR
+ * node and the node jobs. An update refits the IR from the topology and
+ * re-encodes the same jobs into the same slots, so it never plans.
+ *
+ * Phases (agx3_m5_legacy_refit.comp):
+ *  - SAVE_IR, at a build: copy the IR header and internal nodes into the
+ *    structure.
+ *  - PREPARE, at an update before its leaves: copy them back into scratch,
+ *    reset the bounds and the active leaf count, and clear the arrival
+ *    counters.
+ *  - SAVE_PLAN, at a build after planning: copy the plan into the
+ *    structure (the parents from the plan nodes).
+ *  - REFIT, at an update after its leaves: recompute the bounds of the IR
+ *    internal nodes bottom up, and restore the plan into encode scratch
+ *    with this update's IR and image addresses.
+ *  - COPY_PLAN, at an update into another structure: copy the plan.
+ */
+#define HK_M5_REFIT_SAVE_IR   0u
+#define HK_M5_REFIT_PREPARE   1u
+#define HK_M5_REFIT_SAVE_PLAN 2u
+#define HK_M5_REFIT_REFIT     3u
+#define HK_M5_REFIT_COPY_PLAN 4u
+
+/* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
+ * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
+ * node (~0 for the root and for leaves in no node), then node_bound
+ * hk_agx3_leaf_jobs (their IR and image addresses are stale). */
+#define HK_M5_PLAN_STATE    0u
+#define HK_M5_PLAN_ENVELOPE 32u
+#define HK_M5_PLAN_PARENTS  80u
+#define HK_M5_PLAN_JOBS(node_bound)                                            \
+   ((HK_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
+#define HK_M5_PLAN_BYTES(node_bound)                                           \
+   (HK_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+
 struct hk_m5_refit_args {
+   /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
    VOID_REF retained;
    VOID_REF metadata;
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
+   /* PREPARE and REFIT: an arrival counter per IR node, 16 bytes apart. */
    VOID_REF parents;
    uint32_t root_offset;
    uint32_t leaf_bound;
    uint32_t node_bound;
    uint32_t phase;
+   /* SAVE_PLAN: the plan nodes. */
    VOID_REF plan_nodes;
+   /* SAVE_PLAN: the plan to save; REFIT: where to restore it. */
    VOID_REF plan_jobs;
    VOID_REF plan_state;
+   VOID_REF plan_envelope;
+   /* The retained plan: SAVE_PLAN's destination, REFIT's and COPY_PLAN's
+    * source. */
+   VOID_REF plan;
+   /* COPY_PLAN: the destination structure's retained plan. */
+   VOID_REF plan_copy;
+   /* REFIT: the native image and its structure's ID. */
+   VOID_REF output_bvh;
+   uint32_t resource_id;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_refit_args, 8);
+#endif
+
+/* The updates of one build call run each refit phase in one dispatch
+ * (agx3_m5_legacy_refit.comp built with HK_M5_REFIT_BATCHED): workgroup g
+ * of the dispatch belongs to update u, groups[u] <= g < groups[u + 1], and
+ * runs that update's phase as workgroup g - groups[u] of its own dispatch.
+ * PREFIX, after REFIT, sums the restored jobs of all updates into bases[]
+ * (count + 1 entries) and the node encoding dispatch. */
+#define HK_M5_REFIT_PREFIX 5u
+
+struct hk_m5_refit_batch_args {
+   REF(hk_m5_refit_args) tasks;
+   REF(uint32_t) groups;
+   REF(uint32_t) bases;
+   REF(uint32_t) dispatch;
+   uint32_t count;
+   uint32_t phase;
+};
+
+/* One node encoding dispatch for the updates of a build call
+ * (agx3_m5_legacy_leaf.comp built with HK_M5_LEAF_BATCHED): workgroup w
+ * encodes job w - bases[u] of update u, bases[u] <= w < bases[u + 1]. */
+struct hk_m5_leaf_task {
+   VOID_REF jobs;
+   REF(uint32_t) status;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_leaf_task, 8);
+#endif
+
+struct hk_m5_leaf_batch_args {
+   REF(hk_m5_leaf_task) tasks;
+   REF(uint32_t) bases;
+   uint32_t count;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */
@@ -229,6 +371,20 @@ struct hk_agx3_refit_encode_args {
     * instead of generating IR leaves: triangle leaf jobs read their children
     * from these hk_agx3_refit_triangles at their child offsets' indices. */
    VOID_REF triangles;
+};
+
+/* Push constants of direct single-geometry in-place triangle refit encoding
+ * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips prepare and
+ * triangle placement by loading vertices directly from the application's
+ * buffers using the source structure's retained child offsets. */
+struct hk_agx3_refit_direct_args {
+   VOID_REF metadata;
+   VOID_REF bounds;
+   VOID_REF output_bvh;
+   REF(uint32_t) status;
+   vk_bvh_geometry_data geometry;
+   uint32_t slot_bias;
+   uint32_t leaf_bound;
 };
 
 /* A triangle as an update's leaf pass leaves it, at its leaf's slot: its
@@ -248,8 +404,9 @@ TYPE(hk_agx3_refit_triangle, 4);
 /* Push constants of an update's leaf pass, one dispatch per geometry with
  * a thread per primitive. */
 struct hk_agx3_refit_leaf_args {
-   /* The refit state, which finds the retained jobs. */
-   VOID_REF refit;
+   /* The source structure's live metadata, which finds its retained jobs so
+    * placement can run in parallel with the prepare phase. */
+   VOID_REF metadata;
    REF(hk_agx3_refit_triangle) triangles;
    vk_bvh_geometry_data geometry;
    uint32_t leaf_bound;
@@ -305,9 +462,15 @@ struct hk_agx3_leaf_args {
     * reference (see libagx/gen1_as.h). Zero when output_bvh is the base.
     * M5 uses this ABI word for its diagnostic bounding-box record stride. */
    uint32_t slot_bias;
-   /* When nonzero, the number of jobs written by planning (its first word),
-    * which the indirect dispatch rounds up to whole workgroups. */
+   /* When nonzero, the plan state written by planning (job_count at 0,
+    * next_slot at 12), which indirect or over-provisioned direct dispatches
+    * clamp against and TLAS instance encoding uses for tail offsets. */
    VOID_REF counts;
+   /* When nonzero alongside counts, TLAS instance encoding derives transform
+    * and pointer table offsets from counts->next_slot and leaf_bound directly
+    * instead of reading them back from the envelope header. */
+   uint32_t leaf_bound;
+   uint32_t padding;
 };
 
 /* Node jobs per encoding workgroup, eight lanes each. */
@@ -426,6 +589,12 @@ struct hk_agx3_plan_args {
 #define HK_AGX3_M5_AABB_RECORD_B 48u
 
 #define HK_AGX3_PLAN_ENCODE_DISPATCH 32u /* bytes after hk_agx3_plan_state */
+/* Single-workgroup fused planner limits (bvh/agx3_plan.comp).
+ * 768 nodes (9 KiB shared scratch) keeps small TLAS/BLAS builds (<= 384 leaves)
+ * on one workgroup without serializing larger multi-core builds like 1024-tri
+ * BLAS (node_bound=2047) onto a single core. */
+#define HK_AGX3_PLAN_FUSED_MAX_NODES 768u
+#define HK_AGX3_PLAN_FUSED_GROUP_SIZE 256u
 /* hk_agx3_plan_node.depth flags of an internal node whose two children are
  * triangles encoded as one record, and whether that record is opaque. */
 #define HK_AGX3_PLAN_PAIR 0x80000000u

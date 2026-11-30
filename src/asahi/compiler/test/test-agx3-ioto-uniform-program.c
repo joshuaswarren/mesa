@@ -30,6 +30,7 @@ static const enum agx_chip gpu1_targets[] = {
    AGX_CHIP_G17G,
    AGX_CHIP_G17S,
    AGX_CHIP_G17C,
+   AGX_CHIP_G17D,
 };
 
 struct fixture {
@@ -44,7 +45,8 @@ static bool
 is_gpu1(enum agx_chip chip)
 {
    return chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-          chip == AGX_CHIP_G17C;
+          chip == AGX_CHIP_G17C ||
+          chip == AGX_CHIP_G17D;
 }
 
 static struct agx3_ioto_uniform_program_workspace
@@ -111,7 +113,7 @@ test_exact_uniform_program(void)
    const enum agx_chip targets[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G15D,
       AGX_CHIP_G16G, AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G17P,
-      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i) {
       const enum agx_chip chip = targets[i];
@@ -454,7 +456,13 @@ test_cprog_publication_refusals(void)
    desc.fast_path_enabled = true;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
    desc.fast_path_enabled = false;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G16G, &desc, workspace(&f), 1200));
+   /* No CProg on AGX2. G15 carries one (agx_chip_supports_cprog()); whether
+    * it forms one is the device's firmware decision. */
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 1200));
+   CHECK(agx3_ioto_uniform_program_desc_body_bound(
+      AGX_CHIP_G15G, &desc, &size, &chunks));
+   CHECK(agx3_ioto_uniform_program_desc_body_bound(
+      AGX_CHIP_G16G, &desc, &size, &chunks));
    struct agx3_ioto_uniform_program_workspace small = workspace(&f);
    small.body_capacity = 1;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, small, 1200));
@@ -628,7 +636,7 @@ test_cprog_program_failures(void)
       .known = true, .uniform_halfs = {UINT64_C(1) << 20},
    };
    desc.preshader_inputs = &inputs;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, workspace(&f), 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 256));
    inputs.known = false;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
    inputs.known = true;

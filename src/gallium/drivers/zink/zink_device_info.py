@@ -196,7 +196,7 @@ EXTENSIONS = [
               alias="rb_image",
               features=True),
     Extension("VK_EXT_pipeline_robustness",
-              alias="prb",
+              alias="pipeline_robustness",
               features=True,
               properties=True,
               conditions=["$feats.pipelineRobustness"]),

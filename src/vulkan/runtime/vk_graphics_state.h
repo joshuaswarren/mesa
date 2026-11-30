@@ -875,9 +875,6 @@ struct vk_dynamic_graphics_state {
     */
    uint16_t vi_binding_strides[MESA_VK_MAX_VERTEX_BINDINGS];
 
-   /** Resolved vertex input robustness (from pipeline vertex input interface) */
-   VkPipelineRobustnessBufferBehaviorEXT vi_robustness;
-
    /** Input assembly state */
    struct vk_input_assembly_state ia;
 
@@ -979,6 +976,9 @@ struct vk_dynamic_graphics_state {
    /** Rasterization order attachment access flags (from pipeline state) */
    VkImageAspectFlags rasterization_order_access;
 
+   /** Per-pipeline vertex input robustness (from VERTEX_INPUT_INTERFACE) */
+   VkPipelineRobustnessBufferBehaviorEXT vertex_input_robustness;
+
    /** MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP */
    struct vk_input_attachment_location_state ial;
 
@@ -1054,10 +1054,11 @@ struct vk_graphics_pipeline_state {
     */
    VkImageAspectFlags rasterization_order_access;
 
-   /** Resolved VkPipelineRobustnessCreateInfoEXT::vertexInputs from the
-    * vertex input interface state, or DEVICE_DEFAULT_EXT when not present.
+   /** Per-pipeline vertex input robustness from the vertex input interface
+    * subset (VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT when
+    * not overridden by the vertex input interface).
     */
-   VkPipelineRobustnessBufferBehaviorEXT vi_robustness;
+   VkPipelineRobustnessBufferBehaviorEXT vertex_input_robustness;
 
    /** Vertex input state */
    const struct vk_vertex_input_state *vi;
