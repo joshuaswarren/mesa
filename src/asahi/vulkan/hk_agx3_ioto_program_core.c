@@ -556,9 +556,22 @@ bool
 hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
-   struct agx3_compute_dispatch_sink *sink)
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink)
 {
-   return agx3_g17p_native_indirect_compute_dispatch_append(program, dispatch,
+   if (!program || !dispatch || !dispatch->helper_program)
+      return false;
+
+   /* The geometry helper is a direct launch: it takes the device's launch
+    * layout like any other (the indirect main record has one form). */
+   struct agx3_compute_program main = *program;
+   struct agx3_compute_program helper = *dispatch->helper_program;
+   main.g15_hal200_launch = g15_hal200_launch;
+   helper.g15_hal200_launch = g15_hal200_launch;
+   const struct agx3_g17p_native_indirect_dispatch local = {
+      .helper_program = &helper,
+      .geometry_va = dispatch->geometry_va,
+   };
+   return agx3_g17p_native_indirect_compute_dispatch_append(&main, &local,
                                                              sink);
 }
 
@@ -621,20 +634,28 @@ hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
 bool
 hk_agx3_g17p_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
+   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
    struct agx3_compute_dispatch_sink *sink)
 {
-   return agx3_g17p_native_compute_dispatch_append(program, grid, sink);
+   if (!program)
+      return false;
+   struct agx3_compute_program launch = *program;
+   launch.g15_hal200_launch = g15_hal200_launch;
+   return agx3_g17p_native_compute_dispatch_append(&launch, grid, sink);
 }
 
 bool
 hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink)
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink)
 {
+   if (!program)
+      return false;
+   struct agx3_compute_program launch = *program;
+   launch.g15_hal200_launch = g15_hal200_launch;
    return agx3_g17p_native_compute_dispatch_append_with_barrier(
-      program, grid, barrier_flags, sink);
+      &launch, grid, barrier_flags, sink);
 }
 
 bool

@@ -350,7 +350,8 @@ remap_variant(nir_function *func, unsigned variant, const char *target)
 static bool
 target_supports_program(const char *target, const nir_function *func)
 {
-   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f"))
+   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
+       !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);
@@ -454,6 +455,7 @@ target_supports_program(const char *target, const nir_function *func)
            * the existing copy-query helpers; qualify their batch launch too. */
           !strcmp(func->name, "libagx_write_u32") ||
           !strcmp(func->name, "libagx_write_u32s") ||
+          !strcmp(func->name, "libagx_write_u32s_ordered") ||
           !strcmp(func->name, "libagx_reset_query") ||
           !strcmp(func->name, "libagx_copy_uchar") ||
           !strcmp(func->name, "libagx_copy_uint") ||

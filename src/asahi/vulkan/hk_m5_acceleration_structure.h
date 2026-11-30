@@ -39,6 +39,12 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
+VKAPI_ATTR VkResult VKAPI_CALL hk_m5_backend_CreateAccelerationStructure2KHR(
+   VkDevice device, const VkAccelerationStructureCreateInfo2KHR *info,
+   const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out);
+VkResult hk_m5_backend_register_as(VkDevice device,
+                                   const VkAllocationCallbacks *alloc,
+                                   VkAccelerationStructureKHR *out);
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR handle,
                                    const VkAllocationCallbacks *alloc);
