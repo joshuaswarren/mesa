@@ -596,14 +596,17 @@ poly_work_group_scan_inclusive_add(uint x, local uint *scratch)
    return (uint2)(prefix, reduction);
 }
 
-static inline void
+/* Return the full total when each workgroup's reduction fits in a uint.
+ * The per-element output keeps its existing 32-bit representation. */
+static inline uint64_t
 poly_prefix_sum(local uint *scratch, global uint *buffer, uint len, uint words,
                 uint word, uint wg_count)
 {
    uint tid = cl_local_id.x;
 
    /* Main loop: complete workgroups processing multiple values at once */
-   uint i, count = 0;
+   uint i;
+   uint64_t count = 0;
    uint len_remainder = len % wg_count;
    uint len_rounded_down = len - len_remainder;
 
@@ -621,11 +624,12 @@ poly_prefix_sum(local uint *scratch, global uint *buffer, uint len, uint words,
     */
    global uint *ptr = &buffer[(i * words) + word];
    uint value = (tid < len_remainder) ? *ptr : 0;
-   uint scan = poly_work_group_scan_inclusive_add(value, scratch)[0];
+   uint2 sums = poly_work_group_scan_inclusive_add(value, scratch);
 
    if (tid < len_remainder) {
-      *ptr = count + scan;
+      *ptr = (uint)count + sums[0];
    }
+   return count + sums[1];
 }
 
 static inline void
