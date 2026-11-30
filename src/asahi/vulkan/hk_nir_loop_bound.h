@@ -812,12 +812,13 @@ hk_nir_lb_emit_push_or_grid_expr(struct hk_nir_lb_builder *b, nir_scalar s,
       }
    }
    if (op == nir_op_imul || op == nir_op_amul) {
+      /* Clamping either negative factor to zero could undercount their product. */
       const int lhs = hk_nir_lb_emit_push_or_grid_expr(
          b, nir_scalar_chase_alu_src(s, 0), is_unsigned, is_limit,
-         require_nonneg, depth - 1);
+         true, depth - 1);
       const int rhs = hk_nir_lb_emit_push_or_grid_expr(
          b, nir_scalar_chase_alu_src(s, 1), is_unsigned, is_limit,
-         require_nonneg, depth - 1);
+         true, depth - 1);
       if (lhs < 0 || rhs < 0)
          return -1;
       return hk_nir_lb_mul(b, lhs, rhs);
@@ -1210,7 +1211,7 @@ hk_nir_lb_is_halving_update(nir_scalar update, const nir_def *iv_def)
 static inline bool
 hk_nir_lb_is_halving_break(struct hk_nir_lb_builder *b, nir_scalar cond,
                            bool break_on_true, nir_block *hdr, nir_block *pre,
-                           uint64_t *const_trips_out, int *dyn_trips_out)
+                           bool late_break, uint64_t *const_trips_out, int *dyn_trips_out)
 {
    *const_trips_out = 0;
    *dyn_trips_out = -1;
@@ -1256,6 +1257,8 @@ hk_nir_lb_is_halving_break(struct hk_nir_lb_builder *b, nir_scalar cond,
    bool bottom_tested = false;
    if (nir_def_instr(cand.def)->type == nir_instr_type_phi &&
        nir_def_instr(cand.def)->block == hdr) {
+      if (late_break)
+         return false;
       iv = nir_instr_as_phi(nir_def_instr(cand.def));
       unsigned src_count = 0;
       nir_foreach_phi_src(ps, iv) {
@@ -1356,6 +1359,7 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
     * block (top-tested or compact bottom-tested) or immediately before an empty
     * latch block (general bottom-tested loop with inner control flow). */
    nir_if *brk_if = NULL;
+   bool late_break = false;
    bool break_in_then = true;
    nir_cf_node *second_cf = nir_cf_node_next(first_cf);
    if (second_cf && second_cf->type == nir_cf_node_if &&
@@ -1369,6 +1373,7 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
           hk_nir_lb_is_simple_break_if(nir_cf_node_as_if(penult),
                                        &break_in_then)) {
          brk_if = nir_cf_node_as_if(penult);
+         late_break = true;
       }
    }
    if (!brk_if) {
@@ -1418,7 +1423,7 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
       uint64_t halving_trips = 0;
       int halving_dyn_op = -1;
       if (b->num_bindings == 0 &&
-          hk_nir_lb_is_halving_break(b, cond_s, bot, hdr, pre,
+          hk_nir_lb_is_halving_break(b, cond_s, bot, hdr, pre, late_break,
                                      &halving_trips, &halving_dyn_op)) {
          found_canonical = true;
          if (halving_dyn_op >= 0) {
@@ -1495,6 +1500,12 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
                     nir_def_instr(iv_def)->block != hdr) {
             continue;
          }
+
+         /* A late break on the old IV runs the body once more. The top-test
+          * bound cannot account for that final iteration.
+          */
+         if (late_break && !bottom_tested)
+            continue;
 
          nir_phi_instr *iv = nir_instr_as_phi(nir_def_instr(iv_def));
          const nir_src *init_src = NULL;
