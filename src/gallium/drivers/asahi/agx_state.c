@@ -2974,6 +2974,60 @@ agx_keep_inline_blend_nir(struct agx_compiled_shader *compiled,
    compiled->inline_blend_key = *key;
 }
 
+/* The M5 (AGX3C/HAL300) inline blend contract, as Borealis's
+ * (hk_uniform_colour(), hk_uniform_blend_part()): a fragment main with no
+ * resources, memory side effects, discards or depth/stencil/sample-mask
+ * exports. agx_compile_inline_blend_fs() additionally requires its colour
+ * exports to be uniform, so the blend's source terms move to the program's
+ * constant program and run once per draw instead of once per pixel. */
+static bool
+agx_m5_uniform_blend_main(const nir_shader *nir)
+{
+   const uint64_t non_colour = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                               BITFIELD64_BIT(FRAG_RESULT_STENCIL) |
+                               BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+
+   return nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+          !nir->info.writes_memory && !nir->info.fs.uses_discard &&
+          !nir->info.fs.uses_sample_shading &&
+          !nir->info.fs.uses_fbfetch_output &&
+          !nir->info.fs.early_fragment_tests &&
+          !(nir->info.outputs_written & non_colour) &&
+          !nir->info.num_textures && !nir->info.num_images &&
+          !nir->info.num_ssbos &&
+          BITSET_IS_EMPTY(nir->info.textures_used) &&
+          BITSET_IS_EMPTY(nir->info.images_used);
+}
+
+/* Whether every colour export of a fragment main is uniform across the draw
+ * (and there is at least one). */
+static bool
+agx_fs_exports_uniform(nir_shader *nir)
+{
+   bool exports = false;
+
+   nir_divergence_analysis(nir);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_exported_agx)
+               return false;
+            if (intr->intrinsic != nir_intrinsic_export_agx)
+               continue;
+            if (intr->src[0].ssa->divergent)
+               return false;
+            exports = true;
+         }
+      }
+   }
+
+   return exports;
+}
+
 /* As agx_compile_nir(); g18_native_mixed marks a fragment epilog of a G18
  * single-sample mixed-format tile (run 1139) for the backend's tile protocol. */
 static struct agx_compiled_shader *
@@ -3138,9 +3192,12 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
 
    /* A native AGX3 fragment main that a colour epilog follows may later be
     * compiled together with it (agx_compile_inline_blend_fs()), so keep it as
-    * the backend takes it. A main that runs per sample or reads the tile
-    * itself always keeps its split epilog. */
-   if (agx_chip_native_agx3(dev->chip) && agx_chip_native_preamble(dev->chip) &&
+    * the backend takes it. On M5 only an untextured main without side effects
+    * can qualify (agx_m5_uniform_blend_main()). A main that runs per sample or
+    * reads the tile itself always keeps its split epilog. */
+   if (((agx_chip_native_agx3(dev->chip) &&
+         agx_chip_native_preamble(dev->chip)) ||
+        (agx_chip_g17_m5(dev->chip) && agx_m5_uniform_blend_main(nir))) &&
        stage == MESA_SHADER_FRAGMENT &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !terminal && !secondary &&
        !internal_kernel && !nir->info.internal &&
@@ -5589,10 +5646,23 @@ agx_inline_blend_epilog_admitted(nir_shader *epilog)
  * Borealis requires of its inline-blend programs
  * (hk_g17p_mono_layout_mismatch()). */
 static bool
-agx_inline_blend_fs_launchable(const struct agx_compiled_shader *main,
+agx_inline_blend_fs_launchable(enum agx_chip chip,
+                               const struct agx_compiled_shader *main,
                                const struct agx_shader_part *part)
 {
    const struct agx_shader_info *a = &main->b.info, *m = &part->info;
+
+   /* An M5 program launches only with its constant program, untextured
+    * (agx_build_native_g17g_graphics_program()), and in the one pixel
+    * transaction its compile proved (m5_uniform_blend), as Borealis's
+    * (hk_uniform_blend_part()). */
+   if (agx_chip_g17_m5(chip) &&
+       (!agx_g17p_fs_cprog_qualified(m) || a->texture_state_count ||
+        a->sampler_state_count || a->uses_sampler_heap ||
+        !m->agx3_colour_link.entry_emitted ||
+        m->agx3_colour_link.colour_classes != 1 ||
+        m->agx3_colour_link.rt_query_write_acquired))
+      return false;
 
    /* agx_build_g17p_graphics_program() launches only a constant program the
     * native protocol accepts, and agx_g17p_collect_graphics_uniform_ranges()
@@ -5627,7 +5697,7 @@ agx_inline_blend_fs_launchable(const struct agx_compiled_shader *main,
           m->needs_quad_derivatives == a->needs_quad_derivatives &&
           m->depth_layout == a->depth_layout &&
           !memcmp(&m->varyings.fs, &a->varyings.fs, sizeof(m->varyings.fs)) &&
-          agx3_fragment_pixel_protocol_proven(part);
+          (agx_chip_g17_m5(chip) || agx3_fragment_pixel_protocol_proven(part));
 }
 
 /*
@@ -5663,9 +5733,14 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * one with memory side effects, whose order against the tile accesses the
     * split link fixes. Inline blending pays for its compile through the
     * constant program, so chips without a native one keep the split link.
+    * M5 forms one for this program only (Borealis's uniform blend,
+    * hk_g17p_inline_epilog_part()): single-sample, uniform colour.
     */
-   if (!agx_chip_native_agx3(dev->chip) ||
-       !agx_chip_native_preamble(dev->chip) || !main->inline_blend_nir ||
+   const bool m5 = agx_chip_g17_m5(dev->chip);
+   if (!((agx_chip_native_agx3(dev->chip) &&
+          agx_chip_native_preamble(dev->chip)) ||
+         (m5 && MAX2(ekey->nr_samples, 1) == 1)) ||
+       !main->inline_blend_nir ||
        main->failed || main->g17g_samples_unrolled ||
        (main->so && main->so->info.writes_memory) ||
        key->nr_samples_shaded || ekey->link.sample_shading ||
@@ -5684,7 +5759,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    blob_reader_init(&reader, main->inline_blend_nir,
                     main->inline_blend_nir_size);
    nir_shader *nir = nir_deserialize(mem, &agx_nir_options, &reader);
-   if (!nir || reader.overrun)
+   if (!nir || reader.overrun || (m5 && !agx_fs_exports_uniform(nir)))
       goto out;
 
    /* The epilog exactly as the split link builds and compiles it
@@ -5713,13 +5788,21 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    struct agx_shader_key bkey = main->inline_blend_key;
    bkey.no_stop = false;
    agx_epilog_tile_partitions(ekey, samples, &bkey);
+   if (m5) {
+      /* The M5 main compiles without a preamble: this program forms its own
+       * constant program, and its pixel transaction must be proven. */
+      bkey.no_preamble = false;
+      bkey.g17p_native_uniforms = true;
+      bkey.m5_uniform_blend = true;
+   }
 
    fs = CALLOC_STRUCT(agx_compiled_shader);
    if (!fs)
       goto out;
 
    if (!agx_compile_shader_nir(nir, &bkey, &fs->b) ||
-       !fs->b.info.binary_size || !agx_inline_blend_fs_launchable(main, &fs->b))
+       !fs->b.info.binary_size ||
+       !agx_inline_blend_fs_launchable(dev->chip, main, &fs->b))
       goto fail;
 
    fs->so = main->so;
@@ -9177,6 +9260,29 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
    return created != NULL;
 }
 
+/* Whether the uniform ranges a program loads cover every input half of its
+ * constant program. */
+static bool
+agx_cprog_inputs_covered(const struct agx3_cprog_inputs *inputs,
+                         const struct agx3_ioto_uniform_range *ranges,
+                         size_t count)
+{
+   for (unsigned half = 0; half < AGX3_CPROG_INPUT_HALVES; ++half) {
+      if (!(inputs->halves[half / 64] & BITFIELD64_BIT(half % 64)))
+         continue;
+
+      bool covered = false;
+      for (size_t i = 0; i < count && !covered; ++i) {
+         covered = half >= ranges[i].start_halfs &&
+                   half - ranges[i].start_halfs < ranges[i].size_halfs;
+      }
+      if (!covered)
+         return false;
+   }
+
+   return true;
+}
+
 static uint32_t
 agx_build_native_g17g_graphics_program(struct agx_batch *batch,
                                 struct agx_compiled_shader *cs,
@@ -9198,8 +9304,22 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
 
    if (!linked || !linked->bo || !linked->bo->va || !linked->size)
       AGX3_PROGRAM_REFUSE("unlinked shader");
-   if (cs->b.info.has_preamble || cs->b.info.preamble_scratch_size)
+
+   /* Only an inline-blend program carries a constant program here
+    * (agx_compile_inline_blend_fs()). As on G17P, it stays in that program's
+    * own upload, which the draw keeps resident (agx_update_fs()); linking
+    * relocated the main part only. */
+   const struct agx_shader_info *pi = &cs->b.info;
+   const bool fs_cprog = cs->stage == MESA_SHADER_FRAGMENT &&
+                         pi->has_preamble && agx_g17p_fs_cprog_qualified(pi);
+   if ((pi->has_preamble || pi->preamble_scratch_size) && !fs_cprog)
       AGX3_PROGRAM_REFUSE("preamble");
+   if (fs_cprog &&
+       (!cs->bo || !cs->bo->va || pi->preamble_offset > pi->binary_size ||
+        pi->preamble_size > pi->binary_size - pi->preamble_offset ||
+        (pi->agx3_preamble_tps_inputs &&
+         pi->preamble_scratch_size < pi->agx3_preamble_inputs.storage_bytes)))
+      AGX3_PROGRAM_REFUSE("fragment constant program");
 
    struct agx3_ioto_uniform_range
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -9349,6 +9469,25 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          .tile_size_px = batch->tilebuffer_layout.tile_size,
       },
    };
+   if (fs_cprog) {
+      /* An absolute branch keeps the program's template independent of
+       * where each draw's copy lands (agx_m5_graphics_program_cached()). */
+      desc.scratch_size =
+         MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size);
+      desc.constant_program = (struct agx_ioto_constant_program){
+         .code = (const uint8_t *)agx_bo_map(cs->bo) + pi->preamble_offset,
+         .code_size = pi->preamble_size,
+         .code_va = cs->bo->va->addr + pi->preamble_offset,
+         .absolute_branch = true,
+         .request_prelude = pi->agx3_preamble_uniform_inputs,
+      };
+      if (pi->agx3_preamble_tps_inputs) {
+         if (!agx_cprog_inputs_covered(&pi->agx3_preamble_inputs, ranges,
+                                       count))
+            AGX3_PROGRAM_REFUSE("constant program inputs outside the ranges");
+         desc.cprog_inputs = &pi->agx3_preamble_inputs;
+      }
+   }
 
    struct agx3_g17p_graphics_program program;
    const bool cached =
@@ -9362,6 +9501,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
          : agx3_g17p_graphics_program_bound(dev->chip, ranges, count, &capacity);
       if (!bounded)
          AGX3_PROGRAM_REFUSE("program size bound");
+      /* The bound excludes the constant program's imports and branch
+       * (agx3_g17g_graphics_program_generate()). */
+      if (desc.constant_program.code_size)
+         capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
    }
 
    struct agx_bo *program_bo = NULL;
