@@ -9558,22 +9558,28 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
    if (max_scratch_size > 0) {
       unsigned preamble_size = (cs->b.info.preamble_scratch_size > 0) ? 1 : 0;
-
+      /* Without scratch for this shader, drop the batch */
       switch (phys_stage) {
       case MESA_SHADER_FRAGMENT:
-         agx_scratch_alloc(&ctx->scratch_fs, max_scratch_size, max_subgroups);
+         if (!agx_scratch_alloc(&ctx->scratch_fs, max_scratch_size,
+                                max_subgroups))
+            batch->pool.failed = true;
          batch->fs_scratch = true;
          batch->fs_preamble_scratch =
             MAX2(batch->fs_preamble_scratch, preamble_size);
          break;
       case MESA_SHADER_VERTEX:
-         agx_scratch_alloc(&ctx->scratch_vs, max_scratch_size, max_subgroups);
+         if (!agx_scratch_alloc(&ctx->scratch_vs, max_scratch_size,
+                                max_subgroups))
+            batch->pool.failed = true;
          batch->vs_scratch = true;
          batch->vs_preamble_scratch =
             MAX2(batch->vs_preamble_scratch, preamble_size);
          break;
       default:
-         agx_scratch_alloc(&ctx->scratch_cs, max_scratch_size, max_subgroups);
+         if (!agx_scratch_alloc(&ctx->scratch_cs, max_scratch_size,
+                                max_subgroups))
+            batch->pool.failed = true;
          batch->cs_scratch = true;
          batch->cs_preamble_scratch =
             MAX2(batch->cs_preamble_scratch, preamble_size);

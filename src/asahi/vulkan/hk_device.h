@@ -699,13 +699,14 @@ hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)
    }
 }
 
-static inline void
+static inline bool
 hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
                         unsigned size)
 {
    simple_mtx_lock(&dev->scratch.lock);
-   agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
+   bool ok = agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
    simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
 }
 
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
