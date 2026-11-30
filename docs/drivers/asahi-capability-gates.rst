@@ -99,7 +99,7 @@ G15G with a GPU is a G15G on 27.2 firmware.
      - ``AGX_CAP_HAL200_COLOR_2D_COMPRESSION``, implied by the full HAL200
        lossless capability. The shared DRM modifier stays on the full
        capability.
-     - mesa#1352 (open)
+     - mesa#1352
 
 Measured on a MacBook Air M3 (J615) on 27.2, with no regressions on G16G
 (J713) or G17P rows. G15S and G15C (M3 Pro, M3 Max) are not measured yet and
