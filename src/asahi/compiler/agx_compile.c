@@ -13118,6 +13118,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * faults are active because set_speculate() has not run yet. */
    if (runtime_loop_opts && !checked_offsets) {
       bool merged = false;
+      /* Before set_speculate(): it relies on accesses the program performs. */
+      if (m5 && !g18_scans) {
+         /* (x + 256 * k) & 31 is x & 31: one term for every iteration. */
+         bool masks;
+         do {
+            masks = false;
+            NIR_PASS(masks, nir, agx_nir_fold_aligned_masks);
+            if (masks)
+               NIR_PASS(_, nir, nir_opt_cse);
+         } while (masks);
+         NIR_PASS(merged, nir, agx_nir_opt_shifted_index);
+      }
       NIR_PASS(merged, nir, agx_nir_merge_global_words);
       if (has_loops)
          NIR_PASS(merged, nir, agx_nir_hoist_readonly_loop_loads);
