@@ -10,6 +10,7 @@
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
 #include "hk_nir_match_pointwise_clamp.h"
+#include "hk_nir_opt_ordered_tile_reduction.h"
 #include "hk_shader_upload_core.h"
 #include "hk_buffer.h"
 #include "hk_frame_anatomy.h"
@@ -673,8 +674,20 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, agx_nir_lower_fma_rte,
             ((struct hk_physical_device *)vk_pdev)->dev.chip);
 
-   /* Optimize but allow copies because we haven't lowered them yet */
    const enum agx_chip pre_chip = ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   /* AGX3C encodes the pass's relative shuffles natively. The pass prepares
+    * its own full subgroups and reconverged shuffle regions.
+    */
+   if (agx_chip_isa_encoding(pre_chip) == AGX_ISA_ENCODING_AGX3C &&
+       vk_pdev->properties.subgroupSize == 32 &&
+       vk_pdev->properties.minSubgroupSize == 32 &&
+       vk_pdev->properties.maxSubgroupSize == 32 &&
+       (vk_pdev->properties.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+       (vk_pdev->properties.subgroupSupportedOperations &
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT))
+      NIR_PASS(_, nir, hk_nir_opt_ordered_tile_reduction);
+
+   /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
       if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
