@@ -413,8 +413,10 @@ ail_is_level_logically_compressed(const struct ail_layout *layout,
    unsigned height_sa =
       ail_effective_height_sa(layout->height_px, layout->sample_count_sa);
 
+   const struct ail_tile tile = ail_metadata_tile(layout);
    return layout->compressed &&
-          u_minify(MIN2(width_sa, height_sa), level) >= 16;
+          u_minify(width_sa, level) >= tile.width_el &&
+          u_minify(height_sa, level) >= tile.height_el;
 }
 
 static inline bool

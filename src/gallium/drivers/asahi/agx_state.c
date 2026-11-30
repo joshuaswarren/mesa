@@ -27,8 +27,8 @@
 #include "asahi/lib/agx_helpers.h"
 #include "asahi/lib/agx_m5_va.h"
 #include "asahi/lib/agx_ppp.h"
+#include "asahi/lib/agx_hal200_draw_state.h"
 #include "asahi/lib/agx_ppp_hal200_graphics_core.h"
-#include "asahi/lib/agx_ppp_hal200_raster_core.h"
 #include "asahi/lib/agx_ppp_hal300_graphics_core.h"
 #include "asahi/lib/agx_ppp_hal300_depth_bias_scissor_core.h"
 #include "asahi/lib/agx_ppp_hal300_depth_stencil_core.h"
@@ -663,6 +663,9 @@ fixup_border_zs(enum pipe_format orig, union pipe_color_union *c)
    }
 }
 
+static void agx_pack_native_sampler_entries(enum agx_chip chip,
+                                            struct agx_sampler_state *so);
+
 static void *
 agx_create_sampler_state(struct pipe_context *pctx,
                          const struct pipe_sampler_state *state)
@@ -732,6 +735,10 @@ agx_create_sampler_state(struct pipe_context *pctx,
       /* Neutralize the bindless-safe descriptor. XXX: This is a hack. */
       so->desc_without_custom_border.opaque[1] &= ~(1u << 23);
    }
+
+   const struct agx_device *dev = agx_device(pctx->screen);
+   if (agx_chip_native_agx3(dev->chip))
+      agx_pack_native_sampler_entries(dev->chip, so);
 
    return so;
 }
@@ -3522,7 +3529,9 @@ agx_compile_variant(struct agx_device *dev,
       if (agx_chip_g17_m5(dev->chip))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
                   nir_metadata_control_flow, NULL);
-      NIR_PASS(_, nir, poly_nir_lower_tcs, true);
+      /* Tessellation levels are compact scalar arrays; see tcs_out_addr() in
+       * poly_nir_lower_tess.c. */
+      NIR_PASS(_, nir, poly_nir_lower_tcs_with_options, true, true);
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs,
                &gs_info);
@@ -3841,7 +3850,7 @@ agx_compile_variant(struct agx_device *dev,
       if (agx_chip_g17_m5(dev->chip) && !g17g_samples_unrolled &&
           !nir->info.fs.uses_sample_shading &&
           !writes_sample_mask)
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5);
+         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, false);
       else if (g17g_samples_unrolled && key->nr_samples > 1 &&
                !nir->info.fs.early_fragment_tests &&
                !(nir->info.outputs_written & m5_zs) &&
@@ -7516,6 +7525,53 @@ agx_native_sampler_state(const struct pipe_sampler_state *state,
    };
 }
 
+/* Pack every native table entry of an API sampler. Each is a function of the
+ * sampler state and the chip alone, so it is packed when the state is created
+ * and copied into a table from then on. */
+static void
+agx_pack_native_sampler_entries(enum agx_chip chip,
+                                struct agx_sampler_state *so)
+{
+   const struct pipe_sampler_state *state = &so->base;
+   struct agx_gallium_native_sampler entry = agx_native_sampler_state(
+      state, so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                    : so->border_colour);
+
+   if (agx_gallium_pack_native_sampler(chip,
+                                       &so->native[AGX_NATIVE_SAMPLER_API],
+                                       &entry))
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_API);
+
+   /* A Gen4 sampler has no bias field to carry the API bias into the LOD
+    * query, so the query reads the ordinary entry. */
+   so->native[AGX_NATIVE_SAMPLER_QUERY_LOD] = so->native[AGX_NATIVE_SAMPLER_API];
+   if (agx_chip_sampler_has_lod_bias(chip)) {
+      agx_unpack(NULL, &so->native[AGX_NATIVE_SAMPLER_API], SAMPLER_HAL200,
+                 cfg);
+      cfg.lod_bias = CLAMP(state->lod_bias, -16.0, 16.0);
+      AGX_SAMPLER_HAL200_pack(so->native[AGX_NATIVE_SAMPLER_QUERY_LOD].opaque,
+                              &cfg);
+   }
+
+   if (!so->uses_custom_border)
+      return;
+
+   entry.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
+   if (agx_shadow_gather_custom_border(chip))
+      entry.compare_enable = false;
+   if (agx_gallium_pack_native_sampler(chip,
+                                       &so->native[AGX_NATIVE_SAMPLER_CLAMP],
+                                       &entry))
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP);
+
+   if (agx_shadow_gather_custom_border(chip)) {
+      entry.border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE;
+      if (agx_gallium_pack_native_sampler(
+             chip, &so->native[AGX_NATIVE_SAMPLER_PROBE], &entry))
+         so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE);
+   }
+}
+
 
 /* API sampler state in the native heap records. G17P is the HAL200 record
  * with its own compare enable. G17G's Gen5 record overlaps the compare
@@ -7579,18 +7635,19 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          uint8_t *out = (uint8_t *)T.cpu + sampler_length * (i + 1);
          if (sampler) {
             const struct pipe_sampler_state *state = &sampler->base;
-            const struct agx_gallium_native_sampler native =
-               agx_native_sampler_state(
-                  state, sampler->uses_custom_border
-                            ? AGX_BORDER_COLOUR_OPAQUE_WHITE
-                            : sampler->border_colour);
-            if (g18)
+            if (g18) {
                agx_pack_g17_api_sampler(dev->chip, out, state,
-                                        native.border_colour,
+                                        sampler->uses_custom_border
+                                           ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                           : sampler->border_colour,
                                         !ctx->support_lod_bias);
-            else if (!agx_gallium_pack_native_sampler(dev->chip, (void *)out,
-                                                      &native))
-               agx_native_descriptor_rejected(dev, "sampler");
+            } else {
+               memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API],
+                      sampler_length);
+               if (!(sampler->native_packed &
+                     BITFIELD_BIT(AGX_NATIVE_SAMPLER_API)))
+                  agx_native_descriptor_rejected(dev, "sampler");
+            }
 
             if (sampler->uses_custom_border) {
                uint16_t clamp_handle;
@@ -7603,28 +7660,26 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
                uint8_t *clamp = (uint8_t *)T.cpu +
                                 sampler_length * clamp_handle;
-               struct agx_gallium_native_sampler clamp_state =
-                  agx_native_sampler_state(
-                     state, AGX_BORDER_COLOUR_TRANSPARENT_BLACK);
                if (g18) {
                   agx_pack_g17_api_sampler(dev->chip, clamp, state,
                                            AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
                                            !ctx->support_lod_bias);
                   continue;
                }
-               if (agx_shadow_gather_custom_border(dev->chip))
-                  clamp_state.compare_enable = false;
-               if (!agx_gallium_pack_native_sampler(dev->chip, (void *)clamp,
-                                                    &clamp_state))
+               memcpy(clamp, &sampler->native[AGX_NATIVE_SAMPLER_CLAMP],
+                      sampler_length);
+               if (!(sampler->native_packed &
+                     BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP)))
                   agx_native_descriptor_rejected(dev,
                                                  "custom-border sampler");
 
                if (agx_shadow_gather_custom_border(dev->chip)) {
-                  clamp_state.border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE;
                   uint8_t *probe = (uint8_t *)T.cpu + sampler_length *
                      (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + i);
-                  if (!agx_gallium_pack_native_sampler(dev->chip, (void *)probe,
-                                                       &clamp_state))
+                  memcpy(probe, &sampler->native[AGX_NATIVE_SAMPLER_PROBE],
+                         sampler_length);
+                  if (!(sampler->native_packed &
+                        BITFIELD_BIT(AGX_NATIVE_SAMPLER_PROBE)))
                      agx_native_descriptor_rejected(dev,
                                                     "custom-border probe sampler");
                }
@@ -7660,8 +7715,15 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
                (const uint8_t *)T.cpu + sampler_length * (i + 1);
             uint8_t *query = (uint8_t *)T.cpu + sampler_length *
                (AGX_GALLIUM_G17P_QUERY_LOD_BASE + i);
-            /* A Gen4 sampler has no bias field to carry the API bias into
-             * the LOD query, so the query reads the ordinary entry. */
+            if (sampler && native) {
+               memcpy(query, &sampler->native[AGX_NATIVE_SAMPLER_QUERY_LOD],
+                      sampler_length);
+               continue;
+            }
+            /* G18G, whose samplers are not packed ahead, and an unbound slot,
+             * which takes the null entry with no bias. A Gen4 sampler has no
+             * bias field to carry the API bias into the LOD query, so the
+             * query reads the ordinary entry. */
             if (!agx_chip_sampler_has_lod_bias(dev->chip)) {
                memcpy(query, ordinary, sampler_length);
                continue;
@@ -7770,16 +7832,14 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
    batch->samplers[stage] = T.gpu;
 }
 
+static void agx_upload_stage_table(struct agx_batch *batch,
+                                   const struct agx_compiled_shader *cs);
+
 static void
-agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
+agx_upload_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
 {
    struct agx_context *ctx = batch->ctx;
-   if (!cs)
-      return;
-
    mesa_shader_stage stage = cs->stage;
-   if (!ctx->stage[stage].dirty)
-      return;
 
    if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_CONST)
       agx_set_cbuf_uniforms(batch, stage);
@@ -7796,6 +7856,16 @@ agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
    if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER)
       agx_upload_samplers(batch, cs, stage);
 
+   agx_upload_stage_table(batch, cs);
+}
+
+/* Upload the stage table of cs's stage, the part of it cs reads. */
+static void
+agx_upload_stage_table(struct agx_batch *batch,
+                       const struct agx_compiled_shader *cs)
+{
+   struct agx_context *ctx = batch->ctx;
+   const mesa_shader_stage stage = cs->stage;
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
    const size_t full_size =
       agx_stage_uniforms_size(agx_device(ctx->base.screen)->chip);
@@ -7815,6 +7885,15 @@ agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
 
    batch->uniforms.tables[AGX_SYSVAL_STAGE(stage)] =
       size ? agx_pool_upload_aligned(&batch->pool, unif, size, 16) : 0;
+}
+
+/* Most draws have no stage with a dirty descriptor. Ask here: the uploads of
+ * agx_upload_descriptors() make it set up a large frame before it can look. */
+static inline void
+agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
+{
+   if (cs && batch->ctx->stage[cs->stage].dirty)
+      agx_upload_descriptors(batch, cs);
 }
 
 static bool
@@ -8110,6 +8189,10 @@ agx_graphics_tps_frame(const struct agx_device *dev,
    return dev->chip == AGX_CHIP_G18G ? ALIGN_POT(frame, 16) : frame;
 }
 
+/* A uniform range that agx_g17p_collect_graphics_uniform_ranges() did not
+ * read from a system value table. */
+#define AGX_G17P_RANGE_NO_TABLE 0xff
+
 struct agx_g17p_uniform_range_locs {
    int draw_id_range;
    uint16_t draw_id_offset;
@@ -8123,7 +8206,8 @@ agx_g17p_collect_graphics_uniform_ranges(
    struct agx_batch *batch, struct agx_compiled_shader *cs,
    struct agx_linked_shader *linked,
    struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES],
-   size_t *count_out, struct agx_g17p_uniform_range_locs *locs)
+   size_t *count_out, struct agx_g17p_uniform_range_locs *locs,
+   uint8_t *range_table)
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -8162,6 +8246,8 @@ agx_g17p_collect_graphics_uniform_ranges(
          &batch->pool, pointers, sizeof(pointers), 8);
       if (!pointer_va)
          return false;
+      if (range_table)
+         range_table[count] = AGX_G17P_RANGE_NO_TABLE;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = 0,
          .size_halfs = 8,
@@ -8243,6 +8329,8 @@ agx_g17p_collect_graphics_uniform_ranges(
          }
       }
 
+      if (range_table)
+         range_table[count] = push->table;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = start,
          .size_halfs = length,
@@ -8258,6 +8346,8 @@ agx_g17p_collect_graphics_uniform_ranges(
           rodata->offset > cs->bo->size ||
           size_B > cs->bo->size - rodata->offset)
          return false;
+      if (range_table)
+         range_table[count] = AGX_G17P_RANGE_NO_TABLE;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = rodata->base_uniform,
          .size_halfs = rodata->size_16,
@@ -8268,6 +8358,8 @@ agx_g17p_collect_graphics_uniform_ranges(
    if (stage == MESA_SHADER_FRAGMENT && linked->g17p_emrt_heap_base) {
       if (!batch->g17p_emrt_heap || count == AGX3_G17P_GRAPHICS_MAX_RANGES)
          return false;
+      if (range_table)
+         range_table[count] = AGX_G17P_RANGE_NO_TABLE;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = linked->g17p_emrt_heap_base,
          .size_halfs = 4,
@@ -8277,6 +8369,52 @@ agx_g17p_collect_graphics_uniform_ranges(
 
    *count_out = count;
    return true;
+}
+
+/* Record the uniform ranges of a vertex program made from a patch plan, so
+ * agx_draw_vbo_repeat() can patch the same plan again. A range read from a
+ * system value table is kept relative to that table: the replay reads the
+ * table addresses current at that draw, as agx_build_g17p_graphics_program()
+ * itself would. */
+static void
+agx_draw_repeat_record_program(struct agx_batch *batch,
+                               const struct agx_compiled_shader *cs,
+                               const struct agx_linked_shader *linked,
+                               const struct agx_g17p_graphics_template *plan,
+                               const struct agx3_ioto_uniform_range *ranges,
+                               const uint8_t *range_table, size_t count)
+{
+   __typeof__(batch->repeat) *r = &batch->repeat;
+   uint32_t table_mask = 0;
+
+   for (unsigned i = 0; i < count; ++i) {
+      const unsigned table = range_table[i];
+      if (table == AGX_G17P_RANGE_NO_TABLE)
+         continue;
+
+      /* Draw parameters come and go with the draw; replay only ranges of
+       * tables a replayed draw leaves in place or uploads itself. */
+      if (table != AGX_SYSVAL_TABLE_ROOT &&
+          table != AGX_SYSVAL_STAGE(MESA_SHADER_VERTEX))
+         return;
+
+      const uint64_t offset = ranges[i].address - batch->uniforms.tables[table];
+      if ((offset & 3) || offset > UINT32_MAX)
+         return;
+
+      table_mask |= BITFIELD_BIT(i);
+      r->range_table[i] = table;
+      r->range_offset[i] = (uint32_t)offset;
+   }
+
+   memcpy(r->ranges, ranges, count * sizeof(ranges[0]));
+   r->range_count = count;
+   r->table_mask = table_mask;
+   r->plan = plan;
+   r->templates_generated = linked->g17p_graphics_templates_generated;
+   r->vs = cs;
+   r->linked_vs = linked;
+   r->program_ok = true;
 }
 
 static uint32_t
@@ -8320,11 +8458,17 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
       return agx_usc_addr(dev, batch->g17p_fragment_program);
    }
 
+   const bool vertex = cs->stage == MESA_SHADER_VERTEX;
+   if (vertex)
+      batch->repeat.program_ok = false;
+
    struct agx3_ioto_uniform_range
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t range_table[AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
    if (!agx_g17p_collect_graphics_uniform_ranges(batch, cs, linked, ranges,
-                                                 &count, NULL))
+                                                 &count, NULL,
+                                                 vertex ? range_table : NULL))
       return 0;
 
    if (!agx_va_in_usc_window(dev, linked->bo->va->addr + linked->entry_offset))
@@ -8379,6 +8523,9 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                                    &program_length))
             return 0;
          relocated = true;
+         if (vertex)
+            agx_draw_repeat_record_program(batch, cs, linked, plan, ranges,
+                                           range_table, count);
       }
    }
 
@@ -13981,16 +14128,19 @@ agx_g17p_stencil_word(const struct pipe_stencil_state *stencil)
       stencil->writemask);
 }
 
-static uint8_t *
-agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
-                         struct agx_compiled_shader *vs,
-                         uint32_t *draw_state_offset)
+/* The state block of the batch's next draw in the terms of
+ * agx_hal200_draw_state_pack(), except the fragment program address and the
+ * occlusion query, which the caller adds once the program is built. */
+static void
+agx_g17p_draw_state(struct agx_batch *batch,
+                    const struct agx_compiled_shader *vs,
+                    struct agx_hal200_draw_state *state)
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
-   struct agx_rasterizer *rast = ctx->rast;
-   if (!agx_chip_native_agx3(dev->chip) || !draw_state_offset)
-      return NULL;
+   const struct agx_rasterizer *rast = ctx->rast;
+   const struct pipe_depth_stencil_alpha_state *zs = &ctx->zs->base;
+   const struct agx_linked_shader *fs = ctx->linked.fs;
 
    /* Gallium does not track the highest initialized viewport. When a shader
     * can select a nonzero viewport, preserve the established AGX path and
@@ -14001,292 +14151,183 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
    static_assert(AGX_MAX_VIEWPORTS ==
                  AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS);
 
+   /* Every field up to the viewports is assigned or zero; only the first
+    * viewport_count viewports are written and read. */
+   memset(state, 0, offsetof(struct agx_hal200_draw_state, viewports));
+
    const bool is_points = batch->reduced_prim == MESA_PRIM_POINTS;
    const bool is_lines = batch->reduced_prim == MESA_PRIM_LINES;
-   const enum agx_object_type object_type =
-      is_points  ? agx_point_object_type(rast)
-      : is_lines ? AGX_OBJECT_TYPE_LINE
-                 : AGX_OBJECT_TYPE_TRIANGLE;
+   state->object_type = is_points  ? agx_point_object_type(ctx->rast)
+                        : is_lines ? AGX_OBJECT_TYPE_LINE
+                                   : AGX_OBJECT_TYPE_TRIANGLE;
 
-   const bool depth_bias_enable =
-      rast->depth_bias && object_type == AGX_OBJECT_TYPE_TRIANGLE;
-   unsigned minx[AGX_MAX_VIEWPORTS], miny[AGX_MAX_VIEWPORTS];
-   unsigned maxx[AGX_MAX_VIEWPORTS], maxy[AGX_MAX_VIEWPORTS];
-   struct agx_ppp_hal200_raster_state raster_states[AGX_MAX_VIEWPORTS];
-   for (unsigned i = 0; i < viewport_count; ++i) {
-      agx_get_scissor_extents(
-         &ctx->viewport[i], rast->base.scissor ? &ctx->scissor[i] : NULL,
-         &batch->key, &minx[i], &miny[i], &maxx[i], &maxy[i]);
-      float minz, maxz;
-      util_viewport_zmin_zmax(&ctx->viewport[i], rast->base.clip_halfz, &minz,
-                              &maxz);
-      const struct agx_ppp_hal200_raster_fields raster_fields = {
-         .scissor_enable = true,
-         .depth_bias_enable = depth_bias_enable,
-         .max_x = MIN2(maxx[i], UINT16_MAX),
-         .min_x = MIN2(minx[i], UINT16_MAX),
-         .max_y = MIN2(maxy[i], UINT16_MAX),
-         .min_y = MIN2(miny[i], UINT16_MAX),
-         .min_z_raw = fui(minz),
-         .max_z_raw = fui(maxz),
-         .depth_bias_raw =
-            fui(depth_bias_enable ? rast->base.offset_units * 2.0f : 0.0f),
-         .slope_scale_raw =
-            fui(depth_bias_enable ? rast->base.offset_scale : 0.0f),
-         .clamp_raw = fui(depth_bias_enable ? rast->base.offset_clamp : 0.0f),
-      };
-      if (!agx_ppp_hal200_raster_state_build(
-             dev->chip, &raster_fields, &raster_states[i]))
-         return NULL;
-   }
-
-   uint8_t *scissors = util_dynarray_grow_bytes(
-      &batch->scissor, viewport_count, sizeof(raster_states[0].scissor));
-   uint8_t *depth_bias_records = util_dynarray_grow_bytes(
-      &batch->depth_bias, viewport_count,
-      sizeof(raster_states[0].depth_bias));
-   for (unsigned i = 0; i < viewport_count; ++i) {
-      memcpy(scissors + i * sizeof(raster_states[i].scissor),
-             raster_states[i].scissor, sizeof(raster_states[i].scissor));
-      memcpy(depth_bias_records + i * sizeof(raster_states[i].depth_bias),
-             raster_states[i].depth_bias,
-             sizeof(raster_states[i].depth_bias));
-   }
-   const struct agx_ppp_hal200_raster_state *raster_state = &raster_states[0];
-
-   struct agx_ppp_viewport_payload_fields viewport_fields = {
-      .viewport_count = viewport_count,
-   };
-   for (unsigned i = 0; i < viewport_count; ++i) {
-      uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
-      agx_pack(region_clip, REGION_CLIP, cfg) {
-         cfg.enable = true;
-         cfg.min_x = minx[i] / 32;
-         cfg.min_y = miny[i] / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(maxy[i], 1), 32);
-      }
-      memcpy(&viewport_fields.region_clip_raw[i], region_clip,
-             sizeof(region_clip));
-      const struct pipe_viewport_state *vp = &ctx->viewport[i];
-      viewport_fields.viewports[i] =
-         (struct agx_ppp_viewport_transform_raw){
-            .translate_x = fui(vp->translate[0]),
-            .scale_x = fui(vp->scale[0]),
-            .translate_y = fui(vp->translate[1]),
-            .scale_y = fui(vp->scale[1]),
-            .translate_z = fui(rast->base.clip_halfz
-                                  ? vp->translate[2]
-                                  : vp->translate[2] - vp->scale[2]),
-            .scale_z = fui(rast->base.clip_halfz ? vp->scale[2]
-                                                 : vp->scale[2] * 2.0f),
-         };
-   }
-   struct agx_ppp_viewport_payload_core viewport;
-   if (!agx_ppp_viewport_payload_core_pack(dev->chip, &viewport_fields,
-                                            &viewport))
-      return NULL;
-
-   uint64_t fragment_program = 0;
-   agx_build_pipeline(batch, agx_fs_launch_shader(ctx), ctx->linked.fs,
-                      MESA_SHADER_FRAGMENT, 0, 0, &fragment_program, NULL);
-   if (agx_drop_for_null_g17p_program(ctx, ctx->fs, fragment_program,
-                                      "fragment", NULL))
-      return NULL;
-
-   const struct agx_ppp_hal200_fragment_fields fs_fields = {
-      .resource_counts = ctx->linked.fs->cf.nr_bindings << 16,
-      .varying_table = batch->varyings,
-      .stage_program = fragment_program,
-   };
-   struct agx_ppp_hal200_graphics_core fs_record;
-   if (!agx_ppp_hal200_fragment_core_pack(dev->chip, &fs_fields, &fs_record))
-      return NULL;
-
-   uint32_t output_size;
-   if (!agx_ppp_hal200_output_size_pack(vs->uvs.size, 0, &output_size))
-      return NULL;
-   uint32_t viewport_count_word;
-   if (!agx_ppp_hal200_viewport_count_pack(dev->chip, viewport_count,
-                                            &viewport_count_word))
-      return NULL;
-
-   const bool stencil_test = ctx->zs->base.stencil[0].enabled;
-   enum agx_visibility_mode visibility = AGX_VISIBILITY_MODE_NONE;
-   uint16_t query_index = 0;
-   if (ctx->active_queries && ctx->occlusion_query) {
-      visibility = ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER
-                      ? AGX_VISIBILITY_MODE_COUNTING
-                      : AGX_VISIBILITY_MODE_BOOLEAN;
-      query_index = agx_get_oq_index(batch, ctx->occlusion_query);
-   }
-   const uint32_t linked_fragment_control =
-      ctx->linked.fs->fragment_control.opaque[0];
-   const uint32_t pass_type = linked_fragment_control >> 29;
-   if (pass_type != AGX_PASS_TYPE_OPAQUE &&
-       pass_type != AGX_PASS_TYPE_TRANSLUCENT &&
-       pass_type != AGX_PASS_TYPE_PUNCH_THROUGH &&
-       pass_type != AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)
-      return NULL;
-
-   uint32_t fragment_control = raster_state->fragment_control |
-                               (stencil_test ? UINT32_C(0x000c0000) : 0);
-   uint32_t secondary_control = UINT32_C(0x00000200);
-   const struct agx_ppp_hal200_fragment_control_fields control_fields = {
-      .linked_control = linked_fragment_control,
-      .shader_tri_merge_disable =
-         ctx->fs->b.info.needs_quad_derivatives ||
-         (batch->tilebuffer_layout.nr_samples > 1 &&
-          ctx->fs->epilog_key.write_z) ||
-         /* The linker's own merge-disable bit. */
-         (!agx_chip_tri_merge_across_side_effects(dev->chip) &&
-          (linked_fragment_control & (UINT32_C(1) << 26))),
-      .coverage_tri_merge_disable =
-         pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-         pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH,
-      .primitive_tri_merge_disable =
-         object_type != AGX_OBJECT_TYPE_TRIANGLE ||
-         rast->polygon_mode != AGX_POLYGON_MODE_FILL,
-   };
-   if (!agx_ppp_hal200_fragment_controls_pack(
-          dev->chip, &control_fields, fragment_control, secondary_control,
-          &fragment_control, &secondary_control))
-      return NULL;
-
-   uint32_t occlusion_query;
-   if (!agx_ppp_hal200_occlusion_pack(dev->chip, visibility, query_index,
-                                      fragment_control, &fragment_control,
-                                      &occlusion_query))
-      return NULL;
-
-   struct agx_fragment_face_packed front_face, back_face;
-   agx_pack(&front_face, FRAGMENT_FACE, cfg) {
-      cfg.stencil_reference = ctx->stencil_ref.ref_value[0];
-      cfg.line_width = rast->line_width;
-      cfg.polygon_mode = rast->polygon_mode;
-   }
-   agx_pack(&back_face, FRAGMENT_FACE, cfg) {
-      cfg.stencil_reference =
-         ctx->stencil_ref.ref_value[ctx->zs->base.stencil[1].enabled ? 1 : 0];
-      cfg.line_width = rast->line_width;
-      cfg.polygon_mode = rast->polygon_mode;
-   }
-   const bool depth_test =
-      batch->key.zsbuf.texture && ctx->zs->base.depth_enabled;
-   if (!agx_ppp_hal200_depth_face_pack(
-          dev->chip, depth_test, ctx->zs->base.depth_writemask,
-          ctx->zs->base.depth_func, front_face.opaque[0],
-          &front_face.opaque[0]) ||
-       !agx_ppp_hal200_depth_face_pack(
-          dev->chip, depth_test, ctx->zs->base.depth_writemask,
-          ctx->zs->base.depth_func, back_face.opaque[0],
-          &back_face.opaque[0]))
-      return NULL;
-
-   struct agx_fragment_face_2_packed face_2;
-   agx_pack_fragment_face_2(&face_2, object_type, &ctx->fs->b.info);
+   /* Unlike Borealis, the linker's tag write disable never reaches the
+    * SECONDARY control here, and a punch-through pass is never promoted. */
+   const uint32_t linked_control = fs->fragment_control.opaque[0];
+   const uint32_t pass_type = linked_control >> 29;
+   state->fragment_control = linked_control & ~(UINT32_C(1) << 21);
+   state->varying_table = batch->varyings;
+   state->nr_bindings = fs->cf.nr_bindings;
+   state->fragment_reads_z = fs->cf.reads_z;
    /* G17P's native depth contract must preserve late shader side effects.
     * An unchanged depth output alone does not permit early rejection when
-    * image or SSBO stores precede the fragment tests. Match Honeykrisp's
-    * native face packing rather than inheriting the AGX2 depth-only word. */
-   if (!agx_ppp_hal200_fragment_face_depth_pack(
-          dev->chip, agx_translate_depth_layout(ctx->fs->b.info.depth_layout),
-          ctx->fs->b.info.early_fragment_tests,
-          ctx->fs->so && ctx->fs->so->info.writes_memory,
-          face_2.opaque[0], &face_2.opaque[0]))
-      return NULL;
+    * image or SSBO stores precede the fragment tests. */
+   state->conservative_depth =
+      agx_translate_depth_layout(ctx->fs->b.info.depth_layout);
+   state->early_fragment_tests = ctx->fs->b.info.early_fragment_tests;
+   state->fragment_writes_memory =
+      ctx->fs->so && ctx->fs->so->info.writes_memory;
+   state->shader_tri_merge_disable =
+      ctx->fs->b.info.needs_quad_derivatives ||
+      (batch->tilebuffer_layout.nr_samples > 1 &&
+       ctx->fs->epilog_key.write_z) ||
+      /* The linker's own merge-disable bit. */
+      (!agx_chip_tri_merge_across_side_effects(dev->chip) &&
+       (linked_control & (UINT32_C(1) << 26)));
+   state->coverage_tri_merge_disable =
+      pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
 
    /* The output select carries the vertex program's clip-distance planes,
     * point size and viewport/layer selectors alongside the fragment bits;
     * Apple's clip3 pipeline keeps the first three plane bits in this word.
     * The G17P layout matches AGX2's OUTPUT_SELECT, so the compiler's packed
-    * selects merge as they do on other chips.
-    */
-   uint32_t output_select;
-   if (!agx_ppp_hal200_output_select_pack(
-          dev->chip, vs->uvs.osel.opaque[0], ctx->linked.fs->cf.nr_bindings,
-          ctx->linked.fs->cf.reads_z, &output_select))
+    * selects merge as they do on other chips. */
+   state->vertex_output_select = vs->uvs.osel.opaque[0];
+   state->vertex_output_size = vs->uvs.size;
+   state->generate_primitive_id = batch->generate_primitive_id;
+   state->varying_counts_32 = batch->linked_varyings.counts_32.opaque[0];
+   state->varying_counts_16 = batch->linked_varyings.counts_16.opaque[0];
+
+   state->depth_test = batch->key.zsbuf.texture && zs->depth_enabled;
+   state->depth_write = zs->depth_writemask;
+   state->depth_compare = zs->depth_func;
+   state->stencil_test = zs->stencil[0].enabled;
+   const unsigned back = zs->stencil[1].enabled ? 1 : 0;
+   const struct pipe_stencil_state *api_faces[2] = {
+      &zs->stencil[0], &zs->stencil[back],
+   };
+   struct agx_hal200_stencil_face *faces[2] = {
+      &state->stencil_front, &state->stencil_back,
+   };
+   for (unsigned i = 0; i < 2; ++i) {
+      *faces[i] = (struct agx_hal200_stencil_face){
+         .enabled = api_faces[i]->enabled,
+         .compare = api_faces[i]->func,
+         .fail = agx_stencil_ops[api_faces[i]->fail_op],
+         .depth_fail = agx_stencil_ops[api_faces[i]->zfail_op],
+         .pass = agx_stencil_ops[api_faces[i]->zpass_op],
+         .compare_mask = api_faces[i]->valuemask,
+         .write_mask = api_faces[i]->writemask,
+         .reference = ctx->stencil_ref.ref_value[i ? back : 0],
+      };
+   }
+
+   state->line_width = rast->line_width;
+   state->polygon_mode = rast->polygon_mode;
+   state->cull_mode = rast->base.cull_face;
+   state->front_face_ccw = agx_front_face_ccw(ctx);
+   state->provoking = rast->base.flatshade_first ? 0 : 2;
+   state->depth_clip = rast->base.depth_clip_near;
+   state->rasterizer_discard = rast->base.rasterizer_discard;
+   /* As on AGX2, always scissor: the record emitted with the viewport holds
+    * the viewport clipped by the scissor, and the hardware does not clip to
+    * the viewport otherwise. */
+   state->scissor_enable = true;
+   state->depth_bias_enable =
+      rast->depth_bias && state->object_type == AGX_OBJECT_TYPE_TRIANGLE;
+   if (state->depth_bias_enable) {
+      state->depth_bias_raw = fui(rast->base.offset_units * 2.0f);
+      state->slope_scale_raw = fui(rast->base.offset_scale);
+      state->depth_bias_clamp_raw = fui(rast->base.offset_clamp);
+   }
+
+   state->viewport_count = viewport_count;
+   for (unsigned i = 0; i < viewport_count; ++i) {
+      const struct pipe_viewport_state *vp = &ctx->viewport[i];
+      const bool halfz = rast->base.clip_halfz;
+      unsigned minx, miny, maxx, maxy;
+      float minz, maxz;
+      agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[i] : NULL,
+                              &batch->key, &minx, &miny, &maxx, &maxy);
+      util_viewport_zmin_zmax(vp, halfz, &minz, &maxz);
+
+      state->viewports[i] = (struct agx_hal200_viewport){
+         .min_x = minx,
+         .min_y = miny,
+         .max_x = maxx,
+         .max_y = maxy,
+         .min_z_raw = fui(minz),
+         .max_z_raw = fui(maxz),
+         .transform = {
+            .translate_x = fui(vp->translate[0]),
+            .scale_x = fui(vp->scale[0]),
+            .translate_y = fui(vp->translate[1]),
+            .scale_y = fui(vp->scale[1]),
+            .translate_z = fui(halfz ? vp->translate[2]
+                                     : vp->translate[2] - vp->scale[2]),
+            .scale_z = fui(halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
+         },
+      };
+   }
+}
+
+static uint8_t *
+agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
+                         struct agx_compiled_shader *vs,
+                         uint32_t *draw_state_offset)
+{
+   struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   if (!agx_chip_native_agx3(dev->chip) || !draw_state_offset)
       return NULL;
 
-   const struct agx_ppp_hal200_graphics_fields output_fields = {
-      .words = {output_select, 0, viewport_count_word, output_size,
-                AGX_PPP_HAL200_PRIMARY_FACE_HEADER, fragment_control},
-   };
-   const struct agx_ppp_hal200_graphics_fields primary_fields = {
-      .words = {fragment_control, front_face.opaque[0],
-                agx_g17p_stencil_word(&ctx->zs->base.stencil[0]),
-                back_face.opaque[0],
-                agx_g17p_stencil_word(ctx->zs->base.stencil[1].enabled
-                                        ? &ctx->zs->base.stencil[1]
-                                        : &ctx->zs->base.stencil[0]),
-                occlusion_query},
-   };
-   const struct agx_ppp_hal200_graphics_fields secondary_fields = {
-      .words = {secondary_control, face_2.opaque[0], face_2.opaque[0],
-                UINT32_C(0x0001ffff)},
-   };
+   struct agx_hal200_draw_state state;
+   agx_g17p_draw_state(batch, vs, &state);
 
-   uint32_t cull = UINT32_C(0x00000480);
-   if (!agx_ppp_hal200_cull_mode_pack(dev->chip, rast->base.cull_face,
-                                      agx_front_face_ccw(ctx), cull, &cull) ||
-       !agx_ppp_hal200_cull_provoking_pack(
-          dev->chip, rast->base.flatshade_first ? 0 : 2, cull, &cull) ||
-       !agx_ppp_hal200_depth_clip_pack(dev->chip, rast->base.depth_clip_near,
-                                       cull, &cull) ||
-       !agx_ppp_hal200_rasterizer_discard_pack(
-          dev->chip, rast->base.rasterizer_discard, secondary_control, cull,
-          &secondary_control, &cull))
+   agx_build_pipeline(batch, agx_fs_launch_shader(ctx), ctx->linked.fs,
+                      MESA_SHADER_FRAGMENT, 0, 0, &state.fragment_program,
+                      NULL);
+   if (state.fragment_program && ctx->active_queries &&
+       ctx->occlusion_query) {
+      state.occlusion_mode =
+         ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER
+            ? AGX_VISIBILITY_MODE_COUNTING
+            : AGX_VISIBILITY_MODE_BOOLEAN;
+      state.occlusion_index = agx_get_oq_index(batch, ctx->occlusion_query);
+   }
+
+   struct agx_hal200_draw_state_packed packed;
+   const bool complete =
+      agx_hal200_draw_state_pack(dev->chip, &state, &packed);
+   const unsigned viewport_count = packed.viewport_count;
+   if (!viewport_count)
       return NULL;
 
-   struct agx_ppp_hal200_graphics_core output_record, primary_record;
-   struct agx_ppp_hal200_graphics_core secondary_record, cull_record;
-   struct agx_ppp_hal200_graphics_fields final_secondary = secondary_fields;
-   final_secondary.words[0] = secondary_control;
-   const struct agx_ppp_hal200_graphics_fields cull_fields = {
-      .words = {cull},
-   };
-   const struct agx_ppp_w_clamp_cull2_fields w_cull2_fields = {
-      .w_clamp_raw = 0,
-      .cull2_raw = UINT32_C(0x80) |
-                   (batch->generate_primitive_id ? UINT32_C(0x1000) : 0),
-   };
-   struct agx_ppp_w_clamp_cull2_core w_cull2;
-   if (!agx_ppp_hal200_graphics_core_pack(
-          dev->chip, AGX_PPP_HAL200_GRAPHICS_OUTPUT, &output_fields,
-          &output_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->chip, AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE, &primary_fields,
-          &primary_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->chip, AGX_PPP_HAL200_GRAPHICS_SECONDARY_FACE, &final_secondary,
-          &secondary_record) ||
-       !agx_ppp_hal200_graphics_core_pack(
-          dev->chip, AGX_PPP_HAL200_GRAPHICS_CULL, &cull_fields,
-          &cull_record) ||
-       !agx_ppp_w_clamp_cull2_core_pack(dev->chip, &w_cull2_fields,
-                                         &w_cull2))
+   /* The scissor and depth-bias records have always joined the batch before
+    * the checks that can still drop this draw. */
+   uint8_t *scissors = util_dynarray_grow_bytes(
+      &batch->scissor, viewport_count, sizeof(packed.scissors[0]));
+   uint8_t *depth_bias = util_dynarray_grow_bytes(
+      &batch->depth_bias, viewport_count, sizeof(packed.depth_bias[0]));
+   memcpy(scissors, packed.scissors,
+          viewport_count * sizeof(packed.scissors[0]));
+   memcpy(depth_bias, packed.depth_bias,
+          viewport_count * sizeof(packed.depth_bias[0]));
+
+   if (agx_drop_for_null_g17p_program(ctx, ctx->fs, state.fragment_program,
+                                      "fragment", NULL) ||
+       !complete)
       return NULL;
 
-   uint8_t bind_group[AGX_G17P_BIND_GROUP_BYTES] = {0};
-   memcpy(&bind_group[0x00], fs_record.bytes, fs_record.length);
-   memcpy(&bind_group[0x1c], output_record.bytes, output_record.length);
-   memcpy(&bind_group[0x30], primary_record.bytes, primary_record.length);
-   memcpy(&bind_group[0x4c], secondary_record.bytes, secondary_record.length);
-   memcpy(&bind_group[0x60], w_cull2.bytes, w_cull2.length);
-   memcpy(&bind_group[0x6c], cull_record.bytes, cull_record.length);
-
-   const size_t state_size = agx_g17p_bind_state_size(viewport.length);
-   struct agx_ptr state =
-      agx_pool_alloc_aligned(&batch->pool, state_size, 64);
+   const size_t state_size = agx_hal200_draw_state_size(&packed);
+   struct agx_ptr block = agx_pool_alloc_aligned(&batch->pool, state_size, 64);
    uint64_t compact_state;
-   struct agx_g17p_bind_state_upload uploaded;
-   if (!state_size || !state.cpu ||
-       !agx_gallium_vdm_compact(batch, state.gpu, &compact_state) ||
-       !agx_g17p_upload_bind_state(
-          state.cpu, state_size, compact_state, bind_group,
-          viewport.bytes, viewport.length,
-          batch->linked_varyings.counts_32.opaque[0],
-          batch->linked_varyings.counts_16.opaque[0], &uploaded))
+   struct agx_vdm_hal200_bind_tail tail;
+   if (!state_size || !block.cpu ||
+       !agx_gallium_vdm_compact(batch, block.gpu, &compact_state) ||
+       !agx_hal200_draw_state_upload(&packed, block.cpu, state_size,
+                                     compact_state, &tail))
       return NULL;
 
    struct agx_ptr indices = agx_pool_alloc_aligned(&batch->pool, 8, 4);
@@ -14298,8 +14339,8 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
           batch->depth_bias.size, viewport_count, draw_state_offset))
       return NULL;
 
-   memcpy(out, uploaded.tail.bytes, uploaded.tail.length);
-   return out + uploaded.tail.length;
+   memcpy(out, tail.bytes, tail.length);
+   return out + tail.length;
 }
 
 /* HAL300 uses full Ioto program pointers and separate viewport/base/graphics
@@ -18521,7 +18562,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                                       linked->bo->va->addr +
                                          linked->entry_offset) ||
                 !agx_g17p_collect_graphics_uniform_ranges(
-                   clean, vs, linked, ranges, &range_count, &locs) ||
+                   clean, vs, linked, ranges, &range_count, &locs, NULL) ||
                 (uses_draw_id && locs.uses_indirect_root) ||
                 !agx3_g17p_graphics_program_bound(dev->chip, ranges,
                                                   range_count, &vs_capacity)) {
@@ -18695,6 +18736,233 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       batch->g17p_resolve_reload = false;
 }
 
+/* Native AGX3 direct draws that change nothing but vertex constant buffers
+ * between them, the classic loop of a uniform update (glUniform* or a UBO
+ * range rebind) and a draw, spend most of their CPU time in agx_draw_vbo()
+ * re-deriving state that cannot have changed. Such a draw encodes as a vertex
+ * state update with a newly patched vertex program and a draw body; with
+ * nothing changed at all, as the draw body alone. agx_draw_vbo_repeat() emits
+ * exactly that for a draw that follows a recorded draw in the same batch,
+ * with nothing emitted in between.
+ */
+
+/* Whether the vertex shader may read its stage table pointer from the root
+ * table, which a replayed draw changes without uploading a new root table. */
+static bool
+agx_vs_reads_stage_table_pointer(const struct agx_compiled_shader *vs)
+{
+   if (vs->root_uniforms_upload_size == UINT16_MAX ||
+       vs->stage_uniforms_upload_size == UINT16_MAX)
+      return true;
+
+   const unsigned start = offsetof(struct agx_draw_uniforms,
+                                   tables[AGX_SYSVAL_STAGE(MESA_SHADER_VERTEX)]);
+   const unsigned end = start + sizeof(uint64_t);
+   for (unsigned i = 0; i < vs->push_range_count; ++i) {
+      const struct agx_push_range *push = &vs->push[i];
+      if (push->table == AGX_SYSVAL_TABLE_ROOT && push->offset < end &&
+          push->offset + push->length * 2 > start)
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a query observes draws: replayed draws count nothing. */
+static bool
+agx_draw_queries_bound(const struct agx_context *ctx)
+{
+   if (ctx->occlusion_query || ctx->time_elapsed || ctx->tf_any_overflow)
+      return true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->prims_generated); ++i) {
+      if (ctx->prims_generated[i] || ctx->tf_prims_generated[i] ||
+          ctx->tf_overflow[i])
+         return true;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+      if (ctx->pipeline_statistics[i])
+         return true;
+   }
+
+   return false;
+}
+
+/* After a direct draw on the full path: record it if a draw that only
+ * rebinds vertex constant buffers may replay it. */
+static void
+agx_draw_repeat_record(struct agx_context *ctx, struct agx_batch *batch,
+                       const struct pipe_draw_info *info)
+{
+   __typeof__(batch->repeat) *r = &batch->repeat;
+
+   if (!r->program_ok || r->vs != ctx->vs || r->linked_vs != ctx->linked.vs ||
+       !ctx->fs || !ctx->linked.fs || ctx->gs || ctx->in_tess ||
+       ctx->stage[MESA_SHADER_GEOMETRY].shader ||
+       ctx->stage[MESA_SHADER_TESS_EVAL].shader ||
+       ctx->streamout.num_targets || agx_draw_queries_bound(ctx) ||
+       ctx->cond_query || ctx->swtnl_inner ||
+       ctx->active_draw_without_restart || info->has_user_indices ||
+       info->mode == MESA_PRIM_PATCHES || ctx->vs->b.info.uses_draw_id ||
+       ctx->linked.vs->uses_base_param ||
+       (ctx->vs->so && ctx->vs->so->info.writes_memory) ||
+       !batch->g17p_bind_tail_latched || !batch->g17p_have_latched_vs ||
+       batch->g17p_latched_vs_shader != ctx->vs ||
+       batch->g17p_fragment_shader != agx_fs_launch_shader(ctx) ||
+       batch->g17p_fragment_linked != ctx->linked.fs ||
+       agx_vs_reads_stage_table_pointer(ctx->vs))
+      return;
+
+   r->fs = ctx->fs;
+   r->linked_fs = ctx->linked.fs;
+   r->mode = info->mode;
+   r->index_size = info->index_size;
+   r->restart = info->index_size && info->primitive_restart;
+   r->restart_index = info->restart_index;
+   r->vdm_end = batch->vdm.current;
+   r->valid = true;
+}
+
+static bool
+agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_batch *batch = ctx->batch;
+   if (!batch || !batch->repeat.valid ||
+       batch->repeat.vdm_end != batch->vdm.current || ctx->dirty)
+      return false;
+
+#ifndef NDEBUG
+   /* agx_draw_vbo() dirties everything for every draw */
+   if (unlikely(agx_device(ctx->base.screen)->debug & AGX_DBG_DIRTY))
+      return false;
+#endif
+
+   __typeof__(batch->repeat) *r = &batch->repeat;
+   const unsigned vs_dirty = ctx->stage[MESA_SHADER_VERTEX].dirty;
+   if (vs_dirty & ~AGX_STAGE_DIRTY_CONST)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->stage); ++i) {
+      if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_COMPUTE &&
+          ctx->stage[i].dirty)
+         return false;
+   }
+
+   /* The draw itself: the same primitive and index format, and indices the
+    * index list can address in place. */
+   if (info->mode != r->mode || info->index_size != r->index_size ||
+       info->has_user_indices)
+      return false;
+
+   if (info->index_size &&
+       (info->primitive_restart != r->restart ||
+        (r->restart && info->restart_index != r->restart_index) ||
+        (((uint64_t)draw->start * info->index_size) & 3)))
+      return false;
+
+   /* State without a dirty bit of its own. Beginning or ending a query
+    * dirties AGX_DIRTY_QUERY. */
+   if (ctx->vs != r->vs || ctx->linked.vs != r->linked_vs ||
+       ctx->fs != r->fs || ctx->linked.fs != r->linked_fs ||
+       ctx->cond_query || ctx->streamout.num_targets)
+      return false;
+
+   /* As agx_ensure_cmdbuf_has_space(), without linking a new chunk: that
+    * resets the latched bind tail, which only the full path emits. */
+   const size_t space =
+      AGX_VDM_STATE_UPDATE_LENGTH + AGX_VDM_HAL200_INDEXED_DRAW_BODY_LENGTH +
+      AGX_VDM_STREAM_LINK_LENGTH + 0x800;
+   if ((size_t)(batch->vdm.end - batch->vdm.current) < space)
+      return false;
+
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   uint8_t *out = batch->vdm.current;
+
+   if (vs_dirty) {
+      /* A new template may have evicted the recorded one */
+      if (r->linked_vs->g17p_graphics_templates_generated !=
+          r->templates_generated)
+         return false;
+
+      /* What agx_update_descriptors() does for this stage. Returning to the
+       * full path after this point is safe: it does the same again. */
+      agx_set_cbuf_uniforms(batch, MESA_SHADER_VERTEX);
+      agx_upload_stage_table(batch, ctx->vs);
+
+      struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+      memcpy(ranges, r->ranges, r->range_count * sizeof(ranges[0]));
+      /* The recorded ranges were valid for the plan. Moved to new tables
+       * with the same alignment, only the address-dependent part of
+       * agx_g17p_graphics_template_ranges_valid() needs a check. */
+      u_foreach_bit(i, r->table_mask) {
+         const uint64_t table = batch->uniforms.tables[r->range_table[i]];
+         if (!table || (table & 3))
+            return false;
+         ranges[i].address = table + r->range_offset[i];
+      }
+
+      if (!hk_g17p_patch_plan_fits(&r->plan->plan, ranges))
+         return false;
+
+      const size_t len = r->plan->program.program.length;
+      struct agx_bo *program_bo = NULL;
+      struct agx_ptr t = agx_pool_alloc_aligned_with_bo(
+         &batch->pipeline_pool, len, AGX_IOTO_PROGRAM_ALIGNMENT, &program_bo);
+      size_t program_length = 0;
+      if (!t.cpu || !program_bo || !agx_va_in_usc_window(dev, t.gpu) ||
+          !agx_g17p_graphics_template_emit_plan(r->plan, ranges, t.cpu, len,
+                                                &program_length))
+         return false;
+
+      agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr,
+                          program_length);
+
+      out = agx_g17p_emit_vs_state_update(batch, out, ctx->vs,
+                                          batch->g17p_latched_vs_word0, t.gpu,
+                                          NULL);
+      if (!out)
+         return false;
+
+      memcpy(r->ranges, ranges, r->range_count * sizeof(ranges[0]));
+
+      if (unlikely(dev->debug & AGX_DBG_PERF))
+         ctx->perf.vs_emits++;
+   }
+
+   struct agx_draw d = {0};
+   if (info->index_size) {
+      size_t ib_extent = 0;
+      d.index_buffer = agx_index_buffer_ptr(batch, info, draw, &ib_extent);
+      d.index_size = agx_translate_index_size(info->index_size);
+      d.index_buffer_range_B = ib_extent;
+      d.restart = info->primitive_restart;
+      d.indexed = true;
+      d.index_bias = draw->index_bias;
+   } else {
+      d.start = draw->start;
+   }
+   d.b = agx_3d(draw->count, info->instance_count, 1);
+
+   out = agx_g17p_emit_draw_body(dev->chip, out, &d,
+                                 agx_primitive_for_pipe(info->mode),
+                                 info->restart_index, 0);
+
+   batch->vdm.current = out;
+   r->vdm_end = out;
+   agx_dirty_reset_graphics(ctx);
+   batch->draws++;
+
+   if (unlikely(dev->debug & AGX_DBG_PERF))
+      ctx->perf.draws++;
+
+   if (unlikely(batch->draws > 100000))
+      agx_flush_batch_for_reason(ctx, batch, "Absurd number of draws");
+
+   return true;
+}
+
 static void
 agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
@@ -18747,6 +19015,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * indirect draws intact: their counts are supplied by the GPU buffer.
     */
    if (!indirect && (!draws->count || !info->instance_count))
+      return;
+
+   if (!indirect && agx_draw_vbo_repeat(ctx, info, draws))
       return;
 
    /* G17P's index fetch starts at a dword boundary even for U8/U16
@@ -18988,6 +19259,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    struct agx_batch *batch = agx_get_batch(ctx);
    batch->g17g_prims += prims;
+
+   /* Whatever this draw encodes ends a recorded draw. The vertex program it
+    * latched stays recorded while nothing came after it. */
+   batch->repeat.program_ok = batch->repeat.program_ok && batch->repeat.valid &&
+                              batch->repeat.vdm_end == batch->vdm.current;
+   batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
    uint64_t ib = 0;
    size_t ib_extent = 0;
@@ -19460,6 +19737,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    agx_dirty_reset_graphics(ctx);
 
    assert(batch == agx_get_batch(ctx) && "batch should not change under us");
+
+   if (!indirect && agx_chip_native_agx3(dev->chip))
+      agx_draw_repeat_record(ctx, batch, info);
 
    if (first_draw)
       agx_try_elide_color_reload(ctx, batch, info, indirect, draws);

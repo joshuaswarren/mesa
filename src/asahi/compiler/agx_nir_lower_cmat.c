@@ -227,12 +227,24 @@ shuffle_xor_values(nir_builder *b, nir_def **in, nir_def **out, unsigned count,
    for (unsigned i = 0; i < count; ++i) {
       if (in[i]->bit_size == 32) {
          out[i] = nir_shuffle_xor(b, in[i], m);
-      } else if (i + 1 < count) {
-         nir_def *pair = nir_shuffle_xor(b, nir_pack_32_2x16_split(b, in[i], in[i + 1]), m);
-         out[i] = nir_unpack_32_2x16_split_x(b, pair);
-         out[++i] = nir_unpack_32_2x16_split_y(b, pair);
+      } else if (in[i]->bit_size == 16) {
+         if (i + 1 < count) {
+            nir_def *pair = nir_shuffle_xor(b, nir_pack_32_2x16_split(b, in[i], in[i + 1]), m);
+            out[i] = nir_unpack_32_2x16_split_x(b, pair);
+            out[++i] = nir_unpack_32_2x16_split_y(b, pair);
+         } else {
+            out[i] = nir_u2u16(b, nir_shuffle_xor(b, nir_u2u32(b, in[i]), m));
+         }
       } else {
-         out[i] = nir_u2u16(b, nir_shuffle_xor(b, nir_u2u32(b, in[i]), m));
+         assert(in[i]->bit_size == 8);
+         unsigned n = MIN2(4u, count - i);
+         nir_def *packed = nir_u2u32(b, in[i]);
+         for (unsigned k = 1; k < n; ++k)
+            packed = nir_ior(b, packed, nir_ishl_imm(b, nir_u2u32(b, in[i + k]), 8 * k));
+         nir_def *shuf = nir_shuffle_xor(b, packed, m);
+         for (unsigned k = 0; k < n; ++k)
+            out[i + k] = nir_u2u8(b, k ? nir_ushr_imm(b, shuf, 8 * k) : shuf);
+         i += n - 1;
       }
    }
 }
@@ -340,6 +352,38 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
       b, ptr, nir_u2uN(b, nir_iadd_imm(b, col, skip), bits));
 }
 
+/* Whether every row of the matrix memory of a load starts `bytes` aligned.
+ * Rows are a whole number of elements of the pointer type apart
+ * (matrix_memory_at), so this holds when that type is a multiple of `bytes`
+ * and so are the strides of the arrays it is in, up to a pointer cast that
+ * is as aligned, or up to a shared variable, which this then aligns. Other
+ * variables, and members of structures, may not be.
+ */
+static bool
+matrix_rows_aligned(nir_shader *nir, nir_intrinsic_instr *intr, unsigned bytes)
+{
+   nir_deref_instr *ptr = nir_src_as_deref(intr->src[1]);
+   if (!glsl_type_is_vector_or_scalar(ptr->type) ||
+       (glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8) %
+          bytes)
+      return false;
+   while (ptr->deref_type == nir_deref_type_array ||
+          ptr->deref_type == nir_deref_type_ptr_as_array) {
+      if (nir_deref_instr_array_stride(ptr) % bytes)
+         return false;
+      ptr = nir_deref_instr_parent(ptr);
+   }
+   if (ptr->deref_type == nir_deref_type_cast)
+      return ptr->cast.align_mul >= bytes && ptr->cast.align_offset % bytes == 0;
+   if (ptr->deref_type != nir_deref_type_var ||
+       ptr->var->data.mode != nir_var_mem_shared ||
+       nir->info.shared_memory_explicit_layout ||
+       glsl_type_is_struct_or_ifc(glsl_without_array(ptr->var->type)))
+      return false;
+   ptr->var->data.alignment = MAX2(ptr->var->data.alignment, bytes);
+   return true;
+}
+
 static nir_deref_instr *
 matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element)
 {
@@ -358,13 +402,23 @@ convert_matrix_value(nir_builder *b, nir_def *value,
    }
    if (dst == GLSL_TYPE_BFLOAT16) {
       if (src != GLSL_TYPE_FLOAT)
-         value = nir_f2f32(b, value);
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT);
       return nir_f2bf(b, value);
    }
    nir_op op = nir_type_conversion_op(nir_get_nir_type_for_glsl_base_type(src),
                                       nir_get_nir_type_for_glsl_base_type(dst),
                                       nir_rounding_mode_undef);
    return nir_build_alu1(b, op, value);
+}
+
+static nir_def *
+pack_8x8_to_2x32(nir_builder *b, nir_def *v)
+{
+   assert(v->bit_size == 8 && v->num_components == 8);
+   nir_def *w[2];
+   for (unsigned i = 0; i < 2; ++i)
+      w[i] = nir_pack_32_4x8(b, nir_channels(b, v, 0xfu << (4 * i)));
+   return nir_vec2(b, w[0], w[1]);
 }
 
 static bool
@@ -399,6 +453,49 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
       unsigned component_mask = (width - 1) * component_step;
+      /* Where rows start 4-byte aligned, the seven columns a lane reads of a
+       * row (below) are among the eight elements of four 32-bit words that
+       * start at its first column rounded down to even: one load, which reads
+       * no column outside the lane's eight-column half of the row
+       * (matrix_col). The lane's elements are then the low halves of the
+       * words, or the high halves where its first column is odd, already in
+       * the order of the operand registers: half the loads of the 16-bit
+       * loads below.
+       */
+      if (!store && desc.rows == 16 && row_major &&
+          desc.use == GLSL_CMAT_USE_A &&
+          glsl_base_type_bit_size(desc.element_type) == 16 &&
+          matrix_rows_aligned(b->shader, intr, 4)) {
+         nir_def *lane = nir_load_subgroup_invocation(b);
+         for (unsigned i = 0; i < count; i += 4) {
+            nir_deref_instr *first = matrix_memory(b, intr, i);
+            nir_def *col = matrix_col(b, lane, desc, i);
+            /* Index the row in words, so the byte offset is a multiple of
+             * the word size term by term: the shared offset then divides
+             * into a word index exactly, and the constant offsets of the
+             * other rows and steps stay foldable into the load.
+             */
+            nir_deref_instr *row = nir_deref_instr_parent(first);
+            nir_deref_instr *ptr = nir_build_deref_cast_with_alignment(
+               b, &row->def, row->modes, glsl_uint_type(), 4, 4, 0);
+            ptr = nir_build_deref_ptr_as_array(
+               b, ptr, nir_u2uN(b, nir_ushr_imm(b, col, 1), row->def.bit_size));
+            ptr = nir_build_deref_cast_with_alignment(
+               b, &ptr->def, ptr->modes, glsl_vector_type(GLSL_TYPE_UINT, 4),
+               0, 4, 0);
+            nir_def *words = nir_load_deref(b, ptr);
+            /* A select of a half per element, never a shift of the word. */
+            nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, col, 1), 0);
+            for (unsigned e = 0; e < 4; ++e) {
+               nir_def *word = nir_channel(b, words, e);
+               values[i + e] = nir_bcsel(b, odd,
+                                         nir_unpack_32_2x16_split_y(b, word),
+                                         nir_unpack_32_2x16_split_x(b, word));
+            }
+         }
+         store_matrix(b, intr->src[0], nir_vec(b, values, count));
+         break;
+      }
       /* A lane's four elements of a row of a 16x16 A operand are every other
        * one of seven consecutive columns (matrix_col), so they are in two
        * four-element loads that start at the first and at the fourth of the
@@ -454,12 +551,34 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       return true;
    }
    case nir_intrinsic_cmat_muladd: {
-      assert(!nir_intrinsic_saturate(intr));
-      enum glsl_base_type input = matrix_desc(intr->src[1]).element_type;
-      enum glsl_base_type input_b = matrix_desc(intr->src[2]).element_type;
-      enum glsl_base_type accum = matrix_desc(intr->src[3]).element_type;
-      enum glsl_base_type result = matrix_desc(intr->src[0]).element_type;
+      const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
+      enum glsl_base_type input = glsl_apply_signedness_to_base_type(
+         matrix_desc(intr->src[1]).element_type, signed_mask & NIR_CMAT_A_SIGNED);
+      enum glsl_base_type input_b = glsl_apply_signedness_to_base_type(
+         matrix_desc(intr->src[2]).element_type, signed_mask & NIR_CMAT_B_SIGNED);
+      enum glsl_base_type accum = glsl_apply_signedness_to_base_type(
+         matrix_desc(intr->src[3]).element_type, signed_mask & NIR_CMAT_C_SIGNED);
+      enum glsl_base_type result = glsl_apply_signedness_to_base_type(
+         matrix_desc(intr->src[0]).element_type, signed_mask & NIR_CMAT_RESULT_SIGNED);
       const unsigned rows = matrix_desc(intr->src[1]).rows;
+      if (input == GLSL_TYPE_INT8 || input == GLSL_TYPE_UINT8) {
+         assert(rows == 16 &&
+                (input_b == GLSL_TYPE_INT8 || input_b == GLSL_TYPE_UINT8) &&
+                (accum == GLSL_TYPE_INT || accum == GLSL_TYPE_UINT) &&
+                result == accum &&
+                (!nir_intrinsic_saturate(intr) || accum == GLSL_TYPE_INT));
+         nir_def *a = pack_8x8_to_2x32(b, load_matrix(b, intr->src[1]));
+         nir_def *bb = pack_8x8_to_2x32(b, load_matrix(b, intr->src[2]));
+         nir_def *c = load_matrix(b, intr->src[3]);
+         nir_def *value = nir_cmat_muladd_agx(
+            b, a, bb, c,
+            .src_type = input == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
+            .src_type2 = input_b == GLSL_TYPE_INT8 ? nir_type_int8 : nir_type_uint8,
+            .saturate = nir_intrinsic_saturate(intr));
+         store_matrix(b, intr->src[0], value);
+         break;
+      }
+      assert(!nir_intrinsic_saturate(intr));
       /* 8x8 matmad has a single input-type field, so mixed A/B types
        * cannot be encoded. f16 and bf16 both widen to f32 exactly;
        * promote both operands to f32 and use that form. 16x16 gemm
@@ -553,14 +672,19 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       /* Convert where the elements are narrower */
       bool convert_first = glsl_base_type_bit_size(dst.element_type) <
                            glsl_base_type_bit_size(src.element_type);
+      const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
+      enum glsl_base_type src_type = glsl_apply_signedness_to_base_type(
+         src.element_type, signed_mask & NIR_CMAT_A_SIGNED);
+      enum glsl_base_type dst_type = glsl_apply_signedness_to_base_type(
+         dst.element_type, signed_mask & NIR_CMAT_RESULT_SIGNED);
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
       nir_def *value = load_matrix(b, intr->src[1]);
       if (convert_first)
-         value = convert_matrix_value(b, value, src.element_type, dst.element_type);
+         value = convert_matrix_value(b, value, src_type, dst_type);
       if (move)
          value = permute_matrix(b, value, from, to);
       if (!convert_first)
-         value = convert_matrix_value(b, value, src.element_type, dst.element_type);
+         value = convert_matrix_value(b, value, src_type, dst_type);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -2454,10 +2578,14 @@ needs_16x16_pieces(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_cmat_muladd &&
-                matrix_desc(intr->src[1]).element_type !=
-                   matrix_desc(intr->src[2]).element_type)
-               return true;
+            if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+               enum glsl_base_type a_type = matrix_desc(intr->src[1]).element_type;
+               enum glsl_base_type b_type = matrix_desc(intr->src[2]).element_type;
+               if (a_type != b_type ||
+                   a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
+                   b_type == GLSL_TYPE_INT8 || b_type == GLSL_TYPE_UINT8)
+                  return true;
+            }
          }
       }
    }
@@ -2811,6 +2939,14 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
             if (instr->type == nir_instr_type_cmat_call &&
                 nir_instr_as_cmat_call(instr)->op == nir_cmat_call_op_reduce_2x2)
                has_2x2 = true;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+                  enum glsl_base_type t = matrix_desc(intr->src[1]).element_type;
+                  if (t == GLSL_TYPE_INT8 || t == GLSL_TYPE_UINT8)
+                     has_2x2 = true;
+               }
+            }
          }
       }
    }

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <xf86drm.h>
+#include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/layout/layout.h"
@@ -617,6 +618,8 @@ struct agx_encoder {
  * limit. */
 #define AGX_G17G_RENDER_PRIMS_PLAIN (512 * 1024)
 
+struct agx_g17p_graphics_template;
+
 struct agx_batch {
    struct agx_context *ctx;
    struct pipe_framebuffer_state key;
@@ -642,6 +645,34 @@ struct agx_batch {
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_outputs[2];
+
+   /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
+    * replay that draw when at most the vertex constant buffers changed. */
+   struct {
+      /* The VS program latched in the VDM stream came from a patch plan of
+       * the linked VS, with these uniform ranges. */
+      bool program_ok;
+      /* The recorded draw ended the VDM stream at vdm_end. */
+      bool valid;
+      uint8_t mode;
+      uint8_t index_size;
+      bool restart;
+      uint8_t range_count;
+      /* Ranges read from a system value table: range i reads
+       * tables[range_table[i]] + range_offset[i]. */
+      uint32_t table_mask;
+      uint32_t restart_index;
+      uint32_t templates_generated;
+      uint8_t *vdm_end;
+      const struct agx_compiled_shader *vs;
+      const struct agx_linked_shader *linked_vs;
+      const struct agx_compiled_shader *fs;
+      const struct agx_linked_shader *linked_fs;
+      const struct agx_g17p_graphics_template *plan;
+      uint8_t range_table[AGX3_G17P_GRAPHICS_MAX_RANGES];
+      uint32_t range_offset[AGX3_G17P_GRAPHICS_MAX_RANGES];
+      struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+   } repeat;
 
    /* G17G: primitives drawn into this render (see AGX_G17G_RENDER_PRIMS) */
    uint64_t g17g_prims;
@@ -1130,6 +1161,8 @@ struct agx_context {
 
    /* Incremented by every memory barrier. */
    uint64_t memory_barrier_epoch;
+   /* Epoch of the last barrier ordering all earlier shader memory accesses. */
+   uint64_t shader_barrier_epoch;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
@@ -1502,6 +1535,18 @@ struct agx_query {
    struct agx_ptr ptr;
 };
 
+enum agx_native_sampler_entry {
+   /* The sampler itself; with a custom border colour it clamps to one. */
+   AGX_NATIVE_SAMPLER_API,
+   /* Custom border colour: the companion that clamps to zero, and where the
+    * chip takes it, the probe without a comparison. */
+   AGX_NATIVE_SAMPLER_CLAMP,
+   AGX_NATIVE_SAMPLER_PROBE,
+   /* The entry a LOD query reads: the sampler with its LOD bias. */
+   AGX_NATIVE_SAMPLER_QUERY_LOD,
+   AGX_NATIVE_SAMPLER_ENTRIES,
+};
+
 struct agx_sampler_state {
    struct pipe_sampler_state base;
 
@@ -1523,6 +1568,12 @@ struct agx_sampler_state {
 
    /* LOD bias packed as fp16, the form we'll pass to the shader */
    uint16_t lod_bias_as_fp16;
+
+   /* The entries a native per-stage sampler table can hold for this sampler
+    * (agx_upload_samplers()), packed once here. native_packed has a bit for
+    * each entry the chip's sampler layout could express. */
+   struct agx_gallium_sampler_descriptor native[AGX_NATIVE_SAMPLER_ENTRIES];
+   uint8_t native_packed;
 };
 
 struct agx_sampler_view {

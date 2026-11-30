@@ -191,6 +191,10 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
+    * command buffer's alias/sparse patch sites are rewritten; validates
+    * per-queue cached packed compute submissions by (pointer, pack_gen). */
+   uint64_t next_pack_gen;
    /* One bit per main-heap page: only unbound sparse buffer pages are set. */
    struct agx_bo *physical_sparse_map;
    /* The buffers with a residency map (hk_buffer::sparse_map), for texel
@@ -402,6 +406,15 @@ struct hk_device {
       size_t slot_cap;
       size_t prune_threshold;
    } query_stamps;
+
+   /* Device-wide slab allocator for VkEvent status words, bound once per slab
+    * as a kernel timestamp buffer on HAL200/M5 so vkCmdSetEvent2 can ride on
+    * the producing stream's retirement timestamp without a CDM store. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head slabs;
+   } events;
 
    /* Native G17P indirect compute grid helper.  A compact indirect helper
     * record carries no dimensions and no resource table, so the only way a

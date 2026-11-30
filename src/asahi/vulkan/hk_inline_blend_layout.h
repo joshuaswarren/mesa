@@ -66,6 +66,16 @@ hk_g17p_cprog_mismatch(const struct agx_shader_part *a,
  * draw on the GPU, reading the buffer when the draw executes, instead of
  * once per pixel. A program whose constant program is the API shader's keeps
  * the API shader's layout. */
+/* A zero fragment count means the main is sample-count independent. The
+ * epilog and the combined program still use the actual raster sample count.
+ */
+static inline unsigned
+hk_inline_blend_samples(unsigned main_samples, unsigned epilog_samples)
+{
+   const unsigned samples = epilog_samples ? epilog_samples : 1;
+   return main_samples && main_samples != samples ? 0 : samples;
+}
+
 static inline bool
 hk_g17p_inline_blend_own_layout(const struct agx_shader_part *api,
                                 const struct agx_shader_part *part)

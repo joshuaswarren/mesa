@@ -95,16 +95,16 @@ check_policy(void)
 
    /* G17P hardware vertex shaders keep native constant programs regardless of
     * stage-prefix features. */
-   CHECK(hk_allow_vs_cprog(AGX_CHIP_G17P, 0, true, MESA_SHADER_VERTEX, false));
-   CHECK(hk_allow_vs_cprog(AGX_CHIP_G17P, ep | v2, true, MESA_SHADER_VERTEX,
+   CHECK(hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), 0, true, MESA_SHADER_VERTEX, false));
+   CHECK(hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), ep | v2, true, MESA_SHADER_VERTEX,
                            false));
-   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, ep | v2, false, MESA_SHADER_VERTEX,
+   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), ep | v2, false, MESA_SHADER_VERTEX,
                             false));
-   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, ep | v2, true, MESA_SHADER_FRAGMENT,
+   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), ep | v2, true, MESA_SHADER_FRAGMENT,
                             false));
-   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, ep | v2, true, MESA_SHADER_COMPUTE,
+   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), ep | v2, true, MESA_SHADER_COMPUTE,
                             false));
-   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, ep | v2, true, MESA_SHADER_VERTEX,
+   CHECK(!hk_allow_vs_cprog(AGX_CHIP_G17P, agx_chip_native_preamble(AGX_CHIP_G17P), ep | v2, true, MESA_SHADER_VERTEX,
                             true));
 
    /* M5 parts omit vertex constant programs only when the kernel advertises
@@ -116,24 +116,24 @@ check_policy(void)
       AGX_CHIP_G17C,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
-      CHECK(hk_allow_vs_cprog(m5_chips[i], 0, true, MESA_SHADER_VERTEX, false));
-      CHECK(hk_allow_vs_cprog(m5_chips[i], ep, true, MESA_SHADER_VERTEX,
+      CHECK(hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), 0, true, MESA_SHADER_VERTEX, false));
+      CHECK(hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), ep, true, MESA_SHADER_VERTEX,
                               false));
-      CHECK(hk_allow_vs_cprog(m5_chips[i], v1, true, MESA_SHADER_VERTEX,
+      CHECK(hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), v1, true, MESA_SHADER_VERTEX,
                               false));
-      CHECK(hk_allow_vs_cprog(m5_chips[i], v2, true, MESA_SHADER_VERTEX,
+      CHECK(hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), v2, true, MESA_SHADER_VERTEX,
                               false));
-      CHECK(hk_allow_vs_cprog(m5_chips[i], v1 | v2, true, MESA_SHADER_VERTEX,
+      CHECK(hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), v1 | v2, true, MESA_SHADER_VERTEX,
                               false));
-      CHECK(!hk_allow_vs_cprog(m5_chips[i], ep | v1, true, MESA_SHADER_VERTEX,
+      CHECK(!hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), ep | v1, true, MESA_SHADER_VERTEX,
                                false));
-      CHECK(!hk_allow_vs_cprog(m5_chips[i], ep | v2, true, MESA_SHADER_VERTEX,
+      CHECK(!hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), ep | v2, true, MESA_SHADER_VERTEX,
                                false));
-      CHECK(!hk_allow_vs_cprog(m5_chips[i], ep | v1 | v2, true,
+      CHECK(!hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), ep | v1 | v2, true,
                                MESA_SHADER_VERTEX, false));
-      CHECK(!hk_allow_vs_cprog(m5_chips[i], 0, false, MESA_SHADER_VERTEX,
+      CHECK(!hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), 0, false, MESA_SHADER_VERTEX,
                                false));
-      CHECK(!hk_allow_vs_cprog(m5_chips[i], 0, true, MESA_SHADER_VERTEX, true));
+      CHECK(!hk_allow_vs_cprog(m5_chips[i], agx_chip_native_preamble(m5_chips[i]), 0, true, MESA_SHADER_VERTEX, true));
    }
 
    /* Chips without native preambles remain disallowed. */
@@ -144,9 +144,9 @@ check_policy(void)
       AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(other_chips); ++i) {
-      CHECK(!hk_allow_vs_cprog(other_chips[i], 0, true, MESA_SHADER_VERTEX,
+      CHECK(!hk_allow_vs_cprog(other_chips[i], agx_chip_native_preamble(other_chips[i]), 0, true, MESA_SHADER_VERTEX,
                                false));
-      CHECK(!hk_allow_vs_cprog(other_chips[i], ep | v2, true,
+      CHECK(!hk_allow_vs_cprog(other_chips[i], agx_chip_native_preamble(other_chips[i]), ep | v2, true,
                                MESA_SHADER_VERTEX, false));
    }
 }

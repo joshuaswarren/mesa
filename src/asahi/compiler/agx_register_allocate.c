@@ -4094,6 +4094,31 @@ agx_ra(agx_context *ctx)
       max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
    }
 
+   /* Keep more threads resident in ordinary compute programs with several
+    * texture reads (agx_sampled_compute_register_cap() derives the budget).
+    * Helpers and unspillable programs keep their hardware budget. The cap
+    * only trades spills for occupancy, so a retry after a failed allocation
+    * (including RA_MEM exhaustion) drops it and compiles from the whole
+    * file rather than refusing a program that fits there.
+    */
+   const unsigned sampled_cap =
+      agx_sampled_compute_register_cap(&ctx->key->dev);
+   if (sampled_cap && !ctx->ra_budget_cut && !ctx->disable_sampled_cap &&
+       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+       !ctx->key->is_helper && ctx->key->has_scratch &&
+       ctx->key->optional_spills &&
+       !(ctx->out && ctx->out->uses_ray_traversal)) {
+      unsigned samples = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE || I->op == AGX_OPCODE_TEXTURE_LOAD)
+            samples++;
+      }
+      if (samples >= 4 && sampled_cap < max_possible_regs) {
+         max_possible_regs = sampled_cap;
+         ctx->sampled_cap_applied = true;
+      }
+   }
+
    if (force_spilling) {
       /* Even when testing spilling, we need enough room for preloaded/exported
        * regs.
@@ -4621,6 +4646,11 @@ agx_ra(agx_context *ctx)
             continue;
 
          agx_foreach_ssa_src(I, s) {
+            const unsigned src_comps =
+               (I->op == AGX_OPCODE_MATMAD16_AGX3 && s < 2 &&
+                agx3_matrix_input_is_int8(I->matrix_type & 15))
+                  ? 2
+                  : mat_comps;
             /* The accumulator is a copy (agx_lower_agx3_matrix_sources) */
             agx_instr *def = defs[I->src[s].value];
             if (def && def->op == AGX_OPCODE_MOV &&
@@ -4628,12 +4658,12 @@ agx_ra(agx_context *ctx)
                def = defs[def->src[0].value];
 
             if (!def || def->op != AGX_OPCODE_COLLECT ||
-                def->nr_srcs != mat_comps)
+                def->nr_srcs != src_comps)
                continue;
 
             struct matrix_group group = {0};
             bool valid = true;
-            for (unsigned k = 0; k < mat_comps && valid; ++k) {
+            for (unsigned k = 0; k < src_comps && valid; ++k) {
                const agx_index src = def->src[k];
                valid = src.type == AGX_INDEX_NORMAL && !src.memory &&
                        agx_channels(src) == 1 &&
@@ -4651,7 +4681,7 @@ agx_ra(agx_context *ctx)
                continue;
 
             group.size = agx_size_align_16(def->src[0].size);
-            group.count = mat_comps;
+            group.count = src_comps;
             util_dynarray_append(&matrix_groups, group);
             const unsigned id = util_dynarray_num_elements(
                &matrix_groups, struct matrix_group);
@@ -4659,7 +4689,7 @@ agx_ra(agx_context *ctx)
                (void)util_dynarray_pop(&matrix_groups, struct matrix_group);
                continue;
             }
-            for (unsigned k = 0; k < mat_comps; ++k)
+            for (unsigned k = 0; k < src_comps; ++k)
                web_matrix_group[group.root[k]] = id;
          }
       }
@@ -4831,6 +4861,27 @@ agx_ra(agx_context *ctx)
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+
+      /* AGX3B narrow int2flt (agx3_alu_narrow_int_to_float) encodes both its
+       * destination and half source in halves 0..191. Bound them in RA so high
+       * register pressure cannot refuse after native U8/S8/U16/S16 converts. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_CONVERT && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          I->src[0].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].size == AGX_SIZE_16 &&
+          (I->src[0].value == AGX_CONVERT_U8_TO_F ||
+           I->src[0].value == AGX_CONVERT_S8_TO_F ||
+           (I->dest[0].size == AGX_SIZE_16 &&
+            (I->src[0].value == AGX_CONVERT_U16_TO_F ||
+             I->src[0].value == AGX_CONVERT_S16_TO_F)))) {
+         if (I->dest[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->dest[0].value);
+         if (I->src[1].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(log2_gpr, I->src[1].value);
+            if (split_source[I->src[1].value])
+               BITSET_SET(log2_gpr, split_source[I->src[1].value] - 1);
+         }
+      }
 
       /* agx3_tex_stage_cube_array_lod encodes the layer register (coords + 6
        * halves) in seven bits; keep such coordinate vectors below half 128. */
@@ -5242,4 +5293,111 @@ cleanup:
    free(web_matrix_group);
    if (ra_slab != (uint8_t *)ra_stack_slab)
       free(ra_slab);
+}
+
+/* Optional occupancy-cap spill cost guard.
+ *
+ * Capping a sampled compute shader to 160 halves only pays when the extra
+ * resident threads hide texture-fetch latency faster than the added static TPS
+ * spills cost. Measured on G17C (AGX3C):
+ *  - Texture-bound shaders with <= 33 scalar spills/fills and <= 128 B spill
+ *    frames gain -7.0% to -14.5% (and Cyberpunk 2077 T2 hot shaders at 29/33
+ *    spills gain frame rate).
+ *  - Heavy-spill texture shaders (54–78 spills, 216–312 B) flatten to 0%.
+ *  - ALU-heavy shaders with few texture reads (8 fetches, 82–290 spills)
+ *    regress +8.7% to +47.9% even on G17C.
+ *
+ * Reject the optional cap (falling back to the whole register file) when the
+ * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
+ * when loop-weighted spill/fill traffic outpaces loop-weighted texture ops.
+ */
+#define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
+
+bool
+agx_sampled_cap_spills_excessive(const agx_context *ctx)
+{
+   assert(ctx->scratch_size_B >= ctx->spill_base_B);
+   const unsigned spill_bytes = ctx->scratch_size_B - ctx->spill_base_B;
+   if (!spill_bytes)
+      return false;
+
+   if (spill_bytes > AGX_SAMPLED_CAP_MAX_SPILL_B)
+      return true;
+
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+
+   uint8_t *loop_depth = nr_blocks ? calloc(nr_blocks, sizeof(*loop_depth))
+                                   : NULL;
+   if (loop_depth) {
+      /* In structured AGX control flow each loop spans [header, last backedge].
+       * Iterate per loop header so multiple continue backedges to the same
+       * header count as a single loop nesting level. */
+      agx_foreach_block(ctx, header) {
+         if (!header->loop_header)
+            continue;
+         unsigned last = header->index;
+         bool has_backedge = false;
+         agx_foreach_predecessor(header, pred) {
+            if ((*pred)->index >= header->index) {
+               last = MAX2(last, (*pred)->index);
+               has_backedge = true;
+            }
+         }
+         if (!has_backedge)
+            continue;
+         for (unsigned i = header->index; i <= last && i < nr_blocks; ++i) {
+            if (loop_depth[i] < 4)
+               loop_depth[i]++;
+         }
+      }
+   }
+
+   unsigned scalar_spills = 0;
+   unsigned scalar_fills = 0;
+   uint64_t weighted_spill_ops = 0;
+   uint64_t weighted_samples = 0;
+
+   agx_foreach_block(ctx, block) {
+      const unsigned depth =
+         (loop_depth && block->index < nr_blocks) ? loop_depth[block->index] : 0;
+      const uint64_t weight = UINT64_C(1) << (3u * depth);
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+             I->op == AGX_OPCODE_TEXTURE_LOAD) {
+            weighted_samples += weight;
+         } else if (I->op == AGX_OPCODE_STACK_STORE ||
+                    I->op == AGX_OPCODE_STACK_LOAD) {
+            const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+            const agx_index off = I->src[is_store ? 1 : 0];
+            if (off.type != AGX_INDEX_IMMEDIATE ||
+                off.value < ctx->spill_base_B)
+               continue;
+
+            const unsigned comps = util_bitcount(I->mask);
+            if (is_store)
+               scalar_spills += comps;
+            else
+               scalar_fills += comps;
+            weighted_spill_ops += (uint64_t)comps * weight;
+         }
+      }
+   }
+
+   free(loop_depth);
+
+   if (scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
+       scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS)
+      return true;
+
+   if (weighted_spill_ops >
+       weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE)
+      return true;
+
+   return false;
 }
