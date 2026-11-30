@@ -67,8 +67,9 @@ enum agx_chip_cap {
     * larger power-of-two hardware workgroups (up to 256 threads, or 512 for
     * short low-register loop-free shaders) to avoid the AGX3 CDM per-workgroup
     * launch-rate floor on large grids. Measured and qualified on G17P
-    * (HAL200) and M5 (G17G/G17S/G17C, HAL300); off on G17D, G15, G16, G18G,
-    * and AGX2 until per-generation hardware A/B and CTS rows are collected. */
+    * (HAL200) and M5 (G17G/G17S/G17C, HAL300), and on for the other native
+    * AGX3 chips (G15*, G16G) through AGX_CAPS_NATIVE; off on G17D, G18G and
+    * AGX2 until per-generation hardware A/B and CTS rows are collected. */
    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS = 1u << 10,
 
    /* A compute or transfer barrier between work of one CDM stream that makes
@@ -76,7 +77,8 @@ enum agx_chip_cap {
     * write-after-read) is met by the weak ordering record ending the
     * preceding launch, which holds the next launch until every earlier one
     * has finished, without the strong cache flush. Measured on G17P and M5
-    * (G17G, G17S, G17C); G15 and G16G keep the flush until measured there. */
+    * (G17G, G17S, G17C), and on for every native AGX3 chip (G15*, G16G)
+    * through AGX_CAPS_NATIVE. */
    AGX_CAP_CDM_WAR_WEAK_BARRIER = 1u << 11,
 
    /* Gen9 2D depth compression and compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE
@@ -88,7 +90,8 @@ enum agx_chip_cap {
    /* Register allocation tie-breaks co-read GPR pairs across the three 32-bit
     * register banks ((reg / 2) % 3) and coalesces single-use loop RMW
     * accumulator chains on non-preamble shaders. Measured and qualified on
-    * G17P (HAL200) and M5 (G17G/G17S/G17C, HAL300); off on G15, G16, G17D,
+    * G17P (HAL200) and M5 (G17G/G17S/G17C, HAL300), and on for the other
+    * native AGX3 chips (G15*, G16G) through AGX_CAPS_NATIVE; off on G17D,
     * G18G and AGX2 until per-generation hardware A/B and CTS rows are
     * collected. */
    AGX_CAP_MOD3_REG_BANK_RA = 1u << 13,
@@ -154,9 +157,10 @@ enum agx_chip_cap {
     * independent post-barrier compute, multi-chunk submissions take per-chunk
     * timeline points, and a HAL200 render whose tiling half names fewer
     * earlier renders than its fragment half falls back to a staged render.
-    * Qualified on G17P, M5 (G17G, G17S, G17C) and G16G (J713: no CTS
-    * transitions, gpubench overlap.passes and compute rows within 1%); G15
-    * (~0.3 ms per-command turnaround) remains excluded until measured. */
+    * Qualified on G17P, M5 (G17G, G17S, G17C), G16G (J713: no CTS
+    * transitions, gpubench overlap.passes and compute rows within 1%) and G15G
+    * (J615: no CTS transitions, overlap.passes unchanged, conv2d 3-4% faster);
+    * G15S and G15C remain excluded until measured. */
    AGX_CAP_CDM_OVERLAP_SPLIT = 1u << 21,
 
    /* Command-buffer, root-descriptor, VDM-slab, Ioto-arena, and descriptor-pool
@@ -244,10 +248,10 @@ enum agx_chip_cap {
     *
     * Enabled on G17P where per-commit J700 A/B and cross-workgroup /
     * post-barrier visibility tests verify both correctness and compute
-    * performance, and on G16G (J713: memory_model message_passing and
+    * performance, on G16G (J713: memory_model message_passing and
     * write_after_read, compute.pipeline and sync2 barriers unchanged, compute
-    * gpubench 0.2-1.1% faster); off on other chips until measured per
-    * generation. */
+    * gpubench 0.2-1.1% faster) and on G15G (J615: the same groups unchanged);
+    * off on other chips until measured per generation. */
    AGX_CAP_COMPUTE_COHERENT_STORE = 1u << 26,
 
    /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
@@ -333,7 +337,8 @@ enum agx_chip_cap {
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \
-        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,                                  \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_CDM_OVERLAP_SPLIT |    \
+        AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
      __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
