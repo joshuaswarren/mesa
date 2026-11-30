@@ -553,7 +553,8 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * device does not expose. Zero retains the uncompressed diagnostic control. B10G11R11 is not compressed whatever the bit says: a compressed
  * tile of its class reads a NaN field back as zero. */
 DEBUG_GET_ONCE_NUM_OPTION(m5_storage_compression,
-                         "ASAHI_M5_STORAGE_COMPRESSION", 32767)
+                         "ASAHI_M5_STORAGE_COMPRESSION",
+                         HK_M5_STORAGE_COMPRESSION_DEFAULT)
 
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
@@ -659,7 +660,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
-   case VK_FORMAT_R16_SINT: bit = 1024; break;
+   case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
    case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
