@@ -2153,3 +2153,20 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                                   dst_buffer, dstOffset, stride, flags);
    cmd->sync.kind_override = 0;
 }
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyQueryPoolResultsToMemoryKHR(
+   VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
+   uint32_t queryCount, const VkStridedDeviceAddressRangeKHR *pDstRange,
+   VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags queryResultFlags)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
+                                          pDstRange->size, dstFlags, &offset_B);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdCopyQueryPoolResults(commandBuffer, queryPool, firstQuery,
+                                 queryCount, dst, offset_B, pDstRange->stride,
+                                 queryResultFlags);
+}

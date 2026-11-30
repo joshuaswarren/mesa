@@ -98,6 +98,8 @@ struct hk_g17p_bind_tail_dyn_state {
    uint32_t depth_bias_constant_raw;
    uint32_t depth_bias_clamp_raw;
    uint32_t depth_bias_slope_raw;
+   VkDepthClampRangeEXT depth_clamp_range;
+   VkDepthClampModeEXT depth_clamp_mode;
    uint8_t depth_bias_representation;
    uint8_t viewport_count;
    uint8_t scissor_count;
@@ -355,6 +357,13 @@ struct hk_root_descriptor_table {
     * and fits one launch as it is (hk_mesh_launch_whole()), so the mesh
     * workgroup IDs are the API's without reading the grid. */
    uint32_t mesh_whole;
+
+   /* [min, max] for a depth value the fragment shader writes
+    * (hk_nir_clamp_frag_depth). The viewport z bounds clamp only the
+    * interpolated depth, so with depth clamp on this is the API clamp range
+    * (hk_depth_clamp_bounds, the union over all viewports when there are
+    * several), and [0, 1] with it off. */
+   float fs_depth_clamp[2];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -4551,3 +4560,19 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+/* VK_KHR_device_address_commands: the buffer and offset that the buffer
+ * commands use for the address range. A range that may lie in a sparse
+ * buffer (no FULLY_BOUND flag) is the sparse buffer itself, so its read-only
+ * shadow and residency map apply. Any other range is a buffer owned by the
+ * command buffer, placed at the address. VK_NULL_HANDLE on allocation failure,
+ * which is recorded as the command buffer's error. */
+VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
+                                 uint64_t size_B,
+                                 VkAddressCommandFlagsKHR flags,
+                                 uint64_t *offset_B);
+
+/* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
+ * hk_cmd_buffer.c. */
+VkBufferMemoryBarrier2 *hk_lower_range_barriers(const VkDependencyInfo *in,
+                                                VkDependencyInfo *out);

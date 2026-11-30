@@ -309,6 +309,18 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (unlikely(pDependencyInfo->pNext)) {
+      VkDependencyInfo lowered;
+      VkBufferMemoryBarrier2 *b =
+         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      if (b) {
+         hk_CmdSetEvent2(commandBuffer, _event, &lowered);
+         free(b);
+         return;
+      }
+   }
+
    hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
@@ -384,6 +396,36 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* Range barriers are folded per event; every other dependency is used as
+    * given. */
+   for (uint32_t i = 0; i < eventCount; ++i) {
+      if (likely(!pDependencyInfos[i].pNext))
+         continue;
+
+      VkDependencyInfo *deps = malloc(eventCount * sizeof(*deps));
+      VkBufferMemoryBarrier2 **bs = calloc(eventCount, sizeof(*bs));
+      bool any = false;
+      if (deps && bs) {
+         for (uint32_t j = 0; j < eventCount; ++j) {
+            bs[j] = hk_lower_range_barriers(&pDependencyInfos[j], &deps[j]);
+            if (bs[j])
+               any = true;
+            else
+               deps[j] = pDependencyInfos[j];
+         }
+         if (any)
+            hk_CmdWaitEvents2(commandBuffer, eventCount, pEvents, deps);
+         for (uint32_t j = 0; j < eventCount; ++j)
+            free(bs[j]);
+      }
+      free(deps);
+      free(bs);
+      if (any)
+         return;
+      break;
+   }
+
    hk_flush_deferred_clears(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;

@@ -179,9 +179,24 @@ static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                unsigned plane, const VkImageCreateInfo *info)
 {
-   if (!agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) || !info ||
+   const bool lossless =
+      agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION);
+   /* G15G: only the private 1x single-level single-layer 2D colour subset
+    * (AGX_CAP_HAL200_COLOR_2D_COMPRESSION); the common usage, flag,
+    * external/WSI and sparse checks below still apply. */
+   const bool color_2d_only =
+      !lossless && agx_chip_has_cap(chip, AGX_CAP_HAL200_COLOR_2D_COMPRESSION);
+   if ((!lossless && !color_2d_only) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
+      return false;
+   if (color_2d_only &&
+       (plane != 0 || !hk_g17p_compression_color_format(info->format) ||
+        info->imageType != VK_IMAGE_TYPE_2D ||
+        info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
+        info->arrayLayers != 1 || info->extent.depth != 1 ||
+        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+        (info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)))
       return false;
 
    /* Keep depth/stencil off the extended colour shapes: their mip chains and

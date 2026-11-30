@@ -1392,7 +1392,8 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        !hk_chip_zeroed_compression_reads_zero(dev->chip))
       return false;
 
-   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P)
+   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
+    * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
     * and M5 compress every image hk_g17p_compression.h admits. Other AGX3
     * chips stay plain until their packets are recovered. */
    const bool m5_storage =

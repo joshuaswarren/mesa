@@ -209,6 +209,28 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    *flag = enabled ? 1 : 0;
 }
 
+/* Account for one view's task dispatch. An indirect or conditional draw
+ * publishes its effective predicate in libagx_m5_task_dispatch. */
+KERNEL(1)
+libagx_m5_count_task_invocations(constant uint32_t *grid,
+                                 constant uint32_t *execute,
+                                 global uint32_t *statistic,
+                                 uint32_t local_size)
+{
+   if (execute && !*execute)
+      return;
+
+   /* A single legal task draw can reach 2^32 invocations. Accumulate the
+    * 64-bit report using native 32-bit atomics, including the carry when
+    * earlier draws have already incremented the low word. */
+   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
+   uint32_t low = invocations;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (invocations >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
+}
+
 /*
  * Software task stage (G17P): size a task draw whose grid, draw count or
  * predicate lives in GPU memory. A disabled draw, or one whose entries do not

@@ -10859,6 +10859,48 @@ hk_effective_viewport_count(struct hk_cmd_buffer *cmd)
    return MAX2(dyn->vp.viewport_count, 1);
 }
 
+/* Hardware depth clamp bounds for one viewport. The PPP depth clamp flag is
+ * the inverse of depth clip (see hk_flush_ppp_state), so with API depth clamp
+ * off the bounds stay [0, 1]. VK_EXT_depth_clamp_control replaces the viewport
+ * range with a user range; without depthRangeUnrestricted it lies in [0, 1].
+ */
+static inline void
+hk_depth_clamp_bounds(const struct vk_dynamic_graphics_state *dyn,
+                      const VkViewport *vp, float *min_z, float *max_z)
+{
+   if (!dyn->rs.depth_clamp_enable) {
+      *min_z = 0.0f;
+      *max_z = 1.0f;
+   } else if (dyn->vp.depth_clamp_mode ==
+              VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+      *min_z = dyn->vp.depth_clamp_range.minDepthClamp;
+      *max_z = dyn->vp.depth_clamp_range.maxDepthClamp;
+   } else {
+      *min_z = MIN2(vp->minDepth, vp->maxDepth);
+      *max_z = MAX2(vp->minDepth, vp->maxDepth);
+   }
+}
+
+/* Range for a depth value the fragment shader writes (root fs_depth_clamp).
+ * The fragment shader does not know which viewport its primitive used, so with
+ * several viewports this is the union of their clamp ranges: exact for one
+ * viewport, for a user-defined clamp range, and for viewports sharing a depth
+ * range. */
+static void
+hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
+                        float range[2])
+{
+   const unsigned count = MAX2(dyn->vp.viewport_count, 1);
+
+   hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[0], &range[0], &range[1]);
+   for (unsigned i = 1; i < count; ++i) {
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[i], &min_z, &max_z);
+      range[0] = MIN2(range[0], min_z);
+      range[1] = MAX2(range[1], max_z);
+   }
+}
+
 static void
 hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
                             uint32_t fb_width, uint32_t fb_height,
@@ -10957,12 +10999,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
        *
        * TODO: Reverse-engineer the finer interactions here.
        */
-      const float min_z = dyn->rs.depth_clamp_enable
-                             ? MIN2(vp->minDepth, vp->maxDepth)
-                             : 0.0f;
-      const float max_z = dyn->rs.depth_clamp_enable
-                             ? MAX2(vp->minDepth, vp->maxDepth)
-                             : 1.0f;
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, vp, &min_z, &max_z);
       uint8_t *record = scissors + i * AGX_SCISSOR_LENGTH;
 
       if (hal300) {
@@ -11283,6 +11321,8 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
       dyn->vp.depth_clip_negative_one_to_one;
    out->rasterizer_discard_enable = dyn->rs.rasterizer_discard_enable;
    out->depth_clamp_enable = dyn->rs.depth_clamp_enable;
+   out->depth_clamp_mode = dyn->vp.depth_clamp_mode;
+   out->depth_clamp_range = dyn->vp.depth_clamp_range;
    out->depth_bias_enable = dyn->rs.depth_bias.enable;
    out->depth_bias_exact = dyn->rs.depth_bias.exact;
    out->depth_test_enable = dyn->ds.depth.test_enable;
@@ -11303,6 +11343,14 @@ hk_g17p_bind_tail_viewport_dyn_matches(
        snap->depth_clamp_enable != dyn->rs.depth_clamp_enable ||
        snap->depth_clip_enable != dyn->rs.depth_clip_enable ||
        snap->depth_bias_enable != dyn->rs.depth_bias.enable)
+      return false;
+
+   if (dyn->rs.depth_clamp_enable &&
+       (snap->depth_clamp_mode != dyn->vp.depth_clamp_mode ||
+        (dyn->vp.depth_clamp_mode ==
+            VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT &&
+         memcmp(&snap->depth_clamp_range, &dyn->vp.depth_clamp_range,
+                sizeof(snap->depth_clamp_range)) != 0)))
       return false;
 
    if (dyn->rs.depth_bias.enable &&
@@ -11685,14 +11733,15 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
          maxy = MIN2(maxy, s->offset.y + s->extent.height);
       }
 
-      const bool clamp = dyn->rs.depth_clamp_enable;
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
       state->viewports[i] = (struct agx_hal200_viewport){
          .min_x = minx,
          .min_y = miny,
          .max_x = maxx,
          .max_y = maxy,
-         .min_z_raw = fui(clamp ? MIN2(v->minDepth, v->maxDepth) : 0.0f),
-         .max_z_raw = fui(clamp ? MAX2(v->minDepth, v->maxDepth) : 1.0f),
+         .min_z_raw = fui(min_z),
+         .max_z_raw = fui(max_z),
          .transform = {
             .translate_x = fui(v->x + 0.5f * v->width),
             .scale_x = fui(v->width * 0.5f),
@@ -13647,12 +13696,57 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* The attribute slots, numbered as agx_fill_velem_keys() numbers them, whose
+ * address or stride is not a multiple of the element their format is fetched
+ * with (agx_velem_key::unaligned). Only VK_EXT_legacy_vertex_attributes allows
+ * such attributes, with dynamic vertex input.
+ */
+static uint32_t
+hk_vi_unaligned_slots(const struct vk_vertex_input_state *vi,
+                      const uint16_t *vi_binding_strides,
+                      const struct hk_addr_range *vb, uint64_t attribs_read)
+{
+   uint32_t slots = 0;
+   u_foreach_bit(a, vi->attributes_valid) {
+      if (!(attribs_read & BITFIELD64_BIT(a)))
+         continue;
+
+      const struct vk_vertex_attribute_state attr = vi->attributes[a];
+      const enum pipe_format format = hk_format_to_pipe_format(attr.format);
+      const enum pipe_format fetch = agx_vbo_internal_format(format);
+      if (fetch == PIPE_FORMAT_NONE)
+         continue;
+
+      const unsigned align_B = util_format_get_blocksize(fetch);
+      const uint64_t bits = (vb[attr.binding].addr + attr.offset) |
+                            vi_binding_strides[attr.binding];
+      if (bits & (align_B - 1))
+         slots |=
+            BITFIELD_BIT(util_bitcount64(attribs_read & BITFIELD64_MASK(a)));
+   }
+   return slots;
+}
+
+static uint32_t
+hk_prolog_unaligned_slots(const struct agx_vs_prolog_key *prolog)
+{
+   uint32_t slots = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(prolog->attribs); ++i) {
+      if (prolog->attribs[i].unaligned)
+         slots |= BITFIELD_BIT(i);
+   }
+   return slots;
+}
+
+/* vb are the bound vertex buffers where VK_EXT_legacy_vertex_attributes is
+ * enabled, else NULL: no attribute is then unaligned. */
 static void
 hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                      enum mesa_prim prim, bool indexed,
                      enum agx_index_size index_size, bool restart,
                      const struct vk_vertex_input_state *vi,
                      const uint16_t *vi_binding_strides,
+                     const struct hk_addr_range *vb,
                      VkPipelineRobustnessBufferBehaviorEXT vi_robustness,
                      struct hk_fast_link_key_vs *key)
 {
@@ -13702,6 +13796,12 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                                          BITFIELD64_MASK(a));
          key->prolog.attribs[slot].stride =
             vi_binding_strides[vi->attributes[a].binding];
+      }
+
+      if (vb) {
+         u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
+                                                   sw_vs->info.vs.attribs_read))
+            key->prolog.attribs[slot].unaligned = true;
       }
    }
 }
@@ -13764,13 +13864,17 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
                          enum agx_index_size index_size, bool restart,
                          struct hk_fast_link_key_vs *key)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct hk_addr_range *vb =
+      dev->vk.enabled_features.legacyVertexAttributes ? cmd->state.gfx.vb
+                                                      : NULL;
 
-   hk_vs_link_key_build(hk_cmd_buffer_device(cmd), sw_vs, sw_vs == hw_vs,
+   hk_vs_link_key_build(dev, sw_vs, sw_vs == hw_vs,
                         vk_topology_to_mesa(dyn->ia.primitive_topology),
                         indexed, index_size, restart, dyn->vi,
-                        dyn->vi_binding_strides, dyn->vertex_input_robustness,
-                        key);
+                        dyn->vi_binding_strides, vb,
+                        dyn->vertex_input_robustness, key);
    hk_uvs_fs_masks(cmd, sw_vs, &key->uvs_flat, &key->uvs_linear);
 }
 
@@ -14396,9 +14500,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          const VkPipelineRobustnessBufferBehaviorEXT vi_robustness =
             state ? state->vertex_input_robustness
                   : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-         hk_vs_link_key_build(dev, hw, true, prim, false,
-                              AGX_INDEX_SIZE_U32, false, vi, vi_strides,
-                              vi_robustness, &key);
+         hk_vs_link_key_build(dev, hw, true, prim, false, AGX_INDEX_SIZE_U32,
+                              false, vi, vi_strides, NULL, vi_robustness, &key);
          if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
             key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
             key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
@@ -14411,7 +14514,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
    if (sw_program && sw->compiled && !sw->info.vs.attribs_read) {
       hk_vs_link_key_build(
          dev, sw, false, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32, false,
-         &no_vi, no_strides,
+         &no_vi, no_strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       hk_get_fast_linked(dev, sw, &key);
 
@@ -14420,7 +14523,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
          hk_vs_link_key_build(
             dev, sw, false, MESA_PRIM_TRIANGLES, true, sizes[i], false, &no_vi,
-            no_strides,
+            no_strides, NULL,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
          hk_get_fast_linked(dev, sw, &key);
       }
@@ -15001,6 +15104,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
+      float clamp[2];
+      hk_fs_depth_clamp_range(dyn, clamp);
+      if (memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp))) {
+         memcpy(desc->root.fs_depth_clamp, clamp, sizeof(clamp));
+         hk_root_mark_dirty(desc);
+      }
+   }
+
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
          dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
@@ -15100,11 +15213,20 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !native_mesh &&
       linked_prolog->robustness.level !=
          hk_vertex_robustness_level(dev, sw_vs, dyn->vertex_input_robustness);
+   /* Nor does a vertex buffer bound at a new offset, which can make an
+    * attribute unaligned (hk_vi_unaligned_slots()). */
+   const bool vi_unaligned_changed =
+      !native_mesh && dev->vk.enabled_features.legacyVertexAttributes &&
+      sw_vs->info.vs.use_prolog && (gfx->dirty & HK_DIRTY_VB) &&
+      hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                            sw_vs->info.vs.attribs_read) !=
+         hk_prolog_unaligned_slots(linked_prolog);
 
    if (!native_mesh && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
         IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
         vgt_dirty || !gfx->fast_link_vs.valid || sw_index_size_changed ||
-        vi_robustness_changed || hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
+        vi_robustness_changed || vi_unaligned_changed ||
+        hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
       struct hk_fast_link_key_vs key;
       hk_fill_fast_link_key_vs(cmd, sw_vs, hw_vs, draw.indexed,
                                draw.index_size, draw.restart, &key);
@@ -15393,7 +15515,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       IS_DIRTY(VP_SCISSORS) || IS_DIRTY(VP_SCISSOR_COUNT) ||
       IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
       IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-      IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE)) {
+      IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) ||
+      IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
 
       /* TODO: Do less often? */
       hk_reserve_scratch(cmd, cs, hw_vs);
@@ -15613,7 +15736,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) ||
        IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-       IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE))) {
+       IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) ||
+       IS_DIRTY(VP_DEPTH_CLAMP_RANGE))) {
 
       hk_flush_vp_state(cmd, cs, &out);
       if (vk_command_buffer_has_error(&cmd->vk)) {
@@ -15693,6 +15817,17 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
    struct hk_shader *fs = hk_bound_fs(cmd);
    if (!hw_vs || !sw_vs || !fs || hw_vs != sw_vs)
+      return false;
+
+   /* A vertex buffer bound at a new offset can make an attribute unaligned
+    * (or aligned again) without any dynamic state becoming dirty. The VS
+    * prolog then needs relinking, which only the slow path does. */
+   if (unlikely((gfx->dirty & HK_DIRTY_VB) &&
+                dev->vk.enabled_features.legacyVertexAttributes &&
+                sw_vs->info.vs.use_prolog) &&
+       hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                             sw_vs->info.vs.attribs_read) !=
+          hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog))
       return false;
 
    if (linked_fs->g17p_layout)
@@ -18730,6 +18865,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
    }
+   if (task && !cmd->in_meta) {
+      uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
+      if (hk_stat_enabled(stat)) {
+         /* A native object program can execute more than once for the same
+          * API workgroup. Count the effective launch once per view. */
+         const uint32_t *size = task->info.mesh.local_size;
+         libagx_m5_count_task_invocations(cmd, agx_1d(1),
+            AGX_BARRIER_ALL | AGX_PREGFX, grid, task_flag, stat,
+            size[0] * size[1] * size[2]);
+      }
+   }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -18762,13 +18909,17 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
                               VkDeviceSize offset, uint32_t drawCount,
                               uint32_t stride)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
-   hk_foreach_view(cmd) {
-      for (unsigned i = 0; i < drawCount; ++i)
-         hk_draw_mesh_native(cmd, hk_buffer_address_rw(src, offset + (uint64_t)i * stride),
-                             NULL, i, 0);
-   }
+   const VkDrawIndirect2InfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+      .addressRange =
+         {
+            .address = hk_buffer_address_rw(src, offset),
+            .stride = stride,
+         },
+      .drawCount = drawCount,
+   };
+   hk_CmdDrawMeshTasksIndirect2EXT(commandBuffer, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -18777,15 +18928,23 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
                                    VkDeviceSize countBufferOffset,
                                    uint32_t maxDrawCount, uint32_t stride)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    VK_FROM_HANDLE(hk_buffer, count, countBuffer);
-   const uint64_t count_address = hk_buffer_address_rw(count, countBufferOffset);
-   hk_foreach_view(cmd) {
-      for (unsigned i = 0; i < maxDrawCount; ++i)
-         hk_draw_mesh_native(cmd, hk_buffer_address_rw(src, offset + (uint64_t)i * stride),
-                             NULL, i, count_address);
-   }
+   const VkDrawIndirectCount2InfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+      .addressRange =
+         {
+            .address = hk_buffer_address_rw(src, offset),
+            .stride = stride,
+         },
+      .countAddressRange =
+         {
+            .address = hk_buffer_address_rw(count, countBufferOffset),
+            .size = sizeof(uint32_t),
+         },
+      .maxDrawCount = maxDrawCount,
+   };
+   hk_CmdDrawMeshTasksIndirectCount2EXT(commandBuffer, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -20722,11 +20881,10 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * error), or false to fall back to the generic libagx_predicate_indirect path.
  */
 static bool
-hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd,
-                                    struct hk_buffer *buffer,
-                                    VkDeviceSize offset, uint64_t in,
-                                    uint64_t count_addr, uint32_t maxDrawCount,
-                                    uint32_t stride, bool indexed)
+hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
+                                    uint64_t in_size_B, uint64_t count_addr,
+                                    uint32_t maxDrawCount, uint32_t stride,
+                                    bool indexed)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -20742,10 +20900,9 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd,
       return false;
 
    /* Require every recorded indirect-command address to lie within the bound
-    * buffer so no VDM record references out-of-range GPU addresses. */
-   if (offset > buffer->vk.size ||
-       (uint64_t)stride * (maxDrawCount - 1) + out_stride >
-          buffer->vk.size - offset)
+    * buffer (in_size_B bytes from in) so no VDM record references
+    * out-of-range GPU addresses. */
+   if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
       return false;
 
    /* Exclude draws that dispatch per-draw pre-graphics compute work, split the
@@ -21109,14 +21266,11 @@ out:
  * indirect draws.
  */
 static void
-hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                       VkDeviceSize offset, VkBuffer countBuffer,
-                       VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
-                       uint32_t stride, bool indexed)
+hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
+                       uint64_t in_size_B, uint64_t count_addr,
+                       uint32_t maxDrawCount, uint32_t stride, bool indexed)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
 
    perf_debug(cmd, "Draw indirect count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect count draw");
@@ -21129,8 +21283,6 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       return;
 
    size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
-   uint64_t in = hk_buffer_address_ro(buffer, offset);
-   uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 
    /* The pre-graphics compute builder, the VDM truncation patcher and the
     * predicate all read both buffers before the draw is recorded. */
@@ -21156,7 +21308,7 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    /* Draws the GPU builder does not take, and every chip it does not cover,
     * stop the VDM at the runtime count instead of predicating all
     * maxDrawCount records. */
-   if (hk_draw_indirect_count_vdm_truncate(cmd, buffer, offset, in, count_addr,
+   if (hk_draw_indirect_count_vdm_truncate(cmd, in, in_size_B, count_addr,
                                            maxDrawCount, stride, indexed))
       return;
 
@@ -21181,8 +21333,14 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                         VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
                         uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, false);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(
+      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      offset < buffer->vk.size ? buffer->vk.size - offset : 0,
+      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21191,8 +21349,14 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                VkDeviceSize countBufferOffset,
                                uint32_t maxDrawCount, uint32_t stride)
 {
-   hk_draw_indirect_count(commandBuffer, _buffer, offset, countBuffer,
-                          countBufferOffset, maxDrawCount, stride, true);
+   VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
+
+   hk_draw_indirect_count(
+      commandBuffer, hk_buffer_address_ro(buffer, offset),
+      offset < buffer->vk.size ? buffer->vk.size - offset : 0,
+      hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
+      stride, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21241,10 +21405,12 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    }
 }
 
+/* counter_addrs[i] is the counter of binding firstCounterBuffer + i, 0 for
+ * none. */
 static void
 hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-                 const VkDeviceSize *pCounterBufferOffsets, bool begin)
+                 uint32_t counterBufferCount, const uint64_t *counter_addrs,
+                 bool begin)
 
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
@@ -21269,15 +21435,11 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       }
    }
 
-   /* pCounterBuffers may be NULL with a non-zero count: no counter buffers. */
-   for (unsigned i = 0; pCounterBuffers && i < counterBufferCount; ++i) {
-      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+   for (unsigned i = 0; i < counterBufferCount; ++i) {
+      if (!counter_addrs[i])
          continue;
 
-      VK_FROM_HANDLE(hk_buffer, buffer, pCounterBuffers[i]);
-
-      uint64_t offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
-      uint64_t cb_addr = hk_buffer_address_rw(buffer, offset);
+      uint64_t cb_addr = counter_addrs[i];
       uint32_t cmd_idx = firstCounterBuffer + i;
 
       if (begin) {
@@ -21301,6 +21463,27 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    }
 }
 
+static void
+hk_xfb_counter_buffer_addrs(uint32_t firstCounterBuffer,
+                            uint32_t counterBufferCount,
+                            const VkBuffer *pCounterBuffers,
+                            const VkDeviceSize *pCounterBufferOffsets,
+                            uint64_t *addrs)
+{
+   assert(firstCounterBuffer + counterBufferCount <= MAX_XFB_BUFFERS);
+
+   /* pCounterBuffers may be NULL with a non-zero count: no counter buffers. */
+   for (uint32_t i = 0; i < counterBufferCount; ++i) {
+      VK_FROM_HANDLE(hk_buffer, buffer,
+                     pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
+      addrs[i] =
+         buffer
+            ? hk_buffer_address_rw(
+                 buffer, pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0)
+            : 0;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 uint32_t firstCounterBuffer,
@@ -21308,8 +21491,11 @@ hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 const VkBuffer *pCounterBuffers,
                                 const VkDeviceSize *pCounterBufferOffsets)
 {
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_buffer_addrs(firstCounterBuffer, counterBufferCount,
+                               pCounterBuffers, pCounterBufferOffsets, addrs);
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, true);
+                    addrs, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21319,8 +21505,11 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                               const VkBuffer *pCounterBuffers,
                               const VkDeviceSize *pCounterBufferOffsets)
 {
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_buffer_addrs(firstCounterBuffer, counterBufferCount,
+                               pCounterBuffers, pCounterBufferOffsets, addrs);
    hk_begin_end_xfb(commandBuffer, firstCounterBuffer, counterBufferCount,
-                    pCounterBuffers, pCounterBufferOffsets, false);
+                    addrs, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -21360,4 +21549,250 @@ hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    *conditional = (struct hk_conditional_render_state){
       .inherited = inherited,
    };
+}
+
+/*
+ * VK_KHR_device_address_commands. Each command takes the address the buffer
+ * command takes for the same memory (hk_address_command_addr(): a read of a
+ * sparse resident buffer still goes through its read-only shadow) and
+ * records the same way.
+ */
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                          const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
+
+   cmd->state.gfx.index = (struct hk_index_buffer_state){
+      .buffer = hk_address_command_range(dev, &pInfo->addressRange,
+                                         pInfo->addressFlags, true),
+      .size =
+         agx_translate_index_size(vk_index_type_to_bytes(pInfo->indexType)),
+   };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+                            uint32_t firstBinding, uint32_t bindingCount,
+                            const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      const VkBindVertexBuffer3InfoKHR *info = &pBindingInfos[i];
+      const VkDeviceAddressRangeKHR range = {
+         .address = info->addressRange.address,
+         .size = info->addressRange.size,
+      };
+
+      if (info->setStride) {
+         const VkDeviceSize stride = info->addressRange.stride;
+         vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding + i, 1,
+                                           &stride);
+      }
+
+      hk_cmd_bind_vertex_buffer(
+         cmd, firstBinding + i,
+         hk_address_command_range(dev, &range, info->addressFlags, true));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+                       const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indirect_inner(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->drawCount, pInfo->addressRange.stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+                              const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indexed_indirect_inner(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->drawCount, pInfo->addressRange.stride, true);
+}
+
+static void
+hk_draw_indirect_count2(VkCommandBuffer commandBuffer,
+                        const VkDrawIndirectCount2InfoKHR *pInfo, bool indexed)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_draw_indirect_count(
+      commandBuffer,
+      hk_address_command_addr(dev, pInfo->addressRange.address,
+                              pInfo->addressFlags, true),
+      pInfo->addressRange.size,
+      hk_address_command_addr(dev, pInfo->countAddressRange.address,
+                              pInfo->countAddressFlags, true),
+      pInfo->maxDrawCount, pInfo->addressRange.stride, indexed);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                            const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count2(commandBuffer, pInfo, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                                   const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   hk_draw_indirect_count2(commandBuffer, pInfo, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const uint64_t base = pInfo->addressRange.address;
+   const uint64_t stride = pInfo->addressRange.stride;
+
+   hk_foreach_view(cmd) {
+      for (unsigned i = 0; i < pInfo->drawCount; ++i)
+         hk_draw_mesh_native(cmd, base + i * stride, NULL, i, 0);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const uint64_t base = pInfo->addressRange.address;
+   const uint64_t stride = pInfo->addressRange.stride;
+   const uint64_t count_address = pInfo->countAddressRange.address;
+
+   hk_foreach_view(cmd) {
+      for (unsigned i = 0; i < pInfo->maxDrawCount; ++i)
+         hk_draw_mesh_native(cmd, base + i * stride, NULL, i, count_address);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDrawIndirectByteCount2EXT(
+   VkCommandBuffer commandBuffer, uint32_t instanceCount,
+   uint32_t firstInstance,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
+   uint32_t counterOffset, uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   perf_debug(cmd, "Draw indirect byte count");
+   hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
+
+   const uint64_t draw =
+      hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4).gpu;
+   const uint64_t count =
+      hk_address_command_addr(dev, pCounterInfo->addressRange.address,
+                              pCounterInfo->addressFlags, true);
+
+   libagx_draw_indirect_byte_count(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                                   draw, count, counterOffset, vertexStride,
+                                   instanceCount, firstInstance);
+
+   hk_draw_indirect_inner(commandBuffer, draw, 1, sizeof(VkDrawIndirectCommand),
+                          false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindTransformFeedbackBuffers2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      gfx->xfb[firstBinding + i] =
+         hk_address_command_range(dev, &pBindingInfos[i].addressRange,
+                                  pBindingInfos[i].addressFlags, false);
+   }
+}
+
+static void
+hk_xfb_counter_range_addrs(uint32_t firstCounterRange,
+                           uint32_t counterRangeCount,
+                           const VkBindTransformFeedbackBuffer2InfoEXT *infos,
+                           uint64_t *addrs)
+{
+   assert(firstCounterRange + counterRangeCount <= MAX_XFB_BUFFERS);
+
+   /* pCounterInfos may be NULL with a non-zero count: no counters. A zero
+    * address is no counter for that binding. */
+   for (uint32_t i = 0; i < counterRangeCount; ++i)
+      addrs[i] = infos ? infos[i].addressRange.address : 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
+                              pCounterInfos, addrs);
+   hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
+                    true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdEndTransformFeedback2EXT(
+   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
+   uint32_t counterRangeCount,
+   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   uint64_t addrs[MAX_XFB_BUFFERS];
+   hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
+                              pCounterInfos, addrs);
+   hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
+                    false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginConditionalRendering2EXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   /* Predicated draws patch their records in pre-graphics compute. */
+   hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
+   hk_flush_deferred_clears(cmd);
+   struct hk_conditional_render_state *conditional = &cmd->state.conditional;
+
+   assert(!conditional->active);
+   conditional->address = hk_address_command_addr(
+      dev, pConditionalRenderingBegin->addressRange.address,
+      pConditionalRenderingBegin->addressFlags, true);
+   conditional->active = true;
+   conditional->inverted = pConditionalRenderingBegin->flags &
+                           VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+
+   if (!conditional->address)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }

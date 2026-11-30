@@ -591,6 +591,11 @@ hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
    return ok;
 }
 
+static VkResult hk_gen1_register_as(VkDevice device,
+                                    const VkAllocationCallbacks *alloc,
+                                    VkAccelerationStructureKHR *out,
+                                    VkDeviceAddress replay_address);
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
@@ -609,8 +614,39 @@ hk_CreateAccelerationStructureKHR(VkDevice device,
       info = &native_info;
    }
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
-   if (result != VK_SUCCESS || !dev->g17p_native_as)
+   if (result != VK_SUCCESS)
       return result;
+   return hk_gen1_register_as(device, alloc, out, replay_address);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateAccelerationStructure2KHR(
+   VkDevice device, const VkAccelerationStructureCreateInfo2KHR *info,
+   const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
+      return hk_m5_backend_CreateAccelerationStructure2KHR(device, info, alloc,
+                                                           out);
+
+   /* The structure lives at the given address; capture/replay of it is the
+    * replay of that memory, so there is no address to check here. */
+   VkResult result =
+      vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
+   if (result != VK_SUCCESS)
+      return result;
+   return hk_gen1_register_as(device, alloc, out, 0);
+}
+
+/* Gives a new structure its native slot; destroys it on failure. */
+static VkResult
+hk_gen1_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
+                    VkAccelerationStructureKHR *out,
+                    VkDeviceAddress replay_address)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!dev->g17p_native_as)
+      return VK_SUCCESS;
    VK_FROM_HANDLE(vk_acceleration_structure, as, *out);
    if (replay_address && vk_acceleration_structure_get_va(as) != replay_address) {
       vk_common_DestroyAccelerationStructureKHR(device, *out, alloc);

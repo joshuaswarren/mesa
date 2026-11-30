@@ -3013,19 +3013,22 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. */
+    * them, the context keeps to its own queue. A kernel that overlaps
+    * independent compute on the context's own queue needs the anchor alone. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
    ctx->sib.count = 1;
    ctx->sib.priority = priority;
-   if (agx_sibling_compute_supported(agx_device(screen))) {
+   const bool siblings = agx_sibling_compute_supported(agx_device(screen));
+   if (siblings ||
+       agx_kernel_compute_overlap_supported(agx_device(screen))) {
       uint64_t first_point = 1;
       if (!drmSyncobjCreate(agx_device(screen)->fd, 0, &ctx->sib.anchor) &&
           !drmSyncobjTimelineSignal(agx_device(screen)->fd, &ctx->sib.anchor,
                                     &first_point, 1)) {
          ctx->sib.anchor_point = ctx->sib.anchor_signalled = first_point;
-         ctx->sib.count = AGX_SIBLING_COMPUTE_QUEUES;
+         ctx->sib.count = siblings ? AGX_SIBLING_COMPUTE_QUEUES : 1;
       } else if (ctx->sib.anchor) {
          drmSyncobjDestroy(agx_device(screen)->fd, ctx->sib.anchor);
          ctx->sib.anchor = 0;
@@ -3768,6 +3771,13 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_destroy(&screen->shader_compiler_queue);
 
+   const unsigned capacity = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   for (unsigned i = 0; i < capacity; ++i) {
+      if (i < screen->submit_syncobjs.ready ||
+          i >= capacity - screen->submit_syncobjs.returned)
+         drmSyncobjDestroy(screen->dev.fd, screen->submit_syncobjs.handles[i]);
+   }
+   simple_mtx_destroy(&screen->submit_syncobjs.lock);
    drmSyncobjDestroy(screen->dev.fd, screen->flush_syncobj);
 
    if (screen->dev.ro)
@@ -3933,6 +3943,7 @@ agx_screen_create(int fd, struct renderonly *ro,
       drmSyncobjCreate(agx_device(screen)->fd, 0, &agx_screen->flush_syncobj);
    assert(!ret);
 
+   simple_mtx_init(&agx_screen->submit_syncobjs.lock, mtx_plain);
    simple_mtx_init(&agx_screen->flush_seqid_lock, mtx_plain);
    slab_create_parent(&agx_screen->transfer_pool, sizeof(struct agx_transfer),
                       16);

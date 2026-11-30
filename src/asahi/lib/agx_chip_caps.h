@@ -154,8 +154,9 @@ enum agx_chip_cap {
     * independent post-barrier compute, multi-chunk submissions take per-chunk
     * timeline points, and a HAL200 render whose tiling half names fewer
     * earlier renders than its fragment half falls back to a staged render.
-    * Qualified on G17P and M5 (G17G, G17S, G17C); G15 and G16G (~0.3 ms
-    * per-command turnaround) remain excluded until measured. */
+    * Qualified on G17P, M5 (G17G, G17S, G17C) and G16G (J713: no CTS
+    * transitions, gpubench overlap.passes and compute rows within 1%); G15
+    * (~0.3 ms per-command turnaround) remains excluded until measured. */
    AGX_CAP_CDM_OVERLAP_SPLIT = 1u << 21,
 
    /* Command-buffer, root-descriptor, VDM-slab, Ioto-arena, and descriptor-pool
@@ -196,6 +197,16 @@ enum agx_chip_cap {
     * stock preamble order until measured on aurora-wip. */
    AGX_CAP_PREAMBLE_BASES_LOW = 1u << 30,
 
+   /* The private single-sample colour subset of the HAL200/Gen9 lossless
+    * compression in Borealis: plane 0 of an optimal 1x 2D image with one level
+    * and one layer in a 1-8B colour format, no cube compatibility, no
+    * import/WSI. Depth/stencil (ZLS carries its own compression metadata),
+    * MSAA, layered, 3D, mip chains, 16-byte formats, shared modifiers and
+    * compressed storage stay off. AGX_CAP_HAL200_LOSSLESS_COMPRESSION
+    * implies it. G15G (M3), measured on J615 with the macOS 27.2 firmware;
+    * G15S/G15C unmeasured. */
+   AGX_CAP_HAL200_COLOR_2D_COMPRESSION = 1u << 31,
+
    /* Partition AGX2 compute async scoreboard slots by first-use distance and
     * avoid premature AGX_MAX_PENDING=8 slot-0 overflow stalls when early-use
     * loads mix with late-use loads (agx_insert_waits). Enabled on G13G (M1)
@@ -233,7 +244,10 @@ enum agx_chip_cap {
     *
     * Enabled on G17P where per-commit J700 A/B and cross-workgroup /
     * post-barrier visibility tests verify both correctness and compute
-    * performance; off on other chips until measured per generation. */
+    * performance, and on G16G (J713: memory_model message_passing and
+    * write_after_read, compute.pipeline and sync2 barriers unchanged, compute
+    * gpubench 0.2-1.1% faster); off on other chips until measured per
+    * generation. */
    AGX_CAP_COMPUTE_COHERENT_STORE = 1u << 26,
 
    /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
@@ -317,7 +331,9 @@ enum agx_chip_cap {
         AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
      __VA_ARGS__)                                                              \
    X(G15P, 0, __VA_ARGS__)                                                     \
-   X(G15G, AGX_CAPS_NATIVE | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,           \
+   X(G15G,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \
+        AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS,                                  \
      __VA_ARGS__)                                                              \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
@@ -327,7 +343,8 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_NATIVE_PREAMBLE |                               \
         AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                \
         AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                                  \
-        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
+        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION | AGX_CAP_CDM_OVERLAP_SPLIT |    \
+        AGX_CAP_COMPUTE_COHERENT_STORE,                                        \
      __VA_ARGS__)                                                              \
    X(G16S, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
    X(G16C, AGX_CAP_COOPERATIVE_MATRIX, __VA_ARGS__)                            \
