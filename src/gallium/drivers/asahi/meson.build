@@ -556,6 +556,16 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+  foreach chip : ['g17s-kernel', 't6041']
+    test(
+      'asahi-' + chip + '-gallium-server-wait',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
+              'server-wait'],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+  endforeach
 
   asahi_threaded_context_test = executable(
     'asahi-threaded-context',

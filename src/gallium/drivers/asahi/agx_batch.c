@@ -1187,24 +1187,37 @@ agx_get_in_sync(struct agx_context *ctx, uint32_t *syncobj)
    *syncobj = 0;
 
    if (ctx->in_sync_fd >= 0) {
+      /* A submission's input fence does not order the start of later work
+       * that skips queue barriers. Keep pending acquires as inputs to later
+       * submissions too, so they cannot take either compute overlap path.
+       * Keeping the sync file also lets fence_server_sync merge a new wait
+       * with acquires that have already been submitted but are still pending.
+       */
+      if (!sync_wait(ctx->in_sync_fd, 0)) {
+         close(ctx->in_sync_fd);
+         ctx->in_sync_fd = -1;
+         return true;
+      }
+
       int ret =
          drmSyncobjImportSyncFile(dev->fd, ctx->in_sync_obj, ctx->in_sync_fd);
+
+      if (!ret) {
+         *syncobj = ctx->in_sync_obj;
+         return true;
+      }
 
       /* A native-fence import can fail under transient kernel allocation
        * pressure. Waiting on the original sync file preserves the acquire
        * ordering without losing the submission or poisoning the context. */
-      if (ret && agx_fallback_wait(ctx->in_sync_fd, "acquire import failed")) {
-         agx_msg("native acquire fence import and fallback wait failed\n");
-         close(ctx->in_sync_fd);
-         ctx->in_sync_fd = -1;
-         return false;
-      }
-
+      ret = agx_fallback_wait(ctx->in_sync_fd, "acquire import failed");
       close(ctx->in_sync_fd);
       ctx->in_sync_fd = -1;
 
-      if (!ret)
-         *syncobj = ctx->in_sync_obj;
+      if (ret) {
+         agx_msg("native acquire fence import and fallback wait failed\n");
+         return false;
+      }
    }
 
    return true;
