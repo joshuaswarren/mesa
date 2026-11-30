@@ -19,6 +19,7 @@
 
 #include "asahi/lib/agx_device.h"
 #include "util/log.h"
+#include "util/os_misc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +27,48 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* GPU memory is system memory that the kernel cannot evict or swap, and
+ * heapBudget is only advisory, so the heap limit alone lets a process (or
+ * several) take every free page and invoke the OOM killer on the desktop.
+ * Refuse an allocation of 1 MiB or more that would leave less than
+ * max(1 GiB, 2% of RAM) available. Applications that allocate per tensor
+ * (tens of MiB per call) are covered. Smaller allocations always pass:
+ * below the reserve every vkAllocateMemory would fail, including ones the
+ * compositor needs.
+ */
+#define HK_MEMORY_RESERVE_MIN   (1ull << 30)
+#define HK_MEMORY_CHECK_MIN     (1ull << 20)
+
+static bool
+hk_system_memory_fits(uint64_t size)
+{
+   uint64_t available, total;
+
+   if (size < HK_MEMORY_CHECK_MIN)
+      return true;
+
+   /* If the kernel does not tell us, only the heap limit applies. */
+   if (!os_get_available_system_memory(&available))
+      return true;
+
+   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
+   if (os_get_total_physical_memory(&total))
+      reserve = MAX2(reserve, total / 50);
+
+   return available >= reserve && size <= available - reserve;
+}
+
+static bool
+hk_allow_bo_alloc(size_t size, void *data)
+{
+   bool *mem_rejected = data;
+
+   /* agx_bo_create_checked() asks again after evicting the BO cache, so
+    * record only the latest answer. */
+   *mem_rejected = !hk_system_memory_fits(size);
+   return !*mem_rejected;
+}
 
 /* Supports opaque fd only */
 const VkExternalMemoryProperties hk_opaque_fd_mem_props = {
@@ -545,12 +588,27 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
 
+      /* A BO from the cache allocates nothing new. Fetch from the cache once
+       * and run hk_system_memory_fits() only on a real miss (including after
+       * discarding purged entries), avoiding both a duplicate cache-lock walk
+       * and per-allocation /proc/meminfo reads. */
+      const bool kernel_reclaims = !dev->dev.is_virtio &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
+      bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. */
-      mem->bo = agx_bo_create(&dev->dev, aligned_size, 64 * 1024, flags,
-                              "App memory");
+      mem->bo = agx_bo_create_checked(&dev->dev, aligned_size, 64 * 1024, flags,
+                                      "App memory",
+                                      kernel_reclaims ? NULL : hk_allow_bo_alloc,
+                                      &mem_rejected);
       if (!mem->bo) {
-         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         if (mem_rejected) {
+            result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                               "Not enough free system memory for %" PRIu64
+                               " MiB", aligned_size >> 20);
+         } else {
+            result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
          goto fail_alloc;
       }
    }

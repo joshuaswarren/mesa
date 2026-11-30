@@ -46,10 +46,27 @@ __typeof__(agx_bo_import) __wrap_agx_bo_import;
 __typeof__(agx_bo_import_host_ptr) __wrap_agx_bo_import_host_ptr;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
+__typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 
-/* Fixed RAM size, so the test does not depend on the machine it runs on. */
+/* The reserve check reads real RAM in production. Fixed values keep this test
+ * independent of the machine it runs on. */
+static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
+static bool meminfo_readable = true;
+/* hk_AllocateMemory() reads /proc/meminfo only when the BO cache misses, and
+ * never below 1 MiB. Count the reads to check that. */
+static unsigned meminfo_reads;
+/* Freeing a BO returns its pages to the system. */
+static bool free_returns_available;
+
+bool
+__wrap_os_get_available_system_memory(uint64_t *size)
+{
+   ++meminfo_reads;
+   *size = fake_available;
+   return meminfo_readable;
+}
 
 bool
 __wrap_os_get_total_physical_memory(uint64_t *size)
@@ -99,6 +116,8 @@ mock_bo_free(struct agx_device *dev, uint32_t handle)
    assert(handle && handle < ARRAY_SIZE(live_bos) && live_bos[handle]);
    assert(pinned >= bo_sizes[handle]);
    pinned -= bo_sizes[handle];
+   if (free_returns_available)
+      fake_available += bo_sizes[handle];
    free(live_bos[handle]);
    live_bos[handle] = NULL;
 }
@@ -565,6 +584,93 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(!pinned && !host_live && !kernel_oom_attempts);
 
+   passing = 1024;
+   /* The free-memory reserve is max(1 GiB, 2% of RAM), 1 GiB for 32 GiB of
+    * RAM. One byte short of size plus reserve is refused before any BO is
+    * allocated. Exactly enough passes. */
+   fake_available = 2048 * MIB - 1;
+   before = bo_calls;
+   assert(alloc(dev, 1024 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before);
+   fake_available = 2048 * MIB;
+   assert(alloc(dev, 1024 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+
+   /* Above 50 GiB of RAM the reserve is 2% of RAM. */
+   fake_total = UINT64_C(128) * 1024 * MIB;
+   fake_available = 1024 * MIB + fake_total / 50 - 1;
+   assert(alloc(dev, 1024 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   fake_available = 1024 * MIB + fake_total / 50;
+   assert(alloc(dev, 1024 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   fake_total = UINT64_C(32) * 1024 * MIB;
+
+   /* Allocations below 1 MiB are never refused, 1 MiB is. Below 1 MiB
+    * /proc/meminfo is not read. */
+   fake_available = 0;
+   meminfo_reads = 0;
+   assert(alloc(dev, MIB / 2, &memory) == VK_SUCCESS);
+   assert(!meminfo_reads);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   /* The freed 512 KiB BO is still cached, so the refusal evicts it and
+    * reads /proc/meminfo once more. */
+   assert(alloc(dev, MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 2);
+   assert(!dev->dev.bo_cache.size);
+
+   /* An unreadable /proc/meminfo leaves only the heap limit. */
+   meminfo_readable = false;
+   assert(alloc(dev, 1024 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   meminfo_readable = true;
+
+   /* A BO served from the BO cache allocates nothing and reuses its read-only
+    * shadow mapping with zero VM_BIND calls, so it passes at the reserve. A
+    * different size that misses the cache is refused. */
+   fake_available = 64 * 1024 * MIB;
+   unsigned binds_before = bind_calls;
+   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(bind_calls == binds_before + 1);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   fake_available = 1024 * MIB;
+   before = bo_calls;
+   /* A cache hit does not read /proc/meminfo; a miss reads it once. */
+   meminfo_reads = 0;
+   binds_before = bind_calls;
+   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(bo_calls == before && bind_calls == binds_before);
+   assert(!meminfo_reads);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   /* A miss that does not fit evicts the cache, then asks once more. Freeing
+    * the cached BO does not raise fake_available here, so it is refused. */
+   assert(alloc(dev, 512 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before && bind_calls == binds_before);
+   assert(meminfo_reads == 2);
+   assert(!pinned && !dev->dev.bo_cache.size);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* When freeing the idle cached BOs gives back enough memory, the retry
+    * after eviction admits the allocation instead of failing it. */
+   fake_available = 64 * 1024 * MIB;
+   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(dev->dev.bo_cache.size == 128 * MIB);
+   fake_available = 512 * MIB + 1024 * MIB - 1;
+   free_returns_available = true;
+   meminfo_reads = 0;
+   before = bo_calls;
+   assert(alloc(dev, 512 * MIB, &memory) == VK_SUCCESS);
+   assert(meminfo_reads == 2);
+   assert(bo_calls == before + 1);
+   assert(!dev->dev.bo_cache.size && pinned == 512 * MIB);
+   free_returns_available = false;
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* The same low MemAvailable is admitted by a reclaim-capable kernel. */
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
+   fake_available = 0;
+   meminfo_reads = 0;
    /* Only the kernel refuses memory (limit - host = 1664 MiB here). When it
     * refuses while idle BOs sit in the BO cache, the allocation evicts the
     * cache and tries once more. The mock kernel counts cached BOs as
@@ -587,10 +693,14 @@ main(void)
    kernel_oom_attempts = 0;
    limited = false;
 
-   unsigned binds_before;
+   assert(!meminfo_reads);
+   dev->dev.params.features &= ~DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
+   fake_available = 64 * 1024 * MIB;
+
    /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs,
     * isolate memory types by BO flags, retry after a bind failure, and reset
     * cleanly on cache eviction. */
+   fake_available = 64 * 1024 * MIB;
    pdev->mem_types[1].heapIndex = 0;
    pdev->mem_types[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
    static const uint64_t reuse_sizes[] = {
