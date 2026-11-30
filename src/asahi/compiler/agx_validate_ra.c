@@ -246,12 +246,12 @@ validate_block(agx_context *ctx, agx_block *block, struct regfile *blocks,
                unsigned idx = agx_predecessor_index(block, *pred);
                agx_index src = I->src[idx];
 
-               assert(ra_class_for_index(src) == cls);
                if (!src.has_reg) {
                   all_same = false;
                   first = false;
                   continue;
                }
+               assert(ra_class_for_index(src) == cls);
 
                struct regfile *pred_file = &blocks[(*pred)->index];
                struct var_offset var = pred_file->r[cls][src.reg + offs];

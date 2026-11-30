@@ -15,6 +15,7 @@
 #include "vk_queue.h"
 
 struct hk_device;
+struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
 
@@ -118,6 +119,10 @@ struct hk_queue {
 
    /* Kinds of streams this queue has ever run, see hk_sync.h. */
    struct hk_sync_queue sync;
+   /* Counts restarts of sync's ordinals (a new kernel queue or sibling use):
+    * a binary semaphore's record of them is only valid in its generation
+    * (hk_gpu_waits.h). */
+   uint64_t gpu_wait_generation;
 
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
@@ -128,6 +133,7 @@ struct hk_queue {
       struct util_dynarray members;
       struct util_dynarray runs;
       struct util_dynarray commands;
+      struct util_dynarray out_map;
       /* Per member: the fused compute-pair plan and its elision state. */
       struct util_dynarray fused;
       struct util_dynarray plans;
@@ -146,6 +152,9 @@ struct hk_queue {
       uint64_t obs_epoch;
       uint64_t obs_tick;
    } pack;
+
+   /* Per-queue LRU cache of immutable packed compute submissions. */
+   struct hk_pack_cache *pack_cache;
 
    /* Reusable scratch and packets for submit-time render packing
     * (hk_render_pack_runs()). */

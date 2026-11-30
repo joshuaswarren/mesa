@@ -581,9 +581,16 @@ struct agx_shader_key {
    bool has_scratch;
 
    /* Maximum thread-private scratch/spill frame in bytes admitted by the
-    * driver for this AGX3 shader. Zero defaults to AGX3_G17P_MAX_SPILL_B
-    * (4 KiB). Ignored on AGX2, which stays capped at AGX2_MAX_SPILL_SLOTS. */
+    * driver for this shader. Zero defaults to AGX3_G17P_MAX_SPILL_B (4 KiB) on
+    * AGX3 and AGX2_MAX_SPILL_SLOTS (4 KiB) of spill slots on AGX2. */
    uint32_t max_scratch_B;
+
+   /* Whether the program's launch also takes the scratch of optional spills,
+    * such as those of the sampled compute register cap
+    * (agx_sampled_compute_register_cap()). Some launch paths refuse scratch,
+    * or bound its size, even where has_scratch is set.
+    */
+   bool optional_spills;
 
    /* Whether we're compiling the helper program used for scratch allocation.
     * This has special register allocation requirements.
@@ -800,6 +807,8 @@ void agx_preprocess_nir_m5_defer_idiv(nir_shader *nir);
 /* For any M5 chip (agx_chip_g17_m5); per-chip capabilities check chip. */
 void agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip);
+bool agx_level_zero_is_explicit(const struct agx_device_key *dev,
+                                mesa_shader_stage stage, nir_texop op);
 bool agx_nir_lower_discard_zs_emit(nir_shader *s);
 bool agx_nir_lower_sample_mask(nir_shader *s);
 /* TARGET/LIVE retain their normal semantics. This flag records the proof that
@@ -822,7 +831,7 @@ bool agx_nir_lower_sample_mask_deferred(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
-bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s);
+bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
 bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
@@ -854,6 +863,11 @@ bool agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
 bool agx_compile_shader_nir_capture(nir_shader *nir, struct agx_shader_key *key,
                                     struct agx_shader_part *out,
                                     struct blob *pre_preamble_blob);
+bool agx_compile_shader_nir_capture_ex(nir_shader *nir,
+                                       struct agx_shader_key *key,
+                                       struct agx_shader_part *out,
+                                       struct blob *pre_preamble_blob,
+                                       nir_shader **post_opt_nir_out);
 void agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
                                          const struct agx_shader_key *key);
 bool agx_compile_shader_nir_preoptimized(nir_shader *nir,
@@ -861,6 +875,8 @@ bool agx_compile_shader_nir_preoptimized(nir_shader *nir,
                                          struct agx_shader_part *out,
                                          bool epilog_has_alu,
                                          bool preamble_newly_enabled);
+bool agx_compile_shader_nir_postopt(nir_shader *nir, struct agx_shader_key *key,
+                                    struct agx_shader_part *out);
 
 struct agx_occupancy {
    unsigned max_registers;
@@ -869,6 +885,14 @@ struct agx_occupancy {
 
 struct agx_occupancy agx_occupancy_for_register_count(unsigned halfregs);
 unsigned agx_max_registers_for_occupancy(unsigned occupancy);
+
+/* General half-registers one thread can allocate on this device, or 0 when
+ * the encoding's register file is not known. */
+unsigned agx_register_file_halves(const struct agx_device_key *dev);
+
+/* Register budget for compute programs with several texture reads, derived
+ * from the register file and the occupancy steps; 0 means no cap. */
+unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);
 
 /* Vertex attributes a vertex prolog can hand to the main shader on this
  * device through the register ABI (AGX_ABI_VIN_ATTRIB): component i of the

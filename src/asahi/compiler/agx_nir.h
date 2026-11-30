@@ -67,6 +67,7 @@ bool agx_nir_lower_lea(struct nir_shader *shader);
 bool agx_nir_fuse_selects(struct nir_shader *shader);
 bool agx_nir_fold_ineg_add(struct nir_shader *shader);
 bool agx_nir_m5_split_or_selects(struct nir_shader *shader);
+bool agx_nir_shift_amount_zero_or_16(struct nir_def *def, unsigned comp);
 bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
@@ -402,6 +403,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
+bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader);
 struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);
@@ -410,7 +412,10 @@ bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
 bool agx_nir_lower_cmat_sw(struct nir_shader *s);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);
-bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing);
+bool agx_nir_lower_cmat_workgroup(struct nir_shader *s, unsigned *sg_m_out,
+                                  unsigned *sg_n_out);
+bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
+                               unsigned wg_sg_m, unsigned wg_sg_n);
 bool agx_nir_lower_cmat_flexible(struct nir_shader *s, bool *pairing);
 
 bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
@@ -439,6 +444,9 @@ bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
                                   unsigned max_instrs, unsigned *widest);
+bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,
+                                     unsigned max_instrs, unsigned *widest,
+                                     bool rotate_main);
 bool agx_nir_unroll_and_jam(struct nir_shader *shader, unsigned factor,
                             unsigned *widest);
 bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);

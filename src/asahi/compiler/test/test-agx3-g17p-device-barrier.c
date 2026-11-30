@@ -96,12 +96,12 @@ compile_and_inspect(enum agx_chip chip, mesa_scope memory_scope,
  * visible to other workgroups. On G17P the rendezvous's device-memory
  * operation alone does not (cross-workgroup test of aurora-silicon/mesa#268:
  * 72-95% of words read stale), so a device fence follows it, as on every
- * AGX3B chip (G16G here). Workgroup memory scope keeps the rendezvous alone.
+ * AGX3B chip (G15G here). Workgroup memory scope keeps the rendezvous alone.
  *
- * In addition, chips carrying AGX_CAP_COMPUTE_COHERENT_STORE (G17P) promote
- * non-coherent compute device stores to stdev f75=1 while keeping the device
- * fence intact, whereas chips without the cap (G16G) emit f75=0 unless NIR
- * explicitly requests ACCESS_COHERENT. */
+ * In addition, chips carrying AGX_CAP_COMPUTE_COHERENT_STORE (G17P, G16G)
+ * promote non-coherent compute device stores to stdev f75=1 while keeping the
+ * device fence intact, whereas chips without the cap (G15G) emit f75=0 unless
+ * NIR explicitly requests ACCESS_COHERENT. */
 int
 main(void)
 {
@@ -113,33 +113,39 @@ main(void)
       compile_and_inspect(AGX_CHIP_G17P, SCOPE_WORKGROUP, false);
    const struct barrier_compile_stats g16g_device =
       compile_and_inspect(AGX_CHIP_G16G, SCOPE_DEVICE, false);
-   const struct barrier_compile_stats g16g_coherent =
-      compile_and_inspect(AGX_CHIP_G16G, SCOPE_DEVICE, true);
+   const struct barrier_compile_stats g15g_device =
+      compile_and_inspect(AGX_CHIP_G15G, SCOPE_DEVICE, false);
+   const struct barrier_compile_stats g15g_coherent =
+      compile_and_inspect(AGX_CHIP_G15G, SCOPE_DEVICE, true);
 
    if (g17p_device.fences != 1 || g17p_queue.fences != 1 ||
        g17p_workgroup.fences != 0 || g16g_device.fences != 1 ||
-       g16g_coherent.fences != 1) {
+       g15g_device.fences != 1 || g15g_coherent.fences != 1) {
       fprintf(stderr,
               "device fences: G17P device %d, queue family %d, workgroup %d; "
-              "G16G device %d, G16G coherent %d\n",
+              "G16G device %d; G15G device %d, G15G coherent %d\n",
               g17p_device.fences, g17p_queue.fences, g17p_workgroup.fences,
-              g16g_device.fences, g16g_coherent.fences);
+              g16g_device.fences, g15g_device.fences, g15g_coherent.fences);
       return 1;
    }
 
    if (!agx_chip_has_cap(AGX_CHIP_G17P, AGX_CAP_COMPUTE_COHERENT_STORE) ||
-       agx_chip_has_cap(AGX_CHIP_G16G, AGX_CAP_COMPUTE_COHERENT_STORE) ||
+       !agx_chip_has_cap(AGX_CHIP_G16G, AGX_CAP_COMPUTE_COHERENT_STORE) ||
+       agx_chip_has_cap(AGX_CHIP_G15G, AGX_CAP_COMPUTE_COHERENT_STORE) ||
        g17p_device.stdev_total < 2 ||
        g17p_device.stdev_coherent != g17p_device.stdev_total ||
-       g16g_device.stdev_total < 2 || g16g_device.stdev_coherent != 0 ||
-       g16g_coherent.stdev_total < 2 ||
-       g16g_coherent.stdev_coherent != g16g_coherent.stdev_total) {
+       g16g_device.stdev_total < 2 ||
+       g16g_device.stdev_coherent != g16g_device.stdev_total ||
+       g15g_device.stdev_total < 2 || g15g_device.stdev_coherent != 0 ||
+       g15g_coherent.stdev_total < 2 ||
+       g15g_coherent.stdev_coherent != g15g_coherent.stdev_total) {
       fprintf(stderr,
-              "stdev coherent policy: G17P %d/%d, G16G non-coherent %d/%d, "
-              "G16G coherent %d/%d\n",
+              "stdev coherent policy: G17P %d/%d, G16G %d/%d, "
+              "G15G non-coherent %d/%d, G15G coherent %d/%d\n",
               g17p_device.stdev_coherent, g17p_device.stdev_total,
               g16g_device.stdev_coherent, g16g_device.stdev_total,
-              g16g_coherent.stdev_coherent, g16g_coherent.stdev_total);
+              g15g_device.stdev_coherent, g15g_device.stdev_total,
+              g15g_coherent.stdev_coherent, g15g_coherent.stdev_total);
       return 1;
    }
 

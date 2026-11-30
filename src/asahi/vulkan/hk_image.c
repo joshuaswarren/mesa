@@ -411,6 +411,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
+   /* A compute-only device copies and uploads into images only through
+    * compute, which cannot write a compressed multisampled layout: such a copy
+    * would take the graphics meta path (hk_copy_requires_gfx), and the kernel
+    * refuses render commands there.
+    */
+   if (samples > 1 && agx_compute_only(dev)) {
+      perf_debug_dev(dev, "No compression: multisampled on a compute-only device");
+      return false;
+   }
+
    /* Copies must preserve the packed word, including non-canonical shared
     * exponents and NaN payloads. The R32_UINT copy view cannot decode these
     * formats' compression classes. Apply this to modifier queries too, so
@@ -1376,7 +1386,14 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
-   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P)
+   /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
+    * zero from its zeroed memory. */
+   if (info->initialLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+       !hk_chip_zeroed_compression_reads_zero(dev->chip))
+      return false;
+
+   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
+    * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
     * and M5 compress every image hk_g17p_compression.h admits. Other AGX3
     * chips stay plain until their packets are recovered. */
    const bool m5_storage =

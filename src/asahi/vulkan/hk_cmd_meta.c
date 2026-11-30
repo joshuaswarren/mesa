@@ -373,6 +373,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_G17P_BLOCK_MIP,
    HK_META_OBJECT_KEY_AGX3_GEN10_MIP,
    HK_META_OBJECT_KEY_G17P_BUFFER_FILL_PBE,
+   HK_META_OBJECT_KEY_G17P_BUFFER_COPY_PBE,
    HK_META_OBJECT_KEY_G17P_TILED_UPLOAD,
    HK_META_OBJECT_KEY_AGX3_COMPRESSED_BUF2IMG,
    HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
@@ -629,9 +630,11 @@ build_event_wait_shader(void)
    nir_if *valid = nir_push_if(&b, nir_ult(&b, zero, value));
    nir_loop *loop = nir_push_loop(&b);
    nir_def *status = nir_load_global(
-      &b, 1, 32, address, .align_mul = sizeof(uint32_t),
+      &b, 2, 32, address, .align_mul = sizeof(uint64_t),
       .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-   nir_break_if(&b, nir_ieq(&b, status, value));
+   nir_def *nonzero =
+      nir_ior(&b, nir_channel(&b, status, 0), nir_channel(&b, status, 1));
+   nir_break_if(&b, nir_ine_imm(&b, nonzero, 0));
    nir_pop_loop(&b, loop);
    nir_pop_if(&b, valid);
 
@@ -4119,6 +4122,229 @@ hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
    batch->groups += groups;
 }
 
+static bool
+hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
+                             const struct hk_buffer *buffer,
+                             uint64_t address, uint64_t offset,
+                             uint64_t size, uint64_t min_size,
+                             struct hk_native_pbe_descriptor *pbe)
+{
+   const struct hk_physical_device *pdev =
+      (const struct hk_physical_device *)dev->vk.physical;
+   if (!agx_chip_native_or_m5(dev->dev.chip) || buffer->va ||
+       size < min_size || ((address | offset | size) & 15) ||
+       !address || size > UINT64_MAX - address ||
+       size / 16 > pdev->vk.properties.maxTexelBufferElements)
+      return false;
+
+   /* Match CreateBufferView's ordinary RGBA32_UINT linear PBE. Let the
+    * existing codec prove address, stride and dimension representability. */
+   struct AGX_PBE semantic = {
+      AGX_PBE_header,
+      .dimension = AGX_TEXTURE_DIMENSION_2D,
+      .layout = AGX_LAYOUT_LINEAR,
+      .channels = AGX_CHANNELS_R32G32B32A32,
+      .type = AGX_TEXTURE_TYPE_UINT,
+      .swizzle_r = 0, .swizzle_g = 1, .swizzle_b = 2, .swizzle_a = 3,
+      .buffer = address,
+      .width = AGX_TEXTURE_BUFFER_WIDTH,
+      .height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH),
+      .stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4,
+      .layers = 1,
+      .levels = 1,
+   };
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   if (!hk_pack_native_pbe(generation, pbe, &semantic))
+      return false;
+
+   /* The last stored texel must stay in the codec's supported address domain
+    * too; size and address were already checked for alignment and overflow. */
+   semantic.buffer = address + size - 16;
+   struct hk_native_pbe_descriptor last;
+   return hk_pack_native_pbe(generation, &last, &semantic);
+}
+
+/* Separate minimum transfer sizes for AGX3/M5 PBE buffer policies.
+ *
+ * Fill is write-only and wins once the destination fills most of SLC
+ * (>= 32 MiB) on G17P and M5. Copy touches both source and destination
+ * (2 * size) and is gated by AGX_CAP_PBE_QUEUED_BUFFER_COPY: >= 32 MiB
+ * (64 MiB combined) strictly exceeds SLC and wins on chips whose queued PBE
+ * buffer copies do not serialize (G17C: +11.5% at d=8, parity at d=1/4,
+ * avoiding the 24-28 MiB SLC-edge regression; G17G: -2.5% GPU time per
+ * 64 MiB copy at d=1/4/8, +5% at d=8), while G17P stays on the batched
+ * compute copy path (-2.27% / -7.14% at d=4/8) and the other M5 SKUs stay
+ * off until measured on hardware. */
+#define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
+#define HK_G17P_COPY_PBE_MIN_SIZE (32u << 20)
+
+/* Large buffer-to-buffer copies whose combined source+destination working set
+ * exceeds SLC benefit from writing the destination through a linear
+ * RGBA32_UINT PBE storage texel buffer: PBE stores bypass L2 write-allocate
+ * / RFO traffic, leaving more cache capacity for source reads and overlapping
+ * copies. */
+static void
+hk_g17p_copy_buffer_pbe(struct hk_cmd_buffer *cmd, uint64_t src_addr,
+                        VkBuffer dst_buffer, uint64_t dst_addr,
+                        VkDeviceSize dst_offset, VkDeviceSize size,
+                        const struct hk_native_pbe_descriptor *expected)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint32_t key = HK_META_OBJECT_KEY_G17P_BUFFER_COPY_PBE;
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo desc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   const struct {
+      uint64_t src_addr;
+      uint32_t elements;
+      uint32_t pad;
+   } push = {src_addr, size / 16, 0};
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(push),
+   };
+   VkPipelineLayout layout;
+   VkResult result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, &desc_info, &push_range,
+      &key, sizeof(key), &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (pipeline == VK_NULL_HANDLE) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "hk-meta-copy-buffer-pbe");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_variable *image = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT), "dest");
+      image->data.descriptor_set = 0;
+      image->data.binding = 0;
+      image->data.image.format = PIPE_FORMAT_R32G32B32A32_UINT;
+      image->data.access = ACCESS_NON_READABLE;
+      nir_def *index = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *src = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0));
+      nir_def *elements = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+      nir_push_if(&b, nir_ult(&b, index, elements));
+      nir_def *addr = nir_iadd(&b, src, nir_ishl_imm(&b, nir_u2u64(&b, index), 4));
+      nir_def *val =
+         nir_load_global(&b, 4, 32, addr, .align_mul = 16, .align_offset = 0);
+      nir_image_deref_store(
+         &b, &nir_build_deref_var(&b, image)->def, nir_pad_vec4(&b, index),
+         nir_imm_int(&b, 0), val, nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false,
+         .format = PIPE_FORMAT_R32G32B32A32_UINT, .src_type = nir_type_uint32);
+      nir_pop_if(&b, NULL);
+
+      const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+         .nir = b.shader,
+      };
+      const VkComputePipelineCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = &nir_info,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pName = "main",
+         },
+         .layout = layout,
+      };
+      result = vk_meta_create_compute_pipeline(
+         &dev->vk, &dev->meta, &info, &key, sizeof(key), &pipeline);
+      ralloc_free(b.shader);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+   }
+
+   const VkBufferViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = dst_buffer,
+      .format = VK_FORMAT_R32G32B32A32_UINT,
+      .offset = dst_offset,
+      .range = size,
+   };
+   VkBufferView view;
+   result = vk_meta_create_buffer_view(&cmd->vk, &dev->meta, &view_info, &view);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   VK_FROM_HANDLE(hk_buffer_view, native_view, view);
+   if (memcmp(&native_view->pbe, expected, sizeof(*expected)) != 0) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      return;
+   }
+
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      .pTexelBufferView = &view,
+   };
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   disp->CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 layout, 0, 1, &write);
+   disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(cb, DIV_ROUND_UP(push.elements, 256), 1, 1);
+
+   if (cmd->current_cs.cs) {
+      hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                dst_addr, size);
+   }
+}
+
+static void
+hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
+                          struct hk_copy_batch *batch,
+                          struct hk_buffer *src_buffer,
+                          struct hk_buffer *dst_buffer,
+                          VkBuffer dst_handle,
+                          uint64_t src, uint64_t dst,
+                          VkDeviceSize dst_offset, VkDeviceSize size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (src_buffer->sparse_map) {
+      hk_g17p_sparse_buffer_copy(cmd, src_buffer, src, dst, size);
+      return;
+   }
+
+   struct hk_native_pbe_descriptor pbe;
+   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+       src && (src & 15) == 0 && size <= UINT64_MAX - src &&
+       hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, dst_offset,
+                                    size, HK_G17P_COPY_PBE_MIN_SIZE, &pbe) &&
+       (dst + size <= src || src + size <= dst)) {
+      hk_copy_batch_flush(cmd, batch);
+      hk_g17p_copy_buffer_pbe(cmd, src, dst_handle, dst, dst_offset, size,
+                              &pbe);
+      return;
+   }
+
+   hk_copy_batch_add(cmd, batch, src, dst, size);
+}
+
 static void
 hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 {
@@ -4126,13 +4352,14 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (agx_chip_native_or_m5(dev->dev.chip)) {
+      VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+      VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       struct hk_copy_batch batch = {0};
       /* Retain the aligned 16-byte bulk path even when the original
        * region has a scalar tail, as hk_cmd_copy does for libagx. */
       for (unsigned i = 0; i < info->regionCount; i++) {
-         VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
          VkBufferCopy2 region = info->pRegions[i];
          uint64_t src = hk_buffer_address_rw(src_buffer, region.srcOffset);
          uint64_t dst = vk_meta_buffer_address(
@@ -4141,19 +4368,17 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
              (region.size & 15) != 0) {
             const VkDeviceSize tail = region.size & 15;
             region.size -= tail;
-            if (src_buffer->sparse_map)
-               hk_g17p_sparse_buffer_copy(cmd, src_buffer, src, dst,
-                                          region.size);
-            else
-               hk_copy_batch_add(cmd, &batch, src, dst, region.size);
+            hk_xfer_copybuffer2_range(cmd, &batch, src_buffer, dst_buffer,
+                                      info->dstBuffer, src, dst,
+                                      region.dstOffset, region.size);
             src += region.size;
             dst += region.size;
+            region.dstOffset += region.size;
             region.size = tail;
          }
-         if (src_buffer->sparse_map)
-            hk_g17p_sparse_buffer_copy(cmd, src_buffer, src, dst, region.size);
-         else
-            hk_copy_batch_add(cmd, &batch, src, dst, region.size);
+         hk_xfer_copybuffer2_range(cmd, &batch, src_buffer, dst_buffer,
+                                   info->dstBuffer, src, dst,
+                                   region.dstOffset, region.size);
       }
       hk_copy_batch_flush(cmd, &batch);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -6833,48 +7058,6 @@ hk_g17p_fill_buffer_pbe(struct hk_cmd_buffer *cmd, VkBuffer buffer,
    disp->CmdDispatch(cb, DIV_ROUND_UP(push.elements, 64), 1, 1);
 }
 
-static bool
-hk_g17p_fill_buffer_pbe_supported(const struct hk_device *dev,
-                                  const struct hk_buffer *buffer,
-                                  uint64_t address, uint64_t offset,
-                                  uint64_t size,
-                                  struct hk_native_pbe_descriptor *pbe)
-{
-   const struct hk_physical_device *pdev =
-      (const struct hk_physical_device *)dev->vk.physical;
-   if (!agx_chip_native_or_m5(dev->dev.chip) || buffer->va ||
-       size < (64u << 20) || ((address | offset | size) & 15) ||
-       !address || size > UINT64_MAX - address ||
-       size / 16 > pdev->vk.properties.maxTexelBufferElements)
-      return false;
-
-   /* Match CreateBufferView's ordinary RGBA32_UINT linear PBE. Let the
-    * existing codec prove address, stride and dimension representability. */
-   struct AGX_PBE semantic = {
-      AGX_PBE_header,
-      .dimension = AGX_TEXTURE_DIMENSION_2D,
-      .layout = AGX_LAYOUT_LINEAR,
-      .channels = AGX_CHANNELS_R32G32B32A32,
-      .type = AGX_TEXTURE_TYPE_UINT,
-      .swizzle_r = 0, .swizzle_g = 1, .swizzle_b = 2, .swizzle_a = 3,
-      .buffer = address,
-      .width = AGX_TEXTURE_BUFFER_WIDTH,
-      .height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH),
-      .stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4,
-      .layers = 1,
-      .levels = 1,
-   };
-   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
-   if (!hk_pack_native_pbe(generation, pbe, &semantic))
-      return false;
-
-   /* The last stored texel must stay in the codec's supported address domain
-    * too; size and address were already checked for alignment and overflow. */
-   semantic.buffer = address + size - 16;
-   struct hk_native_pbe_descriptor last;
-   return hk_pack_native_pbe(generation, &last, &semantic);
-}
-
 static void
 hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
@@ -6892,8 +7075,8 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       struct hk_native_pbe_descriptor pbe;
-      if (hk_g17p_fill_buffer_pbe_supported(dev, buffer, address, dstOffset,
-                                           size, &pbe))
+      if (hk_g17p_buffer_pbe_supported(dev, buffer, address, dstOffset,
+                                       size, HK_G17P_FILL_PBE_MIN_SIZE, &pbe))
          hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, size, data, &pbe);
       else
          vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
@@ -6918,6 +7101,46 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 }
 
 static void
+hk_append_imm_write_dedup(struct hk_cs *cs, uint64_t addr, uint32_t value,
+                          bool ordered)
+{
+   if (!cs->imm_writes.data)
+      cs->imm_writes = UTIL_DYNARRAY_INIT;
+
+   unsigned n =
+      util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
+
+   /* Ordered batches (containing buffer markers) preserve exact submission
+    * order across distinct addresses via libagx_write_u32s_ordered(), so only
+    * coalesce back-to-back writes to the same address. Unordered 4B updates
+    * deduplicate across the batch while small, then switch to the ordered
+    * kernel to bound CPU scan cost without risking parallel write races. */
+   if (ordered || n >= 64)
+      cs->imm_writes_ordered = true;
+
+   if (cs->imm_writes_ordered) {
+      if (n > 0) {
+         struct libagx_imm_write *last =
+            util_dynarray_element(&cs->imm_writes, struct libagx_imm_write,
+                                  n - 1);
+         if (last->address == addr) {
+            last->value = value;
+            return;
+         }
+      }
+   } else {
+      util_dynarray_foreach(&cs->imm_writes, struct libagx_imm_write, w) {
+         if (w->address == addr) {
+            w->value = value;
+            return;
+         }
+      }
+   }
+   struct libagx_imm_write imm = {.address = addr, .value = value};
+   util_dynarray_append(&cs->imm_writes, imm);
+}
+
+static void
 hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    VkDeviceSize dstOffset, VkDeviceSize dstRange,
                    const void *pData)
@@ -6925,6 +7148,26 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
+   if (range == sizeof(uint32_t) && ((dstOffset & 3) == 0)) {
+      const bool saved_imm = cmd->state.imm_write_recording;
+      cmd->state.imm_write_recording = true;
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+      cmd->state.imm_write_recording = saved_imm;
+      if (cs) {
+         uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+         uint32_t val;
+         memcpy(&val, pData, sizeof(val));
+         hk_append_imm_write_dedup(cs, addr, val, false);
+         return;
+      }
+   }
+
+   if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
+      hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -6933,8 +7176,6 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
    }
-
-   size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
 
    hk_cmd_copy(cmd,
                vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
@@ -7026,6 +7267,9 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
+      return;
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -7151,4 +7395,250 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    hk_xfer_updatebuffer(commandBuffer, dstBuffer, dstOffset, dstRange, pData);
    hk_sync_xfer_end(cmd);
    cmd->state.deferred_clear_hold = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
+                            VkPipelineStageFlags2 stage, VkBuffer dstBuffer,
+                            VkDeviceSize dstOffset, uint32_t marker)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+
+   const uint8_t src_kinds = hk_sync_kinds_src(stage);
+   uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+   if (cmd->state.deferred_clear_count) {
+      if (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER))
+         hk_flush_deferred_clears(cmd);
+      else
+         hk_deferred_clears_hold_buffer(cmd, addr, sizeof(uint32_t));
+   }
+
+   if (cmd->sync.in_pass || cmd->current_cs.gfx) {
+      /* Inside an active render pass: coalesce into post_gfx without splitting
+       * the render pass or blocking suspend/resume. Record transfer history
+       * and any requested non-render source dependencies on post_gfx.
+       *
+       * If post_gfx already exists from before a lazily-created render stream
+       * (for example, a marker before the first draw of a resumed pass or
+       * after a mid-pass split) and this marker's source scope reaches a
+       * stream newer than post_gfx, close the earlier post_gfx first so the
+       * new marker stream follows both the newer source and the earlier
+       * marker batch in list order without creating a forward dependency. */
+      if (cmd->current_cs.post_gfx &&
+          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                        src_kinds | HK_SYNC_XFER))
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+      hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+      if (cs) {
+         hk_sync_note_marker_stream(cmd, cs, src_kinds);
+         cmd->sync.in_pass_marker_cs = cs;
+         hk_append_imm_write_dedup(cs, addr, marker, true);
+      }
+      hk_sync_xfer_end(cmd);
+      cmd->state.deferred_clear_hold = false;
+      return;
+   }
+
+   hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
+   const bool saved_imm = cmd->state.imm_write_recording;
+   cmd->state.imm_write_recording = true;
+   struct hk_cs *cs = hk_sync_get_marker_cs(cmd, src_kinds);
+   cmd->state.imm_write_recording = saved_imm;
+   if (cs)
+      hk_append_imm_write_dedup(cs, addr, marker, true);
+   hk_sync_xfer_end(cmd);
+   cmd->state.deferred_clear_hold = false;
+}
+
+VkBuffer
+hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
+                        uint64_t size_B, VkAddressCommandFlagsKHR flags,
+                        uint64_t *offset_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   *offset_B = 0;
+   const struct hk_buffer *sparse =
+      hk_address_command_buffer(dev, address, flags, offset_B);
+   if (sparse)
+      return hk_buffer_to_handle((struct hk_buffer *)sparse);
+
+   const VkBufferUsageFlags2 usage =
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
+   const VkBufferUsageFlags2CreateInfo usage_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+      .usage = usage,
+   };
+   const VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = &usage_info,
+      .size = MAX2(size_B, 1),
+      .usage = (VkBufferUsageFlags)usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+
+   VkBuffer handle;
+   VkResult result =
+      vk_meta_create_buffer(&cmd->vk, &dev->meta, &info, &handle);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return VK_NULL_HANDLE;
+   }
+
+   VK_FROM_HANDLE(hk_buffer, buffer, handle);
+   buffer->vk.device_address = address;
+   return handle;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      const uint64_t size_B = region->srcRange.size;
+      if (!size_B)
+         continue;
+
+      uint64_t src_off, dst_off;
+      VkBuffer src = hk_address_range_buffer(
+         cmd, region->srcRange.address, size_B, region->srcFlags, &src_off);
+      VkBuffer dst = hk_address_range_buffer(
+         cmd, region->dstRange.address, size_B, region->dstFlags, &dst_off);
+      if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE)
+         return;
+
+      const VkBufferCopy2 copy = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+         .srcOffset = src_off,
+         .dstOffset = dst_off,
+         .size = size_B,
+      };
+      const VkCopyBufferInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+         .srcBuffer = src,
+         .dstBuffer = dst,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyBuffer2(commandBuffer, &info);
+   }
+}
+
+static bool
+hk_memory_image_region(struct hk_cmd_buffer *cmd,
+                       const VkDeviceMemoryImageCopyKHR *region,
+                       VkBuffer *buffer, VkBufferImageCopy2 *copy)
+{
+   uint64_t offset_B;
+   *buffer = hk_address_range_buffer(cmd, region->addressRange.address,
+                                     region->addressRange.size,
+                                     region->addressFlags, &offset_B);
+   *copy = (VkBufferImageCopy2){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .bufferOffset = offset_B,
+      .bufferRowLength = region->addressRowLength,
+      .bufferImageHeight = region->addressImageHeight,
+      .imageSubresource = region->imageSubresource,
+      .imageOffset = region->imageOffset,
+      .imageExtent = region->imageExtent,
+   };
+   return *buffer != VK_NULL_HANDLE;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      VkBuffer src;
+      VkBufferImageCopy2 copy;
+      if (!hk_memory_image_region(cmd, region, &src, &copy))
+         return;
+
+      const VkCopyBufferToImageInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+         .srcBuffer = src,
+         .dstImage = pCopyMemoryInfo->image,
+         .dstImageLayout = region->imageLayout,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyBufferToImage2(commandBuffer, &info);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; ++r) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
+      VkBuffer dst;
+      VkBufferImageCopy2 copy;
+      if (!hk_memory_image_region(cmd, region, &dst, &copy))
+         return;
+
+      const VkCopyImageToBufferInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+         .srcImage = pCopyMemoryInfo->image,
+         .srcImageLayout = region->imageLayout,
+         .dstBuffer = dst,
+         .regionCount = 1,
+         .pRegions = &copy,
+      };
+      hk_CmdCopyImageToBuffer2(commandBuffer, &info);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkDeviceAddressRangeKHR *pDstRange,
+                    VkAddressCommandFlagsKHR dstFlags, uint32_t data)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (!pDstRange->size)
+      return;
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
+                                          pDstRange->size, dstFlags, &offset_B);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdFillBuffer(commandBuffer, dst, offset_B, pDstRange->size, data);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags, VkDeviceSize dataSize,
+                      const void *pData)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (!dataSize)
+      return;
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
+                                          MAX2(pDstRange->size, dataSize),
+                                          dstFlags, &offset_B);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdUpdateBuffer(commandBuffer, dst, offset_B, dataSize, pData);
 }

@@ -288,11 +288,24 @@ for start in range(32):
          ('extr_agx', a, b, start, 0)),
     ])
 
+# ushr uses only the low 5 bits of its count (SM5 semantics), and the main
+# nir_opt_algebraic has already stripped explicit masks on that basis. Fuse to
+# ubfe, not ubitfield_extract: ubfe is defined to take its offset and width
+# modulo 32, which is exactly ushr's behaviour, so the fused form cannot be
+# poisoned by a later pass reasoning about an out-of-range bitfield_extract.
+#
+# The hardware is the part that does not wrap: bfeil reads zero for an offset
+# >= 32, and lower_sm5_shift runs after this pass, so a ushr consumed here is
+# never masked by it. Keep an explicit modulo unless the count is a constant
+# already in range; it costs nothing, because it CSEs with the mask the shader
+# had before the fusion.
 fuse_ubfe = []
 for bits in range(1, 32):
     fuse_ubfe.extend([
-        (('iand', ('ushr', 'a@32', b), (1 << bits) - 1),
-         ('ubitfield_extract', a, b, bits))
+        (('iand', ('ushr', 'a@32', '#b(is_ult_32)'), (1 << bits) - 1),
+         ('ubfe', a, b, bits)),
+        (('iand', ('ushr', 'a@32', 'b(is_not_const)'), (1 << bits) - 1),
+         ('ubfe', a, ('iand', b, 31), bits)),
     ])
 
 fold_byte_swap = [
@@ -687,6 +700,14 @@ fold_aligned_masks = [
     (('iand', ('iadd', 'a@32(agx_is_multiple_of_4)', 'b@32'), 3), ('iand', 'b', 3)),
     (('iand', ('iadd', 'a@32(agx_is_multiple_of_8)', 'b@32'), 7), ('iand', 'b', 7)),
     (('iand', ('iadd', 'a@32(agx_is_multiple_of_16)', 'b@32'), 15), ('iand', 'b', 15)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_32)', 'b@32'), 31), ('iand', 'b', 31)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_64)', 'b@32'), 63), ('iand', 'b', 63)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_128)', 'b@32'), 127), ('iand', 'b', 127)),
+    (('iand', ('iadd', 'a@32(agx_is_multiple_of_256)', 'b@32'), 255), ('iand', 'b', 255)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 1), ('ushr', 'a', 1)),
+    (('iand', ('ushr', 'a@32(agx_is_multiple_of_4)', 1), 0xfffffffe), ('ushr', 'a', 1)),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_2)', 1), 1), 'a'),
+    (('ishl', ('ushr', 'a@32(agx_is_multiple_of_4)', 2), 2), 'a'),
     (('iand', ('iand', 'x@32', '#c'), '#d'), ('iand', 'x', ('iand', c, d))),
     (('iand', 'x@32', 0xffffffff), 'x'),
     (('iadd(agx_iadd_disjoint_masks)', ('iand', 'x@32', '#c'), ('iand', 'x@32', '#d')),
@@ -701,6 +722,18 @@ m5_narrow_to_float = [
     (('u2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('i2f32', ('u2u32', 'a@16')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@16')), ('u2f32', a)),
+    (('u2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('i2f32', ('iand', ('u2u32', 'a@16'), '#c(agx_is_non_byte_mask16)')),
+     ('u2f32', ('iand@16', 'a', ('u2u16', 'c')))),
+    (('u2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('i2f32', ('ushr', ('u2u32', 'a@16'), '#k(agx_is_shift_1_to_15)')),
+     ('u2f32', ('ushr@16', 'a', 'k'))),
+    (('u2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
+    (('i2f32', ('ubitfield_extract(agx_is_top_bits_ubfe16)', ('u2u32', 'a@16'), '#o', '#b')),
+     ('u2f32', ('ushr@16', 'a', 'o'))),
 ]
 
 def main():

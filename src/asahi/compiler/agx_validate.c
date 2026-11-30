@@ -220,7 +220,11 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
       if ((I->op == AGX_OPCODE_LOCAL_LOAD ||
            I->op == AGX_OPCODE_STACK_LOAD) && I->memory_is_packed) {
          assert(agx_isa_is_agx3(ctx->key->dev.encoding));
-         assert(I->format == AGX_FORMAT_I8 && I->dest[d].size == AGX_SIZE_16);
+         const bool packed_local_word =
+            I->op == AGX_OPCODE_LOCAL_LOAD && I->dest[d].size == AGX_SIZE_32 &&
+            I->mask == 0xf;
+         assert(I->format == AGX_FORMAT_I8 &&
+                (I->dest[d].size == AGX_SIZE_16 || packed_local_word));
          return DIV_ROUND_UP(util_bitcount(I->mask), 2);
       }
       if (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_is_packed) {
@@ -350,8 +354,12 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return 2 * size;
 
    case AGX_OPCODE_MATMAD16_AGX3:
-      return s == 2 ? 16 : 8;
+      if (s == 2 && (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM))
+         return 0;
+      return s == 2 ? 16 : (agx3_matrix_input_is_int8(I->matrix_type & 15) ? 4 : 8);
    case AGX_OPCODE_MATMAD8_AGX3:
+      if (s == 2 && (I->matrix_type & AGX3_MATRIX_ZERO_ACCUM))
+         return 0;
       if (I->matrix_type & AGX3_MATRIX_ACCUM_F16)
          return 2;
       return s == 2 || (I->matrix_type & 15) == 2 ? 4 : 2;
