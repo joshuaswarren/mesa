@@ -1954,9 +1954,9 @@ bounded_descriptor_always_valid(nir_def *base, nir_def *bound)
       lo = nir_scalar_chase_alu_src(base_s, 0);
       hi = nir_scalar_chase_alu_src(base_s, 1);
    } else if (op == nir_op_pack_64_2x32) {
-      nir_scalar vec = nir_scalar_chase_alu_src(base_s, 0);
-      lo = nir_scalar_resolved(vec.def, 0);
-      hi = nir_scalar_resolved(vec.def, 1);
+      nir_alu_instr *alu = nir_def_as_alu(base_s.def);
+      lo = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      hi = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[1]);
    } else {
       return false;
    }
@@ -4942,6 +4942,9 @@ hk_g17p_pbe_record(nir_builder *b, nir_scalar s)
       return NULL;
 
    nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_amul &&
+       op != nir_op_ishl)
+      return NULL;
    nir_scalar x = nir_scalar_chase_alu_src(s, 0);
    nir_scalar y = nir_scalar_chase_alu_src(s, 1);
 
@@ -5206,6 +5209,9 @@ hk_nir_constant_offset(nir_scalar s, unsigned depth, uint64_t *value)
       return false;
 
    const nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_u2u32 && op != nir_op_u2u64 && op != nir_op_iadd &&
+       op != nir_op_imul && op != nir_op_amul && op != nir_op_ishl)
+      return false;
    uint64_t a, b = 0;
    if (!hk_nir_constant_offset(nir_scalar_chase_alu_src(s, 0), depth - 1, &a))
       return false;

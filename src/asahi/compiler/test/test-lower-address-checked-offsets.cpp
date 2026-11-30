@@ -489,4 +489,64 @@ TEST(LowerAddressCheckedOffsets, ZeroExtendedByteOffsetGuardProof)
    EXPECT_EQ(run_s32_loop(0, 32, 16u), 0);
 }
 
+TEST(LowerAddressCheckedOffsets, UnsupportedExitConditionGivesNoProof)
+{
+   /* The loop exit proves `iv + 224` cannot wrap only when it is a recognized
+    * comparison. An exit on an unsupported unary op (fisfinite) proves
+    * nothing, so the constant byte offset must not fold. */
+   for (bool unary : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "unary-exit");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *limit = nir_bcsel(&b, nir_uge(&b, n, nir_imm_int(&b, 224)),
+                                 nir_iadd_imm(&b, n, -224), nir_imm_int(&b, 0));
+
+      nir_variable *iv_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *sum_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+      nir_store_var(&b, iv_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, sum_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *iv = nir_load_var(&b, iv_var);
+      nir_break_if(&b, unary ? nir_fisfinite(&b, nir_ixor(&b, iv, n))
+                             : nir_uge(&b, iv, limit));
+      nir_def *idx = nir_iadd_imm(&b, iv, 224);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 3));
+      nir_def *v = nir_load_global(&b, 2, 32, addr, .align_mul = 8);
+      nir_store_var(&b, sum_var,
+                    nir_iadd(&b, nir_load_var(&b, sum_var), nir_channel(&b, v, 0)),
+                    1);
+      nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 256), 1);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_load_var(&b, sum_var), out, .align_mul = 4);
+      nir_lower_vars_to_ssa(b.shader);
+      agx_nir_lower_address(b.shader, true, true, false);
+      nir_validate_shader(b.shader, "unary-exit");
+
+      int16_t folded = 0;
+      bool found = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_load_agx)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            folded = (int16_t)(nir_intrinsic_base(ld) >>
+                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+            found = true;
+         }
+      }
+      EXPECT_TRUE(found) << "unary=" << unary;
+      EXPECT_EQ(folded, unary ? 0 : 1792) << "unary=" << unary;
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
