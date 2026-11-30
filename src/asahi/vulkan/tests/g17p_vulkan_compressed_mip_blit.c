@@ -15,8 +15,8 @@
  *   --shim            no-op DRM shim: nothing executes, skip readback
  *   --expect-compute  require that recording the blit chains logs a render
  *                     pass only for the levels hk stores through the PBE
- *                     (HK_G17P_MIP_PBE_MIN_TEXELS) and that the images are
- *                     compressed (needs ASAHI_MESA_DEBUG=perf)
+ *                     (HK_G17P_MIP_PBE_MIN_TEXELS) and that compressed uploads
+ *                     use the render path (needs ASAHI_MESA_DEBUG=perf)
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -395,8 +395,14 @@ run_case(const struct test_case *t, bool readback, bool expect_compute)
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {w, h, 1},
    };
+   if (expect_compute)
+      capture_begin();
    vkCmdCopyBufferToImage(cmd, t->row_length ? padded_buf : upload_buf, image,
                           VK_IMAGE_LAYOUT_GENERAL, 1, &up);
+   if (expect_compute && capture_end("Rendering ") == 0) {
+      fprintf(stderr, "%s: FAIL: expected a render upload\n", name);
+      failures++;
+   }
    barrier(cmd);
 
    if (expect_compute)
@@ -550,8 +556,7 @@ struct layered_case {
  * and has padded rows and padded layer heights (bufferImageHeight), with
  * the padding filled so that a misaddressed row or layer reads back wrong.
  * Every uploaded level of every layer is read back and compared bit for bit.
- * With --expect-compute, recording the copy must log no render pass: every
- * region qualifies for the compute upload through the compressed PBE. */
+ * With --expect-compute, check the render upload as well as compression. */
 static void
 run_layered_upload(const struct layered_case *t, bool readback,
                    bool expect_compute)
@@ -637,8 +642,8 @@ run_layered_upload(const struct layered_case *t, bool readback,
       capture_begin();
    vkCmdCopyBufferToImage(cmd, src_buf, image, VK_IMAGE_LAYOUT_GENERAL,
                           t->region_count, regions);
-   if (expect_compute && capture_end("Rendering ") != 0) {
-      fprintf(stderr, "%s: FAIL: the upload recorded a render pass\n", name);
+   if (expect_compute && capture_end("Rendering ") == 0) {
+      fprintf(stderr, "%s: FAIL: expected a render upload\n", name);
       failures++;
    }
    barrier(cmd);
@@ -727,6 +732,7 @@ main(int argc, char **argv)
     * levels soon fall below the 16-pixel compression limit, and BGRA. */
    static const struct test_case cases[] = {
       {VK_FORMAT_R8G8B8A8_UNORM, 1920, 1080},
+      {VK_FORMAT_R8G8B8A8_UNORM, 2048, 2048},
       {VK_FORMAT_R8G8B8A8_UNORM, 256, 256},
       {VK_FORMAT_R8G8B8A8_UNORM, 129, 127},
       {VK_FORMAT_R8G8B8A8_UNORM, 1000, 40},
