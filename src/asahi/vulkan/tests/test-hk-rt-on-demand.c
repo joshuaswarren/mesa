@@ -267,9 +267,11 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
    T(what, !dev->gen1_native_graphics_rq && !dev->gen1_native_fragment_rq);
+   /* The software layout, with the Morton sort one dispatch per pass as on
+    * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
-              !dev->accel_struct_args.morton_phase_dispatch);
+              dev->accel_struct_args.morton_phase_dispatch);
    hk_gen1_rq_finish(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&

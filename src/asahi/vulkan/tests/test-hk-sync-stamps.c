@@ -532,6 +532,208 @@ test_consecutive_stamps_coalesce(void)
    }
 }
 
+/* A timestamp-only carrier touches no query word, so submission gives its
+ * compute command DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
+ * (hk_query_stamps_conflict() with no recorded range; the flag itself is
+ * pinned in hk_query_no_access_test) and the kernel never holds it on the
+ * host for an earlier command's stamp. */
+static bool
+no_query_access(const struct hk_cs *cs)
+{
+   return !cs->query_access && !cs->query_access_untracked &&
+          !cs->query_access_ranges.size;
+}
+
+static struct hk_cmd_buffer *
+new_host_published_cmd(enum agx_chip chip, bool exact)
+{
+   struct hk_cmd_buffer *cmd = new_cmd(chip, exact);
+   hk_cmd_buffer_device(cmd)->dev.params.features |=
+      DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   return cmd;
+}
+
+/* Where the kernel publishes stamps on the host, a later stamp is not a copy
+ * of the one before: each gets a timestamp-only carrier, and no copy launch
+ * reads a stamp still waiting for its writer to retire. Each carrier waits
+ * for the command whose stamp precedes it, so the stamps stay in order. */
+static void
+test_host_published_stamps_get_carriers(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         record_count = 0;
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *d = dispatch(cmd);
+         for (unsigned i = 0; i < 3; ++i)
+            stamp_all(cmd, i);
+         T("first stamp ends the dispatch", is_end(d, 0));
+         T("no copies pend", !cmd->sync.stamp_copy_count && !record_count);
+         T("each later stamp has a carrier",
+           list_length(&cmd->control_streams) == 3 &&
+           stamped_streams(cmd) == 3);
+         struct hk_cs *k1 = list_entry(d->node.next, struct hk_cs, node);
+         struct hk_cs *k2 = last_cs(cmd);
+         T("carriers hold the stamps in order",
+           is_end(k1, 1) && is_end(k2, 2) &&
+           (k1->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           (k2->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP);
+         T("each carrier follows the stamp before it",
+           k1->type == HK_CS_CDM && k2->type == HK_CS_CDM &&
+           k1->sync.dep[HK_SYNC_CDM].cut == d &&
+           k2->sync.dep[HK_SYNC_CDM].cut == k1 &&
+           !k1->sync.dep[HK_SYNC_VDM].cut && !k2->sync.dep[HK_SYNC_VDM].cut);
+         T("carriers touch no query word",
+           no_query_access(k1) && no_query_access(k2));
+         T("host-published recording resolves",
+           submit(new_queue(exact), &cmd, 1));
+         T("resolved carriers wait for the command before them",
+           d->sync.index < k1->sync.index && k1->sync.index < k2->sync.index &&
+           (exact ? k1->sync.prior[HK_SYNC_CDM] >= d->sync.index ||
+                       k1->sync.barrier[HK_SYNC_CDM] == d->sync.index
+                  : k1->sync.barrier[HK_SYNC_CDM] == d->sync.index) &&
+           (exact ? k2->sync.prior[HK_SYNC_CDM] >= k1->sync.index ||
+                       k2->sync.barrier[HK_SYNC_CDM] == k1->sync.index
+                  : k2->sync.barrier[HK_SYNC_CDM] == k1->sync.index));
+
+         /* After a render: the carrier waits for the render's end stamp. */
+         record_count = 0;
+         struct hk_cmd_buffer *rcmd = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *r = render(rcmd);
+         stamp_all(rcmd, 0);
+         stamp_all(rcmd, 1);
+         struct hk_cs *rk = last_cs(rcmd);
+         T("render: the later stamp has a carrier after the render",
+           is_end(r, 0) && rk != r && rk->type == HK_CS_CDM &&
+           is_end(rk, 1) && !rcmd->sync.stamp_copy_count && !record_count &&
+           (rk->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           rk->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(rk));
+         T("render: recording resolves", submit(new_queue(exact), &rcmd, 1));
+         T("render: the resolved carrier waits for the render alone",
+           rk->sync.barrier[HK_SYNC_VDM] == r->sync.index &&
+           rk->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+
+         /* A run longer than HK_SYNC_STAMP_CARRIER_RUN: that many carriers,
+          * then copies of the last one, so the run does not cost a command
+          * per stamp. */
+         for (unsigned store_kinds = 0; store_kinds < 2; ++store_kinds) {
+            record_count = 0;
+            struct hk_cmd_buffer *lcmd = new_host_published_cmd(chips[c], exact);
+            struct hk_cs *ld = dispatch(lcmd);
+            const unsigned extra = 5;
+            const unsigned run = 1 + HK_SYNC_STAMP_CARRIER_RUN + extra;
+            for (unsigned i = 0; i < run; ++i) {
+               stamp_all(lcmd, i);
+               /* Where a carrier needs an executable store, the store's launch
+                * gives the carrier kinds of its own (stamp_carrier_launch());
+                * the run still counts it. */
+               struct hk_cs *last = last_cs(lcmd);
+               if (store_kinds && last != ld && last->timestamp.end.handle)
+                  last->sync.kind |= HK_SYNC_COMPUTE;
+            }
+            bool chained = is_end(ld, 0);
+            struct hk_cs *prev = ld;
+            unsigned q = 1;
+            list_for_each_entry(struct hk_cs, cs, &lcmd->control_streams, node) {
+               if (cs == ld)
+                  continue;
+               chained &= is_end(cs, q++) &&
+                          cs->sync.dep[HK_SYNC_CDM].cut == prev &&
+                          no_query_access(cs) &&
+                          (cs->sync.kind & HK_SYNC_STREAM_KINDS) ==
+                             (store_kinds ? HK_SYNC_STAMP | HK_SYNC_COMPUTE
+                                          : HK_SYNC_STAMP);
+               prev = cs;
+            }
+            T("long run: carriers up to the limit, each after the last",
+              chained && q == 1 + HK_SYNC_STAMP_CARRIER_RUN &&
+              list_length(&lcmd->control_streams) ==
+                 1 + HK_SYNC_STAMP_CARRIER_RUN);
+            bool copies = lcmd->sync.stamp_copy_count == extra &&
+                          lcmd->sync.stamp_copy_after[HK_SYNC_CDM] == prev &&
+                          !record_count;
+            for (unsigned i = 0; copies && i < extra; ++i)
+               copies &= copy_is(&lcmd->sync.stamp_copies[i],
+                                 1 + HK_SYNC_STAMP_CARRIER_RUN + i,
+                                 query(HK_SYNC_STAMP_CARRIER_RUN));
+            T("long run: the rest copy the last carrier's stamp", copies);
+            hk_sync_flush_stamp_copies(lcmd);
+            T("long run: one launch after the last carrier",
+              record_count == 1 && records[0].count == extra &&
+              records[0].cs->sync.dep[HK_SYNC_CDM].cut == prev);
+            T("long run resolves", submit(new_queue(exact), &lcmd, 1));
+         }
+
+         /* Past a full copy batch too, the run stays a few commands. */
+         record_count = 0;
+         struct hk_cmd_buffer *vcmd = new_host_published_cmd(chips[c], exact);
+         dispatch(vcmd);
+         const unsigned vrun = 2 * HK_SYNC_STAMP_COPIES + 3;
+         for (unsigned i = 0; i < vrun; ++i)
+            stamp_all(vcmd, i);
+         hk_sync_flush_stamp_copies(vcmd);
+         unsigned launched = 0;
+         for (unsigned i = 0; i < record_count; ++i)
+            launched += records[i].count;
+         T("very long run: every stamp is carried or copied once",
+           stamped_streams(vcmd) + launched == vrun &&
+           list_length(&vcmd->control_streams) <=
+              2 + HK_SYNC_STAMP_CARRIER_RUN + vrun / HK_SYNC_STAMP_COPIES);
+         T("very long run resolves", submit(new_queue(exact), &vcmd, 1));
+      }
+   }
+}
+
+/* After the open pass-merge candidate a carrier would be a later stream and
+ * end the candidacy, so there the later stamp still copies the render's,
+ * with host-published stamps too, and the candidacy holds. */
+static void
+test_host_published_stamps_keep_pass_merge(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         record_count = 0;
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *r = render(cmd);
+         /* As hk_cmd_buffer_end_rendering() leaves a continuable instance. */
+         cmd->pass_merge.valid = true;
+         cmd->pass_merge.cs = r;
+         cmd->pass_merge.next_seq = cmd->sync.next_seq;
+         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+         stamp_all(cmd, 0);
+         stamp_all(cmd, 1);
+         T("candidate: no carrier after the candidate render",
+           is_end(r, 0) && list_length(&cmd->control_streams) == 1 &&
+           last_cs(cmd) == r);
+         T("candidate: the later stamp copies the render's",
+           cmd->sync.stamp_copy_count == 1 &&
+           copy_is(&cmd->sync.stamp_copies[0], 1, query(0)) &&
+           cmd->sync.stamp_copy_after[HK_SYNC_VDM] == r && !record_count);
+         T("candidate: candidacy holds",
+           cmd->pass_merge.valid && cmd->pass_merge.cs == r &&
+           cmd->pass_merge.next_seq == cmd->sync.next_seq &&
+           cmd->pass_merge.sync_epoch == cmd->sync.epoch);
+         hk_sync_flush_stamp_copies(cmd);
+         T("candidate: the copy launches after the render",
+           record_count == 1 && records[0].count == 1 &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == r);
+
+         /* Once the candidacy has ended, the carrier is back. */
+         record_count = 0;
+         struct hk_cmd_buffer *ended = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *er = render(ended);
+         ended->pass_merge.valid = false;
+         ended->pass_merge.cs = er;
+         ended->pass_merge.next_seq = ended->sync.next_seq;
+         stamp_all(ended, 0);
+         stamp_all(ended, 1);
+         T("no candidate: the later stamp has a carrier",
+           list_length(&ended->control_streams) == 2 &&
+           is_end(last_cs(ended), 1) && !ended->sync.stamp_copy_count);
+      }
+   }
+}
+
 /* Work or a wider scope between two stamps keeps them distinct. */
 static void
 test_stamps_with_work_stay_distinct(void)
@@ -1294,6 +1496,8 @@ main(void)
    test_carriers_order_no_application_work();
    test_query_commands_follow_carriers();
    test_consecutive_stamps_coalesce();
+   test_host_published_stamps_get_carriers();
+   test_host_published_stamps_keep_pass_merge();
    test_stamps_with_work_stay_distinct();
    test_batched_copies();
    test_in_pass_copies();

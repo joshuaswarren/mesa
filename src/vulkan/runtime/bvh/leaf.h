@@ -157,6 +157,13 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
    return aabb;
 }
 
+/* The address of the structure an instance references, from its
+ * accelerationStructureReference. A driver whose structures do not start at
+ * the address the API reports defines this. */
+#ifndef VK_BVH_AS_ADDRESS
+#define VK_BVH_AS_ADDRESS(reference) (reference)
+#endif
+
 bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
@@ -171,12 +178,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
        (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && instance.custom_instance_and_mask < (1u << 24u)))
       return false;
 
-   DEREF(node).base_ptr = instance.accelerationStructureReference;
+   const uint64_t blas = VK_BVH_AS_ADDRESS(instance.accelerationStructureReference);
+   DEREF(node).base_ptr = blas;
 
    mat4 transform = mat4(instance.transform);
    DEREF(node).otw_matrix = mat3x4(transform);
 
-   vk_aabb blas_aabb = DEREF(REF(vk_aabb)(instance.accelerationStructureReference + BVH_BOUNDS_OFFSET));
+   vk_aabb blas_aabb = DEREF(REF(vk_aabb)(blas + BVH_BOUNDS_OFFSET));
 
    bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
 
@@ -194,7 +202,7 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     * wouldn't be worth it.
     */
    if (bounds_volume > 1.4f * blas_aabb_volume)
-      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
+      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
    if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
@@ -222,7 +230,7 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
       root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
    else
-      root_flags = DEREF(REF(uint32_t)(instance.accelerationStructureReference + ROOT_FLAGS_OFFSET));
+      root_flags = DEREF(REF(uint32_t)(blas + ROOT_FLAGS_OFFSET));
    DEREF(node).root_flags = root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
 
    return true;
