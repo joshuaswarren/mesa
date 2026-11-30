@@ -621,10 +621,13 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL
 hk_m5_backend_GetAccelerationStructureDeviceAddressKHR(
    VkDevice _device, const VkAccelerationStructureDeviceAddressInfoKHR *info)
 {
-   VK_FROM_HANDLE(hk_device, dev, _device);
    VK_FROM_HANDLE(vk_acceleration_structure, as, info->accelerationStructure);
-   return dev->m5_native_as ? hk_as_native_va(as)
-                            : vk_acceleration_structure_get_va(as);
+   /* The address of the structure's storage, as for every other driver:
+    * applications (vkd3d-proton for D3D12) place structures at 256-byte
+    * aligned buffer addresses and use those addresses directly. Everything
+    * that reads the native image from an address rounds it up to the image
+    * alignment (hk_as_native_va()). */
+   return vk_acceleration_structure_get_va(as);
 }
 
 /* ---------------------------------------------------------------- */
