@@ -59,9 +59,10 @@ endif
 if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
-  # is refused. M5 and G17P binaries carry the trimmed root prefix.
+  # is refused. All tested chips carry the trimmed root prefix.
   foreach chip : [['g17s', ['--expect-root-size']],
-                  ['g17p', ['--expect-root-size']], ['g13g', []]]
+                  ['g17p', ['--expect-root-size']],
+                  ['g13g', ['--expect-root-size']]]
     test(
       'hk-' + chip[0] + '-shader-binary-root',
       prog_python,
@@ -429,6 +430,24 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     endforeach
   endforeach
 
+  # The M5 Ultra (G17D) profile: two dies, eight clusters. Admission, device
+  # creation and a queue at each priority, on the shim.
+  test(
+    'hk-g17d-global-priority-allow',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_global_priority,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17d',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
   # A sparse image bind as a queue's first submission, with no command buffer.
   test(
     'hk-g17p-sparse-bind-first-submit',
@@ -536,6 +555,27 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_explicit_plane_layout,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Indexed vec4 UBO element-bounds lowering: compile and submit across
+  # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
+  foreach chip : ['g14g', 'g17s']
+    test(
+      'brl-' + chip + '-ubo-element-bounds',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        brl_vulkan_ubo_element_bounds,
+        '--shim',
       ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,

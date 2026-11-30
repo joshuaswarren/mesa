@@ -177,6 +177,10 @@ enum agx_chip_record {
    AGX_RECORD_PPP_VIEWPORT = 1 << 21,
    AGX_RECORD_PPP_W_CLAMP_CULL2 = 1 << 22,
    AGX_RECORD_VDM_STREAM_LINK_AGX2 = 1 << 23,
+   /* The CDM ordering record (flags 0) with memory scope, 0x6000017c, which
+    * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
+    * device. Hardware results on G17D. */
+   AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
 };
 
 /* AGX2 chips that use the genxml 8-byte non-returning VDM_STREAM_LINK. */
@@ -233,12 +237,14 @@ enum agx_chip_quirk {
    AGX_QUIRK_M5_PATHS = 1 << 12,
    AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS = 1 << 13,
    AGX_QUIRK_HW_TXF_BOUNDS = 1 << 14,
+   AGX_QUIRK_M5_LAYER_OPERAND = 1 << 15,
+   AGX_QUIRK_GL_THROUGH_ZINK = 1 << 16,
 };
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE                                                      \
    (AGX_QUIRK_NATIVE_INDIRECT_COMPUTE | AGX_QUIRK_NATIVE_IMAGEBLOCK |          \
-    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
+    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT | AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS)
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
@@ -248,8 +254,7 @@ enum agx_chip_quirk {
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
     AGX_QUIRK_USC_HELPER_SLOT_PER_CORE |                                       \
     AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                  \
-    AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE |        \
-    AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS)
+    AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE)
 
 /*
  * The chip table: one row per chip, and the only place that says what a chip
@@ -267,8 +272,9 @@ enum agx_chip_quirk {
  * not inferred. The Mac G15 parts execute AGX3b; G15G additionally needs
  * explicit scheduling nops. Every G16 part executes AGX3b.
  *
- * G17P/G17A remain on the HAL200/AGX3b side of the boundary. The M5 G/S/C
- * parts use AGX3c.
+ * G17P/G17A remain on the HAL200/AGX3b side of the boundary. The M5 G/S/C/D
+ * parts use AGX3c. G17D is the M5 Ultra: T6050 with two dies and eight
+ * clusters.
  *
  * G17P is an instruction-set and firmware-HAL profile (AGX3b shaders, HAL200
  * firmware interface), not one SoC. agx_chip_from_params() maps three SoCs to
@@ -312,7 +318,8 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
+        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17, __VA_ARGS__)                                   \
@@ -326,7 +333,8 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE, __VA_ARGS__)       \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
+        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
@@ -347,8 +355,12 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS | AGX_QUIRK_HW_TXF_BOUNDS |           \
+        AGX_QUIRK_M5_LAYER_OPERAND |                                           \
         AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS,                               \
      __VA_ARGS__)                                                              \
+   X(G17D, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
+     AGX_RECORDS_M5 | AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY,                    \
+     AGX_QUIRK_GL_THROUGH_ZINK, __VA_ARGS__)                                   \
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
      AGX_RECORDS_G18G, AGX_QUIRK_M5_PATHS, __VA_ARGS__)
 
@@ -707,6 +719,7 @@ agx_chip_from_identity(const struct drm_asahi_params_global *params)
       case 'G': return AGX_CHIP_G17G;
       case 'S': return AGX_CHIP_G17S;
       case 'C': return AGX_CHIP_G17C;
+      case 'D': return AGX_CHIP_G17D;
       default: return AGX_CHIP_UNKNOWN;
       }
    case 18:
@@ -719,6 +732,40 @@ agx_chip_from_identity(const struct drm_asahi_params_global *params)
    default:
       return AGX_CHIP_UNKNOWN;
    }
+}
+
+/* The chip a GPU device tree compatible of the form "apple,agx-g<generation>
+ * <variant>" names ("apple,agx-g17d" is G17D), through agx_chip_from_identity()
+ * given the generation and variant alone; UNKNOWN for any other string, such
+ * as an SoC compatible ("apple,agx-t6050"). A compatible carries no SoC ID, so
+ * where agx_chip_from_identity() also reads the kernel's chip ID (the M4 Pro
+ * and M4 Max on the G17 runtime, G17P there) this gives the generation's own
+ * row (G16S, G16C): for a chip-wide bit only, such as
+ * agx_chip_gl_through_zink(), which none of those rows has. For code that
+ * reads the device tree without opening the device, such as the loader.
+ */
+static inline enum agx_chip
+agx_chip_from_compatible(const char *compatible)
+{
+   static const char prefix[] = "apple,agx-g";
+   struct drm_asahi_params_global params = {0};
+   const char *c = compatible;
+
+   for (unsigned i = 0; i < sizeof(prefix) - 1; ++i, ++c) {
+      if (!c || *c != prefix[i])
+         return AGX_CHIP_UNKNOWN;
+   }
+   if (*c < '1' || *c > '9')
+      return AGX_CHIP_UNKNOWN;
+   for (; *c >= '0' && *c <= '9'; ++c) {
+      params.gpu_generation = params.gpu_generation * 10 + (*c - '0');
+      if (params.gpu_generation > 99)
+         return AGX_CHIP_UNKNOWN;
+   }
+   if (*c < 'a' || *c > 'z' || c[1] != '\0')
+      return AGX_CHIP_UNKNOWN;
+   params.gpu_variant = *c - 'a' + 'A';
+   return agx_chip_from_identity(&params);
 }
 
 #ifdef __cplusplus
@@ -760,6 +807,13 @@ agx_chip_command_stream_generation(enum agx_chip chip)
  * agx_cdm_barrier() emitter produces. */
 #define AGX_CDM_BARRIER_FULL_WORD 0xfffffu
 
+/* Pure compute-to-compute SSBO CDM barrier word on AGX2: bits {5,6,8}
+ * (cross-core L1/L2 memory coherency + execution drain) without bit 3
+ * (USC cache invalidate) or PBE/texture-cache maintenance bits {0,1,2,4,7}.
+ * Valid only between compute launches in the same open CDM stream when no
+ * images, textures, samplers, UBOs, transfers, or host accesses intervene. */
+#define AGX_CDM_BARRIER_SSBO_WORD 0x160u
+
 /* The default flag word of the AGX2 CDM barrier record Borealis emits at a
  * tracked compute dependency (hk_cdm_flush()). The reduced word 0x1ff
  * (unk_0..8, PBE/texture-cache maintenance included) is the set measured on
@@ -773,15 +827,27 @@ agx_chip_command_stream_generation(enum agx_chip chip)
 static inline uint32_t
 agx2_cdm_barrier_default_word(enum agx_chip chip, uint32_t gpu_generation)
 {
-   if (chip == AGX_CHIP_G13X ||
+   if (chip == AGX_CHIP_G13G || chip == AGX_CHIP_G13X ||
        (chip == AGX_CHIP_G14X && gpu_generation == 14))
       return 0x1ffu;
    return AGX_CDM_BARRIER_FULL_WORD;
 }
 
+/* The reduced AGX2 CDM barrier word for pure compute-to-compute storage-buffer
+ * dependencies inside an open CDM stream (hk_CmdPipelineBarrier2 /
+ * hk_cdm_flush()). Derived from the device's measured default word so no chip
+ * list is added: parts already on the 0x1ff default word drop bit 3 (USC cache
+ * invalidate) and PBE/texture-cache maintenance bits {0,1,2,4,7} to emit
+ * 0x160; parts still on the full word keep their default word unchanged. */
+static inline uint32_t
+agx2_cdm_barrier_ssbo_word(uint32_t default_word)
+{
+   return default_word == 0x1ffu ? AGX_CDM_BARRIER_SSBO_WORD : default_word;
+}
+
 /* The word emitted at a tracked compute dependency (hk_cdm_flush()): the
  * full word once the device holds a sparse resource or under
- * fullcdmbarrier, the chip's default word otherwise. */
+ * fullcdmbarrier, the caller-selected chip word otherwise. */
 static inline uint32_t
 agx2_cdm_barrier_emit_word(uint32_t default_word, bool sparse_used,
                            bool force_full)
@@ -825,6 +891,7 @@ agx_chip_sampler_generation(enum agx_chip chip)
  *     equivalence probe and all five Vulkan CTS groups above.
  *
  * Off elsewhere:
+ *   - G17D (M5 Ultra) keeps the software rewrite until measured on the J775D.
  *   - G18G uses HAL300 records too, but its out-of-range hardware index
  *     behaviour is unmeasured, so it keeps the software rewrite.
  *   - G15 and G16G (G15/HAL200 records) keep the software rewrite until
@@ -893,6 +960,18 @@ agx_chip_has_native_render_context(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_RENDER_CONTEXT;
 }
 
+/* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
+ * intersect_ray/continue_ray encodings (whose witnessed chip lists in
+ * agx3_pack.c name both), GEN1 acceleration-structure nodes and the HAL200
+ * records. G17P is where the runtime was grounded and is qualified. Exposure
+ * is Borealis's decision, and it requires the kernel's ray-query or bounded
+ * AS-build features (hk_g17p_rt_enabled(), hk_g16g_as_enabled()). */
+static inline bool
+agx_chip_gen1_rt(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+}
+
 /* Whether the native indirect compute pair (grid helper plus the 24-byte
  * mode-2 launch) is qualified.  G15 reads the same mode-2 record and the same
  * six-word geometry (three global thread counts, three local sizes); other
@@ -957,6 +1036,34 @@ static inline bool
 agx_chip_m5_paths(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_M5_PATHS;
+}
+
+/*
+ * Whether an M5-form store to a layer of an array takes a layer operand. The
+ * M5 Max (G17C) does, and its array descriptors keep the array form. The
+ * other M5 parts store the layer as the z coordinate of a 3D store: the
+ * shader packer (agx3_pack_binary.c), Borealis's image views and Gallium's
+ * PBE read this one bit so they cannot disagree, and Borealis's store window
+ * past 2048 slices (hk_nir_lower_descriptors()) follows the image view's
+ * layers_as_3d choice. G18G (compiled as G17G) is outside agx_chip_g17_m5(),
+ * which Borealis also requires; its layered stores are its owner's to settle.
+ */
+static inline bool
+agx_chip_m5_layer_operand(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_M5_LAYER_OPERAND;
+}
+
+/*
+ * Whether GL on this chip runs through zink over Borealis rather than the
+ * asahi Gallium driver, whose paths have not run there: the Gallium screen
+ * refuses the chip (agx_screen_create()), and the loader picks zink for it.
+ * The M5 Ultra (G17D) today.
+ */
+static inline bool
+agx_chip_gl_through_zink(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_GL_THROUGH_ZINK;
 }
 
 /*
@@ -1061,6 +1168,15 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
+ * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
+ * AGX3D (G18G) stay off until qualified on their hardware. */
+static inline bool
+agx_chip_has_astc_hdr(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+}
+
 /* Number of helper-table slots in the USC code-container lead block.  G15
  * and G16 parts have ten; with six their fragment programs of 256x256 and
  * larger walk past the lead into the guard page.  On G17P the state loader's
@@ -1101,9 +1217,10 @@ agx_chip_usc_base_page_fill_returns_for(enum agx_chip chip,
  * level-zero extent there (AGX_GEN10_IMAGE_EXTENT_OFFSET), so a constant
  * level-zero textureSize() is one load.
  *
- * True for the M5 Gen10 descriptor (G17G, G17S, G17C): the genxml layout has
- * no field there, Gallium's G17G buffer textures keep their element count in
- * it (AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET), and G17C views carry the extent.
+ * True for the M5 Gen10 descriptor (G17G, G17S, G17C, G17D): the genxml
+ * layout has no field there, Gallium's G17G buffer textures keep their
+ * element count in it (AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET), and G17C views
+ * carry the extent.
  * AGX2 descriptors are 24 bytes and have no such word. Nothing shows that
  * the Gen9 texture unit (G15, G16, G17P) or G18G's ignores it: no producer
  * writes a nonzero value there on either (G17P keeps its buffer metadata in
@@ -1150,6 +1267,8 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  *     verification on M5 Pro (G17S) / M5 (G17G) is the merge gate.
  *
  * Off elsewhere:
+ *   - G17D (M5 Ultra) keeps the software predicate until measured on the
+ *     J775D.
  *   - G18G uses the Gen10 descriptor layout too, but its texture lowering
  *     (agx_nir_lower_texture_for_generation) always applies the software
  *     predicate and its behaviour is not measured, so it stays off so that
@@ -1166,14 +1285,23 @@ agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 
 /*
  * Whether the Apple9 imageblock applies: up to 128 bytes a sample in a full
- * 32 KiB (32768-byte) tile. Apple's Metal feature set tables give G15 (M3)
- * and G17P (A18 Pro) the same Apple9 limits.
+ * 32 KiB (32768-byte) tile, or 48 KiB where the kernel admits it
+ * (AGX_NATIVE_TILE_BUFFER_48K_BYTES). Apple's Metal feature set tables give
+ * G15 (M3) and G17P (A18 Pro) the same Apple9 limits.
  */
 static inline bool
 agx_chip_native_imageblock(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_IMAGEBLOCK;
 }
+
+/* Tile buffer budget of a render on chips with the native imageblock. A
+ * kernel that reports DRM_ASAHI_FEATURE_TILE_BUFFER_48K admits 48 KiB. With
+ * 24-byte samples at 4x that fits 32x16 tiles instead of 16x16, so a render
+ * bins half as many tiles.
+ */
+#define AGX_NATIVE_TILE_BUFFER_BYTES     (32768)
+#define AGX_NATIVE_TILE_BUFFER_48K_BYTES (49152)
 
 /*
  * Whether single-sample 2D colour images are losslessly compressed in the
@@ -1189,12 +1317,15 @@ agx_chip_native_imageblock(enum agx_chip chip)
  * shows no compressed depth, multisampled or layered image, so those stay on
  * agx_chip_gen9_extended_compression().
  *
+ * G15G (M3): the same single-sample 2D colour descriptors, measured on J615
+ * (macOS 27.2 firmware). Depth and stencil carry their own ZLS compression
+ * metadata and stay off on G15, as do the extended shapes.
  * The selection is by chip because no device property reports compression.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
 }
 
 /*
@@ -1244,8 +1375,9 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Apple's G17P metadata leaves the bit clear for both; on other
- * chips it is unverified, so they keep the linker's conservative bit. */
+ * operations. Apple's G17P metadata leaves the bit clear for both; G16G and
+ * G15G (measured on J615) take the same; other chips keep the linker's
+ * conservative bit. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
@@ -1316,16 +1448,28 @@ agx_chip_sampler_has_lod_bias(enum agx_chip chip)
  * Whether native shaders may carry an Ioto constant program (CProg) and a
  * shader preamble.  G16G and G17P share HAL200 (cs_generation = HAL200,
  * sampler_generation = GEN4_HAL200), AGX3B, and GPU0 Ioto and are both
- * hardware-qualified for native CProg.  G15* uses the older G15 (RTKit 2419)
- * command-stream generation (its direct CDM launch has no TI spill field for
- * agx_chip_query_ti_spill(), and native preambles have not been hardware-
- * qualified on M3/J615), so G15* remains excluded and compiles every stage
- * with no_preamble.
+ * hardware-qualified for native CProg.  G15* on legacy firmware (RTKit 2419)
+ * uses the older G15 command-stream generation, whose direct CDM launch has
+ * no TI spill field for agx_chip_query_ti_spill(), so the chip table leaves
+ * it out. G15 whose firmware takes the spill-carrying launch forms preambles
+ * for compute through agx_dev_native_compute_preamble() (measured on J615, 27.2).
  */
 static inline bool
 agx_chip_native_preamble(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_PREAMBLE;
+}
+
+/*
+ * Whether the hardware can carry a native Ioto constant program at all: the
+ * chips above, plus G15*. On G15 whether the driver forms one depends on the
+ * firmware (agx_dev_native_compute_preamble() in agx_device.h),
+ * so the packers and validators accept G15 and the device decides.
+ */
+static inline bool
+agx_chip_supports_cprog(enum agx_chip chip)
+{
+   return agx_chip_native_preamble(chip) || agx_chip_native_g15(chip);
 }
 
 /*
@@ -1377,9 +1521,9 @@ bool agx_params_driver_supported(
 bool agx_params_g18g_bringup_supported(
    const struct drm_asahi_params_global *params);
 
-/* Exact M5 (T8142, G17G), M5 Pro (T6050, G17S) and M5 Max (T6050, G17C)
- * kernel contracts the driver admits. This is not a declaration of a complete
- * or conformant device path. */
+/* Exact M5 (T8142, G17G), M5 Pro (T6050, G17S), M5 Max (T6050, G17C) and M5
+ * Ultra (T6050, G17D) kernel contracts the driver admits. This is not a
+ * declaration of a complete or conformant device path. */
 bool agx_params_m5_supported(
    const struct drm_asahi_params_global *params);
 

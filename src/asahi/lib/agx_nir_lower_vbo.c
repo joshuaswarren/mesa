@@ -222,6 +222,67 @@ apply_swizzle_channel(nir_builder *b, nir_def *vec, unsigned swizzle,
    }
 }
 
+/*
+ * Fetch an attribute whose address or stride is not a multiple of the element
+ * its format is loaded with (agx_velem_key::unaligned). The format's bytes are
+ * loaded into words with byte loads, which have no alignment, and unpacked
+ * like a native raw fetch. Exactly the attribute's bytes are loaded, so the
+ * fetch stays within the binding where the aligned one would.
+ */
+static nir_def *
+fetch_unaligned(nir_builder *b, const struct ctx *ctx,
+                nir_intrinsic_instr *intr, const struct agx_velem_key *attrib,
+                nir_def *base, nir_def *el, nir_def *oob)
+{
+   const enum pipe_format format = attrib->format;
+   const unsigned size_B = util_format_get_blocksize(format);
+   assert(!ctx->dynamic_strides && "unaligned attributes have a static stride");
+   assert(size_B <= 16);
+
+   /* The index is not clamped where soft fault zeroes a bad load, but a byte
+    * load is not the load soft fault was relied on for: clamp it here too. */
+   if (ctx->rs.level >= AGX_ROBUSTNESS_GL)
+      el = nir_bcsel(b, oob, nir_imm_int(b, 0), el);
+
+   nir_def *offset_B = nir_imul_imm(b, el, attrib->stride);
+   nir_def *words[4];
+   for (unsigned w = 0; w < DIV_ROUND_UP(size_B, 4); ++w) {
+      const unsigned bytes = MIN2(size_B - 4 * w, 4);
+      nir_def *at = nir_iadd_imm(b, offset_B, 4 * w);
+
+      if (ctx->native_raw) {
+         /* One packed W8 load of the word's bytes (agx_emit_load()). */
+         words[w] = nir_load_constant_agx(
+            b, 1, 32, base, at, .format = PIPE_FORMAT_R8_UINT,
+            .base = bytes << AGX_NIR_MEMORY_PACKED_COUNT_SHIFT);
+      } else {
+         words[w] = nir_imm_int(b, 0);
+         for (unsigned i = 0; i < bytes; ++i) {
+            nir_def *byte =
+               nir_load_constant_agx(b, 1, 32, base, nir_iadd_imm(b, at, i),
+                                     .format = PIPE_FORMAT_R8_UINT);
+            words[w] = nir_ior(b, words[w], nir_ishl_imm(b, byte, 8 * i));
+         }
+      }
+   }
+
+   nir_def *raw = nir_vec(b, words, DIV_ROUND_UP(size_B, 4));
+   if (ctx->rs.level >= AGX_ROBUSTNESS_D3D)
+      raw = nir_bcsel(b, oob, nir_imm_zero(b, raw->num_components, 32), raw);
+
+   const bool is_int = util_format_is_pure_integer(format);
+   const bool is_signed = util_format_is_pure_sint(format);
+   nir_def *rgba = nir_format_unpack_rgba(b, raw, format);
+   rgba = is_int ? (is_signed ? nir_i2iN(b, rgba, intr->def.bit_size)
+                              : nir_u2uN(b, rgba, intr->def.bit_size))
+                 : nir_f2fN(b, rgba, intr->def.bit_size);
+
+   unsigned components[4] = {0};
+   for (unsigned i = 0; i < intr->def.num_components; ++i)
+      components[i] = nir_intrinsic_component(intr) + i;
+   return nir_swizzle(b, rgba, components, intr->def.num_components);
+}
+
 static bool
 pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -333,6 +394,12 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    nir_def *base = nir_load_vbo_base_agx(b, buf_handle);
+
+   if (attrib.unaligned) {
+      nir_def_rewrite_uses(
+         &intr->def, fetch_unaligned(b, ctx, intr, &attrib, base, el, oob));
+      return true;
+   }
 
    assert((stride % interchange_align) == 0 && "must be aligned");
 
