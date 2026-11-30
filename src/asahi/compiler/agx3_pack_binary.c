@@ -15188,6 +15188,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                .preserve_a = !I->src[0].discard,
                .preserve_b = !I->src[1].discard,
                .saturate = (I->matrix_type & AGX3_MATRIX_SATURATE) != 0,
+               .transpose_b = (I->matrix_type & AGX3_MATRIX_TRANSPOSE_B) != 0,
             };
             uint8_t bytes[10], length;
             if (!agx3_matrix_encode_gemm16(enc, &d, bytes, &length) ||

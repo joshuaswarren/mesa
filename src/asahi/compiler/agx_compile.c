@@ -3761,8 +3761,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       type |= type_b << 4;
       if (instr->def.bit_size == 16)
          type |= AGX3_MATRIX_ACCUM_F16;
-      if (nir_intrinsic_saturate(instr))
+      if (nir_intrinsic_saturate(instr) & 1)
          type |= AGX3_MATRIX_SATURATE;
+      if (nir_intrinsic_saturate(instr) & AGX3_CMAT_MULADD_TRANSPOSE_B) {
+         assert(instr->def.num_components == 8);
+         type |= AGX3_MATRIX_TRANSPOSE_B;
+      }
       /* The 16x16 GEMM form is M5 (AGX3C) only; the 8x8 matmad also exists on
        * the AGX3B encoding (G15/G16/G17P), so the 2-component path is allowed
        * there too. */
