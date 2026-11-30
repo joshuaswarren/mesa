@@ -768,6 +768,22 @@ agx_sibling_compute_supported(const struct agx_device *dev)
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
 
+/* Whether the kernel overlaps a context's independent compute commands on its
+ * own queue (COMPUTE_MULTI_CHANNEL: a command without barriers may run beside
+ * the ones before it) and userspace can keep completion ordered with the same
+ * cumulative anchor the sibling queues use. A barrier of 0 still waits on
+ * every earlier command of the queue, on whichever channel it ran.
+ */
+static inline bool
+agx_kernel_compute_overlap_supported(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                             DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                             DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) &&
+          (dev->params.features & required) == required;
+}
+
 /*
  * Whether the kernel sizes each render's firmware pools from the programs the
  * render runs. The M5 Pro and M5 Max (G17S, G17C) run on the G17 kernel

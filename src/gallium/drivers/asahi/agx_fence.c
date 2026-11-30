@@ -215,9 +215,8 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, uint32_t *out_syncobj)
       return false;
    }
 
-   /* fence_server_sync() defers an imported native fence until the next GPU
-    * submission.  A fence-only flush has no batch to consume that dependency,
-    * but the newly exported fence is still ordered after the server wait.  In
+   /* A fence-only flush can have a server wait that has yet to reach a GPU
+    * submission. The newly exported fence must still follow that wait. In
     * particular, Wayland explicit-sync clients use exactly this sequence when
     * forwarding an acquire fence to a release fence without drawing.
     *
