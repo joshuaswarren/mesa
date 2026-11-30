@@ -83,6 +83,7 @@ hk_files = files(
   'hk_nir_vertex_preamble.c',
   'hk_nir_vertex_preamble.h',
   'hk_nir_root_size.c',
+  'hk_nir_opt_ordered_tile_reduction.c',
   'hk_nir_tile_2d_stencil.c',
   'hk_nir_tile_byte_stencil.c',
   'hk_nir_opt_compute_kernels.c',
@@ -283,6 +284,12 @@ if with_tests
 
   test('hk_image_store_forward', executable('hk_image_store_forward_test',
     files('tests/test-hk-image-store-forward.c', 'hk_nir_forward_image_stores.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_ordered_tile_reduction', executable('hk_ordered_tile_reduction_test',
+    files('tests/test-hk-ordered-tile-reduction.c',
+      'hk_nir_opt_ordered_tile_reduction.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
