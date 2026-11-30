@@ -311,6 +311,13 @@ agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
          &cache->pool, bin->binary, bin->info.binary_size, 128, &res->bo);
    }
    free(bin->binary);
+
+   /* Out of memory (agx_pool_fail): do not cache a 0 address */
+   if (!res->ptr) {
+      ralloc_free(res);
+      return NULL;
+   }
+
    return res;
 }
 

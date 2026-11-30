@@ -268,6 +268,8 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                agx_sampler_heap_add(
                   dev, &batch->sampler_heap,
                   &st->samplers[s]->desc_without_custom_border);
+            if (!batch->sampler_heap.bo)
+               batch->pool.failed = true;
          }
       }
    }

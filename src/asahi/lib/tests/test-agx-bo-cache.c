@@ -13,9 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_device.h"
-#include "util/os_time.h"
+#include "pool.h"
 
 #define MIB (1024ull * 1024ull)
 
@@ -37,6 +38,7 @@ struct mock_state {
    unsigned mmap_calls;
    unsigned munmap_calls;
    bool alloc_va;
+   bool alloc_fail;
 };
 
 static struct mock_state mock;
@@ -46,6 +48,9 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
               enum agx_bo_flags flags)
 {
    mock.alloc_calls++;
+   if (mock.alloc_fail)
+      return NULL;
+
    const uint32_t handle = ++mock.next_handle;
 
    simple_mtx_lock(&dev->bo_map_lock);
@@ -734,6 +739,43 @@ test_mmap_offset_cache_propagation(void)
    finish_mock_device(&dev);
 }
 
+/* Out of GPU memory, a pool hands out zeroed host memory at GPU address 0
+ * with no BO and marks itself failed, instead of aborting; it allocates BOs
+ * again once memory is back. */
+static void
+test_pool_alloc_failure(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+
+   struct agx_pool pool;
+   agx_pool_init(&pool, &dev, "test", 0, false);
+
+   struct agx_bo *bo = NULL;
+   struct agx_ptr ok = agx_pool_alloc_aligned_with_bo(&pool, 64, 64, &bo);
+   assert(bo && ok.gpu && !pool.failed);
+
+   const size_t big = 1024 * 1024;
+   mock.alloc_fail = true;
+   struct agx_ptr sink = agx_pool_alloc_aligned_with_bo(&pool, big, 64, &bo);
+   assert(pool.failed && !bo && sink.cpu && sink.gpu == 0);
+   for (size_t i = 0; i < big; ++i)
+      assert(((const uint8_t *)sink.cpu)[i] == 0);
+   memset(sink.cpu, 0xff, big);
+
+   static uint8_t data[1024 * 1024];
+   assert(agx_pool_upload_aligned(&pool, data, sizeof(data), 64) == 0);
+
+   mock.alloc_fail = false;
+   pool.failed = false;
+   struct agx_ptr again = agx_pool_alloc_aligned_with_bo(&pool, big, 64, &bo);
+   assert(bo && again.gpu && !pool.failed);
+
+   agx_pool_cleanup(&pool);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -747,6 +789,7 @@ main(void)
    test_create_checked_evicts_cache_before_refusing();
    test_large_buckets_flag_isolation_and_cross_pot_reuse();
    test_mmap_offset_cache_propagation();
+   test_pool_alloc_failure();
 
    printf("agx bo cache: ok\n");
    return 0;

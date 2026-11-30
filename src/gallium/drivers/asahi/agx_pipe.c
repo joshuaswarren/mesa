@@ -2703,6 +2703,11 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
 
    agx_try_fast_clear_batch(ctx, batch);
 
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      agx_batch_drop_alloc_failed(ctx, batch);
+      return;
+   }
+
    if (batch->cdm.bo) {
       agx_flush_compute(ctx, batch, &compute);
       has_cdm = true;
