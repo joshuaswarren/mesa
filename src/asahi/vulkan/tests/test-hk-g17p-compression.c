@@ -1218,6 +1218,15 @@ check_g16g_hal200_compression(void)
    CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &shared));
 }
 
+/* The default storage mask (ASAHI_M5_STORAGE_COMPRESSION unset) selects
+ * every class but R16. */
+static void
+check_m5_storage_default(void)
+{
+   CHECK(!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_R16));
+   CHECK((HK_M5_STORAGE_COMPRESSION_DEFAULT | HK_M5_STORAGE_R16) == 0x7fff);
+}
+
 int
 main(void)
 {
@@ -1244,6 +1253,7 @@ main(void)
    check_m5_color();
    check_m5_msaa_color();
    check_m5_depth_msaa();
+   check_m5_storage_default();
    printf("HAL200/M5 compression policy: %u checks passed\n", checks);
    return 0;
 }

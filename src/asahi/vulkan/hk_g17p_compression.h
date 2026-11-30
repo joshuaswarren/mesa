@@ -662,6 +662,23 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
           !(info->usage & ~allowed_usage);
 }
 
+/* ASAHI_M5_STORAGE_COMPRESSION bit of the R16 UNORM, SNORM, UINT and SINT
+ * storage images (hk_m5_storage_compression_eligible() in hk_image.c).
+ *
+ * It is clear in the default, so these images stay plain. A single-channel
+ * 16-bit texel saves little bandwidth compressed, while every shader store
+ * merges into a compressed tile and every read decodes one. Images of this
+ * class are typically small screen-space targets that a shader writes and
+ * a later pass samples many times per pixel (Cyberpunk 2077's screen-space
+ * reflection march point-samples a 640x400 R16_UNORM image about a hundred
+ * times per pixel), and sampling a compressed image of this class that
+ * heavily is slow on this GPU. R16F (bit 2) is a separate class and keeps
+ * compressing. */
+#define HK_M5_STORAGE_R16 (1u << 10)
+
+/* Every class ASAHI_M5_STORAGE_COMPRESSION selects (bits 0-14), less R16. */
+#define HK_M5_STORAGE_COMPRESSION_DEFAULT (0x7fffu & ~HK_M5_STORAGE_R16)
+
 /* M5 lossless compression of depth attachments.
  *
  * The native HAL300 framebuffer setup sets ZLS control bits 2 and
