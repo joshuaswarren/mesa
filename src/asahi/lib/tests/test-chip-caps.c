@@ -345,16 +345,17 @@ test_preamble_bases_low(void)
    }
 }
 
-/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P and G16G
- * rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never
- * AGX2 or AGX3D). */
+/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P, G16G and
+ * G15G rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1
+ * (never AGX2 or AGX3D). */
 static void
 test_compute_coherent_store(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool has = agx_chip_has_cap(c, AGX_CAP_COMPUTE_COHERENT_STORE);
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G;
+      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G15G;
       CHECK_CHIP(has == expected, c);
       if (has) {
          const enum agx_isa_encoding enc = agx_chip_isa_encoding(c);
