@@ -1511,9 +1511,24 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       simple_mtx_unlock(&range->write_mutex);
    }
 
+   struct pipe_resource *staging_rsrc = NULL;
+   if (staging_blit) {
+      /* Should never happen for buffers, and it's not safe */
+      assert(resource->target != PIPE_BUFFER);
+
+      struct agx_resource *staging =
+         agx_alloc_staging(pctx->screen, rsrc, level, box);
+      if (!staging)
+         return NULL;
+
+      staging_rsrc = &staging->base.b;
+   }
+
    struct agx_transfer *transfer = agx_alloc_transfer(ctx, usage);
-   if (!transfer)
+   if (!transfer) {
+      pipe_resource_reference(&staging_rsrc, NULL);
       return NULL;
+   }
    transfer->base.b.level = level;
    transfer->base.b.usage = usage;
    transfer->base.b.box = *box;
@@ -1522,12 +1537,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    *out_transfer = &transfer->base.b;
 
    if (staging_blit) {
-      /* Should never happen for buffers, and it's not safe */
-      assert(resource->target != PIPE_BUFFER);
-
-      struct agx_resource *staging =
-         agx_alloc_staging(pctx->screen, rsrc, level, box);
-      assert(staging);
+      struct agx_resource *staging = agx_resource(staging_rsrc);
 
       /* Staging resources have one LOD: level 0. Query the strides
        * on this LOD.
@@ -1830,14 +1840,19 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    assert((batch->draw & slowclear) == slowclear);
 }
 
-static void
+/* False without memory for the new layout: rsrc keeps its old one, the same
+ * state as a shared resource agx_decompress() refuses to reallocate. */
+static bool
 transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
                     struct pipe_resource *templ)
 {
    struct agx_resource *new_res =
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
-   assert(new_res);
+   if (!new_res) {
+      mesa_loge("asahi: no memory to reallocate a resource");
+      return false;
+   }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
           "cannot swap BOs if shared");
@@ -1873,6 +1888,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
 
    /* Free the new resource, which now owns the old BO */
    pipe_resource_reference((struct pipe_resource **)&new_res, NULL);
+   return true;
 }
 
 void
@@ -1921,7 +1937,8 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 
       struct pipe_resource templ = *pres;
       templ.bind |= PIPE_BIND_SHARED;
-      transition_resource(pctx, rsrc, &templ);
+      if (!transition_resource(pctx, rsrc, &templ))
+         return;
    } else {
       /* Otherwise just claim it's already shared */
       pres->bind |= PIPE_BIND_SHARED;
@@ -2983,6 +3000,23 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    }
    pctx->const_uploader = pctx->stream_uploader;
 
+   struct agx_device *dev = agx_device(screen);
+   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
+      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
+
+      /* The kernel requires that timestamp buffers are SHARED. */
+      ctx->timestamps =
+         agx_bo_create(dev, timestamps_size, 0,
+                       AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
+      if (!ctx->timestamps ||
+          agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle)) {
+         agx_bo_unreference(dev, ctx->timestamps);
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
+   }
+
    enum drm_asahi_priority priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
    if (flags & PIPE_CONTEXT_LOW_PRIORITY)
@@ -3002,6 +3036,10 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
          agx_device(screen), priority, &ctx->async_submit);
    }
    if (ctx->queue_id == UINT32_MAX) {
+      if (ctx->timestamps) {
+         dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
+         agx_bo_unreference(dev, ctx->timestamps);
+      }
       u_upload_destroy(pctx->stream_uploader);
       ralloc_free(ctx);
       return NULL;
@@ -3084,20 +3122,6 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    ctx->blitter = util_blitter_create(pctx);
    ctx->compute_blitter.blit_cs = asahi_blit_key_table_create(ctx);
-
-   struct agx_device *dev = agx_device(screen);
-   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
-      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
-
-      /* The kernel requires that timestamp buffers are SHARED. */
-      ctx->timestamps =
-         agx_bo_create(dev, timestamps_size, 0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
-                       "Timestamp buffer");
-      assert(ctx->timestamps);
-
-      ret = agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle);
-      assert(!ret);
-   }
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */
    ctx->in_sync_fd = -1;
@@ -4001,6 +4025,12 @@ agx_screen_create(int fd, struct renderonly *ro,
    {
       struct agx_bo *bo =
          agx_bo_create(&agx_screen->dev, 16384, 0, 0, "Rodata");
+      if (!bo) {
+         /* The caller keeps renderonly when screen creation fails. */
+         agx_screen->dev.ro = NULL;
+         agx_destroy_screen(screen);
+         return NULL;
+      }
 
       agx_pack_txf_sampler((struct agx_sampler_packed *)agx_bo_map(bo));
 
