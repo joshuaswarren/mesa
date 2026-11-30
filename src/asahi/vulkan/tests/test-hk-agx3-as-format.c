@@ -40,9 +40,8 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
              const struct hk_agx3_as_layout *l)
 {
    const uint32_t align = format == HK_AGX3_AS_FORMAT_M5 ? 1024 : 16384;
-   const uint32_t tail = format == HK_AGX3_AS_FORMAT_M5 ? 32 : 48;
    assert(hk_agx3_as_image_align(format) == align);
-   assert(hk_agx3_as_plan_tail(format) == tail);
+   assert(hk_agx3_as_plan_tail(format) == 48);
    if (!leaves) {
       assert(l->slot_bound == 3 && l->encode_bytes == 0);
       assert(l->as_bytes == 192 + (align == 16384 ? 0 : align - 1));
@@ -53,8 +52,8 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    assert(l->node_bound == nodes && l->slot_bound == slots);
    assert(l->jobs == nodes * 16 && l->envelope == l->jobs + nodes * 64);
    assert(l->state == l->envelope + 48);
-   /* GEN1's plan writes the indirect encode dispatch after its state. */
-   assert(l->node_status == l->state + tail);
+   /* The plan writes the indirect encode dispatch after its state. */
+   assert(l->node_status == l->state + 48);
    assert(l->envelope_status == l->node_status + nodes * 4);
    const uint64_t refit_levels = (l->envelope_status + 4 + 7) & ~7u;
    assert(l->refit_levels == refit_levels);
@@ -87,8 +86,7 @@ main(void)
          check_layout(format, leaves[i], &l);
       }
 
-      /* The node encoder: one node per 8 lanes on M5, four 8-lane jobs per
-       * workgroup on GEN1. */
+      /* The node encoder: four 8-lane jobs per workgroup. */
       size_t size_B;
       const uint32_t *encoder = hk_agx3_node_encoder_spirv(chip, &size_B);
       assert(encoder && spirv_local_size_x(encoder, size_B) ==
@@ -190,7 +188,7 @@ main(void)
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
    assert(hk_gen1_as_layout_init(64, &g) && hk_agx3_as_layout_init(64, &m));
-   assert(g.state == m.state && g.node_status == m.node_status + 16);
+   assert(g.state == m.state && g.node_status == m.node_status);
    assert(m.as_bytes == g.as_bytes + 1023);
 
    printf("hk_agx3_as_format: %u M5 and %u GEN1 chips, each with its own "

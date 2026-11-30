@@ -341,7 +341,9 @@ struct hk_m5_refit_batch_args {
 
 /* One node encoding dispatch for the updates of a build call
  * (agx3_m5_legacy_leaf.comp built with HK_M5_LEAF_BATCHED): workgroup w
- * encodes job w - bases[u] of update u, bases[u] <= w < bases[u + 1]. */
+ * encodes the HK_AGX3_NODE_JOBS_PER_GROUP jobs from j = w *
+ * HK_AGX3_NODE_JOBS_PER_GROUP, each job j - bases[u] of the update u with
+ * bases[u] <= j < bases[u + 1]. */
 struct hk_m5_leaf_task {
    VOID_REF jobs;
    REF(uint32_t) status;

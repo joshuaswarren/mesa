@@ -341,6 +341,18 @@ emit(uint id)
    }
 }
 
+/* The node encoding dispatch (VkDispatchIndirectCommand): whole workgroups
+ * of HK_AGX3_NODE_JOBS_PER_GROUP jobs. */
+void
+write_encode_dispatch(uint jobs)
+{
+   uint64_t dispatch = uint64_t(args.state) + uint64_t(HK_AGX3_PLAN_ENCODE_DISPATCH);
+   DEREF(REF(uint32_t)(dispatch)) =
+      (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) / HK_AGX3_NODE_JOBS_PER_GROUP;
+   DEREF(REF(uint32_t)(dispatch + 4ul)) = 1u;
+   DEREF(REF(uint32_t)(dispatch + 8ul)) = 1u;
+}
+
 void
 finish(uint id)
 {
@@ -366,6 +378,7 @@ finish(uint id)
    DEREF(args.envelope) = job;
    if (DEREF(args.state).error != 0)
       DEREF(args.state).job_count = 0;
+   write_encode_dispatch(DEREF(args.state).job_count);
 }
 
 /* A single active common leaf collapses to the same one-job native cluster
@@ -426,6 +439,7 @@ plan_single_leaf()
    envelope.leaf_bound = 1;
    DEREF(args.envelope) = envelope;
    DEREF(args.state) = state;
+   write_encode_dispatch(state.job_count);
 }
 
 void
