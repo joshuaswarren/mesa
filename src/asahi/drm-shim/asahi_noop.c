@@ -246,29 +246,41 @@ static const struct drm_asahi_queue_limits queue_limits_g17 = {
    .max_in_flight_per_queue = 1,
 };
 
-static const struct drm_asahi_params_global params_g16g = {
-   .features = DRM_ASAHI_FEATURE_VM_STATUS |
-               DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
-               DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |
-               DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
-   .gpu_generation = 16,
-   .gpu_variant = 'G',
-   .gpu_revision = 0x10,
-   .chip_id = 0x8132,
-   .num_dies = 1,
-   .num_clusters_total = 1,
-   .num_cores_per_cluster = 10,
-   .core_masks = {0x3ff},
-   .vm_start = 0x4000,
-   .vm_end = (1ull << 42) - 0x8000ull,
-   .vm_kernel_min_size = 0x20000000,
-   .max_commands_per_submission = 64,
-   .max_attachments = 16,
-   .max_frequency_khz = 1470000,
-   .command_timestamp_frequency_hz = 1000000000,
-   .usc_generation = 3,
-   .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
-};
+/* T8132 / M4 (G16G) as the g16 kernel reports it (feature word 0x1c02). */
+#define SHIM_T8132_PARAMS(extra_features)                                     \
+   {                                                                          \
+      .features = DRM_ASAHI_FEATURE_VM_STATUS |                               \
+                  DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |                 \
+                  DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
+                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | (extra_features),  \
+      .gpu_generation = 16, .gpu_variant = 'G', .gpu_revision = 0x10,         \
+      .chip_id = 0x8132, .num_dies = 1, .num_clusters_total = 1,              \
+      .num_cores_per_cluster = 10, .core_masks = {0x3ff},                     \
+      .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,                 \
+      .vm_kernel_min_size = 0x20000000,                                       \
+      .max_commands_per_submission = 64, .max_attachments = 16,               \
+      .max_frequency_khz = 1470000,                                           \
+      .command_timestamp_frequency_hz = 1000000000, .usc_generation = 3,      \
+      .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,                            \
+   }
+
+static const struct drm_asahi_params_global params_g16g = SHIM_T8132_PARAMS(0);
+
+/* ASAHI_SHIM_CHIP=g16g-mesh: T8132 with the mesh-output tiler-heap protection
+ * bit so Borealis exposes G16G native mesh shaders without hardware. */
+static const struct drm_asahi_params_global params_g16g_mesh =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT);
+
+/* ASAHI_SHIM_CHIP=g16g-rt: T8132 with the ray-query, bounded AS-build, and
+ * mesh-output features G17P's kernel reports. The g16 kernel advertises
+ * ray query and bounded AS builds since bd41d2114095 ("drm/asahi: g16: add
+ * RENDER_RAY_QUERY and BOUNDED_AS_BUILD support"), but not mesh output yet.
+ * It exercises the G16G ray-tracing and mesh paths without hardware;
+ * submissions are not executed or validated. */
+static const struct drm_asahi_params_global params_g16g_rt =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT |
+                     DRM_ASAHI_FEATURE_RENDER_RAY_QUERY |
+                     DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
 
 /*
  * T6030 / M3 Pro, as the M3 kernel (drivers/gpu/drm/apple/gpu-g15-backend.c
@@ -379,6 +391,26 @@ static const struct drm_asahi_params_global params_g17s = {
    .gpu_generation = 17, .gpu_variant = 'S', .gpu_revision = 0,
    .chip_id = 0x6050, .num_dies = 1, .num_clusters_total = 2,
    .num_cores_per_cluster = 10, .core_masks = {0x3ff, 0x3ff},
+   .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
+   .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
+   .max_attachments = 16, .max_frequency_khz = 1500000,
+   .command_timestamp_frequency_hz = 1000000000,
+   .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+};
+
+/* Explicit offline M5 Ultra identity (ASAHI_SHIM_CHIP=g17d) for
+ * command-generation tests: the M5 Pro profile's features with the M5 Ultra's
+ * admission contract (agx_params_m5_supported()): T6050, variant D, two dies,
+ * eight clusters of ten cores. It exercises what only a two-die, eight-cluster
+ * part selects: the scoped compute ordering record and the eight-cluster
+ * helper-table offsets. */
+static const struct drm_asahi_params_global params_g17d = {
+   .features = DRM_ASAHI_FEATURE_SOFT_FAULTS | DRM_ASAHI_FEATURE_RENDER_RESOURCES |
+               DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2,
+   .gpu_generation = 17, .gpu_variant = 'D', .gpu_revision = 0,
+   .chip_id = 0x6050, .num_dies = 2, .num_clusters_total = 8,
+   .num_cores_per_cluster = 10,
+   .core_masks = {0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff},
    .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
    .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
    .max_attachments = 16, .max_frequency_khz = 1500000,
@@ -555,8 +587,14 @@ shim_params(void)
       return &params_g15c;
    if (chip && !strcmp(chip, "g16g"))
       return &params_g16g;
+   if (chip && !strcmp(chip, "g16g-mesh"))
+      return &params_g16g_mesh;
+   if (chip && !strcmp(chip, "g16g-rt"))
+      return &params_g16g_rt;
    if (chip && !strcmp(chip, "g17s"))
       return &params_g17s;
+   if (chip && !strcmp(chip, "g17d"))
+      return &params_g17d;
    if (chip && !strcmp(chip, "t6041"))
       return &params_t6041;
 
@@ -1564,6 +1602,11 @@ shim_features(void)
    if (shim_env_on("ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION"))
       features &= ~(uint64_t)(DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
                               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
+   /* The g16 runtime's M3 on the 27.2 firmware: the spill-carrying direct
+    * compute launch (native constant programs on G15). */
+   if (shim_params() == &params_g15g &&
+       shim_env_on("ASAHI_SHIM_G15G_TI_SPILL_LAUNCH"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    /* The M6 (G18G) features (bits 31 and 32); only the G18G identity
     * reports them. */
    if (g18g_profile()) {

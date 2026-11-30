@@ -26,6 +26,7 @@
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "hk_device_memory.h"
+#include "util/u_atomic.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "hk_image_layout_core.h"
@@ -410,6 +411,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
+   /* A compute-only device copies and uploads into images only through
+    * compute, which cannot write a compressed multisampled layout: such a copy
+    * would take the graphics meta path (hk_copy_requires_gfx), and the kernel
+    * refuses render commands there.
+    */
+   if (samples > 1 && agx_compute_only(dev)) {
+      perf_debug_dev(dev, "No compression: multisampled on a compute-only device");
+      return false;
+   }
+
    /* Copies must preserve the packed word, including non-canonical shared
     * exponents and NaN payloads. The R32_UINT copy view cannot decode these
     * formats' compression classes. Apply this to modifier queries too, so
@@ -537,11 +548,12 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * (agx_rt0_pbe_format); bit 12 admits mipmapped images, whose levels
  * compress as those of colour attachments do; bit 13 selects BGRA8 UNORM and
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
- * typeless R8/RG8 UAV targets). Zero retains the uncompressed diagnostic
- * control. B10G11R11 is not compressed whatever the bit says: a compressed
+ * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
+ * formats, whose image atomics would need 64-bit image atomics that the
+ * device does not expose. Zero retains the uncompressed diagnostic control. B10G11R11 is not compressed whatever the bit says: a compressed
  * tile of its class reads a NaN field back as zero. */
 DEBUG_GET_ONCE_NUM_OPTION(m5_storage_compression,
-                         "ASAHI_M5_STORAGE_COMPRESSION", 16383)
+                         "ASAHI_M5_STORAGE_COMPRESSION", 32767)
 
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
@@ -557,14 +569,12 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * VK_IMAGE_CREATE_ALIAS_BIT, which vkd3d-proton sets on every placed
     * resource, is admitted under the colour policy's contract: images of
     * identical creation parameters get the same layout, metadata included.
-    * An image whose memory another alias wrote must leave UNDEFINED before
-    * use, and that transition initializes the metadata
-    * (brl_barrier_needs_metadata_init()). vkd3d-proton defers it to a
-    * resource's activation (clear, discard, full copy), so a UAV texture that
-    * a dispatch writes after an aliasing barrier meets whatever the previous
-    * alias left. Gen10 storage stores merge into such tiles exactly
-    * (tests/vulkan_storage_alias.c: every texel a dispatch stored over random
-    * and constant metadata, with and without the transition). */
+    * Gen10 storage stores merge directly into tiles over arbitrary prior
+    * metadata (tests/vulkan_storage_alias.c: every stored or rendered texel
+    * over all 256 metadata byte patterns and random garbage, with or without
+    * an UNDEFINED transition), so brl_barrier_needs_metadata_init() skips
+    * discard metadata fast-clears when hk_chip_supports_compressed_storage_pbe()
+    * holds. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -650,7 +660,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
    case VK_FORMAT_R16_SINT: bit = 1024; break;
-   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
    case VK_FORMAT_R8G8_UINT:
@@ -658,7 +668,21 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R8_UNORM:
    case VK_FORMAT_R8_SNORM:
    case VK_FORMAT_R8_UINT:
-   case VK_FORMAT_R8_SINT: bit = 8192; break;
+   case VK_FORMAT_R8_SINT:
+      /* Only as colour attachments too. A storage-only image of one- or
+       * two-byte texels is written by shader stores alone, each merging into
+       * a compressed tile, for little saved bandwidth: BeamNG's
+       * full-resolution R8 compute targets ran about 1.6 % slower
+       * compressed. vkd3d-proton's typeless R8/RG8 render targets are also
+       * end-of-tile stores, which write whole compressed tiles. */
+      if (!(info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+         return false;
+      bit = 8192;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT: bit = 16384; break;
    default: return false;
    }
    /* A mutable image's views may be FLOAT when the image is not: the list
@@ -1362,7 +1386,14 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
-   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P)
+   /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
+    * zero from its zeroed memory. */
+   if (info->initialLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+       !hk_chip_zeroed_compression_reads_zero(dev->chip))
+      return false;
+
+   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
+    * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
     * and M5 compress every image hk_g17p_compression.h admits. Other AGX3
     * chips stay plain until their packets are recovered. */
    const bool m5_storage =
@@ -2308,6 +2339,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
    }
 
    return true;
