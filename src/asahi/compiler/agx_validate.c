@@ -220,7 +220,11 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
       if ((I->op == AGX_OPCODE_LOCAL_LOAD ||
            I->op == AGX_OPCODE_STACK_LOAD) && I->memory_is_packed) {
          assert(agx_isa_is_agx3(ctx->key->dev.encoding));
-         assert(I->format == AGX_FORMAT_I8 && I->dest[d].size == AGX_SIZE_16);
+         const bool packed_local_word =
+            I->op == AGX_OPCODE_LOCAL_LOAD && I->dest[d].size == AGX_SIZE_32 &&
+            I->mask == 0xf;
+         assert(I->format == AGX_FORMAT_I8 &&
+                (I->dest[d].size == AGX_SIZE_16 || packed_local_word));
          return DIV_ROUND_UP(util_bitcount(I->mask), 2);
       }
       if (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_is_packed) {

@@ -249,7 +249,7 @@ agx_ioto_constant_program_emit(
          return false;
 
       if (program->absolute_branch) {
-         if (!agx_chip_native_preamble(chip) && !agx_chip_g17_m5(chip))
+         if (!agx_chip_supports_cprog(chip) && !agx_chip_g17_m5(chip))
             return false;
          desc.external_va = program->code_va;
       } else {

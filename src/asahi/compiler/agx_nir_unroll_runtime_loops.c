@@ -806,9 +806,78 @@ emit_guard_cont(nir_builder *b, const struct counted_loop *cl, nir_def *iv,
    return cl->is_unsigned ? nir_ult(b, g, iv) : nir_ilt(b, g, iv);
 }
 
+static nir_def *
+loop_continue(nir_builder *b, const struct counted_loop *cl, nir_def *iv,
+              nir_def *bound)
+{
+   const bool u = cl->is_unsigned;
+   switch (cl->rel) {
+   case REL_LT: return u ? nir_ult(b, iv, bound) : nir_ilt(b, iv, bound);
+   case REL_LE: return u ? nir_uge(b, bound, iv) : nir_ige(b, bound, iv);
+   case REL_GT: return u ? nir_ult(b, bound, iv) : nir_ilt(b, bound, iv);
+   default:     return u ? nir_uge(b, iv, bound) : nir_ige(b, iv, bound);
+   }
+}
+
+static bool
+binary_tail_no_wrap(const struct counted_loop *cl, nir_def *iv0)
+{
+   const uint32_t extreme =
+      cl->step > 0 ? (cl->is_unsigned ? UINT32_MAX : INT32_MAX)
+                   : (cl->is_unsigned ? 0 : (uint32_t)INT32_MIN);
+   nir_scalar start = nir_scalar_resolved(iv0, 0);
+   if (!nir_scalar_is_const(start) || nir_scalar_as_uint(start) == extreme)
+      return false;
+
+   /* A bottom-tested loop takes its first iteration even when the original
+    * condition fails. Beyond that, only an inclusive extreme can wrap. */
+   return cl->rel == REL_LT || cl->rel == REL_GT ||
+          (nir_scalar_is_const(cl->bound) &&
+           nir_scalar_as_uint(cl->bound) != extreme);
+}
+
+static bool
+tail_continuation_is_pure(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type != nir_cf_node_block)
+         return false;
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         if (instr->type == nir_instr_type_alu ||
+             instr->type == nir_instr_type_load_const ||
+             instr->type == nir_instr_type_undef)
+            continue;
+         if (instr->type != nir_instr_type_intrinsic)
+            return false;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op != nir_intrinsic_load_reg && op != nir_intrinsic_store_reg)
+            return false;
+      }
+   }
+   return true;
+}
+
+static void
+emit_tail_chunk(nir_builder *b, nir_def *cond, nir_cf_list *head,
+                nir_cf_list *rest, unsigned count)
+{
+   nir_if *chunk = nir_push_if(b, cond);
+   nir_pop_if(b, chunk);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+      nir_cf_list head_copy, rest_copy;
+      nir_cf_list_clone(&head_copy, head, &chunk->cf_node, remap);
+      nir_cf_list_clone(&rest_copy, rest, &chunk->cf_node, remap);
+      _mesa_hash_table_destroy(remap, NULL);
+      nir_cf_reinsert(&head_copy, nir_after_cf_list(&chunk->then_list));
+      nir_cf_reinsert(&rest_copy, nir_after_cf_list(&chunk->then_list));
+   }
+}
+
 static void
 unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
-            nir_def *step_val, unsigned factor, bool rotate_main)
+            nir_def *step_val, unsigned factor, unsigned max_instrs,
+            bool rotate_main)
 {
    nir_loop *loop = cl->loop;
    nir_builder b = nir_builder_create(impl);
@@ -832,7 +901,13 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
    const bool exact_tail = cl->step != 0 && cl->bottom && cl->offset == cl->step && init &&
                            iv_back && back_edge_live_outs(loop, outs, &nouts);
    nir_def *iv0 = exact_tail ? init->src.ssa : NULL;
-   nir_def *iv_next = exact_tail ? iv_back->src.ssa : NULL;
+   bool binary_tail = false;
+   if (exact_tail && factor == 8 && (cl->step == 1 || cl->step == -1) &&
+       binary_tail_no_wrap(cl, iv0)) {
+      const int body_ops = count_unrollable(loop, cl->nif, NULL);
+      binary_tail = body_ops > 0 &&
+                    (uint64_t)body_ops * (2 * factor - 1) <= 2ull * max_instrs;
+   }
 
    /* The guard test, in the header after its phis. A top-tested loop runs
     * iteration k when its test passes on v + k * step, k = 0 .. factor - 1,
@@ -876,6 +951,7 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
 
    if (rotate_main && cl->bottom && exact_tail &&
        loop_is_int_alu_only(loop)) {
+      binary_tail = false;
       nir_intrinsic_instr *guard_iv_load =
          nir_def_as_intrinsic(cont_alu->src[iv_src].src.ssa);
       assert(guard_iv_load->intrinsic == nir_intrinsic_load_reg);
@@ -942,6 +1018,7 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
             nir_cf_node_prev(&nir_loop_last_block(main_loop)->cf_node));
          struct exec_list *cont_list = cl->break_in_then ? &bottom_if->else_list
                                                          : &bottom_if->then_list;
+         binary_tail = binary_tail && tail_continuation_is_pure(cont_list);
          nir_cf_list cont;
          nir_cf_extract(&cont, nir_before_cf_list(cont_list),
                         nir_after_cf_list(cont_list));
@@ -971,6 +1048,24 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
          _mesa_hash_table_destroy(remap, NULL);
       }
 
+      if (binary_tail) {
+         nir_intrinsic_instr *iv_load =
+            nir_def_as_intrinsic(cont_alu->src[iv_src].src.ssa);
+         assert(iv_load->intrinsic == nir_intrinsic_load_reg);
+         nir_def *iv_reg = iv_load->src[0].ssa;
+         b.cursor = nir_before_cf_node(&loop->cf_node);
+         for (unsigned count = 4; count >= 2; count /= 2) {
+            nir_def *g_tail = guard_bound(&b, cl, bound, NULL, count);
+            nir_def *iv = nir_load_reg(&b, iv_reg);
+            nir_def *run = emit_guard_cont(&b, cl, iv, g_tail, true);
+            emit_tail_chunk(&b, run, &head, &rest, count);
+         }
+         nir_def *iv = nir_load_reg(&b, iv_reg);
+         nir_def *run = nir_ior(&b, nir_ieq(&b, iv, iv0),
+                               loop_continue(&b, cl, iv, bound));
+         emit_tail_chunk(&b, run, &head, &rest, 1);
+      }
+
       nir_cf_reinsert(&head, nir_before_cf_node(&main_if->cf_node));
       nir_cf_reinsert(&rest, nir_after_cf_list(&main_loop->body));
       for (unsigned i = 1; i < factor; ++i) {
@@ -989,7 +1084,6 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
       nir_def_as_intrinsic(cont_alu->src[iv_src].src.ssa);
    assert(iv_load->intrinsic == nir_intrinsic_load_reg);
    nir_def *iv_reg = iv_load->src[0].ssa;
-   (void)iv_next;
    for (unsigned i = 0; i < nouts; ++i) {
       if (outs[i].invariant)
          continue;
@@ -997,27 +1091,22 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
       assert(outs[i].reg);
    }
    b.cursor = nir_before_cf_node(&loop->cf_node);
-   nir_def *v = nir_load_reg(&b, iv_reg);
-   const bool u = cl->is_unsigned;
-   nir_def *more;
-   switch (cl->rel) {
-   case REL_LT: more = u ? nir_ult(&b, v, bound) : nir_ilt(&b, v, bound); break;
-   case REL_LE: more = u ? nir_uge(&b, bound, v) : nir_ige(&b, bound, v); break;
-   case REL_GT: more = u ? nir_ult(&b, bound, v) : nir_ilt(&b, bound, v); break;
-   default:     more = u ? nir_uge(&b, v, bound) : nir_ige(&b, v, bound); break;
+   if (!binary_tail) {
+      nir_def *v = nir_load_reg(&b, iv_reg);
+      nir_def *run = nir_ior(&b, nir_ieq(&b, v, iv0),
+                            loop_continue(&b, cl, v, bound));
+      nir_if *tail = nir_push_if(&b, run);
+      nir_pop_if(&b, tail);
+      nir_cf_list moved;
+      nir_cf_extract(&moved, nir_before_cf_node(&loop->cf_node),
+                     nir_after_cf_node(&loop->cf_node));
+      nir_cf_reinsert(&moved, nir_before_cf_list(&tail->then_list));
+      b.cursor = nir_after_cf_node(&tail->cf_node);
    }
-   nir_def *run = nir_ior(&b, nir_ieq(&b, v, iv0), more);
-   nir_if *tail = nir_push_if(&b, run);
-   nir_pop_if(&b, tail);
-   nir_cf_list moved;
-   nir_cf_extract(&moved, nir_before_cf_node(&loop->cf_node),
-                  nir_after_cf_node(&loop->cf_node));
-   nir_cf_reinsert(&moved, nir_before_cf_list(&tail->then_list));
 
    /* The values the loop leaves: after the if, from their registers. The
     * original loop exits before its latch writes them, so write them once
     * more after it. */
-   b.cursor = nir_after_cf_node(&tail->cf_node);
    struct hash_table *again = _mesa_pointer_hash_table_create(NULL);
    for (unsigned i = 0; i < nouts; ++i) {
       nir_def *value = outs[i].invariant
@@ -1029,6 +1118,10 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
       }
    }
    _mesa_hash_table_destroy(again, NULL);
+   if (binary_tail) {
+      nir_cf_node_remove(&loop->cf_node);
+      return;
+   }
    b.cursor = nir_after_cf_node(&loop->cf_node);
    for (unsigned i = 0; i < nouts; ++i) {
       if (!outs[i].invariant)
@@ -2892,7 +2985,7 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
          }
          if (widest)
             *widest = MAX2(*widest, f);
-         unroll_loop(impl, &cl, bound, step_val, f, rotate_main);
+         unroll_loop(impl, &cl, bound, step_val, f, max_instrs, rotate_main);
 
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);

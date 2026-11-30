@@ -2,13 +2,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Exercise the real Gallium batch/BO lifetime and submit builder, replacing
- * only the kernel submit operation. The shim supplies device setup, not GPU
- * execution. Inspect barriers and fence placement at the ioctl boundary. */
+/* Exercise the real Gallium batch/BO lifetime and submit builder. The shim
+ * supplies device setup, not GPU execution. Inspect barriers and fence
+ * placement at the ioctl boundary. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 #include "util/driconf.h"
+#include "util/u_inlines.h"
 #include "util/xmlconfig.h"
 #include "agx_state.h"
 #include "agx_public.h"
@@ -22,6 +23,22 @@ static struct agx_context *current_ctx;
 static bool fail_submit;
 static bool expect_fragment_barriers;
 static uint32_t first_output;
+static bool hold_retirement;
+
+int __real_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+                         int64_t timeout, unsigned flags, uint32_t *first);
+int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+                         int64_t timeout, unsigned flags, uint32_t *first);
+
+int
+__wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+                     int64_t timeout, unsigned flags, uint32_t *first)
+{
+   /* Keep submitted batches in flight for the driver's retirement poll. */
+   if (hold_retirement && timeout == 0 && first)
+      return -ETIME;
+   return __real_drmSyncobjWait(fd, handles, count, timeout, flags, first);
+}
 
 static int
 inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
@@ -120,8 +137,9 @@ run_batch(struct pipe_context *pctx, bool compute, bool render, bool split,
 
    /* BO inputs, an explicit acquire, and a cross-context timeline input
     * fill the capacity including both outputs and the split fallback fence. */
-   ctx->in_sync_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-   CHECK(ctx->in_sync_fd >= 0);
+   int acquire[2];
+   CHECK(pipe(acquire) == 0);
+   ctx->in_sync_fd = acquire[0];
    p_atomic_set(&screen->flush_wait_seqid, p_atomic_inc_return(&screen->flush_cur_seqid));
    calls = computes = renders = first_output = 0;
    expected_inputs = bo_count + 2;
@@ -145,6 +163,11 @@ run_batch(struct pipe_context *pctx, bool compute, bool render, bool split,
    CHECK(ctx->any_faults == fail);
    CHECK(fail ? ctx->flush_last_seqid == last_seqid :
                 ctx->flush_last_seqid > last_seqid);
+   close(acquire[1]);
+   if (ctx->in_sync_fd >= 0) {
+      close(ctx->in_sync_fd);
+      ctx->in_sync_fd = -1;
+   }
    agx_sync_all(ctx, "submit test retirement");
    for (unsigned i = 0; i < bo_count; i++)
       CHECK(bos[i].refcnt == 1);
@@ -254,6 +277,24 @@ sibling_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    return sib.fail_errno ? -sib.fail_errno : 0;
 }
 
+static void
+submit_storage_dispatch(struct agx_context *ctx, struct agx_batch *batch,
+                        uint64_t threads, bool coherent)
+{
+   batch->storage_dispatches = 1;
+   batch->storage_min_threads = threads;
+   batch->coherent_writes = coherent;
+   if (agx_m5_render_resources(agx_device(ctx->base.screen))) {
+      struct agx_cdm_dispatch dispatch = {.end = 4};
+      util_dynarray_append(&batch->cdm_dispatch, dispatch);
+   }
+   if (ctx->batch == batch)
+      ctx->batch = NULL;
+
+   struct drm_asahi_cmd_compute c = {0};
+   agx_batch_submit(ctx, batch, &c, NULL);
+}
+
 /* Submit one compute-only batch that dispatched `threads` threads through
  * shader storage, touching `bo`. */
 static void
@@ -262,14 +303,7 @@ submit_storage_batch(struct agx_context *ctx, struct agx_bo *bo,
 {
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    agx_batch_add_bo(batch, bo);
-   batch->storage_dispatches = 1;
-   batch->storage_min_threads = threads;
-   batch->coherent_writes = coherent;
-   if (ctx->batch == batch)
-      ctx->batch = NULL;
-
-   struct drm_asahi_cmd_compute c = {0};
-   agx_batch_submit(ctx, batch, &c, NULL);
+   submit_storage_dispatch(ctx, batch, threads, coherent);
 }
 
 static void
@@ -379,8 +413,186 @@ run_sibling_checks(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static struct {
+   bool acquire, unordered;
+   uint32_t queue_id;
+   unsigned inputs;
+   uint64_t anchor_wait;
+   uint16_t vdm_barrier, cdm_barrier;
+} overlap_submit;
+
+static int
+inspect_overlap_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                       struct agx_submit_virt *virt)
+{
+   const struct drm_asahi_sync *syncs = (void *)(uintptr_t)submit->syncs;
+   memset(&overlap_submit, 0, sizeof(overlap_submit));
+   overlap_submit.queue_id = submit->queue_id;
+   overlap_submit.inputs = submit->in_sync_count;
+   for (unsigned i = 0; i < submit->in_sync_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_SYNCOBJ &&
+          syncs[i].handle == current_ctx->in_sync_obj)
+         overlap_submit.acquire = true;
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+          syncs[i].handle == current_ctx->sib.anchor)
+         overlap_submit.anchor_wait = syncs[i].timeline_value;
+   }
+
+   const uint8_t *data = (void *)(uintptr_t)submit->cmdbuf;
+   for (size_t offset = 0; offset < submit->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + offset);
+      if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         overlap_submit.vdm_barrier = h->vdm_barrier;
+         overlap_submit.cdm_barrier = h->cdm_barrier;
+         overlap_submit.unordered = h->vdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+                                    h->cdm_barrier == DRM_ASAHI_BARRIER_NONE;
+      }
+      offset += sizeof(*h) + h->size;
+   }
+   return 0;
+}
+
+static void
+run_server_wait_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   const uint64_t saved_features = dev->params.features;
+   const bool multi_channel = agx_m5_render_resources(dev);
+   if (multi_channel)
+      dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+   CHECK(multi_channel ? agx_kernel_compute_overlap_supported(dev)
+                       : agx_sibling_compute_supported(dev));
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   dev->ops.submit = inspect_overlap_submit;
+
+   struct agx_va va = {.addr = 0x4000};
+   struct agx_bo bos[5] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+      bos[i] = (struct agx_bo){.handle = 100 + i, .refcnt = 1, .va = &va};
+
+   /* Start the anchor and get deep enough for the next eligible batch to
+    * use a sibling queue on kernels without multi-channel compute. */
+   for (unsigned i = 0; i < 3; ++i)
+      submit_storage_batch(ctx, &bos[i], AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+   CHECK(ctx->sib.anchored);
+
+   /* An empty pipe models a native sync file whose fence has not signalled.
+    * The shim stubs its import. The intervening render must not consume the
+    * acquire for a subsequent compute batch with disjoint BOs. */
+   int acquire[2];
+   CHECK(pipe(acquire) == 0);
+   ctx->in_sync_fd = acquire[0];
+   struct agx_batch *batch = agx_get_batch(ctx);
+   ctx->batch = NULL;
+   struct drm_asahi_cmd_render render = {0};
+   agx_batch_submit(ctx, batch, NULL, &render);
+   CHECK(overlap_submit.acquire);
+
+   submit_storage_batch(ctx, &bos[3], AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+   CHECK(!overlap_submit.unordered && overlap_submit.queue_id == ctx->queue_id);
+   CHECK(overlap_submit.acquire);
+
+   /* Once the acquire signals, independent work can overlap again. */
+   CHECK(write(acquire[1], "x", 1) == 1);
+   close(acquire[1]);
+   submit_storage_batch(ctx, &bos[4], AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+   CHECK(!overlap_submit.acquire && ctx->in_sync_fd == -1);
+   CHECK(multi_channel ? overlap_submit.unordered
+                       : overlap_submit.queue_id != ctx->queue_id);
+
+   agx_sync_all(ctx, "server wait test retirement");
+   pctx->destroy(pctx);
+   dev->params.features = saved_features;
+}
+
+static void
+run_memory_barrier_checks(struct pipe_screen *screen, bool prior_read)
+{
+   struct agx_device *dev = agx_device(screen);
+   const uint64_t saved_features = dev->params.features;
+   const bool multi_channel = agx_m5_render_resources(dev);
+   if (multi_channel)
+      dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+   CHECK(multi_channel ? agx_kernel_compute_overlap_supported(dev)
+                       : agx_sibling_compute_supported(dev));
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   dev->ops.submit = inspect_overlap_submit;
+
+   struct pipe_resource *before =
+      pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+                         4096);
+   struct pipe_resource *after =
+      pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+                         4096);
+   CHECK(before && after);
+   CHECK(agx_resource(before)->bo != agx_resource(after)->bo);
+
+   hold_retirement = true;
+   if (!multi_channel) {
+      /* Start the anchor and put work on a sibling before the barrier. */
+      for (unsigned i = 0; i < 3; ++i)
+         submit_storage_batch(ctx, agx_resource(before)->bo,
+                              AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+   }
+
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   const unsigned pre_barrier_idx = agx_batch_idx(batch);
+   if (prior_read) {
+      agx_batch_reads(batch, agx_resource(before));
+   } else {
+      agx_batch_init_state(batch);
+      agx_batch_writes_storage(batch, agx_resource(before), 0);
+      batch->incoherent_writes = true;
+   }
+   submit_storage_dispatch(ctx, batch, AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+   CHECK(ctx->sib.anchored);
+   const uint64_t pending = ctx->sib.pending_point;
+   CHECK((pending != 0) == !multi_channel);
+
+   /* Gallium's translation of glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT).
+    * Even a write to an unrelated SSBO must wait for every prior access. */
+   pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(BITSET_TEST(ctx->batches.submitted, pre_barrier_idx));
+      batch = agx_get_compute_batch(ctx);
+      agx_batch_init_state(batch);
+      agx_batch_writes_storage(batch, agx_resource(after), 0);
+      batch->incoherent_writes = true;
+      submit_storage_dispatch(ctx, batch, AGX_SIBLING_COMPUTE_MIN_THREADS,
+                              false);
+      CHECK(overlap_submit.queue_id == ctx->queue_id);
+      CHECK(overlap_submit.vdm_barrier == 0 && overlap_submit.cdm_barrier == 0);
+      CHECK(overlap_submit.inputs == (!i && pending ? 1 : 0));
+      CHECK(overlap_submit.anchor_wait == (i ? 0 : pending));
+   }
+
+   hold_retirement = false;
+   agx_sync_all(ctx, "memory barrier test retirement");
+   if (multi_channel) {
+      /* Subsequent independent work can overlap once older work retires. */
+      hold_retirement = true;
+      submit_storage_batch(ctx, agx_resource(before)->bo,
+                           AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+      submit_storage_batch(ctx, agx_resource(after)->bo,
+                           AGX_SIBLING_COMPUTE_MIN_THREADS, false);
+      CHECK(overlap_submit.unordered && !overlap_submit.inputs);
+      hold_retirement = false;
+      agx_sync_all(ctx, "overlap test retirement");
+   }
+   pipe_resource_reference(&before, NULL);
+   pipe_resource_reference(&after, NULL);
+   pctx->destroy(pctx);
+   dev->params.features = saved_features;
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    CHECK(fd >= 0);
@@ -393,6 +605,14 @@ main(void)
    struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
    CHECK(screen);
    struct agx_device *dev = agx_device(screen);
+   if (argc == 2 && !strcmp(argv[1], "server-wait")) {
+      run_server_wait_checks(screen);
+      goto done;
+   }
+   if (argc == 3 && !strcmp(argv[1], "memory-barrier")) {
+      run_memory_barrier_checks(screen, !strcmp(argv[2], "read"));
+      goto done;
+   }
    dev->debug |= AGX_DBG_PERF;
    dev->ops.submit = inspect_submit;
    /* Each scenario gets a fresh context, including after injected failure. */
@@ -408,6 +628,7 @@ main(void)
    }
    run_fragment_barrier_checks(screen);
    run_sibling_checks(screen);
+done:
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
    close(fd);

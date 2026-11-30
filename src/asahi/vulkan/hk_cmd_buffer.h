@@ -98,6 +98,8 @@ struct hk_g17p_bind_tail_dyn_state {
    uint32_t depth_bias_constant_raw;
    uint32_t depth_bias_clamp_raw;
    uint32_t depth_bias_slope_raw;
+   VkDepthClampRangeEXT depth_clamp_range;
+   VkDepthClampModeEXT depth_clamp_mode;
    uint8_t depth_bias_representation;
    uint8_t viewport_count;
    uint8_t scissor_count;
@@ -355,6 +357,13 @@ struct hk_root_descriptor_table {
     * and fits one launch as it is (hk_mesh_launch_whole()), so the mesh
     * workgroup IDs are the API's without reading the grid. */
    uint32_t mesh_whole;
+
+   /* [min, max] for a depth value the fragment shader writes
+    * (hk_nir_clamp_frag_depth). The viewport z bounds clamp only the
+    * interpolated depth, so with depth clamp on this is the API clamp range
+    * (hk_depth_clamp_bounds, the union over all viewports when there are
+    * several), and [0, 1] with it off. */
+   float fs_depth_clamp[2];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -1943,6 +1952,12 @@ struct hk_cs {
     * accelerates queries. Implies CDM.
     */
    struct util_dynarray imm_writes;
+   /* True if any queued entry in imm_writes requires a preceding CDM cache
+    * flush for system-wide visibility (e.g. query availability writes). */
+   bool imm_writes_need_flush;
+   /* True if queued imm_writes must execute in strict submission order
+    * (e.g. VK_AMD_buffer_marker writes across distinct addresses). */
+   bool imm_writes_ordered;
    /* Bound query-pool byte ranges (struct hk_query_access_range) written by
     * imm_writes above, kept separate from oq_stamps so fallback availability
     * stores and deferred occlusion joins preserve GPU query access tracking. */
@@ -2691,6 +2706,7 @@ struct hk_cmd_buffer {
 
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
+      bool imm_write_recording;
 
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
@@ -2879,6 +2895,10 @@ struct hk_cmd_buffer {
    uint32_t alias_patched;
    uint32_t alias_registered;
    struct list_head alias_link;
+
+   /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
+    * or sparse patch sites are rewritten, and cleared on begin/reset/destroy. */
+   uint64_t pack_gen;
 
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
     * existed (struct hk_sparse_site), upgraded to the full word at submit
@@ -3431,6 +3451,9 @@ hk_cs_create(struct hk_cmd_buffer *cmd, bool compute)
 
 static inline void hk_flush_oq_pending(struct hk_cmd_buffer *cmd);
 static inline void hk_cs_destroy(struct hk_cs *cs);
+static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
+                                               struct hk_cs **ptr);
+void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
@@ -3454,8 +3477,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
-   if (*ptr && (*ptr)->g18_dispatch_sealed)
+   if (*ptr && (*ptr)->g18_dispatch_sealed) {
+      if ((*ptr)->imm_writes.size)
+         hk_dispatch_imm_writes(cmd, *ptr);
       *ptr = NULL;
+   }
 
    /* A recorded dependency may have ordered the open general compute stream
     * after work that follows it in the list. It is then ended, and the work
@@ -3473,7 +3499,43 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
        !cmd->tess_batch.recording)
       hk_tess_batch_flush(cmd);
 
+   /* Drain queued imm_writes on the general compute stream before any non-imm
+    * compute work or query reset acquires it, and rotate off if draining
+    * sealed the stream on G18G/HAL300. */
+   if (compute && ptr == &cmd->current_cs.cs && *ptr &&
+       unlikely((*ptr)->imm_writes.size) &&
+       (!cmd->state.imm_write_recording || cmd->state.query_reset_recording)) {
+      hk_dispatch_imm_writes(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+      if (*ptr && (*ptr)->g18_dispatch_sealed)
+         *ptr = NULL;
+   }
+
+   /* On G18G/HAL300, precompiled helper dispatches rotate off an occupied
+    * compute stream. Give queued imm_writes their own empty stream before
+    * publishing it as a source dependency so draining later emits in place
+    * rather than appending a helper after later dependent streams. */
+   if (compute && *ptr && cmd->state.imm_write_recording &&
+       (*ptr)->stats.cmds > 0 &&
+       agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       !agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip)) {
+      hk_cmd_buffer_end_compute_internal(cmd, ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+
    if ((*ptr) == NULL) {
+      /* Close any earlier post-graphics stream before creating a new render
+       * stream (for example, a resumed pass that recorded a marker before its
+       * first draw) so post-render writes such as query availability, geometry
+       * heap resets, and later markers always sit after the new VDM stream. */
+      if (!compute && cmd->current_cs.post_gfx) {
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return NULL;
+      }
+
       if (compute && unlikely(cmd->sync.lead_ts.handle)) {
          hk_sync_flush_lead_timestamp(cmd);
          if (vk_command_buffer_has_error(&cmd->vk))
@@ -3757,6 +3819,8 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->scissor);
    util_dynarray_fini(&cs->depth_bias);
    util_dynarray_fini(&cs->imm_writes);
+   cs->imm_writes_need_flush = false;
+   cs->imm_writes_ordered = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
@@ -3778,6 +3842,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    util_dynarray_fini(&cs->compute_resources);
    util_dynarray_fini(&cs->render_resources);
    util_dynarray_fini(&cs->imm_writes);
+   cs->imm_writes_need_flush = false;
+   cs->imm_writes_ordered = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
@@ -3787,7 +3853,6 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    pool->num_free_cs++;
 }
 
-void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd);
 void hk_resolve_deferred_oq_available(struct hk_cmd_buffer *cmd);
@@ -3882,6 +3947,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
          .value = 1,
       };
       util_dynarray_append(&cs->imm_writes, imm);
+      cs->imm_writes_need_flush = true;
       hk_cmd_note_imm_write_query_range(cmd, cs, p->handle, p->offset_B,
                                         p->avail_size);
       const struct hk_oq_stamp stamp = {
@@ -4361,6 +4427,20 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
                                    VkDeviceAddress address);
 
+/* Whether a compute launch on this device can take the scratch frame its
+ * shader's register spills need. hk_dispatch_g17g_native() carries G18G
+ * scratch through g18_compute_resources, while hk_dispatch_m5_native()
+ * takes it only with the kernel's compute resources (and refuses scratch
+ * by this same rule). The compiler only spills to an occupancy cap
+ * (optional_spills) where this holds. */
+static inline bool
+hk_compute_launch_takes_scratch(const struct agx_device *dev)
+{
+   if (agx_chip_g17_m5(dev->chip))
+      return dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+   return true;
+}
+
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,
@@ -4480,3 +4560,19 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+/* VK_KHR_device_address_commands: the buffer and offset that the buffer
+ * commands use for the address range. A range that may lie in a sparse
+ * buffer (no FULLY_BOUND flag) is the sparse buffer itself, so its read-only
+ * shadow and residency map apply. Any other range is a buffer owned by the
+ * command buffer, placed at the address. VK_NULL_HANDLE on allocation failure,
+ * which is recorded as the command buffer's error. */
+VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
+                                 uint64_t size_B,
+                                 VkAddressCommandFlagsKHR flags,
+                                 uint64_t *offset_B);
+
+/* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
+ * hk_cmd_buffer.c. */
+VkBufferMemoryBarrier2 *hk_lower_range_barriers(const VkDependencyInfo *in,
+                                                VkDependencyInfo *out);

@@ -163,6 +163,15 @@ bool agx3_subgroup_encode_ballot(enum agx_isa_encoding enc,
                                  uint8_t out[AGX3_SUBGROUP_MAX_LENGTH],
                                  uint8_t *length);
 
+/* Whether a float ballot of a register against zero (the form with no
+ * comparand register) is encodable for this target and condition: on AGX3b,
+ * and on AGX3c only in its G18G layer. AGX3c otherwise has only the
+ * two-register float ballot. encode_ballot() refuses the other cases with
+ * this test, and agx_optimizer_ballot() asks it before fusing a float
+ * comparison against a constant. */
+bool agx3_subgroup_float_ballot_zero_encodable(enum agx_isa_encoding enc,
+                                               bool g18g, unsigned condition);
+
 /* G18G only (AGX_ISA_ENCODING_AGX3C, re-encoded as agx3d afterwards): the
  * AGX3c immediate ballot of a source that stays live carries f25 as the
  * G18G layer emits it. */

@@ -202,10 +202,13 @@ compile_bytes(agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
       nir_def *v = extract(&b, ps[i], h, w);
       out[i] = is_signed(ps[i]) ? nir_i2f32(&b, v) : nir_u2f32(&b, v);
    }
-   nir_store_global(&b, nir_vec4(&b, out[0], out[1], out[2], out[3]),
-                    nir_iadd_imm(&b, addr, 16), .align_mul = 16);
-   nir_store_global(&b, nir_vec4(&b, out[4], out[5], out[6], out[7]),
-                    nir_iadd_imm(&b, addr, 32), .align_mul = 16);
+   /* Sequence the NIR builders so every host compiler inserts them in the
+    * same order. The order can affect register allocation and move counts.
+    */
+   nir_def *lo = nir_vec4(&b, out[0], out[1], out[2], out[3]);
+   nir_store_global(&b, lo, nir_iadd_imm(&b, addr, 16), .align_mul = 16);
+   nir_def *hi = nir_vec4(&b, out[4], out[5], out[6], out[7]);
+   nir_store_global(&b, hi, nir_iadd_imm(&b, addr, 32), .align_mul = 16);
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;

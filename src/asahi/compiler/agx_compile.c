@@ -2215,23 +2215,29 @@ nir_is_coherent(nir_intrinsic_instr *instr)
           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC);
 }
 
-/* Shared predicate for agx_emit_load() and agx_emit_alu() so both sites agree
- * on when pack_32_4x8(load_agx 8x4) consumes the raw packed W8 payload
- * directly. Scoped to AGX3C (non-G18G) to match agx_nir_opt_u8x4_hsum();
- * G18G (emit_agx3d) stays excluded until verified on G18G hardware. */
+/* Shared predicate for agx_emit_load(), agx_emit_local_load(), and
+ * agx_emit_alu() so both sites agree on when pack_32_4x8(load 8x4) consumes
+ * the raw packed W8 payload directly. Scoped to AGX3C (non-G18G) to match
+ * agx_nir_opt_u8x4_hsum(); G18G (emit_agx3d) stays excluded until verified on
+ * G18G hardware. */
 static bool
 agx_pack_32_4x8_zero_copy_load(const struct agx_device_key *dev,
                                const nir_intrinsic_instr *ld,
                                const nir_alu_instr *pack)
 {
    if (dev->encoding != AGX_ISA_ENCODING_AGX3C || dev->emit_agx3d ||
-       ld->intrinsic != nir_intrinsic_load_agx ||
-       agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
-       (nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
-                                  AGX_NIR_MEMORY_UNPACK_W8_WORD)) ||
        ld->def.num_components != 4 || ld->def.bit_size != 8 ||
        !list_is_singular(&ld->def.uses))
       return false;
+
+   if (ld->intrinsic == nir_intrinsic_load_agx) {
+      if (agx_format_for_pipe(nir_intrinsic_format(ld)) != AGX_FORMAT_I8 ||
+          (nir_intrinsic_base(ld) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                     AGX_NIR_MEMORY_UNPACK_W8_WORD)))
+         return false;
+   } else if (ld->intrinsic != nir_intrinsic_load_shared) {
+      return false;
+   }
 
    if (pack->op != nir_op_pack_32_4x8 || pack->def.num_components != 1 ||
        pack->def.bit_size != 32 || pack->src[0].src.ssa != &ld->def)
@@ -3056,6 +3062,21 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 
    if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
        format == AGX_FORMAT_I8 && nr > 1) {
+      if (list_is_singular(&instr->def.uses)) {
+         nir_src *use = list_first_entry(&instr->def.uses, nir_src, use_link);
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->type == nir_instr_type_alu) {
+            nir_alu_instr *pack = nir_instr_as_alu(nir_src_use_instr(use));
+            if (agx_pack_32_4x8_zero_copy_load(&b->shader->key->dev, instr,
+                                               pack)) {
+               agx_local_load_to(b, agx_def_index(&pack->def), base, index,
+                                 format, mask)
+                  ->memory_is_packed = true;
+               return;
+            }
+         }
+      }
+
       /* LDTG returns packed bytes, not one byte in each half register.
        * Keep the vector memory transaction and unpack its physical payload. */
       const unsigned nr_halves = DIV_ROUND_UP(nr, 2);
@@ -9470,11 +9491,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
              nir_instr_as_intrinsic(nir_def_instr(src)), instr))
          return NULL;
 
-      /* pack_32_4x8 is only emitted by agx_nir_opt_u8x4_hsum() on AGX3C
-       * (non-G18G); G18G (emit_agx3d) stays excluded until verified on G18G
-       * hardware. */
-      assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !b->shader->key->dev.emit_agx3d);
+      /* pack_32_4x8 is emitted by agx_nir_opt_u8x4_hsum() and INT8
+       * cooperative matrix lowering on AGX3C (M5 and G18G). */
+      assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
       for (unsigned i = 0; i < 4; ++i)
          ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);
@@ -13843,6 +13862,12 @@ pre_preamble:
       }
    } while (progress);
 
+   /* After fusion has formed the bitfield extracts. Exact, and built from
+    * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
+    * for what it was measured on.
+    */
+   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f);
+
    /* Before optimizing bounds checks, we need to clean up and index defs so
     * optimize_bounds does the right thing.
     */
@@ -15135,6 +15160,62 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    return true;
 }
 
+/* Split and collect copies between the previous sample group's stores and
+ * this group's stores, but needed by none of this group's stores, move
+ * after this group's stores, keeping their relative order. Each group's
+ * stores are contiguous here. Copies have no side effects and their sources
+ * are defined earlier, so SSA dominance holds; a copy that a remaining
+ * instruction reads stays. Groups are visited in order, so a copy can move
+ * past several groups until it reaches its own.
+ */
+static bool
+agx3_sink_later_sample_payload_copies(agx_context *ctx, agx_block *tail,
+                                      agx_instr **stores, unsigned group_count,
+                                      unsigned group_size)
+{
+   agx_block *block = tail ? tail : agx_start_block(ctx);
+   BITSET_WORD *needed = calloc(BITSET_WORDS(ctx->alloc), sizeof(*needed));
+   if (!needed)
+      return false;
+
+   for (unsigned group = 0; group + 1 < group_count; ++group) {
+      agx_instr *first = stores[group * group_size];
+      agx_instr *last = stores[group * group_size + group_size - 1];
+      const agx_instr *previous =
+         group ? stores[group * group_size - 1] : NULL;
+
+      memset(needed, 0, BITSET_WORDS(ctx->alloc) * sizeof(*needed));
+      for (unsigned i = 0; i < group_size; ++i) {
+         agx_foreach_ssa_src(stores[group * group_size + i], s)
+            BITSET_SET(needed, stores[group * group_size + i]->src[s].value);
+      }
+
+      struct list_head *link = first->link.prev;
+      while (link != &block->instructions) {
+         agx_instr *I = list_entry(link, agx_instr, link);
+         if (I == previous)
+            break;
+         link = link->prev;
+
+         bool used = false;
+         agx_foreach_ssa_dest(I, d)
+            used |= BITSET_TEST(needed, I->dest[d].value);
+
+         if (!used &&
+             (I->op == AGX_OPCODE_SPLIT || I->op == AGX_OPCODE_COLLECT)) {
+            list_del(&I->link);
+            list_add(&I->link, &last->link);
+         } else {
+            agx_foreach_ssa_src(I, s)
+               BITSET_SET(needed, I->src[s].value);
+         }
+      }
+   }
+
+   free(needed);
+   return true;
+}
+
 static bool
 agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
 {
@@ -15542,6 +15623,17 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             list_addtail(&store->link, group_anchor[group]);
          }
       }
+
+      /* Sinking a sample's stores to its last store can carry them past a
+       * payload copy the scheduler placed for the next sample: four RGBA32
+       * targets at 4x then needed 40 bank halves, more than the 32 the
+       * background bank holds, and the shader was refused. Move each split
+       * or collect that the group does not need after the group's stores,
+       * so that sample's payloads become live only after this group is done.
+       */
+      if (!agx3_sink_later_sample_payload_copies(ctx, tail, stores,
+                                                 group_count, group_size))
+         return false;
    } else {
       for (unsigned i = 0; i < store_count; ++i) {
          list_del(&stores[i]->link);
@@ -16424,7 +16516,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out, unsigned *offset_out,
-                         unsigned ra_budget_cut, bool opt_select_shifted_half,
+                         unsigned ra_budget_cut, bool disable_sampled_cap,
+                         bool opt_select_shifted_half,
                          bool *did_select_shifted_half)
 {
    if (did_select_shifted_half)
@@ -16446,6 +16539,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
+   ctx->disable_sampled_cap = disable_sampled_cap;
    ctx->is_preamble = impl->function->is_preamble;
    if (ctx->is_preamble)
       out->agx3_preamble_static_spill_version = 0;
@@ -16807,6 +16901,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_validate(ctx, "agx_ra");
 
    if (ctx->ra_failed) {
+      /* If the optional sampled-compute occupancy cap tightened the file,
+       * drop it first and retry from the whole register file before giving
+       * up (including on RA_MEM exhaustion) or cutting the GPR budget. */
+      if (ctx->sampled_cap_applied) {
+         assert(!disable_sampled_cap && !ra_budget_cut);
+         ralloc_free(ctx);
+         binary->size = initial_binary_size;
+         *out = initial_out;
+         return agx_compile_function_nir(
+            nir, impl, key, binary, out, offset_out, 0,
+            true, opt_select_shifted_half,
+            did_select_shifted_half);
+      }
+
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
@@ -16819,13 +16927,29 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          *out = initial_out;
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out,
-            ra_budget_cut ? ra_budget_cut * 2 : 16, opt_select_shifted_half,
+            ra_budget_cut ? ra_budget_cut * 2 : 16,
+            disable_sampled_cap, opt_select_shifted_half,
             did_select_shifted_half);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
       ralloc_free(ctx);
       return false;
+   }
+
+   /* The sampled-compute cap trades moderate static TPS spills for extra
+    * resident threads. If it caused a spill storm (too large a spill frame,
+    * too many scalar spills/fills, or loop-weighted spill traffic outpacing
+    * texture reads), drop the optional cap and retry from the whole file. */
+   if (ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
+      assert(!disable_sampled_cap && !ra_budget_cut);
+      ralloc_free(ctx);
+      binary->size = initial_binary_size;
+      *out = initial_out;
+      return agx_compile_function_nir(
+         nir, impl, key, binary, out, offset_out, 0,
+         true, opt_select_shifted_half,
+         did_select_shifted_half);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -16915,6 +17039,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                                   : AGX3_G17P_MAX_SPILL_B;
 
       if (frame_B > limit_B) {
+         if (ctx->sampled_cap_applied) {
+            assert(!disable_sampled_cap && !ra_budget_cut);
+            ralloc_free(ctx);
+            binary->size = initial_binary_size;
+            *out = initial_out;
+            return agx_compile_function_nir(
+               nir, impl, key, binary, out, offset_out, 0,
+               true, opt_select_shifted_half,
+               did_select_shifted_half);
+         }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
          binary->size = initial_binary_size;
@@ -21569,8 +21703,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       const unsigned saved_size = binary.size;
       bool folded_shifted_half = false;
       bool compiled = agx_compile_function_nir(nir, impl, key, &binary,
-                                               &out->info, &offset, 0,
-                                               opt_select_shifted_half,
+                                               &out->info, &offset, 0, false, opt_select_shifted_half,
                                                &folded_shifted_half);
 
       /* Outside AGX3B the shifted-half fold commits without a speculative pack
@@ -21585,7 +21718,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function_nir(nir, impl, key, &binary,
                                              &out->info, &offset, 0, false,
-                                             NULL);
+                                             false, NULL);
       }
 
 

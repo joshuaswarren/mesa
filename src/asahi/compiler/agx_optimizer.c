@@ -7,6 +7,7 @@
 #include "util/macros.h"
 #include "agx_builder.h"
 #include "agx3_select_core.h"
+#include "agx3_subgroup_core.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "util/u_debug.h"
@@ -2086,7 +2087,28 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    const bool agx3_modifiers =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
       agx_ballot_compare_has_modifiers(def);
-   if (quad && agx3_modifiers)
+
+   /* On AGX3C the float ballot of a register against a constant is encodable
+    * only as G18G's 32-bit register-against-zero form
+    * (agx3_subgroup_float_ballot_zero_encodable, and
+    * agx3_emit_subgroup_ballot_g18g takes no 16-bit float source); otherwise
+    * the AGX3C float
+    * ballot compares two registers. A fused float ballot with any other
+    * constant operand is refused at pack time, and the whole shader is then
+    * compiled again with its float constants in registers. Treat such a
+    * comparison as unencodable here instead, like a modified comparison.
+    */
+   const bool agx3c_float_immediate =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      def->op == AGX_OPCODE_FCMP &&
+      (def->src[0].type == AGX_INDEX_IMMEDIATE ||
+       def->src[1].type == AGX_INDEX_IMMEDIATE) &&
+      !(def->src[0].type != AGX_INDEX_IMMEDIATE &&
+        def->src[0].size == AGX_SIZE_32 &&
+        def->src[1].type == AGX_INDEX_IMMEDIATE && def->src[1].value == 0 &&
+        agx3_subgroup_float_ballot_zero_encodable(
+           ctx->key->dev.encoding, agx_is_g18g(&ctx->key->dev), def->fcond));
+   if (quad && (agx3_modifiers || agx3c_float_immediate))
       return;
 
    /* Replace with a fused instruction since the # of sources changes */
@@ -2104,11 +2126,12 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * and float comparisons against anything but zero, `!(x < 0)`,
     * `!(x > 0xffff)`, and any 16-bit source but `x == 0`. Ballot the opposite compare instead, exactly as for a
     * register operand below. The same applies on every AGX3 encoder to a
-    * comparison with a source modifier. */
+    * comparison with a source modifier, and on AGX3C to a float comparison
+    * against a constant. */
    if (!quad && ctx->key &&
        ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          !agx3b_ballot_compare_encodable(def)) ||
-        agx3_modifiers)) {
+        agx3_modifiers || agx3c_float_immediate)) {
       agx_index opposite = agx_temp(ctx, AGX_SIZE_16);
 
       if (def->op == AGX_OPCODE_ICMP) {

@@ -1,0 +1,100 @@
+/*
+ * Copyright © 2022 Bas Nieuwenhuizen
+ * Copyright © 2022 Valve Corporation
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Clone, compaction, serialization and properties of software-format
+ * acceleration structures (hk_bvh.h), after radv's copy.comp and
+ * copy_addrs.comp. Nodes address each other by offsets from the header, so
+ * an image is position independent; only instance nodes hold absolute BLAS
+ * addresses (bvh_ptr), which a serialized blob lists after its header.
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "hk_build_interface.h"
+
+layout(push_constant) uniform CONSTS {
+   hk_soft_copy_args args;
+};
+
+void
+main(void)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t lanes = gl_NumWorkGroups.x * 64;
+   uint64_t ser_header_size = SIZEOF(vk_accel_struct_serialization_header);
+
+   if (args.pass == 2) {
+      if (global_id != 0)
+         return;
+      uint64_t value = args.value;
+      if (args.mode != HK_SOFT_PROP_VALUE) {
+         REF(hk_bvh_header) header = REF(hk_bvh_header)(args.src);
+         value = args.mode == HK_SOFT_PROP_COMPACTED_SIZE ? DEREF(header).compacted_size
+               : args.mode == HK_SOFT_PROP_SERIALIZATION_SIZE ? DEREF(header).serialization_size
+               : DEREF(header).instance_count;
+      }
+      DEREF(REF(uint64_t)(args.dst)) = value;
+      return;
+   }
+
+   if (args.pass == 1) {
+      uint64_t image = args.mode == HK_SOFT_COPY_SERIALIZE ? args.src : args.dst;
+      uint64_t blob = args.mode == HK_SOFT_COPY_SERIALIZE ? args.dst : args.src;
+      uint64_t blas_addrs = blob + ser_header_size;
+      REF(hk_bvh_header) header = REF(hk_bvh_header)(image);
+      uint32_t instance_count = DEREF(header).instance_count;
+      uint64_t leaves = image + DEREF(header).leaf_nodes_offset;
+
+      for (uint32_t i = global_id; i < instance_count; i += lanes) {
+         REF(hk_bvh_instance_node) node = INDEX(hk_bvh_instance_node, leaves, i);
+         if (args.mode == HK_SOFT_COPY_SERIALIZE)
+            DEREF(INDEX(uint64_t, blas_addrs, i)) = DEREF(node).bvh_ptr;
+         else
+            DEREF(node).bvh_ptr = DEREF(INDEX(uint64_t, blas_addrs, i));
+      }
+      return;
+   }
+
+   uint64_t src = args.src;
+   uint64_t dst = args.dst;
+
+   if (args.mode == HK_SOFT_COPY_DESERIALIZE) {
+      REF(vk_accel_struct_serialization_header) ser =
+         REF(vk_accel_struct_serialization_header)(args.src);
+      src += ser_header_size + DEREF(ser).instance_count * 8;
+   }
+
+   REF(hk_bvh_header) header = REF(hk_bvh_header)(src);
+   uint64_t size = DEREF(header).compacted_size;
+
+   if (args.mode == HK_SOFT_COPY_SERIALIZE) {
+      uint64_t instance_count = DEREF(header).instance_count;
+      dst += ser_header_size + instance_count * 8;
+
+      if (global_id == 0) {
+         REF(vk_accel_struct_serialization_header) ser =
+            REF(vk_accel_struct_serialization_header)(args.dst);
+         DEREF(ser).serialization_size = DEREF(header).serialization_size;
+         DEREF(ser).deserialization_size = size;
+         DEREF(ser).instance_count = instance_count;
+      }
+   }
+
+   for (uint64_t offset = global_id * 16; offset < size; offset += lanes * 16)
+      DEREF(REF(uvec4)(dst + offset)) = DEREF(REF(uvec4)(src + offset));
+}
