@@ -21,7 +21,7 @@ static unsigned calls, computes, renders, expected_inputs;
 static struct agx_context *current_ctx;
 static bool fail_submit;
 static bool expect_fragment_barriers;
-static uint32_t first_output;
+static uint32_t first_output, expected_acquire;
 
 static int
 inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
@@ -31,6 +31,10 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    struct agx_context *ctx = current_ctx;
    CHECK(submit->in_sync_count == expected_inputs);
    const struct drm_asahi_sync *syncs = (void *)(uintptr_t)submit->syncs;
+   if (expected_acquire) {
+      CHECK(syncs[0].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
+      CHECK(syncs[0].handle == expected_acquire);
+   }
    /* Once a context has sibling work, the final submission of a batch also
     * signals the context's cumulative anchor, at a fresh point. */
    if (ctx->sib.anchored && submit->out_sync_count == 4) {
@@ -379,8 +383,42 @@ run_sibling_checks(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+run_single_compute_acquire(struct pipe_screen *screen)
+{
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   /* Model a pending native acquire at the point where server sync leaves
+    * it. The DRM shim accepts the import without requiring a real sync file. */
+   int acquire[2];
+   CHECK(pipe(acquire) == 0);
+   ctx->in_sync_fd = acquire[0];
+   expected_acquire = ctx->in_sync_obj;
+   CHECK(expected_acquire);
+   expected_inputs = 1;
+
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   struct agx_cdm_dispatch dispatch = {
+      .end = sizeof(uint32_t),
+      .trace_mode = AGX_CDM_MODE_DIRECT,
+   };
+   util_dynarray_append(&batch->cdm_dispatch, dispatch);
+   ctx->batch = NULL;
+
+   struct drm_asahi_cmd_compute c = {0};
+   agx_batch_submit(ctx, batch, &c, NULL);
+   CHECK(calls == 1 && computes == 1 && renders == 0);
+
+   close(acquire[1]);
+   agx_sync_all(ctx, "single compute acquire retirement");
+   pctx->destroy(pctx);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    CHECK(fd >= 0);
@@ -395,6 +433,11 @@ main(void)
    struct agx_device *dev = agx_device(screen);
    dev->debug |= AGX_DBG_PERF;
    dev->ops.submit = inspect_submit;
+   if (argc == 2 && !strcmp(argv[1], "single-compute-acquire")) {
+      run_single_compute_acquire(screen);
+      goto done;
+   }
+
    /* Each scenario gets a fresh context, including after injected failure. */
    for (unsigned scenario = 0; scenario < 7; scenario++) {
       struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
@@ -408,6 +451,8 @@ main(void)
    }
    run_fragment_barrier_checks(screen);
    run_sibling_checks(screen);
+
+done:
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
    close(fd);

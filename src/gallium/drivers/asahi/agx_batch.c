@@ -2363,7 +2363,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             struct drm_asahi_submit prepass = {
                .flags = 0,
                .queue_id = ctx->queue_id,
-               .in_sync_count = i == 0 ? in_sync_count : 0,
+               .in_sync_count = in_sync_count,
                .out_sync_count = 0,
                .syncs = (uint64_t)(uintptr_t)(syncs),
                .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
@@ -2384,12 +2384,12 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                         prepass_errno, 0, 0, 0);
                return;
             }
+            in_sync_count = 0;
          }
-         /* The tail below is a submission of its own: it waits for nothing
-          * (every earlier dispatch has retired) and owns the output syncs.
-          * With no render it carries the final dispatch. */
+
+         /* The tail owns the output syncs and carries any input syncs
+          * still pending. With no render it carries the final dispatch. */
          util_dynarray_clear(&cmdbuf);
-         in_sync_count = 0;
 
          if (!render && cdm_dispatch_count) {
             const unsigned last = cdm_dispatch_count - 1;
@@ -2523,7 +2523,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .queue_id = ctx->sib.id[sib_target],
       .in_sync_count = in_sync_count,
       .out_sync_count = out_sync_count,
-      .syncs = (uint64_t)(uintptr_t)(m5_split_prepass ? out_syncs : syncs),
+      .syncs = (uint64_t)(uintptr_t)(in_sync_count ? syncs : out_syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
       .cmdbuf_size = cmdbuf.size,
    };
