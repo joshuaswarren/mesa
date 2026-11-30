@@ -1,4 +1,6 @@
-# Aurora Silicon assistant policy
+# Aurora Silicon assistant policy: mesa
+
+**Org rulebook:** https://github.com/aurora-silicon/agent-guidelines/blob/main/AGENTS.md (binding; this file only adds repo specifics).
 
 This is Aurora Silicon's own policy for AI coding assistants working in
 this repository. It is the only assistant instruction file this tree
@@ -9,12 +11,9 @@ copies of .github/aurora/AGENTS.md. The aurora-agent-policy workflow
 puts them back if anything else replaces them, including an upstream
 merge. To change the policy, edit .github/aurora/AGENTS.md.
 
-## Rules
+## Repo specifics
 
-- Only public code goes in. Never copy code from proprietary sources.
-- Changes are tested on the hardware they affect before they are merged.
-
-## Hardware benchmarks for pull requests
+### Hardware benchmarks for pull requests
 
 Every agent-authored Mesa pull request must include before-and-after benchmark
 results from physical hardware affected by the change. Run the same relevant
@@ -33,7 +32,3 @@ can access. Call out regressions and explain any trade-offs for review.
 
 For feature enablement, benchmark an application that uses the feature. Use
 extension and conformance checks as additional evidence of correctness.
-
-## To be expanded
-
-Build, test and review conventions for this repository will go here.

@@ -29,6 +29,7 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
                      capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
                      SpvExecutionModeSignedZeroInfNanPreserve, 32);
 
+#ifndef VK_LEAF_HELPERS_ONLY
 layout(local_size_x_id = SUBGROUP_SIZE_ID, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef VK_BATCH_LEAVES
@@ -37,6 +38,7 @@ leaf_args args;
 layout(push_constant) uniform CONSTS {
    leaf_args args;
 };
+#endif
 #endif
 
 bool
@@ -155,6 +157,13 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
    return aabb;
 }
 
+/* The address of the structure an instance references, from its
+ * accelerationStructureReference. A driver whose structures do not start at
+ * the address the API reports defines this. */
+#ifndef VK_BVH_AS_ADDRESS
+#define VK_BVH_AS_ADDRESS(reference) (reference)
+#endif
+
 bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
@@ -169,12 +178,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
        (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && instance.custom_instance_and_mask < (1u << 24u)))
       return false;
 
-   DEREF(node).base_ptr = instance.accelerationStructureReference;
+   const uint64_t blas = VK_BVH_AS_ADDRESS(instance.accelerationStructureReference);
+   DEREF(node).base_ptr = blas;
 
    mat4 transform = mat4(instance.transform);
    DEREF(node).otw_matrix = mat3x4(transform);
 
-   vk_aabb blas_aabb = DEREF(REF(vk_aabb)(instance.accelerationStructureReference + BVH_BOUNDS_OFFSET));
+   vk_aabb blas_aabb = DEREF(REF(vk_aabb)(blas + BVH_BOUNDS_OFFSET));
 
    bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
 
@@ -192,7 +202,7 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     * wouldn't be worth it.
     */
    if (bounds_volume > 1.4f * blas_aabb_volume)
-      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
+      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
    if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
@@ -220,12 +230,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    else if ((instance.sbt_offset_and_flags & (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR << 24)) != 0)
       root_flags = VK_BVH_BOX_FLAG_NO_OPAQUE;
    else
-      root_flags = DEREF(REF(uint32_t)(instance.accelerationStructureReference + ROOT_FLAGS_OFFSET));
+      root_flags = DEREF(REF(uint32_t)(blas + ROOT_FLAGS_OFFSET));
    DEREF(node).root_flags = root_flags | ((~(instance.custom_instance_and_mask >> 24)) << VK_BVH_BOX_FLAGS_INV_CULL_MASK_SHIFT);
 
    return true;
 }
 
+#ifndef VK_LEAF_HELPERS_ONLY
 void
 main(void)
 {
@@ -291,17 +302,30 @@ main(void)
    DEREF(INDEX(uint32_t, args.ids, primitive_id)) = id;
 
    uvec4 ballot = subgroupBallot(is_active);
-   if (subgroupElect())
-      atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
+   uint32_t active_count = subgroupBallotBitCount(ballot);
+   if (active_count != 0) {
+      if (subgroupElect())
+         atomicAdd(DEREF(args.header).active_leaf_count, active_count);
 
-   /* Uniform-address atomics are issued per lane where the compiler does not
-    * combine them, so a refit, which never reads these bounds, skips them. */
-   if (is_active && !VK_TEST_BUILD_FLAG_NO_HEADER_BOUNDS) {
-      atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
-      atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
-      atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(bounds.min.z));
-      atomicMax(DEREF(args.header).max_bounds[0], to_emulated_float(bounds.max.x));
-      atomicMax(DEREF(args.header).max_bounds[1], to_emulated_float(bounds.max.y));
-      atomicMax(DEREF(args.header).max_bounds[2], to_emulated_float(bounds.max.z));
+      /* Reduce scene bounds within the subgroup before updating the shared
+       * header so contention scales with subgroups rather than invocations. */
+      if (!VK_TEST_BUILD_FLAG_NO_HEADER_BOUNDS) {
+         int32_t min_x = subgroupMin(is_active ? to_emulated_float(bounds.min.x) : 0x7fffffff);
+         int32_t min_y = subgroupMin(is_active ? to_emulated_float(bounds.min.y) : 0x7fffffff);
+         int32_t min_z = subgroupMin(is_active ? to_emulated_float(bounds.min.z) : 0x7fffffff);
+         int32_t max_x = subgroupMax(is_active ? to_emulated_float(bounds.max.x) : int32_t(0x80000000u));
+         int32_t max_y = subgroupMax(is_active ? to_emulated_float(bounds.max.y) : int32_t(0x80000000u));
+         int32_t max_z = subgroupMax(is_active ? to_emulated_float(bounds.max.z) : int32_t(0x80000000u));
+
+         if (subgroupElect()) {
+            atomicMin(DEREF(args.header).min_bounds[0], min_x);
+            atomicMin(DEREF(args.header).min_bounds[1], min_y);
+            atomicMin(DEREF(args.header).min_bounds[2], min_z);
+            atomicMax(DEREF(args.header).max_bounds[0], max_x);
+            atomicMax(DEREF(args.header).max_bounds[1], max_y);
+            atomicMax(DEREF(args.header).max_bounds[2], max_z);
+         }
+      }
    }
 }
+#endif

@@ -93,6 +93,15 @@ main(void)
    init_copy(&reset, 8, 0);
    assert(!submit_compute(&reset));
 
+   /* A timestamp-only carrier for a later stamp in the same submission
+    * touches no query word: it keeps the flag, where a copy of the
+    * producer's stamp (reset above, hk_record_stamp_copies()) loses it. */
+   struct hk_cs carrier;
+   init_cs(&carrier, HK_CS_CDM);
+   carrier.timestamp.end =
+      (struct agx_timestamp_req){.handle = 8, .offset_B = 8};
+   assert(submit_compute(&carrier));
+
    /* The next submission: point 5 is not reached yet, then it is. */
    queue.drm.timeline_value = 6;
    assert(!submit_compute(&copy));
