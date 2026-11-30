@@ -8976,33 +8976,6 @@ hk_lower_mesh_queries(nir_shader *nir, bool invocations)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
-/* M5 task shaders run natively, one API workgroup per object workgroup, so
- * the shader itself counts its invocations, as hk_lower_mesh_queries() does
- * for mesh shaders. Inserted ahead of hk_m5_task_predicate()'s check, which
- * then runs first: a disabled draw counts nothing. */
-static void
-hk_m5_task_queries(nir_shader *nir)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   const unsigned threads = nir->info.workgroup_size[0] *
-                            nir->info.workgroup_size[1] *
-                            nir->info.workgroup_size[2];
-   nir_def *flags = hk_mesh_query_root(
-      &b, 32, hk_root_descriptor_offset(draw.pipeline_stats_flags));
-   nir_def *first = nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0);
-   nir_push_if(&b, nir_iand(&b, first, nir_ine_imm(&b, nir_iand_imm(&b, flags,
-      VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT), 0)));
-   {
-      nir_def *addr = nir_load_stat_query_address_poly(
-         &b, .base = PIPE_STAT_QUERY_TS_INVOCATIONS);
-      nir_global_atomic(&b, 32, addr, nir_imm_int(&b, threads),
-                        .atomic_op = nir_atomic_op_iadd);
-   }
-   nir_pop_if(&b, NULL);
-   nir_progress(true, impl, nir_metadata_none);
-}
-
 /* A mesh shader used with a task stage reads its child grid
  * (gl_NumWorkGroups) from the native object->mesh record, not the API grid in
  * the draw root. Run before hk_lower_nir, which would lower it to the root.
@@ -10459,7 +10432,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * addressing and child-grid UVSW, never as a CDM mesh producer.
        * taskShader is advertised only with the kernel's task mesh storage
        * (hk_m5_task_record). */
-      hk_m5_task_queries(nir);
+      /* The native object workgroup may be padded; the draw counts the
+       * original API invocations for pipeline statistics. */
+      for (unsigned i = 0; i < 3; ++i)
+         obj->variants[0].info.mesh.local_size[i] = nir->info.workgroup_size[i];
       hk_m5_task_predicate(nir);
       const bool grid_record =
          hk_m5_task_record(dev->dev.params.features) && !m5_no_grid_record;
