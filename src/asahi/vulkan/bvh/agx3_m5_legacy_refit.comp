@@ -18,7 +18,12 @@
 #include "hk_build_interface.h"
 
 layout(local_size_x = 64) in;
+#ifdef HK_M5_REFIT_BATCHED
+layout(push_constant) uniform CONSTS { hk_m5_refit_batch_args batch; };
+hk_m5_refit_args args;
+#else
 layout(push_constant) uniform CONSTS { hk_m5_refit_args args; };
+#endif
 struct refit_node { uint parent; uint arrivals; uint reserved[2]; };
 TYPE(refit_node, 4);
 
@@ -32,9 +37,8 @@ REF(hk_agx3_leaf_job) retained_job(uint64_t plan, uint id)
    return INDEX(hk_agx3_leaf_job, plan + uint64_t(HK_M5_PLAN_JOBS(args.node_bound)), id);
 }
 
-void main()
+void refit(uint id)
 {
-   uint id = gl_GlobalInvocationID.x;
    uint header_words = SIZEOF(vk_ir_header) / 4;
    uint internal_bound = args.node_bound - args.leaf_bound;
    if (args.phase == HK_M5_REFIT_SAVE_IR || args.phase == HK_M5_REFIT_PREPARE) {
@@ -128,4 +132,48 @@ void main()
       DEREF(node).base.aabb = bounds;
       parent = DEREF(parent_of(args.plan, parent));
    }
+}
+
+#ifdef HK_M5_REFIT_BATCHED
+/* The node encoding of all updates: each update's restored jobs follow the
+ * jobs of the updates before it. */
+void prefix()
+{
+   uint sum = 0;
+   for (uint u = 0; u < batch.count; ++u) {
+      DEREF(INDEX(uint32_t, batch.bases, u)) = sum;
+      hk_m5_refit_args task = DEREF(INDEX(hk_m5_refit_args, batch.tasks, u));
+      sum += DEREF(REF(hk_agx3_plan_state)(task.plan_state)).job_count;
+   }
+   DEREF(INDEX(uint32_t, batch.bases, batch.count)) = sum;
+   DEREF(INDEX(uint32_t, batch.dispatch, 0)) = sum;
+   DEREF(INDEX(uint32_t, batch.dispatch, 1)) = 1;
+   DEREF(INDEX(uint32_t, batch.dispatch, 2)) = 1;
+}
+#endif
+
+void main()
+{
+#ifdef HK_M5_REFIT_BATCHED
+   if (batch.phase == HK_M5_REFIT_PREFIX) {
+      if (gl_GlobalInvocationID.x == 0)
+         prefix();
+      return;
+   }
+   /* The last update whose first workgroup is at or before this one. */
+   uint g = gl_WorkGroupID.x, lo = 0, hi = batch.count;
+   while (hi - lo > 1) {
+      uint mid = (lo + hi) / 2;
+      if (DEREF(INDEX(uint32_t, batch.groups, mid)) <= g)
+         lo = mid;
+      else
+         hi = mid;
+   }
+   args = DEREF(INDEX(hk_m5_refit_args, batch.tasks, lo));
+   args.phase = batch.phase;
+   refit((g - DEREF(INDEX(uint32_t, batch.groups, lo))) * 64u +
+         gl_LocalInvocationID.x);
+#else
+   refit(gl_GlobalInvocationID.x);
+#endif
 }

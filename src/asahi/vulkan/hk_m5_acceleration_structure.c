@@ -66,6 +66,14 @@ static const uint32_t agx3_refit_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_refit.spv.h"
 };
 
+static const uint32_t agx3_refit_batched_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_refit_batched.spv.h"
+};
+
+static const uint32_t agx3_node_batched_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_leaf_batched.spv.h"
+};
+
 const uint32_t *
 hk_m5_agx3_node_encoder_spirv(size_t *size_B)
 {
@@ -765,28 +773,20 @@ hk_encode_as(VkCommandBuffer commandBuffer,
                              internal_bound + state->leaf_node_count, 1, 1);
 }
 
-/* One refit phase of one structure (hk_m5_refit_args). The save phases
- * write the destination; the others read the source, which an update may
- * share with its destination. */
-static void
-hk_m5_refit(VkCommandBuffer commandBuffer,
-            const struct vk_acceleration_structure_build_state *state,
-            unsigned phase)
+/* The arguments of one refit phase of one structure (hk_m5_refit_args) and
+ * its thread count. The save phases write the destination; the others read
+ * the source, which an update may share with its destination. */
+static bool
+hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
+                      const struct vk_acceleration_structure_build_state *state,
+                      unsigned phase, struct hk_m5_refit_args *out,
+                      uint32_t *threads)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_agx3_as_layout layout;
    if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-   VkPipeline pipeline;
-   VkPipelineLayout pipeline_layout;
-   VkResult result = get_pipeline_spv(dev, "hk-agx3-refit", agx3_refit_spv,
-      sizeof(agx3_refit_spv), sizeof(struct hk_m5_refit_args), &pipeline, &pipeline_layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
+      return false;
    }
    const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
@@ -797,7 +797,7 @@ hk_m5_refit(VkCommandBuffer commandBuffer,
    const uint64_t scratch = info->scratchData.deviceAddress;
    const uint64_t encode = scratch + state->scratch.header_offset +
                            sizeof(struct vk_ir_header);
-   struct hk_m5_refit_args args = {
+   *out = (struct hk_m5_refit_args){
       .retained = base + hk_agx3_retained_offset(state),
       .intermediate_bvh = scratch + state->scratch.ir_offset,
       .header = scratch + state->scratch.header_offset,
@@ -815,21 +815,43 @@ hk_m5_refit(VkCommandBuffer commandBuffer,
       .output_bvh = hk_as_native_va(dst),
       .resource_id = phase == HK_M5_REFIT_REFIT ? hk_m5_as_id(dev, dst) : 0,
    };
-   unsigned count;
    switch (phase) {
    case HK_M5_REFIT_SAVE_IR:
    case HK_M5_REFIT_PREPARE:
-      count = MAX2(layout.node_bound, (sizeof(struct vk_ir_header) +
+      *threads = MAX2(layout.node_bound, (sizeof(struct vk_ir_header) +
                state->internal_node_count * sizeof(struct vk_ir_box_node)) / 4);
       break;
    case HK_M5_REFIT_COPY_PLAN:
-      count = HK_M5_PLAN_BYTES(layout.node_bound) / 4;
+      *threads = HK_M5_PLAN_BYTES(layout.node_bound) / 4;
       break;
    default:
       /* Saving and refitting: a thread per IR node, which covers every
        * leaf and every job. */
-      count = layout.node_bound;
+      *threads = layout.node_bound;
       break;
+   }
+   return true;
+}
+
+/* One refit phase of one structure. */
+static void
+hk_m5_refit(VkCommandBuffer commandBuffer,
+            const struct vk_acceleration_structure_build_state *state,
+            unsigned phase)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_m5_refit_args args;
+   uint32_t count;
+   if (!hk_m5_refit_args_init(cmd, state, phase, &args, &count))
+      return;
+   VkPipeline pipeline;
+   VkPipelineLayout pipeline_layout;
+   VkResult result = get_pipeline_spv(dev, "hk-agx3-refit", agx3_refit_spv,
+      sizeof(agx3_refit_spv), sizeof(struct hk_m5_refit_args), &pipeline, &pipeline_layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
    }
    vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    vk_common_CmdPushConstants(commandBuffer, pipeline_layout,
@@ -871,71 +893,172 @@ hk_update_scratch_size(VkDevice device,
           (uint64_t)layout.node_bound * 16;
 }
 
-static void
-hk_init_update_scratch(VkCommandBuffer commandBuffer,
-                       const struct vk_acceleration_structure_build_state *states,
-                       uint32_t count)
+static_assert(sizeof(struct hk_m5_refit_args) == 120, "M5 refit task ABI");
+static_assert(sizeof(struct hk_m5_leaf_task) == 16, "M5 node task ABI");
+static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "M5 envelope job ABI");
+
+/* The updates of a build call, bottom-level structures first. Returns
+ * their number and, in *bottom, how many are bottom-level. */
+static uint32_t
+hk_m5_updates(const struct vk_acceleration_structure_build_state *states,
+              uint32_t build_count, uint32_t *order, uint32_t *bottom)
 {
-   for (unsigned i = 0; i < count; ++i)
-      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
-         hk_m5_refit(commandBuffer, &states[i], HK_M5_REFIT_PREPARE);
+   uint32_t n = 0;
+   for (unsigned top = 0; top < 2; ++top) {
+      for (uint32_t i = 0; i < build_count; ++i)
+         if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE &&
+             (vk_get_as_geometry_type(states[i].build_info) ==
+              VK_GEOMETRY_TYPE_INSTANCES_KHR) == top)
+            order[n++] = i;
+      if (!top)
+         *bottom = n;
+   }
+   return n;
 }
 
-/* Encodes an update's restored node jobs, or its envelope. */
-static void
-hk_m5_update_encode(VkCommandBuffer commandBuffer,
-                    const struct vk_acceleration_structure_build_state *state,
-                    bool envelope)
+static VkResult
+hk_m5_refit_batched_pipeline(struct hk_device *dev, VkPipeline *pipeline,
+                             VkPipelineLayout *layout)
+{
+   return get_pipeline_spv(dev, "hk-agx3-refit-batched", agx3_refit_batched_spv,
+                           sizeof(agx3_refit_batched_spv),
+                           sizeof(struct hk_m5_refit_batch_args), pipeline,
+                           layout);
+}
+
+/* Runs one refit phase of several updates in one dispatch
+ * (hk_m5_refit_batch_args). With envelopes, REFIT restores the envelope job
+ * of the u-th update at envelopes[u]. Returns the uploaded arguments. */
+static uint64_t
+hk_m5_refit_batched(VkCommandBuffer commandBuffer,
+                    const struct vk_acceleration_structure_build_state *states,
+                    const uint32_t *order, uint32_t count, unsigned phase,
+                    uint64_t envelopes)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_agx3_as_layout layout;
-   if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
+   struct hk_m5_refit_args *tasks = malloc(count * sizeof(*tasks));
+   uint32_t *groups = malloc((count + 1) * sizeof(*groups));
+   if (!tasks || !groups) {
+      free(tasks);
+      free(groups);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return 0;
    }
-   const uint64_t encode = state->build_info->scratchData.deviceAddress +
-                           state->scratch.header_offset +
-                           sizeof(struct vk_ir_header);
-   const struct hk_agx3_leaf_args nodes = {
-      .jobs = encode + layout.jobs, .status = encode + layout.node_status,
-      .job_count = layout.node_bound,
-   };
-   const struct hk_agx3_envelope_args finish = {
-      .jobs = encode + layout.envelope,
-      .status = encode + layout.envelope_status, .job_count = 1,
+   uint64_t total = 0;
+   groups[0] = 0;
+   for (uint32_t u = 0; u < count; ++u) {
+      uint32_t threads;
+      if (!hk_m5_refit_args_init(cmd, &states[order[u]], phase, &tasks[u],
+                                 &threads)) {
+         free(tasks);
+         free(groups);
+         return 0;
+      }
+      if (envelopes)
+         tasks[u].plan_envelope =
+            envelopes + (uint64_t)u * sizeof(struct hk_agx3_envelope_job);
+      total += DIV_ROUND_UP(threads, 64);
+      groups[u + 1] = MIN2(total, UINT32_MAX);
+   }
+   uint64_t task_addr = 0, group_addr = 0;
+   if (total <= UINT32_MAX / 64) {
+      task_addr = hk_pool_upload(cmd, tasks, count * sizeof(*tasks), 8);
+      group_addr = hk_pool_upload(cmd, groups, (count + 1) * sizeof(*groups), 4);
+   }
+   free(tasks);
+   free(groups);
+   if (!task_addr || !group_addr) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return 0;
+   }
+   const struct hk_m5_refit_batch_args args = {
+      .tasks = task_addr, .groups = group_addr, .count = count, .phase = phase,
    };
    VkPipeline pipeline;
-   VkPipelineLayout pipeline_layout;
-   VkResult result = envelope
-      ? get_pipeline_spv(dev, "hk-agx3-as-envelope", agx3_envelope_spv,
-                         sizeof(agx3_envelope_spv), sizeof(finish), &pipeline,
-                         &pipeline_layout)
-      : get_pipeline_spv(dev, "hk-agx3-node-encode", agx3_node_spv,
-                         sizeof(agx3_node_spv), sizeof(nodes), &pipeline,
-                         &pipeline_layout);
+   VkPipelineLayout layout;
+   VkResult result = hk_m5_refit_batched_pipeline(dev, &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return 0;
+   }
+   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline);
+   vk_common_CmdPushConstants(commandBuffer, layout,
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args),
+                              &args);
+   hk_cmd_dispatch_unaligned(commandBuffer, total * 64, 1, 1);
+   return task_addr;
+}
+
+static void
+hk_init_update_scratch(VkCommandBuffer commandBuffer,
+                       const struct vk_acceleration_structure_build_state *states,
+                       uint32_t build_count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   uint32_t *order = malloc(build_count * sizeof(*order)), bottom;
+   if (!order) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   uint32_t count = hk_m5_updates(states, build_count, order, &bottom);
+   if (count)
+      hk_m5_refit_batched(commandBuffer, states, order, count,
+                          HK_M5_REFIT_PREPARE, 0);
+   free(order);
+}
+
+static void
+hk_m5_envelopes(VkCommandBuffer commandBuffer, uint64_t jobs, uint64_t status,
+                uint32_t count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!count)
+      return;
+   const struct hk_agx3_envelope_args args = {
+      .jobs = jobs, .status = status, .job_count = count,
+   };
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkResult result = get_pipeline_spv(dev, "hk-agx3-as-envelope",
+      agx3_envelope_spv, sizeof(agx3_envelope_spv), sizeof(args), &pipeline,
+      &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
    vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                              pipeline);
-   vk_common_CmdPushConstants(commandBuffer, pipeline_layout,
-                              VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                              envelope ? sizeof(finish) : sizeof(nodes),
-                              envelope ? (const void *)&finish
-                                       : (const void *)&nodes);
-   if (envelope)
-      hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
-   else
-      hk_cmd_dispatch_indirect_addr(commandBuffer, encode + layout.state);
+   vk_common_CmdPushConstants(commandBuffer, layout,
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args),
+                              &args);
+   hk_cmd_dispatch_unaligned(commandBuffer, count, 1, 1);
+}
+
+static void
+hk_m5_barrier(VkCommandBuffer commandBuffer, bool indirect)
+{
+   const VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0),
+   };
+   vk_common_CmdPipelineBarrier(commandBuffer,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+         (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0),
+      0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
 /* The updates of one build call. An update keeps its build's IR topology
  * and plan: it regenerates the IR leaves, refits the IR internal nodes and
  * re-encodes the build's node jobs into the same slots, without planning.
- * Each step runs for every update before the next, so a call waits at a
- * few barriers rather than at several per structure. */
+ * Each step is one dispatch for all updates (PREPARE ran in
+ * hk_init_update_scratch), so a call waits at a few barriers however many
+ * structures it updates. */
 static void
 hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                   struct vk_meta_device *meta,
@@ -944,85 +1067,143 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                   uint32_t build_count)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   uint32_t count = 0;
-   for (uint32_t i = 0; i < build_count; ++i)
-      count += states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
-   if (!count)
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   uint32_t *order = malloc(build_count * sizeof(*order)), bottom;
+   if (!order) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
+   }
+   const uint32_t count = hk_m5_updates(states, build_count, order, &bottom);
+   if (!count) {
+      free(order);
+      return;
+   }
 
    /* The leaves: the ordinary leaf pass, on copies not typed as updates,
     * as vk_cmd_build_as_leaves() runs it for one. */
    struct vk_acceleration_structure_build_state *leaves =
       malloc(count * sizeof(*leaves));
-   if (!leaves) {
+   struct hk_m5_leaf_task *tasks = malloc(count * sizeof(*tasks));
+   if (!leaves || !tasks) {
+      free(order);
+      free(leaves);
+      free(tasks);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-   uint32_t n = 0;
-   for (uint32_t i = 0; i < build_count; ++i) {
-      if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
-         continue;
-      leaves[n] = states[i];
-      leaves[n].config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
-      leaves[n].config.build_flags |= VK_BUILD_FLAG_NO_HEADER_BOUNDS;
-      leaves[n].leaf_node_count = 0;
-      leaves[n].processed = false;
-      ++n;
+   for (uint32_t u = 0; u < count; ++u) {
+      leaves[u] = states[order[u]];
+      leaves[u].config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
+      leaves[u].config.build_flags |= VK_BUILD_FLAG_NO_HEADER_BOUNDS;
+      leaves[u].leaf_node_count = 0;
+      leaves[u].processed = false;
    }
-   for (uint32_t i = 0; i < count; ++i) {
-      const uint32_t flags = leaves[i].config.build_flags & VK_LEAF_BUILD_FLAGS;
+   VkResult result = VK_SUCCESS;
+   for (uint32_t u = 0; u < count && result == VK_SUCCESS; ++u) {
+      const uint32_t flags = leaves[u].config.build_flags & VK_LEAF_BUILD_FLAGS;
       bool done = false;
-      for (uint32_t j = 0; j < i; ++j)
-         done |= (leaves[j].config.build_flags & VK_LEAF_BUILD_FLAGS) == flags;
-      if (done)
-         continue;
-      VkResult result = hk_build_leaves_batched(commandBuffer, device, meta,
-                                                build_args, leaves, count, flags);
-      if (result != VK_SUCCESS) {
-         free(leaves);
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
+      for (uint32_t v = 0; v < u; ++v)
+         done |= (leaves[v].config.build_flags & VK_LEAF_BUILD_FLAGS) == flags;
+      if (!done)
+         result = hk_build_leaves_batched(commandBuffer, device, meta,
+                                          build_args, leaves, count, flags);
    }
    free(leaves);
-   hk_flush_buffer_write_cp(commandBuffer);
-
-   for (uint32_t i = 0; i < build_count; ++i)
-      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
-         hk_m5_refit(commandBuffer, &states[i], HK_M5_REFIT_REFIT);
-   /* The node jobs' indirect dispatch reads the restored plan state. */
-   const VkMemoryBarrier restored = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-   };
-   vk_common_CmdPipelineBarrier(commandBuffer,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-      0, 1, &restored, 0, NULL, 0, NULL);
-
-   /* As in a build: the nodes of a bottom-level structure before its
-    * envelope, and the envelope of a top-level structure, which places the
-    * tables its instance records name, before its nodes. An update into
-    * another structure also gives that one the topology and the plan. */
-   for (unsigned step = 0; step < 2; ++step) {
-      for (uint32_t i = 0; i < build_count; ++i) {
-         const struct vk_acceleration_structure_build_state *state = &states[i];
-         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
-            continue;
-         const bool instances = vk_get_as_geometry_type(state->build_info) ==
-                                VK_GEOMETRY_TYPE_INSTANCES_KHR;
-         hk_m5_update_encode(commandBuffer, state, instances == (step == 0));
-         if (step == 0 && state->build_info->srcAccelerationStructure !=
-                          state->build_info->dstAccelerationStructure) {
-            hk_m5_refit(commandBuffer, state, HK_M5_REFIT_SAVE_IR);
-            hk_m5_refit(commandBuffer, state, HK_M5_REFIT_COPY_PLAN);
-         }
-      }
-      if (step == 0)
-         hk_flush_buffer_write_cp(commandBuffer);
+   if (result != VK_SUCCESS) {
+      free(order);
+      free(tasks);
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
    }
+   hk_m5_barrier(commandBuffer, false);
+
+   /* Refit the IR and restore each plan; the envelope jobs go to one array,
+    * bottom-level structures first, so one dispatch finishes each kind. */
+   struct agx_ptr envelopes = hk_pool_alloc(cmd,
+      count * (sizeof(struct hk_agx3_envelope_job) + 4), 8);
+   struct agx_ptr bases = hk_pool_alloc(cmd, (count + 1) * 4, 4);
+   struct agx_ptr dispatch = hk_pool_alloc(cmd, 3 * 4, 16);
+   uint64_t refit = envelopes.gpu && bases.gpu && dispatch.gpu
+      ? hk_m5_refit_batched(commandBuffer, states, order, count,
+                            HK_M5_REFIT_REFIT, envelopes.gpu)
+      : 0;
+   if (!refit) {
+      free(order);
+      free(tasks);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   const uint64_t envelope_status =
+      envelopes.gpu + count * sizeof(struct hk_agx3_envelope_job);
+   hk_m5_barrier(commandBuffer, false);
+
+   /* Place every update's jobs, and finish the top-level structures, whose
+    * envelopes place the tables their instance records name. */
+   const struct hk_m5_refit_batch_args prefix = {
+      .tasks = refit, .bases = bases.gpu, .dispatch = dispatch.gpu,
+      .count = count, .phase = HK_M5_REFIT_PREFIX,
+   };
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   result = hk_m5_refit_batched_pipeline(dev, &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      free(order);
+      free(tasks);
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline);
+   vk_common_CmdPushConstants(commandBuffer, layout,
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prefix),
+                              &prefix);
+   hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
+   hk_m5_envelopes(commandBuffer,
+      envelopes.gpu + bottom * sizeof(struct hk_agx3_envelope_job),
+      envelope_status + bottom * 4, count - bottom);
+   hk_m5_barrier(commandBuffer, true);
+
+   /* Every update's node jobs, in one dispatch. An update into another
+    * structure also gives that one the topology and the plan. */
+   for (uint32_t u = 0; u < count; ++u) {
+      const struct vk_acceleration_structure_build_state *state = &states[order[u]];
+      struct hk_agx3_as_layout as_layout;
+      hk_agx3_as_layout_init(state->leaf_node_count, &as_layout);
+      const uint64_t encode = state->build_info->scratchData.deviceAddress +
+                              state->scratch.header_offset +
+                              sizeof(struct vk_ir_header);
+      tasks[u] = (struct hk_m5_leaf_task){
+         .jobs = encode + as_layout.jobs, .status = encode + as_layout.node_status,
+      };
+      if (state->build_info->srcAccelerationStructure !=
+          state->build_info->dstAccelerationStructure) {
+         hk_m5_refit(commandBuffer, state, HK_M5_REFIT_SAVE_IR);
+         hk_m5_refit(commandBuffer, state, HK_M5_REFIT_COPY_PLAN);
+      }
+   }
+   free(order);
+   const struct hk_m5_leaf_batch_args nodes = {
+      .tasks = hk_pool_upload(cmd, tasks, count * sizeof(*tasks), 8),
+      .bases = bases.gpu, .count = count,
+   };
+   free(tasks);
+   result = nodes.tasks ? get_pipeline_spv(dev, "hk-agx3-node-encode-batched",
+      agx3_node_batched_spv, sizeof(agx3_node_batched_spv), sizeof(nodes),
+      &pipeline, &layout) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline);
+   vk_common_CmdPushConstants(commandBuffer, layout,
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nodes),
+                              &nodes);
+   hk_cmd_dispatch_indirect_addr(commandBuffer, dispatch.gpu);
+   hk_m5_barrier(commandBuffer, false);
+
+   /* Then finish the bottom-level structures. */
+   hk_m5_envelopes(commandBuffer, envelopes.gpu, envelope_status, bottom);
 }
 
 /* The upstream runtime hands encoding every state of a batch at once, after

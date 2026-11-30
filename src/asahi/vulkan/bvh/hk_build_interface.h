@@ -318,6 +318,46 @@ struct hk_m5_refit_args {
    uint32_t padding;
 };
 
+#ifdef VULKAN
+TYPE(hk_m5_refit_args, 8);
+#endif
+
+/* The updates of one build call run each refit phase in one dispatch
+ * (agx3_m5_legacy_refit.comp built with HK_M5_REFIT_BATCHED): workgroup g
+ * of the dispatch belongs to update u, groups[u] <= g < groups[u + 1], and
+ * runs that update's phase as workgroup g - groups[u] of its own dispatch.
+ * PREFIX, after REFIT, sums the restored jobs of all updates into bases[]
+ * (count + 1 entries) and the node encoding dispatch. */
+#define HK_M5_REFIT_PREFIX 5u
+
+struct hk_m5_refit_batch_args {
+   REF(hk_m5_refit_args) tasks;
+   REF(uint32_t) groups;
+   REF(uint32_t) bases;
+   REF(uint32_t) dispatch;
+   uint32_t count;
+   uint32_t phase;
+};
+
+/* One node encoding dispatch for the updates of a build call
+ * (agx3_m5_legacy_leaf.comp built with HK_M5_LEAF_BATCHED): workgroup w
+ * encodes job w - bases[u] of update u, bases[u] <= w < bases[u + 1]. */
+struct hk_m5_leaf_task {
+   VOID_REF jobs;
+   REF(uint32_t) status;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_leaf_task, 8);
+#endif
+
+struct hk_m5_leaf_batch_args {
+   REF(hk_m5_leaf_task) tasks;
+   REF(uint32_t) bases;
+   uint32_t count;
+   uint32_t padding;
+};
+
 /* Push constants of refit encoding. */
 struct hk_agx3_refit_encode_args {
    VOID_REF refit;
