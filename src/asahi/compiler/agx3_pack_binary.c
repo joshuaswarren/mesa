@@ -29,6 +29,7 @@
 #include "agx3_fltnorm_core.h"
 #include "agx3_funop_core.h"
 #include "agx3_g17g_array_eot.h"
+#include "agx3_graphics_program.h"
 #include "agx3_g17p_array_eot.h"
 #include "agx3_g17p_quad_eot.h"
 #include "agx3_iadd_core.h"
@@ -2731,11 +2732,12 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
                               uint16_t bank_floor, uint16_t *outstanding,
                               uint8_t *write_slot,
                               uint16_t heap_uniform_base,
-                              bool state0_pair)
+                              bool state0_pair, unsigned staging_limit)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = m5 ? 8 : 6;
-   const unsigned bank_limit = m5 ? 256 : AGX3_STAGED_WRITE_LIMIT;
+   const unsigned bank_limit =
+      m5 ? MIN2(staging_limit, AGX3_STAGING_HALFS) : AGX3_STAGED_WRITE_LIMIT;
    const bool normalized = I->format == AGX_FORMAT_U8NORM ||
                            I->format == AGX_FORMAT_RGB10A2;
    const bool immediate_state = agx3_tex_imm(I->src[3], 0) &&
@@ -14857,6 +14859,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       : (ctx->stage == MESA_SHADER_FRAGMENT &&
          (has_coverage_write || has_zs_emit)) ? 8
                                               : 0;
+   /* An M5 mesh or object program describes at most
+    * AGX3_G17G_MESH_COMPILER_D_MAX / 2 staging halves. Image writes there
+    * reuse the floor bank (waiting for its write) instead of opening one
+    * above that: a ninth bank in flight made the program unlaunchable. */
+   const unsigned m5_mesh_staging_limit =
+      (ctx->stage == MESA_SHADER_MESH || ctx->stage == MESA_SHADER_TASK)
+         ? AGX3_G17G_MESH_COMPILER_D_MAX / 2
+         : AGX3_STAGING_HALFS;
    const uint16_t image_write_bank_floor =
       agx_is_g18g(&ctx->key->dev)
          ? MAX2(fixed_staging_floor, ALIGN_POT(zs_staging_halfs, 8))
@@ -16227,7 +16237,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                                image_write_bank_floor,
                                                &outstanding, &write_slot,
                                                ctx->key->g17p_texture_uniform_base,
-                                               ctx->key->g17p_storage_image_pair))
+                                               ctx->key->g17p_storage_image_pair,
+                                               m5_mesh_staging_limit))
                AGX3_REFUSE(I);
             image_write_slots &= outstanding;
             image_write_slots |= 1u << (write_slot - 1);

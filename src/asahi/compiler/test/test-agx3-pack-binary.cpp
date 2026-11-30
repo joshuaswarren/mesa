@@ -31,6 +31,7 @@ extern "C" {
 #include "agx3_fltnorm_core.h"
 #include "agx3_funop_core.h"
 #include "agx3_g17p_quad_eot.h"
+#include "agx3_graphics_program.h"
 #include "agx3_iadd_core.h"
 #include "agx3_local_tps_core.h"
 #include "agx3_mem_core.h"
@@ -16414,6 +16415,39 @@ TEST_F(AGX3PackBinary, InFlightStorageImageWritesUseDisjointBanks)
    append(want, end.bytes, end.length);
    EXPECT_EQ(pack(b), want);
    EXPECT_EQ(b->shader->agx3_staging_halfs, 32u);
+}
+
+/* Nine M5 image writes in flight open a ninth sixteen-half bank (144
+ * staging halves), which an M5 mesh or object program cannot describe
+ * (AGX3_G17G_MESH_COMPILER_D_MAX): there the ninth write waits for the first
+ * and reuses its bank. Compute keeps its banks disjoint. */
+TEST_F(AGX3PackBinary, M5MeshImageWritesStayWithinTheMeshStagingLimit)
+{
+   key.dev.chip = AGX_CHIP_G17G;
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_MESH, MESA_SHADER_TASK}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = stage;
+      for (unsigned i = 0; i < 9; ++i) {
+         agx_index data = agx_register(8, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_image_write(b, data, coord, agx_immediate(0),
+                         agx_uniform(20, AGX_SIZE_64),
+                         agx_register(32 + 2 * i, AGX_SIZE_32), AGX_DIM_2D,
+                         false);
+      }
+      agx_stop(b);
+      ASSERT_FALSE(pack(b).empty());
+      EXPECT_TRUE(b->shader->agx3_staging_known);
+      if (stage == MESA_SHADER_COMPUTE)
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 144u);
+      else
+         EXPECT_LE(b->shader->agx3_staging_halfs,
+                   AGX3_G17G_MESH_COMPILER_D_MAX / 2);
+   }
 }
 
 TEST_F(AGX3PackBinary, StorageImageExplicitBaseAndSlotMatchHardware)
