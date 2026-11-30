@@ -287,6 +287,9 @@ test_memory_budget_multi_pdev(void)
 {
    struct hk_instance instance = {0};
    vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   vk_instance_to_handle(&instance.vk);
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    instance.drirc.misc.heap_memory_percent = OS_GPU_HEAP_SIZE_HEURISTIC;
 
    fake_total_ram_B = GIB(64);
@@ -391,6 +394,22 @@ test_memory_budget_multi_pdev(void)
    hk_GetPhysicalDeviceMemoryProperties2(
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(budget_sysmem.heapBudget[0] == GIB(8));
+
+   pdev_b.sysmem = 0;
+   fake_meminfo_ok = false;
+   usage_b.used[0] = MIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(budget_sysmem.heapBudget[0] == MIB(2));
+
+   fake_meminfo_ok = true;
+   fake_avail_ram_B = 1;
+   usage_b.used[0] = 0;
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(budget_sysmem.heapBudget[0] == 1);
+   for (unsigned i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+      assert(budget_sysmem.heapBudget[i] == 0);
 
    vk_object_base_finish(&pdev_b.vk.base);
    vk_object_base_finish(&pdev_a.vk.base);

@@ -2709,7 +2709,12 @@ hk_GetPhysicalDeviceMemoryProperties2(
                   &pdev->vk, percent, heap->size, used);
             }
 
-            p->heapBudget[i] = MIN2(budget, heap->allocation_limit);
+            /* On a failed query or a sub-MiB estimate, report only what the
+             * application already holds. Every advertised heap needs a
+             * positive budget, even when it is empty. */
+            if (budget == 0)
+               budget = allocated;
+            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 
          /* From the Vulkan 1.3.278 spec:
