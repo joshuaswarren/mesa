@@ -10881,6 +10881,26 @@ hk_depth_clamp_bounds(const struct vk_dynamic_graphics_state *dyn,
    }
 }
 
+/* Range for a depth value the fragment shader writes (root fs_depth_clamp).
+ * The fragment shader does not know which viewport its primitive used, so with
+ * several viewports this is the union of their clamp ranges: exact for one
+ * viewport, for a user-defined clamp range, and for viewports sharing a depth
+ * range. */
+static void
+hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
+                        float range[2])
+{
+   const unsigned count = MAX2(dyn->vp.viewport_count, 1);
+
+   hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[0], &range[0], &range[1]);
+   for (unsigned i = 1; i < count; ++i) {
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[i], &min_z, &max_z);
+      range[0] = MIN2(range[0], min_z);
+      range[1] = MAX2(range[1], max_z);
+   }
+}
+
 static void
 hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
                             uint32_t fb_width, uint32_t fb_height,
@@ -15080,6 +15100,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
       if (desc->root.line_y_bias != bias) {
          desc->root.line_y_bias = bias;
+         hk_root_mark_dirty(desc);
+      }
+   }
+
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
+      float clamp[2];
+      hk_fs_depth_clamp_range(dyn, clamp);
+      if (memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp))) {
+         memcpy(desc->root.fs_depth_clamp, clamp, sizeof(clamp));
          hk_root_mark_dirty(desc);
       }
    }
