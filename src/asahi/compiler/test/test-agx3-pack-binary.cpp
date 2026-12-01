@@ -19611,7 +19611,7 @@ TEST_F(AGX3PackBinary, FragmentTexelFetchUsesReservedSamplerZeroOnAgx3c)
 /* Trimmed 16-bit vec3 loads (6 bytes) from global and global-constant memory
  * (the lowered load_agx and load_constant_agx forms) must shrink before
  * emission and encode/pack as a 3-component W16 load on AGX2, AGX3B, AGX3C,
- * and G18G (AGX3D). */
+ * and G18G (AGX3D). The NIR side of the trim is in test-shrink-memory-loads. */
 TEST_F(AGX3PackBinary, TrimmedF16Vec3MemoryLoadsPack)
 {
    const struct {
@@ -19660,25 +19660,6 @@ TEST_F(AGX3PackBinary, TrimmedF16Vec3MemoryLoadsPack)
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &k, &part));
          EXPECT_GT(part.info.stats.instrs, 0u);
          ASSERT_GT(part.info.main_size, 0u);
-
-         const nir_intrinsic_op expect_op =
-            is_ubo ? nir_intrinsic_load_constant_agx : nir_intrinsic_load_agx;
-         unsigned trimmed_nir_loads = 0;
-         nir_foreach_function_impl(impl, b.shader) {
-            nir_foreach_block(block, impl) {
-               nir_foreach_instr(instr, block) {
-                  if (instr->type != nir_instr_type_intrinsic)
-                     continue;
-                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                  if (intr->intrinsic == expect_op) {
-                     EXPECT_EQ(intr->def.bit_size, 16u);
-                     EXPECT_EQ(intr->def.num_components, 3u);
-                     trimmed_nir_loads++;
-                  }
-               }
-            }
-         }
-         EXPECT_EQ(trimmed_nir_loads, 1u);
 
          const uint8_t *code =
             static_cast<const uint8_t *>(part.binary) + part.info.main_offset;
