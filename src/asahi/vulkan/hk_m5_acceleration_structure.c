@@ -870,6 +870,11 @@ static void
 hk_native_build_config(VkDevice device,
                        struct vk_acceleration_structure_build_state *state)
 {
+   /* PLOC merges clusters in rounds that wait on device-wide counters every
+    * round even for single-workgroup builds. H-PLOC constructs the same
+    * quality tree in a single pass, matching the GEN1 backend. */
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
    state->config.updateable =
@@ -1458,6 +1463,11 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
        * and the refit's arrival counters land past the application's
        * update scratch. */
       .has_update = dev->m5_native_as,
+      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
+      /* Sort Morton keys one dispatch per pass, matching GEN1, so later
+       * workgroups never spin on earlier ones without forward-progress
+       * guarantees. */
+      .morton_phase_dispatch = true,
    };
 
    dev->vk.as_build_ops = dev->m5_native_as ? &hk_native_batched_leaf_build_ops
