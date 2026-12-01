@@ -152,21 +152,6 @@ hk_m5_as_table_entry(struct hk_device *dev, unsigned id)
    return map ? map + 2 * (id % (HK_M5_AS_TABLE_PAGE_SIZE / 16)) : NULL;
 }
 
-/* Native instance records and the AS header name entries in the same table.
- * Per-lane replacement of those entries aliases child IDs with root IDs. */
-static uint32_t
-hk_m5_as_id(struct hk_device *dev, struct vk_acceleration_structure *as)
-{
-   uint32_t result = 0, i = 1;
-   simple_mtx_lock(&dev->m5_as_lock);
-   util_dynarray_foreach(&dev->m5_ases, struct vk_acceleration_structure *, p) {
-      if (*p == as) { result = i; break; }
-      ++i;
-   }
-   simple_mtx_unlock(&dev->m5_as_lock);
-   return result;
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
@@ -229,6 +214,7 @@ hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
                                              struct vk_acceleration_structure *, index);
             if (slot) {
                *slot = as;
+               as->driver_resource_id = index + 1;
                if (pending) {
                   *pending_id = index + 1;
                   p_atomic_set(&dev->m5_pending_as_count,
@@ -264,16 +250,18 @@ hk_m5_backend_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStr
    VK_FROM_HANDLE(vk_acceleration_structure, as, handle);
    if (as && dev->m5_native_as) {
       simple_mtx_lock(&dev->m5_as_lock);
-      unsigned id = 1;
-      util_dynarray_foreach(&dev->m5_ases, struct vk_acceleration_structure *, p) {
-         if (*p == as) {
-            *p = NULL;
-            util_dynarray_delete_unordered(&dev->m5_pending_as_ids, uint32_t, id);
-            p_atomic_set(&dev->m5_pending_as_count,
-               util_dynarray_num_elements(&dev->m5_pending_as_ids, uint32_t));
-            break;
-         }
-         ++id;
+      uint32_t id = as->driver_resource_id;
+      if (id > 0 && id <= util_dynarray_num_elements(&dev->m5_ases,
+                                                     struct vk_acceleration_structure *)) {
+         struct vk_acceleration_structure **slot =
+            util_dynarray_element(&dev->m5_ases,
+                                  struct vk_acceleration_structure *, id - 1);
+         assert(*slot == as);
+         *slot = NULL;
+         as->driver_resource_id = 0;
+         util_dynarray_delete_unordered(&dev->m5_pending_as_ids, uint32_t, id);
+         p_atomic_set(&dev->m5_pending_as_count,
+            util_dynarray_num_elements(&dev->m5_pending_as_ids, uint32_t));
       }
       simple_mtx_unlock(&dev->m5_as_lock);
    }
@@ -731,7 +719,7 @@ hk_encode_as(VkCommandBuffer commandBuffer,
          .leaf_bound = state->leaf_node_count,
          .node_bound = layout.node_bound,
          .slot_bound = layout.slot_bound,
-         .resource_id = hk_m5_as_id(dev, dst),
+         .resource_id = dst->driver_resource_id,
          .geometry_type = vk_get_as_geometry_type(state->build_info),
       };
       VkResult result = hk_cmd_build_agx3_from_ir_mode(
@@ -789,7 +777,6 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
                       unsigned phase, struct hk_m5_refit_args *out,
                       uint32_t *threads)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_agx3_as_layout layout;
    if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -820,7 +807,7 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
       .plan = base + hk_m5_plan_offset(state),
       .plan_copy = vk_acceleration_structure_get_va(dst) + hk_m5_plan_offset(state),
       .output_bvh = hk_as_native_va(dst),
-      .resource_id = phase == HK_M5_REFIT_REFIT ? hk_m5_as_id(dev, dst) : 0,
+      .resource_id = phase == HK_M5_REFIT_REFIT ? dst->driver_resource_id : 0,
    };
    switch (phase) {
    case HK_M5_REFIT_SAVE_IR:
@@ -1703,7 +1690,7 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       return;
    libagx_agx3_as_copy(cmd, agx_1d(threads), AGX_BARRIER_ALL,
                        hk_as_native_va(dst), hk_as_native_va(src),
-                       hk_m5_as_id(dev, dst));
+                       dst->driver_resource_id);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1751,7 +1738,7 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       return;
    libagx_agx3_as_deserialize(cmd, agx_1d(threads), AGX_BARRIER_ALL,
                               hk_as_native_va(dst), info->src.deviceAddress,
-                              hk_m5_as_id(dev, dst));
+                              dst->driver_resource_id);
    /* IDs are assigned at creation. Vulkan permits the replacement BLAS to be
     * unbuilt here, so resolve its address through the uploaded object table,
     * rather than reading a header which a later build will initialize. */
