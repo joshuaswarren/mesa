@@ -18874,10 +18874,12 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
       return false;
 
    const nir_op op = nir_scalar_alu_op(valid);
-   const nir_scalar s0 = nir_scalar_chase_alu_src(valid, 0);
-   const nir_scalar s1 = nir_scalar_chase_alu_src(valid, 1);
    if (usub_out)
       *usub_out = NULL;
+   if (op != nir_op_ult && op != nir_op_ine && op != nir_op_uge)
+      return false;
+   const nir_scalar s0 = nir_scalar_chase_alu_src(valid, 0);
+   const nir_scalar s1 = nir_scalar_chase_alu_src(valid, 1);
 
    if (op == nir_op_ult && nir_scalar_is_const(s0)) {
       const uint64_t lhs = nir_scalar_as_uint(s0);

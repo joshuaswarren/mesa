@@ -261,7 +261,9 @@ implies_subgroup0(const struct sg0 *t, nir_scalar cond, bool value,
 
    /* Only binary comparisons from here (b2b1 and other unary ops have no
     * second source). */
-   if (nir_op_infos[op].num_inputs != 2)
+   if (nir_op_infos[op].num_inputs != 2 ||
+       nir_op_infos[op].input_sizes[0] > 1 ||
+       nir_op_infos[op].input_sizes[1] > 1)
       return false;
    nir_scalar a = nir_scalar_chase_alu_src(cond, 0);
    nir_scalar b = nir_scalar_chase_alu_src(cond, 1);
