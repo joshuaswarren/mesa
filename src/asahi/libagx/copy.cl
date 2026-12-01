@@ -639,11 +639,12 @@ libagx_agx3_as_relink(global uint64_t *dst, global uint64_t *src,
    if (!record)
       return;
 
-   record[11] = blas;
+   uint64_t native_blas = (blas + 1023ul) & ~1023ul;
+   record[11] = native_blas;
    if (blas) {
       global uint32_t *words = (global uint32_t *)record;
       for (uint32_t id = 1; id <= table_count; ++id) {
-         if (table[2 * id] == blas) {
+         if (table[2 * id] == native_blas) {
             words[1] = id;
             break;
          }
