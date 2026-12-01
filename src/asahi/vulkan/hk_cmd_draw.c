@@ -7865,9 +7865,9 @@ hk_device_trim_heap_slots_locked(struct hk_device *dev, int64_t now_ns)
 {
    simple_mtx_assert_locked(&dev->heap_lock);
 
-   /* Work of a lost device may still run after its command buffers are
-    * freed (hk_cmd_pending_retain_lost()). */
-   if (vk_device_is_lost(&dev->vk))
+   /* Work of a lost device or VM in sticky error may still run after its
+    * command buffers are freed (hk_cmd_pending_retain_lost()). */
+   if (hk_device_lost_or_vm_error(dev))
       return;
 
    for (unsigned s = 1; s < HK_HEAP_SLOTS; ++s) {

@@ -1038,17 +1038,6 @@ hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
       hk_cmd_pending_release(dev, p, false);
 }
 
-static bool
-hk_device_lost_or_vm_error(struct hk_device *dev)
-{
-   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
-      return true;
-
-   return unlikely(dev->vm_status_mirror.word &&
-                   __atomic_load_n(dev->vm_status_mirror.word,
-                                   __ATOMIC_ACQUIRE) != 0);
-}
-
 /* Transfer recording ownership to the device if Vulkan or the kernel reports
  * loss. Jobs may still read these bytes while the application resets or frees
  * its recordings. Use the existing list links so loss cleanup cannot fail

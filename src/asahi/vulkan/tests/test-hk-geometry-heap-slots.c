@@ -453,8 +453,14 @@ test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
    fixture_fini(&f);
 }
 
+enum test_trim_loss_mode {
+   TEST_TRIM_HEALTHY,
+   TEST_TRIM_VK_LOST,
+   TEST_TRIM_VM_ERROR_MIRROR,
+};
+
 static void
-test_idle_trim(bool lost)
+test_idle_trim(enum test_trim_loss_mode mode)
 {
    struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
@@ -479,21 +485,27 @@ test_idle_trim(bool lost)
    CHECK(f.dev.heap_slots[1] == slot1);
    CHECK(fake_bo_unref_calls == 0);
 
-   if (lost) {
+   int32_t vm_error = 1;
+   bool keep = mode != TEST_TRIM_HEALTHY;
+   if (mode == TEST_TRIM_VK_LOST) {
       f.dev.vk._lost.reported = true;
       p_atomic_set(&f.dev.vk._lost.lost, 1);
       CHECK(vk_device_is_lost(&f.dev.vk));
+   } else if (mode == TEST_TRIM_VM_ERROR_MIRROR) {
+      f.dev.vm_status_mirror.word = &vm_error;
+      CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+      CHECK(hk_device_lost_or_vm_error(&f.dev));
    }
 
    ++now_ns;
    cmd_reset(&a);
    CHECK(f.dev.heap_slots[0] == slot0);
    CHECK(f.dev.heap_slots[2] == slot2);
-   CHECK(f.dev.heap_slots[1] == (lost ? slot1 : NULL));
-   CHECK(p_atomic_read(&f.dev.heap_idle_extra) == (lost ? 1u : 0u));
-   CHECK(fake_bo_unref_calls == (lost ? 0u : 1u));
+   CHECK(f.dev.heap_slots[1] == (keep ? slot1 : NULL));
+   CHECK(p_atomic_read(&f.dev.heap_idle_extra) == (keep ? 1u : 0u));
+   CHECK(fake_bo_unref_calls == (keep ? 0u : 1u));
 
-   if (!lost) {
+   if (!keep) {
       CHECK(f.dev.heap_idle_ns[1] == 0);
       CHECK(hk_cmd_ensure_geometry_heap(&a) && a.heap_slot == 0);
       CHECK(hk_cmd_ensure_geometry_heap(&b) && b.heap_slot == 1);
@@ -707,8 +719,9 @@ main(void)
    test_saturated_counterexample(0, false);
    test_saturated_counterexample(1, false);
    test_saturated_counterexample(7, false);
-   test_idle_trim(false);
-   test_idle_trim(true);
+   test_idle_trim(TEST_TRIM_HEALTHY);
+   test_idle_trim(TEST_TRIM_VK_LOST);
+   test_idle_trim(TEST_TRIM_VM_ERROR_MIRROR);
    test_multipass_wraparound_and_double_reset();
    test_oom_and_map_failure_cleanup();
    test_oom_rotates_across_allocated_slots();
