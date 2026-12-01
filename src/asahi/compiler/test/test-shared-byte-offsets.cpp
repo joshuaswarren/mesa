@@ -1268,3 +1268,24 @@ TEST(SharedByteOffsets, G13xDeepBitwiseTermBound)
    nir_validate_shader(b.shader, "G13X deep bitwise bound result");
    ralloc_free(b.shader);
 }
+
+TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
+{
+   nir_builder b = workgroup_shader("shared-imul-ior-imadshl");
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *lane = nir_iand_imm(&b, nir_channel(&b, id, 0), 31);
+   nir_def *bit0 = nir_iand_imm(&b, lane, 1);
+   nir_def *sh = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                 bit0, nir_imm_int(&b, 1));
+   nir_def *bit2 = nir_iand_imm(&b, nir_ushr_imm(&b, lane, 1), 4);
+   nir_def *row = nir_imul_imm(&b, nir_ior(&b, sh, bit2), 36);
+   nir_def *col = nir_iand_imm(&b, nir_channel(&b, id, 1), 7);
+   nir_def *index = nir_u2u16(&b, nir_iadd(&b, nir_iadd_imm(&b, row, 8), col));
+   nir_def *value = nir_load_shared(&b, 1, 16, index, .align_mul = 2);
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(value);
+
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   EXPECT_EQ(nir_intrinsic_base(intr), 16u);
+   nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
+   ralloc_free(b.shader);
+}
