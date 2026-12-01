@@ -955,8 +955,10 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
          goto fail;
 
       STACK_ARRAY(uint64_t, tokens, signal_count);
-      for (uint32_t i = 0; i < signal_count; i++)
+      for (uint32_t i = 0; i < signal_count; i++) {
+         vk_sync_note_gpu_signal(signals[i].sync);
          tokens[i] = vk_sync_pending_begin(signals[i].sync);
+      }
 
       /* Now do the copy */
       result = device->copy_sync_payloads(device, wait_count, waits,

@@ -836,8 +836,12 @@ vk_queue_submit_final(struct vk_queue *queue,
     */
    STACK_ARRAY(uint64_t, pending_tokens, submit->signal_count);
    for (uint32_t i = 0; i < submit->signal_count; i++) {
-      pending_tokens[i] = submit->signals[i].sync != NULL ?
-                          vk_sync_pending_begin(submit->signals[i].sync) : 0;
+      if (submit->signals[i].sync != NULL) {
+         vk_sync_note_gpu_signal(submit->signals[i].sync);
+         pending_tokens[i] = vk_sync_pending_begin(submit->signals[i].sync);
+      } else {
+         pending_tokens[i] = 0;
+      }
    }
 
    /* Keep temporary payloads, timeline references and their owners indexed

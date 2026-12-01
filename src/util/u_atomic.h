@@ -324,6 +324,44 @@ __forceinline short _interlockedadd16(short volatile * _Addend, short _Value)
 #error "No pipe_atomic implementation selected"
 #endif
 
+/* Plain 64-bit loads and stores can tear on 32-bit targets. */
+#if defined(PIPE_ATOMIC_OS_SOLARIS) && !defined(USE_GCC_ATOMIC_BUILTINS)
+static inline uint64_t
+p_atomic_read_u64(const uint64_t *v)
+{
+   uint64_t value = atomic_or_64_nv((volatile uint64_t *)v, 0);
+   membar_consumer();
+   return value;
+}
+
+static inline void
+p_atomic_set_u64(uint64_t *v, uint64_t value)
+{
+   membar_exit();
+   (void)atomic_swap_64(v, value);
+}
+#elif INTPTR_MAX == INT32_MAX && (defined(PIPE_ATOMIC_MSVC_INTRINSIC) || \
+      (defined(PIPE_ATOMIC_GCC_INTRINSIC) && !defined(USE_GCC_ATOMIC_BUILTINS)))
+static inline uint64_t
+p_atomic_read_u64(const uint64_t *v)
+{
+   return p_atomic_cmpxchg((uint64_t *)v, 0, 0);
+}
+
+static inline void
+p_atomic_set_u64(uint64_t *v, uint64_t value)
+{
+   uint64_t old = 0, prev;
+   do {
+      prev = old;
+      old = p_atomic_cmpxchg(v, prev, value);
+   } while (old != prev);
+}
+#else
+#define p_atomic_read_u64(v) p_atomic_read(v)
+#define p_atomic_set_u64(v, value) p_atomic_set(v, value)
+#endif
+
 #ifndef PIPE_NATIVE_ATOMIC_XCHG
 static inline uint8_t p_atomic_xchg_8(uint8_t *v, uint8_t i)
 {

@@ -23,6 +23,7 @@
 #ifndef VK_SYNC_H
 #define VK_SYNC_H
 
+#include <stdalign.h>
 #include <stdbool.h>
 #include <vulkan/vulkan_core.h>
 
@@ -347,7 +348,19 @@ struct vk_sync {
     * advances the generation both before and after it touches the payload,
     * so a signal that overlaps one of them never marks the sync pending.
     */
-   uint64_t pending_value;
+   alignas(8) uint64_t pending_value;
+
+   /** Highest timeline value signaled purely from the CPU (including
+    * initial_value) on a non-shareable, non-shared timeline sync.
+    */
+   alignas(8) uint64_t cpu_signaled_value;
+
+   /** Set before any GPU submission or payload copy installs a fence on this
+    * sync, or when its payload is cleared/imported.  Once set, waits must not
+    * be elided via cpu_signaled_value because an earlier GPU fence in the
+    * timeline chain may still be unsignaled.
+    */
+   uint32_t has_gpu_signal;
 };
 
 /* Sharing flags can change while the sync is in use by another thread. */
@@ -503,6 +516,8 @@ void vk_sync_pending_end(struct vk_sync *sync, bool note, uint64_t value,
                          uint64_t token);
 
 void vk_sync_clear_pending(struct vk_sync *sync);
+
+void vk_sync_note_gpu_signal(struct vk_sync *sync);
 
 bool vk_sync_is_private(const struct vk_sync *sync);
 

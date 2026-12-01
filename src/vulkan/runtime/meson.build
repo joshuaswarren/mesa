@@ -432,3 +432,15 @@ if with_tests
     timeout : 10,
   )
 endif
+
+if with_tests and host_machine.system() == 'linux'
+  test(
+    'vk_sync_solaris_atomic',
+    executable(
+      'vk_sync_solaris_atomic_test',
+      'tests/vk_sync_solaris_atomic_test.c',
+      include_directories : [inc_include, inc_src, include_directories('tests/solaris')],
+    ),
+    suite : ['vulkan'],
+  )
+endif

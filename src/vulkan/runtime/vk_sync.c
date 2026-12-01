@@ -104,7 +104,7 @@ static uint32_t vk_sync_pending_wake_seq;
 uint64_t
 vk_sync_pending_token(struct vk_sync *sync)
 {
-   return p_atomic_read(&sync->pending_value);
+   return p_atomic_read_u64(&sync->pending_value);
 }
 
 uint64_t
@@ -122,7 +122,7 @@ vk_sync_note_pending(struct vk_sync *sync, uint64_t value, uint64_t token)
       return;
 
    if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
-      uint64_t cur = p_atomic_read(&sync->pending_value);
+      uint64_t cur = p_atomic_read_u64(&sync->pending_value);
       while (value > cur) {
          uint64_t prev = p_atomic_cmpxchg(&sync->pending_value, cur, value);
          if (prev == cur)
@@ -196,18 +196,42 @@ vk_sync_wait_pending_notes(struct vk_sync *sync)
    }
 }
 
+static void
+vk_sync_note_cpu_signal(struct vk_sync *sync, uint64_t value)
+{
+   if (!vk_sync_is_private(sync) ||
+       !(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+      return;
+
+   uint64_t cur = p_atomic_read_u64(&sync->cpu_signaled_value);
+   while (value > cur) {
+      uint64_t prev = p_atomic_cmpxchg(&sync->cpu_signaled_value, cur, value);
+      if (prev == cur)
+         break;
+      cur = prev;
+   }
+}
+
+void
+vk_sync_note_gpu_signal(struct vk_sync *sync)
+{
+   if (!p_atomic_read_relaxed(&sync->has_gpu_signal))
+      p_atomic_set(&sync->has_gpu_signal, 1);
+}
+
 void
 vk_sync_clear_pending(struct vk_sync *sync)
 {
    if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
-      p_atomic_set(&sync->pending_value, 0);
+      p_atomic_set(&sync->has_gpu_signal, 1);
+      p_atomic_set_u64(&sync->pending_value, 0);
       return;
    }
 
    /* Move to the next unmarked generation, so that any signal whose token
     * predates this clear can no longer mark the sync pending.
     */
-   uint64_t cur = p_atomic_read(&sync->pending_value);
+   uint64_t cur = p_atomic_read_u64(&sync->pending_value);
    for (;;) {
       uint64_t prev = p_atomic_cmpxchg(&sync->pending_value, cur,
                                        (cur | 1) + 1);
@@ -226,13 +250,13 @@ vk_sync_wait_is_known_pending(struct vk_sync *sync,
          return true;
       if (!vk_sync_is_private(sync))
          return false;
-      return p_atomic_read(&sync->pending_value) >= wait_value;
+      return p_atomic_read_u64(&sync->pending_value) >= wait_value;
    }
 
    if (!vk_sync_is_private(sync))
       return false;
 
-   return p_atomic_read(&sync->pending_value) & 1;
+   return p_atomic_read_u64(&sync->pending_value) & 1;
 }
 
 VkResult
@@ -255,8 +279,10 @@ vk_sync_init(struct vk_device *device,
    sync->flags = flags;
 
    VkResult result = type->init(device, sync, initial_value);
-   if (likely(result == VK_SUCCESS) && initial_value != 0)
+   if (likely(result == VK_SUCCESS) && initial_value != 0) {
+      vk_sync_note_cpu_signal(sync, initial_value);
       vk_sync_note_pending(sync, initial_value, 0);
+   }
 
    return result;
 }
@@ -321,6 +347,8 @@ vk_sync_signal(struct vk_device *device,
    assert_signal_valid(sync, value);
    const uint64_t token = vk_sync_pending_begin(sync);
    VkResult result = sync->type->signal(device, sync, value);
+   if (likely(result == VK_SUCCESS))
+      vk_sync_note_cpu_signal(sync, value);
    vk_sync_pending_end(sync, likely(result == VK_SUCCESS), value, token);
    return result;
 }
@@ -366,6 +394,8 @@ vk_sync_signal_many(struct vk_device *device,
       VkResult result =
          signals[0].sync->type->signal_many(device, signal_count, signals);
       for (uint32_t i = 0; i < signal_count; i++) {
+         if (likely(result == VK_SUCCESS))
+            vk_sync_note_cpu_signal(signals[i].sync, signals[i].signal_value);
          vk_sync_pending_end(signals[i].sync, likely(result == VK_SUCCESS),
                              signals[i].signal_value, tokens[i]);
       }
@@ -891,7 +921,10 @@ vk_sync_wait_unwrap(struct vk_device *device,
    *point_out = NULL;
 
    if (vk_sync_get_flags(wait->sync) & VK_SYNC_IS_TIMELINE) {
-      if (wait->wait_value == 0) {
+      if (wait->wait_value == 0 ||
+          (vk_sync_is_private(wait->sync) &&
+           wait->wait_value <= p_atomic_read_u64(&wait->sync->cpu_signaled_value) &&
+           !p_atomic_read(&wait->sync->has_gpu_signal))) {
          *wait = (struct vk_sync_wait) { .sync = NULL };
          return VK_SUCCESS;
       }

@@ -813,7 +813,7 @@ test_escalation_failures(struct vk_device *device, struct vk_queue *queue)
                                              VK_SYNC_IS_SHAREABLE, 5);
    struct vk_semaphore *rejected = create_sem(device, VK_SEMAPHORE_TYPE_BINARY, 0, 0);
    const enum vk_sync_flags initial_flags = vk_sync_get_flags(&external->permanent);
-   p_atomic_set(&external->permanent.pending_value, 5);
+   p_atomic_set_u64(&external->permanent.pending_value, 5);
    int pipe_fds[2];
    require(pipe(pipe_fds) == 0, "pipe failed");
    fd_export_source = pipe_fds[0];
@@ -852,7 +852,7 @@ test_escalation_failures(struct vk_device *device, struct vk_queue *queue)
       require(fd_import_calls == 0 && fcntl(import.fd, F_GETFD) >= 0,
               "failed import called provider or consumed caller's FD");
       require(vk_sync_get_flags(&external->permanent) == initial_flags &&
-              p_atomic_read(&external->permanent.pending_value) == 5 &&
+              p_atomic_read_u64(&external->permanent.pending_value) == 5 &&
               p_atomic_read(&((struct mock_sync *)&external->permanent)->pending_point) == 5,
               "failed opaque operation changed the original payload");
    }
@@ -2594,6 +2594,113 @@ main(int argc, char **argv)
    require(vk_sync_wait_is_known_pending(&tl_out->permanent, 2),
            "host-flushed timeline signal did not note pending");
    printf("private wait-before-signal inline flush: PASS\n");
+
+   /* 7a-2. Purely CPU-signaled private timeline waits are elided in
+    * vk_sync_wait_unwrap, whereas GPU-signaled or shareable timelines are
+    * never elided. */
+   struct vk_semaphore *tl_cpu =
+      create_sem(&device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 3);
+   VkSemaphoreSubmitInfo wait_cpu3 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 3,
+   };
+   VkSubmitInfo2 s_cpu_init = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_cpu3,
+   };
+   p_atomic_set(&last_driver_submit_wait_count, -1);
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q1), 1, &s_cpu_init,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "initial-value CPU timeline wait submit failed");
+   require(p_atomic_read(&last_driver_submit_wait_count) == 0,
+           "initial-value private timeline wait was not elided");
+
+   VkSemaphoreSubmitInfo wait_cpu7 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 7,
+   };
+   VkSubmitInfo2 s_cpu_wbs = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_cpu7,
+   };
+   p_atomic_set(&last_driver_submit_wait_count, -1);
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q1), 1, &s_cpu_wbs,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "CPU timeline wait-before-signal submit failed");
+   VkSemaphoreSignalInfo sig_cpu7 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 7,
+   };
+   require(vk_common_SignalSemaphore(vk_device_to_handle(&device), &sig_cpu7) ==
+              VK_SUCCESS,
+           "CPU timeline SignalSemaphore failed");
+   require(p_atomic_read(&last_driver_submit_wait_count) == 0,
+           "host-signaled private timeline wait was not elided");
+
+   /* Once any GPU submit signals tl_cpu, later waits must stay attached even
+    * after a higher host signal. */
+   VkSemaphoreSubmitInfo sig_cpu8 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 8,
+   };
+   VkSubmitInfo2 s_cpu_gpu_sig = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .signalSemaphoreInfoCount = 1,
+      .pSignalSemaphoreInfos = &sig_cpu8,
+   };
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q0), 1, &s_cpu_gpu_sig,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "GPU signal on tl_cpu failed");
+   VkSemaphoreSignalInfo sig_cpu9 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 9,
+   };
+   require(vk_common_SignalSemaphore(vk_device_to_handle(&device), &sig_cpu9) ==
+              VK_SUCCESS,
+           "post-GPU host signal on tl_cpu failed");
+   VkSemaphoreSubmitInfo wait_cpu9 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_cpu),
+      .value = 9,
+   };
+   VkSubmitInfo2 s_cpu_post_gpu = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_cpu9,
+   };
+   p_atomic_set(&last_driver_submit_wait_count, -1);
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q1), 1, &s_cpu_post_gpu,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "post-GPU wait on tl_cpu failed");
+   require(p_atomic_read(&last_driver_submit_wait_count) == 1,
+           "GPU-signaled timeline wait was incorrectly elided");
+
+   /* Shareable timelines are never elided even when purely CPU-signaled. */
+   VkSemaphoreSubmitInfo wait_share1 = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = vk_semaphore_to_handle(tl_share),
+      .value = 1,
+   };
+   VkSubmitInfo2 s_share_wait = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = 1,
+      .pWaitSemaphoreInfos = &wait_share1,
+   };
+   p_atomic_set(&last_driver_submit_wait_count, -1);
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(&q1), 1, &s_share_wait,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "shareable CPU-signaled wait failed");
+   require(p_atomic_read(&last_driver_submit_wait_count) == 1,
+           "shareable timeline wait was incorrectly elided");
+   destroy_sem(&device, tl_cpu);
+   printf("CPU-signaled private timeline wait elision: PASS\n");
 
    /* 7b. Wait-before-signal on a shareable timeline escalates to a submit
     * thread because another process may signal it. */
