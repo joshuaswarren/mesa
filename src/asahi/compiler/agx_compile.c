@@ -21271,8 +21271,34 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        !key->secondary) {
       /* Generic NIR: a read-only phase between two workgroup barriers sees
        * no shared store, so this holds for every chip. */
-      if (nir->info.shared_size)
+      if (nir->info.shared_size) {
          NIR_PASS(_, nir, agx_nir_opt_shared_phase_cse);
+
+         /* Take aligned constant displacements out of AGX2 shared addresses
+          * while loop structure is still visible, so stencil taps such as
+          * (row + C) + col share one narrowed base that LICM can hoist. The
+          * displacement rides in the lload/lstore index immediate. */
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+             agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+            bool folded = false;
+            NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
+            if (folded) {
+               NIR_PASS(_, nir, nir_opt_cse);
+               NIR_PASS(_, nir, nir_opt_dce);
+               if (!key->is_helper) {
+                  const unsigned threads =
+                     nir->info.workgroup_size_variable
+                        ? 1024
+                        : nir->info.workgroup_size[0] *
+                             nir->info.workgroup_size[1] *
+                             nir->info.workgroup_size[2];
+                  if (threads)
+                     NIR_PASS(_, nir, agx_nir_opt_licm_agx2_integer,
+                              agx_max_registers_for_occupancy(threads));
+               }
+            }
+         }
+      }
 
       /* Every AGX3B part returns a 3- or 4-lane W8 load as one byte-packed
        * word (the W8 path of agx_emit_load()), which the fold extracts with
