@@ -4948,12 +4948,38 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                    set_layout_count, set_layouts, features, false, NULL);
 }
 
+static bool
+hk_queue_lacks_vertex_scratch(const struct agx_device *dev)
+{
+   return agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX2 &&
+          (dev->params.features & DRM_ASAHI_FEATURE_SCHEDULED_QUEUES) &&
+          !(dev->params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH);
+}
+
+bool
+hk_vertex_scratch_needs_compute(const struct agx_device *dev,
+                                const struct hk_shader *shader)
+{
+   return shader->b.info.stage == MESA_SHADER_VERTEX &&
+          (shader->b.info.scratch_size || shader->b.info.preamble_scratch_size) &&
+          hk_queue_lacks_vertex_scratch(dev);
+}
+
 /* Report a failed executable-preamble upload, so the caller's error path
  * destroys the half-built shader instead of keeping one with preamble_addr
  * 0. */
 static VkResult
 hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
+   /* API vertex and evaluation shaders have a compute variant. A geometry
+    * shader's raster replay is itself a vertex program and cannot take that
+    * route recursively. */
+   if (shader->info.stage != MESA_SHADER_VERTEX &&
+       shader->info.stage != MESA_SHADER_TESS_EVAL &&
+       hk_vertex_scratch_needs_compute(&dev->dev, shader))
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "scheduled render queue cannot provide vertex scratch");
+
    /* Allocator addresses can be recycled after a shader is destroyed while
     * earlier commands still own an upload of its constants. Do not key those
     * uploads by a shader or malloc pointer. This is not serialized. */
@@ -10804,11 +10830,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * unconditionally to handle the VS -> null FS case, which does not
        * require setting the FRAGMENT bit.
        */
-      const bool sw_variant =
+      bool sw_variant =
          next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                        VK_SHADER_STAGE_GEOMETRY_BIT);
-      const enum hk_vs_variant last_variant =
-         sw_variant ? HK_VS_VARIANT_SW : HK_VS_VARIANT_HW;
+      /* Keep the original NIR until the hardware compile tells us whether
+       * to run this stage on the compute engine. */
+      const bool may_need_compute = hk_queue_lacks_vertex_scratch(&dev->dev);
 
       for (enum hk_vs_variant v = 0; v < HK_VS_VARIANTS; ++v) {
          if (v == HK_VS_VARIANT_SW && !sw_variant)
@@ -10816,7 +10843,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
          struct hk_shader *shader = &obj->variants[v];
          bool hw = v == HK_VS_VARIANT_HW;
-         bool last = v == last_variant;
+         bool last = !hw || (!sw_variant && !may_need_compute);
 
          /* Each variant gets its own NIR. To save an extra clone, we use the
           * original NIR for the last variant compiled. (Using it only for the
@@ -10903,6 +10930,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             return result;
          }
          shader->info.vs.covers_clip_square = vs_covers_clip_square;
+         if (hw && may_need_compute && !sw_variant) {
+            sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
+            if (!sw_variant) {
+               ralloc_free(nir);
+               break;
+            }
+         }
       }
    } else if (sample_variants) {
       /* The sample count is dynamic API state, but native coverage words and
@@ -13468,6 +13502,14 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
       }
+   }
+
+   if ((stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL) &&
+       hk_vertex_scratch_needs_compute(&dev->dev, &obj->variants[HK_VS_VARIANT_HW]) &&
+       (!obj->variants[HK_VS_VARIANT_SW].compiled ||
+        obj->variants[HK_VS_VARIANT_SW].b.info.stage != MESA_SHADER_COMPUTE)) {
+      hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
 
    if (has_static_tests_variant) {
