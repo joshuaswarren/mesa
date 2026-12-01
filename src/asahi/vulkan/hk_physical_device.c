@@ -2267,6 +2267,23 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    }
    const dev_t render_dev = st.st_rdev;
 
+   /* The GPU's own primary node has no KMS, but it is the device node
+    * VK_EXT_physical_device_drm names; compositors (gamescope) need it to
+    * identify the device.
+    */
+   bool has_primary = false;
+   dev_t primary_dev = 0;
+   if (drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+      if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
+         result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                            "fstat() failed on %s: %m",
+                            drm_device->nodes[DRM_NODE_PRIMARY]);
+         goto fail_fd;
+      }
+      has_primary = true;
+      primary_dev = st.st_rdev;
+   }
+
    struct hk_physical_device *pdev =
       vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -2388,6 +2405,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    properties.drmHasRender = true;
    properties.drmRenderMajor = major(render_dev);
    properties.drmRenderMinor = minor(render_dev);
+   properties.drmHasPrimary = has_primary;
+   properties.drmPrimaryMajor = major(primary_dev);
+   properties.drmPrimaryMinor = minor(primary_dev);
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,
