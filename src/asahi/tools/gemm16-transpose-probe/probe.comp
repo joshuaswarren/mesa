@@ -1,0 +1,78 @@
+#version 450
+/* D = A * B for one 16x16x16 f16 cooperative matrix product with an f32
+ * result. A is row-major (A_COL_MAJOR 0) or column-major (A_COL_MAJOR 1).
+ * B is row-major (B_COL_MAJOR 0) or column-major (B_COL_MAJOR 1), read from
+ * the storage buffer (B_SHARED 0) or from shared memory it is first copied
+ * to (B_SHARED 1). With AB_SHARED both go through shared memory with a row
+ * stride of SHARED_STRIDE elements, as a padded tile does. D is stored
+ * row-major.
+ */
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufD { float d[]; };
+
+#ifndef A_COL_MAJOR
+#define A_COL_MAJOR 0
+#endif
+#ifndef AB_SHARED
+#define AB_SHARED 0
+#endif
+#ifndef SHARED_STRIDE
+#define SHARED_STRIDE 16
+#endif
+
+#if B_SHARED
+shared float16_t sb[256];
+#endif
+#if AB_SHARED
+shared float16_t pa[16 * SHARED_STRIDE];
+shared float16_t pb[16 * SHARED_STRIDE];
+#endif
+
+#if A_COL_MAJOR
+#define A_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+#else
+#define A_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+#endif
+
+#if B_COL_MAJOR
+#define B_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+#else
+#define B_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+#endif
+
+void main()
+{
+   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+#if AB_SHARED
+   for (uint i = gl_LocalInvocationIndex; i < 256; i += 32) {
+      pa[(i / 16) * SHARED_STRIDE + i % 16] = a[i];
+      pb[(i / 16) * SHARED_STRIDE + i % 16] = b[i];
+   }
+   barrier();
+   coopMatLoad(ma, pa, 0, SHARED_STRIDE, A_LAYOUT);
+   coopMatLoad(mb, pb, 0, SHARED_STRIDE, B_LAYOUT);
+#else
+   coopMatLoad(ma, a, 0, 16, A_LAYOUT);
+#if B_SHARED
+   for (uint i = gl_LocalInvocationIndex; i < 256; i += 32)
+      sb[i] = b[i];
+   barrier();
+   coopMatLoad(mb, sb, 0, 16, B_LAYOUT);
+#else
+   coopMatLoad(mb, b, 0, 16, B_LAYOUT);
+#endif
+#endif
+   mc = coopMatMulAdd(ma, mb, mc);
+   coopMatStore(mc, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}
