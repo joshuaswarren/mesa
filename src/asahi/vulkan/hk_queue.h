@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "hk_gpu_waits.h"
 #include "hk_pack.h"
 #include "hk_private.h"
 #include "hk_sync.h"
@@ -131,6 +132,8 @@ struct hk_queue {
    /* sync as it was before the submission being built, restored when the
     * kernel refuses it without taking any of it (hk_drm_submit_refusal()). */
    struct hk_sync_queue sync_undo;
+   /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
+   struct util_dynarray submit_payload;
 
    /* Reusable scratch for submit packing (hk_pack_runs()). */
    struct {
@@ -179,6 +182,11 @@ struct hk_queue {
       /* Timeline point of the last submission with compute work, 0 once
        * the kicker has seen it complete. */
       uint64_t pending;
+
+      /* Active packed global-atomic submissions guarded against concurrent
+       * kick-queue activation (protected by the kicker's lock). */
+      unsigned packed_atomics_inflight;
+      uint64_t packed_atomics_point;
 
       /* Kicker thread only: the queue timeline value last seen, and when
        * the next kick is due if it stays there (0: not yet seen). */
@@ -284,6 +292,30 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 {
    return cumulative_signals && !chunk_timelines && signal_count > 0 &&
           (dev->params.features & DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) != 0;
+}
+
+static inline VkResult
+hk_queue_finish_submit_signals(
+   struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
+   VkResult result, bool binary_eligible, uint64_t queue_point,
+   VkResult (*forward)(struct hk_device *, struct hk_queue *,
+                       struct vk_queue_submit *))
+{
+   /* With fallback transfers, this is where the payload becomes visible.
+    * The direct path already holds the lock from before the submit ioctl. */
+   if (forward) {
+      hk_gpu_waits_begin_submit(dev, submit->signal_count);
+      if (result != VK_SUCCESS)
+         hk_gpu_waits_forget_submit_signals(dev, submit->signal_count,
+                                           submit->signals);
+      const VkResult signal_result = forward(dev, queue, submit);
+      if (result == VK_SUCCESS)
+         result = signal_result;
+   }
+
+   hk_gpu_waits_end_submit(dev, queue, submit->signal_count, submit->signals,
+                           result, binary_eligible, queue_point);
+   return result;
 }
 
 /* Whether a VkQueue should open sibling compute kernel queues to overlap

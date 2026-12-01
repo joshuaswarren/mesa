@@ -402,6 +402,14 @@ enum drm_asahi_feature {
 };
 
 /*
+ * DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH: scheduled queues accept
+ * DRM_ASAHI_RENDER_VERTEX_SCRATCH and program the vertex helper for it.
+ * On the AGX2 render ABI, queues without DRM_ASAHI_FEATURE_SCHEDULED_QUEUES
+ * have always accepted vertex scratch.
+ */
+#define DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH ((1ULL) << 51)
+
+/*
  * DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES: G18: single-sample,
  * single-layer renders with 32x32 utiles also accept 40-, 56- and 72-byte
  * samples (the hardware's native layouts), besides tiles of at most 32 KiB

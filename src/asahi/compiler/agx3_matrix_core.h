@@ -28,6 +28,11 @@ agx3_matrix_input_is_int8(unsigned type)
 #define AGX3_MATRIX_ZERO_ACCUM (1u << 9)
 /* matrix_type bit of a 16x16 integer GEMM with signed 32-bit saturation */
 #define AGX3_MATRIX_SATURATE (1u << 10)
+/* matrix_type bit of a 16x16 GEMM whose B operand is in the transposed
+ * register layout (transpose_b) */
+#define AGX3_MATRIX_TRANSPOSE_B (1u << 11)
+/* cmat_muladd_agx saturate index bit asking for AGX3_MATRIX_TRANSPOSE_B */
+#define AGX3_CMAT_MULADD_TRANSPOSE_B 2u
 
 struct agx3_matrix_gemm16_desc {
    uint16_t dest;

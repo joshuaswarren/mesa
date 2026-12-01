@@ -2315,7 +2315,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
       fast->cs = &cs;
       fast->cs_chunk_gpu = cs.chunk.gpu;
       fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
-      fast->non_push_generation = desc->non_push_generation;
+      fast->non_dynbuf_generation = desc->non_dynbuf_generation;
       fast->vertex_buffer_generation = cmd->state.gfx.vertex_buffer_generation;
       fast->root = cmd->state.gfx.root;
       fast->sync_epoch = cmd->sync.epoch;
@@ -2327,7 +2327,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
       fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
       fast->vdm_raw_template = 0;
-      fast->push_bypass_ready = true;
+      CHECK(fast->push_bypass_ready);
       fast->valid = true;
 
       /* Push-dirty direct draw: emits 28B VDM state update + direct draw. */
@@ -2475,7 +2475,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
 
          /* Re-admit the cached draw over the current state. */
          hk_root_mark_clean(desc);
-         fast->non_push_generation = desc->non_push_generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
          fast->valid = true;
          hk_CmdDraw(cb, 6, 1, 0, 0);
          CHECK(cs.stats.calls == 3);
@@ -2531,7 +2531,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->cs = &cs;
          fast->cs_chunk_gpu = cs.chunk.gpu;
          fast->dyn_generation = dyn->generation;
-         fast->non_push_generation = desc->non_push_generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
          fast->vertex_buffer_generation =
             cmd->state.gfx.vertex_buffer_generation;
          fast->root = cmd->state.gfx.root;
@@ -2558,6 +2558,537 @@ direct_draw_fast_path_correctness(struct fixture *f)
 
          p_atomic_set(&f->pdev.min_lod_emulation, 0);
          fast->min_lod_free_stages = 0;
+      }
+
+      /* 3. Static depth_bias.enable and non-ordered cs.m5_continued_pass hit
+       * the fast path, while dirty depth-bias state and cs.m5_ordered fall
+       * back cleanly. */
+      {
+         struct vk_dynamic_graphics_state *dyn =
+            &cmd->vk.dynamic_graphics_state;
+         vk_dynamic_graphics_state_clear_dirty(dyn);
+         cmd->state.gfx.dirty = 0;
+         cmd->state.gfx.shaders_dirty = 0;
+         cmd->state.gfx.linked_dirty = 0;
+         hk_root_mark_clean(desc);
+         cs.g17p_bind_tail.valid = true;
+         cs.g17p_bind_tail.state_compact = fast->bind_tail_compact;
+         cs.m5_ppp_emitted_valid = true;
+
+         dyn->rs.depth_bias.enable = true;
+         dyn->rs.depth_bias.constant_factor = 1.5f;
+         dyn->rs.depth_bias.slope_factor = 2.0f;
+         fast->cs = &cs;
+         fast->cs_chunk_gpu = cs.chunk.gpu;
+         fast->dyn_generation = dyn->generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+         fast->vertex_buffer_generation =
+            cmd->state.gfx.vertex_buffer_generation;
+         fast->root = cmd->state.gfx.root;
+         fast->sync_epoch = cmd->sync.epoch;
+         fast->valid = true;
+
+         /* Repeated draws with static depth_bias.enable hit the fast path. */
+         const uint32_t calls0 = cs.stats.calls;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         hk_CmdDraw(cb, 9, 1, 0, 0);
+         CHECK(cs.stats.calls == calls0 + 2);
+         CHECK(fast->valid);
+
+         /* Mutating depth-bias dynamic state must decline the fast path. */
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+         dyn->generation++;
+         const void *cur_before = cs.current;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.current == cur_before);
+         CHECK(cs.stats.calls == calls0 + 2);
+         CHECK(!fast->valid);
+         cmd->vk.record_result = VK_SUCCESS;
+
+         dyn->rs.depth_bias.enable = false;
+         vk_dynamic_graphics_state_clear_dirty(dyn);
+         cmd->state.gfx.dirty = 0;
+         cmd->state.gfx.shaders_dirty = 0;
+         cmd->state.gfx.linked_dirty = 0;
+         hk_root_mark_clean(desc);
+         cs.g17p_bind_tail.valid = true;
+         cs.g17p_bind_tail.state_compact = fast->bind_tail_compact;
+         cs.m5_ppp_emitted_valid = true;
+
+         /* Non-ordered continued pass hits the fast path (bypasses
+          * hk_flush_gfx_state()). */
+         cs.m5_continued_pass = true;
+         cs.m5_ordered = false;
+         cs.m5_shader_writes_memory = false;
+         cmd->state.gfx.shaders_write_memory = true;
+         fast->dyn_generation = dyn->generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+         fast->valid = true;
+         const uint32_t calls_cont = cs.stats.calls;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.stats.calls == calls_cont + 1);
+         CHECK(!cs.m5_shader_writes_memory);
+         CHECK(fast->valid);
+
+         /* Ordered continuation must fall back to hk_draw_impl() so
+          * hk_flush_gfx_state() runs hk_m5_ordered_draw_hazard() and refuses
+          * to re-arm the fast path. */
+         cs.m5_ordered = true;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.m5_shader_writes_memory);
+         CHECK(!fast->valid);
+         cmd->vk.record_result = VK_SUCCESS;
+
+         cmd->state.gfx.shaders_write_memory = false;
+         cs.m5_shader_writes_memory = false;
+         cs.m5_continued_pass = false;
+         cs.m5_ordered = false;
+      }
+
+      /* 4. Dynamic UBO offset bypass (HK_ROOT_DIRTY_DYNBUF): patches root
+       * dynamic_buffers[] Ioto addresses across distinct offsets matching
+       * hk_agx3_try_push_only_vs_program() byte-for-byte, respects FS/VS root
+       * read masks, and falls back atomically on null/misaligned/OOB/overflow
+       * descriptors. */
+      {
+         struct hk_shader dyn_vs = saved_vs;
+         dyn_vs.info.stage = MESA_SHADER_VERTEX;
+         dyn_vs.b.info.stage = MESA_SHADER_VERTEX;
+         dyn_vs.info.agx3_uses_root = false;
+         dyn_vs.info.agx3_root_uniform = 8;
+         dyn_vs.info.set_count = 0;
+         dyn_vs.b.info.agx3_root_uniform_usage_valid = true;
+         dyn_vs.b.info.agx3_main_uses_root_uniform = false;
+         dyn_vs.b.info.agx3_uniform_dma_count = 1;
+         dyn_vs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_BUFFER,
+            .pointer = dyn_vs.info.agx3_root_uniform,
+            .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+            .offset_B = 16,
+            .dest = 16,
+            .halfs = 8, /* 16 bytes inside dynamic_buffers[0] */
+         };
+         dyn_vs.agx3_vdm_state_update.source_layout =
+            AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+         struct hk_linked_shader dyn_linked_vs = {0};
+         dyn_linked_vs.b.bo = &shader_bo;
+         dyn_linked_vs.b.entry_offset = 0x80;
+         dyn_linked_vs.b.size = 256;
+         dyn_linked_vs.b.nr_gprs = 16;
+         dyn_linked_vs.b.g17p_compiler_d_valid = true;
+         dyn_linked_vs.b.g17p_compiler_d = 16;
+
+         reset(f);
+         cmd->vk.record_result = VK_SUCCESS;
+         cmd->ioto = (struct hk_ioto_arena){
+            .bo = &arena_bo,
+            .map = ioto_map,
+            .base = arena_va.addr,
+            .capacity = ioto_capacity,
+         };
+         cmd->state.gfx.root = 0x800000;
+         cmd->state.gfx.render.tilebuffer = (struct agx_tilebuffer_layout){
+            .tile_size = 32 * 32,
+            .sample_size_B = 8,
+            .nr_samples = 1,
+            .max_sample_size_B = 64,
+            .max_samples_per_tile = 2048,
+            .max_bytes_per_tile = 32768,
+         };
+
+         bind(f, 0, VK_SHADER_STAGE_ALL_GRAPHICS);
+         hk_root_mark_clean(desc);
+         const uint64_t pd0 = hk_upload_usc_words(cmd, &dyn_vs, &dyn_linked_vs);
+         CHECK(pd0 != 0 && cmd->vk.record_result == VK_SUCCESS);
+
+         memset(fast, 0, sizeof(*fast));
+         CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, &dyn_vs, &dyn_linked_vs,
+                                                fast));
+         CHECK(fast->dynbuf_bypass_ready);
+         CHECK(fast->dynbuf_range_count == 1);
+         CHECK(fast->dynbuf_reloc_count >= 1);
+         CHECK(fast->push_range_count == 0);
+         CHECK(fast->push_reloc_count == 0);
+
+         struct hk_cs dcs = {0};
+         dcs.type = HK_CS_VDM;
+         dcs.start = vdm_buf;
+         dcs.current = vdm_buf;
+         dcs.end = vdm_buf + 16384;
+         dcs.chunk.cpu = vdm_buf;
+         dcs.chunk.gpu = 0x910000;
+         dcs.g17p_bind_tail.valid = true;
+         dcs.g17p_bind_tail.state_compact = 0x22340;
+         dcs.m5_ppp_emitted_valid = true;
+         dcs.g17p_primitive_bound = 16;
+         cmd->current_cs.gfx = &dcs;
+
+         fast->cs = &dcs;
+         fast->cs_chunk_gpu = dcs.chunk.gpu;
+         fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+         fast->vertex_buffer_generation =
+            cmd->state.gfx.vertex_buffer_generation;
+         fast->root = cmd->state.gfx.root;
+         fast->sync_epoch = cmd->sync.epoch;
+         fast->bind_tail_compact = dcs.g17p_bind_tail.state_compact;
+         fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+         fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+         fast->draw_header_word =
+            (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+            ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+         fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+         fast->vdm_raw_template = 0;
+         fast->valid = true;
+
+         /* Distinct dynamic offsets 64 and 256 match reference Ioto bytes
+          * byte-for-byte with zero main-pool upload. */
+         const uint32_t offsets[] = {64u, 256u};
+         for (unsigned oi = 0; oi < ARRAY_SIZE(offsets); ++oi) {
+            bind(f, offsets[oi], VK_SHADER_STAGE_ALL_GRAPHICS);
+            CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+            CHECK(!desc->root_change.bypass_launched);
+            CHECK(desc->non_dynbuf_generation == fast->non_dynbuf_generation);
+
+            const uint32_t saved_main_off = cmd->uploader.main.offset;
+            const uint32_t saved_ioto_cur = cmd->ioto.cursor;
+            const uint64_t saved_prog =
+               cmd->state.gfx.g17p_ioto[0].loader_program;
+            const uint64_t saved_addr =
+               cmd->state.gfx.g17p_ioto[0]
+                  .loader_ranges[fast->dynbuf_ranges[0].range]
+                  .address;
+
+            const uint64_t p_ref =
+               hk_agx3_try_push_only_vs_program(cmd, &dyn_vs, &dyn_linked_vs);
+            CHECK(p_ref != 0 && p_ref != saved_prog);
+            uint8_t ref_ioto[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+            memcpy(ref_ioto, ioto_map + (p_ref - arena_va.addr),
+                   fast->ioto_length);
+
+            /* Rewind and run armed fast-path hk_CmdDraw. */
+            cmd->uploader.main.offset = saved_main_off;
+            cmd->ioto.cursor = saved_ioto_cur;
+            cmd->state.gfx.g17p_ioto[0].loader_program = saved_prog;
+            cmd->state.gfx.g17p_ioto[0]
+               .loader_ranges[fast->dynbuf_ranges[0].range]
+               .address = saved_addr;
+
+            const uint32_t calls_before = dcs.stats.calls;
+            hk_CmdDraw(cb, 6, 1, 0, 0);
+            CHECK(dcs.stats.calls == calls_before + 1);
+            CHECK(fast->valid);
+            CHECK(cmd->uploader.main.offset == saved_main_off);
+            CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+            CHECK(desc->root_change.bypass_launched);
+            CHECK(cmd->state.gfx.g17p_ioto[0].loader_program == p_ref);
+            CHECK(cmd->state.gfx.g17p_ioto[0]
+                     .loader_ranges[fast->dynbuf_ranges[0].range]
+                     .address == 0x400000 + offsets[oi] + 16);
+            CHECK(memcmp(ioto_map + (p_ref - arena_va.addr), ref_ioto,
+                         fast->ioto_length) == 0);
+         }
+
+         /* Identical repeat draw skips VDM state update and Ioto allocation. */
+         const uint32_t ioto_before_rep = cmd->ioto.programs;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cmd->ioto.programs == ioto_before_rep);
+         CHECK(fast->valid);
+
+         /* FS reading a disjoint dynbuf slot (slot 1) still hits fast path. */
+         fast->fs_dynbuf_reads = BITFIELD64_BIT(1);
+         bind(f, 320, VK_SHADER_STAGE_ALL_GRAPHICS);
+         const uint32_t calls_disjoint = dcs.stats.calls;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(dcs.stats.calls == calls_disjoint + 1);
+         CHECK(fast->valid);
+
+         /* FS reading the dirty dynbuf slot (slot 0) must fall back cleanly. */
+         fast->fs_dynbuf_reads = BITFIELD64_BIT(0);
+         bind(f, 384, VK_SHADER_STAGE_ALL_GRAPHICS);
+         const uint32_t ioto_before_fs = cmd->ioto.cursor;
+         const void *cur_before_fs = dcs.current;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(dcs.current == cur_before_fs);
+         CHECK(cmd->ioto.cursor == ioto_before_fs);
+         CHECK(!fast->valid);
+         cmd->vk.record_result = VK_SUCCESS;
+
+         /* VS general root reading the dirty dynbuf slot must fall back. */
+         vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+         cmd->state.gfx.dirty = 0;
+         cmd->state.gfx.shaders_dirty = 0;
+         cmd->state.gfx.linked_dirty = 0;
+         dcs.g17p_bind_tail.valid = true;
+         dcs.m5_ppp_emitted_valid = true;
+         fast->fs_dynbuf_reads = 0;
+         fast->vs_has_general_root = true;
+         fast->vs_dynbuf_reads = BITFIELD64_BIT(0);
+         fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+         fast->valid = true;
+         bind(f, 448, VK_SHADER_STAGE_ALL_GRAPHICS);
+         const uint32_t ioto_before_vs = cmd->ioto.cursor;
+         const void *cur_before_vs = dcs.current;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(dcs.current == cur_before_vs);
+         CHECK(cmd->ioto.cursor == ioto_before_vs);
+         CHECK(!fast->valid);
+         cmd->vk.record_result = VK_SUCCESS;
+         fast->vs_has_general_root = false;
+         fast->vs_dynbuf_reads = 0;
+
+         /* Null, misaligned, OOB, zero-size, and overflow descriptors must
+          * fall back before emitting any bytes or advancing Ioto/main cursors. */
+         const struct {
+            uint64_t base_addr;
+            uint32_t size;
+            uint64_t range_offset;
+         } bad_cases[] = {
+            {0, 4096, 16},                         /* null base_addr */
+            {0x400002, 4096, 16},                  /* misaligned base_addr */
+            {0x400000, 28, 16},                    /* OOB: 28 < 16 + 16 */
+            {AGX_ZERO_PAGE_ADDRESS, 0, 16},        /* zero size */
+            {0x400000, 4096, 2},                   /* misaligned offset */
+            {0x400000, 4096, UINT64_MAX - 8},      /* offset + span overflow */
+            {UINT64_MAX - 15, 4096, 16},           /* base + end overflow */
+         };
+         for (unsigned bi = 0; bi < ARRAY_SIZE(bad_cases); ++bi) {
+            vk_dynamic_graphics_state_clear_dirty(
+               &cmd->vk.dynamic_graphics_state);
+            cmd->state.gfx.dirty = 0;
+            cmd->state.gfx.shaders_dirty = 0;
+            cmd->state.gfx.linked_dirty = 0;
+            dcs.g17p_bind_tail.valid = true;
+            dcs.m5_ppp_emitted_valid = true;
+            desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+               .base_addr = bad_cases[bi].base_addr,
+               .size = bad_cases[bi].size,
+            };
+            hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+            fast->dynbuf_ranges[0].offset = bad_cases[bi].range_offset;
+            fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+            fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+            fast->valid = true;
+
+            const uint32_t ioto_cur = cmd->ioto.cursor;
+            const uint32_t main_off = cmd->uploader.main.offset;
+            const void *vdm_cur = dcs.current;
+            const uint32_t calls_bad = dcs.stats.calls;
+            hk_CmdDraw(cb, 6, 1, 0, 0);
+            CHECK(dcs.current == vdm_cur);
+            CHECK(dcs.stats.calls == calls_bad);
+            CHECK(cmd->ioto.cursor == ioto_cur);
+            CHECK(cmd->uploader.main.offset == main_off);
+            CHECK(!desc->root_change.bypass_launched);
+            CHECK(!fast->valid);
+            cmd->vk.record_result = VK_SUCCESS;
+         }
+
+         cmd->current_cs.gfx = NULL;
+         hk_g17p_linked_graphics_cache_finish(&f->dev, &dyn_linked_vs);
+      }
+
+      /* 5. Combined push-constant + dynamic-UBO bypass updates in one Ioto
+       * template (simultaneous update, sticky push + dynbuf-only update,
+       * sticky dynbuf + push-only update, and atomic fallback on bad dynbuf). */
+      {
+         struct hk_shader combo_vs = saved_vs;
+         combo_vs.info.stage = MESA_SHADER_VERTEX;
+         combo_vs.b.info.stage = MESA_SHADER_VERTEX;
+         combo_vs.info.agx3_uses_root = false;
+         combo_vs.info.agx3_root_uniform = 8;
+         combo_vs.info.set_count = 0;
+         combo_vs.b.info.agx3_root_uniform_usage_valid = true;
+         combo_vs.b.info.agx3_main_uses_root_uniform = false;
+         combo_vs.b.info.agx3_uniform_dma_count = 2;
+         combo_vs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_POINTER,
+            .pointer = combo_vs.info.agx3_root_uniform,
+            .offset_B = hk_root_descriptor_offset(push),
+            .dest = 16,
+            .halfs = 8, /* 16B push */
+         };
+         combo_vs.b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_BUFFER,
+            .pointer = combo_vs.info.agx3_root_uniform,
+            .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+            .offset_B = 16,
+            .dest = 24,
+            .halfs = 8, /* 16B dynamic UBO */
+         };
+         combo_vs.agx3_vdm_state_update.source_layout =
+            AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+         struct hk_linked_shader combo_linked_vs = {0};
+         combo_linked_vs.b.bo = &shader_bo;
+         combo_linked_vs.b.entry_offset = 0x80;
+         combo_linked_vs.b.size = 256;
+         combo_linked_vs.b.nr_gprs = 16;
+         combo_linked_vs.b.g17p_compiler_d_valid = true;
+         combo_linked_vs.b.g17p_compiler_d = 16;
+
+         reset(f);
+         cmd->vk.record_result = VK_SUCCESS;
+         cmd->ioto = (struct hk_ioto_arena){
+            .bo = &arena_bo,
+            .map = ioto_map,
+            .base = arena_va.addr,
+            .capacity = ioto_capacity,
+         };
+         cmd->state.gfx.root = 0x800000;
+         cmd->state.gfx.render.tilebuffer = (struct agx_tilebuffer_layout){
+            .tile_size = 32 * 32,
+            .sample_size_B = 8,
+            .nr_samples = 1,
+            .max_sample_size_B = 64,
+            .max_samples_per_tile = 2048,
+            .max_bytes_per_tile = 32768,
+         };
+
+         bind(f, 0, VK_SHADER_STAGE_ALL_GRAPHICS);
+         hk_root_mark_clean(desc);
+         const uint64_t pc0 =
+            hk_upload_usc_words(cmd, &combo_vs, &combo_linked_vs);
+         CHECK(pc0 != 0 && cmd->vk.record_result == VK_SUCCESS);
+
+         /* Establish bypass_loader via reference path. */
+         const uint32_t cpush_a[4] = {1u, 2u, 3u, 4u};
+         hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16,
+                             cpush_a);
+         const uint64_t pc_ref0 =
+            hk_agx3_try_push_only_vs_program(cmd, &combo_vs, &combo_linked_vs);
+         CHECK(pc_ref0 != 0);
+         hk_root_mark_bypass_launched(desc);
+
+         memset(fast, 0, sizeof(*fast));
+         CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, &combo_vs,
+                                                &combo_linked_vs, fast));
+         CHECK(fast->push_bypass_ready && fast->dynbuf_bypass_ready);
+         CHECK(fast->push_range_count == 1 && fast->dynbuf_range_count == 1);
+         CHECK(fast->push_reloc_count >= 1 && fast->dynbuf_reloc_count >= 1);
+
+         struct hk_cs ccs = {0};
+         ccs.type = HK_CS_VDM;
+         ccs.start = vdm_buf;
+         ccs.current = vdm_buf;
+         ccs.end = vdm_buf + 16384;
+         ccs.chunk.cpu = vdm_buf;
+         ccs.chunk.gpu = 0x920000;
+         ccs.g17p_bind_tail.valid = true;
+         ccs.g17p_bind_tail.state_compact = 0x32340;
+         ccs.m5_ppp_emitted_valid = true;
+         ccs.g17p_primitive_bound = 16;
+         cmd->current_cs.gfx = &ccs;
+
+         fast->cs = &ccs;
+         fast->cs_chunk_gpu = ccs.chunk.gpu;
+         fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+         fast->vertex_buffer_generation =
+            cmd->state.gfx.vertex_buffer_generation;
+         fast->root = cmd->state.gfx.root;
+         fast->sync_epoch = cmd->sync.epoch;
+         fast->bind_tail_compact = ccs.g17p_bind_tail.state_compact;
+         fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+         fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+         fast->draw_header_word =
+            (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+            ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+         fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+         fast->vdm_raw_template = 0;
+         fast->valid = true;
+
+         /* Sequence: (1) push + dynbuf together, (2) dynbuf-only with sticky
+          * push, (3) push-only with sticky dynbuf. Every draw must match the
+          * reference path byte-for-byte. */
+         const struct {
+            bool do_push;
+            uint32_t push[4];
+            bool do_dyn;
+            uint32_t dyn_off;
+            uint32_t expect_push[4];
+            uint32_t expect_dyn_off;
+         } steps[] = {
+            {true, {0x11u, 0x22u, 0x33u, 0x44u}, true, 128u,
+             {0x11u, 0x22u, 0x33u, 0x44u}, 128u},
+            {false, {0}, true, 320u,
+             {0x11u, 0x22u, 0x33u, 0x44u}, 320u},
+            {true, {0x55u, 0x66u, 0x77u, 0x88u}, false, 0u,
+             {0x55u, 0x66u, 0x77u, 0x88u}, 320u},
+         };
+         for (unsigned si = 0; si < ARRAY_SIZE(steps); ++si) {
+            if (steps[si].do_push) {
+               hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                                   16, steps[si].push);
+            }
+            if (steps[si].do_dyn)
+               bind(f, steps[si].dyn_off, VK_SHADER_STAGE_ALL_GRAPHICS);
+
+            CHECK(desc->root_change.dirty_mask ==
+                  (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF));
+            CHECK(!desc->root_change.bypass_launched);
+
+            const uint32_t saved_main_off = cmd->uploader.main.offset;
+            const uint32_t saved_ioto_cur = cmd->ioto.cursor;
+            const uint64_t saved_prog =
+               cmd->state.gfx.g17p_ioto[0].loader_program;
+            struct agx3_ioto_uniform_range
+               saved_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+            memcpy(saved_ranges, cmd->state.gfx.g17p_ioto[0].loader_ranges,
+                   sizeof(saved_ranges));
+
+            const uint64_t p_ref = hk_agx3_try_push_only_vs_program(
+               cmd, &combo_vs, &combo_linked_vs);
+            CHECK(p_ref != 0);
+            uint8_t ref_ioto[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+            memcpy(ref_ioto, ioto_map + (p_ref - arena_va.addr),
+                   fast->ioto_length);
+
+            cmd->uploader.main.offset = saved_main_off;
+            cmd->ioto.cursor = saved_ioto_cur;
+            cmd->state.gfx.g17p_ioto[0].loader_program = saved_prog;
+            memcpy(cmd->state.gfx.g17p_ioto[0].loader_ranges, saved_ranges,
+                   sizeof(saved_ranges));
+
+            const uint32_t calls_before = ccs.stats.calls;
+            hk_CmdDraw(cb, 6, 1, 0, 0);
+            CHECK(ccs.stats.calls == calls_before + 1);
+            CHECK(fast->valid);
+            CHECK(desc->root_change.dirty_mask ==
+                  (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF));
+            CHECK(desc->root_change.bypass_launched);
+            CHECK(cmd->state.gfx.g17p_ioto[0].loader_program == p_ref);
+            CHECK(cmd->state.gfx.g17p_ioto[0]
+                     .loader_ranges[fast->dynbuf_ranges[0].range]
+                     .address == 0x400000 + steps[si].expect_dyn_off + 16);
+            CHECK(memcmp((uint8_t *)cmd->uploader.main.map +
+                            align(saved_main_off, 4),
+                         steps[si].expect_push, 16) == 0);
+            CHECK(memcmp(ioto_map + (p_ref - arena_va.addr), ref_ioto,
+                         fast->ioto_length) == 0);
+         }
+
+         /* Combined push + invalid dynbuf must fall back atomically before
+          * advancing cmd->uploader.main or cmd->ioto. */
+         const uint32_t cpush_bad[4] = {0x99u, 0xaau, 0xbbu, 0xccu};
+         hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16,
+                             cpush_bad);
+         desc->root.dynamic_buffers[0].size = 12;
+         hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+         const uint32_t main_before_bad = cmd->uploader.main.offset;
+         const uint32_t ioto_before_bad = cmd->ioto.cursor;
+         const void *vdm_before_bad = ccs.current;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(ccs.current == vdm_before_bad);
+         CHECK(cmd->uploader.main.offset == main_before_bad);
+         CHECK(cmd->ioto.cursor == ioto_before_bad);
+         CHECK(!fast->valid);
+         cmd->vk.record_result = VK_SUCCESS;
+
+         cmd->current_cs.gfx = NULL;
+         hk_g17p_linked_graphics_cache_finish(&f->dev, &combo_linked_vs);
       }
 
       cmd->current_cs.gfx = NULL;
@@ -2663,7 +3194,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->cs = &ics;
          fast->cs_chunk_gpu = ics.chunk.gpu;
          fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
-         fast->non_push_generation = desc->non_push_generation;
+         fast->non_dynbuf_generation = desc->non_dynbuf_generation;
          fast->vertex_buffer_generation =
             cmd->state.gfx.vertex_buffer_generation;
          fast->root = cmd->state.gfx.root;
@@ -2676,7 +3207,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
             ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
          fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
          fast->vdm_raw_template = 0;
-         fast->push_bypass_ready = true;
+         CHECK(fast->push_bypass_ready);
          fast->valid = true;
 
          hk_CmdDraw(cb, 6, 1, 0, 0);

@@ -52,7 +52,7 @@ vk_drm_syncobj_init(struct vk_device *device,
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
 
    uint32_t flags = 0;
-   if (!(sync->flags & VK_SYNC_IS_TIMELINE) && initial_value)
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value)
       flags |= DRM_SYNCOBJ_CREATE_SIGNALED;
 
    int err = device->sync->create(device->sync, flags, &sobj->syncobj);
@@ -61,7 +61,7 @@ vk_drm_syncobj_init(struct vk_device *device,
                        "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
    }
 
-   if ((sync->flags & VK_SYNC_IS_TIMELINE) && initial_value) {
+   if ((vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value) {
       err = device->sync->timeline_signal(device->sync, &sobj->syncobj,
                                           &initial_value, 1);
       if (err < 0) {
@@ -92,7 +92,7 @@ vk_drm_syncobj_signal(struct vk_device *device,
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
 
    int err;
-   if (sync->flags & VK_SYNC_IS_TIMELINE)
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)
       err = device->sync->timeline_signal(device->sync, &sobj->syncobj, &value, 1);
    else
       err = device->sync->signal(device->sync, &sobj->syncobj, 1);
@@ -120,7 +120,7 @@ vk_drm_syncobj_signal_many(struct vk_device *device,
    for (uint32_t i = 0; i < signal_count; i++) {
       struct vk_drm_syncobj *signal_sobj = to_drm_syncobj(signals[i].sync);
 
-      if (signal_sobj->base.flags & VK_SYNC_IS_TIMELINE) {
+      if (vk_sync_get_flags(&signal_sobj->base) & VK_SYNC_IS_TIMELINE) {
          timeline_handles[timeline_count] = signal_sobj->syncobj;
          timeline_values[timeline_count] = signals[i].signal_value;
          timeline_count++;
@@ -310,7 +310,7 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
       /* The syncobj API doesn't like wait values of 0 but it's safe to skip
        * them because a wait for 0 is a no-op.
        */
-      if (waits[i].sync->flags & VK_SYNC_IS_TIMELINE) {
+      if (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) {
          if (waits[i].wait_value == 0)
             continue;
 
@@ -491,8 +491,8 @@ vk_drm_syncobj_move(struct vk_device *device,
    struct vk_drm_syncobj *src_sobj = to_drm_syncobj(src);
    VkResult result;
 
-   if (!(dst->flags & VK_SYNC_IS_SHARED) &&
-       !(src->flags & VK_SYNC_IS_SHARED)) {
+   if (!(vk_sync_get_flags(dst) & VK_SYNC_IS_SHARED) &&
+       !(vk_sync_get_flags(src) & VK_SYNC_IS_SHARED)) {
       result = vk_drm_syncobj_reset(device, dst);
       if (unlikely(result != VK_SUCCESS))
          return result;
@@ -527,7 +527,7 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
    int merged = -1;
 
    for (uint32_t i = 0; i < wait_count; i++) {
-      assert(!(waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
+      assert(!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE));
       assert(waits[i].wait_value == 0);
 
       int wait_fd = -1;
@@ -562,7 +562,7 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
       return vk_drm_syncobj_signal_many(device, signal_count, signals);
 
    for (uint32_t i = 0; i < signal_count; i++) {
-      assert(!(signals[i].sync->flags & VK_SYNC_IS_TIMELINE));
+      assert(!(vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE));
       assert(signals[i].signal_value == 0);
 
       result = vk_drm_syncobj_import_sync_file(device, signals[i].sync, merged);
@@ -597,7 +597,7 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
 
          /* It's possible that we're waiting and signaling the same syncobj */
          if (signal_sobj == wait_sobj) {
-            if (wait_sobj->base.flags & VK_SYNC_IS_TIMELINE) {
+            if (vk_sync_get_flags(&wait_sobj->base) & VK_SYNC_IS_TIMELINE) {
                /* We have to be signaling a higher value */
                assert(signal_value > wait_value);
             } else {

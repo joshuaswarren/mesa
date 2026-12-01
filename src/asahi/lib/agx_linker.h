@@ -104,6 +104,12 @@ struct agx_linked_shader {
    struct agx_usc_fragment_properties_packed fragment_props;
    struct agx_output_select_packed osel;
    struct agx_fragment_control_packed fragment_control;
+
+   /* Gallium-owned: the thread-invariant storage of the fragment program
+    * this link launches on HAL300, its constant program's TPS frame and
+    * staging bytes, zero without a constant program (agx_state.c). */
+   uint32_t fragment_ti_spill_B;
+   uint32_t fragment_ti_staging_B;
 };
 
 /* Write the AGX3 code container's fixed leading block. Its size lives in
