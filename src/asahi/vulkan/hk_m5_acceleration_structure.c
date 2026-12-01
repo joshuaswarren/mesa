@@ -54,12 +54,20 @@ static const uint32_t agx3_node_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_leaf.spv.h"
 };
 
+static const uint32_t agx3_node_pairs_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_leaf_pairs.spv.h"
+};
+
 static const uint32_t agx3_envelope_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_envelope.spv.h"
 };
 
 static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_plan.spv.h"
+};
+
+static const uint32_t agx3_plan_pairs_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_plan_pairs.spv.h"
 };
 
 static const uint32_t agx3_refit_spv[] = {
@@ -347,9 +355,7 @@ static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
 static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
-/* hk_build_interface.h is shared with the GEN1 encoders, whose leaf and plan
- * arguments end in fields (counts, leaf_bound; pairs). M5 node encoding reads
- * counts only, to bound its last workgroup; it leaves the others zero. */
+/* The M5 node encoder uses counts to bound its last workgroup. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
@@ -447,14 +453,22 @@ hk_cmd_build_agx3_from_ir_mode(VkCommandBuffer command_buffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, command_buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool pairs = args->pairs;
+   assert(!pairs || (!single_leaf && !save &&
+                     args->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR));
    const struct {
       const char *name;
       const uint32_t *code;
       size_t size;
       unsigned push_size;
    } stages[] = {
-      {"hk-agx3-plan", agx3_plan_spv, sizeof(agx3_plan_spv), sizeof(*args)},
-      {"hk-agx3-node-encode", agx3_node_spv, sizeof(agx3_node_spv),
+      {pairs ? "hk-agx3-plan-pairs" : "hk-agx3-plan",
+       pairs ? agx3_plan_pairs_spv : agx3_plan_spv,
+       pairs ? sizeof(agx3_plan_pairs_spv) : sizeof(agx3_plan_spv),
+       sizeof(*args)},
+      {pairs ? "hk-agx3-node-encode-pairs" : "hk-agx3-node-encode",
+       pairs ? agx3_node_pairs_spv : agx3_node_spv,
+       pairs ? sizeof(agx3_node_pairs_spv) : sizeof(agx3_node_spv),
        sizeof(struct hk_agx3_leaf_args)},
       {"hk-agx3-as-envelope", agx3_envelope_spv, sizeof(agx3_envelope_spv),
        sizeof(struct hk_agx3_envelope_args)},
@@ -718,6 +732,12 @@ hk_encode_as(VkCommandBuffer commandBuffer,
       const uint64_t scratch = state->build_info->scratchData.deviceAddress;
       const uint64_t encode = scratch + state->scratch.header_offset +
                               sizeof(struct vk_ir_header);
+      const VkGeometryTypeKHR geometry_type =
+         vk_get_as_geometry_type(state->build_info);
+      const bool pairs =
+         !updatable && geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+         !(state->build_info->flags &
+           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
       const struct hk_agx3_plan_args args = {
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .header = scratch + state->scratch.header_offset,
@@ -726,13 +746,13 @@ hk_encode_as(VkCommandBuffer commandBuffer,
          .envelope = encode + layout.envelope,
          .state = encode + layout.state,
          .output_bvh = hk_as_native_va(dst),
-         .root_offset = state->leaf_node_count *
-            hk_agx3_ir_leaf_size(vk_get_as_geometry_type(state->build_info)),
+         .root_offset = state->leaf_node_count * hk_agx3_ir_leaf_size(geometry_type),
          .leaf_bound = state->leaf_node_count,
          .node_bound = layout.node_bound,
          .slot_bound = layout.slot_bound,
          .resource_id = hk_m5_as_id(dev, dst),
-         .geometry_type = vk_get_as_geometry_type(state->build_info),
+         .geometry_type = geometry_type,
+         .pairs = pairs,
       };
       VkResult result = hk_cmd_build_agx3_from_ir_mode(
          commandBuffer, &args, encode + layout.node_status,
