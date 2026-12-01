@@ -12,17 +12,19 @@ poly_heap_allocation_fits(uint32_t offset, uint32_t size,
    return size <= heap_size && offset <= heap_size - size;
 }
 
-/* The cursor advances in 16-byte units. An unaligned sentinel latches a
- * failed reservation until the GPU resets this pass's heap. */
-#define POLY_HEAP_EXHAUSTED 0xffffffffu
+/* The cursor counts aligned units to leave room for in-flight reservations
+ * after the first overflow. Only allocations at or above the large quantum
+ * enter the admission counter, which counts their rounded-down demand.
+ */
+#define POLY_HEAP_UNIT_B 16u
+#define POLY_HEAP_LARGE_QUANTUM (256u * 1024u / POLY_HEAP_UNIT_B)
 
-static inline uint32_t
-poly_heap_next_bottom(uint32_t bottom, uint64_t bytes, uint32_t capacity)
+static inline bool
+poly_heap_size_units(uint64_t bytes, uint32_t capacity, uint32_t *units)
 {
-   if (bytes > capacity || bottom == POLY_HEAP_EXHAUSTED)
-      return POLY_HEAP_EXHAUSTED;
-   uint64_t aligned = (bytes + 15) & ~(uint64_t)15;
-   if (aligned > capacity || bottom > capacity - aligned)
-      return POLY_HEAP_EXHAUSTED;
-   return bottom + (uint32_t)aligned;
+   if (bytes > UINT32_MAX)
+      return false;
+
+   *units = (bytes + POLY_HEAP_UNIT_B - 1) / POLY_HEAP_UNIT_B;
+   return *units <= capacity;
 }
