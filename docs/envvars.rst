@@ -2190,6 +2190,11 @@ Asahi driver environment variables
       selection against the published roots. Mismatches are logged; the
       Vulkan driver also refuses the launch, or aborts on a root snapshot
       mismatch. Slow; for debugging the caches only.
+   ``hktrace``
+      Vulkan driver only: log to stderr how each queue submission's compute
+      commands were packed (``HK_PACK`` lines), and on M5 which enabled
+      features let memory alias, the rule the device took and when the
+      memory-scoped flush was patched in (``M5_HOST_ALIAS`` lines).
 
 .. envvar:: AGX_MESA_DEBUG
 
