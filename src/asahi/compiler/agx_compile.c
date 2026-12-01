@@ -7519,11 +7519,10 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* A half source feeding a 32-bit square-root step is widened exactly
-       * first. Apple's half-input step (agx3_alu_sqrt_step_half) is grounded
-       * only with a cached source and result, so the packer refuses the other
-       * forms. G17P keeps that native step, and its existing output. */
+       * first on AGX3B. Apple's half-input step (agx3_alu_sqrt_step_half) is
+       * grounded only with a cached source and result, so the packer refuses
+       * the other forms. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ctx->key->dev.chip != AGX_CHIP_G17P &&
           I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
           I->dest[0].size == AGX_SIZE_32 &&
           I->src[0].size == AGX_SIZE_16 &&
@@ -16330,7 +16329,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, bool agx3_reg_float_consts,
-                         bool disable_sampled_cap,
+                         unsigned sampled_cap_level,
                          bool opt_select_shifted_half,
                          bool *did_select_shifted_half)
 {
@@ -16355,7 +16354,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
-   ctx->disable_sampled_cap = disable_sampled_cap;
+   ctx->sampled_cap_level = sampled_cap_level;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->agx3_reg_float_consts = agx3_reg_float_consts;
    if (ctx->is_preamble)
@@ -16718,17 +16717,19 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_validate(ctx, "agx_ra");
 
    if (ctx->ra_failed) {
-      /* If the optional sampled-compute occupancy cap tightened the file,
-       * drop it first and retry from the whole register file before giving
-       * up (including on RA_MEM exhaustion) or cutting the GPR budget. */
+      /* If an optional sampled-compute occupancy cap tightened the file,
+       * retry at the next looser cap, then from the whole register file,
+       * before giving up (including on RA_MEM exhaustion) or cutting the GPR
+       * budget. */
       if (ctx->sampled_cap_applied) {
-         assert(!disable_sampled_cap && !ra_budget_cut);
+         assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+         const unsigned next_level = ctx->sampled_cap_applied_level + 1;
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          *out = initial_out;
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0,
-            agx3_reg_float_consts, true, opt_select_shifted_half,
+            agx3_reg_float_consts, next_level, opt_select_shifted_half,
             did_select_shifted_half);
       }
 
@@ -16745,7 +16746,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16, agx3_reg_float_consts,
-            disable_sampled_cap, opt_select_shifted_half,
+            sampled_cap_level, opt_select_shifted_half,
             did_select_shifted_half);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
@@ -16757,15 +16758,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* The sampled-compute cap trades moderate static TPS spills for extra
     * resident threads. If it caused a spill storm (too large a spill frame,
     * too many scalar spills/fills, or loop-weighted spill traffic outpacing
-    * texture reads), drop the optional cap and retry from the whole file. */
+    * texture reads), retry at the next looser cap, then the whole file. */
    if (ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
-      assert(!disable_sampled_cap && !ra_budget_cut);
+      assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+      const unsigned next_level = ctx->sampled_cap_applied_level + 1;
       ralloc_free(ctx);
       binary->size = initial_binary_size;
       *out = initial_out;
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0,
-         agx3_reg_float_consts, true, opt_select_shifted_half,
+         agx3_reg_float_consts, next_level, opt_select_shifted_half,
          did_select_shifted_half);
    }
 
@@ -16857,13 +16859,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
       if (frame_B > limit_B) {
          if (ctx->sampled_cap_applied) {
-            assert(!disable_sampled_cap && !ra_budget_cut);
+            assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+            const unsigned next_level = ctx->sampled_cap_applied_level + 1;
             ralloc_free(ctx);
             binary->size = initial_binary_size;
             *out = initial_out;
             return agx_compile_function_nir(
                nir, impl, key, binary, out, offset_out, 0,
-               agx3_reg_float_consts, true, opt_select_shifted_half,
+               agx3_reg_float_consts, next_level, opt_select_shifted_half,
                did_select_shifted_half);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
@@ -21268,8 +21271,34 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        !key->secondary) {
       /* Generic NIR: a read-only phase between two workgroup barriers sees
        * no shared store, so this holds for every chip. */
-      if (nir->info.shared_size)
+      if (nir->info.shared_size) {
          NIR_PASS(_, nir, agx_nir_opt_shared_phase_cse);
+
+         /* Take aligned constant displacements out of AGX2 shared addresses
+          * while loop structure is still visible, so stencil taps such as
+          * (row + C) + col share one narrowed base that LICM can hoist. The
+          * displacement rides in the lload/lstore index immediate. */
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+             agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+            bool folded = false;
+            NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
+            if (folded) {
+               NIR_PASS(_, nir, nir_opt_cse);
+               NIR_PASS(_, nir, nir_opt_dce);
+               if (!key->is_helper) {
+                  const unsigned threads =
+                     nir->info.workgroup_size_variable
+                        ? 1024
+                        : nir->info.workgroup_size[0] *
+                             nir->info.workgroup_size[1] *
+                             nir->info.workgroup_size[2];
+                  if (threads)
+                     NIR_PASS(_, nir, agx_nir_opt_licm_agx2_integer,
+                              agx_max_registers_for_occupancy(threads));
+               }
+            }
+         }
+      }
 
       /* Every AGX3B part returns a 3- or 4-lane W8 load as one byte-packed
        * word (the W8 path of agx_emit_load()), which the fold extracts with

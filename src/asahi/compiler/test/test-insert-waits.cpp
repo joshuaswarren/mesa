@@ -161,12 +161,13 @@ TEST_F(InsertWaits, SmartWaitsAvoidsMidBurstOverflowOnG14X)
 
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13x)), 1u);
-   EXPECT_GE(count_waits_before_first_alu(agx_start_block(g14g)), 2u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14x)), 1u);
    EXPECT_TRUE(agx_shader_equal(g13g, g14x));
    EXPECT_TRUE(agx_shader_equal(g13x, g14x));
-   EXPECT_TRUE(agx_shader_equal(g14g, frag));
-   EXPECT_TRUE(agx_shader_equal(g14g, g13g_frag));
+   EXPECT_TRUE(agx_shader_equal(g14g, g14x));
+   EXPECT_GE(count_waits_before_first_alu(agx_start_block(frag)), 2u);
+   EXPECT_TRUE(agx_shader_equal(frag, g13g_frag));
 }
 
 TEST_F(InsertWaits, SmartWaitsLinearOnLongIndependentLoadBlock)

@@ -1845,8 +1845,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * fill page, as G17P does: a store or copy into an unbound page is read
     * back afterwards, and through the writable alias any unbound page returns
     * what another one received.  Same rule as G17P. */
-   if (dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-       dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X)
+   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
@@ -2267,6 +2266,23 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    }
    const dev_t render_dev = st.st_rdev;
 
+   /* The GPU's own primary node has no KMS, but it is the device node
+    * VK_EXT_physical_device_drm names; compositors (gamescope) need it to
+    * identify the device.
+    */
+   bool has_primary = false;
+   dev_t primary_dev = 0;
+   if (drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+      if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
+         result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                            "fstat() failed on %s: %m",
+                            drm_device->nodes[DRM_NODE_PRIMARY]);
+         goto fail_fd;
+      }
+      has_primary = true;
+      primary_dev = st.st_rdev;
+   }
+
    struct hk_physical_device *pdev =
       vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -2295,7 +2311,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
-   if (hk_g16s_as_enabled(&pdev->dev) || hk_g16g_as_enabled(&pdev->dev)) {
+   if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
    }
@@ -2388,6 +2404,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    properties.drmHasRender = true;
    properties.drmRenderMajor = major(render_dev);
    properties.drmRenderMinor = minor(render_dev);
+   properties.drmHasPrimary = has_primary;
+   properties.drmPrimaryMajor = major(primary_dev);
+   properties.drmPrimaryMinor = minor(primary_dev);
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,

@@ -1218,8 +1218,7 @@ check_g16g_hal200_compression(void)
    CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &shared));
 }
 
-/* The default storage mask (ASAHI_M5_STORAGE_COMPRESSION unset) selects
- * every class but R16. */
+/* The default storage mask selects every class but R16. */
 static void
 check_m5_storage_default(void)
 {

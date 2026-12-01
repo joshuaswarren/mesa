@@ -64,7 +64,7 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint32_t gpu_gen,
    f->dev.dev.params.gpu_generation = gpu_gen;
    f->dev.perftest = perftest;
    f->dev.cdm_barrier_default_mask =
-      agx2_cdm_barrier_default_word(chip, gpu_gen);
+      agx2_cdm_barrier_default_word(chip);
    u_rwlock_init(&f->dev.host_alias.patch_lock);
 
    f->pool.vk.base.device = &f->dev.vk;
@@ -161,9 +161,9 @@ emit_precomp_launch(struct fixture *f)
    return (uint32_t *)f->cs.current - 1;
 }
 
-/* Pure SSBO barrier between two AGX2 launches narrows the barrier word between
- * them in place to 0x160 while leaving the second launch's tail at 0x1ff, and
- * late submit-time sparse patching still upgrades both records to 0xfffff. */
+/* Pure SSBO barrier between two AGX2 launches emits 0x160 between them and
+ * defers the second launch's tail until stream close (0x1ff), while late
+ * submit-time sparse patching upgrades both records to 0xfffff. */
 static void
 test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
 {
@@ -171,12 +171,10 @@ test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
    fixture_init(&f, chip, gen, 0);
 
    struct agx_shader_info pure = make_compute_shader_info(false);
-   uint32_t *b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
    void *after_l1 = f.cs.current;
-
-   assert(*b1 == barrier_record(0x1ffu));
-   assert(f.cs.strong_flush_end == after_l1);
-   assert(sparse_site_recorded(&f.cmd, b1));
+   assert(f.cs.cdm_flush_pending);
+   assert(f.cs.stats.flushes == 0);
 
    VkMemoryBarrier2 mb;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
@@ -184,14 +182,20 @@ test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
    assert(f.cmd.state.cs.cdm_barrier_pending);
    assert(!f.cmd.state.cs.cdm_barrier_full_needed);
 
-   uint32_t *b2 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   uint32_t *b1 = (uint32_t *)after_l1;
    assert(*b1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+   assert(f.cs.stats.cmds == 2);
+   assert(f.cs.stats.flushes == 1);
+   assert(!f.cmd.state.cs.cdm_barrier_pending);
+   assert(f.cs.cdm_flush_pending);
+   assert(sparse_site_recorded(&f.cmd, b1));
+
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   uint32_t *b2 = (uint32_t *)f.cs.current - 1;
    assert(*b2 == barrier_record(0x1ffu));
    assert(f.cs.strong_flush_end == f.cs.current);
-   assert(f.cs.stats.cmds == 2);
    assert(f.cs.stats.flushes == 2);
-   assert(!f.cmd.state.cs.cdm_barrier_pending);
-   assert(sparse_site_recorded(&f.cmd, b1));
    assert(sparse_site_recorded(&f.cmd, b2));
    assert((uint8_t *)b2 > (uint8_t *)after_l1);
 
@@ -205,8 +209,8 @@ test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
    fixture_fini(&f);
 }
 
-/* Even if the second launch triggers a chunk switch, the preceding launch's
- * trailing barrier in the old chunk is still narrowed to 0x160. */
+/* Even if the second launch triggers a chunk switch, the pending pure SSBO
+ * barrier still emits 0x160 before launch 2 and 0x1ff on stream close. */
 static void
 test_pure_ssbo_narrows_before_chunk_switch(void)
 {
@@ -214,24 +218,28 @@ test_pure_ssbo_narrows_before_chunk_switch(void)
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
 
    struct agx_shader_info pure = make_compute_shader_info(false);
-   uint32_t *b1 = emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
+   emit_launch(&f, &pure);
+   void *after_l1 = f.cs.current;
+   assert(f.cs.cdm_flush_pending);
 
    VkMemoryBarrier2 mb;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
 
    force_next_chunk_switch = true;
-   uint32_t *b2 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
    assert(f.cs.stream_linked);
+   uint32_t *b1 = (uint32_t *)after_l1;
    assert(*b1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   uint32_t *b2 = (uint32_t *)f.cs.current - 1;
    assert(*b2 == barrier_record(0x1ffu));
 
    fixture_fini(&f);
 }
 
-/* Without a pure SSBO barrier, or with broad/image/merged barriers, the
- * barrier between launches stays at the conservative 0x1ff default word. */
+/* Broad/image/merged barriers and stream close keep the conservative 0x1ff
+ * default word; independent launches defer until stream close. */
 static void
 test_conservative_cases_keep_default_word(void)
 {
@@ -242,60 +250,67 @@ test_conservative_cases_keep_default_word(void)
    VkDependencyInfo dep_ssbo = make_ssbo_dep(&mb_ssbo);
    VkDependencyInfo dep_broad = make_broad_dep(&mb_broad);
 
-   /* 1. No barrier between two launches. */
+   /* 1. No barrier between two launches: zero mid-stream barriers, 0x1ff at close. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   uint32_t *b1 = emit_launch(&f, &pure);
    emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
+   emit_launch(&f, &pure);
+   assert(f.cs.stats.flushes == 0);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+   assert(f.cs.stats.flushes == 1);
    fixture_fini(&f);
 
    /* 2. Broad ALL_COMMANDS barrier between two launches. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   void *after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_broad));
    assert(f.cmd.state.cs.cdm_barrier_full_needed);
    emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
+   assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
    fixture_fini(&f);
 
    /* 3. Pure SSBO barrier merged with a broader barrier before launch 2. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_broad));
    emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
+   assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
    fixture_fini(&f);
 
    /* 4. Image producer -> pure SSBO barrier -> pure consumer. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &img);
+   emit_launch(&f, &img);
+   after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
    emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
+   assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
    fixture_fini(&f);
 
    /* 5. Pure producer -> pure SSBO barrier -> image consumer. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
    emit_launch(&f, &img);
-   assert(*b1 == barrier_record(0x1ffu));
+   assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
    fixture_fini(&f);
 
    /* 6. Pure producer -> pure SSBO barrier -> stream close (no launch 2). */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
-   assert(*b1 == barrier_record(0x1ffu));
+   assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
    assert(f.cs.stats.flushes == 1);
    assert(!f.cmd.state.cs.cdm_barrier_pending);
    assert(!f.cmd.state.cs.cdm_stream_has_images);
    fixture_fini(&f);
 }
 
-/* Full-word parts, sparse devices, and fullcdmbarrier never narrow. */
+/* G14G narrowing, sparse devices, and fullcdmbarrier overrides. */
 static void
 test_full_word_and_overrides(void)
 {
@@ -304,27 +319,31 @@ test_full_word_and_overrides(void)
    VkMemoryBarrier2 mb;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
 
-   /* G14G keeps full 0xfffff default word; never narrows to 0x160. */
+   /* G14G uses the reduced 0x1ff AGX2 default word and narrows pure SSBO
+    * barriers to 0x160 like G13G/G13X/G14X. */
    fixture_init(&f, AGX_CHIP_G14G, 14, 0);
-   uint32_t *b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   void *after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+   assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
    fixture_fini(&f);
 
    /* Sparse resource created before launch 2 inhibits narrowing. */
    fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-   b1 = emit_launch(&f, &pure);
+   emit_launch(&f, &pure);
+   after_l1 = f.cs.current;
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    p_atomic_set(&f.dev.sparse_used, 1);
-   uint32_t *b2 = emit_launch(&f, &pure);
-   assert(*b1 == barrier_record(0x1ffu));
-   assert(*b2 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+   emit_launch(&f, &pure);
+   assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(*((uint32_t *)f.cs.current - 1) == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
    fixture_fini(&f);
 
    /* fullcdmbarrier ends the stream at the barrier and emits 0xfffff. */
    fixture_init(&f, AGX_CHIP_G13X, 13, HK_PERF_FULLCDMBARRIER);
-   b1 = emit_launch(&f, &pure);
+   uint32_t *b1 = emit_launch(&f, &pure);
    assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    assert(!f.cmd.state.cs.cdm_barrier_pending);
    assert(*b1 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
@@ -492,6 +511,8 @@ main(void)
    test_stream_open_limits();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);
+   test_defer_flush_g13(AGX_CHIP_G14G);
+   test_defer_flush_g13(AGX_CHIP_G14X);
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
