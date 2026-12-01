@@ -2379,6 +2379,150 @@ check_uniform_alu_policy(void)
    return true;
 }
 
+static bool
+check_g16g_block_upload_compute(bool r32, bool vec4, bool exact_tile)
+{
+   nir_builder build = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "G16G block upload");
+   nir_builder *b = &build;
+   const enum pipe_format isa_format =
+      r32 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_R8_UINT;
+
+   if (vec4) {
+      b->shader->info.workgroup_size[0] = 8;
+      b->shader->info.workgroup_size[1] = 32;
+      b->shader->info.workgroup_size[2] = 1;
+   } else {
+      b->shader->info.workgroup_size[0] = 32;
+      b->shader->info.workgroup_size[1] = 8;
+      b->shader->info.workgroup_size[2] = 1;
+   }
+
+   nir_def *src = nir_load_preamble(b, 1, 64, .base = 0);
+   nir_def *row_stride = nir_load_preamble(b, 1, 32, .base = 4);
+   nir_def *dst_x0 = nir_load_preamble(b, 1, 32, .base = 6);
+   nir_def *dst_y0 = nir_load_preamble(b, 1, 32, .base = 8);
+   nir_def *width = nir_load_preamble(b, 1, 32, .base = 10);
+   nir_def *height = nir_load_preamble(b, 1, 32, .base = 12);
+
+   nir_def *wg = nir_trim_vector(b, nir_load_workgroup_id(b), 2);
+   nir_def *wg_x = nir_channel(b, wg, 0);
+   nir_def *wg_y = nir_channel(b, wg, 1);
+   nir_def *lid = nir_trim_vector(b, nir_load_local_invocation_id(b), 2);
+   nir_def *lid_x = nir_channel(b, lid, 0);
+   nir_def *lid_y = nir_channel(b, lid, 1);
+   nir_def *lid16_x = nir_u2u16(b, lid_x);
+   nir_def *lid16_y = nir_u2u16(b, lid_y);
+
+   nir_def *words[4];
+   nir_def *coords[4];
+   if (vec4) {
+      nir_def *x_vec4 = nir_iadd(b, nir_ishl_imm(b, wg_x, 3), lid_x);
+      nir_def *y = nir_iadd(b, nir_imul_imm(b, wg_y, 32), lid_y);
+      if (!exact_tile) {
+         x_vec4 = nir_umin(b, x_vec4, nir_iadd_imm(b, nir_ushr_imm(b, width, 2), -1));
+         y = nir_umin(b, y, nir_iadd_imm(b, height, -1));
+      }
+      nir_def *idx_vec4 = nir_iadd(b, nir_imul(b, y, row_stride), x_vec4);
+      nir_def *addr = nir_iadd(b, src, nir_ishl_imm(b, nir_u2u64(b, idx_vec4), 4));
+      nir_def *v = nir_load_global(b, 4, 32, addr, .align_mul = 16,
+                                   .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *lx0 = nir_u2u16(b, nir_ishl_imm(b, lid_x, 2));
+      for (unsigned i = 0; i < 4; ++i) {
+         words[i] = nir_channel(b, v, i);
+         coords[i] = nir_vec2(b, nir_ior_imm(b, lx0, i), lid16_y);
+      }
+   } else {
+      nir_def *x = nir_iadd(b, nir_ishl_imm(b, wg_x, 5), lid_x);
+      if (!exact_tile)
+         x = nir_umin(b, x, nir_iadd_imm(b, width, -1));
+      nir_def *base = nir_iadd(b, src, nir_u2u64(b, nir_ishl_imm(b, x, 2)));
+      for (unsigned r = 0; r < 4; ++r) {
+         nir_def *y = nir_iadd(b, nir_ishl_imm(b, wg_y, 5),
+                               nir_iadd_imm(b, lid_y, r * 8));
+         if (!exact_tile)
+            y = nir_umin(b, y, nir_iadd_imm(b, height, -1));
+         nir_def *row_B = nir_umul_2x32_64(b, y, row_stride);
+         words[r] = nir_load_global(b, 1, 32, nir_iadd(b, base, row_B),
+                                    .align_mul = 4,
+                                    .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         coords[r] = nir_vec2(b, lid16_x, nir_iadd_imm(b, lid16_y, r * 8));
+      }
+   }
+
+   for (unsigned i = 0; i < 4; ++i) {
+      if (!r32) {
+         nir_def *bytes[4];
+         for (unsigned c = 0; c < 4; ++c)
+            bytes[c] = nir_u2u16(b, nir_extract_u8_imm(b, words[i], c));
+         nir_store_local_pixel_agx(b, nir_vec(b, bytes, 4),
+                                   nir_imm_intN_t(b, 1, 16), coords[i],
+                                   .base = 0, .write_mask = 0xf,
+                                   .format = isa_format,
+                                   .explicit_coord = true);
+      } else {
+         nir_store_local_pixel_agx(b, words[i], nir_imm_intN_t(b, 1, 16),
+                                   coords[i], .base = 0, .write_mask = 0x1,
+                                   .format = isa_format,
+                                   .explicit_coord = true);
+      }
+   }
+
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
+   nir_push_if(b, nir_ieq_imm(b, nir_ior(b, lid16_x, lid16_y), 0));
+   {
+      nir_def *origin = nir_vec2(
+         b, nir_iadd(b, dst_x0, nir_ishl_imm(b, wg_x, 5)),
+         nir_iadd(b, dst_y0, nir_ishl_imm(b, wg_y, 5)));
+      nir_def *handle = nir_bindless_image_agx(b, nir_imm_int(b, 0),
+                                               .desc_set = 16);
+      nir_bindless_image_store_block_agx(
+         b, handle, nir_imm_int(b, 0), origin, .format = isa_format,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+         .explicit_coord = true);
+   }
+   nir_pop_if(b, NULL);
+   b->shader->info.cs.image_block_size_per_thread_agx = 4;
+
+   agx_preprocess_nir(b->shader);
+
+   struct agx_shader_key key = {0};
+   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 20;
+   key.no_preamble = true;
+   struct agx_shader_part part = {0};
+   const bool compiled = agx_compile_shader_nir(b->shader, &key, &part);
+   const bool valid =
+      compiled && part.binary != NULL && part.info.binary_size > 16 &&
+      part.info.imageblock_stride == 4 && part.info.agx3_staging_known &&
+      part.info.agx3_staging_halfs >= 16 &&
+      part.info.workgroup_size[0] == (vec4 ? 8 : 32) &&
+      part.info.workgroup_size[1] == (vec4 ? 32 : 8);
+   if (!valid) {
+      fprintf(stderr,
+              "G16G block upload compile failed (r32=%d vec4=%d exact=%d)\n",
+              r32, vec4, exact_tile);
+   }
+
+   free(part.binary);
+   ralloc_free(b->shader);
+   return valid;
+}
+
+static bool
+check_g16g_block_upload_variants(void)
+{
+   return check_g16g_block_upload_compute(false, true, true) &&
+          check_g16g_block_upload_compute(false, true, false) &&
+          check_g16g_block_upload_compute(false, false, true) &&
+          check_g16g_block_upload_compute(false, false, false) &&
+          check_g16g_block_upload_compute(true, true, true) &&
+          check_g16g_block_upload_compute(true, true, false) &&
+          check_g16g_block_upload_compute(true, false, true) &&
+          check_g16g_block_upload_compute(true, false, false);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2564,6 +2708,12 @@ main(int argc, char **argv)
       }
       return 0;
    }
+   if (argc == 2 && !strcmp(argv[1], "--g16g-block-upload-only")) {
+      const bool valid = check_g16g_block_upload_variants();
+      fprintf(stderr, "G16G block upload compute: %s\n",
+              valid ? "PASS" : "FAIL");
+      return valid ? 0 : 1;
+   }
    if (argc != 1) {
       fprintf(stderr, "usage: %s [--device-atomics-only]\n", argv[0]);
       return 1;
@@ -2694,6 +2844,9 @@ main(int argc, char **argv)
       }
       if (!check_constant_array_ordering(encodings[i], true) ||
           !check_constant_array_ordering(encodings[i], false))
+         return 1;
+      if (encodings[i] == AGX_ISA_ENCODING_AGX3B &&
+          !check_g16g_block_upload_variants())
          return 1;
 
       nir_builder b = nir_builder_init_simple_shader(

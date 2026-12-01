@@ -816,19 +816,15 @@ agx_chip_command_stream_generation(enum agx_chip chip)
 
 /* The default flag word of the AGX2 CDM barrier record Borealis emits at a
  * tracked compute dependency (hk_cdm_flush()). The reduced word 0x1ff
- * (unk_0..8, PBE/texture-cache maintenance included) is the set measured on
- * the two AGX2 X dies; every other chip keeps the full word. The gate is a
- * chip property rather than a measured property because the reduced set is a
- * die-level drain characteristic: the two chips it was proven on are the
- * only AGX2 parts the lab holds. The word alone does not decide when a
- * barrier is emitted, and a device that created a sparse resource upgrades
- * to the full word at emit or submit (hk_cdm_flush(),
- * hk_submit_patch_sparse_sites()). */
+ * (unk_0..8, PBE/texture-cache maintenance included) applies to every
+ * admitted AGX2 command-stream chip (G13/G14); non-AGX2 chips keep the full
+ * word. The word alone does not decide when a barrier is emitted, and a
+ * device that created a sparse resource upgrades to the full word at emit or
+ * submit (hk_cdm_flush(), hk_submit_patch_sparse_sites()). */
 static inline uint32_t
-agx2_cdm_barrier_default_word(enum agx_chip chip, uint32_t gpu_generation)
+agx2_cdm_barrier_default_word(enum agx_chip chip)
 {
-   if (chip == AGX_CHIP_G13G || chip == AGX_CHIP_G13X ||
-       (chip == AGX_CHIP_G14X && gpu_generation == 14))
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2)
       return 0x1ffu;
    return AGX_CDM_BARRIER_FULL_WORD;
 }
@@ -961,15 +957,14 @@ agx_chip_has_native_render_context(enum agx_chip chip)
 }
 
 /* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
- * intersect_ray/continue_ray encodings (whose witnessed chip lists in
- * agx3_pack.c name both), GEN1 acceleration-structure nodes and the HAL200
- * records. G17P is where the runtime was grounded and is qualified. Exposure
- * is Borealis's decision, and it requires the kernel's ray-query or bounded
- * AS-build features (hk_g17p_rt_enabled(), hk_g16g_as_enabled()). */
+ * intersect_ray/continue_ray encodings, GEN1 acceleration-structure nodes,
+ * and native AGX3 command-stream records. Exposure is strictly uAPI-gated on
+ * the kernel's ray-query or bounded AS-build features (hk_g17p_rt_enabled(),
+ * hk_gen1_as_only_enabled()). */
 static inline bool
 agx_chip_gen1_rt(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Whether the native indirect compute pair (grid helper plus the 24-byte
