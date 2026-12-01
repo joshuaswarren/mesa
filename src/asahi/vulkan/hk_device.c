@@ -1033,11 +1033,6 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
            dev->may_alias_memory, n ? reasons : " none");
 }
 
-/* A/B and fallback: the per-device rule, as before the scope followed the
- * live resources. */
-DEBUG_GET_ONCE_BOOL_OPTION(m5_host_alias_static, "ASAHI_M5_HOST_ALIAS_STATIC",
-                           false)
-
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -1095,8 +1090,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    /* A device whose dependencies always take memory scope has none to
     * decide per resource (agx_cdm_ordering_memory_scope()). */
    if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
-       !agx_cdm_ordering_memory_scope(&pdev->dev) &&
-       !debug_get_option_m5_host_alias_static()) {
+       !agx_cdm_ordering_memory_scope(&pdev->dev)) {
       /* The word hk_cdm_flush() records for a memory-scoped strong flush. */
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
