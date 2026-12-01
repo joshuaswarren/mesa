@@ -333,28 +333,29 @@ test_cdm_defer_flush(void)
    }
 }
 
-/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G14X row only. */
+/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G13X and G14X rows. */
 static void
 test_preamble_bases_low(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G14X;
+      const bool expected = c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PREAMBLE_BASES_LOW) == expected,
                  c);
    }
 }
 
-/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P and G16G
- * rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never
- * AGX2 or AGX3D). */
+/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P, G16G and
+ * G15G rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1
+ * (never AGX2 or AGX3D). */
 static void
 test_compute_coherent_store(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool has = agx_chip_has_cap(c, AGX_CAP_COMPUTE_COHERENT_STORE);
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G;
+      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G15G;
       CHECK_CHIP(has == expected, c);
       if (has) {
          const enum agx_isa_encoding enc = agx_chip_isa_encoding(c);
@@ -403,8 +404,8 @@ main(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected_smart_waits =
-         c == AGX_CHIP_G13G || c == AGX_CHIP_G14X;
-      const bool expected_hoist = c == AGX_CHIP_G14X;
+         c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
+      const bool expected_hoist = c == AGX_CHIP_G13X || c == AGX_CHIP_G14X;
       CHECK_CHIP(
          agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) ==
             expected_smart_waits,

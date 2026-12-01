@@ -3105,21 +3105,6 @@ DEBUG_GET_ONCE_OPTION(hk_pack_cdm_submit_opt, "HK_PACK_CDM_SUBMIT", NULL)
 DEBUG_GET_ONCE_OPTION(m5_pack_cdm_submit_opt, "ASAHI_M5_PACK_CDM_SUBMIT", NULL)
 
 static bool
-hk_pack_trace(void)
-{
-   /* Queue submissions on multiple queues may ask first, so keep the cached
-    * answer atomic. Racing first calls compute the same value. */
-   static int trace = -1;
-   int cached = p_atomic_read_relaxed(&trace);
-   if (unlikely(cached < 0)) {
-      cached = debug_get_bool_option("HK_PACK_CDM_TRACE", false) ||
-               debug_get_bool_option("ASAHI_M5_PACK_CDM_TRACE", false);
-      p_atomic_set(&trace, cached);
-   }
-   return cached;
-}
-
-static bool
 hk_pack_runs_enabled(const struct hk_device *dev)
 {
    if (dev->dev.is_virtio || (dev->dev.debug & AGX_DBG_NOMERGE) ||
@@ -5756,7 +5741,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
       .max_static_work = hk_pack_max_static_work(dev),
    };
-   const bool trace = hk_pack_trace();
+   const bool trace = dev->dev.debug & AGX_DBG_HKTRACE;
    const int64_t t0_ns = trace ? os_time_get_nano() : 0;
 
    struct hk_pack_member *members =

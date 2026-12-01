@@ -123,6 +123,17 @@ TYPE(hk_agx3_retained_state, 4);
 TYPE(hk_agx3_retained_job, 4);
 #endif
 
+/* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
+ * child slot: `blocks` quantized triangle blocks (QTB) and one record per
+ * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
+ * its records after them. The G15 unit hands the triangle program
+ * child slot + child for each candidate, so G15 leaves put the records
+ * first and the QTBs after them, in the same slots. */
+#define HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
+#define HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
+#define HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
+#define HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
+
 #define HK_AGX3_RETAINED_STATE_BYTES 32u
 #define HK_AGX3_RETAINED_JOB_BYTES 24u
 /* Levels of inner jobs an update encodes level by level. */
@@ -250,20 +261,114 @@ struct hk_agx3_refit_args {
 };
 
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
- * GEN1 uses hk_agx3_refit_args and the current retained-job protocol. */
+ * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
+ *
+ * An updatable M5 structure keeps two things from its build, after its
+ * image: the IR header and internal nodes (the topology), and then the
+ * build's plan: the plan state, the envelope job, the IR parent of every IR
+ * node and the node jobs. An update refits the IR from the topology and
+ * re-encodes the same jobs into the same slots, so it never plans.
+ *
+ * Phases (agx3_m5_legacy_refit.comp):
+ *  - SAVE_IR, at a build: copy the IR header and internal nodes into the
+ *    structure.
+ *  - PREPARE, at an update before its leaves: copy them back into scratch,
+ *    reset the bounds and the active leaf count, and clear the arrival
+ *    counters.
+ *  - SAVE_PLAN, at a build after planning: copy the plan into the
+ *    structure (the parents from the plan nodes).
+ *  - REFIT, at an update after its leaves: recompute the bounds of the IR
+ *    internal nodes bottom up, and restore the plan into encode scratch
+ *    with this update's IR and image addresses.
+ *  - COPY_PLAN, at an update into another structure: copy the plan.
+ */
+#define HK_M5_REFIT_SAVE_IR   0u
+#define HK_M5_REFIT_PREPARE   1u
+#define HK_M5_REFIT_SAVE_PLAN 2u
+#define HK_M5_REFIT_REFIT     3u
+#define HK_M5_REFIT_COPY_PLAN 4u
+
+/* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
+ * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
+ * node (~0 for the root and for leaves in no node), then node_bound
+ * hk_agx3_leaf_jobs (their IR and image addresses are stale). */
+#define HK_M5_PLAN_STATE    0u
+#define HK_M5_PLAN_ENVELOPE 32u
+#define HK_M5_PLAN_PARENTS  80u
+#define HK_M5_PLAN_JOBS(node_bound)                                            \
+   ((HK_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
+#define HK_M5_PLAN_BYTES(node_bound)                                           \
+   (HK_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+
 struct hk_m5_refit_args {
+   /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
    VOID_REF retained;
    VOID_REF metadata;
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
+   /* PREPARE and REFIT: an arrival counter per IR node, 16 bytes apart. */
    VOID_REF parents;
    uint32_t root_offset;
    uint32_t leaf_bound;
    uint32_t node_bound;
    uint32_t phase;
+   /* SAVE_PLAN: the plan nodes. */
    VOID_REF plan_nodes;
+   /* SAVE_PLAN: the plan to save; REFIT: where to restore it. */
    VOID_REF plan_jobs;
    VOID_REF plan_state;
+   VOID_REF plan_envelope;
+   /* The retained plan: SAVE_PLAN's destination, REFIT's and COPY_PLAN's
+    * source. */
+   VOID_REF plan;
+   /* COPY_PLAN: the destination structure's retained plan. */
+   VOID_REF plan_copy;
+   /* REFIT: the native image and its structure's ID. */
+   VOID_REF output_bvh;
+   uint32_t resource_id;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_refit_args, 8);
+#endif
+
+/* The updates of one build call run each refit phase in one dispatch
+ * (agx3_m5_legacy_refit.comp built with HK_M5_REFIT_BATCHED): workgroup g
+ * of the dispatch belongs to update u, groups[u] <= g < groups[u + 1], and
+ * runs that update's phase as workgroup g - groups[u] of its own dispatch.
+ * PREFIX, after REFIT, sums the restored jobs of all updates into bases[]
+ * (count + 1 entries) and the node encoding dispatch. */
+#define HK_M5_REFIT_PREFIX 5u
+
+struct hk_m5_refit_batch_args {
+   REF(hk_m5_refit_args) tasks;
+   REF(uint32_t) groups;
+   REF(uint32_t) bases;
+   REF(uint32_t) dispatch;
+   uint32_t count;
+   uint32_t phase;
+};
+
+/* One node encoding dispatch for the updates of a build call
+ * (agx3_m5_legacy_leaf.comp built with HK_M5_LEAF_BATCHED): workgroup w
+ * encodes the HK_AGX3_NODE_JOBS_PER_GROUP jobs from j = w *
+ * HK_AGX3_NODE_JOBS_PER_GROUP, each job j - bases[u] of the update u with
+ * bases[u] <= j < bases[u + 1]. */
+struct hk_m5_leaf_task {
+   VOID_REF jobs;
+   REF(uint32_t) status;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_leaf_task, 8);
+#endif
+
+struct hk_m5_leaf_batch_args {
+   REF(hk_m5_leaf_task) tasks;
+   REF(uint32_t) bases;
+   uint32_t count;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */

@@ -142,26 +142,10 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
     * is the unrolled size when the input has no restarts.
     */
    uint max_prims = u_decomposed_prims_for_vertices(mode, in_draw[0]);
-   uint max_verts = max_prims * mesa_vertices_per_prim(mode);
-   uint alloc_size = max_verts * out_index_size_B;
-
-   /* Allocate the unrolled index buffer.  The general allocator reports
-    * overflow through the AGX2 printf/abort ABI, and a precompiled kernel
-    * that must also run on G17P cannot bake a process-local printf address
-    * into cached machine code -- agx_compile_shader_nir() refuses any AGX3
-    * shader still carrying load_printf_buffer_address.  Allocate inline and
-    * make overflow memory-safe instead, exactly as the robust index shadow
-    * in libagx/draws.cl already does: an exhausted heap returns NULL and the
-    * caller emits an empty draw rather than unrolling to an invalid address.
-    *
-    * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
-    * currently wired up in any driver.
-    */
-   uint old_heap_bottom_B = atomic_fetch_add(
-      (volatile global atomic_uint *)(&heap->bottom), align(alloc_size, 16));
-
-   if (!poly_heap_allocation_fits(old_heap_bottom_B, align(alloc_size, 16),
-                                  heap->size))
+   uint64_t max_verts = (uint64_t)max_prims * mesa_vertices_per_prim(mode);
+   uint old_heap_bottom_B;
+   if (!poly_heap_try_alloc_offs(heap, max_verts * out_index_size_B,
+                                 &old_heap_bottom_B))
       return NULL;
 
    /* Setup most of the descriptor. Count will be determined after unroll. */

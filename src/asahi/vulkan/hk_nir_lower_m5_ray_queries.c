@@ -9,7 +9,7 @@
  * it works in every shader stage.
  *
  * Image layout read here (offsets relative to the 1 KiB-aligned image start,
- * which is the acceleration structure's device address):
+ * which is the acceleration structure's device address rounded up to 1 KiB):
  *
  *  - slot 0 (bytes 0..63): the root node; slots 1 and 2: the header, with
  *    the readiness word at 0xa0 (zero for an empty structure).
@@ -992,7 +992,9 @@ static void
 lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
                     struct m5_rq_vars *vars)
 {
-   nir_def *as = instr->src[1].ssa;
+   /* A descriptor holds the image address already; an address converted
+    * from an integer is the structure's device address. */
+   nir_def *as = nir_iand_imm(b, nir_iadd_imm(b, instr->src[1].ssa, 1023), ~UINT64_C(1023));
    rq_store(b, index, vars->root, as);
    rq_store(b, index, vars->flags, instr->src[2].ssa);
    rq_store(b, index, vars->cull_mask, nir_iand_imm(b, instr->src[3].ssa, 0xff));

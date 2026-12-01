@@ -1752,6 +1752,12 @@ hk_sync_host_flush(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       hk_sync_src_dep(cmd, kinds, cs, dep);
 
+      /* Compute-stage work only enters the CDM subqueue. A speculative
+       * COMPUTE prior on VDM resolves to no work, but treating it as real
+       * here prevents an otherwise ordered stream from taking the flush. */
+      if (kinds == HK_SYNC_COMPUTE && !dep[HK_SYNC_VDM].cut)
+         dep[HK_SYNC_VDM].prior = 0;
+
       bool after = !cdm_raise_delays_work(cmd, cs, &dep[HK_SYNC_VDM], false);
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (dep[sq].cut && dep[sq].cut->sync.seq > cs->sync.seq)

@@ -254,8 +254,7 @@ libagx_task_setup(global struct libagx_task_record *rec,
    if (enabled && heap) {
       uint64_t size = (uint64_t)n * rec->stride_B;
       uint offs = 0;
-      enabled = size <= heap->size &&
-                poly_heap_try_alloc_offs(heap, (uint)size, &offs);
+      enabled = poly_heap_try_alloc_offs(heap, size, &offs);
       if (enabled)
          rec->entries = (uint64_t)heap->base + offs;
    }
@@ -338,7 +337,7 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
 
    if (tid == 0) {
       uint offs = 0;
-      uint ok = count > 0 && poly_heap_try_alloc_offs(heap, count * 4, &offs);
+      uint ok = count > 0 && poly_heap_try_alloc_offs(heap, (uint64_t)count * 4, &offs);
 
       offs_sh = offs;
       ok_sh = ok;

@@ -83,6 +83,7 @@ hk_files = files(
   'hk_nir_vertex_preamble.c',
   'hk_nir_vertex_preamble.h',
   'hk_nir_root_size.c',
+  'hk_nir_opt_ordered_tile_reduction.c',
   'hk_nir_tile_2d_stencil.c',
   'hk_nir_tile_byte_stencil.c',
   'hk_nir_opt_compute_kernels.c',
@@ -170,6 +171,14 @@ hk_entrypoints = custom_target(
 )
 
 if with_tests
+  # Unit tests of the synchronization regression runner (no Vulkan).
+  test(
+    'borealis-sync-runner',
+    prog_python,
+    args : [files('tests/sync/test_runner.py')],
+    suite : ['asahi'],
+  )
+
   test('hk_execution_allowance',
     executable('hk_execution_allowance_test',
       files('tests/test-hk-execution-allowance.c'),
@@ -283,6 +292,12 @@ if with_tests
 
   test('hk_image_store_forward', executable('hk_image_store_forward_test',
     files('tests/test-hk-image-store-forward.c', 'hk_nir_forward_image_stores.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_ordered_tile_reduction', executable('hk_ordered_tile_reduction_test',
+    files('tests/test-hk-ordered-tile-reduction.c',
+      'hk_nir_opt_ordered_tile_reduction.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
@@ -1475,6 +1490,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  agx3_vulkan_fast_direct_draw_ext = executable(
+    'agx3-vulkan-fast-direct-draw-ext',
+    files('tests/agx3_vulkan_fast_direct_draw_ext.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   g17p_vulkan_gpl_fast_link = executable(
     'g17p-vulkan-gpl-fast-link',
     files('tests/g17p_vulkan_gpl_fast_link.c'),
@@ -1558,11 +1582,29 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_heap_overflow = executable(
+    'hk-vulkan-heap-overflow',
+    files('tests/hk_vulkan_heap_overflow.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   g17p_vulkan_cross_queue = executable(
     'g17p-vulkan-cross-queue',
     files('tests/g17p_vulkan_cross_queue.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  borealis_sync = executable(
+    'borealis-sync',
+    files('tests/borealis_sync.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_thread],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -1671,15 +1713,6 @@ if with_tests
   executable(
     'vulkan-dynamic-offset-draws',
     files('tests/vulkan_dynamic_offset_draws.c'),
-    include_directories : [inc_include],
-    dependencies : [cc.find_library('vulkan')],
-    c_args : [c_msvc_compat_args],
-    gnu_symbol_visibility : 'hidden',
-  )
-
-  executable(
-    'vulkan-compute-store-visibility',
-    files('tests/vulkan_compute_store_visibility.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

@@ -7,11 +7,11 @@
  * buffer out of submit packing (timestamps, renders, events, indirect
  * dispatches). The GPU result is compared word for word, guards included,
  * with a CPU model of the same operations. Run it once with
- * HK_PACK_CDM_SUBMIT=0 and once with =1 (HK_PACK_CDM_TRACE=1 prints what was
- * packed) to cover both paths. Plain dispatches run a program without loops,
+ * HK_PACK_CDM_SUBMIT=0 and once with =1 (ASAHI_MESA_DEBUG=hktrace prints what
+ * was packed) to cover both paths. Plain dispatches run a program without loops,
  * heavy ones a looping program, which a packet holds at most one of.
  *
- * The driver's packing trace (HK_PACK_CDM_TRACE, turned on here) passes
+ * The driver's packing trace (ASAHI_MESA_DEBUG=hktrace, added here) passes
  * through to stderr as it is written, and each case reports how many command
  * buffers it says were packed. With HK_PACK_CDM_SUBMIT=1 a case that must
  * pack fails if nothing was packed, and with HK_PACK_CDM_SUBMIT=0 any case
@@ -921,7 +921,12 @@ trace_end(void)
 static void
 trace_begin(void)
 {
-   setenv("HK_PACK_CDM_TRACE", "1", 1);
+   /* Keep any flags the caller set. */
+   const char *flags = getenv("ASAHI_MESA_DEBUG");
+   char with_trace[256];
+   snprintf(with_trace, sizeof(with_trace), "%s%shktrace", flags ? flags : "",
+            flags && *flags ? "," : "");
+   setenv("ASAHI_MESA_DEBUG", with_trace, 1);
    int fds[2];
    if (pipe(fds) < 0)
       return;

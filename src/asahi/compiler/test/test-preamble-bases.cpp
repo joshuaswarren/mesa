@@ -148,11 +148,11 @@ TEST(PreambleBasesLow, SkipsNonComputeStagesAtEntryPoint)
    b.shader->info.stage = MESA_SHADER_VERTEX;
    EXPECT_FALSE(agx_should_place_preamble_bases_low(b.shader, &key, true, offset));
 
-   /* Gate accepts compute on G14X AGX2 only, rejecting other chips/encodings. */
+   /* Gate accepts compute on G13X and G14X AGX2, rejecting other chips/encodings. */
    b.shader->info.stage = MESA_SHADER_COMPUTE;
    EXPECT_TRUE(agx_should_place_preamble_bases_low(b.shader, &key, true, offset));
    key.dev.chip = AGX_CHIP_G13X;
-   EXPECT_FALSE(agx_should_place_preamble_bases_low(b.shader, &key, true, offset));
+   EXPECT_TRUE(agx_should_place_preamble_bases_low(b.shader, &key, true, offset));
    key.dev.chip = AGX_CHIP_G14G;
    EXPECT_FALSE(agx_should_place_preamble_bases_low(b.shader, &key, true, offset));
    key.dev.chip = AGX_CHIP_G14X;

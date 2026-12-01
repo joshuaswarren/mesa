@@ -29,6 +29,7 @@
 #include "agx3_fltnorm_core.h"
 #include "agx3_funop_core.h"
 #include "agx3_g17g_array_eot.h"
+#include "agx3_graphics_program.h"
 #include "agx3_g17p_array_eot.h"
 #include "agx3_g17p_quad_eot.h"
 #include "agx3_iadd_core.h"
@@ -2731,11 +2732,12 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
                               uint16_t bank_floor, uint16_t *outstanding,
                               uint8_t *write_slot,
                               uint16_t heap_uniform_base,
-                              bool state0_pair)
+                              bool state0_pair, unsigned staging_limit)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = m5 ? 8 : 6;
-   const unsigned bank_limit = m5 ? 256 : AGX3_STAGED_WRITE_LIMIT;
+   const unsigned bank_limit =
+      m5 ? MIN2(staging_limit, AGX3_STAGING_HALFS) : AGX3_STAGED_WRITE_LIMIT;
    const bool normalized = I->format == AGX_FORMAT_U8NORM ||
                            I->format == AGX_FORMAT_RGB10A2;
    const bool immediate_state = agx3_tex_imm(I->src[3], 0) &&
@@ -14139,11 +14141,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
    const bool batch_device_loads =
-      enc == AGX_ISA_ENCODING_AGX3C && !ctx->is_preamble &&
-      ctx->nir && !ctx->nir->info.internal &&
-      (ctx->stage == MESA_SHADER_COMPUTE ||
-       ctx->stage == MESA_SHADER_FRAGMENT ||
-       (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX));
+      !ctx->is_preamble && ctx->nir && !ctx->nir->info.internal &&
+      ((enc == AGX_ISA_ENCODING_AGX3C &&
+        (ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_FRAGMENT ||
+         (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
+       (enc == AGX_ISA_ENCODING_AGX3B &&
+        (ctx->stage == MESA_SHADER_FRAGMENT ||
+         (ctx->stage == MESA_SHADER_VERTEX && !g17p_position_protocol))));
    agx_foreach_block(ctx, slot_block) {
       agx_foreach_instr_in_block(slot_block, I) {
          if (I->op == AGX_OPCODE_STOP)
@@ -14169,10 +14174,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          }
          e->is_async = agx3_is_async(I) || I->agx3_tex_coord_start;
-         /* Native G17G loads16/loads32 issue several independent device loads
-          * on each queue before the first consumer wait (W32/F16/W16/W8 all
-          * share the non-coherent LDDEV engine). Keep coherent operations and
-          * other asynchronous engines separate. */
+         /* Native AGX3C (G17G loads16/loads32) and AGX3B (G17P, see
+          * agx3_retire_extra_waits() above: "reuses a slot for loads consumed
+          * together") issue several independent non-coherent device loads on
+          * each scoreboard slot before the first consumer wait (W32/F16/W16/W8
+          * all share the non-coherent LDDEV engine). Keep coherent operations
+          * and other asynchronous engines separate. */
          if (batch_device_loads &&
              I->op == AGX_OPCODE_DEVICE_LOAD &&
              (I->format == AGX_FORMAT_I32 ||
@@ -14511,6 +14518,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          sl[i + 1].preferred_slot = 2;
          sl[i + 2].preferred_slot = 3;
          sl[i + 3].preferred_slot = 1;
+         for (unsigned j = 0; j < 4; ++j)
+            sl[i + j].join_class = sl[i + j].join_limit = 0;
       }
    }
 
@@ -14540,6 +14549,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (device_pair || texture_then_device) {
                sl[i].preferred_slot = 2;
                sl[i + 1].preferred_slot = 1;
+               sl[i].join_class = sl[i].join_limit = 0;
+               sl[i + 1].join_class = sl[i + 1].join_limit = 0;
             }
          }
       }
@@ -14857,6 +14868,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       : (ctx->stage == MESA_SHADER_FRAGMENT &&
          (has_coverage_write || has_zs_emit)) ? 8
                                               : 0;
+   /* An M5 mesh or object program describes at most
+    * AGX3_G17G_MESH_COMPILER_D_MAX / 2 staging halves. Image writes there
+    * reuse the floor bank (waiting for its write) instead of opening one
+    * above that: a ninth bank in flight made the program unlaunchable. */
+   const unsigned m5_mesh_staging_limit =
+      (ctx->stage == MESA_SHADER_MESH || ctx->stage == MESA_SHADER_TASK)
+         ? AGX3_G17G_MESH_COMPILER_D_MAX / 2
+         : AGX3_STAGING_HALFS;
    const uint16_t image_write_bank_floor =
       agx_is_g18g(&ctx->key->dev)
          ? MAX2(fixed_staging_floor, ALIGN_POT(zs_staging_halfs, 8))
@@ -15188,6 +15207,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                .preserve_a = !I->src[0].discard,
                .preserve_b = !I->src[1].discard,
                .saturate = (I->matrix_type & AGX3_MATRIX_SATURATE) != 0,
+               .transpose_b = (I->matrix_type & AGX3_MATRIX_TRANSPOSE_B) != 0,
             };
             uint8_t bytes[10], length;
             if (!agx3_matrix_encode_gemm16(enc, &d, bytes, &length) ||
@@ -16227,7 +16247,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                                image_write_bank_floor,
                                                &outstanding, &write_slot,
                                                ctx->key->g17p_texture_uniform_base,
-                                               ctx->key->g17p_storage_image_pair))
+                                               ctx->key->g17p_storage_image_pair,
+                                               m5_mesh_staging_limit))
                AGX3_REFUSE(I);
             image_write_slots &= outstanding;
             image_write_slots |= 1u << (write_slot - 1);

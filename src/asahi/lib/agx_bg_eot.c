@@ -463,7 +463,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_g17_m5(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
+      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
           (key->packed_clear_mask & BITFIELD_BIT(rt)) &&
           agx_m5_packed_clear_rt_ok(&key->tib, rt)) {
          enum pipe_format fmt = key->tib.logical_format[rt];
@@ -487,7 +487,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_g17_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
           (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
           !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
           (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
@@ -505,14 +505,18 @@ agx_compile_background_shader(const struct agx_device *dev,
 
       enum pipe_format phys = agx_tilebuffer_physical_format(&key->tib, rt);
       /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
-       * overflow the AGX3c tile-store payload bank. */
+       * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
+       * fltnorm has no f16 register source operand, so restrict W16 reloads to
+       * F16 tile formats (which store directly without fltnorm) and keep 8-bit
+       * normalized W16 reloads M5 (AGX3c)-only. */
       const bool load_f16 =
-         agx_chip_g17_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
-         !msaa && !key->tib.spilled[rt] &&
+         agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+         !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
-          phys == (enum pipe_format)AIL_ISA_FORMAT_U8NORM ||
-          phys == (enum pipe_format)AIL_ISA_FORMAT_S8NORM ||
-          phys == (enum pipe_format)AIL_ISA_FORMAT_SRGBA8);
+          (agx_chip_g17_m5(dev->chip) &&
+           (phys == (enum pipe_format)AIL_ISA_FORMAT_U8NORM ||
+            phys == (enum pipe_format)AIL_ISA_FORMAT_S8NORM ||
+            phys == (enum pipe_format)AIL_ISA_FORMAT_SRGBA8)));
       const nir_alu_type op_type =
          load_f16 ? nir_type_float16 : nir_type_uint32;
 
