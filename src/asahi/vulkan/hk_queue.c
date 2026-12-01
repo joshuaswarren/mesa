@@ -2369,7 +2369,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       (hk_sync_submit_needs_completed(
           queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
           submit->command_buffer_count) ||
-       hk_sync_submit_has_unretired_priors(queue));
+       hk_sync_submit_needs_prior_prune(
+          queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
+          submit->command_buffer_count, wait_floor, host_flush));
    if (need_query &&
        !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
