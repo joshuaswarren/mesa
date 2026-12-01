@@ -16171,7 +16171,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (likely(hk_root_only_flush_supported(dev->dev.chip, cs) &&
               ordinary_draw_path && !dev->frame_anatomy &&
-              !vk_dynamic_graphics_state_any_dirty(dyn) && !gfx->dirty &&
+              !vk_dynamic_graphics_state_any_dirty(dyn) &&
+              !(gfx->dirty & ~HK_DIRTY_VB) &&
               !gfx->shaders_dirty && !gfx->linked_dirty &&
               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
               !gfx->shaders[MESA_SHADER_GEOMETRY] &&
@@ -16190,13 +16191,44 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
       struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
       struct hk_shader *fs_src = hk_linked_shader_source(fs, linked_fs);
+      struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
 
-      if (!hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
+      /* A vertex program that reads the draw parameters (base vertex or
+       * instance) or the draw index takes them through its uniform loader,
+       * so it is relaunched for every draw. The root and the fragment
+       * program stay as they are when nothing they read changed. Indirect
+       * draws read the parameters from the indirect buffer and keep the
+       * general path. */
+      const bool vs_draw_params =
+         linked_vs->b.uses_base_param || hw_vs->b.info.uses_draw_id;
+      const bool launch_here =
+         (!vs_draw_params || (!agx_is_indirect(draw.b) && sw_vs == hw_vs)) &&
+         !fs_src->info.agx3_gen1_fragment_rq;
+
+      /* Vertex buffers bound at new addresses change only the attribute
+       * bases and clamps in the root (or the strides, which dirty the whole
+       * root), unless an attribute becomes unaligned and the prolog has to
+       * be relinked, which only the general path does. */
+      const bool vb_dirty = (gfx->dirty & HK_DIRTY_VB) != 0;
+      const bool vb_admit =
+         !vb_dirty ||
+         (launch_here && sw_vs == hw_vs &&
+          !(dev->vk.enabled_features.legacyVertexAttributes &&
+            sw_vs->info.vs.use_prolog &&
+            hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                                  sw_vs->info.vs.attribs_read) !=
+               hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog)));
+
+      if (vb_admit && !hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
           hk_stat_enabled(hk_pipeline_stat_addr(
              cmd,
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)) ==
              gfx->fast_link_fs.key.prolog.statistics) {
          struct hk_descriptor_state *desc = &gfx->descriptors;
+         if (vb_dirty) {
+            hk_flush_vertex_attribs_root(cmd, sw_vs);
+            gfx->dirty &= ~HK_DIRTY_VB;
+         }
          const bool vs_preamble_bypass_ok =
             !hw_vs->b.info.has_preamble ||
             (hw_vs->b.info.agx3_root_uniform_usage_valid &&
@@ -16215,22 +16247,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   hw_vs->root_descriptor_size, true, fs->root_descriptor_size,
                   sizeof(struct hk_root_descriptor_table)));
 
-         /* A vertex program that reads the draw parameters (base vertex or
-          * instance) or the draw index takes them through its uniform
-          * loader, so it is relaunched for every draw. The root and the
-          * fragment program stay as they are when nothing they read changed.
-          * Indirect draws read the parameters from the indirect buffer and
-          * keep the general path. */
-         const bool vs_draw_params =
-            linked_vs->b.uses_base_param || hw_vs->b.info.uses_draw_id;
-         struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
          if (hk_root_launch_current(desc, bypass_launch_fits) &&
              !vs_draw_params)
             return;
 
-         if ((!vs_draw_params ||
-              (!agx_is_indirect(draw.b) && sw_vs == hw_vs)) &&
-             !fs_src->info.agx3_gen1_fragment_rq) {
+         if (launch_here) {
             /* hk_flush_gfx_state() reserves HK_GFX_DRAW_RESERVATION (0x2000)
              * bytes via hk_ensure_cs_has_space() before calling us, matching
              * hk_flush_dynamic_state_slow(). */
