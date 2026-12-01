@@ -453,13 +453,16 @@ struct hk_device {
    /* Heaps used for GPU-side memory allocation for geometry/tessellation and
     * software index robustness. Each ring slot is a full 128 MiB buffer, so
     * per-pass capacity is never reduced while distinct slots execute without
-    * global serialization. Slots are leased to command buffers
-    * (hk_cmd_lease_heap_slot()); slots other than 0 exist only while leased
-    * or recently so. heap_lock guards the fields below.
+    * global serialization. On a single backing graphics queue, slots are
+    * leased to command buffers and idle slots other than 0 can be trimmed.
+    * Multiple backing graphics queues retain the round-robin ring.
     */
+   bool heap_slot_reuse_enabled;
+   /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
+   uint32_t heap_next_slot;
    /* Live command buffers holding each slot. */
-   uint16_t heap_leases[HK_HEAP_SLOTS];
+   uint32_t heap_leases[HK_HEAP_SLOTS];
    /* When each slot's last lease ended. */
    int64_t heap_idle_ns[HK_HEAP_SLOTS];
    /* Allocated slots other than 0 that no command buffer holds; read without
@@ -691,6 +694,9 @@ void hk_device_finish_meta(struct hk_device *dev);
 VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
 
 struct hk_cmd_buffer;
+/* Whether all application graphics queues share a single backing queue. */
+bool hk_device_has_single_heap_queue(struct hk_device *dev);
+bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
 void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);

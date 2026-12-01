@@ -121,7 +121,6 @@
 
 static void hk_flush_shaders(struct hk_cmd_buffer *cmd);
 static uint64_t hk_heap(struct hk_cmd_buffer *cmd);
-static bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 static enum mesa_prim hk_gs_in_prim(struct hk_cmd_buffer *cmd);
 
 static uint64_t hk_upload_geometry_params(struct hk_cmd_buffer *cmd,
@@ -7773,8 +7772,7 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
  * on G17P: the kernel has to find and zero the pages.  Every consumer of the
  * heap is reached from a draw, so pre-warming slot 0 on pipeline creation
  * avoids stalling in the middle of the first draw that needs it. Additional
- * ring slots are allocated when a pass finds every allocated slot leased
- * (hk_cmd_lease_heap_slot()).
+ * ring slots are allocated lazily when selected.
  */
 VkResult
 hk_device_ensure_geometry_heap(struct hk_device *dev)
@@ -7790,6 +7788,54 @@ hk_device_ensure_geometry_heap(struct hk_device *dev)
    return result;
 }
 
+bool
+hk_device_has_single_heap_queue(struct hk_device *dev)
+{
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   const struct vk_queue *heap_backing = NULL;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      if (iter->queue_family_index >= pdev->queue_family_count)
+         continue;
+
+      const struct hk_queue_family *family =
+         &pdev->queue_families[iter->queue_family_index];
+      if (!(family->queue_flags & VK_QUEUE_GRAPHICS_BIT) ||
+          iter->index_in_family >= family->queue_count)
+         continue;
+
+      const struct vk_queue *backing =
+         vk_queue_is_emulated(iter) ? iter->real_queue : iter;
+      if (!backing || (heap_backing && heap_backing != backing))
+         return false;
+      heap_backing = backing;
+   }
+
+   return heap_backing != NULL;
+}
+
+static VkResult
+hk_cmd_next_heap_slot(struct hk_device *dev, uint8_t *slot_out)
+{
+   simple_mtx_lock(&dev->heap_lock);
+   uint8_t slot = dev->heap_next_slot;
+   dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
+
+   VkResult result = VK_SUCCESS;
+   if (!dev->heap_slots[slot])
+      result = hk_device_alloc_geometry_heap_slot_locked(dev, slot);
+   simple_mtx_unlock(&dev->heap_lock);
+
+   /* Preserve the round-robin ring's slot-0 fallback on allocation failure. */
+   if (result != VK_SUCCESS && slot != 0) {
+      slot = 0;
+      result = hk_device_ensure_geometry_heap(dev);
+   }
+
+   *slot_out = slot;
+   return result;
+}
+
 /* Slots other than 0 idle this long are released. The BO cache keeps a
  * released BO about a second more (agx_bo.c), so a slot needed again soon is
  * a cache hit rather than a new 128 MiB allocation. */
@@ -7798,9 +7844,11 @@ hk_device_ensure_geometry_heap(struct hk_device *dev)
 /* heap_idle_extra counts exactly the allocated, unleased slots other than 0,
  * and each of those has the time its last lease ended. */
 static void
-hk_device_check_heap_slots_locked(const struct hk_device *dev)
+hk_device_check_heap_slots_locked(struct hk_device *dev)
 {
 #ifndef NDEBUG
+   simple_mtx_assert_locked(&dev->heap_lock);
+   assert(dev->heap_slot_reuse_enabled);
    uint32_t idle = 0;
    for (unsigned s = 1; s < HK_HEAP_SLOTS; ++s) {
       if (dev->heap_slots[s] && !dev->heap_leases[s]) {
@@ -7808,7 +7856,7 @@ hk_device_check_heap_slots_locked(const struct hk_device *dev)
          idle++;
       }
    }
-   assert(idle == dev->heap_idle_extra);
+   assert(idle == p_atomic_read(&dev->heap_idle_extra));
 #endif
 }
 
@@ -7829,25 +7877,19 @@ hk_device_trim_heap_slots_locked(struct hk_device *dev, int64_t now_ns)
          __atomic_store_n(&dev->heap_slots[s], NULL, __ATOMIC_RELEASE);
          agx_bo_unreference(&dev->dev, bo);
          dev->heap_idle_ns[s] = 0;
-         dev->heap_idle_extra--;
+         p_atomic_dec(&dev->heap_idle_extra);
       }
    }
    hk_device_check_heap_slots_locked(dev);
 }
 
 /*
- * A ring slot is leased to a command buffer from the first pass that uses it
- * until the command buffer is reset or freed, when none of its submissions
- * can be pending, and its recorded commands, which hold the slot's address,
- * can no longer run. A pass takes an allocated slot no live command buffer
- * holds, else a new slot, so passes that may be in flight together still get
- * distinct slots, on any queue, while the ring only grows to the number of
- * such passes alive at once. With every slot leased (or no memory for a new
- * one) the pass shares the least leased slot, ordered against its earlier
- * users on the same queue by hk_sync_heap_slot_used(). Users on other queues
- * are not ordered: a submit-time wait on them could deadlock against a
- * wait-before-signal submission, so sharing is safe only while the holders
- * submit to one queue, as with the round-robin ring before.
+ * On a single backing graphics queue, a command buffer leases each slot it
+ * uses until reset or free, when its recorded commands can no longer run.
+ * Prefer an idle allocated slot, then a new slot. If all slots are leased
+ * or an allocation fails, pick an allocated slot in ring order starting
+ * past the previous claim. hk_sync_heap_slot_used() orders reuse within
+ * the backing queue.
  */
 static VkResult
 hk_cmd_lease_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
@@ -7869,18 +7911,22 @@ hk_cmd_lease_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
          break;
       }
    }
-   for (unsigned s = 0; s < HK_HEAP_SLOTS && slot < 0; ++s) {
-      if (dev->heap_slots[s] &&
-          (slot < 0 || dev->heap_leases[s] < dev->heap_leases[slot]))
+   const unsigned start = dev->heap_next_slot % HK_HEAP_SLOTS;
+   for (unsigned i = 0; i < HK_HEAP_SLOTS && slot < 0; ++i) {
+      unsigned s = (start + i) % HK_HEAP_SLOTS;
+      if (dev->heap_slots[s])
          slot = s;
    }
-   if (slot >= 0 && !(cmd->heap_leased & BITFIELD_BIT(slot))) {
-      /* heap_idle_ns is 0 for a slot that was never released. */
-      if (dev->heap_leases[slot]++ == 0 && slot > 0 && dev->heap_idle_ns[slot]) {
-         dev->heap_idle_ns[slot] = 0;
-         dev->heap_idle_extra--;
+   if (slot >= 0) {
+      dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
+      if (!(cmd->heap_leased & BITFIELD_BIT(slot))) {
+         if (dev->heap_leases[slot]++ == 0 && dev->heap_idle_ns[slot]) {
+            dev->heap_idle_ns[slot] = 0;
+            if (slot > 0)
+               p_atomic_dec(&dev->heap_idle_extra);
+         }
+         cmd->heap_leased |= BITFIELD_BIT(slot);
       }
-      cmd->heap_leased |= BITFIELD_BIT(slot);
    }
    hk_device_check_heap_slots_locked(dev);
    simple_mtx_unlock(&dev->heap_lock);
@@ -7895,17 +7941,18 @@ void
 hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!cmd->heap_leased && !p_atomic_read(&dev->heap_idle_extra))
+   if (!dev->heap_slot_reuse_enabled ||
+       (!cmd->heap_leased && !p_atomic_read(&dev->heap_idle_extra)))
       return;
 
-   const int64_t now_ns = os_time_get_nano();
    simple_mtx_lock(&dev->heap_lock);
+   const int64_t now_ns = os_time_get_nano();
    u_foreach_bit(s, cmd->heap_leased) {
       assert(dev->heap_leases[s] > 0);
       if (--dev->heap_leases[s] == 0) {
          dev->heap_idle_ns[s] = now_ns;
          if (s > 0)
-            dev->heap_idle_extra++;
+            p_atomic_inc(&dev->heap_idle_extra);
       }
    }
    cmd->heap_leased = 0;
@@ -7913,15 +7960,19 @@ hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd)
    simple_mtx_unlock(&dev->heap_lock);
 }
 
-static bool
+bool
 hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!cmd->heap_slot_assigned) {
       uint8_t slot = 0;
-      VkResult result = hk_heap_ring_enabled(dev)
-                           ? hk_cmd_lease_heap_slot(cmd, &slot)
-                           : hk_device_ensure_geometry_heap(dev);
+      VkResult result;
+      if (!hk_heap_ring_enabled(dev))
+         result = hk_device_ensure_geometry_heap(dev);
+      else if (dev->heap_slot_reuse_enabled)
+         result = hk_cmd_lease_heap_slot(cmd, &slot);
+      else
+         result = hk_cmd_next_heap_slot(dev, &slot);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return false;
