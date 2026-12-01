@@ -8594,7 +8594,47 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     false);
 }
 
-__attribute__((hot)) void
+__attribute__((hot)) /* G17P and M5: a mesh shader that spills its output arena
+ * (hk_mesh_info::spill_B) holds a slot of the command buffer's pool while a
+ * workgroup runs its API body (agx_mesh_spill_claim()). The pool has a slot
+ * for every mesh workgroup the GPU runs at once, as the kernel reports it, so
+ * a claim normally finds one free at once. Draws recorded earlier keep the
+ * pool they were given; a shader with larger slots gets a new one. */
+static void
+hk_cmd_bind_mesh_spill(struct hk_cmd_buffer *cmd, uint32_t spill_B)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (spill_B > gfx->mesh_spill.stride_B) {
+      const uint32_t slots = dev->dev.params.max_mesh_workgroups;
+      const uint32_t stride = align(spill_B, 64);
+      const uint64_t size = (uint64_t)slots * (stride + 4);
+      /* The cache identity keeps spilling shaders to kernels that report
+       * the bound; the size check stops a bound too large to allocate. */
+      if (!slots || size > UINT32_MAX) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+         return;
+      }
+      struct agx_ptr pool = hk_pool_alloc(cmd, size, 64);
+      if (!pool.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      /* Pool memory is recycled from earlier command buffers: every slot's
+       * lock word starts free. */
+      memset((uint8_t *)pool.cpu + (size_t)slots * stride, 0, 4 * slots);
+      gfx->mesh_spill = (struct agx_mesh_spill_root){
+         .pool = pool.gpu, .slots = slots, .stride_B = stride,
+      };
+   }
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (memcmp(&desc->root.mesh_spill, &gfx->mesh_spill, sizeof(gfx->mesh_spill))) {
+      desc->root.mesh_spill = gfx->mesh_spill;
+      hk_root_mark_dirty(desc);
+   }
+}
+
+void
 hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                             const mesa_shader_stage stage,
                             struct hk_api_shader *shader)
@@ -8654,6 +8694,10 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    cmd->vk.last_graphics_pipeline = NULL;
 
    cmd->state.gfx.shaders[stage] = shader;
+
+   if (stage == MESA_SHADER_MESH && shader &&
+       hk_main_mesh_variant(shader)->info.mesh.spill_B)
+      hk_cmd_bind_mesh_spill(cmd, hk_main_mesh_variant(shader)->info.mesh.spill_B);
 
    /* Whether a bound graphics program writes memory, for render pass
     * continuation (hk_m5_ordered_refusal()). */

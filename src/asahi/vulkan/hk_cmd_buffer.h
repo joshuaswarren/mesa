@@ -21,6 +21,7 @@
 #include "shader_enums.h"
 
 #include "asahi/compiler/agx3_ioto_uniform_program.h"
+#include "asahi/compiler/agx_mesh_abi.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "asahi/lib/agx3_compute_program_core.h"
@@ -364,6 +365,10 @@ struct hk_root_descriptor_table {
     * (hk_depth_clamp_bounds, the union over all viewports when there are
     * several), and [0, 1] with it off. */
    float fs_depth_clamp[2];
+
+   /* G17P and M5 mesh draws whose shader spills its outputs
+    * (hk_mesh_info::spill_B): the command buffer's slot pool. */
+   struct agx_mesh_spill_root mesh_spill;
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -1299,6 +1304,10 @@ struct hk_agx3_direct_draw_fast {
 };
 
 struct hk_graphics_state {
+   /* The slot pool of mesh shaders that spill their outputs, as the root
+    * gives it to them (hk_cmd_bind_mesh_spill()); zero until one is bound. */
+   struct agx_mesh_spill_root mesh_spill;
+
    /* A bound graphics program writes external memory. */
    bool shaders_write_memory;
 

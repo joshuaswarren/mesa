@@ -127,6 +127,10 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     */
    const uint64_t features = dev->params.features;
    _mesa_blake3_update(&blake3_ctx, &features, sizeof(features));
+   /* Mesh shaders whose shared memory and outputs do not fit together
+    * compile only when the kernel reports the bound their slot pool needs. */
+   const bool mesh_spill = dev->params.max_mesh_workgroups != 0;
+   _mesa_blake3_update(&blake3_ctx, &mesh_spill, sizeof(mesh_spill));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
