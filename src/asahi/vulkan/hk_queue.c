@@ -3130,28 +3130,27 @@ hk_pack_attachment_limit(const struct hk_device *dev)
 }
 
 /* Streams with global atomics are packed only where no other kernel queue
- * of the device can run beside the packet. On M5, two kernel queues
- * running packed atomic chains on the same memory lost contributions (root
- * cause unknown), so such streams stay separate commands unless
- * ASAHI_M5_PACK_ATOMICS=1 (or HK_PACK_ATOMICS=1) and the device has a
- * single active kernel queue, which runs its commands in order. On G17P,
+ * of the device can run beside the packet. On M4/M5 (G17P and M5), two kernel
+ * queues running packed atomic chains on the same memory can lose updates, so
  * packed atomics are enabled by default (disable with HK_PACK_ATOMICS=0)
- * whenever the single-kernel-queue invariant holds for the lifetime of the
- * device: no sibling kernel queue is in flight (hk_sibling_in_flight()),
- * sibling routing stays off until any packed atomic submission completes
- * (packed_atomic_point), and no other non-emulated VkQueue, host-AS queue,
- * or compute-kick queue exists on the device. Because kernel queues are
- * admitted lazily on first submission, checking only whether another queue
- * already has a kernel queue ID leaves a race where a second queue admits
- * and submits concurrently before an in-flight packed atomic chain finishes
- * (and waiting for packed_atomic_point at admission would deadlock valid
- * wait-before-signal timeline semaphore submits). The G16 kernel puts every
- * compute command of a VM on its one firmware compute queue and never runs
- * one beside another VM's: several commands of one VM may be in flight there,
- * but the firmware runs them one after another, never beside a packet. G16G
- * packs them unless HK_PACK_ATOMICS=0. That is a property of the G16 kernel,
- * the only one for G16G, which no uAPI feature reports yet; the chip stands
- * for it until one does (hk_pack_atomics_choice()). */
+ * whenever the single-kernel-queue invariant holds: no sibling kernel queue
+ * is in flight (hk_sibling_in_flight()), sibling routing stays off until any
+ * packed atomic submission completes (packed_atomic_point), no other
+ * non-emulated VkQueue or host-AS queue exists on the device, and no
+ * compute-kick queue has been activated (while dormant, kick activation is
+ * deferred by hk_compute_kick_pack_atomics_{begin,end}()). Because kernel
+ * queues are admitted lazily on first submission, checking only whether
+ * another Vulkan queue already has a kernel queue ID leaves a race where a
+ * second queue admits and submits concurrently before an in-flight packed
+ * atomic chain finishes (and waiting for packed_atomic_point at admission
+ * would deadlock valid wait-before-signal timeline semaphore submits). The
+ * G16 kernel puts every compute command of a VM on its one firmware compute
+ * queue and never runs one beside another VM's: several commands of one VM
+ * may be in flight there, but the firmware runs them one after another, never
+ * beside a packet. G16G packs them unless HK_PACK_ATOMICS=0. That is a
+ * property of the G16 kernel, the only one for G16G, which no uAPI feature
+ * reports yet; the chip stands for it until one does
+ * (hk_pack_atomics_choice()). */
 DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_pack_gemm_dw_opt, "HK_PACK_GEMM_DW", true)
 DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
@@ -3173,10 +3172,12 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
 
    /* Check the chip default / option before querying the syncobj for
     * sibling activity so disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on = dev->dev.chip == AGX_CHIP_G17P;
+   const bool default_on = agx_chip_native_or_m5(dev->dev.chip);
    if (!hk_pack_atomics_choice(default_on, opt, 1))
       return false;
-   if (queue->kick.watched || hk_sibling_in_flight(dev, queue, done_cache))
+   if ((queue->kick.watched &&
+        (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues))) ||
+       hk_sibling_in_flight(dev, queue, done_cache))
       return false;
 
    vk_foreach_queue(iter, &dev->vk) {
@@ -3219,6 +3220,7 @@ struct hk_packed_runs {
    struct vk_command_buffer **commands;
    uint32_t *out_map;
    unsigned command_count;
+   bool has_atomics;
    uint64_t cb_hash;
    uint32_t loop_count;
    bool obs_used;
@@ -5717,7 +5719,8 @@ compute_pair_emitted_footprint(const struct vk_queue_submit *submit,
 static bool
 hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
              const struct vk_queue_submit *submit, bool submit_is_original,
-             struct hk_packed_runs *out, struct hk_queue_done_cache *done_cache)
+             struct hk_packed_runs *out, struct hk_queue_done_cache *done_cache,
+             bool allow_atomics)
 {
    memset(out, 0, sizeof(*out));
    const unsigned n = submit->command_buffer_count;
@@ -5734,7 +5737,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    const bool visible_completion =
       hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
-   const bool atomics = hk_pack_atomics_allowed_cached(dev, queue, done_cache);
+   const bool atomics = allow_atomics &&
+      hk_pack_atomics_allowed_cached(dev, queue, done_cache);
    const struct hk_pack_limits limits = {
       .max_attachments = hk_pack_attachment_limit(dev),
       .overhead =
@@ -7989,6 +7993,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          util_flush_range_no_fence(cs->start, written);
       }
       hk_pack_finish_sync(cmd, cs);
+      if (cs->uses_global_atomics)
+         out->has_atomics = true;
 
       out->out_map[out->command_count] = 0x80000000u | pkt_idx;
       out->commands[out->command_count++] = &cmd->vk;
@@ -8545,6 +8551,7 @@ struct hk_pack_cache_entry {
    uint32_t n;
    uint8_t render_kinds;
    bool atomics;
+   bool has_atomics;
    bool alias_scope;
    bool sparse_used;
    bool frame_anatomy;
@@ -8757,6 +8764,7 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
    e->n = n;
    e->render_kinds = render_kinds;
    e->atomics = atomics;
+   e->has_atomics = runs->has_atomics;
    e->alias_scope = alias_scope;
    e->sparse_used = sparse_used;
    e->frame_anatomy = frame_anatomy;
@@ -8805,26 +8813,12 @@ hk_pack_cache_build_commands(struct hk_queue *queue,
 }
 
 static VkResult
-queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
-                     struct vk_queue_submit *submit, bool allow_gpu_waits,
-                     bool *untouched)
+queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
+                            struct vk_queue_submit *submit,
+                            struct vk_queue_submit *original,
+                            bool allow_gpu_waits, bool allow_atomics,
+                            bool *packed_atomics, bool *untouched)
 {
-   /* Render packing first: it also writes back the tails of command
-    * buffers an earlier submission packed (hk_render_pack_runs()). */
-   struct vk_queue_submit rendered;
-   struct vk_queue_submit *original = submit;
-   if (hk_render_pack_runs(dev, queue, submit, &rendered))
-      submit = &rendered;
-
-   /* Fast-path single-CB and sparse-bind submits before taking the alias
-    * patch rwlock or calling into submit packing (which carries stack buffers
-    * for multi-CB runs). */
-   if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
-       submit->image_bind_count || submit->image_opaque_bind_count ||
-       !hk_pack_runs_enabled(dev))
-      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
-                                     NULL, allow_gpu_waits, untouched);
-
    struct hk_queue_done_cache done_cache = {0};
 
    /* Packing copies the command buffers' streams: no patch site may be
@@ -8836,7 +8830,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
 
    const uint32_t n = submit->command_buffer_count;
    const uint8_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
-   const bool atomics = hk_pack_atomics_allowed_cached(dev, queue, &done_cache);
+   const bool atomics = allow_atomics &&
+      hk_pack_atomics_allowed_cached(dev, queue, &done_cache);
    const bool alias_scope = hk_cdm_alias_scope(dev);
    const bool sparse_used = p_atomic_read(&dev->sparse_used) != 0;
    const bool frame_anatomy = dev->frame_anatomy != NULL;
@@ -8860,7 +8855,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    bool have_runs = false;
    if (!cached_entry) {
       have_runs = hk_pack_runs(dev, queue, submit, submit == original,
-                               &runs, &done_cache);
+                               &runs, &done_cache, allow_atomics);
       if (have_runs && cache_hash && runs.loop_count == 0 &&
           runs.packet_count > 0 &&
           runs.bo_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
@@ -8883,6 +8878,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       struct vk_command_buffer **cmds =
          hk_pack_cache_build_commands(queue, cached_entry, submit);
       if (cmds) {
+         *packed_atomics = cached_entry->has_atomics;
          struct vk_queue_submit effective = *submit;
          effective.command_buffer_count = cached_entry->command_count;
          effective.command_buffers = cmds;
@@ -8911,6 +8907,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    struct vk_queue_submit effective = *submit;
    effective.command_buffer_count = runs.command_count;
    effective.command_buffers = runs.commands;
+   *packed_atomics = runs.has_atomics;
    VkResult result = queue_submit_recordings(dev, queue, &effective, original,
                                              util_dynarray_begin(runs.extra_bos),
                                              util_dynarray_num_elements(
@@ -8923,6 +8920,42 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                       runs.loop_count, runs.obs_used,
                       queue->drm.timeline_value);
    hk_packed_runs_free(dev, &runs);
+   return result;
+}
+
+static VkResult
+queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
+                     struct vk_queue_submit *submit, bool allow_gpu_waits,
+                     bool *untouched)
+{
+   /* Render packing first: it also writes back the tails of command
+    * buffers an earlier submission packed (hk_render_pack_runs()). */
+   struct vk_queue_submit rendered;
+   struct vk_queue_submit *original = submit;
+   if (hk_render_pack_runs(dev, queue, submit, &rendered))
+      submit = &rendered;
+
+   /* Fast-path single-CB and sparse-bind submits before taking the alias
+    * patch rwlock or calling into submit packing (which carries stack buffers
+    * for multi-CB runs). */
+   if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
+       submit->image_bind_count || submit->image_opaque_bind_count ||
+       !hk_pack_runs_enabled(dev))
+      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
+                                     NULL, allow_gpu_waits, untouched);
+
+   const bool guard = hk_compute_kick_pack_atomics_begin(dev, queue);
+   const uint64_t before = queue->drm.timeline_value;
+   bool packed_atomics = false;
+   VkResult result = queue_submit_packed_segment(dev, queue, submit, original,
+                                                allow_gpu_waits,
+                                                !queue->kick.watched || guard,
+                                                &packed_atomics, untouched);
+   if (guard) {
+      const uint64_t after = queue->drm.timeline_value;
+      hk_compute_kick_pack_atomics_end(dev, queue,
+                                      packed_atomics && after > before ? after : 0);
+   }
    return result;
 }
 
