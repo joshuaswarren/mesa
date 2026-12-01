@@ -3202,6 +3202,48 @@ test_compute_self_cut(void)
    }
 }
 
+static void
+test_retired_history(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *compute = new_cmd();
+   struct hk_cmd_buffer *render = new_cmd();
+   add(compute, true);
+   add(render, false);
+   struct hk_cmd_buffer *empty = new_cmd();
+
+   for (unsigned i = 1; i <= 2 * HK_SYNC_RETIRED_RING; ++i) {
+      q->drm.timeline_value = i;
+      struct hk_cmd_buffer *cb = (i & 1) ? compute : render;
+      T("record a mixed-engine submission",
+        hk_sync_resolve_submit(q, &cb, 1, false, false, 0, NULL));
+   }
+   uint64_t point = HK_SYNC_RETIRED_RING;
+   T("an evicted point cannot credit a newer submission",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == 0 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == 0);
+   for (unsigned i = 1; i <= HK_SYNC_RETIRED_RING; ++i) {
+      ++point;
+      T("consume only the completed prefix across wrap",
+        hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+        q->sync.retired_ord[HK_SYNC_VDM] == point / 2 &&
+        q->sync.retired_ord[HK_SYNC_CDM] == (point + 1) / 2 &&
+        q->sync.retired_count == HK_SYNC_RETIRED_RING - i);
+   }
+
+   q->drm.timeline_value = point + 3;
+   T("record higher point", hk_sync_resolve_submit(q, &render, 1, false, false, point, NULL));
+   q->drm.timeline_value = point;
+   T("record earlier point after completion check",
+     hk_sync_resolve_submit(q, &compute, 1, false, false, point, NULL));
+   T("repeated completion check sees the cumulative ordinals at the inserted point",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == point / 2 + 1 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == point / 2 + 1 &&
+     q->sync.retired_count == 0);
+}
+
 int
 main(void)
 {
@@ -3210,6 +3252,7 @@ main(void)
    if (!test_context)
       return EXIT_FAILURE;
    test_submit_stream_count();
+   test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();

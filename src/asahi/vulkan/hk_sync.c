@@ -3321,12 +3321,14 @@ sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
    uint64_t prev_ord[HK_SYNC_NUM_SQ] = {
       q->retired_ord[HK_SYNC_VDM], q->retired_ord[HK_SYNC_CDM],
    };
-   const uint32_t n = MIN2(q->retired_count, HK_SYNC_RETIRED_RING);
-   for (uint32_t i = 0; i < n; ++i) {
-      if (q->retired[i].point && q->retired[i].point <= completed) {
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-            q->retired_ord[sq] = MAX2(q->retired_ord[sq], q->retired[i].ord[sq]);
-      }
+   while (q->retired_count) {
+      unsigned first = (q->retired_next + HK_SYNC_RETIRED_RING -
+                        q->retired_count) % HK_SYNC_RETIRED_RING;
+      if (q->retired[first].point > completed)
+         break;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         q->retired_ord[sq] = MAX2(q->retired_ord[sq], q->retired[first].ord[sq]);
+      q->retired_count--;
    }
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -3349,6 +3351,18 @@ sync_record_retired(struct hk_sync_queue *q, uint64_t point)
       return;
    if (point <= q->retired_checked_completed)
       q->retired_checked_completed = 0;
+   /* Keep outstanding records in point order. If several records share a
+    * point (or a later record has a lower point), its cumulative ordinals
+    * subsume the older record as soon as the older point can be reached.
+    */
+   while (q->retired_count) {
+      unsigned prev = (q->retired_next + HK_SYNC_RETIRED_RING - 1) %
+                      HK_SYNC_RETIRED_RING;
+      if (q->retired[prev].point < point)
+         break;
+      q->retired_next = prev;
+      q->retired_count--;
+   }
    q->retired[q->retired_next].point = point;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       q->retired[q->retired_next].ord[sq] = q->submitted[sq];
