@@ -519,6 +519,12 @@ struct hk_sync_state {
     * (hk_sync_flush_stamp_copies()). */
    struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
    uint8_t stamp_copy_count;
+   /* A later timestamp was placed on a stream without flushing the pending
+    * copies first (for example inside a render pass, or on a pass-merge
+    * candidate). Converting those pending copies into post-stream carriers
+    * could then latch them after that later timestamp, so they must stay
+    * value copies of their sources. */
+   bool stamp_copy_must_copy;
    struct hk_cs *stamp_copy_after[HK_SYNC_NUM_SQ];
 
    /* Source kinds of the host-availability dependencies recorded and not yet

@@ -2272,6 +2272,7 @@ stamp_copies_record(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_record_stamp_copies(cmd, cs, st->stamp_copies, st->stamp_copy_count);
    st->kind_override = kind;
    st->stamp_copy_count = 0;
+   st->stamp_copy_must_copy = false;
    memset(st->stamp_copy_after, 0, sizeof(st->stamp_copy_after));
    st->epoch++;
 }
@@ -2288,6 +2289,76 @@ stamp_copies_follow(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
          return false;
    }
    return true;
+}
+
+/* Whether the pending copies become timestamp-only carriers of their own
+ * instead of one launch. Where the kernel publishes stamps on the host, the
+ * launch reads stamps whose writers may not have retired yet: it gets no
+ * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS, and the kernel holds it, and every later
+ * command of the compute queue, until those writers retire and their stamps
+ * are published. A carrier for each copied stamp reads no query word and
+ * waits for the same commands on the GPU. A copied leading stamp (two stamps
+ * ahead of every stream) and a second end stamp of a render take this path.
+ * Copies left by a full run of carriers (HK_SYNC_STAMP_CARRIER_RUN) keep the
+ * launch, as do more copies than such a run, so a long run still costs one
+ * potential hold per batch instead of a command per stamp. Inside a render
+ * pass instance, or with a pinned stream, the launch stays too. */
+static bool
+stamp_copies_as_carriers(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   return st->stamp_copy_count && !st->stamp_copy_must_copy &&
+          st->stamp_copy_count <= HK_SYNC_STAMP_CARRIER_RUN &&
+          stamps_host_published(hk_cmd_buffer_device(cmd)) && !st->in_pass &&
+          !st->pin_cs && !stamp_carrier_run_full(cmd, last_stream(cmd));
+}
+
+/* One timestamp-only carrier per pending copy, in recording order: each after
+ * the commands its copy would have read (after) and after the carrier before
+ * it, so the stamps stay in order and no earlier than their sources. */
+static void
+stamp_copies_carry(struct hk_cmd_buffer *cmd,
+                   const struct hk_sync_dep after[HK_SYNC_NUM_SQ])
+{
+   struct hk_sync_state *st = &cmd->sync;
+   const unsigned count = st->stamp_copy_count;
+   struct hk_stamp_copy copies[HK_SYNC_STAMP_CARRIER_RUN];
+   assert(count <= ARRAY_SIZE(copies));
+   memcpy(copies, st->stamp_copies, count * sizeof(copies[0]));
+   st->stamp_copy_count = 0;
+   st->stamp_copy_must_copy = false;
+   memset(st->stamp_copy_after, 0, sizeof(st->stamp_copy_after));
+   st->epoch++;
+
+   /* The carriers belong to the stamps alone, not to an active transfer or
+    * layout transition (as in hk_sync_flush_lead_timestamp()). */
+   const bool brl = st->brl_transition_active;
+   const uint32_t xfer = st->xfer_depth;
+   st->brl_transition_active = false;
+   st->xfer_depth = 0;
+
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   memcpy(dep, after, sizeof(dep));
+   for (unsigned i = 0; i < count; ++i) {
+      /* A stream of its own, never one that already holds work or a stamp. */
+      hk_sync_end_cs_if_timestamped(cmd);
+      if (cmd->current_cs.cs)
+         hk_cmd_buffer_end_compute(cmd);
+
+      struct hk_cs *cs = timestamp_only_stream(cmd, dep);
+      if (!cs)
+         break;
+      assert(!cs->timestamp.end.handle);
+      cs->timestamp.end = copies[i].dst;
+      stamp_carrier_launch(cmd);
+      hk_cmd_buffer_end_compute(cmd);
+
+      const struct hk_sync_dep prev = {.cut = cs};
+      dep_max(&dep[HK_SYNC_CDM], &prev);
+   }
+
+   st->brl_transition_active = brl;
+   st->xfer_depth = xfer;
 }
 
 void
@@ -2308,6 +2379,11 @@ hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd)
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       const struct hk_sync_dep read = {.cut = st->stamp_copy_after[sq]};
       dep_max(&after[sq], &read);
+   }
+
+   if (stamp_copies_as_carriers(cmd)) {
+      stamp_copies_carry(cmd, after);
+      return;
    }
 
    /* The copies wait for the commands whose stamps they read. Recorded in
@@ -2455,6 +2531,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          qreset_dep(cmd, gfx, dep);
          hk_sync_stream_wait(gfx, dep);
          gfx->timestamp.start = req;
+         if (st->stamp_copy_count)
+            st->stamp_copy_must_copy = true;
          return;
       }
 
@@ -2518,6 +2596,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
                hk_sync_later(st->stamp_copy_after[HK_SYNC_CDM], carrier);
          } else {
             carrier->timestamp.end = req;
+            if (st->stamp_copy_count)
+               st->stamp_copy_must_copy = true;
          }
          return;
       }
@@ -2557,6 +2637,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
             hk_sync_later(st->stamp_copy_after[HK_SYNC_VDM], gfx);
       } else {
          gfx->timestamp.end = req;
+         if (st->stamp_copy_count)
+            st->stamp_copy_must_copy = true;
       }
       return;
    }
@@ -2566,6 +2648,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          hk_sync_flush_pending_timestamp(cmd);
          st->pending_start_ts = req;
          st->pending_start_ts_unordered = false;
+         if (st->stamp_copy_count)
+            st->stamp_copy_must_copy = true;
          /* A query reset or earlier dispatch may have left a reusable stream.
           * Consume the start stamp before recording work into it too, rather
           * than resolving it as an end stamp at the next timestamp write. */
@@ -2582,6 +2666,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       if (hk_sync_can_defer_unordered_start_ts(cmd)) {
          st->pending_start_ts = req;
          st->pending_start_ts_unordered = true;
+         if (st->stamp_copy_count)
+            st->stamp_copy_must_copy = true;
          return;
       }
    }
@@ -2610,6 +2696,15 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
       hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
 
+   /* If pending copies can become carriers, emit them before placing a later
+    * timestamp on an earlier stream so the carriers cannot latch after it.
+    * Leave copies after an open pass-merge candidate pending so candidacy
+    * holds; if this timestamp rides on that candidate below, stamp_copy_must_copy
+    * keeps the earlier copies as value copies. */
+   if (stamp_copies_as_carriers(cmd) &&
+       !pass_merge_tail(cmd, last_stream(cmd)))
+      hk_sync_flush_stamp_copies(cmd);
+
    const uint8_t scope = hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
    struct hk_cs *tail = last_stream(cmd);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
@@ -2617,6 +2712,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
 
    if (tail && !tail->timestamp.end.handle) {
       tail->timestamp.end = req;
+      if (st->stamp_copy_count)
+         st->stamp_copy_must_copy = true;
       stamp_wait(cmd, tail, dep);
 
       /* Later compute would move the stamp past itself; keep the stream
@@ -2678,8 +2775,12 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    }
 
    /* A command of its own, after every earlier stream in the first scope,
-    * tail included: tail is no stream this stamp rides on. */
+    * tail included: tail is no stream this stamp rides on. Pending copies
+    * that get carriers of their own take them first, in recording order,
+    * rather than riding on this one as a launch. */
    hk_sync_end_cs_if_timestamped(cmd);
+   if (stamp_copies_as_carriers(cmd))
+      hk_sync_flush_stamp_copies(cmd);
    hk_sync_src_dep(cmd, scope, NULL, dep);
    struct hk_cs *cs = timestamp_only_stream(cmd, dep);
    if (!cs)
