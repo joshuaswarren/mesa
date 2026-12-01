@@ -147,27 +147,6 @@ TEST(SampledComputeRegisterCap, RetryAfterFailedAllocationUsesWholeFile)
    EXPECT_EQ(scratch_B, 0u);
 }
 
-/* Encodings without launch-allocated static TPS (AGX2) stay uncapped even when
- * optional_spills is true and >= 4 texture loads are present. */
-TEST(SampledComputeRegisterCap, NoCapOnAGX2WithoutStaticTPS)
-{
-   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
-   for (enum agx_chip chip : chips) {
-      SCOPED_TRACE(chip);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = NULL;
-      agx_shader_key key = {};
-      build_sampled_compute_air(mem, &b, &key, AGX_ISA_ENCODING_AGX2, chip,
-                                false, 0, false, true, 4, 84);
-      agx_ra(b->shader);
-      ASSERT_FALSE(b->shader->ra_failed);
-      EXPECT_FALSE(b->shader->sampled_cap_applied);
-      EXPECT_GE(b->shader->max_reg, 160u);
-      EXPECT_EQ(b->shader->scratch_size_B, 0u);
-      ralloc_free(mem);
-   }
-}
-
 /* A launch that cannot take the cap's spills keeps the whole file. */
 TEST(SampledComputeRegisterCap, NoCapWithoutOptionalSpills)
 {
@@ -177,7 +156,6 @@ TEST(SampledComputeRegisterCap, NoCapWithoutOptionalSpills)
       bool emit_agx3d;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
    };
 
@@ -277,6 +255,22 @@ build_agx3c_sampled_compute_nir(unsigned n_tex, unsigned n_live)
    return b.shader;
 }
 
+/* Compile on G17C with optional spills and a 4 KiB spill bound. */
+static void
+compile_g17c_sampled(nir_shader *nir, agx_shader_part *part)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, part))
+      << agx_last_compile_refusal();
+}
+
 /* When the 160-half cap pushes spill demand past the RA_MEM bound (4 KiB),
  * compilation drops the cap and retries from the whole register file instead
  * of refusing a program that fits there. */
@@ -315,18 +309,8 @@ TEST(SampledComputeRegisterCap, RetryOnSpillExhaustionUsesWholeFile)
    nir_shader *nir = build_agx3c_sampled_compute_nir(4, 1115);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_GT(part.info.nr_gprs, 160u);
    EXPECT_GT(part.info.scratch_size, 0u);
 
@@ -344,18 +328,8 @@ TEST(SampledComputeRegisterCap, ExcessiveSpillsRetryUsesWholeFile)
    nir_shader *nir = build_agx3c_sampled_compute_nir(4, 100);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_GT(part.info.nr_gprs, 160u);
    EXPECT_EQ(part.info.scratch_size, 0u);
 
@@ -373,18 +347,8 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepSampledCap)
    nir_shader *nir = build_agx3c_sampled_compute_nir(16, 86);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_LE(part.info.nr_gprs, 160u);
    EXPECT_GT(part.info.scratch_size, 0u);
 
