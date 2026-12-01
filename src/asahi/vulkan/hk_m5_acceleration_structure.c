@@ -870,6 +870,8 @@ static void
 hk_native_build_config(VkDevice device,
                        struct vk_acceleration_structure_build_state *state)
 {
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
    state->config.updateable =
@@ -889,7 +891,7 @@ hk_update_scratch_size(VkDevice device,
       return 0;
    /* The refit's records start at the end of the update's own scratch
     * layout, which reserves LBVH node space. A size query may describe a
-    * PLOC build instead (a top-level structure), whose layout can reserve
+    * H-PLOC build instead (a top-level structure), whose layout can reserve
     * less, so cover the LBVH node space as well. */
    const bool lbvh_layout =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH ||
@@ -1452,6 +1454,8 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 2,
+      .morton_phase_dispatch = true,
+      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
