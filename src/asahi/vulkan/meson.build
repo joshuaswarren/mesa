@@ -1490,6 +1490,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  agx3_vulkan_fast_direct_draw_ext = executable(
+    'agx3-vulkan-fast-direct-draw-ext',
+    files('tests/agx3_vulkan_fast_direct_draw_ext.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   g17p_vulkan_gpl_fast_link = executable(
     'g17p-vulkan-gpl-fast-link',
     files('tests/g17p_vulkan_gpl_fast_link.c'),
