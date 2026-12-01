@@ -176,6 +176,7 @@ struct spill_block {
 
    /* Estimate */
    uint32_t cycles;
+   bool in_loop;
 
    /* Next-use maps at the start/end of the block */
    struct next_uses next_use_in;
@@ -610,7 +611,7 @@ repeat_alu_source(const agx_instr *I, const BITSET_WORD *regs, unsigned *missing
 static bool
 can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
                      const BITSET_WORD *regs, unsigned room,
-                     struct repeat_plan *plan)
+                     bool in_loop, struct repeat_plan *plan)
 {
    const agx_instr *L = ctx->repeat[node];
    int16_t offset;
@@ -641,8 +642,13 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
       }
 
       const agx_instr *J = ctx->repeat[v];
+      /* Avoid placing a dependent address ALU and global read inside a
+       * loop when a spill lets us carry the loaded value across iterations.
+       * Direct load recipes and uniform address operands still repeat.
+       */
       if (repeated_alu || !J ||
-          (load && J->op != AGX_OPCODE_IADD && J->op != AGX_OPCODE_IMAD))
+          (load && (in_loop ||
+                    (J->op != AGX_OPCODE_IADD && J->op != AGX_OPCODE_IMAD))))
          return false;
 
       unsigned missing = ~0u;
@@ -1146,7 +1152,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       agx_block *reload_block = agx_edge_to_block(pred, succ);
       struct repeat_plan plan;
       bool by_repeat =
-         can_reload_by_repeat(ctx, node, edge_regs, room, &plan);
+         can_reload_by_repeat(ctx, node, edge_regs, room,
+                              spill_block(ctx, reload_block)->in_loop, &plan);
       insert_reload(ctx, reload_block, agx_along_edge(pred, succ), node,
                     by_repeat, &plan);
    }
@@ -1171,8 +1178,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       if (!BITSET_TEST(pred_W, I->src[s].value)) {
          agx_block *reload_block = agx_edge_to_block(pred, succ);
          struct repeat_plan plan;
-         bool by_repeat = can_reload_by_repeat(ctx, I->src[s].value, edge_regs,
-                                               room, &plan);
+         bool by_repeat = can_reload_by_repeat(
+            ctx, I->src[s].value, edge_regs, room,
+            spill_block(ctx, reload_block)->in_loop, &plan);
          insert_reload(ctx, reload_block, agx_along_edge(pred, succ),
                        I->src[s].value, by_repeat, &plan);
       }
@@ -1385,7 +1393,8 @@ min_algorithm(struct spill_ctx *ctx)
       struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
       for (unsigned i = 0; i < nR; ++i) {
          by_repeat[i] =
-            can_reload_by_repeat(ctx, R[i], ctx->W, room, &plan[i]);
+            can_reload_by_repeat(ctx, R[i], ctx->W, room,
+                                 sblock->in_loop, &plan[i]);
       }
 
       for (unsigned i = 0; i < nR; ++i) {
@@ -1848,6 +1857,7 @@ global_next_use_distances(agx_context *ctx, void *memctx,
     * next_use_in) and defined variable list once before the worklist loop. */
    agx_foreach_block(ctx, block) {
       struct spill_block *sb = &blocks[block->index];
+      sb->in_loop = loop_depth[block->index] != 0;
 
       init_next_uses(&sb->next_use_in, memctx);
       init_next_uses(&sb->next_use_out, memctx);
