@@ -9417,8 +9417,9 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
-   queue->sync.serialize = dev->dev.params.gpu_generation >= 13 &&
-                           dev->dev.params.gpu_generation <= 14;
+   queue->sync.serialize =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+      AGX_CS_GENERATION_AGX2;
    /* A serialized queue orders every command after both engines' complete
     * prefixes, earlier submissions included. The legacy header encodes that
     * exactly (a zero barrier names every earlier command), so exact prior

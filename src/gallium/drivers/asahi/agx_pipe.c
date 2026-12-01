@@ -3898,7 +3898,7 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    /* https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_433
     * https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_471
     */
-   if (dev->params.gpu_generation < 15)
+   if (agx_chip_isa(dev->chip) == AGX_ISA_AGX2)
       return "v2026-03-25-00";
 
    return NULL;
