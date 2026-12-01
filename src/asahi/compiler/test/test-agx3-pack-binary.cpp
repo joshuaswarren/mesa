@@ -19921,6 +19921,69 @@ TEST_F(AGX3PackBinary, ComputeImageblockBlockStorePacks)
    EXPECT_EQ(pack(b), want);
 }
 
+/* A decoupled 8x32 compute upload writes four explicit-coordinate pixels per
+ * thread into the 32x32 imageblock (only the final st_tile releases the write
+ * transaction) and flushes the tile with I8 (lane_class 0) or I32 (lane_class
+ * 2) through imgwblk. */
+TEST_F(AGX3PackBinary, ComputeImageblockMultiStoreI8AndI32Packs)
+{
+   const struct {
+      enum agx_format format;
+      enum agx3_tile_width width;
+      uint8_t mask;
+      int lane_class;
+   } cases[] = {
+      {AGX_FORMAT_I8, AGX3_TILE_W8, 0xf, 0},
+      {AGX_FORMAT_I32, AGX3_TILE_W32, 0x1, 2},
+   };
+   for (const auto &c : cases) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      std::vector<uint8_t> want;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index data =
+            c.width == AGX3_TILE_W8 ? agx_register(2 * i, AGX_SIZE_16)
+                                    : agx_register(2 * i, AGX_SIZE_32);
+         if (c.width == AGX3_TILE_W8)
+            data.channels_m1 = 1;
+         agx_index coords = agx_register(8 + 2 * i, AGX_SIZE_16);
+         coords.channels_m1 = 1;
+         agx_st_tile(b, data, agx_immediate(1), coords, c.format, c.mask, 0,
+                     true, 0);
+
+         uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
+         ASSERT_TRUE(agx3_tile_store_explicit(
+            AGX_ISA_ENCODING_AGX3B, 2 * i, c.width, c.mask, 0, 8 + 2 * i,
+            i == 3, tile, &tile_len));
+         append(want, tile, tile_len);
+      }
+
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_IMAGEBLOCK);
+      struct agx3_encoded_scoped_barrier barrier;
+      ASSERT_TRUE(agx3_pack_scoped_barrier(
+         AGX_ISA_ENCODING_AGX3B, AGX3_BARRIER_SCOPE_IMAGEBLOCK, &barrier));
+      append(want, barrier.bytes, barrier.length);
+
+      agx_index origin = agx_register(16, AGX_SIZE_32);
+      origin.channels_m1 = 1;
+      agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64),
+                            agx_immediate(0), agx_immediate(0), origin,
+                            c.format, AGX_DIM_2D, true);
+      const std::vector<uint8_t> store = block_store_b(
+         16, 18, false, c.lane_class, 12, AGX3_BLOCK_STORE_INDEX_IMMEDIATE, 0,
+         false);
+      want.insert(want.end(), store.begin(), store.end());
+
+      agx_stop(b);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want);
+   }
+}
+
 TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
 {
    const struct {
