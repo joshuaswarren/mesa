@@ -29,13 +29,15 @@ TEST(UniformRemat, ImmutableWordCopiesOnly)
       for (bool preamble : {false, true}) {
          b->shader->is_preamble = preamble;
          for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64}) {
-            for (unsigned value : {0u, 1u, 126u, 254u, 510u, 512u}) {
+            for (unsigned value : {0u, 1u, 126u, 254u, 508u, 509u, 510u, 512u,
+                                   0xfffffffcu, 0xfffffffeu}) {
                agx_index uniform = agx_uniform(0, size);
                uniform.value = value;
                agx_instr *I = agx_mov_to(b, agx_temp(b->shader, size), uniform);
                EXPECT_EQ(agx_can_rematerialize_uniform(b->shader, I),
-                         t.remat && !preamble && size == AGX_SIZE_32 &&
-                            value < 512 && !(value & 1))
+                         t.remat && !preamble && !(value & 1) &&
+                            ((size == AGX_SIZE_32 && value <= 510) ||
+                             (size == AGX_SIZE_64 && value <= 508)))
                   << "chip " << t.chip << " agx3d " << t.emit_agx3d;
             }
          }
@@ -56,7 +58,8 @@ TEST(UniformRemat, ImmutableWordCopiesOnly)
 }
 
 static void
-spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip)
+spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip,
+                            agx_size size)
 {
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
@@ -68,12 +71,15 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip)
    b->shader->stage = MESA_SHADER_FRAGMENT;
    agx_index values[16];
    for (unsigned i = 0; i < 16; ++i)
-      values[i] = agx_mov(b, agx_uniform(2 * i, AGX_SIZE_32));
+      values[i] = agx_mov(b, agx_uniform(508 - agx_size_align_16(size) * i, size));
    for (agx_index value : values)
       agx_unit_test(b, value);
+   agx_stop(b);
    agx_compute_liveness(b->shader);
+   EXPECT_GT(agx_calc_register_demand(b->shader, false), 24u);
    agx_spill(b->shader, 24, false);
-   unsigned copies = 0;
+   unsigned copies = 0, rematerialized = 0;
+   bool used_copy = false;
    agx_foreach_instr_global(b->shader, I) {
       EXPECT_NE(I->op, AGX_OPCODE_STACK_LOAD);
       EXPECT_NE(I->op, AGX_OPCODE_STACK_STORE);
@@ -81,21 +87,44 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip)
          EXPECT_FALSE(I->src[s].memory);
       agx_foreach_dest(I, d)
          EXPECT_FALSE(I->dest[d].memory);
-      copies += I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM;
+      used_copy |= I->op == AGX_OPCODE_UNIT_TEST;
+      if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM) {
+         ++copies;
+         rematerialized += used_copy;
+      }
    }
    EXPECT_GE(copies, 16u) << "chip " << chip;
+   EXPECT_GT(rematerialized, 0u) << "chip " << chip;
+   /* Allocate the recreated copies, then verify both halves can be encoded. */
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = b->shader->stage;
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   agx_foreach_instr_global_safe(b->shader, I) {
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         agx_remove_instruction(I);
+   }
+   agx_lower_64bit_postra(b->shader);
+   agx_lower_pseudo(b->shader);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   EXPECT_TRUE(agx3_pack_binary(b->shader, &binary));
+   EXPECT_GT(binary.size, 0u);
    ralloc_free(mem);
 }
 
 TEST(UniformRemat, SpillerRecreatesUniformsWithoutMemoryTraffic)
 {
-   spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P);
+   for (auto size : {AGX_SIZE_32, AGX_SIZE_64})
+      spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, size);
 }
 
 TEST(UniformRemat, SpillerRecreatesUniformsWithoutMemoryTrafficOnAGX3C)
 {
    for (auto chip : {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C})
-      spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3C, chip);
+      for (auto size : {AGX_SIZE_32, AGX_SIZE_64})
+         spill_sixteen_uniform_copies(AGX_ISA_ENCODING_AGX3C, chip, size);
 }
 
 /* G18G keeps the spilled copies in memory (see agx_can_rematerialize_uniform) */

@@ -338,11 +338,11 @@ agx_has_uniform_store(const agx_context *ctx)
 }
 
 /*
- * A spilled copy of a uniform word can be made again at its use: the AGX3B
- * and AGX3C copy forms read any even uniform pair into any 32-bit register.
- * This covers the AGX3 word copy only; AGX2 reads uniforms with its own bitop
- * and keeps its spill behaviour. Not on G18G (AGX3C re-encoded as agx3d,
- * emit_agx3d): a rematerialized copy is placed under register pressure, where
+ * The AGX3B and AGX3C copy forms can read any even uniform pair into any
+ * 32-bit register. Post-RA lowering splits 64-bit copies into two of these
+ * word copies. AGX2 reads uniforms with its own bitop. On G18G (AGX3C
+ * re-encoded as agx3d, emit_agx3d), a rematerialized copy is placed under
+ * register pressure, where
  * its destination is often at or above half 128, and agx3d copies into those
  * destinations have not been verified to execute correctly (the direct agx3d
  * encoder, agx3_copy_encode_uniform_to_reg32, only emits lower ones).
@@ -357,11 +357,12 @@ agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
           !ctx->is_preamble && !ctx->uniforms_written &&
           I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
           I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1 &&
+          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_64) &&
+          agx_channels(I->dest[0]) == 1 &&
           I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
-          I->src[0].size == AGX_SIZE_32 && agx_channels(I->src[0]) == 1 &&
-          I->src[0].value < 512 && !(I->src[0].value & 1) && !I->src[0].abs &&
-          !I->src[0].neg;
+          I->src[0].size == I->dest[0].size && agx_channels(I->src[0]) == 1 &&
+          I->src[0].value <= AGX_NUM_UNIFORMS - agx_size_align_16(I->src[0].size) &&
+          !(I->src[0].value & 1) && !I->src[0].abs && !I->src[0].neg;
 }
 
 static bool
@@ -456,6 +457,11 @@ static bool
 can_repeat_alu(const agx_context *ctx, const agx_instr *I)
 {
    switch (I->op) {
+   case AGX_OPCODE_MOV:
+      /* Uniform copies have their own encoding restrictions. */
+      if (I->src[0].type != AGX_INDEX_NORMAL)
+         return false;
+      break;
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
@@ -532,80 +538,95 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
    return true;
 }
 
-static bool
-srcs_in_regs(const agx_instr *I, const BITSET_WORD *regs)
-{
-   agx_foreach_ssa_src(I, s) {
-      if (!BITSET_TEST(regs, I->src[s].value))
-         return false;
-   }
+struct repeat_plan {
+   unsigned operands[2];
+   unsigned leaf;
+};
 
-   return true;
-}
-
-/*
- * Whether node can be reloaded by repeating its instruction with the
- * registers in regs.
- *
- * Repeated arithmetic may also make one of its operands again when that
- * operand has left the register file: a constant that can be rematerialized,
- * or repeatable arithmetic over registers in the file. A rotated sample
- * offset ffma(c, k1, -(s * k2)) is the typical case: the product dies at the
- * ffma, so only s and c stay live. The operand goes to a new value that dies
- * at the repeated instruction, which needs room for one more value of its
- * size while the pair runs. If so, *operand is that operand's node,
- * otherwise ~0.
+/* A repeated ALU may recreate up to two missing operands. At most one
+ * can itself be ALU, and its only missing source must be rematerializable.
+ * These recipes follow original SSA definitions, stopping at phis, values
+ * already in registers, or rematerializations with no SSA sources.
  */
 static bool
 can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
-                     const BITSET_WORD *regs, unsigned room, unsigned *operand)
+                     const BITSET_WORD *regs, unsigned room,
+                     struct repeat_plan *plan)
 {
-   agx_instr *L = ctx->repeat[node];
+   const agx_instr *L = ctx->repeat[node];
    int16_t offset;
 
-   *operand = ~0;
-
+   *plan = (struct repeat_plan){.operands = {~0u, ~0u}, .leaf = ~0u};
    if (!L || !remat_load_offset(L, ctx->repeat_comp[node], &offset))
       return false;
 
+   unsigned count = 0;
+   bool repeated_alu = false;
    agx_foreach_ssa_src(L, s) {
-      const unsigned v = L->src[s].value;
-      if (BITSET_TEST(regs, v) || v == *operand)
+      unsigned v = L->src[s].value;
+      if (BITSET_TEST(regs, v) ||
+          v == plan->operands[0] || v == plan->operands[1])
          continue;
 
-      /* At most one operand: a constant, or arithmetic over registers in
-       * the file
-       */
+      if (L->op == AGX_OPCODE_DEVICE_LOAD || count == ARRAY_SIZE(plan->operands))
+         return false;
+
+      if (ctx->remat[v]) {
+         plan->operands[count++] = v;
+         continue;
+      }
+
       const agx_instr *J = ctx->repeat[v];
-      if (L->op == AGX_OPCODE_DEVICE_LOAD || *operand != ~0 ||
-          node_size(ctx, v) > room)
+      if (repeated_alu || !J || J->op == AGX_OPCODE_DEVICE_LOAD)
          return false;
 
-      if (!ctx->remat[v] &&
-          (!J || J->op == AGX_OPCODE_DEVICE_LOAD || !srcs_in_regs(J, regs)))
-         return false;
+      agx_foreach_ssa_src(J, j) {
+         unsigned w = J->src[j].value;
+         if (BITSET_TEST(regs, w) || w == plan->leaf)
+            continue;
+         if (plan->leaf != ~0u || !ctx->remat[w])
+            return false;
+         plan->leaf = w;
+      }
 
-      *operand = v;
+      /* Recreate the ALU operand first, so a leaf used only by it dies
+       * before the second operand is made.
+       */
+      if (count)
+         plan->operands[1] = plan->operands[0];
+      plan->operands[0] = v;
+      count++;
+      repeated_alu = true;
    }
 
-   return true;
+   if (!count)
+      return true;
+
+   unsigned first = node_size(ctx, plan->operands[0]);
+   unsigned second = count == 2 ? node_size(ctx, plan->operands[1]) : 0;
+   unsigned leaf = plan->leaf != ~0u ? node_size(ctx, plan->leaf) : 0;
+
+   /* Room excludes the eventual result. Its registers are free while
+    * computing the intermediate ALU, but not at the final instruction.
+    */
+   return first + second <= room &&
+          first + leaf <= room + node_size(ctx, node);
 }
 
-/* Whether repeating node, with its operand computed again if any, reads v */
+/* Whether the plan reads v from the existing register file. */
 static bool
-repeat_reads(const struct spill_ctx *ctx, unsigned node, unsigned operand,
-             unsigned v)
+repeat_reads(const struct spill_ctx *ctx, unsigned node,
+             const struct repeat_plan *plan, unsigned v)
 {
    const agx_instr *L = ctx->repeat[node];
-
    agx_foreach_ssa_src(L, s) {
-      if (L->src[s].value == v && v != operand)
+      if (L->src[s].value == v && v != plan->operands[0] && v != plan->operands[1])
          return true;
    }
 
-   if (operand != ~0 && !ctx->remat[operand]) {
-      const agx_instr *J = ctx->repeat[operand];
-
+   unsigned first = plan->operands[0];
+   if (first != ~0u && !ctx->remat[first] && v != plan->leaf) {
+      const agx_instr *J = ctx->repeat[first];
       agx_foreach_ssa_src(J, s) {
          if (J->src[s].value == v)
             return true;
@@ -633,8 +654,17 @@ repeat_to(agx_builder *b, const agx_instr *L, agx_index dst)
 }
 
 static void
+repeat_replace_src(agx_instr *I, unsigned node, agx_index new_src)
+{
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].value == node)
+         I->src[s].value = new_src.value;
+   }
+}
+
+static void
 reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
-                 unsigned operand)
+                 const struct repeat_plan *plan)
 {
    const agx_instr *L = ctx->repeat[node];
    const agx_index dst = reconstruct_index(ctx, node);
@@ -642,26 +672,39 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
    ASSERTED bool ok = remat_load_offset(L, ctx->repeat_comp[node], &offset);
    assert(ok);
 
-   /* The operand gets a value of its own, so its old live range is not
-    * extended and SSA repair has nothing to rename for it.
+   /* A recreated value gets its own SSA index. Keep the original operand
+    * shape and modifiers when substituting it into the copied instruction.
     */
-   agx_index tmp = agx_null();
-   if (operand != ~0) {
-      tmp = agx_temp_like(ctx->shader, reconstruct_index(ctx, operand));
+   agx_index leaf = agx_null();
+   if (plan->leaf != ~0u) {
+      leaf = agx_temp_like(ctx->shader, reconstruct_index(ctx, plan->leaf));
+      remat_to(b, leaf, ctx, plan->leaf);
+   }
 
-      if (ctx->remat[operand])
-         remat_to(b, tmp, ctx, operand);
-      else
-         repeat_to(b, ctx->repeat[operand], tmp);
+   agx_index tmp[2];
+   for (unsigned j = 0; j < ARRAY_SIZE(tmp); ++j) {
+      unsigned operand = plan->operands[j];
+      if (operand == ~0u)
+         break;
+
+      if (operand == plan->leaf) {
+         tmp[j] = leaf;
+      } else {
+         tmp[j] = agx_temp_like(ctx->shader, reconstruct_index(ctx, operand));
+         if (ctx->remat[operand]) {
+            remat_to(b, tmp[j], ctx, operand);
+         } else {
+            agx_instr *J = repeat_to(b, ctx->repeat[operand], tmp[j]);
+            if (plan->leaf != ~0u)
+               repeat_replace_src(J, plan->leaf, leaf);
+         }
+      }
    }
 
    agx_instr *I = repeat_to(b, L, dst);
-
-   if (operand != ~0) {
-      agx_foreach_ssa_src(I, s) {
-         if (I->src[s].value == operand)
-            I->src[s].value = tmp.value;
-      }
+   for (unsigned j = 0; j < ARRAY_SIZE(tmp); ++j) {
+      if (plan->operands[j] != ~0u)
+         repeat_replace_src(I, plan->operands[j], tmp[j]);
    }
 
    if (L->op == AGX_OPCODE_DEVICE_LOAD) {
@@ -699,7 +742,7 @@ insert_spill(agx_builder *b, struct spill_ctx *ctx, unsigned node)
 
 static void
 insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
-              unsigned node, bool by_repeat, unsigned operand)
+              unsigned node, bool by_repeat, const struct repeat_plan *plan)
 {
    agx_builder b = agx_init_builder(ctx->shader, cursor);
    agx_index idx = reconstruct_index(ctx, node);
@@ -708,7 +751,7 @@ insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
    if (ctx->remat[node]) {
       remat_to(&b, idx, ctx, node);
    } else if (by_repeat) {
-      reload_by_repeat(&b, ctx, node, operand);
+      reload_by_repeat(&b, ctx, node, plan);
    } else {
       agx_mov_to(&b, idx, agx_index_as_mem(idx, ctx->spill_base));
    }
@@ -1006,11 +1049,11 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
 
       /* Otherwise, inserting a reload defines the variable along the edge */
       agx_block *reload_block = agx_edge_to_block(pred, succ);
-      unsigned operand;
+      struct repeat_plan plan;
       bool by_repeat =
-         can_reload_by_repeat(ctx, node, edge_regs, room, &operand);
+         can_reload_by_repeat(ctx, node, edge_regs, room, &plan);
       insert_reload(ctx, reload_block, agx_along_edge(pred, succ), node,
-                    by_repeat, operand);
+                    by_repeat, &plan);
    }
 
    agx_foreach_phi_in_block(succ, I) {
@@ -1032,11 +1075,11 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       /* Fill the phi source in the predecessor */
       if (!BITSET_TEST(pred_W, I->src[s].value)) {
          agx_block *reload_block = agx_edge_to_block(pred, succ);
-         unsigned operand;
+         struct repeat_plan plan;
          bool by_repeat = can_reload_by_repeat(ctx, I->src[s].value, edge_regs,
-                                               room, &operand);
+                                               room, &plan);
          insert_reload(ctx, reload_block, agx_along_edge(pred, succ),
-                       I->src[s].value, by_repeat, operand);
+                       I->src[s].value, by_repeat, &plan);
       }
 
       /* Leave as-is for the GPR version */
@@ -1244,15 +1287,15 @@ min_algorithm(struct spill_ctx *ctx)
       const unsigned room =
          I->op == AGX_OPCODE_EXPORT || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
       bool by_repeat[AGX_MAX_NORMAL_SOURCES];
-      unsigned operand[AGX_MAX_NORMAL_SOURCES];
+      struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
       for (unsigned i = 0; i < nR; ++i) {
          by_repeat[i] =
-            can_reload_by_repeat(ctx, R[i], ctx->W, room, &operand[i]);
+            can_reload_by_repeat(ctx, R[i], ctx->W, room, &plan[i]);
       }
 
       for (unsigned i = 0; i < nR; ++i) {
          for (unsigned j = 0; j < nR && by_repeat[i]; ++j) {
-            if (by_repeat[j] && repeat_reads(ctx, R[i], operand[i], R[j]))
+            if (by_repeat[j] && repeat_reads(ctx, R[i], &plan[i], R[j]))
                by_repeat[i] = false;
          }
       }
@@ -1303,7 +1346,7 @@ min_algorithm(struct spill_ctx *ctx)
             if (by_repeat[i] == (pass == 1)) {
                insert_reload(ctx, ctx->block,
                              agx_before_instr_logical(ctx->block, I), R[i],
-                             by_repeat[i], operand[i]);
+                             by_repeat[i], &plan[i]);
             }
          }
       }
