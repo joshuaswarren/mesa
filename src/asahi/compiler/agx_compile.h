@@ -894,6 +894,17 @@ unsigned agx_register_file_halves(const struct agx_device_key *dev);
  * from the register file and the occupancy steps; 0 means no cap. */
 unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);
 
+/* A tighter budget tried before agx_sampled_compute_register_cap(), one
+ * occupancy step further; 0 means no tighter step. */
+unsigned
+agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
+
+enum agx_sampled_cap_level {
+   AGX_SAMPLED_CAP_TIGHT = 0,
+   AGX_SAMPLED_CAP_LOOSE = 1,
+   AGX_SAMPLED_CAP_OFF = 2,
+};
+
 /* Vertex attributes a vertex prolog can hand to the main shader on this
  * device through the register ABI (AGX_ABI_VIN_ATTRIB): component i of the
  * compacted attribute slots occupies half-registers 2 * (8 + i) and the one

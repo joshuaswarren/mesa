@@ -16310,7 +16310,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, bool agx3_reg_float_consts,
-                         bool disable_sampled_cap,
+                         unsigned sampled_cap_level,
                          bool opt_select_shifted_half,
                          bool *did_select_shifted_half)
 {
@@ -16335,7 +16335,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
-   ctx->disable_sampled_cap = disable_sampled_cap;
+   ctx->sampled_cap_level = sampled_cap_level;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->agx3_reg_float_consts = agx3_reg_float_consts;
    if (ctx->is_preamble)
@@ -16698,17 +16698,19 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_validate(ctx, "agx_ra");
 
    if (ctx->ra_failed) {
-      /* If the optional sampled-compute occupancy cap tightened the file,
-       * drop it first and retry from the whole register file before giving
-       * up (including on RA_MEM exhaustion) or cutting the GPR budget. */
+      /* If an optional sampled-compute occupancy cap tightened the file,
+       * retry at the next looser cap, then from the whole register file,
+       * before giving up (including on RA_MEM exhaustion) or cutting the GPR
+       * budget. */
       if (ctx->sampled_cap_applied) {
-         assert(!disable_sampled_cap && !ra_budget_cut);
+         assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+         const unsigned next_level = ctx->sampled_cap_applied_level + 1;
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          *out = initial_out;
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0,
-            agx3_reg_float_consts, true, opt_select_shifted_half,
+            agx3_reg_float_consts, next_level, opt_select_shifted_half,
             did_select_shifted_half);
       }
 
@@ -16725,7 +16727,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16, agx3_reg_float_consts,
-            disable_sampled_cap, opt_select_shifted_half,
+            sampled_cap_level, opt_select_shifted_half,
             did_select_shifted_half);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
@@ -16737,15 +16739,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* The sampled-compute cap trades moderate static TPS spills for extra
     * resident threads. If it caused a spill storm (too large a spill frame,
     * too many scalar spills/fills, or loop-weighted spill traffic outpacing
-    * texture reads), drop the optional cap and retry from the whole file. */
+    * texture reads), retry at the next looser cap, then the whole file. */
    if (ctx->sampled_cap_applied && agx_sampled_cap_spills_excessive(ctx)) {
-      assert(!disable_sampled_cap && !ra_budget_cut);
+      assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+      const unsigned next_level = ctx->sampled_cap_applied_level + 1;
       ralloc_free(ctx);
       binary->size = initial_binary_size;
       *out = initial_out;
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0,
-         agx3_reg_float_consts, true, opt_select_shifted_half,
+         agx3_reg_float_consts, next_level, opt_select_shifted_half,
          did_select_shifted_half);
    }
 
@@ -16837,13 +16840,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
       if (frame_B > limit_B) {
          if (ctx->sampled_cap_applied) {
-            assert(!disable_sampled_cap && !ra_budget_cut);
+            assert(sampled_cap_level < AGX_SAMPLED_CAP_OFF && !ra_budget_cut);
+            const unsigned next_level = ctx->sampled_cap_applied_level + 1;
             ralloc_free(ctx);
             binary->size = initial_binary_size;
             *out = initial_out;
             return agx_compile_function_nir(
                nir, impl, key, binary, out, offset_out, 0,
-               agx3_reg_float_consts, true, opt_select_shifted_half,
+               agx3_reg_float_consts, next_level, opt_select_shifted_half,
                did_select_shifted_half);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
