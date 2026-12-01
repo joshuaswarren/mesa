@@ -62,6 +62,10 @@ static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_plan.spv.h"
 };
 
+static const uint32_t agx3_plan_fused_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_plan_fused.spv.h"
+};
+
 static const uint32_t agx3_refit_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_refit.spv.h"
 };
@@ -423,93 +427,160 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
                                           name, key_size, pipeline);
 }
 
-/* Plans and encodes a structure. With a build state that allows updates,
- * also saves the plan into the structure (HK_M5_REFIT_SAVE_PLAN). */
+struct hk_m5_build_item {
+   struct hk_agx3_plan_args plan;
+   VkDeviceAddress node_status;
+   VkDeviceAddress envelope_status;
+   const struct vk_acceleration_structure_build_state *save;
+};
+
+static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
+              "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
+
+/* Plans and encodes a batch of non-update M5 structures phase by phase so
+ * independent builds share each CDM barrier. Small builds (node_bound <=
+ * HK_AGX3_PLAN_FUSED_MAX_NODES) finish planning in a single workgroup during
+ * phase 0. Because instance encoding derives table offsets from the plan state
+ * and leaf_bound, node encoding, envelopes, and retained plan saves write
+ * disjoint regions and execute together without a trailing barrier between
+ * them. */
 static VkResult
-hk_cmd_build_agx3_from_ir_mode(VkCommandBuffer command_buffer,
-                        const struct hk_agx3_plan_args *args,
-                        VkDeviceAddress node_status,
-                        VkDeviceAddress envelope_status,
-                        bool single_leaf,
-                        const struct vk_acceleration_structure_build_state *save)
+hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
+                                const struct hk_m5_build_item *items,
+                                uint32_t count)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, command_buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const struct {
+   if (!count)
+      return VK_SUCCESS;
+
+   enum {
+      STAGE_PLAN,
+      STAGE_PLAN_FUSED,
+      STAGE_NODE,
+      STAGE_ENVELOPE,
+      STAGE_COUNT,
+   };
+   static const struct {
       const char *name;
       const uint32_t *code;
       size_t size;
       unsigned push_size;
-   } stages[] = {
-      {"hk-agx3-plan", agx3_plan_spv, sizeof(agx3_plan_spv), sizeof(*args)},
-      {"hk-agx3-node-encode", agx3_node_spv, sizeof(agx3_node_spv),
-       sizeof(struct hk_agx3_leaf_args)},
-      {"hk-agx3-as-envelope", agx3_envelope_spv, sizeof(agx3_envelope_spv),
-       sizeof(struct hk_agx3_envelope_args)},
+   } stages[STAGE_COUNT] = {
+      [STAGE_PLAN] = {"hk-agx3-plan", agx3_plan_spv, sizeof(agx3_plan_spv),
+                      sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED] = {"hk-agx3-plan-fused", agx3_plan_fused_spv,
+                            sizeof(agx3_plan_fused_spv),
+                            sizeof(struct hk_agx3_plan_args)},
+      [STAGE_NODE] = {"hk-agx3-node-encode", agx3_node_spv,
+                      sizeof(agx3_node_spv), sizeof(struct hk_agx3_leaf_args)},
+      [STAGE_ENVELOPE] = {"hk-agx3-as-envelope", agx3_envelope_spv,
+                          sizeof(agx3_envelope_spv),
+                          sizeof(struct hk_agx3_envelope_args)},
    };
-   VkPipeline pipeline[3];
-   VkPipelineLayout layout[3];
-   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+
+   uint32_t needed_mask = (1u << STAGE_NODE) | (1u << STAGE_ENVELOPE);
+   bool any_unfused = false;
+   for (uint32_t i = 0; i < count; ++i) {
+      const bool fused = items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      any_unfused |= !fused;
+      needed_mask |= 1u << (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+   }
+
+   VkPipeline pipeline[STAGE_COUNT] = {0};
+   VkPipelineLayout layout[STAGE_COUNT] = {0};
+   u_foreach_bit(st, needed_mask) {
       VkResult result = get_pipeline_spv(
-         dev, stages[i].name, stages[i].code, stages[i].size,
-         stages[i].push_size, &pipeline[i], &layout[i]);
+         dev, stages[st].name, stages[st].code, stages[st].size,
+         stages[st].push_size, &pipeline[st], &layout[st]);
       if (result != VK_SUCCESS)
          return result;
    }
 
-   vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            pipeline[0]);
-   const VkMemoryBarrier barrier = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-   };
-   for (unsigned i = 0; i < (single_leaf ? 1 : 5); ++i) {
-      unsigned phase = single_leaf ? 5 : i;
-      struct hk_agx3_plan_args push = *args;
-      push.phase = phase;
-      vk_common_CmdPushConstants(command_buffer, layout[0],
-                                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
-                                &push);
-      hk_cmd_dispatch_unaligned(command_buffer, args->node_bound, 1, 1);
-      vk_common_CmdPipelineBarrier(
-         command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-         0, 1, &barrier, 0, NULL, 0, NULL);
+   /* Phase 0 runs fused small plans alongside phase 0 of larger multi-phase
+    * plans, and also saves retained IR for updatable builds (which only reads
+    * the completed common IR and writes dst retained storage). */
+   unsigned bound_stage = STAGE_COUNT;
+   const unsigned plan_phases = any_unfused ? 5 : 1;
+   for (unsigned phase = 0; phase < plan_phases; ++phase) {
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_agx3_plan_args *args = &items[i].plan;
+         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+         if (phase > 0 && fused)
+            continue;
+         const unsigned stage = fused ? STAGE_PLAN_FUSED : STAGE_PLAN;
+         if (bound_stage != stage) {
+            vk_common_CmdBindPipeline(command_buffer,
+                                      VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      pipeline[stage]);
+            bound_stage = stage;
+         }
+         struct hk_agx3_plan_args push = *args;
+         push.phase = phase;
+         vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(push), &push);
+         hk_cmd_dispatch_unaligned(
+            command_buffer,
+            fused ? HK_AGX3_PLAN_FUSED_GROUP_SIZE
+                  : (phase == 4 ? 1 : args->node_bound),
+            1, 1);
+      }
+      if (phase == 0) {
+         for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].save) {
+               hk_m5_refit(command_buffer, items[i].save, HK_M5_REFIT_SAVE_IR);
+               bound_stage = STAGE_COUNT;
+            }
+         }
+      }
+      vk_bvh_build_barrier_compute_to_compute(command_buffer,
+                                              phase + 1 == plan_phases);
    }
 
-   /* The saved plan is read-only to the node and envelope jobs below. */
-   if (save)
-      hk_m5_refit(command_buffer, save, HK_M5_REFIT_SAVE_PLAN);
+   /* Save retained plans for updatable builds; reads finished plan scratch and
+    * writes dst plan storage, disjoint from node encoding and envelopes. */
+   for (uint32_t i = 0; i < count; ++i) {
+      if (items[i].save) {
+         hk_m5_refit(command_buffer, items[i].save, HK_M5_REFIT_SAVE_PLAN);
+         bound_stage = STAGE_COUNT;
+      }
+   }
 
-   const struct hk_agx3_leaf_args encode = {
-      .jobs = args->jobs, .status = node_status, .job_count = args->node_bound,
-      .counts = args->state,
-   };
-   const struct hk_agx3_envelope_args finish = {
-      .jobs = args->envelope, .status = envelope_status, .job_count = 1,
-   };
-   const bool instances = args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-   for (unsigned step = 0; step < 2; ++step) {
-      bool envelope = instances ? step == 0 : step == 1;
-      unsigned stage = envelope ? 2 : 1;
-      vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                               pipeline[stage]);
-      vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                envelope ? sizeof(finish) : sizeof(encode),
-                                envelope ? (const void *)&finish : (const void *)&encode);
-      if (envelope)
-         hk_cmd_dispatch_unaligned(command_buffer, 1, 1, 1);
-      else
-         hk_cmd_dispatch_indirect_addr(
-            command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
-      if (step == 0)
-         vk_common_CmdPipelineBarrier(command_buffer,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-            0, 1, &barrier, 0, NULL, 0, NULL);
+   /* Encode nodes and envelopes for every build in the batch with no barrier
+    * between them: TLAS instance encoding computes transform/pointer table
+    * offsets from counts->next_slot and leaf_bound directly. */
+   vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline[STAGE_NODE]);
+   for (uint32_t i = 0; i < count; ++i) {
+      const struct hk_agx3_plan_args *args = &items[i].plan;
+      const struct hk_agx3_leaf_args encode = {
+         .jobs = args->jobs,
+         .status = items[i].node_status,
+         .job_count = args->node_bound,
+         .counts = args->state,
+         .leaf_bound = args->leaf_bound,
+      };
+      vk_common_CmdPushConstants(command_buffer, layout[STAGE_NODE],
+                                 VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 sizeof(encode), &encode);
+      hk_cmd_dispatch_indirect_addr(
+         command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+   }
+
+   vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline[STAGE_ENVELOPE]);
+   for (uint32_t i = 0; i < count; ++i) {
+      const struct hk_agx3_plan_args *args = &items[i].plan;
+      const struct hk_agx3_envelope_args finish = {
+         .jobs = args->envelope,
+         .status = items[i].envelope_status,
+         .job_count = 1,
+      };
+      vk_common_CmdPushConstants(command_buffer, layout[STAGE_ENVELOPE],
+                                 VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 sizeof(finish), &finish);
+      hk_cmd_dispatch_unaligned(command_buffer, 1, 1, 1);
    }
    return VK_SUCCESS;
 }
@@ -521,8 +592,13 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         VkDeviceAddress node_status,
                         VkDeviceAddress envelope_status)
 {
-   return hk_cmd_build_agx3_from_ir_mode(command_buffer, args, node_status,
-                                       envelope_status, false, NULL);
+   const struct hk_m5_build_item item = {
+      .plan = *args,
+      .node_status = node_status,
+      .envelope_status = envelope_status,
+      .save = NULL,
+   };
+   return hk_cmd_build_agx3_batch_from_ir(command_buffer, &item, 1);
 }
 
 /* ---------------------------------------------------------------- */
@@ -688,48 +764,6 @@ hk_encode_as(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(vk_acceleration_structure, dst,
                   state->build_info->dstAccelerationStructure);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-   if (dev->m5_native_as) {
-      /* A build that allows updates keeps its IR topology and its plan;
-       * updates (hk_update_batched) refit and re-encode from them. */
-      const bool updatable = state->build_info->flags &
-         VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-      if (updatable) {
-         hk_m5_refit(commandBuffer, state, HK_M5_REFIT_SAVE_IR);
-         hk_flush_buffer_write_cp(commandBuffer);
-      }
-      struct hk_agx3_as_layout layout;
-      if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      const uint64_t scratch = state->build_info->scratchData.deviceAddress;
-      const uint64_t encode = scratch + state->scratch.header_offset +
-                              sizeof(struct vk_ir_header);
-      const struct hk_agx3_plan_args args = {
-         .intermediate_bvh = scratch + state->scratch.ir_offset,
-         .header = scratch + state->scratch.header_offset,
-         .nodes = encode + layout.nodes,
-         .jobs = encode + layout.jobs,
-         .envelope = encode + layout.envelope,
-         .state = encode + layout.state,
-         .output_bvh = hk_as_native_va(dst),
-         .root_offset = state->leaf_node_count *
-            hk_agx3_ir_leaf_size(vk_get_as_geometry_type(state->build_info)),
-         .leaf_bound = state->leaf_node_count,
-         .node_bound = layout.node_bound,
-         .slot_bound = layout.slot_bound,
-         .resource_id = dst->driver_resource_id,
-         .geometry_type = vk_get_as_geometry_type(state->build_info),
-      };
-      VkResult result = hk_cmd_build_agx3_from_ir_mode(
-         commandBuffer, &args, encode + layout.node_status,
-         encode + layout.envelope_status,
-         false, updatable ? state : NULL);
-      if (result != VK_SUCCESS)
-         vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
 
    VkGeometryTypeKHR geometry_type =
       vk_get_as_geometry_type(state->build_info);
@@ -1216,12 +1250,78 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
                    uint32_t build_count, bool flushed_compute_after_init_update_scratch)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   bool prepared = false;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* The common builder hands encoding the completed intermediate tree. */
+   /* The common builder hands encoding the completed intermediate tree (or
+    * update-scratch preparation for update-only calls). */
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
    hk_update_batched(commandBuffer, device, meta, build_args, states,
                      build_count);
+
+   if (dev->m5_native_as) {
+      struct hk_m5_build_item stack_items[32];
+      struct hk_m5_build_item *items =
+         build_count <= ARRAY_SIZE(stack_items)
+            ? stack_items
+            : malloc(build_count * sizeof(*items));
+      if (!items) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      uint32_t item_count = 0;
+      for (uint32_t i = 0; i < build_count; ++i) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+            continue;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                        state->build_info->dstAccelerationStructure);
+         struct hk_agx3_as_layout layout;
+         if (!hk_agx3_as_layout_init(state->leaf_node_count, &layout)) {
+            if (items != stack_items)
+               free(items);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         const bool updatable = (state->build_info->flags &
+            VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+         const uint64_t scratch = state->build_info->scratchData.deviceAddress;
+         const uint64_t encode = scratch + state->scratch.header_offset +
+                                 sizeof(struct vk_ir_header);
+         items[item_count++] = (struct hk_m5_build_item){
+            .plan = {
+               .intermediate_bvh = scratch + state->scratch.ir_offset,
+               .header = scratch + state->scratch.header_offset,
+               .nodes = encode + layout.nodes,
+               .jobs = encode + layout.jobs,
+               .envelope = encode + layout.envelope,
+               .state = encode + layout.state,
+               .output_bvh = hk_as_native_va(dst),
+               .root_offset = state->leaf_node_count *
+                  hk_agx3_ir_leaf_size(vk_get_as_geometry_type(state->build_info)),
+               .leaf_bound = state->leaf_node_count,
+               .node_bound = layout.node_bound,
+               .slot_bound = layout.slot_bound,
+               .resource_id = dst->driver_resource_id,
+               .geometry_type = vk_get_as_geometry_type(state->build_info),
+               .build_flags = state->build_info->flags,
+            },
+            .node_status = encode + layout.node_status,
+            .envelope_status = encode + layout.envelope_status,
+            .save = updatable ? state : NULL,
+         };
+      }
+      if (item_count) {
+         VkResult result =
+            hk_cmd_build_agx3_batch_from_ir(commandBuffer, items, item_count);
+         if (result != VK_SUCCESS)
+            vk_command_buffer_set_error(&cmd->vk, result);
+      }
+      if (items != stack_items)
+         free(items);
+      return;
+   }
+
+   bool prepared = false;
    for (uint32_t i = 0; i < build_count; i++) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
@@ -1623,7 +1723,6 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
             nonempty_ranges[n++] = ppBuildRangeInfos[i];
          }
       }
-      hk_flush_buffer_write_cp(commandBuffer);
    }
    /* Keep all remaining structures in one common build batch. */
    if (nonempty_count)
