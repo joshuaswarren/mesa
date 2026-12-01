@@ -7519,11 +7519,10 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* A half source feeding a 32-bit square-root step is widened exactly
-       * first. Apple's half-input step (agx3_alu_sqrt_step_half) is grounded
-       * only with a cached source and result, so the packer refuses the other
-       * forms. G17P keeps that native step, and its existing output. */
+       * first on AGX3B. Apple's half-input step (agx3_alu_sqrt_step_half) is
+       * grounded only with a cached source and result, so the packer refuses
+       * the other forms. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ctx->key->dev.chip != AGX_CHIP_G17P &&
           I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
           I->dest[0].size == AGX_SIZE_32 &&
           I->src[0].size == AGX_SIZE_16 &&

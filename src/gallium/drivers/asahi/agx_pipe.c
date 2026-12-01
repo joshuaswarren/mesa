@@ -485,8 +485,7 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
       (templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
        (templ->nr_samples <= 1 || templ->nr_samples == 2 ||
         templ->nr_samples == 4)) ||
-      (dev->params.chip_id == AGX_CHIP_ID_A18_PRO &&
-       templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
+      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
        templ->nr_samples <= 1);
 
    return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
@@ -3404,10 +3403,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
     */
    struct agx_device *dev = agx_device(pscreen);
    const bool timestamps =
-      agx_params_g18g_bringup_supported(&dev->params) ||
-            dev->chip == AGX_CHIP_G17S || dev->chip == AGX_CHIP_G17C
-         ? agx_kernel_binds_timestamps(dev)
-         : !agx_params_m5_supported(&dev->params);
+      agx_chip_hal300_path(dev->chip) ? agx_kernel_binds_timestamps(dev) : true;
    caps->query_timestamp = timestamps;
    caps->query_time_elapsed = timestamps;
    caps->query_so_overflow = true;
