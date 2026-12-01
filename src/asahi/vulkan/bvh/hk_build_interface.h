@@ -123,6 +123,17 @@ TYPE(hk_agx3_retained_state, 4);
 TYPE(hk_agx3_retained_job, 4);
 #endif
 
+/* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
+ * child slot: `blocks` quantized triangle blocks (QTB) and one record per
+ * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
+ * its records after them. The G15 unit hands the triangle program
+ * child slot + child for each candidate, so G15 leaves put the records
+ * first and the QTBs after them, in the same slots. */
+#define HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
+#define HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
+#define HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
+#define HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
+
 #define HK_AGX3_RETAINED_STATE_BYTES 32u
 #define HK_AGX3_RETAINED_JOB_BYTES 24u
 /* Levels of inner jobs an update encodes level by level. */
