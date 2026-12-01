@@ -1704,6 +1704,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
 }
 
+
 void
 hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -1712,9 +1713,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   /* A G18 indirect grid holds workgroup counts the GPU writes. The groups
+    * record reads that address itself and carries the local size, so no CPU
+    * read of the counts is possible or needed. */
+   const bool g18_groups =
+      g18 && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL && grid.ptr;
    if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != HK_CS_CDM ||
        !hk_g17p_compute_shader_supported(s, linked) ||
-       s->info.stage != MESA_SHADER_COMPUTE || agx_is_indirect(grid) ||
+       s->info.stage != MESA_SHADER_COMPUTE ||
+       (!g18_groups && agx_is_indirect(grid)) ||
       (!g18 && s->b.info.local_size) || s->b.info.uses_ray_traversal ||
        (g18 && (s->b.info.scratch_size || linked->b.scratch_size ||
                 s->b.info.agx3_spectpr_scratch_size ||
@@ -1727,7 +1734,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (!grid.count[0] || !grid.count[1] || !grid.count[2])
+   if (!g18_groups &&
+       (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
 
    struct hk_descriptor_state *descriptors = &cmd->state.cs.descriptors;
@@ -1866,7 +1874,12 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * The flags=5 chaining is grounded on hardware (rel24b+), unlike the
     * standalone flush word in hk_cdm_cache_flush, whose only grounded G18G
     * encoding is the flag-free tail. */
-   if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink)) {
+   const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
+   const bool recorded = g18_groups
+      ? agx3_g17g_native_indirect_groups_compute_launch_append(
+           &launch, grid.ptr, local, 5, &sink)
+      : agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink);
+   if (!recorded) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
