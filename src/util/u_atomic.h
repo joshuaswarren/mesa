@@ -229,8 +229,25 @@ __forceinline short _interlockedadd16(short volatile * _Addend, short _Value)
 #include <atomic.h>
 #include <assert.h>
 
-#define p_atomic_set(_v, _i) (*(_v) = (_i))
-#define p_atomic_read(_v) (*(_v))
+#if defined(USE_GCC_ATOMIC_BUILTINS)
+#define p_atomic_read_relaxed(_v) __atomic_load_n((_v), __ATOMIC_RELAXED)
+#define p_atomic_read(_v) __atomic_load_n((_v), __ATOMIC_ACQUIRE)
+#define p_atomic_set(_v, _i) __atomic_store_n((_v), (_i), __ATOMIC_RELEASE)
+#else
+/* Solaris runs in TSO mode. Preserve load ordering across the compiler
+ * as well as through the OS barrier. */
+#define p_atomic_read_relaxed(_v) (*(volatile __typeof__(*(_v)) *)(_v))
+#define p_atomic_set(_v, _i) do { \
+   membar_exit(); \
+   p_atomic_read_relaxed(_v) = (_i); \
+} while (0)
+
+#define p_atomic_read(_v) __extension__ ({ \
+   __typeof__(*(_v)) value = p_atomic_read_relaxed(_v); \
+   membar_consumer(); \
+   value; \
+})
+#endif
 
 #define p_atomic_dec_zero(v) (\
    sizeof(*v) == sizeof(uint8_t)  ? atomic_dec_8_nv ((uint8_t  *)(v)) == 0 : \
