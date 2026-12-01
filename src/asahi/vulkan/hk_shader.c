@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_shader.h"
+#include "hk_nir_loop_bound.h"
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
 #include "hk_nir_match_pointwise_clamp.h"
@@ -4384,7 +4385,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 bool is_multiview, VkShaderStageFlags next_stage_mask,
                 uint32_t set_layout_count,
                 struct vk_descriptor_set_layout *const *set_layouts,
-                enum hk_feature_key features, bool defer_min_lod)
+                enum hk_feature_key features, bool defer_min_lod,
+                struct hk_pack_loop_bound *pack_loop_bound)
 {
    const bool already_preprocessed = nir->info.io_lowered;
    bool lowered_complex = false;
@@ -4621,6 +4623,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool sparse_store_guards =
       dev->vk.enabled_features.sparseResidencyBuffer &&
       hk_sparse_buffer_unmapped(&dev->dev);
+
+   /* Push constants and grid intrinsics still have their canonical NIR form. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && pack_loop_bound &&
+       !pack_loop_bound->valid && !nir->info.internal)
+      hk_nir_compute_pack_loop_bound(nir, NULL, 0, pack_loop_bound);
 
    bool lowered_desc = false;
    NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors, rs, set_layout_count,
@@ -4936,7 +4943,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              enum hk_feature_key features)
 {
    hk_lower_nir_ex(dev, nir, rs, is_multiview, next_stage_mask,
-                   set_layout_count, set_layouts, features, false);
+                   set_layout_count, set_layouts, features, false, NULL);
 }
 
 /* Report a failed executable-preamble upload, so the caller's error path
@@ -9847,6 +9854,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool deferred_min_lod_in,
                   bool min_lod_lowered_in,
                   bool twin_for_min_lod,
+                  const struct hk_pack_loop_bound *pack_loop_bound,
                   struct hk_api_shader **shader_out)
 {
    VkResult result;
@@ -9903,6 +9911,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "mesh gl_NumWorkGroups under a task stage needs the task record");
    }
+   struct hk_pack_loop_bound local_pack_lb = {0};
+   if (pack_loop_bound && pack_loop_bound->valid)
+      local_pack_lb = *pack_loop_bound;
    bool deferred_min_lod = deferred_min_lod_in;
    bool min_lod_emulating = min_lod_lowered_in;
    if (!nir->info.io_lowered) {
@@ -9927,7 +9938,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                hk_nir_lower_input_attachments_to_outputs(lr_nir);
                hk_lower_nir_ex(dev, lr_nir, info->robustness, false,
                                info->next_stage_mask, info->set_layout_count,
-                               info->set_layouts, features, deferred_min_lod);
+                               info->set_layouts, features, deferred_min_lod, NULL);
                if (deferred_min_lod)
                   hk_lower_nir_post_tex(dev, lr_nir, info->robustness, false,
                                         false);
@@ -9940,7 +9951,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       hk_lower_nir_ex(dev, nir, info->robustness, false, info->next_stage_mask,
                       info->set_layout_count, info->set_layouts, features,
-                      deferred_min_lod);
+                      deferred_min_lod, &local_pack_lb);
    }
 
    /* Defer image-view minLod emulation until the physical device creates an
@@ -10938,15 +10949,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
       }
+      if (sw_stage == MESA_SHADER_COMPUTE && local_pack_lb.valid)
+         shader->pack_loop_bound = local_pack_lb;
       if (bs_cand && bs_cand->tiled_nir && sw_stage == MESA_SHADER_COMPUTE) {
          nir_shader *tiled_nir = bs_cand->tiled_nir;
          bs_cand->tiled_nir = NULL;
          struct hk_byte_stencil_variant *bs = calloc(1, sizeof(*bs));
          if (bs) {
             bs->plan = bs_cand->plan;
-            hk_lower_nir(dev, tiled_nir, info->robustness, false,
+            hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features);
+                         info->set_layouts, features, false,
+                            &bs->shader.pack_loop_bound);
             VkResult bs_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &bs->shader, sw_stage, true, NULL,
@@ -10971,9 +10985,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          struct hk_2d_stencil_variant *s2d = calloc(1, sizeof(*s2d));
          if (s2d) {
             s2d->plan = s2d_cand->plan;
-            hk_lower_nir(dev, tiled_nir, info->robustness, false,
+            hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features);
+                         info->set_layouts, features, false,
+                            &s2d->shader.pack_loop_bound);
             VkResult s2d_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &s2d->shader, sw_stage, true, NULL,
@@ -11015,9 +11030,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          struct hk_compute_opt_variant *co = calloc(1, sizeof(*co));
          if (co) {
             co->plan = co_cand->plan;
-            hk_lower_nir(dev, opt_nir, info->robustness, false,
+            hk_lower_nir_ex(dev, opt_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features);
+                         info->set_layouts, features, false,
+                            &co->shader.pack_loop_bound);
             VkResult co_res = hk_compile_nir(
                dev, pAllocator, opt_nir, info->flags, info->robustness, key,
                features, &co->shader, sw_stage, true, NULL,
@@ -11088,7 +11104,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             allocator, NULL, NULL, false, false,
                                             -1, false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, false,
-                                            false, false, shader_out);
+                                            false, false, NULL, shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -11136,7 +11152,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
-                                            false, false, for_min_lod,
+                                            false, false, for_min_lod, NULL,
                                             &shader);
    if (result == VK_SUCCESS && !for_min_lod && obj->min_lod_source &&
        !shader->min_lod_source) {
@@ -12026,6 +12042,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(lr_nirs, 0, sizeof(lr_nirs));
    memset(lr_infos, 0, sizeof(lr_infos));
    memset(has_ias, 0, sizeof(has_ias));
+   struct hk_pack_loop_bound pack_loop_bounds[shader_count];
+   memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    bool deferred_min_lod[shader_count];
    bool min_lod_lowered[shader_count];
    memset(deferred_min_lod, 0, sizeof(deferred_min_lod));
@@ -12129,7 +12147,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                hk_lower_nir_ex(dev, lr_nirs[i], info->robustness, is_multiview,
                                info->next_stage_mask, info->set_layout_count,
                                info->set_layouts, hk_features,
-                               deferred_min_lod[i]);
+                               deferred_min_lod[i], NULL);
                if (deferred_min_lod[i])
                   hk_lower_nir_post_tex(dev, lr_nirs[i], info->robustness,
                                         false, false);
@@ -12206,7 +12224,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
       hk_lower_nir_ex(dev, nir, info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
-                      info->set_layouts, hk_features, deferred_min_lod[i]);
+                      info->set_layouts, hk_features, deferred_min_lod[i],
+                      &pack_loop_bounds[i]);
       if (nir->info.stage == MESA_SHADER_FRAGMENT && has_mesh)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_fs_mesh_builtin_per_primitive, nir_metadata_control_flow,
@@ -12395,7 +12414,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                 co_cands[i].opt_nir ? &co_cands[i] : NULL,
                                 lr_nirs[i], &lr_infos[i], has_ias[i],
-                                deferred_min_lod[i], min_lod_lowered[i], false,
+                                deferred_min_lod[i], min_lod_lowered[i], false, &pack_loop_bounds[i],
                                 (struct hk_api_shader **)&shaders_out[i]);
       if (bs_cands[i].tiled_nir) {
          ralloc_free(bs_cands[i].tiled_nir);
