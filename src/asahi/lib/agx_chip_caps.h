@@ -270,12 +270,10 @@ enum agx_chip_cap {
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
 #define AGX_CAPS_AGX2                                                          \
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COOPERATIVE_MATRIX)
-
-/* What the measured G13 chips (G13G, G13X) add over the AGX2 set. */
-#define AGX_CAPS_G13                                                           \
-   (AGX_CAPS_AGX2 | AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED |                      \
-    AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_CDM_DEFER_FLUSH)
+    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COOPERATIVE_MATRIX |                   \
+    AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED | AGX_CAP_FOLD_SHARED_OFFSETS |        \
+    AGX_CAP_CDM_DEFER_FLUSH | AGX_CAP_PREAMBLE_BASES_LOW |                     \
+    AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS)
 
 /* What the five native AGX3 chips (G15G, G15S, G15C, G16G, G17P) share. */
 #define AGX_CAPS_NATIVE                                                        \
@@ -331,16 +329,10 @@ enum agx_chip_cap {
  * predicates do.
  */
 #define AGX_CHIP_CAPS(X, ...)                                                  \
-   X(G13G, AGX_CAPS_G13 | AGX_CAP_COMPUTE_SMART_WAITS, __VA_ARGS__)            \
-   X(G13X,                                                                     \
-     AGX_CAPS_G13 | AGX_CAP_PREAMBLE_BASES_LOW | AGX_CAP_COMPUTE_SMART_WAITS | \
-        AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,                                      \
-     __VA_ARGS__)                                                              \
+   X(G13G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
+   X(G13X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
-   X(G14X,                                                                     \
-     AGX_CAPS_AGX2 | AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_PREAMBLE_BASES_LOW | \
-        AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
-     __VA_ARGS__)                                                              \
+   X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \

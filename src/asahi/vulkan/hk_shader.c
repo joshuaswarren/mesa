@@ -429,68 +429,6 @@ hk_cf_list_has_ray_query(struct exec_list *cf_list)
    return false;
 }
 
-/* A ray query addressed through a non-constant array index. Unrolling the
- * loop that produces the index lets query arrays split into fixed native
- * contexts, so such loops are left to the unroller. */
-static bool
-hk_cf_list_has_indexed_ray_query(struct exec_list *cf_list)
-{
-   foreach_list_typed(nir_cf_node, node, node, cf_list) {
-      switch (node->type) {
-      case nir_cf_node_block:
-         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-            if (instr->type != nir_instr_type_intrinsic ||
-                !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic))
-               continue;
-            nir_deref_instr *deref =
-               nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]);
-            for (; deref && deref->deref_type != nir_deref_type_var;
-                 deref = nir_deref_instr_parent(deref)) {
-               if (deref->deref_type == nir_deref_type_array &&
-                   !nir_src_is_const(deref->arr.index))
-                  return true;
-            }
-         }
-         break;
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         if (hk_cf_list_has_indexed_ray_query(&nif->then_list) ||
-             hk_cf_list_has_indexed_ray_query(&nif->else_list))
-            return true;
-         break;
-      }
-      case nir_cf_node_loop:
-         if (hk_cf_list_has_indexed_ray_query(&nir_cf_node_as_loop(node)->body))
-            return true;
-         break;
-      default:
-         break;
-      }
-   }
-   return false;
-}
-
-/* Keep loops that run whole ray queries. Unrolled, each iteration copies
- * the complete traversal. Opt-in (ASAHI_M5_RQ_KEEP_LOOPS) until its CTS
- * qualification is complete. */
-static void
-hk_keep_m5_ray_query_loops(struct exec_list *cf_list)
-{
-   foreach_list_typed(nir_cf_node, node, node, cf_list) {
-      if (node->type == nir_cf_node_if) {
-         nir_if *nif = nir_cf_node_as_if(node);
-         hk_keep_m5_ray_query_loops(&nif->then_list);
-         hk_keep_m5_ray_query_loops(&nif->else_list);
-      } else if (node->type == nir_cf_node_loop) {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         if (hk_cf_list_has_ray_query(&loop->body) &&
-             !hk_cf_list_has_indexed_ray_query(&loop->body))
-            loop->control = nir_loop_control_dont_unroll;
-         hk_keep_m5_ray_query_loops(&loop->body);
-      }
-   }
-}
-
 static bool
 hk_nir_has_ray_query(nir_shader *nir)
 {
@@ -576,12 +514,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     */
    if (agx_chip_g17_m5(((struct hk_physical_device *)vk_pdev)->dev.chip))
       NIR_PASS(_, nir, agx_nir_lower_cmat_calls);
-
-   if (agx_chip_g17_m5(((struct hk_physical_device *)vk_pdev)->dev.chip) &&
-       debug_get_bool_option("ASAHI_M5_RQ_KEEP_LOOPS", false)) {
-      nir_foreach_function_impl(impl, nir)
-         hk_keep_m5_ray_query_loops(&impl->body);
-   }
 
    /* Must lower before io to temps */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -1331,6 +1263,106 @@ struct m5_bounded_offset {
    bool valid;
 };
 
+/* Low bits of a 32-bit offset proven from SSA: the value is congruent to
+ * `value` modulo 2^bits. bits == 32 means the value is known exactly. Fail
+ * closed (bits == 0) on phis, calls and unknown values. */
+struct m5_low_bits {
+   unsigned bits;
+   uint32_t value;
+};
+
+static uint32_t
+m5_low_mask(unsigned bits)
+{
+   return bits >= 32 ? UINT32_MAX : (1u << bits) - 1;
+}
+
+static struct m5_low_bits
+m5_offset_low_bits(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s))
+      return (struct m5_low_bits){32, nir_scalar_as_uint(s)};
+   if (!depth || s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return (struct m5_low_bits){0};
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+      return m5_offset_low_bits(nir_scalar_chase_alu_src(s, 0), depth - 1);
+   case nir_op_bcsel: {
+      /* Either arm: the low bits both arms agree on. */
+      struct m5_low_bits x =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      struct m5_low_bits y =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 2), depth - 1);
+      unsigned bits = MIN2(x.bits, y.bits);
+      const uint32_t diff = (x.value ^ y.value) & m5_low_mask(bits);
+      if (diff)
+         bits = ffs(diff) - 1;
+      return (struct m5_low_bits){bits, x.value & m5_low_mask(bits)};
+   }
+   case nir_op_iadd: case nir_op_isub: case nir_op_ior: case nir_op_ixor:
+   case nir_op_iand: {
+      struct m5_low_bits x =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      struct m5_low_bits y =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      unsigned bits = MIN2(x.bits, y.bits);
+      uint32_t v = op == nir_op_iadd ? x.value + y.value :
+                   op == nir_op_isub ? x.value - y.value :
+                   op == nir_op_ior ? x.value | y.value :
+                   op == nir_op_ixor ? x.value ^ y.value : x.value & y.value;
+      /* A constant mask also clears the bits below its lowest set bit. */
+      if (op == nir_op_iand) {
+         if (x.bits == 32)
+            bits = MAX2(bits, x.value ? ffs(x.value) - 1 : 32);
+         if (y.bits == 32)
+            bits = MAX2(bits, y.value ? ffs(y.value) - 1 : 32);
+      }
+      return (struct m5_low_bits){bits, v & m5_low_mask(bits)};
+   }
+   case nir_op_ishl: {
+      nir_scalar xs = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ys = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(ys))
+         return (struct m5_low_bits){0};
+      const unsigned shift = nir_scalar_as_uint(ys) & 31;
+      struct m5_low_bits x = m5_offset_low_bits(xs, depth - 1);
+      const unsigned bits = MIN2(x.bits + shift, 32);
+      return (struct m5_low_bits){bits, (x.value << shift) & m5_low_mask(bits)};
+   }
+   case nir_op_imul: case nir_op_amul: {
+      nir_scalar xs = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ys = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(xs) && !nir_scalar_is_const(ys))
+         return (struct m5_low_bits){0};
+      const uint32_t k = nir_scalar_as_uint(nir_scalar_is_const(xs) ? xs : ys);
+      if (!k)
+         return (struct m5_low_bits){32, 0};
+      struct m5_low_bits x = m5_offset_low_bits(
+         nir_scalar_is_const(xs) ? ys : xs, depth - 1);
+      /* amul may be computed from the low 24 bits of its operands, which
+       * still fixes the low 24 bits of the product. */
+      const unsigned bits = MIN2(x.bits + ffs(k) - 1,
+                                 op == nir_op_amul ? 24 : 32);
+      return (struct m5_low_bits){bits, (x.value * k) & m5_low_mask(bits)};
+   }
+   default:
+      return (struct m5_low_bits){0};
+   }
+}
+
+/* Whether term + k cannot wrap 32-bit unsigned arithmetic: the largest
+ * value congruent to the proven low bits plus k still fits. */
+static bool
+m5_offset_add_no_wrap(nir_scalar term, uint32_t k, unsigned depth)
+{
+   const struct m5_low_bits low = m5_offset_low_bits(term, depth);
+   if (low.bits >= 32)
+      return (uint64_t)low.value + k <= UINT32_MAX;
+   return (uint64_t)low.value + k < (1ull << low.bits);
+}
+
 static bool
 lower_aligned_uadd_sat_instr(nir_builder *b, nir_alu_instr *alu,
                              UNUSED void *data)
@@ -1353,8 +1385,10 @@ lower_aligned_uadd_sat_instr(nir_builder *b, nir_alu_instr *alu,
       return true;
    }
 
-   uint32_t mask = UINT32_MAX >> (32 - util_last_bit(k));
-   if (!m5_offset_aligned(term, mask, 12))
+   /* uadd_sat(X, k) is X + k unless X + k wraps. Proving that from X's low
+    * bits covers aligned X and also a record base such as 64 * i + 40, whose
+    * fields at +4 ... +20 cannot wrap even though X is only 8-aligned. */
+   if (!m5_offset_add_no_wrap(term, k, 12))
       return false;
 
    nir_def *sum = nir_iadd(b, nir_mov_scalar(b, term), nir_imm_int(b, k));
@@ -4523,9 +4557,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* A G17P image load does not see a store made earlier in the same
     * invocation; forward the stored value. Run it before the robust lowering
     * so the loads and stores it tracks are still unconditional. */
-   if (agx_chip_image_load_misses_own_store(dev->dev.chip) ||
-       (agx_chip_g17_m5(dev->dev.chip) &&
-        debug_get_bool_option("ASAHI_M5_IMAGE_STORE_FORWARD", false)))
+   if (agx_chip_image_load_misses_own_store(dev->dev.chip))
       NIR_PASS(lowered_complex, nir, hk_nir_forward_image_stores,
                lower_g17p_robust_images || native_robust_images ||
                   (features & HK_FEAT_NULL_DESCRIPTOR));
