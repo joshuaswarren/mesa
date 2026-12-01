@@ -3458,7 +3458,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
  * have only a single successor.
  */
 static void
-agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
+agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
+                           unsigned max_regs, const uint8_t *ncomps)
 {
    bool any_succ = false;
    unsigned nr_phi = 0;
@@ -3527,13 +3528,24 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
        * the phi destinations plus this block's live-outs.  Stay inside the
        * allocated file so the register count is unchanged. */
       agx_index temp = agx_null();
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           block->reg_to_ssa_out[RA_GPR]) {
          const uint32_t *out = block->reg_to_ssa_out[RA_GPR];
-         const unsigned top = ctx->max_reg + 1;
+         BITSET_DECLARE(live_out_gpr, AGX_NUM_REGS) = {0};
+         const unsigned bound = MIN2(max_regs, (unsigned)AGX_NUM_REGS);
+         for (unsigned r = 0; r < bound; ++r) {
+            if (out[r] != ~0u) {
+               const unsigned nr = MIN2((unsigned)ncomps[out[r]],
+                                        (unsigned)AGX_NUM_REGS - r);
+               BITSET_SET_COUNT(live_out_gpr, r, nr);
+            }
+         }
+         const unsigned top = MIN2(ctx->max_reg + 1, bound);
          for (unsigned reg = ALIGN_POT(reserved_size(ctx), 2);
               reg + 2 <= top; reg += 2) {
-            if (out[reg] != ~0u || out[reg + 1] != ~0u)
+            if (BITSET_TEST(live_out_gpr, reg) ||
+                BITSET_TEST(live_out_gpr, reg + 1))
                continue;
 
             bool touched = false;
@@ -5254,7 +5266,7 @@ agx_ra(agx_context *ctx)
 
    /* Insert parallel copies lowering phi nodes and exports */
    agx_foreach_block(ctx, block) {
-      agx_insert_parallel_copies(ctx, block);
+      agx_insert_parallel_copies(ctx, block, max_regs, ncomps);
    }
 
    lower_exports(ctx);
