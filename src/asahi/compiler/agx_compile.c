@@ -5360,10 +5360,11 @@ agx_lower_agx3_half_converts(agx_context *ctx)
             I->src[0].value != AGX_CONVERT_S8_TO_F)))
          continue;
 
-      /* M5 converts a signed byte to a half or a float natively (every
-       * byte value at every position of a half, both result widths, tested
-       * on G17C). G18 keeps the halfword fallback below. */
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_g18g &&
+      /* AGX3B (G16G/G17P) and M5 (AGX3C) convert a signed byte to a half or a
+       * float natively (every byte value at every position of a half, both
+       * result widths). G18 keeps the halfword fallback below. */
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) && !is_g18g &&
           I->src[0].value == AGX_CONVERT_S8_TO_F && I->round == AGX_ROUND_RTE &&
           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           I->src[1].size == AGX_SIZE_16 && !I->src[1].abs && !I->src[1].neg &&
@@ -9844,7 +9845,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * the word dies at its split and needs no copy. */
       const bool u2f32_byte_agx3b =
          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         src_sz == 32;
+         (src_sz == 32 || src_sz == 8);
       const bool u2f32_byte_agx3c =
          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          !b->shader->key->dev.emit_agx3d && (src_sz == 32 || src_sz == 8);
@@ -10017,7 +10018,8 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * register, so the byte of a u2u8/i2i8 of a half or 32-bit word needs no
        * mask (agx_nir_fold_byte_to_float, GLSL unpack8()). */
       if (src_sz == 8 &&
-          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !b->shader->key->dev.emit_agx3d &&
           !agx_is_g18g(&b->shader->key->dev)) {
          nir_scalar s = nir_scalar_chase_movs(
@@ -13617,9 +13619,9 @@ pre_preamble:
       NIR_PASS(late_progress, nir, agx_nir_lower_imul64, true);
 
    /* Before the shift fusions below rewrite the byte extracts it matches. */
-   /* M5 only: G18 legalizes byte conversions through its halfword forms
-    * (agx_lower_agx3_half_converts). */
-   if (m5 && !g18_scans) {
+   /* AGX3B (G16G/G17P) and M5 (AGX3C): G18 legalizes byte conversions through
+    * its halfword forms (agx_lower_agx3_half_converts). */
+   if ((agx3b || m5) && !g18_scans) {
       NIR_PASS(late_progress, nir, agx_nir_fold_byte_to_float);
       /* Unsigned byte-to-float stays on the direct AGX3C half-register path:
        * agx_emit_alu (u2f32) converts every byte of a word and the low byte of
