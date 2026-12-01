@@ -13,8 +13,10 @@
  */
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/layout/layout.h"
+#include "asahi/lib/agx_bg_eot_key.h"
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
+#include "asahi/libagx/compression_subtile.h"
 #include "asahi/vulkan/hk_g17p_compression.h"
 #include "asahi/vulkan/hk_g17p_decompress.h"
 #include "asahi/vulkan/hk_native_descriptor_pack.h"
@@ -60,9 +62,55 @@ check_kernel(const uint32_t *bin, const char *name)
    assert(info->scratch_size == 0);
 }
 
+static void
+check_r11_packed_subtiles(void)
+{
+   /* Expected metadata byte indices by 8x4 subtile row and column. */
+   static const unsigned morton[4][2] = {
+      {0, 2}, {1, 3}, {4, 6}, {5, 7},
+   };
+   static const struct {
+      uint64_t metadata;
+      uint32_t offsets_B[8];
+   } cases[] = {
+      {0x7f7f7f7f7f7f7f7full, {0, 128, 256, 384, 512, 640, 768, 896}},
+      {0x7f7f7f7f7f7f7f03ull,
+       {AGX3_R11_SUBTILE_NO_RAW, 4, 132, 260, 388, 516, 644, 772}},
+      {0x7f7f7f7f7f7f7f27ull,
+       {AGX3_R11_SUBTILE_NO_RAW, 40, 168, 296, 424, 552, 680, 808}},
+      {0x7f7f27037f7f0300ull,
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 5, 133,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 305, 433}},
+   };
+
+   for (unsigned y = 0; y < 16; ++y) {
+      for (unsigned x = 0; x < 16; ++x) {
+         const unsigned subtile = morton[y / 4][x / 8];
+         assert(agx3_r11_subtile_index(x, y) == subtile);
+         for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+            assert(agx3_r11_raw_subtile_offset_B(cases[c].metadata, x, y) ==
+                   cases[c].offsets_B[subtile]);
+            assert(agx3_r11_raw_subtile_offset_B(cases[c].metadata, x + 32,
+                                               y + 16) ==
+                   cases[c].offsets_B[subtile]);
+         }
+      }
+   }
+
+   /* Unknown encodings cannot contribute to the packed offsets, even when
+    * the selected byte is raw and the unknown byte comes after it.
+    */
+   assert(agx3_r11_raw_subtile_offset_B(0x7f7f7f7f7f7f7ffeull, 0, 4) ==
+          AGX3_R11_SUBTILE_NO_RAW);
+   assert(agx3_r11_raw_subtile_offset_B(0xff7f7f7f7f7f7f7full, 0, 0) ==
+          AGX3_R11_SUBTILE_NO_RAW);
+}
+
 int
 main(void)
 {
+   check_r11_packed_subtiles();
+
    /* The library of an M5 chip (g17g, Gen10 private compression) carries the
     * spill programs; g18g compiles as G17G without it. */
    assert(agx_chip_g17_m5(AGX_CHIP_G17G));
@@ -238,6 +286,20 @@ main(void)
    uint32_t r11_mode = UINT32_MAX;
    assert(hk_g17p_decompress_pack_mode(AGX_CHANNELS_R11G11B10, &r11_mode));
    assert(r11_mode == LIBAGX_AGX3_DECOMPRESS_R11G11B10);
+
+   /* G17S keeps the R11G11B10 class on stores. A raw R32 view would use
+    * a different compression class even though its texels have the same size.
+    */
+   const struct ail_layout r11_layout = {
+      .format = PIPE_FORMAT_R11G11B10_FLOAT,
+      .compressed = true,
+   };
+   const enum pipe_format g17s_pbe =
+      agx_rt0_pbe_format(AGX_CHIP_G17S, r11_layout.format);
+   assert(g17s_pbe == r11_layout.format);
+   assert(ail_is_view_compatible(&r11_layout, g17s_pbe));
+   assert(!ail_is_view_compatible(&r11_layout, PIPE_FORMAT_R32_UINT));
+
    /* Verify Gen10 (M5) channel-matched swizzles and R11G11B10 float type. */
    static const struct {
       enum agx_channels channels;

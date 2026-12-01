@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include "asahi/compiler/agx_nir_texture.h"
+#include "asahi/libagx/compression_subtile.h"
+#include "asahi/libagx/libagx.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/u_atomic.h"
@@ -6788,11 +6790,9 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
  *    words directly into the GPU-tiled body.
  *  - Reads from compressed B10G11R11 (CopyImageToBuffer, CopyImage) stay
  *    strictly read-only: each thread inspects the source 16x16 tile's 64-bit
- *    metadata word and loads the raw 32-bit word directly from the GPU-tiled
- *    body when it matches ail_tile_mode_uncompressed(PIPE_FORMAT_R11G11B10_FLOAT),
- *    falling back to compressed texture fetch plus NaN-preserving
- *    hk_pack_rgba() for compressed tiles written by render passes, fast
- *    clears, or shader image stores.
+ *    metadata word and loads raw 32-bit words from the packed body for
+ *    uncompressed 8x4 subtiles. Compressed subtiles go through a texture
+ *    fetch and NaN-preserving hk_pack_rgba().
  */
 enum hk_m5_r11_copy_src_mode {
    HK_M5_R11_COPY_SRC_HYBRID = 0,
@@ -6937,29 +6937,31 @@ build_m5_r11_copy_shader(const struct hk_m5_r11_copy_key *key)
             .align_mul = 8,
             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
-         /* Require the whole 64-bit tile uncompressed marker rather than a
-          * single 8x4 subtile byte: every transfer/decompress path writes the
-          * full tile word, whereas partial storage PBE writes or aliased
-          * garbage metadata can leave an isolated 0x7f byte in a tile that
-          * must still decode through the compressed texture unit. */
-         const uint64_t uncomp =
-            ail_tile_mode_uncompressed(PIPE_FORMAT_R11G11B10_FLOAT);
-         nir_def *is_uncomp = nir_iand(
-            b, nir_ieq_imm(b, nir_channel(b, meta_word, 0), (uint32_t)uncomp),
-            nir_ieq_imm(b, nir_channel(b, meta_word, 1),
-                        (uint32_t)(uncomp >> 32)));
+         nir_def *subtile_offset_B = libagx_r11_raw_subtile_offset_B(
+            b, nir_pack_64_2x32(b, meta_word), sx, sy);
 
          nir_def *word_raw = NULL, *word_comp = NULL;
-         nir_push_if(b, is_uncomp);
+         nir_push_if(b, nir_ine_imm(b, subtile_offset_B,
+                                   AGX3_R11_SUBTILE_NO_RAW));
          {
-            nir_def *src_addr = hk_m5_r11_copy_addr(
-               b, r11_copy_push(b, src_body), sx, sy,
+            nir_def *tile_addr = hk_m5_r11_copy_addr(
+               b, r11_copy_push(b, src_body),
+               nir_iand_imm(b, sx, ~15u), nir_iand_imm(b, sy, ~15u),
                r11_copy_push(b, src_pitch_or_tpr),
                r11_copy_push(b, src_tile_w_log2),
                r11_copy_push(b, src_tile_h_log2), true);
-            word_raw = nir_load_global(b, 1, 32, src_addr, .align_mul = 4,
-                                       .access = ACCESS_NON_WRITEABLE |
-                                                 ACCESS_CAN_REORDER);
+            nir_def *intra_px = nir_ior(
+               b, hk_nir_spread_bits(b, nir_iand_imm(b, sx, 7)),
+               nir_ishl_imm(b, hk_nir_spread_bits(b, nir_iand_imm(b, sy, 3)), 1));
+            nir_def *offset_B =
+               nir_iadd(b, subtile_offset_B, nir_ishl_imm(b, intra_px, 2));
+            nir_def *src_addr = nir_iadd(b, tile_addr, nir_u2u64(b, offset_B));
+
+            /* A packed subtile may start at an unaligned byte offset. */
+            nir_def *raw = nir_load_global(
+               b, 4, 8, src_addr, .align_mul = 1,
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            word_raw = nir_pack_32_4x8(b, raw);
          }
          nir_push_else(b, NULL);
          {
