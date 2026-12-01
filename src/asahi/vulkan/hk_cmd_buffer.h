@@ -909,6 +909,10 @@ struct hk_g17p_bg_eot_cache_entry {
    bool valid;
 };
 
+struct hk_g17p_bg_eot_cache_entry *
+hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                         bool incomplete_render_area);
+
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
