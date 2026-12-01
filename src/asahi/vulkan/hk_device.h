@@ -173,7 +173,7 @@ struct hk_device {
        * may_alias_memory, which was left false
        * (hk_device_may_alias_memory()). */
       bool dynamic;
-      /* ASAHI_M5_HOST_ALIAS_TRACE=1. */
+      /* ASAHI_MESA_DEBUG=hktrace. */
       bool trace;
       /* The memory-scoped strong flush, written over every patch site
        * (struct hk_alias_site). */
@@ -585,7 +585,7 @@ hk_cdm_alias_scope_unpatched(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
-/* What made alias_live leave 0 (ASAHI_M5_HOST_ALIAS_TRACE). */
+/* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
    HK_ALIAS_CAUSE_SPARSE,

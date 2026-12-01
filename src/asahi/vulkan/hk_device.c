@@ -969,7 +969,7 @@ hk_device_may_alias_memory(const struct hk_device *dev,
           !instance->drirc.misc.host_memory_import_read_only;
 }
 
-/* ASAHI_M5_HOST_ALIAS_TRACE=1: name at device creation every enabled feature
+/* ASAHI_MESA_DEBUG=hktrace: name at device creation every enabled feature
  * or extension through which memory can get a second GPU address
  * (hk_device_may_alias_memory()), and the rule the device took. */
 static void
@@ -1071,7 +1071,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
    dev->host_alias.trace = agx_chip_g17_m5(pdev->dev.chip) &&
-      debug_get_bool_option("ASAHI_M5_HOST_ALIAS_TRACE", false);
+      (pdev->dev.debug & AGX_DBG_HKTRACE);
    /* A device whose dependencies always take memory scope has none to
     * decide per resource (agx_cdm_ordering_memory_scope()). */
    if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
@@ -1113,11 +1113,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
-   /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
-    * Off by default; pays CPU to skip wake-up latency on short submit->signal
-    * round trips. */
-   dev->vk.sync_wait_poll_us =
-      CLAMP(debug_get_num_option("HK_SUBMIT_POLL_US", 0), 0, 1000000);
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
     * the dies it was measured on (agx2_cdm_barrier_default_word()), the
