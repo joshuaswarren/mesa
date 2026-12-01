@@ -1289,3 +1289,148 @@ TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
    nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
    ralloc_free(b.shader);
 }
+
+/* ushr(iand(x, mask), k) folds to ubitfield_extract and adjacent slices merge. */
+TEST(SharedByteOffsets, BitfieldSlicesMaskShiftAndMerge)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-merge");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+
+   nir_def *lo = nir_iand_imm(&b, x, 0x3);
+   nir_def *hi = nir_ishl_imm(&b, nir_ushr_imm(&b, nir_iand_imm(&b, x, 0xc), 2), 2);
+   nir_def *merged = nir_ior(&b, lo, hi);
+   nir_store_global(&b, merged, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-merge result");
+
+   unsigned iors = 0, iands = 0, ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ior)
+            iors++;
+         else if (alu->op == nir_op_iand)
+            iands++;
+         else if (alu->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(iors, 0u);
+   EXPECT_EQ(ushrs, 0u);
+   EXPECT_EQ(iands, 1u);
+   ralloc_free(b.shader);
+}
+
+/* ushr(ishl(x, a), k) cancels only when x << a cannot wrap 32 bits. */
+TEST(SharedByteOffsets, BitfieldSlicesWrapGuard)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-wrap");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *bounded = nir_iand_imm(&b, x, 0xff);
+   nir_def *safe = nir_ushr_imm(&b, nir_ishl_imm(&b, bounded, 4), 2);
+   nir_def *unsafe = nir_ushr_imm(&b, nir_ishl_imm(&b, x, 4), 2);
+   nir_store_global(&b, nir_iadd(&b, safe, unsafe), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-wrap result");
+
+   unsigned ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(ushrs, 1u);
+   ralloc_free(b.shader);
+}
+
+static uint32_t
+eval_u32_nir(nir_def *def, const uint32_t *push_vals)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(instr)->value[0].u32;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      EXPECT_EQ(intr->intrinsic, nir_intrinsic_load_push_constant);
+      uint32_t off = nir_src_as_uint(intr->src[0]);
+      return push_vals[off / 4];
+   }
+   EXPECT_EQ(instr->type, nir_instr_type_alu);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   auto src = [&](unsigned i) {
+      return eval_u32_nir(alu->src[i].src.ssa, push_vals);
+   };
+   switch (alu->op) {
+   case nir_op_mov:
+      return src(0);
+   case nir_op_iadd:
+      return src(0) + src(1);
+   case nir_op_ior:
+      return src(0) | src(1);
+   case nir_op_iand:
+      return src(0) & src(1);
+   case nir_op_ishl:
+      return src(0) << (src(1) & 31u);
+   case nir_op_ushr:
+      return src(0) >> (src(1) & 31u);
+   case nir_op_ubitfield_extract: {
+      uint32_t v = src(0), off = src(1), bits = src(2);
+      return bits >= 32 ? v : ((v >> off) & ((1u << bits) - 1u));
+   }
+   case nir_op_imadshl_agx:
+      return src(0) * src(1) + (src(2) << (src(3) & 31u));
+   default:
+      ADD_FAILURE() << "unexpected nir op " << nir_op_infos[alu->op].name;
+      return 0;
+   }
+}
+
+/* Over-budget (> 8 terms) associative tree with mergeable slices must abandon
+ * the rewrite instead of dropping operands beyond the 8-term buffer. */
+TEST(SharedByteOffsets, BitfieldSlicesOverBudgetPreservesValue)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-over-budget-8");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *t[7];
+   for (unsigned i = 0; i < 7; i++)
+      t[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, (i + 1) * 4),
+                                    .range = 4);
+
+   /* 10-term tree (9 in left subtree + t7 at root, exceeding the 8-term
+    * collector): s0 sits in l0 and s1 sits in l1 so no proper subtree holds
+    * both slices. */
+   nir_def *s0 = nir_iand_imm(&b, x, 0xfu);
+   nir_def *s1 = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 4);
+   nir_def *t7 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 32), .range = 4);
+   nir_def *l0 = nir_iadd(&b, nir_iadd(&b, s0, t[0]), nir_iadd(&b, t[1], t[2]));
+   nir_def *l1 =
+      nir_iadd(&b, nir_iadd(&b, nir_iadd(&b, t[3], t[4]), nir_iadd(&b, t[5], s1)),
+               t[6]);
+   nir_def *root = nir_iadd(&b, nir_iadd(&b, l0, l1), t7);
+   nir_intrinsic_instr *st =
+      nir_store_global(&b, root, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   uint32_t vals[9] = {
+      0x12345678u, /* x */
+      0x00010001u, 0x00020003u, 0x00040005u, 0x00060007u, 0x00080009u,
+      0x000a000bu, 0x000c000du, 0x000e000fu,
+   };
+   const uint32_t expected = eval_u32_nir(st->src[0].ssa, vals);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-over-budget-8 result");
+
+   const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
+   EXPECT_EQ(actual, expected);
+   ralloc_free(b.shader);
+}
