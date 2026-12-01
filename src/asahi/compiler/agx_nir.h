@@ -116,6 +116,10 @@ struct nir_def *agx_nir_quad_ddy(struct nir_builder *b, struct nir_def *v);
  * still guarantees it for any AGX3 target. */
 bool agx_nir_lower_shared_element_index(struct nir_shader *s);
 bool agx_nir_opt_shared_byte_offsets(struct nir_shader *s);
+/* Byte stride of the index immediate of AGX2 I32 lload/lstore, measured on the
+ * chips with AGX_CAP_FOLD_SHARED_OFFSETS (four 32-bit elements per unit). */
+#define G13X_I32_SHARED_INDEX_UNIT_B 16
+bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
