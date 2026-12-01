@@ -30,8 +30,29 @@ case "$repository" in
   *) usage ;;
 esac
 
+pr_is_eligible() {
+  jq -e --arg repo "$repository" --arg base "$base" --arg head "$head" \
+    --arg checkout "$checkout" '
+    .state == "open" and
+    (.author_association == "MEMBER" or .author_association == "OWNER") and
+    .user.type == "User" and
+    .base.repo.full_name == $repo and .base.ref == $base and
+    .head.repo.full_name == $repo and .head.repo.id == .base.repo.id and
+    .head.sha == $head and
+    (if $repo == "aurora-silicon/mesa" then
+      .mergeable == true and .merge_commit_sha == $checkout
+    else $checkout == $head end)
+  ' >/dev/null <<<"$pr"
+}
+
 case "$command" in
   dispatch)
+    pr=$(gh api "repos/$repository/pulls/$number")
+    if ! pr_is_eligible || [[ "$(jq -er '.user.id | numbers' <<<"$pr")" != "${GITHUB_ACTOR_ID:?}" ]]; then
+      printf 'PR %s will use the GitHub-hosted check.\n' "$number"
+      exit 0
+    fi
+    printf 'dispatched=true\n' >> "${GITHUB_OUTPUT:?}"
     request=$(jq -n --arg ref "$base" --arg number "$number" --arg head "$head" \
       --arg checkout "$checkout" --arg source "$source_run" --arg repository "$repository" '
       {ref: $ref, return_run_details: true, inputs: {
@@ -72,18 +93,7 @@ case "$command" in
     # Only the protected parent workflow may admit revisions to the runner.
     [[ "${GITHUB_EVENT_NAME:?}" == workflow_dispatch && "${GITHUB_REF:?}" == "refs/heads/$base" ]] || usage
     pr=$(gh api "repos/$repository/pulls/$number")
-    if ! jq -e --arg repo "$repository" --arg base "$base" --arg head "$head" \
-      --arg checkout "$checkout" '
-      .state == "open" and
-      (.author_association == "MEMBER" or .author_association == "OWNER") and
-      .user.type == "User" and
-      .base.repo.full_name == $repo and .base.ref == $base and
-      .head.repo.full_name == $repo and .head.repo.id == .base.repo.id and
-      .head.sha == $head and
-      (if $repo == "aurora-silicon/mesa" then
-        .mergeable == true and .merge_commit_sha == $checkout
-      else $checkout == $head end)
-    ' >/dev/null <<<"$pr"; then
+    if ! pr_is_eligible; then
       printf 'PR %s is no longer eligible for the requested GCP revision.\n' "$number" >&2
       exit 1
     fi
