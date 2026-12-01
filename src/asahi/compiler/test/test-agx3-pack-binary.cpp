@@ -19816,7 +19816,7 @@ block_store_b(uint16_t x, uint16_t y, bool kill, int lane_class,
    else if (kind == AGX3_BLOCK_STORE_INDEX_UNIFORM)
       img.insert(img.end(), {{59, 3}, {60, 2}, {53, index}, {17, 1}});
    else
-      img.insert(img.end(), {{59, 2}, {60, 2}, {52, index}, {22, 1},
+      img.insert(img.end(), {{59, 2}, {60, 2}, {52, index}, {17, 1}, {22, 1},
                              {63, index_kill}});
    const std::vector<uint8_t> store = compose_b(AGX3_MN_imgwblk, img);
    v.insert(v.end(), store.begin(), store.end());
@@ -19914,11 +19914,19 @@ TEST_F(AGX3PackBinary, ComputeImageblockBlockStorePacks)
    const std::vector<uint8_t> store =
       block_store_b(8, 10, false, 3, 12, AGX3_BLOCK_STORE_INDEX_REGISTER, 12,
                     false);
+   const size_t imgwblk_length = 12;
+   const size_t imgwblk_offset = want.size() + store.size() - imgwblk_length;
    want.insert(want.end(), store.begin(), store.end());
    struct agx3_encoded_end end;
    ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
    append(want, end.bytes, end.length);
-   EXPECT_EQ(pack(b), want);
+   const auto packed = pack(b);
+   ASSERT_EQ(packed, want);
+   uint64_t fields[AGX3_MAX_FIELDS];
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + imgwblk_offset,
+                         imgwblk_length, AGX3_MN_imgwblk, fields), 0);
+   EXPECT_EQ(fields[17], 1u) << "staging wait on slot 1";
+   EXPECT_EQ(fields[22], 1u) << "wait on slot 6";
 }
 
 /* A decoupled 8x32 compute upload writes four explicit-coordinate pixels per
