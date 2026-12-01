@@ -59,6 +59,7 @@ jobs:
         id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_CHECKOUT: ${{ github.sha }}
@@ -87,6 +88,7 @@ jobs:
           BUILD_RUNNER: ${{ inputs.build_runner }}
           GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
           GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
           PR_NUMBER: ${{ inputs.pr_number }}
           PR_HEAD: ${{ inputs.pr_head }}
           PR_CHECKOUT: ${{ inputs.pr_checkout }}
