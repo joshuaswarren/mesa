@@ -30,6 +30,23 @@ case "$repository" in
   *) usage ;;
 esac
 
+load_pr() {
+  local delay
+  pr=$(gh api "repos/$repository/pulls/$number")
+  [[ "$repository" == aurora-silicon/mesa ]] || return 0
+
+  # GitHub computes the test merge asynchronously. Retry a pending result
+  # while this is still the same open PR revision.
+  for delay in 1 2 4 8; do
+    if ! jq -e --arg head "$head" \
+      '.state == "open" and .head.sha == $head and .mergeable == null' >/dev/null <<<"$pr"; then
+      break
+    fi
+    sleep "$delay"
+    pr=$(gh api "repos/$repository/pulls/$number")
+  done
+}
+
 pr_is_eligible() {
   jq -e --arg repo "$repository" --arg base "$base" --arg head "$head" \
     --arg checkout "$checkout" '
@@ -47,7 +64,7 @@ pr_is_eligible() {
 
 case "$command" in
   dispatch)
-    pr=$(gh api "repos/$repository/pulls/$number")
+    load_pr
     if ! pr_is_eligible || [[ "$(jq -er '.user.id | numbers' <<<"$pr")" != "${GITHUB_ACTOR_ID:?}" ]]; then
       printf 'PR %s will use the GitHub-hosted check.\n' "$number"
       exit 0
@@ -92,9 +109,14 @@ case "$command" in
   resolve)
     # Only the protected parent workflow may admit revisions to the runner.
     [[ "${GITHUB_EVENT_NAME:?}" == workflow_dispatch && "${GITHUB_REF:?}" == "refs/heads/$base" ]] || usage
-    pr=$(gh api "repos/$repository/pulls/$number")
+    load_pr
     if ! pr_is_eligible; then
       printf 'PR %s is no longer eligible for the requested GCP revision.\n' "$number" >&2
+      if [[ "$repository" == aurora-silicon/mesa ]]; then
+        jq -c --arg requested "$checkout" \
+          '{state, author_association, head: .head.sha, mergeable,
+            requested_merge: $requested, current_merge: .merge_commit_sha}' >&2 <<<"$pr"
+      fi
       exit 1
     fi
     repo_id=$(jq -er '.base.repo.id | numbers' <<<"$pr")
