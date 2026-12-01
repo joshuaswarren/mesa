@@ -361,6 +361,17 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 }
 
 static bool
+agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
+{
+   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
+    * shares its G17P profile, but direct copies win on compressed textures.
+    * A storage transition on the driver thread can change the modifier.
+    */
+   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
+          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
+}
+
+static bool
 agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
                        struct pipe_resource *prsc, unsigned plane,
                        unsigned layer, unsigned level,
@@ -1861,7 +1872,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
-   rsrc->modifier = new_res->modifier;
+   p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
 
@@ -3514,16 +3525,6 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
 
    caps->invalidate_pbo_upload_destination = true;
 
-   /* The PBO upload draw writes through the PBE in a render pass, as
-    * Borealis's buffer-to-image copy does: a 2048x2048 RGBA8 upload into a
-    * compressed texture takes 97 us there and 492 us in the imageblock
-    * kernel of agx_image_copy_buffer() (M4 Pro). Into an uncompressed
-    * texture the two are within 10% on the GPU and the draws pipeline
-    * better. agx_image_copy_buffer() still takes the uploads that draw
-    * cannot do, and rusticl's buffer-to-image copies.
-    */
-   caps->prefer_pbo_upload_draw = true;
-
    caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->endianness = PIPE_ENDIAN_LITTLE;
 
@@ -3968,6 +3969,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->resource_from_handle = agx_resource_from_handle;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
+   screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;
    screen->set_damage_region = agx_resource_set_damage_region;
    screen->get_timestamp = agx_get_timestamp;
