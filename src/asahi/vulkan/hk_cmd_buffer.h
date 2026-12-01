@@ -4524,6 +4524,7 @@ uint64_t hk_apply_conditional_rendering(struct hk_cmd_buffer *cmd,
 
 void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                     bool after_gfx);
+void hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr);
 /* Launch libagx_copy_timestamps for count copies in cs, the open
  * timestamp-only compute stream, which is ordered after the stamps they
  * read. */

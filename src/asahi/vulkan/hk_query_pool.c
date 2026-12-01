@@ -420,6 +420,32 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* Free the geometry heap whose descriptor is at heap_addr after this pass,
+ * recording in dev->rodata.heap_overflow whether an allocation of the pass ran
+ * past it (LIBAGX_IMM_WRITE_HEAP_RESET; hk_check_status() reports it). */
+void
+hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
+{
+   static_assert(offsetof(struct poly_heap, size) ==
+                    offsetof(struct poly_heap, bottom) + sizeof(uint32_t),
+                 "libagx_write_u32s reads size after bottom");
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   if (!cs)
+      return;
+
+   const uint64_t bottom = heap_addr + offsetof(struct poly_heap, bottom);
+   const struct libagx_imm_write imm = {
+      .address = bottom,
+      .value = (uint32_t)(dev->rodata.heap_overflow_addr - bottom),
+      .kind = LIBAGX_IMM_WRITE_HEAP_RESET,
+   };
+   if (!cs->imm_writes.data)
+      cs->imm_writes = UTIL_DYNARRAY_INIT;
+   util_dynarray_append(&cs->imm_writes, imm);
+}
+
 void
 hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                bool after_gfx)

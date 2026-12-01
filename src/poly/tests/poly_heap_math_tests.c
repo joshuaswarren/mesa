@@ -27,6 +27,12 @@ main(void)
    assert(poly_heap_allocation_fits(0, 32, 64));
    assert(poly_heap_allocation_fits(32, 32, 64));
 
+   assert(poly_heap_next_bottom(16, 47, 64) == 64);
+   assert(poly_heap_next_bottom(16, 49, 64) == POLY_HEAP_EXHAUSTED);
+   assert(poly_heap_next_bottom(0, UINT32_MAX, UINT32_MAX) == POLY_HEAP_EXHAUSTED);
+   assert(poly_heap_next_bottom(16, UINT64_MAX, 64) == POLY_HEAP_EXHAUSTED);
+   assert(poly_heap_next_bottom(POLY_HEAP_EXHAUSTED, 0, UINT32_MAX) == POLY_HEAP_EXHAUSTED);
+
    puts("poly_heap_math_tests: PASS");
    return 0;
 }

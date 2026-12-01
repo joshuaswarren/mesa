@@ -7735,7 +7735,7 @@ hk_device_ensure_geometry_heap_slot(struct hk_device *dev, uint8_t slot)
 
    perf_debug_dev(&dev->dev, "Allocating geometry heap slot %u", slot);
 
-   const size_t size = 128 * 1024 * 1024;
+   const size_t size = HK_GEOMETRY_HEAP_SIZE_B;
    struct agx_bo *heap =
       agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
    if (!heap) {
@@ -7820,16 +7820,14 @@ hk_heap(struct hk_cmd_buffer *cmd)
          dev->rodata.heap + (uint64_t)slot * sizeof(struct poly_heap);
       if (hk_heap_ring_enabled(dev)) {
          hk_sync_heap_slot_used(cmd, slot);
-         hk_queue_write(cmd, addr + offsetof(struct poly_heap, bottom), 0,
-                        true /* after gfx */);
+         hk_queue_reset_heap(cmd, addr);
       } else {
          /* One device-wide bump allocator: every pass that uses it runs after
           * every earlier stream and its free runs after the pass. */
          hk_sync_heap_used(cmd);
 
          /* Zeroing the allocated index frees everything */
-         hk_queue_write(cmd, addr + offsetof(struct poly_heap, bottom), 0,
-                        true /* after gfx */);
+         hk_queue_reset_heap(cmd, addr);
       }
 
       cmd->uses_heap = true;
