@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           mountpoint -q /var/lib/aurora-ci
-          path=/var/lib/aurora-ci/cache-seeds/mesa-fedora44
+          path=/var/lib/aurora-ci/toolchains/cache-seeds/mesa-fedora44
           mkdir -p "$path"
           key="$SEED_PREFIX$(date -u +%G-W%V)"
           {
