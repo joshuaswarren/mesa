@@ -35,7 +35,7 @@
 #include "agx_vdm_tessellate_core.h"
 #include "decode.h"
 
-_Static_assert(sizeof(struct drm_asahi_params_global) == 616,
+_Static_assert(sizeof(struct drm_asahi_params_global) == 624,
                "drm_asahi_params_global ABI");
 _Static_assert(offsetof(struct drm_asahi_params_global, usc_generation) == 592,
                "USC generation ABI");
@@ -47,6 +47,9 @@ _Static_assert(offsetof(struct drm_asahi_params_global, memory_limit) == 600,
 _Static_assert(offsetof(struct drm_asahi_params_global,
                         client_memory_limit) == 608,
                "client memory limit ABI");
+_Static_assert(offsetof(struct drm_asahi_params_global,
+                        max_mesh_workgroups) == 616,
+               "mesh workgroup bound ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_LEGACY == 0, "legacy HAL ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_200 == 200, "HAL200 ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_300 == 300, "HAL300 ABI");

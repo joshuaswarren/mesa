@@ -112,16 +112,19 @@ test_get_params_tail_detection(void)
    fake_kernel_params.memory_limit = 0;
    fake_kernel_params.client_memory_limit = 0;
    got = dev.ops.get_params(&dev, &dev.params, sizeof(dev.params));
-   assert((size_t)got == full_size);
+   /* The kernel does not write back the size: the request's comes back. */
+   assert((size_t)got == sizeof(dev.params));
    assert(dev.params.memory_limit == 0);
    assert(dev.params.client_memory_limit == 0);
    assert(!dev.is_virtio && (size_t)got >= full_size);
+   /* Fields past the kernel's reply stay zero. */
+   assert(dev.params.max_mesh_workgroups == 0);
 
    /* Current 616-byte Aurora kernel with active device and client limits. */
    fake_kernel_params.memory_limit = kernel_pct_of(MIB(63742), 67);
    fake_kernel_params.client_memory_limit = kernel_pct_of(MIB(63742), 50);
    got = dev.ops.get_params(&dev, &dev.params, sizeof(dev.params));
-   assert((size_t)got == full_size);
+   assert((size_t)got == sizeof(dev.params));
    assert(dev.params.memory_limit == fake_kernel_params.memory_limit);
    assert(dev.params.client_memory_limit ==
           fake_kernel_params.client_memory_limit);
