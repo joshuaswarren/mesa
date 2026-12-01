@@ -1780,6 +1780,12 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
             const bool hoist_b = first_sample[best] < window;
             if (hoist_i != hoist_b)
                better = hoist_i;
+            else if (hoist_i && in_flight && !chained_loads &&
+                     first_sample[i] != first_sample[best])
+               /* Within a flat in-flight load window, prefer issuing the
+                * earlier load ordinal ahead of downstream consumers whose
+                * memory-ordering edges also place them inside the window. */
+               better = first_sample[i] < first_sample[best];
             else if (interleave_in_flight && t != best_t &&
                      ((in_flight && chained_loads && hoist_i) ||
                       (!hoist_i && first_sample[i] == ~0u &&
