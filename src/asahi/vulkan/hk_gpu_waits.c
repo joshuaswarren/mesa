@@ -259,6 +259,16 @@ hk_gpu_waits_note_signals(struct hk_device *dev, const struct hk_queue *queue,
    if (!gw->enabled || !signal_count)
       return;
 
+   bool any_binary = false;
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      if (!(signals[i].sync->flags & VK_SYNC_IS_TIMELINE)) {
+         any_binary = true;
+         break;
+      }
+   }
+   if (!any_binary)
+      return;
+
    simple_mtx_lock(&gw->lock);
    for (uint32_t i = 0; i < signal_count; ++i) {
       const struct vk_sync *sync = signals[i].sync;

@@ -1904,6 +1904,17 @@ hk_host_flush_names_earlier(const uint16_t barrier[HK_SYNC_NUM_SQ],
    return false;
 }
 
+#define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
+
+static inline void
+hk_queue_reset_submit_payload(struct hk_queue *queue)
+{
+   if (queue->submit_payload.capacity > HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN)
+      util_dynarray_fini(&queue->submit_payload);
+   else
+      util_dynarray_clear(&queue->submit_payload);
+}
+
 /* Submits the recordings of `submit`. With submit packing these are the
  * submission's packets and the command buffers it left alone; `original`
  * is the application's submission, and `extra_bos` are the buffers the
@@ -2086,6 +2097,17 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* Reuse the per-queue ioctl payload buffer across submissions so multi-pass
+    * submits do not allocate, grow, and free on every vkQueueSubmit(). */
+   util_dynarray_clear(&queue->submit_payload);
+   const unsigned est_payload_bytes =
+      MAX2(1024u, MIN2(command_count, 1024u) * 512u);
+   if (!util_dynarray_ensure_cap(&queue->submit_payload, est_payload_bytes)) {
+      hk_queue_reset_submit_payload(queue);
+      *untouched = !bound;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* Driver-owned buffers used by packed submissions have no application handle to
     * keep them alive: the BO cache would hand them out again without waiting
     * for the GPU. Application recordings follow Vulkan lifetime rules while
@@ -2101,6 +2123,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          &done_cache->point, done_cache->reaped, &pending);
       done_cache->reaped = true;
       if (pin_result != VK_SUCCESS) {
+         hk_queue_reset_submit_payload(queue);
          *untouched = !bound;
          return vk_error(queue, pin_result);
       }
@@ -2110,6 +2133,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    VkResult queue_result =
       hk_queue_ensure_drm(dev, queue, render_rq, &replaced);
    if (queue_result != VK_SUCCESS) {
+      hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, queue_result);
       return queue_result;
    }
@@ -2143,6 +2167,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t point_count = chunk_timelines
       ? 1 + (command_count - 1) / max_commands_per_submit(dev) : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
+      hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
    }
@@ -2281,21 +2306,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    /* Now setup the command structs */
-   struct util_dynarray payload = UTIL_DYNARRAY_INIT;
-
-   /* A small submit otherwise grows the heap allocation once for its
-    * header and again for the command. Keep those payloads on the stack;
-    * util_dynarray moves to the heap if attachments or more commands need
-    * additional space. The ioctl consumes the payload before we return.
-    */
-   util_dynarray_init_from_stack(&payload, alloca(1024), 1024);
+   struct util_dynarray *payload = &queue->submit_payload;
 
    unsigned nr_vdm = 0, nr_cdm = 0;
 
    if (flush_sstt) {
       assert(queue->g17p_sstt_flush_bo);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(true, 0, 0);
       const struct drm_asahi_cmd_compute_with_prior cmd = {
          .legacy = {
@@ -2308,8 +2326,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
@@ -2350,7 +2368,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (!sync_ok) {
       memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
-      util_dynarray_fini(&payload);
+      hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
@@ -2370,7 +2388,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
    if (!flush_ok) {
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
-      util_dynarray_fini(&payload);
+      hk_queue_reset_submit_payload(queue);
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
@@ -2417,7 +2435,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       assert(queue->ts_carrier_bo);
       assert(!flush_sstt);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header = agx_cmd_header(
          true,
          queue->sync.exact_prior ? DRM_ASAHI_BARRIER_NONE : 0,
@@ -2454,8 +2472,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
                                uts_cs->timestamp.start.handle,
                                uts_cs->timestamp.start.offset_B);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
@@ -2507,7 +2525,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          if (queue->sync.serialize &&
              !hk_drm_serialize_prefix(&header, command_prior, nr_vdm, nr_cdm,
                                        prior_base, queue->sync.exact_prior)) {
-            util_dynarray_fini(&payload);
+            hk_queue_reset_submit_payload(queue);
             hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
             return vk_device_set_lost(&dev->vk,
                                       "Asahi serialization ordinal overflow");
@@ -2539,12 +2557,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
                    cs->timestamp.end.handle || cs->timestamp.start.handle);
 
-            asahi_append_compute_attachments(dev, &payload, cs);
+            asahi_append_compute_attachments(dev, payload, cs);
             if (agx_chip_g17_m5(dev->dev.chip) &&
                 (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
                /* The header size is 16 bits; never let it truncate. */
                if (cs->compute_resources.size > UINT16_MAX) {
-                  util_dynarray_fini(&payload);
+                  hk_queue_reset_submit_payload(queue);
                   if (unlikely(anatomy))
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
@@ -2559,8 +2577,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                   .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
                };
-               util_dynarray_append(&payload, resources);
-               util_dynarray_append_array(&payload, uint8_t,
+               util_dynarray_append(payload, resources);
+               util_dynarray_append_array(payload, uint8_t,
                                          cs->compute_resources.data,
                                          cs->compute_resources.size);
             }
@@ -2575,7 +2593,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                                   cs->as_build);
             if (unlikely(anatomy))
                hk_frame_anatomy_compute(anatomy, dev, cs, &cmd.legacy, i,
-                                        nr_vdm + nr_cdm, payload.size);
+                                        nr_vdm + nr_cdm, payload->size);
             /* Native ray queries exist only on kernels that accept the
              * extended command (hk_g17p_rt_enabled). */
             assert(!cs->gen1_native_rq || dev->gen1_native_rq);
@@ -2610,14 +2628,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   g18.resources.version = 1;
                struct drm_asahi_cmd_header g18_header = header;
                g18_header.size = sizeof(g18);
-               util_dynarray_append(&payload, g18_header);
-               util_dynarray_append_array(&payload, uint8_t, &g18,
+               util_dynarray_append(payload, g18_header);
+               util_dynarray_append_array(payload, uint8_t, &g18,
                                           sizeof(g18));
                nr_cdm++;
                continue;
             }
-            util_dynarray_append(&payload, header);
-            util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+            util_dynarray_append(payload, header);
+            util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             nr_cdm++;
          } else {
             assert(cs->type == HK_CS_VDM);
@@ -2633,7 +2651,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                    cs->timestamp.end.handle || cs->timestamp.start.handle ||
                    cs->timestamp.vtx_end.handle);
 
-            asahi_append_fragment_attachments(dev, &payload, cs);
+            asahi_append_fragment_attachments(dev, payload, cs);
             if (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) {
                /* V2 kernels take 104-byte drm_asahi_render_program_v2 records
                 * through command 7; the tile record is widened to match. */
@@ -2645,7 +2663,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   v2 ? sizeof(tile) : sizeof(cs->tile_resources);
                /* The header size is 16 bits; never let it truncate. */
                if (cs->render_resources.size + tile_bytes > UINT16_MAX) {
-                  util_dynarray_fini(&payload);
+                  hk_queue_reset_submit_payload(queue);
                   if (unlikely(anatomy))
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
@@ -2661,12 +2679,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                   .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
                };
-               util_dynarray_append(&payload, resources);
+               util_dynarray_append(payload, resources);
                util_dynarray_append_array(
-                  &payload, uint8_t,
+                  payload, uint8_t,
                   v2 ? (const void *)&tile : (const void *)&cs->tile_resources,
                   tile_bytes);
-               util_dynarray_append_array(&payload, uint8_t,
+               util_dynarray_append_array(payload, uint8_t,
                                          cs->render_resources.data,
                                          cs->render_resources.size);
             }
@@ -2825,7 +2843,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload.size);
+                                       nr_vdm + nr_cdm, payload->size);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
                queue->sync.exact_prior);
@@ -2848,15 +2866,15 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                if (g17p_staged)
                   hk_gen1_render_ray_query_stages(dev, cs, staged.render.ray_query);
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged, header.size);
             } else if (!agx_chip_g17_m5(dev->dev.chip) &&
                 (cs->gen1_native_fragment_rq || cs->gen1_native_vertex_rq)) {
                struct drm_asahi_cmd_render_with_ray_query extended = {.legacy = cmd};
                hk_gen1_render_ray_query_stages(dev, cs, extended.ray_query);
                header.size = sizeof(extended);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &extended, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &extended, header.size);
             } else if (stage_prefixes) {
                const struct drm_asahi_cmd_render_with_stage_prefixes staged = {
                   .legacy = cmd,
@@ -2866,8 +2884,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                };
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged,
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged,
                                           header.size);
             } else if (stage_cdm) {
                const struct drm_asahi_cmd_render_with_stage_prior staged = {
@@ -2876,12 +2894,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                };
                header.size = sizeof(staged);
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &staged,
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &staged,
                                           header.size);
             } else {
-               util_dynarray_append(&payload, header);
-               util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+               util_dynarray_append(payload, header);
+               util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             }
             nr_vdm++;
          }
@@ -2891,7 +2909,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (host_flush) {
       assert(queue->host_flush_bo);
       hk_queue_append_flush_lists(dev->dev.chip, dev->dev.params.features,
-                                  &payload);
+                                  payload);
       struct drm_asahi_cmd_header header =
          agx_cmd_header(true, flush_barrier[HK_SYNC_VDM],
                         flush_barrier[HK_SYNC_CDM]);
@@ -2927,7 +2945,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       if (queue->sync.serialize &&
           !hk_drm_serialize_prefix(&header, prior, nr_vdm, nr_cdm, prior_base,
                                    queue->sync.exact_prior)) {
-         util_dynarray_fini(&payload);
+         hk_queue_reset_submit_payload(queue);
          if (unlikely(anatomy))
             hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                         VK_ERROR_DEVICE_LOST);
@@ -2948,13 +2966,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(&payload, header);
-      util_dynarray_append_array(&payload, uint8_t, &cmd, header.size);
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
-      agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, &payload,
+      agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, payload,
                            true);
 
       agxdecode_next_frame();
@@ -2976,14 +2994,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       .queue_id = sib_target ? queue->sib.id[sib_target] : queue->drm.id,
       .in_sync_count = wait_count,
       .out_sync_count = kernel_signal_count + 1,
-      .cmdbuf_size = payload.size,
+      .cmdbuf_size = payload->size,
       .syncs = (uint64_t)(uintptr_t)(syncs),
-      .cmdbuf = (uint64_t)(uintptr_t)(payload.data),
+      .cmdbuf = (uint64_t)(uintptr_t)(payload->data),
    };
 
    /* Profiler: "edges" timestamp claims happen in the final payload. */
    if (unlikely(anatomy))
-      hk_frame_anatomy_prepare(anatomy, dev, payload.data, payload.size);
+      hk_frame_anatomy_prepare(anatomy, dev, payload->data, payload->size);
 
    /* Its binary signals now stand for this queue's ordinals. The record is
     * written before the kernel or queue_signal_timeline can make a payload
@@ -2996,7 +3014,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
-         hk_frame_anatomy_note_barriers(anatomy, payload.data, 0, payload.size);
+         hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       result =
          queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx, pending);
    } else {
@@ -3039,7 +3057,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (result != VK_SUCCESS)
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
 
-   util_dynarray_fini(&payload);
+   hk_queue_reset_submit_payload(queue);
 
    if (unlikely(anatomy))
       hk_frame_anatomy_end_submit(anatomy, dev, queue, result);
@@ -9482,6 +9500,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
+   util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);
    util_dynarray_fini(&queue->rpack.commands);

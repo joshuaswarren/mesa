@@ -128,6 +128,9 @@ struct hk_queue {
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
 
+   /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
+   struct util_dynarray submit_payload;
+
    /* Reusable scratch for submit packing (hk_pack_runs()). */
    struct {
       struct util_dynarray members;
