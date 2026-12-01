@@ -1894,9 +1894,18 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * resource words alone, and last-wins under-sizes a stream whose
        * big launches precede a small last launch (job 131: 1024-thread
        * launches + the small helper last = small plan = stall). Every
-       * scalar field takes the running max; local dims and local_bytes
-       * come from the launch with the LARGEST x*y*z product (a per-axis
-       * max can exceed the validator's 1024-thread bound, w7P check c). */
+       * scalar field takes the running max; local dims come from the
+       * launch with the LARGEST x*y*z product (a per-axis max can exceed
+       * the validator's 1024-thread bound, w7P check c). The footprints
+       * (scratch, spectpr, local_bytes) are per-shader declarations
+       * independent of the product, so they take the running max too:
+       * a 1024-prod launch declaring 4 KiB followed by a 256-prod launch
+       * declaring 32 KiB still plans for 32 KiB (w92 CHANGES fix).
+       * local_bytes is in 4-byte elements at version 1 (the kernel scales
+       * the field by four for legacy byte-offset shaders; hk_queue pins
+       * version=1 at submit). Raw bytes were measured admission-rejected
+       * EINVAL "invalid resource metadata" on 7.1.12-aurora-m6usb-ARCH:
+       * element units admitted, bytes rejected (w7X isolate probes). */
       const uint32_t prod =
          local_size.x * local_size.y * local_size.z;
       const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
@@ -1910,18 +1919,67 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint32_t stride =
          MAX2(cs->g18_compute_resources.imageblock_stride,
               s->b.info.imageblock_stride);
+      const uint32_t scratch =
+         MAX2(cs->g18_compute_resources.scratch_bytes,
+              s->b.info.scratch_size);
+      const uint32_t spectpr =
+         MAX2(cs->g18_compute_resources.spectpr_scratch_bytes,
+              s->b.info.agx3_spectpr_scratch_size);
+      const uint32_t local_b =
+         MAX2(cs->g18_compute_resources.local_bytes,
+              s->b.info.local_size / 4);
+      const uint32_t c_regs =
+         MAX2(cs->g18_compute_resources.constant_registers_16,
+              s->b.info.has_preamble ? s->b.info.nr_preamble_gprs : 0);
+      const uint32_t c_scratch =
+         MAX2(cs->g18_compute_resources.constant_scratch_bytes,
+              s->b.info.has_preamble ? s->b.info.preamble_scratch_size : 0);
+      const uint32_t c_staging =
+         MAX2(cs->g18_compute_resources.constant_staging_16,
+              s->b.info.has_preamble ? s->b.info.agx3_preamble_staging_halfs
+                                     : 0);
+      /* Knowledge bit0 (main staging known) merges stream-wide AND: a
+       * running-max field is only as known as its least-known launch.
+       * Presence bit1 (constant program present) merges OR: one preamble-
+       * bearing launch means the stream has one. Bit2 (constant staging
+       * known) stays 0: it is only meaningful under bit1, the gate
+       * refuses preamble shaders on G18G today, and a preamble stream
+       * would conservatively declare its staging unknown — measured:
+       * flags bit2 set without bit1 is admission-rejected EINVAL.
+       * Scratch, spectpr and the constant_* words are declared even
+       * though the gate refuses those shaders on G18G: they stay zero
+       * either way, and a later gate change must not silently
+       * under-declare the plan again. */
+      const uint32_t prev_f =
+         cs->stats.cmds == 0 ? 1u : cs->g18_compute_resources.flags;
+      const uint32_t res_flags =
+         (prev_f & (s->b.info.agx3_staging_known ? 1u : 0u)) |
+         ((prev_f | (s->b.info.has_preamble ? 2u : 0u)) & 2u);
       if (prod >= prev_prod || cs->stats.cmds == 0) {
          cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
             .version = 1,
-            .flags = 1,
+            .flags = res_flags,
             .registers_16 = regs,
+            .scratch_bytes = scratch,
+            .spectpr_scratch_bytes = spectpr,
             .staging_16 = staging,
+            .constant_registers_16 = c_regs,
+            .constant_scratch_bytes = c_scratch,
+            .constant_staging_16 = c_staging,
+            .local_bytes = local_b,
             .imageblock_stride = stride,
             .local_size = {local_size.x, local_size.y, local_size.z},
          };
       } else {
+         cs->g18_compute_resources.flags = res_flags;
          cs->g18_compute_resources.registers_16 = regs;
+         cs->g18_compute_resources.scratch_bytes = scratch;
+         cs->g18_compute_resources.spectpr_scratch_bytes = spectpr;
          cs->g18_compute_resources.staging_16 = staging;
+         cs->g18_compute_resources.constant_registers_16 = c_regs;
+         cs->g18_compute_resources.constant_scratch_bytes = c_scratch;
+         cs->g18_compute_resources.constant_staging_16 = c_staging;
+         cs->g18_compute_resources.local_bytes = local_b;
          cs->g18_compute_resources.imageblock_stride = stride;
       }
       /* Launch-count cap only (the rel30 code cap is retired: the gate
