@@ -31,15 +31,15 @@ main(void)
    static const uint32_t g17p_ids[] = {0x6040, 0x6041, 0x8140};
    for (unsigned i = 0; i < ARRAY_SIZE(g17p_ids); ++i) {
       dev.params.chip_id = g17p_ids[i];
-      assert(hk_g16s_as_enabled(&dev));
+      assert(hk_gen1_as_only_enabled(&dev));
       assert(!hk_g17p_rt_enabled(&dev));
    }
    dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
-   assert(!hk_g16s_as_enabled(&dev));
+   assert(!hk_gen1_as_only_enabled(&dev));
    dev.chip = AGX_CHIP_G13G;
    dev.params.features = HK_G17P_RT_KERNEL_FEATURES;
    assert(!hk_g17p_rt_enabled(&dev));
-   assert(!hk_g16s_as_enabled(&dev));
+   assert(!hk_gen1_as_only_enabled(&dev));
    unsetenv("ASAHI_G17P_RT_DISABLE");
 
    /* G16G decides GEN1 ray tracing directly from kernel features. */
@@ -49,7 +49,7 @@ main(void)
    dev.params.gpu_generation = 16;
    dev.params.gpu_variant = 'G';
    dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
-   assert(!hk_g17p_rt_enabled(&dev) && !hk_g16g_as_enabled(&dev));
+   assert(!hk_g17p_rt_enabled(&dev) && !hk_gen1_as_only_enabled(&dev));
    dev.params.features = HK_G17P_RT_KERNEL_FEATURES;
    assert(hk_g17p_rt_enabled(&dev));
    dev.params.features = DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
