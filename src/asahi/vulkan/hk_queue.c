@@ -1953,7 +1953,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    /* Gather recorded control streams, deferred host flushes, query resets, and
     * barrier epochs up front so empty submissions take the fast path without
     * scanning timestamps or ray-query stages. */
-   uint32_t sq_count[HK_SYNC_NUM_SQ] = {0, 0};
+   uint64_t recorded_sq_count[HK_SYNC_NUM_SQ] = {0};
    bool any_sync_epoch = false;
    bool has_query_reset = false;
    uint8_t host_flush_kinds = 0;
@@ -1963,7 +1963,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node)
-         sq_count[hk_sync_sq(cs)]++;
+         recorded_sq_count[hk_sync_sq(cs)]++;
       any_sync_epoch |= cmdbuf->sync.epoch != 0;
       if (same_submit) {
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
@@ -1978,6 +1978,15 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
       }
    }
+   if (unlikely(!hk_sync_submit_stream_count_fits(recorded_sq_count))) {
+      *untouched = !bound;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint32_t sq_count[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = recorded_sq_count[HK_SYNC_VDM],
+      [HK_SYNC_CDM] = recorded_sq_count[HK_SYNC_CDM],
+   };
    const bool host_flush = host_flush_kinds != 0;
    const unsigned stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
 
@@ -2086,11 +2095,19 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    /* Resolved sync fields, one entry per stream occurrence: a
-    * simultaneous-use command buffer may occur more than once. A sparse bind
-    * that only flushes the sparse table has none, and resizing a never
-    * allocated array to zero returns NULL. */
+    * simultaneous-use command buffer may occur more than once, and sibling
+    * routing inspects the resolved array before emission. A single command
+    * buffer without sibling queues can keep resolved fields in cs->sync
+    * unless it allows simultaneous use. Those submissions need per-submit
+    * sync_resolved storage because another queue can submit the same command
+    * buffer concurrently. */
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
-   if (resolved_count &&
+   const bool need_resolved =
+      resolved_count &&
+      (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
+       (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
+        VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
+   if (need_resolved &&
        !util_dynarray_resize(&queue->sync_resolved, struct hk_sync_resolved,
                              resolved_count)) {
       *untouched = !bound;
@@ -2354,7 +2371,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool resolve = !queue->sync.serialize || queue->sync.exact_prior ||
                         queue->sync.stage_overlap;
    const struct hk_sync_resolved *resolved =
-      resolve ? queue->sync_resolved.data : NULL;
+      (resolve && need_resolved) ? queue->sync_resolved.data : NULL;
    const bool chain_first =
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
@@ -2363,7 +2380,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool sync_ok = !resolve || hk_sync_resolve_submit_ex(queue,
                           (struct hk_cmd_buffer *const *)submit->command_buffers,
                           submit->command_buffer_count, prepend_cdm,
-                          chain_first, completed, queue->sync_resolved.data,
+                          chain_first, completed,
+                          need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
    if (!sync_ok) {
       memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
@@ -2496,25 +2514,25 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          if (extra_bo_count && cs->uses_global_atomics)
             packed_atomics = true;
-         if (resolved)
-            hk_sync_load_resolved(cs, resolved++);
+         const struct hk_sync_resolved *sync =
+            resolved ? resolved++ : &cs->sync.resolved;
          struct drm_asahi_cmd_header header =
-            agx_cmd_header(cs->type == HK_CS_CDM, cs->sync.barrier[HK_SYNC_VDM],
-                           cs->sync.barrier[HK_SYNC_CDM]);
+            agx_cmd_header(cs->type == HK_CS_CDM, sync->barrier[HK_SYNC_VDM],
+                           sync->barrier[HK_SYNC_CDM]);
          uint64_t command_prior[HK_SYNC_NUM_SQ] = {
-            cs->sync.prior[HK_SYNC_VDM], cs->sync.prior[HK_SYNC_CDM],
+            sync->prior[HK_SYNC_VDM], sync->prior[HK_SYNC_CDM],
          };
          /* The tiling half's prefix of a render that splits it, which the
           * staged forms below send. It counts in the same ordinals as the
           * whole prefix, so it is rewritten for the same kernel queue. */
          uint64_t ta_command_prior[HK_SYNC_NUM_SQ] = {
-            cs->sync.prior_ta[HK_SYNC_VDM], cs->sync.prior_ta[HK_SYNC_CDM],
+            sync->prior_ta[HK_SYNC_VDM], sync->prior_ta[HK_SYNC_CDM],
          };
          if (sib_rewrite) {
-            hk_drm_sibling_prefix(command_prior, cs->sync.barrier, prior_base,
+            hk_drm_sibling_prefix(command_prior, sync->barrier, prior_base,
                                   kq_base, &sib_earlier);
-            if (cs->sync.ta_split)
-               hk_drm_sibling_prefix(ta_command_prior, cs->sync.barrier_ta,
+            if (sync->ta_split)
+               hk_drm_sibling_prefix(ta_command_prior, sync->barrier_ta,
                                      prior_base, kq_base, &sib_earlier);
          }
          /* The same recording can occur twice in a merged submit (for
@@ -2706,15 +2724,15 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             const bool m5_frag_barriers_only =
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
-               cs->sync.ta_split &&
-               cs->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-               cs->sync.prior_ta[HK_SYNC_VDM] == 0 &&
+               sync->ta_split &&
+               sync->barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+               sync->prior_ta[HK_SYNC_VDM] == 0 &&
                ta_command_prior[HK_SYNC_VDM] == 0 &&
-               cs->sync.barrier_ta[HK_SYNC_CDM] == cs->sync.barrier[HK_SYNC_CDM] &&
-               cs->sync.prior_ta[HK_SYNC_CDM] == cs->sync.prior[HK_SYNC_CDM] &&
+               sync->barrier_ta[HK_SYNC_CDM] == sync->barrier[HK_SYNC_CDM] &&
+               sync->prior_ta[HK_SYNC_CDM] == sync->prior[HK_SYNC_CDM] &&
                ta_command_prior[HK_SYNC_CDM] == command_prior[HK_SYNC_CDM] &&
-               (cs->sync.barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
-                cs->sync.prior[HK_SYNC_VDM] != 0);
+               (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+                sync->prior[HK_SYNC_VDM] != 0);
 
             /* M5: the vertex half's own render and compute prefixes, when
              * they are narrower than the whole render's, so its tiling can
@@ -2725,14 +2743,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                queue->sync.exact_prior && !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               cs->sync.ta_split;
+               sync->ta_split;
             const bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
                agx_chip_g17_m5(dev->dev.chip) && !queue->sync.serialize &&
                queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
-               cs->sync.ta_split;
+               sync->ta_split;
             if (stage_prefixes || m5_staged_v2)
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
 
@@ -2749,9 +2767,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               cs->sync.ta_split &&
-               (cs->sync.barrier_ta[HK_SYNC_CDM] !=
-                   cs->sync.barrier[HK_SYNC_CDM] ||
+               sync->ta_split &&
+               (sync->barrier_ta[HK_SYNC_CDM] !=
+                   sync->barrier[HK_SYNC_CDM] ||
                 ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
 
             /* The render's vertex half depends on no earlier render while its
@@ -2763,11 +2781,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             if (!stage_prefixes && !m5_staged_v2 && !g17p_staged && !queue->sync.serialize &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
-                cs->sync.ta_split &&
-                cs->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                cs->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-                (cs->sync.barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
-                 cs->sync.prior[HK_SYNC_VDM] != 0))
+                sync->ta_split &&
+                sync->barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                sync->prior_ta[HK_SYNC_VDM] == 0 &&
+                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+                 sync->prior[HK_SYNC_VDM] != 0))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
             /* Serialized queue (G13/G14): the header keeps both engines'
@@ -2777,11 +2795,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * prefix. The fragment queue keeps pass order and each
              * fragment half still waits for its own vertex half. */
             if (queue->sync.stage_overlap &&
-                (cs->sync.ta_split
-                    ? cs->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         cs->sync.prior_ta[HK_SYNC_VDM] == 0
-                    : cs->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-                         cs->sync.prior[HK_SYNC_VDM] == 0))
+                (sync->ta_split
+                    ? sync->barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                         sync->prior_ta[HK_SYNC_VDM] == 0
+                    : sync->barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                         sync->prior[HK_SYNC_VDM] == 0))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
             /* Native HAL200: a vertex half that still names earlier renders
@@ -2797,11 +2815,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
                const uint64_t base = prior_base[HK_SYNC_VDM];
                const uint64_t whole = hk_drm_render_prefix(
-                  base, cs->sync.barrier[HK_SYNC_VDM],
-                  cs->sync.prior[HK_SYNC_VDM]);
+                  base, sync->barrier[HK_SYNC_VDM],
+                  sync->prior[HK_SYNC_VDM]);
                const uint64_t vertex = hk_drm_render_prefix(
-                  base, cs->sync.barrier_ta[HK_SYNC_VDM],
-                  cs->sync.prior_ta[HK_SYNC_VDM]);
+                  base, sync->barrier_ta[HK_SYNC_VDM],
+                  sync->prior_ta[HK_SYNC_VDM]);
                uint64_t next_cover = queue->sync.ta_cover;
                if (hk_drm_g17p_tiling_ordered(
                       base, nr_vdm, whole, vertex,
@@ -2813,7 +2831,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                            AGX_CAP_CDM_OVERLAP_SPLIT) &&
                           (dev->dev.params.features &
                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                          cs->sync.ta_split && vertex < whole) {
+                          sync->ta_split && vertex < whole) {
                   g17p_staged = true;
                } else {
                   queue->sync.ta_cover = next_cover;
@@ -2835,14 +2853,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                agx_chip_g17_m5(dev->dev.chip) && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS) &&
-               cs->sync.ta_split &&
-               (cs->sync.barrier_ta[HK_SYNC_CDM] !=
-                   cs->sync.barrier[HK_SYNC_CDM] ||
+               sync->ta_split &&
+               (sync->barrier_ta[HK_SYNC_CDM] !=
+                   sync->barrier[HK_SYNC_CDM] ||
                 ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
             if (stage_cdm)
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
-               hk_frame_anatomy_render(anatomy, dev, cs, &cmd.legacy, i,
+               hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
                                        nr_vdm + nr_cdm, payload->size);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
@@ -2857,9 +2875,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                struct drm_asahi_cmd_render_staged staged = {
                   .render = {.legacy = cmd},
                   .stage_prefixes = {
-                     .ta_cdm_barrier = cs->sync.barrier_ta[HK_SYNC_CDM],
+                     .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                     .ta_vdm_barrier = cs->sync.barrier_ta[HK_SYNC_VDM],
+                     .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };
@@ -2878,9 +2896,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             } else if (stage_prefixes) {
                const struct drm_asahi_cmd_render_with_stage_prefixes staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = cs->sync.barrier_ta[HK_SYNC_CDM],
+                  .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                  .ta_vdm_barrier = cs->sync.barrier_ta[HK_SYNC_VDM],
+                  .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
                   .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                };
                header.size = sizeof(staged);
@@ -2890,7 +2908,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             } else if (stage_cdm) {
                const struct drm_asahi_cmd_render_with_stage_prior staged = {
                   .legacy = cmd,
-                  .ta_cdm_barrier = cs->sync.barrier_ta[HK_SYNC_CDM],
+                  .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
                };
                header.size = sizeof(staged);
