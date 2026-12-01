@@ -21,6 +21,7 @@
 #define HK_MAX_DYNAMIC_BUFFERS           64
 #define HK_MAX_RTS                       8
 #define HK_MIN_SSBO_ALIGNMENT            4
+#define HK_MIN_SSBO_ALIGNMENT_G16G       16
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64
 #define HK_MAX_VIEWPORTS                 16

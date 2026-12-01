@@ -1194,6 +1194,11 @@ bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
 
+/* Merge adjacent buffer loads on G16G without soft faults. */
+bool hk_nir_g16_merge_bounded_loads(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
+
 /* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
  * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble
  * or compilation fails. */
