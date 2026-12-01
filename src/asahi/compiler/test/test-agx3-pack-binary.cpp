@@ -19878,6 +19878,35 @@ TEST(AGX3ComputeImageblock, ImageblockBarrierFieldMap)
                                          AGX3_BARRIER_SCOPE_IMAGEBLOCK, &got));
 }
 
+TEST_F(AGX3PackBinary, ShortBlockImageStoreArmSkipsEmptyExec)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G16G;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_block *branch = agx_start_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+
+   agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+               AGX_ICOND_UEQ, false, merge);
+
+   b->cursor = agx_after_block(body);
+   agx_index origin = agx_register(8, AGX_SIZE_32);
+   origin.channels_m1 = 1;
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64),
+                         agx_register(12, AGX_SIZE_32), agx_immediate(0),
+                         origin, AGX_FORMAT_I8, AGX_DIM_2D, true);
+
+   b->cursor = agx_after_block(merge);
+   agx_pop_exec(b, 1);
+
+   agx_opt_jmp_none(b->shader);
+
+   const agx_instr *jump = agx_last_instr(branch);
+   ASSERT_EQ(jump->op, AGX_OPCODE_JMP_EXEC_NONE);
+   EXPECT_EQ(jump->target, merge);
+}
+
 /* A compute kernel's imageblock store, imageblock barrier and block store pack
  * to those encoders' output: the store is the program's last imageblock store,
  * the block store's heap is a uniform and its record index a register. */
