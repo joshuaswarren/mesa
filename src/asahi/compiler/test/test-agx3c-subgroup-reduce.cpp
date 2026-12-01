@@ -1,8 +1,10 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
+#include <string.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "asahi/isa/disasm.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -17,6 +19,27 @@ agx3c_key(bool emit_agx3d = false)
    key.dev.emit_agx3d = emit_agx3d;
    key.reserved_preamble = 16;
    return key;
+}
+
+static struct agx_shader_key
+agx3b_key(enum agx_chip chip)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = chip;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 16;
+   return key;
+}
+
+static bool
+display_is(const char *display, const char *name)
+{
+   if (!display)
+      return false;
+   size_t len = strlen(name);
+   if (strncmp(display, name, len) != 0)
+      return false;
+   return display[len] == '\0' || display[len] == ' ';
 }
 
 static unsigned
@@ -332,6 +355,7 @@ build_single_lane_prologue(unsigned wg, unsigned alu_chain_len, bool leak_mid)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "single-lane-prologue");
+   b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = wg;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -707,6 +731,123 @@ TEST(Agx3cSubgroupReduce, Wg64DisjointSharedNoTrailingBarrierPreservesWgBarrier)
    }
    EXPECT_EQ(wg_shared_bars, 1u);
    ralloc_free(b.shader);
+}
+
+struct agx3b_decoded_counts {
+   unsigned instrs;
+   unsigned srediadd;
+   unsigned simdbfly;
+   unsigned cndst;
+};
+
+static agx3b_decoded_counts
+decode_agx3b_main(const struct agx_shader_part *part)
+{
+   agx3b_decoded_counts c = {};
+   const uint8_t *code =
+      (const uint8_t *)part->binary + part->info.main_offset;
+   size_t size = part->info.main_size;
+   size_t off = 0;
+
+   while (off < size) {
+      const char *display = NULL;
+      signed len = agx3b_instr_length(code + off, size - off, &display);
+      EXPECT_GT(len, 0);
+      if (len <= 0)
+         break;
+      if (display_is(display, "sRediadd"))
+         c.srediadd++;
+      else if (display_is(display, "simdbfly"))
+         c.simdbfly++;
+      else if (display_is(display, "cndst"))
+         c.cndst++;
+      off += (size_t)len;
+      c.instrs++;
+   }
+
+   EXPECT_EQ(off, size);
+   return c;
+}
+
+TEST(Agx3cSubgroupReduce, Agx3bWg32EndToEnd)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G16G}) {
+      nir_builder e2e =
+         build_tree_reduction(32, false, false, false, false, false);
+      agx_preprocess_nir_native(e2e.shader, chip);
+      struct agx_shader_key key = agx3b_key(chip);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.local_size, 0u);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      agx3b_decoded_counts c = decode_agx3b_main(&part);
+      EXPECT_GT(c.instrs, 0u);
+      EXPECT_EQ(c.srediadd, 1u);
+      EXPECT_EQ(c.simdbfly, 10u);
+
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, Agx3bWg64AndSingleLaneSinkEndToEnd)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G16G}) {
+      /* wg=64 tree reduction keeps cross-subgroup step and lowers subgroup-0
+       * tail to native AGX3B sRediadd + simdbfly. */
+      nir_builder e2e =
+         build_tree_reduction(64, false, false, false, false, false);
+      agx_preprocess_nir_native(e2e.shader, chip);
+      struct agx_shader_key key = agx3b_key(chip);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      agx3b_decoded_counts c = decode_agx3b_main(&part);
+      EXPECT_GT(c.instrs, 0u);
+      EXPECT_EQ(c.srediadd, 1u);
+      EXPECT_EQ(c.simdbfly, 10u);
+
+      free(part.binary);
+      ralloc_free(e2e.shader);
+
+      /* wg=64 single-lane select prologue sinks into if (tid == 0) (cndst). */
+      nir_builder sink64 = build_single_lane_prologue(64, 16, false);
+      agx_preprocess_nir_native(sink64.shader, chip);
+      struct agx_shader_key skey = agx3b_key(chip);
+      skey.no_preamble = true;
+      struct agx_shader_part spart64 = {};
+      ASSERT_TRUE(agx_compile_shader_nir(sink64.shader, &skey, &spart64));
+      ASSERT_NE(spart64.binary, nullptr);
+      EXPECT_GT(spart64.info.main_size, 0u);
+
+      agx3b_decoded_counts c64 = decode_agx3b_main(&spart64);
+      EXPECT_GT(c64.instrs, 0u);
+      EXPECT_GT(c64.cndst, 0u);
+
+      free(spart64.binary);
+      ralloc_free(sink64.shader);
+
+      /* wg=32 single-subgroup prologue stays branchless (no cndst). */
+      nir_builder sink32 = build_single_lane_prologue(32, 16, false);
+      agx_preprocess_nir_native(sink32.shader, chip);
+      struct agx_shader_key skey32 = agx3b_key(chip);
+      skey32.no_preamble = true;
+      struct agx_shader_part spart32 = {};
+      ASSERT_TRUE(agx_compile_shader_nir(sink32.shader, &skey32, &spart32));
+      ASSERT_NE(spart32.binary, nullptr);
+      EXPECT_GT(spart32.info.main_size, 0u);
+
+      agx3b_decoded_counts c32 = decode_agx3b_main(&spart32);
+      EXPECT_GT(c32.instrs, 0u);
+      EXPECT_EQ(c32.cndst, 0u);
+
+      free(spart32.binary);
+      ralloc_free(sink32.shader);
+   }
 }
 
 } /* namespace */

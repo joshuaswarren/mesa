@@ -4,8 +4,8 @@
  */
 
 /*
- * AGX3C intra-subgroup shared-memory tree reduction lowering and single-lane
- * guarded select sinking.
+ * AGX3 (AGX3B/AGX3C) intra-subgroup shared-memory tree reduction lowering and
+ * single-lane guarded select sinking.
  *
  * 1. agx_nir_opt_shared_tree_reduce():
  *    Recognizes provably intra-subgroup (stride S = 2^k <= 16, halving down to
