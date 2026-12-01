@@ -362,8 +362,8 @@ test_carriers_order_no_application_work(void)
          struct hk_cmd_buffer *both[] = {cmd, next};
          T("submission with a carrier resolves", submit(q, both, 2));
          T("later command buffer's dispatch does not wait for the carrier",
-           e->sync.barrier[HK_SYNC_CDM] == d->sync.index &&
-           d->sync.index > k->sync.index);
+           e->sync.resolved.barrier[HK_SYNC_CDM] == d->sync.resolved.index &&
+           d->sync.resolved.index > k->sync.resolved.index);
 
          /* Across submissions, the carrier alone on the compute subqueue. */
          struct hk_queue *q2 = new_queue(exact);
@@ -379,8 +379,8 @@ test_carriers_order_no_application_work(void)
          struct hk_cs *later = dispatch(second);
          T("later submission resolves", submit(q2, &second, 1));
          T("later submission's dispatch does not wait for the carrier",
-           later->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-           later->sync.prior[HK_SYNC_CDM] == 0);
+           later->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           later->sync.resolved.prior[HK_SYNC_CDM] == 0);
       }
    }
 }
@@ -423,15 +423,15 @@ test_query_commands_follow_carriers(void)
                T("carrier submission resolves", submit(q, &first, 1));
                T("query submission resolves", submit(q, &next, 1));
                T("query command in a later submission follows the carrier",
-                 exact ? reset->sync.barrier[HK_SYNC_CDM] ==
+                 exact ? reset->sync.resolved.barrier[HK_SYNC_CDM] ==
                                DRM_ASAHI_BARRIER_NONE &&
-                            reset->sync.prior[HK_SYNC_CDM] == fk->sync.index
-                       : reset->sync.barrier[HK_SYNC_CDM] == 0);
+                            reset->sync.resolved.prior[HK_SYNC_CDM] == fk->sync.resolved.index
+                       : reset->sync.resolved.barrier[HK_SYNC_CDM] == 0);
             } else {
                T("query submission resolves", submit(q, both, 2));
                T("query command in a later command buffer follows the carrier",
                  fk->type == HK_CS_CDM &&
-                 reset->sync.barrier[HK_SYNC_CDM] == fk->sync.index);
+                 reset->sync.resolved.barrier[HK_SYNC_CDM] == fk->sync.resolved.index);
             }
          }
 
@@ -588,13 +588,13 @@ test_host_published_stamps_get_carriers(void)
          T("host-published recording resolves",
            submit(new_queue(exact), &cmd, 1));
          T("resolved carriers wait for the command before them",
-           d->sync.index < k1->sync.index && k1->sync.index < k2->sync.index &&
-           (exact ? k1->sync.prior[HK_SYNC_CDM] >= d->sync.index ||
-                       k1->sync.barrier[HK_SYNC_CDM] == d->sync.index
-                  : k1->sync.barrier[HK_SYNC_CDM] == d->sync.index) &&
-           (exact ? k2->sync.prior[HK_SYNC_CDM] >= k1->sync.index ||
-                       k2->sync.barrier[HK_SYNC_CDM] == k1->sync.index
-                  : k2->sync.barrier[HK_SYNC_CDM] == k1->sync.index));
+           d->sync.resolved.index < k1->sync.resolved.index && k1->sync.resolved.index < k2->sync.resolved.index &&
+           (exact ? k1->sync.resolved.prior[HK_SYNC_CDM] >= d->sync.resolved.index ||
+                       k1->sync.resolved.barrier[HK_SYNC_CDM] == d->sync.resolved.index
+                  : k1->sync.resolved.barrier[HK_SYNC_CDM] == d->sync.resolved.index) &&
+           (exact ? k2->sync.resolved.prior[HK_SYNC_CDM] >= k1->sync.resolved.index ||
+                       k2->sync.resolved.barrier[HK_SYNC_CDM] == k1->sync.resolved.index
+                  : k2->sync.resolved.barrier[HK_SYNC_CDM] == k1->sync.resolved.index));
 
          /* After a render: the carrier waits for the render's end stamp. */
          record_count = 0;
@@ -610,8 +610,8 @@ test_host_published_stamps_get_carriers(void)
            rk->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(rk));
          T("render: recording resolves", submit(new_queue(exact), &rcmd, 1));
          T("render: the resolved carrier waits for the render alone",
-           rk->sync.barrier[HK_SYNC_VDM] == r->sync.index &&
-           rk->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+           rk->sync.resolved.barrier[HK_SYNC_VDM] == r->sync.resolved.index &&
+           rk->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
 
          /* A run longer than HK_SYNC_STAMP_CARRIER_RUN: that many carriers,
           * then copies of the last one, so the run does not cost a command
@@ -1153,7 +1153,7 @@ reset_stamps(struct hk_cmd_buffer *cmd)
 static uint16_t
 vertex_barrier(const struct hk_cs *r, unsigned sq)
 {
-   return r->sync.ta_split ? r->sync.barrier_ta[sq] : r->sync.barrier[sq];
+   return r->sync.resolved.ta_split ? r->sync.resolved.barrier_ta[sq] : r->sync.resolved.barrier[sq];
 }
 
 /* A timestamp query reset is ordered against the timestamps and query
@@ -1205,11 +1205,11 @@ test_timestamp_resets_order_query_work_only(void)
          struct hk_cmd_buffer *all[] = {a, b, g};
          T("reset submission resolves", submit(new_queue(exact), all, 3));
          T("resets of separate command buffers do not chain",
-           za->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-           zb->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+           za->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           zb->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
          T("stamped render follows both resets",
-           is_end(rg, 1) && rg->sync.barrier[HK_SYNC_CDM] == zb->sync.index &&
-           zb->sync.index > za->sync.index);
+           is_end(rg, 1) && rg->sync.resolved.barrier[HK_SYNC_CDM] == zb->sync.resolved.index &&
+           zb->sync.resolved.index > za->sync.resolved.index);
          T("stamped render's vertex half does not wait for the resets",
            vertex_barrier(rg, HK_SYNC_CDM) == DRM_ASAHI_BARRIER_NONE);
       }
@@ -1273,7 +1273,7 @@ test_leading_stamp_rides_first_stream(void)
            submit(new_queue(exact), both, 2));
          T("leading stamp's render follows the reset",
            same_req(rv->timestamp.vtx_end, query(2)) &&
-           vertex_barrier(rv, HK_SYNC_CDM) == zr->sync.index);
+           vertex_barrier(rv, HK_SYNC_CDM) == zr->sync.resolved.index);
 
          /* A top-of-pipe stamp has an empty first scope: its render does not
           * wait for the earlier command buffer's dispatch. A transfer-only
@@ -1313,7 +1313,7 @@ test_leading_stamp_rides_first_stream(void)
          T("leading ALL_COMMANDS stamp submission resolves",
            submit(new_queue(exact), as, 2));
          T("leading ALL_COMMANDS stamp's vertex half follows earlier work",
-           vertex_barrier(rs, HK_SYNC_CDM) == ad->sync.index);
+           vertex_barrier(rs, HK_SYNC_CDM) == ad->sync.resolved.index);
 
          /* On a dispatch after an earlier render, the leading ALL_COMMANDS
           * stamp flushes into a preceding carrier ordered after the render,
@@ -1332,7 +1332,7 @@ test_leading_stamp_rides_first_stream(void)
            list_length(&h->control_streams) == 2 &&
            submit(new_queue(exact), gh, 2));
          T("leading ALL_COMMANDS carrier follows the render",
-           hc->sync.barrier[HK_SYNC_VDM] == gr->sync.index);
+           hc->sync.resolved.barrier[HK_SYNC_VDM] == gr->sync.resolved.index);
 
          /* A query command first: the stamp gets a command of its own,
           * after its first scope. */
@@ -1349,7 +1349,7 @@ test_leading_stamp_rides_first_stream(void)
            (nk->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
            submit(new_queue(exact), mn, 2));
          T("leading ALL_COMMANDS carrier follows the earlier render",
-           nk->sync.barrier[HK_SYNC_VDM] == mr->sync.index);
+           nk->sync.resolved.barrier[HK_SYNC_VDM] == mr->sync.resolved.index);
 
          /* A second stamp before any stream is a copy of the leading one:
           * the render carries the leading stamp after the wider of their
@@ -1377,7 +1377,7 @@ test_leading_stamp_rides_first_stream(void)
          struct hk_cmd_buffer *ptwo[] = {p, two};
          T("two leading stamps resolve", submit(new_queue(exact), ptwo, 2));
          T("render of two leading stamps waits for the wider first scope",
-           vertex_barrier(rp, HK_SYNC_CDM) == pd->sync.index);
+           vertex_barrier(rp, HK_SYNC_CDM) == pd->sync.resolved.index);
 
          /* No stream at all, flushed as vkEndCommandBuffer does (copies
           * first): the leading stamp's command, then the copy after it. */
@@ -1442,8 +1442,8 @@ test_leading_stamp_compute_bracket_and_barriers(void)
          T("bracketed compute with prior reset resolves",
            submit(new_queue(exact), pair, 2));
          T("leading compute carrier waits on prior reset and copy follows end stamp",
-           c0->sync.barrier[HK_SYNC_CDM] == zr->sync.index &&
-           cq->sync.barrier[HK_SYNC_CDM] == d1->sync.index);
+           c0->sync.resolved.barrier[HK_SYNC_CDM] == zr->sync.resolved.index &&
+           cq->sync.resolved.barrier[HK_SYNC_CDM] == d1->sync.resolved.index);
 
          /* Two leading stamps before a dispatch: first flushes into a carrier
           * and the copy reads that carrier (not the dispatch), while a later
