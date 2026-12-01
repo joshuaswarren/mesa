@@ -344,32 +344,31 @@ main()
       else
          hi = mid;
    }
+   /* Tasks and retained jobs are read-only during refit. Load fields at
+    * their use sites to shorten live ranges across vertex decoding
+    * and quantization.
+    */
    REF(hk_m5_direct_refit_task) task_ref =
       INDEX(hk_m5_direct_refit_task, batch.tasks, lo);
-   /* The task and retained plan are read-only during refit. Read addresses
-    * used for output and propagation at their use sites to shorten their
-    * live ranges across vertex decoding and quantization.
-    */
-   hk_m5_direct_refit_task task = DEREF(task_ref);
-   uint local_group = global_group - task.first_group;
+   uint local_group = global_group - DEREF(task_ref).first_group;
    uint tid = gl_LocalInvocationID.x;
    uint slot = tid / 8u, lane = tid % 8u;
-   uint jobs = DEREF(REF(hk_agx3_plan_state)(task.plan + uint64_t(HK_M5_PLAN_STATE))).job_count;
+   uint jobs = DEREF(REF(hk_agx3_plan_state)(DEREF(task_ref).plan + uint64_t(HK_M5_PLAN_STATE))).job_count;
 
    if (jobs == 0u) {
       if (local_group == 0u && tid == 0u)
-         write_envelope(task, vec3(0.0), vec3(0.0), true);
+         write_envelope(DEREF(task_ref), vec3(0.0), vec3(0.0), true);
       return;
    }
 
-   uint stride = task.group_count * JOBS;
+   uint stride = DEREF(task_ref).group_count * JOBS;
    for (uint base_j = local_group * JOBS; base_j < jobs; base_j += stride) {
       uint j = base_j + slot;
       bool live = j < jobs;
       REF(hk_agx3_leaf_job) job_ref;
       uint count = 0u;
       if (live) {
-         job_ref = retained_job(task.plan, task.node_bound, j);
+         job_ref = retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
          if (DEREF(job_ref).node_kind != HK_AGX3_NODE_LEAF) {
             live = false;
          } else {
@@ -392,7 +391,7 @@ main()
 
       if (mine) {
          uint tri_id = DEREF(job_ref).triangle_offsets[lane] / SIZEOF(vk_ir_triangle_node);
-         load_triangle_direct(task, tri_id, my_vertices[0], my_vertices[1], my_vertices[2],
+         load_triangle_direct(DEREF(task_ref), tri_id, my_vertices[0], my_vertices[1], my_vertices[2],
                               my_geometry_id, my_primitive, my_type);
          for (uint v = 0u; v < 3u; ++v) {
             for (uint a = 0u; a < 3u; ++a) {
@@ -485,14 +484,14 @@ main()
       if (live && lane == 0u) {
          uint parent = uint(DEREF(job_ref).output_bvh >> 1);
          if (parent == ~0u) {
-            write_envelope(task, node_lo, node_hi, false);
+            write_envelope(DEREF(task_ref), node_lo, node_hi, false);
          } else {
             vk_aabb leaf_aabb;
             leaf_aabb.min = node_lo;
             leaf_aabb.max = node_hi;
             refit_bounds(DEREF(task_ref).intermediate_bvh +
                          DEREF(job_ref).intermediate_bvh).value = leaf_aabb;
-            hk_agx3_leaf_job pjob = DEREF(retained_job(task.plan, task.node_bound, parent));
+            hk_agx3_leaf_job pjob = DEREF(retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, parent));
             uint counter = (uint(pjob.intermediate_bvh) - DEREF(task_ref).root_offset) /
                            SIZEOF(vk_ir_box_node);
             uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
@@ -511,7 +510,7 @@ main()
          vec3 ilo = vec3(INFINITY), ihi = vec3(-INFINITY);
          uint ibad = 0u;
          if (climbing) {
-            ijob_ref = retained_job(task.plan, task.node_bound, climb);
+            ijob_ref = retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, climb);
             icount = DEREF(ijob_ref).child_count;
             if (icount < 1u || icount > 8u) {
                if (lane == 0u)
@@ -576,14 +575,14 @@ main()
             if (lane == 0u) {
                uint iparent = uint(DEREF(ijob_ref).output_bvh >> 1);
                if (iparent == ~0u) {
-                  write_envelope(task, in_lo, in_hi, false);
+                  write_envelope(DEREF(task_ref), in_lo, in_hi, false);
                } else {
                   vk_aabb inner_aabb;
                   inner_aabb.min = in_lo;
                   inner_aabb.max = in_hi;
                   refit_bounds(DEREF(task_ref).intermediate_bvh +
                                DEREF(ijob_ref).intermediate_bvh).value = inner_aabb;
-                  hk_agx3_leaf_job pjob = DEREF(retained_job(task.plan, task.node_bound, iparent));
+                  hk_agx3_leaf_job pjob = DEREF(retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, iparent));
                   uint counter = (uint(pjob.intermediate_bvh) -
                                    DEREF(task_ref).root_offset) / SIZEOF(vk_ir_box_node);
                   uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
