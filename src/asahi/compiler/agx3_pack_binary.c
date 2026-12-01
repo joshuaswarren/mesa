@@ -1628,14 +1628,14 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
  *    the carrier's r0 access), so the later consumer of r0, which waits that
  *    slot, can find the carrier's stale value instead of the result.
  * Apple's G18G code has no such carrier: its waits sit on the consumers.
- * With the fix on, every G18G carrier takes the live form, and an r0 carrier
- * also waits every slot whose in-flight producer writes r0. Waiting a slot
- * early only costs latency.
+ * On AGX3B the same wait hazard arises when a CProg import to r0h is
+ * outstanding while an indexed gather retires its descriptor load. Both
+ * encodings must wait for the producer of either half before rewriting r0.
  *
  * Both values belong to the agx3_pack_binary() call on this thread, as
  * agx_refusal does in agx_compile.c: shaders compile concurrently.
  */
-static __thread bool agx3_carrier1140;
+static __thread bool agx3_protect_r0_carriers;
 static __thread uint16_t agx3_r0_inflight;
 
 __thread struct agx3_native_stats agx3_native_stats;
@@ -1644,7 +1644,7 @@ static bool
 agx3_band_carrier(enum agx_isa_encoding enc, uint16_t reg, uint16_t mask,
                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   const bool ok = agx3_carrier1140 && enc == AGX_ISA_ENCODING_AGX3C
+   const bool ok = agx3_protect_r0_carriers && enc == AGX_ISA_ENCODING_AGX3C
              ? agx3_alu_band_identity_live_gpu1(reg, mask, out, len)
              : agx3_alu_band_identity_wait(enc, reg, mask, out, len);
    agx3_native_stats.wait_carriers += ok;
@@ -8510,7 +8510,7 @@ agx3_retire_slots_noop(struct util_dynarray *emission, enum agx_isa_encoding enc
    /* Enforce the precondition above instead of trusting every caller: a
     * result still in flight to r0 joins the mask, so it lands before the
     * carrier reads and rewrites r0 (see agx3_r0_inflight). */
-   if (agx3_carrier1140) {
+   if (agx3_protect_r0_carriers) {
       mask |= agx3_r0_inflight;
       agx3_r0_inflight &= (uint16_t)~mask;
    }
@@ -12537,8 +12537,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
 
-   agx3_carrier1140 = enc == AGX_ISA_ENCODING_AGX3C &&
-                      ctx->key->dev.emit_agx3d;
+   agx3_protect_r0_carriers =
+      enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d;
    agx3_r0_inflight = 0;
    agx3_native_stats = (struct agx3_native_stats){0};
 
@@ -15108,7 +15108,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          agx3_r0_inflight |= r0_issued;
          agx3_r0_inflight &= (uint16_t)~wait;
          r0_issued = 0;
-         if (agx3_carrier1140 && slot) {
+         if (agx3_protect_r0_carriers && slot) {
             for (unsigned d = 0; d < sl[instr_index].nr_dsts; ++d) {
                if (sl[instr_index].dst[d] < 2)
                   r0_issued = (uint16_t)(1u << (slot - 1));
