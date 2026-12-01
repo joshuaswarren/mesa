@@ -6,7 +6,7 @@
  */
 #include "compiler/libcl/libcl.h"
 #include "compiler/libcl/libcl_vk.h"
-#include "poly/poly_heap_math.h"
+#include "poly/geometry.h"
 #include "query.h"
 #include "query_copy.h"
 
@@ -182,12 +182,14 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
 {
    global uint32_t *address = entry->address;
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
-      if (*address > address[1] || *address == POLY_HEAP_EXHAUSTED) {
+      global struct poly_heap *heap = (global struct poly_heap *)address;
+      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
          atomic_store(status, 1u);
       }
-      *address = 0;
+      heap->bottom = 0;
+      heap->large_demand = 0;
    } else {
       *address = entry->value;
    }

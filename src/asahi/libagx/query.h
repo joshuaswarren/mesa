@@ -18,8 +18,8 @@ enum libagx_imm_write_kind {
    /* *address = value. */
    LIBAGX_IMM_WRITE_STORE = 0,
 
-   /* Reset the heap cursor. On exhaustion, first set the device status word
-    * at the byte offset in value relative to the cursor. */
+   /* Reset a poly_heap descriptor at address. On exhaustion, first set the
+    * device status word at the byte offset in value relative to address. */
    LIBAGX_IMM_WRITE_HEAP_RESET = 1,
 };
 

@@ -267,8 +267,22 @@ agx_disk_cache_init(struct agx_screen *screen)
    const uint8_t *id_sha1 = build_id_data(note);
    assert(id_sha1);
 
+   /* The cache identity is the build plus the kernel's feature bits, as for
+    * Borealis's pipelineCacheUUID: a shader compiled under one kernel's
+    * features (G15 compute preambles need
+    * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) is never served on a kernel
+    * without them, e.g. after booting back to an older kernel.
+    */
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, id_sha1, build_id_length(note));
+   const uint64_t features = screen->dev.params.features;
+   _mesa_blake3_update(&ctx, &features, sizeof(features));
+   blake3_hash id;
+   _mesa_blake3_final(&ctx, id);
+
    char timestamp[BLAKE3_HEX_LEN];
-   _mesa_sha1_format(timestamp, id_sha1);
+   _mesa_blake3_format(timestamp, id);
 
    uint64_t driver_flags = screen->dev.debug;
    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);

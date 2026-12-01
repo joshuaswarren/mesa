@@ -772,4 +772,35 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_g15_compute_preamble_test = executable(
+    'asahi-g15-compute-preamble',
+    files('tests/test-agx-g15-compute-preamble.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  test(
+    'asahi-g15g-compute-preamble-legacy',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g15_compute_preamble_test],
+    env : ['ASAHI_SHIM_CHIP=g15g', 'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-g15g-compute-preamble-spill',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g15_compute_preamble_test],
+    env : ['ASAHI_SHIM_CHIP=g15g', 'ASAHI_SHIM_G15G_TI_SPILL_LAUNCH=1', 'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
 endif

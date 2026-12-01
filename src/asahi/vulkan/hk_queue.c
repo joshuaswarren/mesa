@@ -3151,23 +3151,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
  * one command. A run past a bound starts a new packet.
  *
  * It is on wherever a boundary is defined (hk_pack_boundary()), which the
- * stream format and the kernel decide. HK_PACK_CDM_SUBMIT=0/1 (or the older
- * ASAHI_M5_PACK_CDM_SUBMIT) turns it off or on there, for A/B rows.
+ * stream format and the kernel decide; ASAHI_MESA_DEBUG=nomerge disables it.
  */
-DEBUG_GET_ONCE_OPTION(hk_pack_cdm_submit_opt, "HK_PACK_CDM_SUBMIT", NULL)
-DEBUG_GET_ONCE_OPTION(m5_pack_cdm_submit_opt, "ASAHI_M5_PACK_CDM_SUBMIT", NULL)
-
 static bool
 hk_pack_runs_enabled(const struct hk_device *dev)
 {
-   if (dev->dev.is_virtio || (dev->dev.debug & AGX_DBG_NOMERGE) ||
-       hk_pack_boundary(dev) == HK_PACK_BOUNDARY_NONE)
-      return false;
-
-   const char *opt = debug_get_option_hk_pack_cdm_submit_opt();
-   if (!opt)
-      opt = debug_get_option_m5_pack_cdm_submit_opt();
-   return opt ? debug_parse_bool_option(opt, false) : true;
+   return !dev->dev.is_virtio && !(dev->dev.debug & AGX_DBG_NOMERGE) &&
+          hk_pack_boundary(dev) != HK_PACK_BOUNDARY_NONE;
 }
 
 /* The compute attachments one packet may carry: those the kernel takes for
@@ -3205,7 +3195,6 @@ hk_pack_attachment_limit(const struct hk_device *dev)
  * reports yet; the chip stands for it until one does
  * (hk_pack_atomics_choice()). */
 DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_BOOL_OPTION(hk_pack_gemm_dw_opt, "HK_PACK_GEMM_DW", true)
 DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
 
 static bool
@@ -6013,8 +6002,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   }
                } else if (d->info.role == HK_COMPUTE_PAIR_PAD4) {
                   bool matched_gdw = false;
-                  if (debug_get_option_hk_pack_gemm_dw_opt() &&
-                      p->info.role == HK_COMPUTE_PAIR_GEMM &&
+                  if (p->info.role == HK_COMPUTE_PAIR_GEMM &&
                       hk_compute_pair_alt_is_gemm_unguarded_for(
                          p->alt_kind, p->info.gemm.is_guarded)) {
                      unsigned kd = k_after_self + 1;

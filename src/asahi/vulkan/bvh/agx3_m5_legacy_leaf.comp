@@ -247,8 +247,16 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
    uint64_t record_offset = uint64_t(job.child_slot + 2u * lane) * 64ul;
    uint64_t record = job.output_bvh + record_offset;
    uint index = DEREF(src).instance_id;
-   uint64_t transforms = DEREF(REF(uint64_t)(job.output_bvh + 104ul));
-   uint64_t pointers = DEREF(REF(uint64_t)(job.output_bvh + 128ul));
+   uint64_t transforms, pointers;
+   if (args.counts != 0ul && args.leaf_bound != 0u) {
+      uint64_t tail =
+         uint64_t(DEREF(REF(hk_agx3_plan_state)(args.counts)).next_slot) * 64ul;
+      transforms = tail;
+      pointers = tail + 64ul * uint64_t(args.leaf_bound);
+   } else {
+      transforms = DEREF(REF(uint64_t)(job.output_bvh + 104ul));
+      pointers = DEREF(REF(uint64_t)(job.output_bvh + 128ul));
+   }
    uint64_t transform = transforms + uint64_t(index) * 64ul;
    uint custom_and_mask = DEREF(src).custom_instance_and_mask;
    uint sbt = DEREF(src).sbt_offset_and_flags;
@@ -313,6 +321,8 @@ main()
    hk_m5_leaf_task task = DEREF(INDEX(hk_m5_leaf_task, batch.tasks, lo));
    args.jobs = REF(hk_agx3_leaf_job)(task.jobs);
    args.status = task.status;
+   args.counts = 0ul;
+   args.leaf_bound = 0u;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
