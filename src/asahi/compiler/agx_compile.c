@@ -21155,9 +21155,15 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3 && nir->info.shared_size > 0) {
          bool shared_fold = false;
          NIR_PASS(shared_fold, nir, agx_nir_opt_shared_byte_offsets);
-         if (shared_fold) {
+         bool shared_reassoc = false;
+         NIR_PASS(shared_reassoc, nir, agx_nir_opt_shared_index_reassoc);
+         if (shared_fold || shared_reassoc) {
             post_opt_progress = true;
             NIR_PASS(_, nir, nir_opt_cse);
+            if (shared_reassoc) {
+               if (agx_nir_opt_shared_index_reassoc(nir))
+                  NIR_PASS(_, nir, nir_opt_cse);
+            }
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
