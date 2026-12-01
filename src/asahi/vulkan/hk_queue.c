@@ -139,8 +139,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    /* The signals also cover these waits, which no ordinal names. */
    hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
-   hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
-   return queue_signal_timeline(dev, queue, submit);
+   return hk_queue_finish_submit_signals(dev, queue, submit, VK_SUCCESS,
+                                         false, 0, queue_signal_timeline);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -527,7 +527,7 @@ asahi_fill_sync(struct drm_asahi_sync *sync, struct vk_sync *vk_sync,
    const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(vk_sync);
    *sync = (struct drm_asahi_sync){.handle = syncobj->syncobj};
 
-   if (vk_sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(vk_sync) & VK_SYNC_IS_TIMELINE) {
       sync->sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ;
       sync->timeline_value = value;
    } else {
@@ -2242,7 +2242,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
        * XXX: This is quadratic time.
        */
       if (submit->wait_count > 1 &&
-          (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)) {
+          (vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE)) {
          bool skip = false;
          const uint64_t v1 = submit->waits[i].wait_value;
          for (unsigned j = 0; j < submit->wait_count; ++j) {
@@ -2302,7 +2302,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             continue;
          uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
          bool done;
-         if (sync->flags & VK_SYNC_IS_TIMELINE) {
+         const bool is_timeline = vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE;
+         if (is_timeline) {
             uint64_t point = 0;
             timeline++;
             done = !drmSyncobjQuery(dev->dev.fd, &handle, &point, 1) &&
@@ -2312,7 +2313,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          }
          if (!done) {
             pending++;
-            pending_timeline += !!(sync->flags & VK_SYNC_IS_TIMELINE);
+            pending_timeline += is_timeline;
          }
       }
       hk_frame_anatomy_note(dev, "submit waits=%u timeline=%u pending=%u "
@@ -2350,14 +2351,27 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    /* Tile hazards against this queue's earlier submissions and retired exact
     * prior pruning need the point the queue has completed. Start from the
-    * cached monotonic lower bound and refresh via drmSyncobjQuery() when live
-    * footprints or unretired exact priors exist. On failure, earlier
-    * submissions remain conservatively treated as running. */
+    * cached monotonic lower bound (kept fresh by host semaphore/fence waits
+    * and get_value calls via hk_gpu_waits) and refresh via drmSyncobjQuery()
+    * only when earlier submissions may have completed since the last observed
+    * point.
+    *
+    * When completed >= prior_point, every earlier submission is already known
+    * complete. When prior_point - completed == 1 (such as steady-state depth-2
+    * pipelining right after waiting on submission N-1) and no evicted tile
+    * footprint is still live, only the single in-flight submission N remains,
+    * so skipping the extra drmSyncobjQuery() ioctl avoids a syscall per submit
+    * without introducing false hazards. */
+   const uint64_t prior_point = first_chunk_point - 1;
    uint64_t completed = p_atomic_read(&queue->drm.signalled_value);
-   if (hk_sync_submit_needs_completed(
+   const bool need_query =
+      completed < prior_point &&
+      (hk_sync_submit_needs_completed(
           queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
           submit->command_buffer_count) ||
-       hk_sync_submit_has_unretired_priors(queue)) {
+       hk_sync_submit_has_unretired_priors(queue));
+   if (need_query &&
+       !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
       if (hk_queue_query_done(dev, queue, done_cache, &point))
          completed = MAX2(completed, point);
@@ -3021,13 +3035,16 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (unlikely(anatomy))
       hk_frame_anatomy_prepare(anatomy, dev, payload->data, payload->size);
 
-   /* Its binary signals now stand for this queue's ordinals. The record is
-    * written before the kernel or queue_signal_timeline can make a payload
-    * visible, so no waiter sees the payload without it; a failed submission
-    * forgets it again. Submissions of one queue are serialized, so no wait
-    * of this queue can take the record in between. */
-   hk_gpu_waits_note_signals(dev, queue, gpu_waits_ok && !sib_target,
-                             submit->signal_count, submit->signals);
+   const bool has_signals = submit->signal_count > 0;
+   const bool forward_signals = has_signals && cumulative_signals &&
+                                !kernel_cumulative;
+   const bool binary_eligible = gpu_waits_ok && !sib_target;
+   const bool completion_eligible =
+      (cumulative_signals || queue->sync.serialize) &&
+      (!sib_target || kernel_cumulative);
+
+   if (has_signals && !forward_signals)
+      hk_gpu_waits_begin_submit(dev, submit->signal_count);
 
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {
@@ -3040,6 +3057,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
                                    pending);
+   }
+   if (has_signals && !forward_signals) {
+      result = hk_queue_finish_submit_signals(
+         dev, queue, submit, result, binary_eligible,
+         completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
@@ -3063,17 +3085,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          queue->sib.packed_atomic_point = queue->drm.timeline_value;
       }
    }
-   if (cumulative_signals && !kernel_cumulative) {
-      /* The kernel can publish an error fence even when submission fails.
-       * Forward it when present, without waiting for a missing queue point
-       * or replacing the original submit error with a transfer error. */
-      const VkResult signal_result = queue_signal_timeline(dev, queue, submit);
-      if (result == VK_SUCCESS)
-         result = signal_result;
+   if (forward_signals) {
+      result = hk_queue_finish_submit_signals(
+         dev, queue, submit, result, binary_eligible,
+         completion_eligible ? queue->drm.timeline_value : 0,
+         queue_signal_timeline);
    }
-
-   if (result != VK_SUCCESS)
-      hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
 
    hk_queue_reset_submit_payload(queue);
 
@@ -9504,6 +9521,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+   hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);
    hk_cmd_pending_finish_queue(dev, queue);
    drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
