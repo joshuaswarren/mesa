@@ -1483,13 +1483,11 @@ TEST(SharedByteOffsets, SinkEpilogueDefsPastHighPressureLoop)
    for (unsigned i = 0; i < 52; i++)
       live[i] = nir_iadd_imm(&b, n, i + 1);
 
+   nir_def *zero = nir_imm_int(&b, 0);
    nir_loop *loop = nir_push_loop(&b);
    nir_block *preheader = nir_loop_predecessor_block(loop);
    nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
-   nir_phi_instr_add_src(idx_phi, preheader, nir_imm_int(&b, 0));
-   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
-                    &idx_phi->instr);
-   b.cursor = nir_after_phis(nir_loop_first_block(loop));
+   nir_phi_instr_add_src(idx_phi, preheader, zero);
 
    nir_def *acc = &idx_phi->def;
    for (unsigned i = 0; i < 52; i++)
@@ -1498,7 +1496,9 @@ TEST(SharedByteOffsets, SinkEpilogueDefsPastHighPressureLoop)
    nir_push_if(&b, nir_uge(&b, next, n));
    nir_jump(&b, nir_jump_break);
    nir_pop_if(&b, NULL);
-   nir_phi_instr_add_src(idx_phi, nir_cursor_current_block(b.cursor), next);
+   nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                    &idx_phi->instr);
    nir_pop_loop(&b, loop);
 
    nir_block *after = nir_cursor_current_block(b.cursor);
@@ -1534,13 +1534,11 @@ TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
    for (unsigned i = 0; i < 52; i++)
       live[i] = nir_iadd_imm(&b, n, i + 1);
 
+   nir_def *zero = nir_imm_int(&b, 0);
    nir_loop *loop1 = nir_push_loop(&b);
    nir_block *pre1 = nir_loop_predecessor_block(loop1);
    nir_phi_instr *phi1 = create_scalar_phi(b.shader);
-   nir_phi_instr_add_src(phi1, pre1, nir_imm_int(&b, 0));
-   nir_instr_insert(nir_before_block(nir_loop_first_block(loop1)),
-                    &phi1->instr);
-   b.cursor = nir_after_phis(nir_loop_first_block(loop1));
+   nir_phi_instr_add_src(phi1, pre1, zero);
    nir_def *acc1 = nir_iadd(&b, &phi1->def, remat);
    for (unsigned i = 0; i < 52; i++)
       acc1 = nir_iadd(&b, acc1, live[i]);
@@ -1548,7 +1546,9 @@ TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
    nir_push_if(&b, nir_uge(&b, next1, n));
    nir_jump(&b, nir_jump_break);
    nir_pop_if(&b, NULL);
-   nir_phi_instr_add_src(phi1, nir_cursor_current_block(b.cursor), next1);
+   nir_phi_instr_add_src(phi1, nir_loop_last_block(loop1), next1);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop1)),
+                    &phi1->instr);
    nir_pop_loop(&b, loop1);
 
    nir_def *mid = nir_iadd(&b, acc1, remat);
@@ -1556,10 +1556,7 @@ TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
    nir_loop *loop2 = nir_push_loop(&b);
    nir_block *pre2 = nir_loop_predecessor_block(loop2);
    nir_phi_instr *phi2 = create_scalar_phi(b.shader);
-   nir_phi_instr_add_src(phi2, pre2, nir_imm_int(&b, 0));
-   nir_instr_insert(nir_before_block(nir_loop_first_block(loop2)),
-                    &phi2->instr);
-   b.cursor = nir_after_phis(nir_loop_first_block(loop2));
+   nir_phi_instr_add_src(phi2, pre2, zero);
    nir_def *acc2 = nir_iadd(&b, &phi2->def, mid);
    for (unsigned i = 0; i < 52; i++)
       acc2 = nir_iadd(&b, acc2, live[i]);
@@ -1567,7 +1564,9 @@ TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
    nir_push_if(&b, nir_uge(&b, next2, n));
    nir_jump(&b, nir_jump_break);
    nir_pop_if(&b, NULL);
-   nir_phi_instr_add_src(phi2, nir_cursor_current_block(b.cursor), next2);
+   nir_phi_instr_add_src(phi2, nir_loop_last_block(loop2), next2);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop2)),
+                    &phi2->instr);
    nir_pop_loop(&b, loop2);
 
    nir_store_global(&b, nir_iadd(&b, acc2, remat), nir_imm_int64(&b, 0),
