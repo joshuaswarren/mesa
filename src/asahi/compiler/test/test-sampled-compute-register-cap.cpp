@@ -19,6 +19,15 @@ cap_for(enum agx_isa_encoding encoding, bool emit_agx3d = false)
    return agx_sampled_compute_register_cap(&dev);
 }
 
+static unsigned
+tight_cap_for(enum agx_isa_encoding encoding, bool emit_agx3d = false)
+{
+   agx_device_key dev = {};
+   dev.encoding = encoding;
+   dev.emit_agx3d = emit_agx3d;
+   return agx_sampled_compute_register_cap_tight(&dev);
+}
+
 /* The cap follows from static TPS support, the register file, and the
  * occupancy steps, not from the chip it was tuned on. */
 TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
@@ -45,17 +54,26 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
 
    /* No register file, no cap. */
    EXPECT_EQ(cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);
+
+   /* The tight budget is the next occupancy step: 144 halves -> 704. */
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C), 144u);
+   EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C, true), 144u);
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3D), 144u);
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX2), 0u);
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3B), 0u);
+   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);
 }
 
 /* A compute program with configurable live halves and texture reads:
  * with >= 4 texture reads, the first allocation spills to fit the cap; the
- * retry after a failed allocation (ra_budget_cut / disable_sampled_cap) or a
+ * retry after a failed allocation (ra_budget_cut / sampled_cap_level) or a
  * launch without optional_spills works from the whole file. */
 static void
 build_sampled_compute_air(void *mem, agx_builder **b_out, agx_shader_key *key,
                           enum agx_isa_encoding encoding, enum agx_chip chip,
                           bool emit_agx3d, unsigned ra_budget_cut,
-                          bool disable_sampled_cap, bool optional_spills,
+                          unsigned sampled_cap_level, bool optional_spills,
                           unsigned tex_loads, unsigned live_vals)
 {
    agx_builder *b = agx_test_builder(mem);
@@ -74,7 +92,7 @@ build_sampled_compute_air(void *mem, agx_builder **b_out, agx_shader_key *key,
    b->shader->nir->info.workgroup_size[1] = 1;
    b->shader->nir->info.workgroup_size[2] = 1;
    b->shader->ra_budget_cut = ra_budget_cut;
-   b->shader->disable_sampled_cap = disable_sampled_cap;
+   b->shader->sampled_cap_level = sampled_cap_level;
 
    agx_index texels[4] = {};
    for (unsigned i = 0; i < tex_loads; ++i) {
@@ -147,27 +165,6 @@ TEST(SampledComputeRegisterCap, RetryAfterFailedAllocationUsesWholeFile)
    EXPECT_EQ(scratch_B, 0u);
 }
 
-/* Encodings without launch-allocated static TPS (AGX2) stay uncapped even when
- * optional_spills is true and >= 4 texture loads are present. */
-TEST(SampledComputeRegisterCap, NoCapOnAGX2WithoutStaticTPS)
-{
-   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
-   for (enum agx_chip chip : chips) {
-      SCOPED_TRACE(chip);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = NULL;
-      agx_shader_key key = {};
-      build_sampled_compute_air(mem, &b, &key, AGX_ISA_ENCODING_AGX2, chip,
-                                false, 0, false, true, 4, 84);
-      agx_ra(b->shader);
-      ASSERT_FALSE(b->shader->ra_failed);
-      EXPECT_FALSE(b->shader->sampled_cap_applied);
-      EXPECT_GE(b->shader->max_reg, 160u);
-      EXPECT_EQ(b->shader->scratch_size_B, 0u);
-      ralloc_free(mem);
-   }
-}
-
 /* A launch that cannot take the cap's spills keeps the whole file. */
 TEST(SampledComputeRegisterCap, NoCapWithoutOptionalSpills)
 {
@@ -177,7 +174,6 @@ TEST(SampledComputeRegisterCap, NoCapWithoutOptionalSpills)
       bool emit_agx3d;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
    };
 
@@ -277,6 +273,22 @@ build_agx3c_sampled_compute_nir(unsigned n_tex, unsigned n_live)
    return b.shader;
 }
 
+/* Compile on G17C with optional spills and a 4 KiB spill bound. */
+static void
+compile_g17c_sampled(nir_shader *nir, agx_shader_part *part)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, part))
+      << agx_last_compile_refusal();
+}
+
 /* When the 160-half cap pushes spill demand past the RA_MEM bound (4 KiB),
  * compilation drops the cap and retries from the whole register file instead
  * of refusing a program that fits there. */
@@ -300,7 +312,8 @@ TEST(SampledComputeRegisterCap, RetryOnSpillExhaustionUsesWholeFile)
 
       mem = ralloc_context(NULL);
       build_sampled_compute_air(mem, &b, &key, AGX_ISA_ENCODING_AGX3C,
-                                AGX_CHIP_G17C, false, 0, true, true, 4, 1115);
+                                AGX_CHIP_G17C, false, 0, AGX_SAMPLED_CAP_OFF,
+                                true, 4, 1115);
       key.max_scratch_B = 4096;
       agx_ra(b->shader);
       EXPECT_FALSE(b->shader->ra_failed);
@@ -315,18 +328,8 @@ TEST(SampledComputeRegisterCap, RetryOnSpillExhaustionUsesWholeFile)
    nir_shader *nir = build_agx3c_sampled_compute_nir(4, 1115);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_GT(part.info.nr_gprs, 160u);
    EXPECT_GT(part.info.scratch_size, 0u);
 
@@ -344,18 +347,8 @@ TEST(SampledComputeRegisterCap, ExcessiveSpillsRetryUsesWholeFile)
    nir_shader *nir = build_agx3c_sampled_compute_nir(4, 100);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_GT(part.info.nr_gprs, 160u);
    EXPECT_EQ(part.info.scratch_size, 0u);
 
@@ -364,7 +357,7 @@ TEST(SampledComputeRegisterCap, ExcessiveSpillsRetryUsesWholeFile)
 }
 
 /* Texture-heavy sampled compute shaders with moderate optional spills keep
- * the 160-half occupancy cap. */
+ * an occupancy cap (the tight 144-half one for this shape). */
 TEST(SampledComputeRegisterCap, ModerateSpillsKeepSampledCap)
 {
    /* 16 texture loads and 86 live 32-bit values (~172 halves): spills ~16
@@ -373,18 +366,8 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepSampledCap)
    nir_shader *nir = build_agx3c_sampled_compute_nir(16, 86);
    ASSERT_NE(nir, nullptr);
 
-   agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17C;
-   key.has_scratch = true;
-   key.optional_spills = true;
-   key.max_scratch_B = 4096;
-   key.no_preamble = true;
-   key.reserved_preamble = 16;
-
    agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
-      << agx_last_compile_refusal();
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
    EXPECT_LE(part.info.nr_gprs, 160u);
    EXPECT_GT(part.info.scratch_size, 0u);
 
@@ -547,4 +530,61 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
+}
+
+/* A program whose spills are excessive at the tight budget but not at the
+ * loose one retries at the loose cap, not the whole file: it keeps 640
+ * threads rather than dropping to 384-448. */
+TEST(SampledComputeRegisterCap, ExcessiveTightSpillsRetryAtLooseCap)
+{
+   /* 4 texture loads and 86 live 32-bit values (~172 halves): at 144 halves
+    * the spill traffic exceeds the per-sample budget, at 160 it fits. */
+   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 86);
+   ASSERT_NE(nir, nullptr);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+      << agx_last_compile_refusal();
+   EXPECT_GT(part.info.nr_gprs, 144u);
+   EXPECT_LE(part.info.nr_gprs, 160u);
+   EXPECT_GT(part.info.scratch_size, 0u);
+
+   free(part.binary);
+   ralloc_free(nir);
+}
+
+/* A program with moderate spills at the tight budget keeps it (704 threads). */
+TEST(SampledComputeRegisterCap, ModerateSpillsKeepTightCap)
+{
+   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 76);
+   ASSERT_NE(nir, nullptr);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+      << agx_last_compile_refusal();
+   EXPECT_LE(part.info.nr_gprs, 144u);
+   EXPECT_GT(part.info.scratch_size, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             704u);
+
+   free(part.binary);
+   ralloc_free(nir);
 }

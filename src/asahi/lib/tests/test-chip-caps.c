@@ -304,57 +304,41 @@ test_cached_cmd_memory(void)
    }
 }
 
-/* AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED is enabled on the measured G13 rows
- * (G13G, G13X) only; AGX_CAP_FOLD_SHARED_OFFSETS also covers G14X. */
+/* AGX2 compute codegen, scheduling, and deferred-flush caps cover every
+ * admitted AGX2 chip (G13G, G13X, G14G, G14X). */
 static void
-test_g13_compute_codegen_caps(void)
+test_agx2_compute_caps(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      const bool expected_g13 = c == AGX_CHIP_G13G || c == AGX_CHIP_G13X;
-      const bool expected_fold = expected_g13 || c == AGX_CHIP_G14X;
+      const bool expected =
+         agx_chip_command_stream_generation(c) == AGX_CS_GENERATION_AGX2;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED) ==
-                    expected_g13,
+                    expected,
                  c);
-      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FOLD_SHARED_OFFSETS) ==
-                    expected_fold,
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FOLD_SHARED_OFFSETS) == expected,
                  c);
-   }
-}
-
-/* AGX_CAP_CDM_DEFER_FLUSH is enabled on the measured G13 rows (G13G, G13X). */
-static void
-test_cdm_defer_flush(void)
-{
-   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
-      const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G13G || c == AGX_CHIP_G13X;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_DEFER_FLUSH) == expected, c);
-   }
-}
-
-/* AGX_CAP_PREAMBLE_BASES_LOW is enabled on the measured G14X row only. */
-static void
-test_preamble_bases_low(void)
-{
-   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
-      const enum agx_chip c = (enum agx_chip)i;
-      const bool expected = c == AGX_CHIP_G14X;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PREAMBLE_BASES_LOW) == expected,
                  c);
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) == expected,
+                 c);
+      CHECK_CHIP(
+         agx_chip_has_cap(c, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS) == expected, c);
    }
 }
 
-/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P and G16G
- * rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1 (never
- * AGX2 or AGX3D). */
+/* AGX_CAP_COMPUTE_COHERENT_STORE is enabled on the measured G17P, G16G and
+ * G15G rows, and requires an AGX3B/AGX3C encoder that supports stdev f75=1
+ * (never AGX2 or AGX3D). */
 static void
 test_compute_coherent_store(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool has = agx_chip_has_cap(c, AGX_CAP_COMPUTE_COHERENT_STORE);
-      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G;
+      const bool expected = c == AGX_CHIP_G17P || c == AGX_CHIP_G16G ||
+                            c == AGX_CHIP_G15G;
       CHECK_CHIP(has == expected, c);
       if (has) {
          const enum agx_isa_encoding enc = agx_chip_isa_encoding(c);
@@ -397,23 +381,7 @@ main(void)
    test_hal200_msaa_color_compression();
    test_signed_zero_minmax_select();
    test_cached_cmd_memory();
-   test_g13_compute_codegen_caps();
-   test_cdm_defer_flush();
-   test_preamble_bases_low();
-   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
-      const enum agx_chip c = (enum agx_chip)i;
-      const bool expected_smart_waits =
-         c == AGX_CHIP_G13G || c == AGX_CHIP_G14X;
-      const bool expected_hoist = c == AGX_CHIP_G14X;
-      CHECK_CHIP(
-         agx_chip_has_cap(c, AGX_CAP_COMPUTE_SMART_WAITS) ==
-            expected_smart_waits,
-         c);
-      CHECK_CHIP(
-         agx_chip_has_cap(c, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS) ==
-            expected_hoist,
-         c);
-   }
+   test_agx2_compute_caps();
    test_compute_coherent_store();
    test_pbe_queued_buffer_copy();
 

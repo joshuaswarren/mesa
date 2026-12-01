@@ -131,6 +131,9 @@ struct hk_gen1_as_window {
 struct hk_frame_anatomy;
 struct hk_compute_kick;
 
+/* Size of one geometry heap slot (hk_cmd_draw.c). */
+#define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -173,7 +176,7 @@ struct hk_device {
        * may_alias_memory, which was left false
        * (hk_device_may_alias_memory()). */
       bool dynamic;
-      /* ASAHI_M5_HOST_ALIAS_TRACE=1. */
+      /* ASAHI_MESA_DEBUG=hktrace. */
       bool trace;
       /* The memory-scoped strong flush, written over every patch site
        * (struct hk_alias_site). */
@@ -218,8 +221,10 @@ struct hk_device {
     * HK_FRAME_ANATOMY environment variable is set. */
    struct hk_frame_anatomy *frame_anatomy;
    /* Compute kick (hk_compute_kick.h); NULL unless G17C with
-    * hk_compute_kick_ms set. */
+    * hk_compute_kick_ms set. compute_kick_queues counts priority classes whose
+    * kick queue has been activated (0 while dormant). */
    struct hk_compute_kick *compute_kick;
+   uint32_t compute_kick_queues;
 
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
@@ -242,6 +247,9 @@ struct hk_device {
    /* Parameters for Mesa's common acceleration-structure builder. */
    struct vk_acceleration_structure_build_args accel_struct_args;
    bool g17p_native_as;
+   /* GEN1 triangle leaves put their records before their quantized blocks
+    * (G15, hk_agx3_gen1_records_first()). */
+   bool gen1_records_first;
    bool gen1_native_rq;
    bool gen1_native_fragment_rq;
    bool gen1_native_graphics_rq;
@@ -346,6 +354,10 @@ struct hk_device {
        * mutation cannot reach the sampler table above. */
       struct agx_bo *heap_bo;
       uint64_t heap;
+      /* After the heap descriptors: set by the GPU when a pass ran past its
+       * heap (hk_queue_reset_heap()), read by hk_check_status(). */
+      uint64_t heap_overflow_addr;
+      const uint32_t *heap_overflow;
    } rodata;
 
    struct hk_internal_shaders prolog_epilog;
@@ -589,7 +601,7 @@ hk_cdm_alias_scope_unpatched(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
-/* What made alias_live leave 0 (ASAHI_M5_HOST_ALIAS_TRACE). */
+/* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
    HK_ALIAS_CAUSE_SPARSE,
@@ -711,22 +723,20 @@ hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)
    }
 }
 
-static inline void
+static inline bool
 hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
                         unsigned size)
 {
    simple_mtx_lock(&dev->scratch.lock);
-   agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
+   bool ok = agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
    simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
 }
 
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
  * launch programs (hk_cmd_draw.c). */
 void hk_g17p_bg_eot_dev_cache_init(struct hk_device *dev);
 void hk_g17p_bg_eot_dev_cache_finish(struct hk_device *dev);
-
-/* Alignment of every hk_code_alloc() offset. */
-#define HK_CODE_ALIGNMENT 256
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

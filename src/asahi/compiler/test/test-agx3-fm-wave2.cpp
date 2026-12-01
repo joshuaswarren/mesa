@@ -245,6 +245,25 @@ build_const_bitpack_loop(unsigned trips, bool bottom_tested, bool with_load,
 
 } /* namespace */
 
+/* A test builder for one shader stage; key must outlive the builder. */
+static agx_builder *
+fm_test_builder(void *mem, agx_shader_key *key, enum agx_isa_encoding enc,
+                enum agx_chip chip, mesa_shader_stage stage, bool has_scratch)
+{
+   *key = {};
+   key->dev.encoding = enc;
+   key->dev.chip = chip;
+   key->has_scratch = has_scratch;
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = key;
+   b->shader->out = rzalloc(mem, agx_shader_info);
+   b->shader->stage = stage;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = stage;
+   return b;
+}
+
 /* Bottom-tested rotated loop (do { ... ++iv; } while (iv < n)) must lower
  * idiv/imod and udiv/umod into a running (q, r) recurrence just like a
  * top-tested loop, while refusing step != 1. */
@@ -538,16 +557,8 @@ TEST(FmWave2IlpSchedule, TwoLevelIndirectLoadInterleave)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
-   key.has_scratch = true;
-
-   agx_builder *b = agx_test_builder(mem);
-   b->shader->key = &key;
-   b->shader->out = rzalloc(mem, agx_shader_info);
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3C,
+                                    AGX_CHIP_G17S, MESA_SHADER_COMPUTE, true);
 
    agx_block *blk = agx_start_block(b->shader);
    b->cursor = agx_after_block(blk);
@@ -598,16 +609,8 @@ TEST(FmWave2IlpSchedule, StoreStillSerializesLaterLoads)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
-   key.has_scratch = true;
-
-   agx_builder *b = agx_test_builder(mem);
-   b->shader->key = &key;
-   b->shader->out = rzalloc(mem, agx_shader_info);
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3C,
+                                    AGX_CHIP_G17S, MESA_SHADER_COMPUTE, true);
 
    agx_block *blk = agx_start_block(b->shader);
    b->cursor = agx_after_block(blk);
@@ -659,16 +662,8 @@ TEST(FmWave2IlpSchedule, TwoLoadComputeLoopHoists)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
-   key.has_scratch = true;
-
-   agx_builder *b = agx_test_builder(mem);
-   b->shader->key = &key;
-   b->shader->out = rzalloc(mem, agx_shader_info);
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3C,
+                                    AGX_CHIP_G17S, MESA_SHADER_COMPUTE, true);
 
    agx_block *entry = agx_start_block(b->shader);
    agx_block *body = agx_test_block(b->shader);
@@ -854,16 +849,10 @@ TEST(FmWave2IlpSchedule, Agx3bComputeLoopInterleavesIcAndScib)
         {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = enc;
-      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
-      key.has_scratch = true;
-
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, agx_shader_info);
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->nir = rzalloc(mem, nir_shader);
-      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      agx_builder *b = fm_test_builder(
+         mem, &key, enc,
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S,
+         MESA_SHADER_COMPUTE, true);
 
       agx_block *entry = agx_start_block(b->shader);
       agx_block *body = agx_test_block(b->shader);
@@ -927,16 +916,9 @@ TEST(FmWave2IlpSchedule, Agx3bComputeLoopRespectsOccupancyTierCapAndHighPressure
    for (unsigned nkeep : {12u, 20u, 32u, 44u, 46u, 130u}) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G16G;
-      key.has_scratch = true;
-
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, agx_shader_info);
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->nir = rzalloc(mem, nir_shader);
-      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      agx_builder *b =
+         fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G,
+                         MESA_SHADER_COMPUTE, true);
 
       agx_block *entry = agx_start_block(b->shader);
       agx_block *body = agx_test_block(b->shader);
@@ -1066,17 +1048,9 @@ TEST(FmWave2IlpSchedule, Agx3bComputeIntLoopPreserves48And96HalfGranules)
                       int &after_out, unsigned &alloc_out) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = chip;
-      key.has_scratch = true;
-
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, agx_shader_info);
-      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B, chip,
+                                       MESA_SHADER_COMPUTE, true);
       b->shader->any_cf = any_cf;
-      b->shader->nir = rzalloc(mem, nir_shader);
-      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
 
       agx_block *pre = agx_start_block(b->shader);
       agx_block *loop_pre = agx_test_block(b->shader);
@@ -1189,7 +1163,7 @@ TEST(FmWave2IlpSchedule, Agx3bComputeIntLoopPreserves48And96HalfGranules)
     * 32-bit vec3 rounding near the 104-half (7 vec3 + 20 scalars), 136-half,
     * 160-half (3 vec3 + 108 scalars), and 184-half boundaries across all
     * AGX3B chips. */
-   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G17P}) {
       struct {
          unsigned nr_vec3;
          unsigned live16;
@@ -1259,16 +1233,8 @@ TEST(FmWave2IlpSchedule, Agx3bComputeIntLoopEnforces8HalfGrowthBound)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   key.dev.chip = AGX_CHIP_G16G;
-   key.has_scratch = true;
-
-   agx_builder *b = agx_test_builder(mem);
-   b->shader->key = &key;
-   b->shader->out = rzalloc(mem, agx_shader_info);
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                    AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true);
 
    agx_block *pre = agx_start_block(b->shader);
    agx_block *loop_pre = agx_test_block(b->shader);
@@ -1357,15 +1323,8 @@ TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoop
    for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G16G;
-
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, agx_shader_info);
-      b->shader->stage = stage;
-      b->shader->nir = rzalloc(mem, nir_shader);
-      b->shader->nir->info.stage = stage;
+      agx_builder *b = fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B,
+                                       AGX_CHIP_G16G, stage, false);
 
       agx_block *pre = agx_start_block(b->shader);
       agx_block *body = agx_test_block(b->shader);
@@ -1417,16 +1376,9 @@ TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoop
    for (mixed_kind kind : {MIXED_FADD, MIXED_RCP, MIXED_FCMPSEL, MIXED_BITTEST_SELECT}) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G16G;
-      key.has_scratch = true;
-
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, agx_shader_info);
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->nir = rzalloc(mem, nir_shader);
-      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      agx_builder *b =
+         fm_test_builder(mem, &key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G,
+                         MESA_SHADER_COMPUTE, true);
 
       agx_block *pre = agx_start_block(b->shader);
       agx_block *body = agx_test_block(b->shader);

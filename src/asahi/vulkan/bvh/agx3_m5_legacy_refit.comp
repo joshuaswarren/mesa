@@ -146,7 +146,8 @@ void prefix()
       sum += DEREF(REF(hk_agx3_plan_state)(task.plan_state)).job_count;
    }
    DEREF(INDEX(uint32_t, batch.bases, batch.count)) = sum;
-   DEREF(INDEX(uint32_t, batch.dispatch, 0)) = sum;
+   DEREF(INDEX(uint32_t, batch.dispatch, 0)) =
+      (sum + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) / HK_AGX3_NODE_JOBS_PER_GROUP;
    DEREF(INDEX(uint32_t, batch.dispatch, 1)) = 1;
    DEREF(INDEX(uint32_t, batch.dispatch, 2)) = 1;
 }

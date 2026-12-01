@@ -116,6 +116,10 @@ struct nir_def *agx_nir_quad_ddy(struct nir_builder *b, struct nir_def *v);
  * still guarantees it for any AGX3 target. */
 bool agx_nir_lower_shared_element_index(struct nir_shader *s);
 bool agx_nir_opt_shared_byte_offsets(struct nir_shader *s);
+/* Byte stride of the index immediate of AGX2 I32 lload/lstore, measured on the
+ * chips with AGX_CAP_FOLD_SHARED_OFFSETS (four 32-bit elements per unit). */
+#define G13X_I32_SHARED_INDEX_UNIT_B 16
+bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
@@ -422,6 +426,9 @@ bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool support_lod_bias,
                                                     bool lower_2d_robustness);
 
+bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
+
 bool agx_nir_opt_nonneg_idiv(struct nir_shader *shader);
 
 bool agx_nir_opt_uniform_idiv(struct nir_shader *shader);
@@ -437,6 +444,7 @@ bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);
+bool agx_nir_opt_shifted_index(struct nir_shader *shader);
 bool agx_nir_hoist_readonly_loop_loads(struct nir_shader *shader);
 bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
 bool agx_nir_narrow_subgroup0_barriers(struct nir_shader *shader);

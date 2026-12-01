@@ -193,6 +193,11 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
        */
       query->bo = agx_bo_create(agx_device(ctx->screen), sizeof(uint64_t) * 2,
                                 0, AGX_BO_WRITEBACK, "Query");
+      if (!query->bo) {
+         free(query);
+         return NULL;
+      }
+
       query->ptr = (struct agx_ptr){
          .gpu = query->bo->va->addr,
          .cpu = agx_bo_map(query->bo),

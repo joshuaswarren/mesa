@@ -348,19 +348,23 @@ static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
 static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* hk_build_interface.h is shared with the GEN1 encoders, whose leaf and plan
- * arguments end in fields (counts, leaf_bound; pairs) that M5 leaves zero and
- * its encoders never read. */
+ * arguments end in fields (counts, leaf_bound; pairs). M5 node encoding reads
+ * counts only, to bound its last workgroup; it leaves the others zero. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 static_assert(sizeof(struct hk_agx3_plan_node) == 16, "native planner node ABI");
 static_assert(sizeof(struct hk_agx3_plan_state) == 32, "native planner state ABI");
 static_assert(sizeof(struct hk_agx3_plan_args) == 120, "native planner push ABI");
-/* The M5 layout: the plan state alone after its scratch offset, 48-byte
- * bounding-box records within the 64-byte child slots, 1 KiB images, and one
- * node per 8-lane encoding workgroup (bvh/agx3_leaf.comp). */
-static_assert(HK_AGX3_M5_PLAN_TAIL_B == sizeof(struct hk_agx3_plan_state),
-              "M5 scratch: no node-encoding dispatch arguments");
+/* The M5 layout: the plan state, then the node encoding dispatch arguments
+ * the plan writes for the indirect encode (bvh/agx3_m5_legacy_plan.comp),
+ * 48-byte bounding-box records within the 64-byte child slots, 1 KiB images,
+ * and four 8-lane node jobs per encoding workgroup
+ * (bvh/agx3_m5_legacy_leaf.comp). */
+static_assert(HK_AGX3_PLAN_ENCODE_DISPATCH == sizeof(struct hk_agx3_plan_state) &&
+              HK_AGX3_M5_PLAN_TAIL_B >= HK_AGX3_PLAN_ENCODE_DISPATCH +
+                                           sizeof(VkDispatchIndirectCommand),
+              "M5 scratch: plan state, then the encode dispatch arguments");
 struct hk_agx3_m5_aabb_record {
    uint32_t marker; /* leaf type 24 */
    float min[3];
@@ -380,7 +384,8 @@ static_assert(sizeof(struct hk_agx3_m5_aabb_record) == HK_AGX3_M5_AABB_RECORD_B 
               HK_AGX3_M5_AABB_RECORD_B < HK_AGX3_AS_SLOT_B,
               "M5 bounding-box records pack below the slot size");
 static_assert(HK_AGX3_M5_IMAGE_ALIGN == 1024, "M5 image alignment");
-static_assert(HK_AGX3_M5_NODE_GROUP_LANES == 8, "M5 encoder workgroup");
+static_assert(HK_AGX3_M5_NODE_GROUP_LANES == 8 * HK_AGX3_NODE_JOBS_PER_GROUP,
+              "M5 encoder workgroup");
 static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
               "the traversal prefetches a whole box node before it knows the "
               "node type, so no node may be larger than one");
@@ -492,6 +497,7 @@ hk_cmd_build_agx3_from_ir_mode(VkCommandBuffer command_buffer,
 
    const struct hk_agx3_leaf_args encode = {
       .jobs = args->jobs, .status = node_status, .job_count = args->node_bound,
+      .counts = args->state,
    };
    const struct hk_agx3_envelope_args finish = {
       .jobs = args->envelope, .status = envelope_status, .job_count = 1,
@@ -509,7 +515,8 @@ hk_cmd_build_agx3_from_ir_mode(VkCommandBuffer command_buffer,
       if (envelope)
          hk_cmd_dispatch_unaligned(command_buffer, 1, 1, 1);
       else
-         hk_cmd_dispatch_indirect_addr(command_buffer, args->state);
+         hk_cmd_dispatch_indirect_addr(
+            command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
       if (step == 0)
          vk_common_CmdPipelineBarrier(command_buffer,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

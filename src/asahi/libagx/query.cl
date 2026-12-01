@@ -6,6 +6,7 @@
  */
 #include "compiler/libcl/libcl.h"
 #include "compiler/libcl/libcl_vk.h"
+#include "poly/poly_heap_math.h"
 #include "query.h"
 #include "query_copy.h"
 
@@ -176,18 +177,33 @@ libagx_setup_indirect_dispatch(global uint *api_grid, global uint *grid,
    grid[5] = local_z;
 }
 
+static inline void
+libagx_apply_imm_write(constant struct libagx_imm_write *entry)
+{
+   global uint32_t *address = entry->address;
+   if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
+      if (*address > address[1] || *address == POLY_HEAP_EXHAUSTED) {
+         volatile global atomic_uint *status =
+            (volatile global atomic_uint *)((global uchar *)address + entry->value);
+         atomic_store(status, 1u);
+      }
+      *address = 0;
+   } else {
+      *address = entry->value;
+   }
+}
+
 KERNEL(32)
 libagx_write_u32s(constant struct libagx_imm_write *p)
 {
-   uint id = cl_global_id.x;
-   *(p[id].address) = p[id].value;
+   libagx_apply_imm_write(&p[cl_global_id.x]);
 }
 
 KERNEL(1)
 libagx_write_u32s_ordered(constant struct libagx_imm_write *p, uint32_t count)
 {
    for (uint32_t i = 0; i < count; ++i)
-      *(p[i].address) = p[i].value;
+      libagx_apply_imm_write(&p[i]);
 }
 
 /*

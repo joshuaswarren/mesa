@@ -655,6 +655,7 @@ hk_fa_dump_fs(struct hk_frame_anatomy *fa, uint32_t hash,
 void
 hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         struct hk_device *dev, const struct hk_cs *cs,
+                        const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset)
 {
@@ -801,12 +802,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    HK_FA_APPEND(" tak=%x/%x", cs->sync.dep_ta[HK_SYNC_VDM].prior,
                 cs->sync.dep_ta[HK_SYNC_CDM].prior);
    HK_FA_APPEND(" ta=%c:v%d,c%d:pv%" PRIu64 ",pc%" PRIu64 " kind=0x%x",
-                cs->sync.ta_split ? 'S' : '=',
-                cs->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE
-                   ? -1 : (int)cs->sync.barrier_ta[HK_SYNC_VDM],
-                cs->sync.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE
-                   ? -1 : (int)cs->sync.barrier_ta[HK_SYNC_CDM],
-                cs->sync.prior_ta[HK_SYNC_VDM], cs->sync.prior_ta[HK_SYNC_CDM],
+                sync->ta_split ? 'S' : '=',
+                sync->barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE
+                   ? -1 : (int)sync->barrier_ta[HK_SYNC_VDM],
+                sync->barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE
+                   ? -1 : (int)sync->barrier_ta[HK_SYNC_CDM],
+                sync->prior_ta[HK_SYNC_VDM], sync->prior_ta[HK_SYNC_CDM],
                 cs->sync.kind);
 }
 
