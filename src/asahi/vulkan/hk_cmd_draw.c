@@ -16215,11 +16215,21 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   hw_vs->root_descriptor_size, true, fs->root_descriptor_size,
                   sizeof(struct hk_root_descriptor_table)));
 
+         /* A vertex program that reads the draw parameters (base vertex or
+          * instance) or the draw index takes them through its uniform
+          * loader, so it is relaunched for every draw. The root and the
+          * fragment program stay as they are when nothing they read changed.
+          * Indirect draws read the parameters from the indirect buffer and
+          * keep the general path. */
+         const bool vs_draw_params =
+            linked_vs->b.uses_base_param || hw_vs->b.info.uses_draw_id;
+         struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
          if (hk_root_launch_current(desc, bypass_launch_fits) &&
-             !hw_vs->b.info.uses_draw_id && !linked_vs->b.uses_base_param)
+             !vs_draw_params)
             return;
 
-         if (!linked_vs->b.uses_base_param && !hw_vs->b.info.uses_draw_id &&
+         if ((!vs_draw_params ||
+              (!agx_is_indirect(draw.b) && sw_vs == hw_vs)) &&
              !fs_src->info.agx3_gen1_fragment_rq) {
             /* hk_flush_gfx_state() reserves HK_GFX_DRAW_RESERVATION (0x2000)
              * bytes via hk_ensure_cs_has_space() before calling us, matching
@@ -16229,6 +16239,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             gfx->render.color_written |= gfx->fast_link_fs.color_written;
             gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
 
+            if (vs_draw_params)
+               hk_flush_draw_params_and_id(cmd, sw_vs, linked_vs, draw_id,
+                                           draw);
+
             uint64_t pipeline_program = 0;
             if (bypass_launch_fits)
                pipeline_program =
@@ -16237,10 +16251,12 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
             const uint64_t prev_fs_root = gfx->fs_root;
             if (!root_bypass) {
-               gfx->root =
-                  hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-               if (unlikely(!gfx->root))
-                  return;
+               if (hk_root_dirty(desc)) {
+                  gfx->root = hk_cmd_buffer_upload_root(
+                     cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                  if (unlikely(!gfx->root))
+                     return;
+               }
                pipeline_program = hk_upload_usc_words(cmd, hw_vs, linked_vs);
             }
 
