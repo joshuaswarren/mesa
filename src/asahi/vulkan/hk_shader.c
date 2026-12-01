@@ -57,7 +57,9 @@
 #include "nir_serialize.h"
 #include "util/blob.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "nir_deref.h"
+#include "nir_range_analysis.h"
 
 #include "agx_bo.h"
 #include "hk_cmd_buffer.h"
@@ -1939,6 +1941,711 @@ is_shiftable_amul(nir_scalar s)
 
    return false;
 }
+
+static nir_def *
+g16_emit_global_load(nir_builder *b, bool constant, unsigned comps,
+                     unsigned bit_size, nir_def *addr, unsigned align_mul,
+                     unsigned align_offset, enum gl_access_qualifier access)
+{
+   return constant
+      ? nir_load_global_constant(b, comps, bit_size, addr,
+                                 .align_mul = align_mul,
+                                 .align_offset = align_offset, .access = access)
+      : nir_load_global(b, comps, bit_size, addr,
+                        .align_mul = align_mul,
+                        .align_offset = align_offset, .access = access);
+}
+
+/*
+ * G16G (no DRM_ASAHI_FEATURE_SOFT_FAULTS): uniform loop-versioned struct
+ * bounds coalescing for bounded buffer loads.
+ *
+ * When a compute loop contains multiple bounded loads from the same AoS array
+ * element (offset = amul(ib, stride) + local, with provable local + load_size
+ * <= stride <= 4096 < AGX_ZERO_PAGE_SIZE), checking bound % stride == 0 once
+ * before the loop guarantees that no partial tail struct can exist:
+ *   - ib < bound / stride  => every field in [ib * stride, (ib + 1) * stride)
+ *                             lies strictly inside [0, bound).
+ *   - ib >= bound / stride => every field is out of bounds and reads zero from
+ *                             AGX_ZERO_PAGE_ADDRESS + local (< 16 KiB).
+ *
+ * The fast loop shares one (block_valid, vbase, vblock) across all loads of
+ * the same struct element (eliminating per-load bounds selects and per-lane
+ * vector tail masks while leaving g16_merge_bounded_loads free to merge
+ * adjacent fields into unbounded vector loads). Any unaligned buffer size
+ * executes the unmodified fallback loop, preserving exact robustBufferAccess /
+ * robustBufferAccess2 / nullDescriptor semantics for every descriptor size.
+ */
+struct g16_bound_key {
+   bool is_desc;
+   nir_def *outside_def;
+   unsigned desc_set;
+   uint32_t desc_offset;
+   unsigned comp;
+   unsigned num_comps;
+   unsigned bit_size;
+   unsigned align_mul;
+   unsigned align_offset;
+   enum gl_access_qualifier access;
+};
+
+static bool
+g16_bound_keys_equal(const struct g16_bound_key *a,
+                     const struct g16_bound_key *b)
+{
+   if (a->is_desc != b->is_desc)
+      return false;
+   if (!a->is_desc)
+      return a->outside_def == b->outside_def;
+   return a->desc_set == b->desc_set && a->desc_offset == b->desc_offset &&
+          a->comp == b->comp && a->bit_size == b->bit_size;
+}
+
+static bool
+g16_parse_invariant_bound(nir_def *bound, const struct set *loop_blocks,
+                          nir_block *before_loop, struct g16_bound_key *out)
+{
+   if (bound->bit_size != 32 || bound->num_components != 1)
+      return false;
+
+   if (!_mesa_set_search(loop_blocks, nir_def_block(bound))) {
+      if (nir_def_is_divergent_at_use_block(bound, before_loop))
+         return false;
+      *out = (struct g16_bound_key){
+         .is_desc = false,
+         .outside_def = bound,
+      };
+      return true;
+   }
+
+   nir_scalar s = nir_scalar_resolved(bound, 0);
+   if (s.def->bit_size != 32)
+      return false;
+
+   if (!_mesa_set_search(loop_blocks, nir_def_block(s.def)) &&
+       s.def->num_components == 1) {
+      if (nir_def_is_divergent_at_use_block(s.def, before_loop))
+         return false;
+      *out = (struct g16_bound_key){
+         .is_desc = false,
+         .outside_def = s.def,
+      };
+      return true;
+   }
+
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(s.def);
+   if (!intr || intr->intrinsic != nir_intrinsic_load_global_constant_offset)
+      return false;
+   if (!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+      return false;
+
+   nir_intrinsic_instr *ds = nir_def_as_intrinsic_or_null(intr->src[0].ssa);
+   if (!ds || ds->intrinsic != nir_intrinsic_load_descriptor_set_agx)
+      return false;
+
+   nir_scalar off = nir_scalar_resolved(intr->src[1].ssa, 0);
+   if (!nir_scalar_is_const(off))
+      return false;
+
+   *out = (struct g16_bound_key){
+      .is_desc = true,
+      .desc_set = nir_intrinsic_desc_set(ds),
+      .desc_offset = (uint32_t)nir_scalar_as_uint(off),
+      .comp = s.comp,
+      .num_comps = intr->def.num_components,
+      .bit_size = intr->def.bit_size,
+      .align_mul = nir_intrinsic_align_mul(intr),
+      .align_offset = nir_intrinsic_align_offset(intr),
+      .access = nir_intrinsic_access(intr),
+   };
+   return true;
+}
+
+static uint64_t
+g16_u32_upper_bound(nir_shader *shader, struct hash_table *ranges,
+                    nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+
+   if (depth && nir_scalar_is_alu(s)) {
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_mov:
+         return g16_u32_upper_bound(shader, ranges,
+                                    nir_scalar_chase_alu_src(s, 0), depth - 1);
+      case nir_op_u2u32: {
+         nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+         uint64_t mask = src.def->bit_size < 32
+                            ? ((UINT64_C(1) << src.def->bit_size) - 1)
+                            : UINT32_MAX;
+         return MIN2(mask, g16_u32_upper_bound(shader, ranges, src, depth - 1));
+      }
+      case nir_op_iand: {
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         uint64_t y = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+         return MIN2(x, y);
+      }
+      case nir_op_ior: {
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         uint64_t y = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+         unsigned bits = util_last_bit64(x | y);
+         return bits >= 32 ? UINT32_MAX : (bits ? ((UINT64_C(1) << bits) - 1) : 0);
+      }
+      case nir_op_ushr: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh))
+            return UINT32_MAX;
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         return x >> (nir_scalar_as_uint(sh) & 31);
+      }
+      case nir_op_ishl: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh))
+            return UINT32_MAX;
+         unsigned k = nir_scalar_as_uint(sh) & 31;
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         if (x > (UINT32_MAX >> k))
+            return UINT32_MAX;
+         return x << k;
+      }
+      case nir_op_iadd:
+      case nir_op_uadd_sat: {
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         uint64_t y = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+         return x > UINT32_MAX - y ? UINT32_MAX : x + y;
+      }
+      case nir_op_imul:
+      case nir_op_amul: {
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         uint64_t y = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+         if (x && y > UINT32_MAX / x)
+            return UINT32_MAX;
+         return x * y;
+      }
+      case nir_op_ubitfield_extract: {
+         nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+         if (!nir_scalar_is_const(bits))
+            return UINT32_MAX;
+         unsigned w = nir_scalar_as_uint(bits);
+         return w >= 32 ? UINT32_MAX : (w ? ((UINT64_C(1) << w) - 1) : 0);
+      }
+      case nir_op_bcsel: {
+         uint64_t x = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+         uint64_t y = g16_u32_upper_bound(
+            shader, ranges, nir_scalar_chase_alu_src(s, 2), depth - 1);
+         return MAX2(x, y);
+      }
+      default:
+         break;
+      }
+   }
+
+   return nir_unsigned_upper_bound(shader, ranges, s);
+}
+
+static bool
+g16_collect_add_terms(nir_scalar s, unsigned depth, nir_scalar *terms,
+                      unsigned *count, uint64_t *const_sum)
+{
+   if (nir_scalar_is_const(s)) {
+      uint64_t v = nir_scalar_as_uint(s);
+      if (*const_sum > UINT32_MAX - v)
+         return false;
+      *const_sum += v;
+      return true;
+   }
+   if (depth && (is_op(s, nir_op_iadd) || is_op(s, nir_op_uadd_sat))) {
+      return g16_collect_add_terms(nir_scalar_chase_alu_src(s, 0), depth - 1,
+                                   terms, count, const_sum) &&
+             g16_collect_add_terms(nir_scalar_chase_alu_src(s, 1), depth - 1,
+                                   terms, count, const_sum);
+   }
+   if (*count >= 6)
+      return false;
+   terms[(*count)++] = s;
+   return true;
+}
+
+struct g16_struct_load {
+   nir_intrinsic_instr *intr;
+   nir_block *block;
+   nir_def *base;
+   struct g16_bound_key bound;
+   nir_scalar ib;
+   nir_def *amul_def;
+   uint32_t stride;
+   nir_scalar local_terms[6];
+   unsigned num_local_terms;
+   uint32_t local_const;
+   unsigned req_idx;
+   unsigned instr_index;
+};
+
+static bool
+g16_extract_struct_load(nir_shader *shader, struct hash_table *ranges,
+                        const struct set *loop_blocks, nir_block *before_loop,
+                        nir_intrinsic_instr *intr, struct g16_struct_load *out)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_bounded &&
+       intr->intrinsic != nir_intrinsic_load_global_constant_bounded)
+      return false;
+
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *bound = intr->src[2].ssa;
+   if (offset->bit_size != 32 || offset->num_components != 1)
+      return false;
+
+   struct g16_bound_key bkey;
+   if (!g16_parse_invariant_bound(bound, loop_blocks, before_loop, &bkey))
+      return false;
+
+   const unsigned load_size = intr->num_components * (intr->def.bit_size / 8);
+   if (load_size == 0 || load_size > 16)
+      return false;
+
+   nir_scalar terms[6];
+   unsigned count = 0;
+   uint64_t const_sum = 0;
+   if (!g16_collect_add_terms(nir_scalar_resolved(offset, 0), 5, terms, &count,
+                              &const_sum) ||
+       count == 0)
+      return false;
+
+   int best = -1;
+   uint32_t best_stride = 0;
+   nir_scalar best_ib = {0};
+   for (unsigned i = 0; i < count; i++) {
+      if (!is_op(terms[i], nir_op_amul) || terms[i].def->bit_size != 32)
+         continue;
+      nir_scalar s0 = nir_scalar_chase_alu_src(terms[i], 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(terms[i], 1);
+      nir_scalar ib, c;
+      if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+         ib = s0;
+         c = s1;
+      } else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+         ib = s1;
+         c = s0;
+      } else {
+         continue;
+      }
+      uint64_t stride = nir_scalar_as_uint(c);
+      if (stride < 16 || stride > 4096 || stride <= best_stride)
+         continue;
+      /* Check if remaining terms fit strictly inside [0, stride - load_size]. */
+      uint64_t local_ub = const_sum;
+      bool fits = local_ub + load_size <= stride;
+      for (unsigned j = 0; j < count && fits; j++) {
+         if ((int)j == (int)i)
+            continue;
+         uint64_t ub = g16_u32_upper_bound(shader, ranges, terms[j], 6);
+         if (ub > stride || local_ub > stride - ub ||
+             local_ub + ub + load_size > stride)
+            fits = false;
+         else
+            local_ub += ub;
+      }
+      if (fits) {
+         best = (int)i;
+         best_stride = (uint32_t)stride;
+         best_ib = ib;
+      }
+   }
+
+   if (best < 0)
+      return false;
+
+   *out = (struct g16_struct_load){
+      .intr = intr,
+      .block = intr->instr.block,
+      .base = intr->src[0].ssa,
+      .bound = bkey,
+      .ib = best_ib,
+      .amul_def = terms[best].def,
+      .stride = best_stride,
+      .local_const = (uint32_t)const_sum,
+      .instr_index = intr->instr.index,
+   };
+   for (unsigned j = 0; j < count; j++) {
+      if ((int)j == best)
+         continue;
+      out->local_terms[out->num_local_terms++] = terms[j];
+   }
+   return true;
+}
+
+static int
+g16_struct_load_cmp(const void *pa, const void *pb)
+{
+   const struct g16_struct_load *a = pa, *b = pb;
+   if (a->block != b->block)
+      return a->block->index < b->block->index ? -1 : 1;
+   if (a->base->index != b->base->index)
+      return a->base->index < b->base->index ? -1 : 1;
+   if (a->req_idx != b->req_idx)
+      return a->req_idx < b->req_idx ? -1 : 1;
+   if (a->ib.def->index != b->ib.def->index)
+      return a->ib.def->index < b->ib.def->index ? -1 : 1;
+   if (a->ib.comp != b->ib.comp)
+      return (int)a->ib.comp - (int)b->ib.comp;
+   return a->instr_index < b->instr_index ? -1 : 1;
+}
+
+struct g16_align_req {
+   struct g16_bound_key bound;
+   uint32_t stride;
+   nir_def *bound_val;
+   nir_def *n_blocks;
+};
+
+static bool
+g16_def_escapes_loop_cb(nir_def *def, void *state)
+{
+   const struct set *loop_blocks = state;
+   nir_foreach_use_including_if(use, def) {
+      nir_block *use_block = nir_src_is_if(use)
+         ? nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
+         : nir_src_use_instr(use)->block;
+      if (!_mesa_set_search(loop_blocks, use_block))
+         return false;
+   }
+   return true;
+}
+
+static bool
+g16_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   if (ssbo_robust == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+       ubo_robust == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, NULL);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop)
+         util_dynarray_append(&loops, nir_cf_node_as_loop(node));
+   }
+   if (util_dynarray_num_elements(&loops, nir_loop *) == 0) {
+      util_dynarray_fini(&loops);
+      return false;
+   }
+
+   bool progress = false;
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, NULL);
+
+   util_dynarray_foreach(&loops, nir_loop *, loop_ptr) {
+      nir_loop *loop = *loop_ptr;
+      nir_index_ssa_defs(impl);
+      nir_index_instrs(impl);
+      nir_index_blocks(impl);
+      nir_divergence_analysis_impl(
+         impl, nir->options->divergence_analysis_options |
+                  nir_divergence_across_subgroups);
+      nir_block *before_loop =
+         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+
+      struct set *loop_blocks = _mesa_pointer_set_create(NULL);
+      unsigned instr_count = 0;
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         _mesa_set_add(loop_blocks, block);
+         nir_foreach_instr(instr, block)
+            instr_count++;
+      }
+
+      bool ok = instr_count > 0 && instr_count <= 4000;
+      if (ok) {
+         nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+            nir_foreach_instr(instr, block) {
+               if (!nir_foreach_def(instr, g16_def_escapes_loop_cb,
+                                    loop_blocks)) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (!ok)
+               break;
+         }
+      }
+
+      if (!ok) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      util_dynarray_clear(&loads);
+      struct g16_align_req reqs[4];
+      unsigned num_reqs = 0;
+      bool too_many_reqs = false;
+
+      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            struct g16_struct_load sl;
+            if (!g16_extract_struct_load(nir, ranges, loop_blocks, before_loop,
+                                         intr, &sl))
+               continue;
+
+            int ridx = -1;
+            for (unsigned r = 0; r < num_reqs; r++) {
+               if (reqs[r].stride == sl.stride &&
+                   g16_bound_keys_equal(&reqs[r].bound, &sl.bound)) {
+                  ridx = (int)r;
+                  break;
+               }
+            }
+            if (ridx < 0) {
+               if (num_reqs == ARRAY_SIZE(reqs)) {
+                  too_many_reqs = true;
+                  break;
+               }
+               ridx = (int)num_reqs++;
+               reqs[ridx] = (struct g16_align_req){
+                  .bound = sl.bound,
+                  .stride = sl.stride,
+                  .n_blocks = NULL,
+               };
+            }
+            sl.req_idx = (unsigned)ridx;
+            util_dynarray_append(&loads, sl);
+         }
+         if (too_many_reqs)
+            break;
+      }
+
+      unsigned n = util_dynarray_num_elements(&loads, struct g16_struct_load);
+      unsigned saved_checks = 0;
+      if (!too_many_reqs && n >= 4 && num_reqs > 0) {
+         struct g16_struct_load *arr = loads.data;
+         qsort(arr, n, sizeof(*arr), g16_struct_load_cmp);
+         for (unsigned g = 0; g < n;) {
+            unsigned g_end = g + 1;
+            while (g_end < n && arr[g_end].block == arr[g].block &&
+                   arr[g_end].base == arr[g].base &&
+                   arr[g_end].req_idx == arr[g].req_idx &&
+                   arr[g_end].ib.def == arr[g].ib.def &&
+                   arr[g_end].ib.comp == arr[g].ib.comp)
+               g_end++;
+            if (g_end - g >= 2)
+               saved_checks += (g_end - g) - 1;
+            g = g_end;
+         }
+      }
+
+      if (too_many_reqs || saved_checks < 4) {
+         _mesa_set_destroy(loop_blocks, NULL);
+         continue;
+      }
+
+      /* Emit uniform bound alignment checks before the loop. */
+      nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+      nir_def *all_aligned = NULL;
+      for (unsigned r = 0; r < num_reqs; r++) {
+         nir_def *bound_val;
+         if (!reqs[r].bound.is_desc) {
+            bound_val = reqs[r].bound.outside_def;
+         } else {
+            nir_def *ds =
+               nir_load_descriptor_set_agx(&b, reqs[r].bound.desc_set);
+            nir_def *vec = nir_load_global_constant_offset(
+               &b, reqs[r].bound.num_comps, reqs[r].bound.bit_size, ds,
+               nir_imm_int(&b, reqs[r].bound.desc_offset),
+               .align_mul = reqs[r].bound.align_mul,
+               .align_offset = reqs[r].bound.align_offset,
+               .access = reqs[r].bound.access);
+            bound_val = nir_channel(&b, vec, reqs[r].bound.comp);
+         }
+         reqs[r].bound_val = bound_val;
+         if (util_is_power_of_two_nonzero(reqs[r].stride)) {
+            reqs[r].n_blocks = NULL;
+            nir_def *aligned = nir_ieq_imm(
+               &b, nir_iand_imm(&b, bound_val, reqs[r].stride - 1), 0);
+            all_aligned =
+               all_aligned ? nir_iand(&b, all_aligned, aligned) : aligned;
+         } else {
+            reqs[r].n_blocks = nir_udiv_imm(&b, bound_val, reqs[r].stride);
+            nir_def *aligned =
+               nir_ieq(&b, nir_imul_imm(&b, reqs[r].n_blocks, reqs[r].stride),
+                       bound_val);
+            all_aligned =
+               all_aligned ? nir_iand(&b, all_aligned, aligned) : aligned;
+         }
+      }
+
+      nir_cf_list loop_cf;
+      nir_cf_extract(&loop_cf, nir_before_cf_node(&loop->cf_node),
+                     nir_after_cf_node(&loop->cf_node));
+
+      nir_if *nif = nir_push_if(&b, all_aligned);
+      nir_cf_list_clone_and_reinsert(&loop_cf, &nif->cf_node,
+                                     nir_after_cf_list(&nif->then_list), NULL);
+      nir_push_else(&b, nif);
+      nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
+      nir_pop_if(&b, nif);
+
+      _mesa_set_destroy(loop_blocks, NULL);
+
+      /* Rewrite coalesced groups in the fast (then) loop. */
+      nir_loop *fast_loop = NULL;
+      foreach_list_typed(nir_cf_node, cn, node, &nif->then_list) {
+         if (cn->type == nir_cf_node_loop) {
+            fast_loop = nir_cf_node_as_loop(cn);
+            break;
+         }
+      }
+      assert(fast_loop != NULL);
+      nir_index_ssa_defs(impl);
+      nir_index_instrs(impl);
+      nir_index_blocks(impl);
+      nir_divergence_analysis_impl(
+         impl, nir->options->divergence_analysis_options |
+                  nir_divergence_across_subgroups);
+      nir_block *before_fast =
+         nir_cf_node_as_block(nir_cf_node_prev(&fast_loop->cf_node));
+
+      struct set *fast_blocks = _mesa_pointer_set_create(NULL);
+      nir_foreach_block_in_cf_node(block, &fast_loop->cf_node)
+         _mesa_set_add(fast_blocks, block);
+
+      util_dynarray_clear(&loads);
+      nir_foreach_block_in_cf_node(block, &fast_loop->cf_node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            struct g16_struct_load sl;
+            if (!g16_extract_struct_load(nir, ranges, fast_blocks, before_fast,
+                                         intr, &sl))
+               continue;
+            int ridx = -1;
+            for (unsigned r = 0; r < num_reqs; r++) {
+               if (reqs[r].stride == sl.stride &&
+                   g16_bound_keys_equal(&reqs[r].bound, &sl.bound)) {
+                  ridx = (int)r;
+                  break;
+               }
+            }
+            if (ridx < 0)
+               continue;
+            sl.req_idx = (unsigned)ridx;
+            util_dynarray_append(&loads, sl);
+         }
+      }
+
+      unsigned fn = util_dynarray_num_elements(&loads, struct g16_struct_load);
+      if (fn >= 2) {
+         struct g16_struct_load *arr = loads.data;
+         qsort(arr, fn, sizeof(*arr), g16_struct_load_cmp);
+         for (unsigned g = 0; g < fn;) {
+            unsigned g_end = g + 1;
+            while (g_end < fn && arr[g_end].block == arr[g].block &&
+                   arr[g_end].base == arr[g].base &&
+                   arr[g_end].req_idx == arr[g].req_idx &&
+                   arr[g_end].ib.def == arr[g].ib.def &&
+                   arr[g_end].ib.comp == arr[g].ib.comp)
+               g_end++;
+
+            if (g_end - g >= 2) {
+               nir_intrinsic_instr *first = arr[g].intr;
+               for (unsigned i = g + 1; i < g_end; i++) {
+                  if (arr[i].instr_index < first->instr.index)
+                     first = arr[i].intr;
+               }
+
+               nir_builder fb = nir_builder_at(nir_before_instr(&first->instr));
+               nir_def *ib_val = nir_mov_scalar(&fb, arr[g].ib);
+               const uint32_t stride = arr[g].stride;
+               /* With bound % stride == 0 and non-wrapping amul(ib, stride),
+                * amul(ib, stride) < bound is exact and compares directly
+                * against the uniform descriptor bound (zero extra live GPR). */
+               nir_def *valid =
+                  nir_ult(&fb, arr[g].amul_def, arr[g].intr->src[2].ssa);
+               nir_def *vbase =
+                  nir_bcsel(&fb, valid, arr[g].base,
+                            nir_imm_int64(&fb, AGX_ZERO_PAGE_ADDRESS));
+               nir_def *vblock;
+               if (stride <= 16 && util_is_power_of_two_nonzero(stride)) {
+                  nir_def *vib =
+                     nir_bcsel(&fb, valid, ib_val, nir_imm_int(&fb, 0));
+                  vblock = nir_amul_imm(&fb, vib, stride);
+               } else {
+                  vblock = nir_bcsel(&fb, valid, arr[g].amul_def,
+                                     nir_imm_int(&fb, 0));
+               }
+
+               const unsigned stride_align = 1u << (ffs(stride) - 1);
+               for (unsigned i = g; i < g_end; i++) {
+                  nir_intrinsic_instr *intr = arr[i].intr;
+                  nir_builder lb =
+                     nir_builder_at(nir_before_instr(&intr->instr));
+                  nir_def *off = vblock;
+                  for (unsigned t = 0; t < arr[i].num_local_terms; t++) {
+                     off = nir_iadd(&lb, off,
+                                    nir_mov_scalar(&lb, arr[i].local_terms[t]));
+                  }
+                  if (arr[i].local_const)
+                     off = nir_iadd_imm(&lb, off, arr[i].local_const);
+
+                  enum gl_access_qualifier access = nir_intrinsic_access(intr);
+                  const bool is_const =
+                     intr->intrinsic ==
+                     nir_intrinsic_load_global_constant_bounded;
+                  if (is_const)
+                     access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
+                  unsigned align_mul =
+                     MIN2(nir_intrinsic_align_mul(intr), stride_align);
+                  unsigned align_offset =
+                     nir_intrinsic_align_offset(intr) % align_mul;
+                  nir_def *addr = nir_iadd(&lb, vbase, nir_u2u64(&lb, off));
+                  nir_def *val = g16_emit_global_load(
+                     &lb, is_const, intr->def.num_components,
+                     intr->def.bit_size, addr, align_mul, align_offset, access);
+                  nir_def_replace(&intr->def, val);
+               }
+            }
+
+            g = g_end;
+         }
+      }
+
+      _mesa_set_destroy(fast_blocks, NULL);
+      progress = true;
+   }
+
+   util_dynarray_fini(&loads);
+   util_dynarray_fini(&loops);
+   _mesa_hash_table_destroy(ranges, NULL);
+   return nir_progress(progress, impl, nir_metadata_none);
+}
+
+bool
+hk_nir_g16_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust)
+{
+   return g16_version_aligned_robust_loops(nir, ssbo_robust, ubo_robust);
+}
+
 
 static nir_def *
 bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
@@ -4868,6 +5575,16 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       }
       if (merge_words)
          NIR_PASS(_, nir, hk_nir_merge_buffer_words);
+      else if (dev->dev.chip == AGX_CHIP_G16G && !global_loads.soft_fault) {
+         /* Reads of one descriptor share its base and size only after CSE. */
+         if (!global_loads.fold_field)
+            NIR_PASS(_, nir, nir_opt_cse);
+         bool versioned = false;
+         NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
+                  rs->storage_buffers, rs->uniform_buffers);
+         if (versioned)
+            NIR_PASS(_, nir, nir_opt_cse);
+      }
    } else if (lowered_push_const) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
