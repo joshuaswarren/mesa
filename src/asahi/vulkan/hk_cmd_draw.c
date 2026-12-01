@@ -411,6 +411,19 @@ is_attachment_stored(const VkRenderingAttachmentInfo *att)
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
 
+static struct agx_bg_eot_shader *
+hk_get_bg_eot_shader(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key)
+{
+   enum agx_bg_eot_error error;
+   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader_checked(
+      &hk_cmd_buffer_device(cmd)->bg_eot, key, &error);
+   if (error == AGX_BG_EOT_HOST_OOM)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   else if (error == AGX_BG_EOT_DEVICE_OOM)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return shader;
+}
+
 /* LDSHDR's fetch span saturates from 321 bytes of text on, so a longer
  * program, such as a multi-target mixed-format reload, loads exactly like the
  * main fragment shaders of any size. */
@@ -630,7 +643,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
    if (clears)
       key.reserved_preamble = 4 + 8 * count;
 
-   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+   struct agx_bg_eot_shader *shader = hk_get_bg_eot_shader(cmd, &key);
    if (!hk_g17p_bg_eot_shader_supported(shader) ||
        (!store && (shader->info.push_count != key.reserved_preamble ||
                    shader->info.uses_txf != (reloads > 0)))) {
@@ -1414,12 +1427,12 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                              attachment_count == 1 && !dual_mrt_active &&
                              !multi_mrt_active;
    struct agx_bg_eot_shader *shader =
-      agx_get_bg_eot_shader(&dev->bg_eot, key);
+      hk_get_bg_eot_shader(cmd, key);
    if (key->store_and_resolve && !hk_g17p_bg_eot_shader_supported(shader)) {
       /* Without the two-output program the pass stores its samples and
        * resolves them after the pass, as it did before the fused path. */
       key->store_and_resolve = false;
-      shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+      shader = hk_get_bg_eot_shader(cmd, key);
    }
    const bool shader_resources_match =
       shader &&
@@ -2474,7 +2487,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    const unsigned clear_base = loads ? 8 : 4;
    if (clears)
       key->reserved_preamble = clear_base + 8 * count;
-   shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+   shader = hk_get_bg_eot_shader(cmd, key);
    if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
        shader->info.scratch_size || shader->info.has_preamble ||
        shader->info.push_count != key->reserved_preamble ||
@@ -2629,7 +2642,7 @@ hk_build_m5_empty_bg_eot(struct hk_cmd_buffer *cmd,
    shader_key.tib.tile_size = 32 * 32;
    shader_key.tib.layered = false;
    struct agx_bg_eot_shader *shader =
-      agx_get_bg_eot_shader(&dev->bg_eot, &shader_key);
+      hk_get_bg_eot_shader(cmd, &shader_key);
    if (!shader || shader->info.binary_size != 4 ||
        shader->info.nr_gprs != 2 || !shader->info.agx3_staging_known ||
        shader->info.agx3_staging_halfs || shader->info.scratch_size ||
@@ -2779,7 +2792,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       (agx_tilebuffer_offset_B(&key->tib, 0) & 3) == 0 ? 1u : 0u;
    if (op == AGX_BG_CLEAR)
       key->reserved_preamble = AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
-   shader = agx_get_bg_eot_shader(&dev->bg_eot, key);
+   shader = hk_get_bg_eot_shader(cmd, key);
    if (!shader || !shader->info.nr_gprs || !shader->info.agx3_staging_known ||
        shader->info.scratch_size || shader->info.has_preamble)
       goto unsupported;
@@ -3223,7 +3236,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* Get the shader */
    key.reserved_preamble = uniforms;
    /* XXX: locking? */
-   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+   struct agx_bg_eot_shader *shader = hk_get_bg_eot_shader(cmd, &key);
    if (!shader) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return (struct hk_bg_eot){0};
@@ -5957,7 +5970,7 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
    return true;
 }
 
-/* A 2D block store resolves four RGBA8 tile samples through the destination
+/* A 2D block store resolves four tile samples through the destination
  * PBE. A partial render still needs a multisample store to the source for
  * reload, and a subrect resolve must preserve destination pixels outside it.
  */
@@ -5976,13 +5989,15 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
       const struct hk_image_view *dst = att->resolve_iview;
+      enum pipe_format format = render->tilebuffer.logical_format[i];
       if (att->iview && dst && !render->tilebuffer.spilled[i] &&
           att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
           att->resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT &&
           att->iview->vk.image->samples == VK_SAMPLE_COUNT_4_BIT &&
-          render->tilebuffer.logical_format[i] == PIPE_FORMAT_R8G8B8A8_UNORM &&
+          (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           format == PIPE_FORMAT_R16G16B16A16_FLOAT) &&
           dst->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
-          dst->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
+          vk_format_to_pipe_format(dst->vk.format) == format &&
           dst->planes[0].eot_pbe_valid)
          mask |= BITFIELD_BIT(i);
    }
@@ -7383,7 +7398,7 @@ hk_build_agx3_store_and_resolve_eot(
 
       key.store_and_resolve = true;
       struct agx_bg_eot_shader *shader =
-         agx_get_bg_eot_shader(&dev->bg_eot, &key);
+         hk_get_bg_eot_shader(cmd, &key);
       if (!hk_g17p_bg_eot_shader_supported(shader))
          return (struct hk_bg_eot){0};
 
@@ -7446,7 +7461,7 @@ hk_build_agx3_store_and_resolve_eot(
 
       key.m5_store_and_resolve = true;
       struct agx_bg_eot_shader *shader =
-         agx_get_bg_eot_shader(&dev->bg_eot, &key);
+         hk_get_bg_eot_shader(cmd, &key);
       if (!shader || !shader->info.nr_gprs ||
           !shader->info.agx3_staging_known || shader->info.scratch_size ||
           shader->info.has_preamble)
@@ -16169,7 +16184,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (likely(hk_root_only_flush_supported(dev->dev.chip, cs) &&
               ordinary_draw_path && !dev->frame_anatomy &&
-              !vk_dynamic_graphics_state_any_dirty(dyn) && !gfx->dirty &&
+              !vk_dynamic_graphics_state_any_dirty(dyn) &&
+              !(gfx->dirty & ~HK_DIRTY_VB) &&
               !gfx->shaders_dirty && !gfx->linked_dirty &&
               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
               !gfx->shaders[MESA_SHADER_GEOMETRY] &&
@@ -16188,13 +16204,44 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
       struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
       struct hk_shader *fs_src = hk_linked_shader_source(fs, linked_fs);
+      struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
 
-      if (!hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
+      /* A vertex program that reads the draw parameters (base vertex or
+       * instance) or the draw index takes them through its uniform loader,
+       * so it is relaunched for every draw. The root and the fragment
+       * program stay as they are when nothing they read changed. Indirect
+       * draws read the parameters from the indirect buffer and keep the
+       * general path. */
+      const bool vs_draw_params =
+         linked_vs->b.uses_base_param || hw_vs->b.info.uses_draw_id;
+      const bool launch_here =
+         (!vs_draw_params || (!agx_is_indirect(draw.b) && sw_vs == hw_vs)) &&
+         !fs_src->info.agx3_gen1_fragment_rq;
+
+      /* Vertex buffers bound at new addresses change only the attribute
+       * bases and clamps in the root (or the strides, which dirty the whole
+       * root), unless an attribute becomes unaligned and the prolog has to
+       * be relinked, which only the general path does. */
+      const bool vb_dirty = (gfx->dirty & HK_DIRTY_VB) != 0;
+      const bool vb_admit =
+         !vb_dirty ||
+         (launch_here && sw_vs == hw_vs &&
+          !(dev->vk.enabled_features.legacyVertexAttributes &&
+            sw_vs->info.vs.use_prolog &&
+            hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
+                                  sw_vs->info.vs.attribs_read) !=
+               hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog)));
+
+      if (vb_admit && !hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
           hk_stat_enabled(hk_pipeline_stat_addr(
              cmd,
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)) ==
              gfx->fast_link_fs.key.prolog.statistics) {
          struct hk_descriptor_state *desc = &gfx->descriptors;
+         if (vb_dirty) {
+            hk_flush_vertex_attribs_root(cmd, sw_vs);
+            gfx->dirty &= ~HK_DIRTY_VB;
+         }
          const bool vs_preamble_bypass_ok =
             !hw_vs->b.info.has_preamble ||
             (hw_vs->b.info.agx3_root_uniform_usage_valid &&
@@ -16214,11 +16261,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   sizeof(struct hk_root_descriptor_table)));
 
          if (hk_root_launch_current(desc, bypass_launch_fits) &&
-             !hw_vs->b.info.uses_draw_id && !linked_vs->b.uses_base_param)
+             !vs_draw_params)
             return;
 
-         if (!linked_vs->b.uses_base_param && !hw_vs->b.info.uses_draw_id &&
-             !fs_src->info.agx3_gen1_fragment_rq) {
+         if (launch_here) {
             /* hk_flush_gfx_state() reserves HK_GFX_DRAW_RESERVATION (0x2000)
              * bytes via hk_ensure_cs_has_space() before calling us, matching
              * hk_flush_dynamic_state_slow(). */
@@ -16226,6 +16272,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    "HK_GFX_DRAW_RESERVATION already ensured space");
             gfx->render.color_written |= gfx->fast_link_fs.color_written;
             gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
+
+            if (vs_draw_params)
+               hk_flush_draw_params_and_id(cmd, sw_vs, linked_vs, draw_id,
+                                           draw);
 
             uint64_t pipeline_program = 0;
             if (bypass_launch_fits)
@@ -16235,10 +16285,12 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
             const uint64_t prev_fs_root = gfx->fs_root;
             if (!root_bypass) {
-               gfx->root =
-                  hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-               if (unlikely(!gfx->root))
-                  return;
+               if (hk_root_dirty(desc)) {
+                  gfx->root = hk_cmd_buffer_upload_root(
+                     cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                  if (unlikely(!gfx->root))
+                     return;
+               }
                pipeline_program = hk_upload_usc_words(cmd, hw_vs, linked_vs);
             }
 
@@ -16446,11 +16498,10 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-   /* The TES decides as well, and the primitive the passthrough consumes
-    * comes from the merged TCS/TES state. */
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY) &&
-       (hk_cmd_buffer_device(cmd)->dev.chip != AGX_CHIP_G17P ||
-        (!IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL))))
+       !IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL) &&
+       !(gs && gs->is_passthrough && IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)))
       return;
 
    /* If there's an application geometry shader, there's nothing to un/bind */
@@ -16468,7 +16519,13 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                        last_sw->info.agx3_gen1_fragment_rq &&
                        hk_tes_ray_queries_in_compute(
                           hk_cmd_buffer_device(cmd));
-   bool needs_gs = xfb_outputs || tes_rq;
+   /* A spilling VS/TES on a queue without vertex scratch runs once on the
+    * compute engine. The passthrough rasterizes its saved outputs. */
+   const struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
+                                      gfx->shaders[MESA_SHADER_VERTEX];
+   bool needs_gs = xfb_outputs || tes_rq ||
+      hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
+                                      &last->variants[HK_VS_VARIANT_HW]);
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
@@ -16738,7 +16795,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 
    /* TODO: Try to reduce draw overhead of this */
-   if (unlikely(gfx->shaders_dirty) && !gfx->shaders[MESA_SHADER_MESH])
+   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)) &&
+       !gfx->shaders[MESA_SHADER_MESH])
       hk_handle_passthrough_gs(cmd, *draw);
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;

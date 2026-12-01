@@ -151,7 +151,9 @@ cond_implies_nonneg(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
                                  truth, depth + 1);
    }
 
-   if (nir_op_infos[op].num_inputs != 2)
+   if (nir_op_infos[op].num_inputs != 2 ||
+       nir_op_infos[op].input_sizes[0] > 1 ||
+       nir_op_infos[op].input_sizes[1] > 1)
       return false;
 
    nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));

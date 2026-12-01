@@ -14,8 +14,11 @@
  *    same address and needs no add: the unrolled iterations of a loop over
  *    buf[i], buf[i + 1], ... all index with i.
  *
- * 2. Byte buffers addressed as base + u2u64(X + c) by the shader itself.
- *    zext(X + c) = zext(X + c0) + (c - c0) unless X + c wraps between them;
+ * 2. Other offsets X + c, such as byte buffers addressed by the shader
+ *    itself or array elements whose stride is not a power of two (the
+ *    18-byte blocks of a quantized matrix, read 16 bits at a time), indexed
+ *    in bytes. zext(X + c) = zext(X + c0) + (c - c0) unless X + c wraps
+ *    between them;
  *    then one of the two offsets is past 2^32 - 2^16, outside every M5
  *    buffer. When accesses at X + c0 and X + c run together (one block,
  *    nothing between them that ends the invocation), a shader that executes
@@ -262,10 +265,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       a.lin = (struct lin){.valid = true};
       if (match_array(&a)) {
          lin_parse(&a.lin, a.index, 1, 8);
-      } else if (access_bit_size(intr) == 8) {
-         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       } else {
-         continue;
+         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       }
       if (!a.lin.valid || a.lin.n == 0)
          continue;
@@ -284,7 +285,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
 
       /* The group of i: same base and terms; array elements of one stride,
-       * or bytes in one segment. */
+       * or byte-indexed offsets in one segment. */
       unsigned members[64], m = 0;
       uint32_t cmin = acc[i].lin.constant;
       for (unsigned j = i; j < n && m < ARRAY_SIZE(members); ++j) {
@@ -353,7 +354,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                                     (uint32_t)(cmin - acc[i].lin.constant));
       for (unsigned k = 0; k < m; ++k) {
          struct access *a = &acc[members[k]];
-         emit_native(b, a->intr, a->base, index, 0,
+         emit_native(b, a->intr, a->base, index,
+                     access_bit_size(a->intr) == 8 ? 0
+                                                   : AGX_NIR_MEMORY_INDEX_BYTES,
                      (int32_t)(a->lin.constant - cmin), any_speculative);
       }
       progress = true;

@@ -2055,6 +2055,21 @@ ilp_block_samples(const agx_context *ctx, const agx_block *block)
    return samples;
 }
 
+static bool
+ilp_agx2_shadow_block(const agx_context *ctx, const agx_block *block)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
+      return false;
+
+   unsigned compares = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+          ++compares >= AGX_ILP_FS_MIN_SAMPLES)
+         return true;
+   }
+   return false;
+}
+
 static unsigned
 ilp_block_sfu_ops(const agx_block *block, bool include_agx3_sfu)
 {
@@ -2585,7 +2600,11 @@ agx_ilp_agx3b_fragment_cap(agx_context *ctx, uint8_t **size16_out, void *memctx,
    if (program_peak_out)
       *program_peak_out = program_peak;
 
-   const int max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+   /* AGX2 fragments may issue independent samples together while the
+    * enlarged live range still fits the full-occupancy register budget. */
+   const int max_halves = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2
+                             ? agx_max_registers_for_occupancy(1024)
+                             : agx_ilp_agx3b_fragment_max_halves(ctx);
    if (program_peak < 0 ||
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
       return 0;
@@ -3168,7 +3187,7 @@ agx_ilp_schedule(agx_context *ctx)
          if (m5_fragment) {
             peak = ilp_block_peak(ctx, block, size16, memctx);
             slack = MAX2(slack, occupancy_cap - peak);
-         } else if (agx3b_fragment) {
+         } else if (agx3b_fragment || ilp_agx2_shadow_block(ctx, block)) {
             if (!agx3b_frag_cap_ready) {
                agx3b_frag_cap = agx_ilp_agx3b_fragment_cap(
                   ctx, &size16, memctx, &agx3b_frag_program_peak);

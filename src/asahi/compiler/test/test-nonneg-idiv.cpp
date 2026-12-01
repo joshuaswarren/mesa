@@ -311,3 +311,37 @@ TEST(NonnegIdiv, UniformDivisorRewrites)
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
 }
+
+TEST(NonnegIdiv, VectorComparisonGuardKeepsSignedDivision)
+{
+   /* The scalar guard proves both operands nonnegative. A binary comparison
+    * with vector inputs that yields one Boolean (true unless a == d == -1)
+    * proves nothing, so the division must stay signed. */
+   for (bool vector_cmp : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nonneg-vector-cmp");
+      nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+      nir_def *guard = vector_cmp
+         ? nir_bany_inequal2(&b, nir_vec2(&b, a, d), nir_imm_ivec2(&b, -1, -1))
+         : nir_iand(&b, nir_ige_imm(&b, a, 0), nir_ult_imm(&b, d, 0x80000000u));
+      nir_if *nif = nir_push_if(&b, guard);
+      {
+         nir_def *q = nir_idiv(&b, a, d);
+         nir_store_global(&b, q, nir_imm_int64(&b, 0), .align_mul = 4);
+      }
+      nir_pop_if(&b, nif);
+
+      EXPECT_EQ(agx_nir_opt_nonneg_idiv(b.shader), !vector_cmp)
+         << "vector_cmp=" << vector_cmp;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "nonneg-vector-cmp");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv), vector_cmp ? 1u : 0u)
+         << "vector_cmp=" << vector_cmp;
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), vector_cmp ? 0u : 1u)
+         << "vector_cmp=" << vector_cmp;
+      ralloc_free(b.shader);
+   }
+}

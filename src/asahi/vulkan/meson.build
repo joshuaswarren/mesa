@@ -91,6 +91,8 @@ hk_files = files(
   'hk_nir_lower_ray_queries.c',
   'hk_nir_lower_robust_image.c',
   'hk_nir_lower_robust_image.h',
+  'hk_nir_shared_zero_init.c',
+  'hk_nir_shared_zero_init.h',
   'hk_nir_ray_tracing.c',
   'hk_ray_tracing_core.c',
   'hk_rt_inlining.c',
@@ -290,6 +292,11 @@ if with_tests
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
+  test('hk_shared_zero_init', executable('hk_shared_zero_init_test',
+    files('tests/test-hk-shared-zero-init.c', 'hk_nir_shared_zero_init.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
   test('hk_ordered_tile_reduction', executable('hk_ordered_tile_reduction_test',
     files('tests/test-hk-ordered-tile-reduction.c',
       'hk_nir_opt_ordered_tile_reduction.c'),
@@ -442,6 +449,28 @@ if with_tests
           idep_nir_headers, idep_mesautil, idep_libagx,
           idep_libagx_shaders_h, idep_agx_pack,
           idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+        ],
+        link_args : [ld_args_gc_sections],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
+    test(
+      'hk_gpu_waits_done',
+      executable(
+        'hk_gpu_waits_done_test',
+        files('tests/test-hk-gpu-waits-done.c', 'hk_gpu_waits.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+          idep_vulkan_wsi_headers,
         ],
         link_args : [ld_args_gc_sections],
         gnu_symbol_visibility : 'hidden',
@@ -782,6 +811,22 @@ if with_tests
   )
 
   test(
+    'hk_g17p_block_upload',
+    executable(
+      'hk_g17p_block_upload_test',
+      files('tests/test-hk-g17p-block-upload.c',
+            'hk_g17p_meta_copy_core.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src,
+                             inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_util,
+                      idep_vulkan_runtime_headers],
+      link_with : [libasahi_layout],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'hk_g17p_linear_slice_copy',
     executable(
       'hk_g17p_linear_slice_copy_test',
@@ -950,6 +995,13 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=__vk_errorf']),
+    suite : ['asahi'])
+  test('hk_scalar_chase', executable('hk_scalar_chase_test',
+    files('tests/test-hk-scalar-chase.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]),
     suite : ['asahi'])
   test('hk_rt_inlining', executable('hk_rt_inlining_test',
     files('tests/test-hk-rt-inlining.c'),
@@ -1634,6 +1686,15 @@ if with_tests
   brl_vulkan_ubo_element_bounds = executable(
     'brl-vulkan-ubo-element-bounds',
     files('tests/brl_vulkan_ubo_element_bounds.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_ssbo_word_fields = executable(
+    'brl-vulkan-ssbo-word-fields',
+    files('tests/brl_vulkan_ssbo_word_fields.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
