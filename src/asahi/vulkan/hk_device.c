@@ -1140,8 +1140,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * resource upgrade to the full word in hk_cdm_flush().
     */
    dev->cdm_barrier_default_mask =
-      agx2_cdm_barrier_default_word(pdev->dev.chip,
-                                    pdev->dev.params.gpu_generation);
+      agx2_cdm_barrier_default_word(pdev->dev.chip);
 
    /* Native graphics compiles the emulation in only once a custom border
     * sampler exists, and most samples then pay one branch, so D3D content keeps

@@ -1845,8 +1845,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * fill page, as G17P does: a store or copy into an unbound page is read
     * back afterwards, and through the writable alias any unbound page returns
     * what another one received.  Same rule as G17P. */
-   if (dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-       dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X)
+   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
