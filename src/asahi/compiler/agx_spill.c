@@ -337,6 +337,17 @@ agx_has_uniform_store(const agx_context *ctx)
    return false;
 }
 
+static bool
+is_uniform_mov(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+          I->src[0].size == I->dest[0].size &&
+          agx_channels(I->src[0]) == agx_channels(I->dest[0]) &&
+          !I->src[0].abs && !I->src[0].neg;
+}
+
 /*
  * The AGX3B and AGX3C copy forms can read any even uniform pair into any
  * 32-bit register. Post-RA lowering splits 64-bit copies into two of these
@@ -355,14 +366,44 @@ agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
             !agx_is_g18g(&ctx->key->dev))) &&
           !ctx->is_preamble && !ctx->uniforms_written &&
-          I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_64) &&
-          agx_channels(I->dest[0]) == 1 &&
-          I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
-          I->src[0].size == I->dest[0].size && agx_channels(I->src[0]) == 1 &&
+          is_uniform_mov(I) && agx_channels(I->dest[0]) == 1 &&
+          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_64 ||
+           (I->dest[0].size == AGX_SIZE_16 &&
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) &&
           I->src[0].value <= AGX_NUM_UNIFORMS - agx_size_align_16(I->src[0].size) &&
-          !(I->src[0].value & 1) && !I->src[0].abs && !I->src[0].neg;
+          !(I->src[0].value & 1);
+}
+
+static void
+record_uniform_split(agx_context *ctx, void *memctx, const agx_instr *split,
+                     const agx_instr *mov, agx_instr **remat)
+{
+   agx_foreach_ssa_dest(split, d) {
+      agx_index dst = split->dest[d], src = mov->src[0];
+      unsigned align = agx_size_align_16(src.size);
+
+      if (dst.memory || dst.size != src.size || agx_channels(dst) != 1 ||
+          d >= agx_channels(src) ||
+          src.value > AGX_NUM_UNIFORMS - (d + 1) * align)
+         continue;
+
+      src.value += d * align;
+      src.channels_m1 = 0;
+      agx_instr copy = {
+         .op = AGX_OPCODE_MOV, .nr_dests = 1, .nr_srcs = 1,
+         .dest = &dst, .src = &src,
+      };
+      if (!agx_can_rematerialize_uniform(ctx, &copy))
+         continue;
+
+      /* Keep the scalar recipe outside the original instruction stream. */
+      agx_builder b = {.shader = ctx};
+      agx_instr *scalar = agx_alloc_instr(&b, AGX_OPCODE_MOV, 1, 1);
+      ralloc_steal(memctx, scalar);
+      scalar->dest[0] = dst;
+      scalar->src[0] = src;
+      remat[dst.value] = scalar;
+   }
 }
 
 static bool
@@ -404,9 +445,8 @@ remat_to(agx_builder *b, agx_index dst, struct spill_ctx *ctx, unsigned node)
  * Repeating must yield the same value anywhere the value is live. Arithmetic
  * qualifies if it reads nothing but its operands. A load qualifies if it reads
  * memory that nothing writes (memory_can_reorder, from nir_opt_access, which
- * allows rematerializing such reads). Register operands must be in the
- * register file at the reload; the spiller's register file sets decide that,
- * so the reload never extends a live range.
+ * allows rematerializing such reads). Any operand the spiller does not have
+ * in the register file must be recreated with room for each temporary.
  */
 static unsigned
 remat_load_elem_bytes(const agx_instr *L)
@@ -540,13 +580,32 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
 
 struct repeat_plan {
    unsigned operands[2];
+   unsigned inner;
    unsigned leaf;
 };
 
-/* A repeated ALU may recreate up to two missing operands. At most one
- * can itself be ALU, and its only missing source must be rematerializable.
- * These recipes follow original SSA definitions, stopping at phis, values
- * already in registers, or rematerializations with no SSA sources.
+/* Find the one missing source of an intermediate ALU, if any. */
+static bool
+repeat_alu_source(const agx_instr *I, const BITSET_WORD *regs, unsigned *missing)
+{
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD)
+      return false;
+
+   agx_foreach_ssa_src(I, s) {
+      unsigned v = I->src[s].value;
+      if (BITSET_TEST(regs, v) || v == *missing)
+         continue;
+      if (*missing != ~0u)
+         return false;
+      *missing = v;
+   }
+
+   return true;
+}
+
+/* Follow original SSA definitions through at most two intermediate ALUs.
+ * Repeating a definition introduces no new dependencies on loop iterations:
+ * stop at available SSA values (including phis) or source-free recipes.
  */
 static bool
 can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
@@ -556,10 +615,13 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
    const agx_instr *L = ctx->repeat[node];
    int16_t offset;
 
-   *plan = (struct repeat_plan){.operands = {~0u, ~0u}, .leaf = ~0u};
+   *plan = (struct repeat_plan){
+      .operands = {~0u, ~0u}, .inner = ~0u, .leaf = ~0u,
+   };
    if (!L || !remat_load_offset(L, ctx->repeat_comp[node], &offset))
       return false;
 
+   const bool load = L->op == AGX_OPCODE_DEVICE_LOAD;
    unsigned count = 0;
    bool repeated_alu = false;
    agx_foreach_ssa_src(L, s) {
@@ -568,7 +630,9 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
           v == plan->operands[0] || v == plan->operands[1])
          continue;
 
-      if (L->op == AGX_OPCODE_DEVICE_LOAD || count == ARRAY_SIZE(plan->operands))
+      if (count == ARRAY_SIZE(plan->operands) ||
+          (load && (!L->memory_can_reorder || L->memory_is_packed ||
+                    ctx->shader->uniforms_written)))
          return false;
 
       if (ctx->remat[v]) {
@@ -577,16 +641,21 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
       }
 
       const agx_instr *J = ctx->repeat[v];
-      if (repeated_alu || !J || J->op == AGX_OPCODE_DEVICE_LOAD)
+      if (repeated_alu || !J ||
+          (load && J->op != AGX_OPCODE_IADD && J->op != AGX_OPCODE_IMAD))
          return false;
 
-      agx_foreach_ssa_src(J, j) {
-         unsigned w = J->src[j].value;
-         if (BITSET_TEST(regs, w) || w == plan->leaf)
-            continue;
-         if (plan->leaf != ~0u || !ctx->remat[w])
+      unsigned missing = ~0u;
+      if (!repeat_alu_source(J, regs, &missing))
+         return false;
+
+      if (missing != ~0u && !ctx->remat[missing]) {
+         if (load || !repeat_alu_source(ctx->repeat[missing], regs, &plan->leaf) ||
+             (plan->leaf != ~0u && !ctx->remat[plan->leaf]))
             return false;
-         plan->leaf = w;
+         plan->inner = missing;
+      } else {
+         plan->leaf = missing;
       }
 
       /* Recreate the ALU operand first, so a leaf used only by it dies
@@ -604,13 +673,18 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
 
    unsigned first = node_size(ctx, plan->operands[0]);
    unsigned second = count == 2 ? node_size(ctx, plan->operands[1]) : 0;
+   unsigned inner = plan->inner != ~0u ? node_size(ctx, plan->inner) : 0;
    unsigned leaf = plan->leaf != ~0u ? node_size(ctx, plan->leaf) : 0;
 
    /* Room excludes the eventual result. Its registers are free while
     * computing the intermediate ALU, but not at the final instruction.
     */
+   unsigned intermediate_room = room + node_size(ctx, node);
+   unsigned retained_leaf = inner && (plan->leaf == plan->operands[0] ||
+                                      plan->leaf == plan->operands[1]) ? leaf : 0;
    return first + second <= room &&
-          first + leaf <= room + node_size(ctx, node);
+          first + (inner ? inner : leaf) + retained_leaf <= intermediate_room &&
+          inner + leaf <= intermediate_room;
 }
 
 /* Whether the plan reads v from the existing register file. */
@@ -625,8 +699,17 @@ repeat_reads(const struct spill_ctx *ctx, unsigned node,
    }
 
    unsigned first = plan->operands[0];
-   if (first != ~0u && !ctx->remat[first] && v != plan->leaf) {
+   if (first != ~0u && !ctx->remat[first] &&
+       v != plan->leaf && v != plan->inner) {
       const agx_instr *J = ctx->repeat[first];
+      agx_foreach_ssa_src(J, s) {
+         if (J->src[s].value == v)
+            return true;
+      }
+   }
+
+   if (plan->inner != ~0u && v != plan->leaf) {
+      const agx_instr *J = ctx->repeat[plan->inner];
       agx_foreach_ssa_src(J, s) {
          if (J->src[s].value == v)
             return true;
@@ -681,6 +764,14 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
       remat_to(b, leaf, ctx, plan->leaf);
    }
 
+   agx_index inner = agx_null();
+   if (plan->inner != ~0u) {
+      inner = agx_temp_like(ctx->shader, reconstruct_index(ctx, plan->inner));
+      agx_instr *J = repeat_to(b, ctx->repeat[plan->inner], inner);
+      if (plan->leaf != ~0u)
+         repeat_replace_src(J, plan->leaf, leaf);
+   }
+
    agx_index tmp[2];
    for (unsigned j = 0; j < ARRAY_SIZE(tmp); ++j) {
       unsigned operand = plan->operands[j];
@@ -689,13 +780,17 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
 
       if (operand == plan->leaf) {
          tmp[j] = leaf;
+      } else if (operand == plan->inner) {
+         tmp[j] = inner;
       } else {
          tmp[j] = agx_temp_like(ctx->shader, reconstruct_index(ctx, operand));
          if (ctx->remat[operand]) {
             remat_to(b, tmp[j], ctx, operand);
          } else {
             agx_instr *J = repeat_to(b, ctx->repeat[operand], tmp[j]);
-            if (plan->leaf != ~0u)
+            if (plan->inner != ~0u)
+               repeat_replace_src(J, plan->inner, inner);
+            else if (plan->leaf != ~0u)
                repeat_replace_src(J, plan->leaf, leaf);
          }
       }
@@ -2200,12 +2295,20 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    dist_t *next_uses = rzalloc_array(memctx, dist_t, ctx->alloc);
    enum agx_size *sizes = rzalloc_array(memctx, enum agx_size, ctx->alloc);
    agx_instr **remat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   agx_instr **uniform_vec = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
 
    agx_foreach_instr_global(ctx, I) {
       if (can_remat(ctx, I))
          remat[I->dest[0].value] = I;
+
+      if (is_uniform_mov(I) && agx_channels(I->dest[0]) > 1)
+         uniform_vec[I->dest[0].value] = I;
+      else if (I->op == AGX_OPCODE_SPLIT &&
+               I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+               uniform_vec[I->src[0].value])
+         record_uniform_split(ctx, memctx, I, uniform_vec[I->src[0].value], remat);
 
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.

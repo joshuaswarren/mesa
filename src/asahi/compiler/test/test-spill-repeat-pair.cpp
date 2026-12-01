@@ -278,13 +278,13 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* Only one level: an operand whose own operand also left the file is not
- * computed again.
+/* A recipe stops after two intermediate ALUs.
  */
-TEST_F(SpillRepeatPair, ThreeLevelsAreFilled)
+TEST_F(SpillRepeatPair, FourLevelsAreFilled)
 {
    agx_index s = leaf(0), c = leaf(1);
-   agx_index r = agx_fadd(b, s, u(9));
+   agx_index leaf_alu = agx_fadd(b, s, u(8));
+   agx_index r = agx_fadd(b, leaf_alu, u(9));
    agx_index t = agx_fmul(b, r, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
    agx_index q[4];
