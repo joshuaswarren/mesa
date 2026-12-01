@@ -164,17 +164,76 @@ jobs:
           ref: ${{ needs.resolve-pr-gcp.outputs.sha || github.sha }}
           persist-credentials: false
 
+      - name: Check the persistent compiler seed
+        id: seed
+        env:
+          SEED_PREFIX: mesa-fedora44-arm64-ccache-seed-v1-${{ hashFiles('.github/ci/Containerfile.mesa') }}-
+        run: |
+          set -euo pipefail
+          mountpoint -q /var/lib/aurora-ci
+          path=/var/lib/aurora-ci/cache-seeds/mesa-fedora44
+          mkdir -p "$path"
+          key="$SEED_PREFIX$(date -u +%G-W%V)"
+          {
+            echo "path=$path"
+            echo "prefix=$SEED_PREFIX"
+            echo "key=$key"
+            if [[ -f "$path/.ready" && "$(<"$path/.ready")" == "$SEED_PREFIX" ]]; then
+              echo ready=true
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Find the shared compiler seed
+        if: (steps.seed.outputs.ready != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip'))
+        id: seed-restore
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}
+          restore-keys: ${{ steps.seed.outputs.prefix }}
+          lookup-only: ${{ steps.seed.outputs.ready == 'true' }}
+
+      - name: Select the compiler seed mode
+        env:
+          SEED_PATH: ${{ steps.seed.outputs.path }}
+          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+          RESTORED_KEY: ${{ steps.seed-restore.outputs.cache-matched-key }}
+          PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.seed-restore.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RESTORED_KEY" ]]; then
+            printf '%s\n' "$SEED_PREFIX" > "$SEED_PATH/.ready"
+          fi
+          echo "CCACHE_SEED_PATH=$SEED_PATH" >> "$GITHUB_ENV"
+          if [[ "$PRIME" == true ]]; then
+            echo "CCACHE_RESHARE=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Build and test in Fedora
         shell: bash
         run: |
           set -euo pipefail
           mountpoint -q /var/lib/aurora-ci
-          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          # The namespace pause process belongs to Podman storage across jobs.
+          # Keep it out of the runner's per-job orphan process cleanup.
+          if ! rootless=$(env -u RUNNER_TRACKING_ID podman info --format '{{.Host.Security.Rootless}}'); then
+            env -u RUNNER_TRACKING_ID podman system migrate
+            rootless=$(env -u RUNNER_TRACKING_ID podman info --format '{{.Host.Security.Rootless}}')
+          fi
+          test "$rootless" = true
           image="localhost/aurora-mesa-ci:$(sha256sum .github/ci/Containerfile.mesa | cut -c 1-16)"
           if ! podman image exists "$image"; then
             podman build --file .github/ci/Containerfile.mesa --tag "$image" .github/ci
           fi
-          podman run --rm --network=none --userns=keep-id \
+          seed_options=(--volume "$CCACHE_SEED_PATH:/seed:ro"
+                        --env 'CCACHE_REMOTE_STORAGE=file:/seed|read-only=true')
+          if [[ "${CCACHE_RESHARE:-}" == true ]]; then
+            seed_options=(--volume "$CCACHE_SEED_PATH:/seed:rw"
+                          --env 'CCACHE_REMOTE_STORAGE=file:/seed|update-mtime=true'
+                          --env CCACHE_RESHARE=true)
+          fi
+          podman run "${seed_options[@]}" --rm --network=none --userns=keep-id \
             --security-opt=no-new-privileges \
             --volume "$GITHUB_WORKSPACE:/src:rw" \
             --volume /var/lib/aurora-ci/ccache:/ccache:rw \
@@ -188,3 +247,23 @@ jobs:
           name: asahi-meson-logs
           path: build/meson-logs/
           retention-days: 5
+
+      - name: Trim the compiler seed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && env.CCACHE_RESHARE == 'true'
+        id: seed-trim
+        continue-on-error: true
+        env:
+          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          ccache --trim-dir "$CCACHE_SEED_PATH" --trim-max-size 512M --trim-method mtime
+          du -sh "$CCACHE_SEED_PATH"
+          printf '%s\n' "$SEED_PREFIX" > "$CCACHE_SEED_PATH/.ready"
+
+      - name: Save the compiler seed for other workers
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.seed-trim.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}
