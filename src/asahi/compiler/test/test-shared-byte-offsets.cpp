@@ -2137,3 +2137,64 @@ TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
    free(out_3c.binary);
    ralloc_free(s_3c);
 }
+
+/* Disjoint ior(a, b << k) (1 <= k <= 4) and ior(a, (x >> s) & mask) with a
+ * proven non-wrapping shift fuse into imadshl_agx(a, 1, ..., k); overlapping
+ * bits or an unbounded shift that could wrap across 32 bits stay untouched. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorShlAndShiftedMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "disjoint-ior-shl-mask");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* Case 1: (x & 0x0f0f) | ((y & 0x0303) << 4) -> imadshl_agx */
+   nir_def *lo = nir_iand_imm(&b, x, 0x0f0fu);
+   nir_def *hi = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0303u), 4);
+   nir_def *r1 = nir_ior(&b, lo, hi);
+
+   /* Case 2: ubfx(x, 0, 4) | ((y >> s_safe) & 0x30) where s_safe <= 26 */
+   nir_def *s_base = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, idx, 0, 2), 3);
+   nir_def *s_safe = nir_bcsel(&b, nir_ult_imm(&b, idx, 4), s_base,
+                               nir_iadd_imm(&b, s_base, 2));
+   nir_def *a2 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b2 = nir_iand_imm(&b, nir_ushr(&b, y, s_safe), 0x30u);
+   nir_def *r2 = nir_ior(&b, a2, b2);
+
+   /* Case 3 (negative): unbounded shift idx could be 28 -> must NOT fuse. */
+   nir_def *a3 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b3 = nir_iand_imm(&b, nir_ushr(&b, y, idx), 0x30u);
+   nir_def *r3 = nir_ior(&b, a3, b3);
+
+   /* Case 4 (negative): overlapping bit positions (bit 4) -> must NOT fuse. */
+   nir_def *lo4 = nir_iand_imm(&b, x, 0x1fu);
+   nir_def *hi4 = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0fu), 4);
+   nir_def *r4 = nir_ior(&b, lo4, hi4);
+
+   nir_store_global(&b, r1, nir_imm_int64(&b, 0), .align_mul = 4);
+   nir_store_global(&b, r2, nir_imm_int64(&b, 4), .align_mul = 4);
+   nir_store_global(&b, r3, nir_imm_int64(&b, 8), .align_mul = 4);
+   nir_store_global(&b, r4, nir_imm_int64(&b, 12), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "disjoint-ior-shl-mask");
+
+   unsigned iors = 0, imadshls = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_ior)
+            iors++;
+         else if (op == nir_op_imadshl_agx)
+            imadshls++;
+      }
+   }
+   /* Cases 1 and 2 fused to imadshl_agx; Cases 3 and 4 kept their ior. */
+   EXPECT_EQ(imadshls, 2u);
+   EXPECT_EQ(iors, 2u);
+   ralloc_free(b.shader);
+}
