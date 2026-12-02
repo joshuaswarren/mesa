@@ -663,7 +663,7 @@ fixup_border_zs(enum pipe_format orig, union pipe_color_union *c)
    }
 }
 
-static void agx_pack_native_sampler_entries(enum agx_chip chip,
+static void agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
                                             struct agx_sampler_state *so);
 
 static void *
@@ -737,8 +737,8 @@ agx_create_sampler_state(struct pipe_context *pctx,
    }
 
    const struct agx_device *dev = agx_device(pctx->screen);
-   if (agx_chip_native_agx3(dev->chip))
-      agx_pack_native_sampler_entries(dev->chip, so);
+   if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip))
+      agx_pack_native_sampler_entries(dev->chip, !agx_context(pctx)->support_lod_bias, so);
 
    return so;
 }
@@ -7331,15 +7331,32 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* Re-emit state because the layout might have changed from under us.
-       * TODO: optimize this somehow?
+      /* Repack only when the view has not been packed for this descriptor
+       * generation yet or the resource's backing storage/layout generation
+       * advanced since the cached pack.
        */
-      if (!agx_pack_texture(descriptor_generation, &tex->desc, rsrc,
-                            tex->format, &tex->base))
-         {
+      const uint64_t rsrc_gen = p_atomic_read(&rsrc->desc_generation);
+      if (tex->desc_packed_gen != descriptor_generation ||
+          tex->desc_generation != rsrc_gen) {
+         if (!agx_pack_texture(descriptor_generation, &tex->desc, rsrc,
+                               tex->format, &tex->base)) {
+            tex->desc_packed_gen = AGX_DESCRIPTOR_GENERATION_UNKNOWN;
             agx_native_descriptor_reject_batch(batch, "sampled texture");
             return;
          }
+         tex->desc_packed_gen = descriptor_generation;
+         tex->desc_generation = rsrc_gen;
+      } else if (unlikely(dev->debug & AGX_DBG_VERIFY)) {
+         struct agx_gallium_texture_descriptor fresh;
+         if (!agx_pack_texture(descriptor_generation, &fresh, rsrc,
+                               tex->format, &tex->base) ||
+             memcmp(&fresh, &tex->desc, descriptor_size) != 0) {
+            mesa_loge("asahi: cached texture descriptor differs from fresh "
+                      "pack (gen=%" PRIu64 ", rsrc=%p)",
+                      rsrc_gen, rsrc);
+            assert(!"cached texture descriptor mismatch");
+         }
+      }
 
       memcpy(texture, &tex->desc, descriptor_size);
       if (buffer_metadata.cpu && tex->base.target == PIPE_BUFFER) {
@@ -7675,10 +7692,24 @@ agx_native_sampler_state(const struct pipe_sampler_state *state,
  * sampler state and the chip alone, so it is packed when the state is created
  * and copied into a table from then on. */
 static void
-agx_pack_native_sampler_entries(enum agx_chip chip,
+agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
                                 struct agx_sampler_state *so)
 {
    const struct pipe_sampler_state *state = &so->base;
+   if (agx_chip_hal300_path(chip)) {
+      agx_pack_g17_api_sampler(chip, &so->native[AGX_NATIVE_SAMPLER_API], state,
+                              so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                                     : so->border_colour,
+                              bias_in_descriptor);
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_API);
+      if (so->uses_custom_border) {
+         agx_pack_g17_api_sampler(chip, &so->native[AGX_NATIVE_SAMPLER_CLAMP], state,
+                                 AGX_BORDER_COLOUR_TRANSPARENT_BLACK, bias_in_descriptor);
+         so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP);
+      }
+      return;
+   }
+
    struct agx_gallium_native_sampler entry = agx_native_sampler_state(
       state, so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
                                     : so->border_colour);
@@ -7697,6 +7728,7 @@ agx_pack_native_sampler_entries(enum agx_chip chip,
       cfg.lod_bias = CLAMP(state->lod_bias, -16.0, 16.0);
       AGX_SAMPLER_HAL200_pack(so->native[AGX_NATIVE_SAMPLER_QUERY_LOD].opaque,
                               &cfg);
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_QUERY_LOD);
    }
 
    if (!so->uses_custom_border)
@@ -7725,6 +7757,27 @@ agx_pack_native_sampler_entries(enum agx_chip chip,
  * with compare_mode; the comparison itself is requested by the sample
  * instruction. This mirrors hk_pack_native_sampler(), including LEQUAL for a
  * sampler without a comparison. */
+
+static void
+agx_verify_native_sampler_entries(struct agx_context *ctx,
+                                  const struct agx_sampler_state *sampler,
+                                  size_t entry_size)
+{
+   const enum agx_chip chip = agx_device(ctx->base.screen)->chip;
+   struct agx_sampler_state fresh = {
+      .base = sampler->base,
+      .uses_custom_border = sampler->uses_custom_border,
+      .border_colour = sampler->border_colour,
+   };
+   agx_pack_native_sampler_entries(chip, !ctx->support_lod_bias, &fresh);
+   bool match = fresh.native_packed == sampler->native_packed;
+   u_foreach_bit(i, fresh.native_packed)
+      match &= memcmp(&fresh.native[i], &sampler->native[i], entry_size) == 0;
+   if (!match) {
+      mesa_loge("asahi: cached sampler differs from fresh pack on %s", agx_chip_name(chip));
+      assert(!"cached native sampler mismatch");
+   }
+}
 
 static void
 agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
@@ -7780,20 +7833,11 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
          uint8_t *out = (uint8_t *)T.cpu + sampler_length * (i + 1);
          if (sampler) {
-            const struct pipe_sampler_state *state = &sampler->base;
-            if (g18) {
-               agx_pack_g17_api_sampler(dev->chip, out, state,
-                                        sampler->uses_custom_border
-                                           ? AGX_BORDER_COLOUR_OPAQUE_WHITE
-                                           : sampler->border_colour,
-                                        !ctx->support_lod_bias);
-            } else {
-               memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API],
-                      sampler_length);
-               if (!(sampler->native_packed &
-                     BITFIELD_BIT(AGX_NATIVE_SAMPLER_API)))
-                  agx_native_descriptor_rejected(dev, "sampler");
-            }
+            if (unlikely(dev->debug & AGX_DBG_VERIFY))
+               agx_verify_native_sampler_entries(ctx, sampler, sampler_length);
+            memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API], sampler_length);
+            if (!(sampler->native_packed & BITFIELD_BIT(AGX_NATIVE_SAMPLER_API)))
+               agx_native_descriptor_rejected(dev, "sampler");
 
             if (sampler->uses_custom_border) {
                uint16_t clamp_handle;
@@ -7806,12 +7850,6 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
                uint8_t *clamp = (uint8_t *)T.cpu +
                                 sampler_length * clamp_handle;
-               if (g18) {
-                  agx_pack_g17_api_sampler(dev->chip, clamp, state,
-                                           AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
-                                           !ctx->support_lod_bias);
-                  continue;
-               }
                memcpy(clamp, &sampler->native[AGX_NATIVE_SAMPLER_CLAMP],
                       sampler_length);
                if (!(sampler->native_packed &
@@ -7819,7 +7857,7 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
                   agx_native_descriptor_rejected(dev,
                                                  "custom-border sampler");
 
-               if (agx_shadow_gather_custom_border(dev->chip)) {
+               if (!g18 && agx_shadow_gather_custom_border(dev->chip)) {
                   uint8_t *probe = (uint8_t *)T.cpu + sampler_length *
                      (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + i);
                   memcpy(probe, &sampler->native[AGX_NATIVE_SAMPLER_PROBE],
@@ -7910,12 +7948,9 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
          uint8_t *out = (uint8_t *)T.cpu + sampler_length * (i + 1);
          if (sampler) {
-            const struct pipe_sampler_state *state = &sampler->base;
-            agx_pack_g17_api_sampler(dev->chip, out, state,
-                                     sampler->uses_custom_border
-                                        ? AGX_BORDER_COLOUR_OPAQUE_WHITE
-                                        : sampler->border_colour,
-                                     !ctx->support_lod_bias);
+            if (unlikely(dev->debug & AGX_DBG_VERIFY))
+               agx_verify_native_sampler_entries(ctx, sampler, sampler_length);
+            memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API], sampler_length);
 
             if (sampler->uses_custom_border) {
                uint16_t clamp_handle;
@@ -7928,9 +7963,8 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
                uint8_t *clamp = (uint8_t *)T.cpu +
                                 sampler_length * clamp_handle;
-               agx_pack_g17_api_sampler(dev->chip, clamp, state,
-                                        AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
-                                        !ctx->support_lod_bias);
+               memcpy(clamp, &sampler->native[AGX_NATIVE_SAMPLER_CLAMP],
+                      sampler_length);
             }
          } else {
             /* An unbound slot keeps the texel-fetch sampler's state. */

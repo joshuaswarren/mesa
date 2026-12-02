@@ -1598,8 +1598,13 @@ struct agx_sampler_view {
    struct agx_resource *rsrc;
    enum pipe_format format;
 
-   /* Prepared descriptor */
+   /* Prepared descriptor and the resource/descriptor generation it matches.
+    * desc_packed_gen == AGX_DESCRIPTOR_GENERATION_UNKNOWN (0) means not yet
+    * packed.
+    */
    struct agx_gallium_texture_descriptor desc;
+   uint64_t desc_generation;
+   enum agx_descriptor_generation desc_packed_gen;
 };
 
 struct agx_screen {
@@ -1699,12 +1704,25 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
+
+   /* Monotonic generation bumped whenever backing storage or layout changes
+    * (e.g., shadowing, decompression/reallocation, or separate stencil update).
+    * Initialized to 1 on creation; 0 is reserved as "not yet packed" on
+    * agx_sampler_view.
+    */
+   uint64_t desc_generation;
 };
 
 static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_bump_desc_generation(struct agx_resource *rsrc)
+{
+   p_atomic_inc(&rsrc->desc_generation);
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
