@@ -896,6 +896,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       }
    }
 
+match_base:
    if (nir_scalar_is_alu(base)) {
       nir_op op = nir_scalar_alu_op(base);
       if (op == nir_op_ulea_agx || op == nir_op_ilea_agx) {
@@ -998,33 +999,24 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 matched:
 
-   if (outer_byte_offset != 0) {
-      if (match.offset.def != NULL) {
-         match.byte_offset = outer_byte_offset;
-      } else {
-         /* Inner expression did not yield an indexed address; keep orig_base
-          * untouched (do not drop the outer constant). */
-         match.base = orig_base;
-      }
-   }
-
    if (options->byte_offsets && !shift_must_match &&
        intr->intrinsic != nir_intrinsic_global_atomic &&
        intr->intrinsic != nir_intrinsic_global_atomic_swap) {
-      int16_t saved_outer = match.byte_offset;
-      match.byte_offset = 0;
       fold_byte_offset(b, options, intr, &match, format_shift, max_shift);
-      if (saved_outer != 0) {
-         int64_t sum = (int64_t)match.byte_offset + saved_outer;
-         if (sum >= INT16_MIN && sum <= INT16_MAX) {
-            match.byte_offset = sum;
-         } else {
-            match.base = orig_base;
-            match.offset.def = NULL;
-            match.shift = 0;
-            match.byte_offset = 0;
-            match.sign_extend = false;
+
+      if (outer_byte_offset != 0) {
+         const int64_t sum = match.byte_offset + outer_byte_offset;
+         if (match.offset.def == NULL || sum < INT16_MIN || sum > INT16_MAX) {
+            /* What is inside the constant is no indexed address, or has a byte
+             * offset that leaves no room for the constant. Match the address
+             * as it is, so that the constant still folds as an index.
+             */
+            match = (struct match){.base = orig_base};
+            base = orig_base;
+            outer_byte_offset = 0;
+            goto match_base;
          }
+         match.byte_offset = sum;
       }
 
       /* A constant added to the base, as to a pointer before it is indexed
