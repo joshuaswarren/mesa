@@ -823,10 +823,17 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Non-HAL200 chips (including M3 G15G) keep full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S) trims graphics root uploads too;
+    * AGX2 and G18G keep full graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G15S;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G13G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == sizeof(desc->root));
 
@@ -2113,6 +2120,125 @@ cached_root_snapshot_elision_correctness(struct fixture *f)
    reset(f);
 }
 
+static const uint8_t test_bind_tail[] = {
+   0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+   0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+   0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+};
+
+static void
+seed_g15_bind_tail(struct hk_graphics_state *gfx)
+{
+   struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
+   prepared->valid = true;
+   prepared->fs_record_in_tail_valid = true;
+   prepared->tail.length = sizeof(test_bind_tail);
+   memcpy(prepared->tail.bytes, test_bind_tail, sizeof(test_bind_tail));
+   gfx->direct_draw_fast.draw_state_offset = 0x104;
+}
+
+static const uint8_t *
+check_g15_vdm_prefix(const uint8_t *start, uint32_t draw_state_offset)
+{
+   uint32_t header;
+   memcpy(&header, start, sizeof(header));
+   CHECK(header == AGX_VDM_STATE_UPDATE_HEADER);
+   const uint8_t *tail = start + AGX_VDM_STATE_UPDATE_LENGTH;
+   CHECK(memcmp(tail, test_bind_tail, sizeof(test_bind_tail)) == 0);
+   uint32_t selector;
+   memcpy(&selector, tail + sizeof(test_bind_tail), sizeof(selector));
+   CHECK(selector == draw_state_offset);
+   return tail + sizeof(test_bind_tail) + sizeof(selector);
+}
+
+static void
+check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
+                           struct hk_linked_shader *linked_vs)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_linked_shader linked_fs = {0};
+   uint8_t scissor[AGX_SCISSOR_LENGTH] = {0};
+   uint8_t depth_bias[AGX_DEPTH_BIAS_LENGTH] = {0};
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   gfx->dirty = gfx->shaders_dirty = gfx->linked_dirty = 0;
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root);
+   hk_root_mark_clean(&gfx->descriptors);
+   CHECK(hk_upload_usc_words(cmd, hk_bound_hw_vs(gfx), linked_vs));
+   gfx->linked[MESA_SHADER_VERTEX] = linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs;
+   gfx->fast_link_vs.valid = gfx->fast_link_fs.valid = true;
+   gfx->fast_link_vs.key.prolog.hw = true;
+   gfx->render.first_draw_seen = true;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->g17p_vdm_update_memo.valid = true;
+   gfx->g17p_vdm_update_memo.encoded.length = AGX_VDM_STATE_UPDATE_LENGTH;
+   memcpy(gfx->g17p_vdm_update_memo.encoded.bytes, fast->vdm_words,
+          sizeof(fast->vdm_words));
+   gfx->index.buffer = (struct hk_addr_range){.addr = 0x123400000, .range = 64};
+   gfx->index.size = AGX_INDEX_SIZE_U16;
+   dyn->ia.primitive_restart_index = UINT16_MAX;
+   dyn->vp.viewport_count = 1;
+   cs->tib.sample_size_B = 8;
+   cs->scissor = (struct util_dynarray){.data = scissor, .size = sizeof(scissor)};
+   cs->depth_bias = (struct util_dynarray){.data = depth_bias, .size = sizeof(depth_bias)};
+   cs->g17p_bind_tail.valid = true;
+   cs->g17p_bind_tail.scissor_size = sizeof(scissor);
+   cs->g17p_bind_tail.depth_bias_size = sizeof(depth_bias);
+   cs->g17p_bind_tail.viewport_count = 1;
+   seed_g15_bind_tail(gfx);
+   gfx->g17p_bind_tail.viewport_count = 1;
+   cs->g17p_draw_state.offset = fast->draw_state_offset;
+   cs->g17p_draw_state.scissor_size = sizeof(scissor);
+   cs->g17p_draw_state.depth_bias_size = sizeof(depth_bias);
+   cs->g17p_draw_state.viewport_count = 1;
+
+   const struct agx_draw draw = agx_draw_indexed(
+      6, 1, 2, -3, 0, gfx->index.buffer.addr, gfx->index.buffer.range,
+      gfx->index.size, true);
+   for (unsigned i = 0; i < 2; ++i) {
+      struct util_dynarray *array = i ? &cs->depth_bias : &cs->scissor;
+      array->size -= sizeof(uint32_t);
+      hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+      CHECK(!fast->valid);
+      array->size += sizeof(uint32_t);
+   }
+   const uint32_t selector = cs->g17p_draw_state.offset;
+   cs->g17p_draw_state.offset = 0;
+   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   CHECK(!fast->valid);
+   cs->g17p_draw_state.offset = selector;
+
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   CHECK(!fast->valid);
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+
+   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   CHECK(fast->valid && fast->indexed && fast->emit_restart_record);
+   CHECK(fast->push_bypass_ready && fast->draw_state_offset == selector);
+   const uint32_t push[5] = {1, 2, 3, 4, 5};
+   hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f->layout),
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), push);
+   const uint8_t *start = cs->current;
+   const unsigned calls = cs->stats.calls;
+   hk_CmdDrawIndexed(cb, 6, 1, 2, -3, 0);
+   CHECK(cs->stats.calls == calls + 1 && fast->valid);
+   CHECK(gfx->descriptors.root_change.bypass_launched);
+   const uint8_t *record = check_g15_vdm_prefix(start, selector);
+   uint32_t words[9];
+   CHECK((const uint8_t *)cs->current == record + sizeof(words));
+   memcpy(words, record, sizeof(words));
+   CHECK(words[0] == 0x40000001 && words[1] == UINT16_MAX);
+   CHECK(words[2] == (fast->draw_header_word | 1) && words[3] == 0x23400004);
+   CHECK(words[4] == 6 && words[5] == 1 && (int32_t)words[6] == -3);
+   CHECK(words[7] == 14 && words[8] == 0);
+}
+
 static void
 direct_draw_fast_path_correctness(struct fixture *f)
 {
@@ -2237,6 +2363,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
       enum agx_chip chip;
       unsigned clusters;
    } chips[] = {
+      {AGX_CHIP_G15S, 2},
       {AGX_CHIP_G17P, 1},
       {AGX_CHIP_G17S, 2},
    };
@@ -2320,7 +2447,11 @@ direct_draw_fast_path_correctness(struct fixture *f)
       fast->root = cmd->state.gfx.root;
       fast->sync_epoch = cmd->sync.epoch;
       fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
-      fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+      fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
+      fast->needs_bind_tail_on_vdm_update =
+         fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
+      if (fast->needs_bind_tail_on_vdm_update)
+         seed_g15_bind_tail(&cmd->state.gfx);
       fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
       fast->draw_header_word =
          (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -2330,7 +2461,8 @@ direct_draw_fast_path_correctness(struct fixture *f)
       CHECK(fast->push_bypass_ready);
       fast->valid = true;
 
-      /* Push-dirty direct draw: emits 28B VDM state update + direct draw. */
+      /* Push-dirty direct draw: emits 28B VDM state update (+ cached bind
+       * tail + 4B draw-state selector on G15) + direct draw. */
       hk_CmdDraw(cb, 6, 1, 0, 0);
       CHECK(cs.stats.calls == 1 && cs.stats.cmds == 1);
       CHECK(desc->root_change.bypass_launched);
@@ -2340,24 +2472,28 @@ direct_draw_fast_path_correctness(struct fixture *f)
       CHECK(memcmp((uint8_t *)cmd->uploader.main.map + saved_main_off, push_b,
                    20) == 0);
       const size_t after_push_draw = (uint8_t *)cs.current - vdm_buf;
-      if (fast->is_hal200) {
-         CHECK(after_push_draw == AGX_VDM_STATE_UPDATE_LENGTH + 16);
+      if (fast->is_native_agx3) {
+         const uint8_t *draw = fast->needs_bind_tail_on_vdm_update
+            ? check_g15_vdm_prefix(vdm_buf, fast->draw_state_offset)
+            : vdm_buf + AGX_VDM_STATE_UPDATE_LENGTH;
          uint32_t w[4];
-         memcpy(w, vdm_buf + AGX_VDM_STATE_UPDATE_LENGTH, sizeof(w));
+         CHECK(vdm_buf + after_push_draw == draw + sizeof(w));
+         memcpy(w, draw, sizeof(w));
          CHECK(w[0] == fast->draw_header_word && w[1] == 6 && w[2] == 1 &&
                w[3] == 0);
       } else {
          CHECK(after_push_draw > AGX_VDM_STATE_UPDATE_LENGTH);
       }
 
-      /* Clean repeat draw (no push change): skips VDM state update & Ioto! */
+      /* Clean repeat draw (no push change): skips VDM state update, bind tail
+       * & Ioto on both HAL200 and G15! */
       const uint32_t ioto_before_clean = cmd->ioto.programs;
       const uint32_t main_before_clean = cmd->uploader.main.offset;
       hk_CmdDraw(cb, 12, 2, 3, 0);
       CHECK(cs.stats.calls == 2 && cs.stats.cmds == 2);
       CHECK(cmd->ioto.programs == ioto_before_clean);
       CHECK(cmd->uploader.main.offset == main_before_clean);
-      if (fast->is_hal200) {
+      if (fast->is_native_agx3) {
          CHECK((size_t)((uint8_t *)cs.current - vdm_buf) ==
                after_push_draw + 16);
          uint32_t w[4];
@@ -2645,6 +2781,9 @@ direct_draw_fast_path_correctness(struct fixture *f)
          cs.m5_ordered = false;
       }
 
+      if (chips[i].chip == AGX_CHIP_G15S)
+         check_g15_indexed_fast_draw(f, &cs, &linked_vs);
+
       /* 4. Dynamic UBO offset bypass (HK_ROOT_DIRTY_DYNBUF): patches root
        * dynamic_buffers[] Ioto addresses across distinct offsets matching
        * hk_agx3_try_push_only_vs_program() byte-for-byte, respects FS/VS root
@@ -2733,7 +2872,11 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->root = cmd->state.gfx.root;
          fast->sync_epoch = cmd->sync.epoch;
          fast->bind_tail_compact = dcs.g17p_bind_tail.state_compact;
-         fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+         fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
+         fast->needs_bind_tail_on_vdm_update =
+            fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
+         if (fast->needs_bind_tail_on_vdm_update)
+            seed_g15_bind_tail(&cmd->state.gfx);
          fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
          fast->draw_header_word =
             (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -2776,9 +2919,19 @@ direct_draw_fast_path_correctness(struct fixture *f)
                .address = saved_addr;
 
             const uint32_t calls_before = dcs.stats.calls;
+            const uint8_t *start = dcs.current;
             hk_CmdDraw(cb, 6, 1, 0, 0);
             CHECK(dcs.stats.calls == calls_before + 1);
             CHECK(fast->valid);
+            if (fast->needs_bind_tail_on_vdm_update) {
+               const uint8_t *record =
+                  check_g15_vdm_prefix(start, fast->draw_state_offset);
+               uint32_t words[4];
+               CHECK((const uint8_t *)dcs.current == record + sizeof(words));
+               memcpy(words, record, sizeof(words));
+               CHECK(words[0] == fast->draw_header_word && words[1] == 6 &&
+                     words[2] == 1 && words[3] == 0);
+            }
             CHECK(cmd->uploader.main.offset == saved_main_off);
             CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
             CHECK(desc->root_change.bypass_launched);
@@ -2991,7 +3144,11 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->root = cmd->state.gfx.root;
          fast->sync_epoch = cmd->sync.epoch;
          fast->bind_tail_compact = ccs.g17p_bind_tail.state_compact;
-         fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+         fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
+         fast->needs_bind_tail_on_vdm_update =
+            fast->is_native_agx3 && !agx_chip_native_hal200(chips[i].chip);
+         if (fast->needs_bind_tail_on_vdm_update)
+            seed_g15_bind_tail(&cmd->state.gfx);
          fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
          fast->draw_header_word =
             (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
@@ -3093,6 +3250,9 @@ direct_draw_fast_path_correctness(struct fixture *f)
 
       cmd->current_cs.gfx = NULL;
       hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+
+      if (chips[i].chip == AGX_CHIP_G15S)
+         continue;
 
       /* 3. Push-only VS with 1..4 dwords (4B..16B) uses the zero-LDDEV inline
        * immediate Ioto path: 0 uploader.main traffic, compact Ioto size, and
@@ -3200,7 +3360,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->root = cmd->state.gfx.root;
          fast->sync_epoch = cmd->sync.epoch;
          fast->bind_tail_compact = ics.g17p_bind_tail.state_compact;
-         fast->is_hal200 = agx_chip_native_hal200(chips[i].chip);
+         fast->is_native_agx3 = agx_chip_native_agx3(chips[i].chip);
          fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
          fast->draw_header_word =
             (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |

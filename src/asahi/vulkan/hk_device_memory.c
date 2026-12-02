@@ -482,12 +482,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * BO: a request whose page rounding below wraps to 0 would otherwise
     * reach agx_bo_create() as a 0-byte BO and fail in the kernel. */
    if (!(fd_info && fd_info->handleType) &&
-       pAllocateInfo->allocationSize > heap->size) {
+       pAllocateInfo->allocationSize > heap->allocation_limit) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "allocationSize %" PRIu64 " exceeds heap %u "
+                       "allocationSize %" PRIu64 " exceeds heap %u allocation limit "
                        "(%" PRIu64 " bytes)",
                        (uint64_t)pAllocateInfo->allocationSize,
-                       type->heapIndex, (uint64_t)heap->size);
+                       type->heapIndex, (uint64_t)heap->allocation_limit);
    }
 
    /* The spec requires allocationSize > 0 when nothing is imported
@@ -499,7 +499,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->size || aligned_size > heap->size - used)
+   if (used > heap->allocation_limit || aligned_size > heap->allocation_limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -707,7 +707,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->size) {
+   if (heap_used > heap->allocation_limit) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");

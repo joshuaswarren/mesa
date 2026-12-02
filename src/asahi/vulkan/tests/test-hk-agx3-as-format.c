@@ -10,7 +10,10 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
+#include "hk_device.h"
+#include "hk_m5_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
+#include "bvh/vk_bvh_defines.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -102,6 +105,203 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    assert(l->as_bytes == slots * HK_AGX3_AS_SLOT_B + 184 +
           (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) +
                             (align == 16384 ? 0 : align - 1));
+}
+
+static struct vk_build_config m5_build_config_probe;
+
+static VkDeviceSize
+probe_m5_as_size(VkDevice _device,
+                 const struct vk_acceleration_structure_build_state *state)
+{
+   m5_build_config_probe = state->config;
+   return hk_m5_get_as_size(_device, state);
+}
+
+static const struct vk_acceleration_structure_build_ops probe_m5_build_ops = {
+   .get_build_config = hk_m5_native_build_config,
+   .get_as_size = probe_m5_as_size,
+   .get_encode_scratch_size = hk_m5_encode_scratch_size,
+   .get_update_scratch_size = hk_m5_update_scratch_size,
+};
+
+static VkAccelerationStructureBuildSizesInfoKHR
+run_m5_build_config_probe(struct hk_device *dev,
+                          VkAccelerationStructureTypeKHR type,
+                          VkBuildAccelerationStructureModeKHR mode,
+                          VkBuildAccelerationStructureFlagsKHR flags,
+                          uint32_t leaf_count)
+{
+   const VkAccelerationStructureGeometryKHR geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                         ? VK_GEOMETRY_TYPE_INSTANCES_KHR
+                         : VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+   };
+   const VkAccelerationStructureBuildGeometryInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+      .type = type,
+      .flags = flags,
+      .mode = mode,
+      .geometryCount = 1,
+      .pGeometries = &geom,
+   };
+   VkAccelerationStructureBuildSizesInfoKHR sizes = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+   };
+   memset(&m5_build_config_probe, 0, sizeof(m5_build_config_probe));
+   vk_get_as_build_sizes(hk_device_to_handle(dev),
+                         VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                         &info, &leaf_count, &sizes, &dev->accel_struct_args);
+   return sizes;
+}
+
+static void
+check_m5_updateable_hploc_config(void)
+{
+   struct hk_device dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_m5_build_ops,
+      .dev.chip = AGX_CHIP_G17S,
+      .m5_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 2,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+
+   const VkBuildAccelerationStructureFlagsKHR upd =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR cmp =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_build =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_trace =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+
+   static const struct {
+      VkAccelerationStructureTypeKHR type;
+      VkBuildAccelerationStructureModeKHR mode;
+      VkBuildAccelerationStructureFlagsKHR flags;
+      uint32_t leaves;
+      enum vk_internal_build_type expect_type;
+      bool expect_updateable;
+   } cases[] = {
+      /* Updateable BLAS initial builds (>4 leaves) use H-PLOC unless
+       * PREFER_FAST_BUILD is set. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 5, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | cmp | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+
+      /* Small BLAS (<=4 leaves) stays on LBVH. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 1, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+
+      /* PREFER_FAST_BUILD keeps LBVH even with ALLOW_UPDATE / COMPACTION. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | cmp | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+
+      /* MODE_UPDATE always stays on UPDATE. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+
+      /* Non-updateable BLAS behavior is preserved. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        cmp, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
+
+      /* TLAS behavior is preserved across <=4 leaves, updateable, and static. */
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      run_m5_build_config_probe(&dev, cases[i].type, cases[i].mode,
+                                cases[i].flags, cases[i].leaves);
+      assert(m5_build_config_probe.internal_type == cases[i].expect_type);
+      assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+   }
+
+   /* Scratch-size compatibility: H-PLOC initial builds and subsequent LBVH
+    * refits share the same AS and build scratch sizes (dominated by M5 encode
+    * scratch), and the reported updateScratchSize covers the update path's
+    * LBVH node space and arrival counters. */
+   static const uint32_t scratch_leaves[] = { 5, 64, 2048, 8192 };
+   for (unsigned i = 0; i < ARRAY_SIZE(scratch_leaves); ++i) {
+      const VkAccelerationStructureBuildSizesInfoKHR hploc =
+         run_m5_build_config_probe(&dev,
+                                   VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                   VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                                   upd, scratch_leaves[i]);
+      assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
+      const VkAccelerationStructureBuildSizesInfoKHR update =
+         run_m5_build_config_probe(&dev,
+                                   VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                   VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+                                   upd, scratch_leaves[i]);
+      assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE);
+      const VkAccelerationStructureBuildSizesInfoKHR lbvh =
+         run_m5_build_config_probe(&dev,
+                                   VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                   VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                                   upd | fast_build, scratch_leaves[i]);
+      assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH);
+      assert(hploc.accelerationStructureSize > 0);
+      assert(hploc.accelerationStructureSize == lbvh.accelerationStructureSize);
+      assert(hploc.accelerationStructureSize == update.accelerationStructureSize);
+      assert(hploc.buildScratchSize == lbvh.buildScratchSize);
+      assert(hploc.buildScratchSize == update.buildScratchSize);
+      assert(hploc.updateScratchSize >= update.updateScratchSize);
+      assert(hploc.updateScratchSize >=
+             update.buildScratchSize +
+             (uint64_t)(scratch_leaves[i] - 1) * sizeof(uint32_t));
+   }
 }
 
 int
@@ -257,6 +457,7 @@ main(void)
                  &records_first->refit_encode_triangles);
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
+   check_m5_updateable_hploc_config();
 
    return 0;
 }

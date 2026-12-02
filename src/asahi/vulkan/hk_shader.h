@@ -1137,6 +1137,10 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
 
+bool hk_nir_g16_version_aligned_robust_loops(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
+
 bool hk_nir_layout_has_descriptors(
    const nir_shader *nir, uint32_t set_layout_count,
    struct vk_descriptor_set_layout *const *set_layouts);

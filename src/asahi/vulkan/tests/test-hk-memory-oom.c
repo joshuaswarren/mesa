@@ -447,6 +447,7 @@ main(void)
    pdev->heap_usage = &heap_usage;
    pdev->mem_types[0].heapIndex = 0;
    pdev->mem_heaps[0].size = 8 * 1024 * MIB;
+   pdev->mem_heaps[0].allocation_limit = pdev->mem_heaps[0].size;
    pdev->mem_heaps[0].used = &heap_usage.used[0];
    pdev->mem_heaps[0].cached = &heap_usage.cached[0];
    simple_mtx_init(&dev->dev.bo_map_lock, mtx_plain);
@@ -569,13 +570,17 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(!pinned && !host_live && !dev->dev.bo_cache.size);
 
-   /* Physical heap and alignment failures must also precede BO allocation. */
-   pdev->mem_heaps[0].size = 512 * MIB;
+   /* The advertised heap can exceed the capacity for fresh allocations. */
+   pdev->mem_heaps[0].allocation_limit = 512 * MIB;
    before = bo_calls;
    assert(alloc(dev, 1024 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(alloc(dev, UINT64_MAX, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   heap_usage.used[0] = 511 * MIB;
+   assert(alloc(dev, 2 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(heap_usage.used[0] == 511 * MIB);
+   heap_usage.used[0] = 0;
    assert(bo_calls == before);
-   pdev->mem_heaps[0].size = 8 * 1024 * MIB;
+   pdev->mem_heaps[0].allocation_limit = 8 * 1024 * MIB;
 
    /* Missing/unlimited cgroups keep normal allocation behavior. */
    limited = false;

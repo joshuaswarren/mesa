@@ -148,7 +148,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
    unsigned slot_min_use[2] = {UINT_MAX, UINT_MAX};
    const bool smart_waits =
       ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-      agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_COMPUTE_SMART_WAITS);
+      agx_chip_is_agx2(ctx->key->dev.chip);
    unsigned block_len = 0;
    unsigned *first_use =
       smart_waits ? compute_first_use_positions(block, &block_len) : NULL;
