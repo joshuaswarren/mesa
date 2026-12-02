@@ -276,9 +276,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment =
-         ((struct hk_physical_device *)vk_pdev)->dev.chip == AGX_CHIP_G16G
-            ? HK_MIN_SSBO_ALIGNMENT_G16G
-            : HK_MIN_SSBO_ALIGNMENT,
+         hk_min_ssbo_alignment(&((struct hk_physical_device *)vk_pdev)->dev),
       .min_ubo_alignment = HK_MIN_UBO_ALIGNMENT,
    };
 }
@@ -2073,9 +2071,9 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
              unsigned load_size);
 
 /*
- * G16G (no DRM_ASAHI_FEATURE_SOFT_FAULTS): merge adjacent scalar buffer loads
- * (8-, 16-, and 32-bit, up to 16 B) that nir_lower_explicit_io scalarized for
- * bounded global addressing or whose offsets only became adjacent after CSE
+ * Targets without DRM_ASAHI_FEATURE_SOFT_FAULTS: merge adjacent scalar buffer
+ * loads (8-, 16-, and 32-bit, up to 16 B) that nir_lower_explicit_io scalarized
+ * for bounded global addressing or whose offsets only became adjacent after CSE
  * and algebraic optimization.
  *
  * Fault-safety without soft faults (100% branchless):
@@ -2084,15 +2082,16 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
  *   (robustness == DISABLED): check whole_valid = (x < usub_sat(bound, total_B - 1))
  *   once and redirect out-of-bounds loads to AGX_ZERO_PAGE_ADDRESS. Every byte
  *   read on the valid path lies strictly in [base, base + bound).
- * - Bounded loads under robustBufferAccess / robustBufferAccess2: G16G enforces
- *   minStorageBufferOffsetAlignment = 16 and minUniformBufferOffsetAlignment = 64,
- *   and every buffer BO is mapped in 16 KiB UAT pages. When total_B is a power
- *   of two <= 16 and x is statically proven aligned to total_B (whenever x < bound),
- *   [base + x, base + x + total_B) lies wholly within one mapped 16 KiB page.
- *   We check any_valid = (x < bound) once, redirect OOB to AGX_ZERO_PAGE_ADDRESS,
- *   and mask each element branchlessly against rem = usub_sat(bound, x).
- *   Non-page-aligned runs are trimmed to the largest page-safe power-of-two
- *   width (or left scalar), so no merged load can ever cross an unmapped page.
+ * - Bounded loads under robustBufferAccess / robustBufferAccess2: without soft
+ *   faults we enforce minStorageBufferOffsetAlignment = 16 and
+ *   minUniformBufferOffsetAlignment = 64, and every buffer BO is mapped in
+ *   16 KiB UAT pages. When total_B is a power of two <= 16 and x is statically
+ *   proven aligned to total_B (whenever x < bound), [base + x, base + x + total_B)
+ *   lies wholly within one mapped 16 KiB page. We check any_valid = (x < bound)
+ *   once, redirect OOB to AGX_ZERO_PAGE_ADDRESS, and mask each element
+ *   branchlessly against rem = usub_sat(bound, x). Non-page-aligned runs are
+ *   trimmed to the largest page-safe power-of-two width (or left scalar), so no
+ *   merged load can ever cross an unmapped page.
  */
 static struct m5_bounded_offset
 g16_bounded_offset_rec(nir_scalar s, unsigned depth)
@@ -5734,7 +5733,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       }
       if (merge_words) {
          NIR_PASS(_, nir, hk_nir_merge_buffer_words);
-      } else if (dev->dev.chip == AGX_CHIP_G16G && !global_loads.soft_fault) {
+      } else if (!global_loads.soft_fault) {
          /* Reads of one descriptor share its base and size only after CSE. */
          if (!global_loads.fold_field)
             NIR_PASS(_, nir, nir_opt_cse);
