@@ -69,6 +69,7 @@ vk_command_pool_init(struct vk_device *device,
    vk_object_base_init(device, &pool->base,
                        VK_OBJECT_TYPE_COMMAND_POOL);
 
+   simple_mtx_init(&pool->submit_lock, mtx_plain);
    pool->flags = pCreateInfo->flags;
    pool->queue_family_index = pCreateInfo->queueFamilyIndex;
    pool->alloc = pAllocator ? *pAllocator : device->alloc;
@@ -93,6 +94,7 @@ vk_command_pool_finish(struct vk_command_pool *pool)
 
    destroy_free_command_buffers(pool);
 
+   simple_mtx_destroy(&pool->submit_lock);
    vk_object_base_finish(&pool->base);
 }
 

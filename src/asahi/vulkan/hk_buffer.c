@@ -348,10 +348,26 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
       p_atomic_set(&dev->sparse_used, 1);
 
+   if (buffer->vk.create_flags &
+       VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
+      uint64_t sparse_map_addr;
+      hk_get_buffer_replay_addrs(pCreateInfo, &buffer->opaque_capture_address,
+                                 &sparse_map_addr);
+   }
+
+   /* A sparse buffer has an address of its own, and so has a capture/replay
+    * buffer of VK_EXT_buffer_device_address, whose memory need not replay
+    * and whose address may be asked before the bind
+    * (VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324).
+    * Any other buffer takes its memory's address plus the offset, which
+    * replays with capture/replay memory
+    * (VUID-VkBindBufferMemoryInfo-bufferDeviceAddressCaptureReplay-09200,
+    * VUID-VkBindBufferMemoryInfo-buffer-09201). */
    if (buffer->vk.size > 0 &&
-       (buffer->vk.create_flags &
-        (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-         VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))) {
+       ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+        ((buffer->vk.create_flags &
+          VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
+         dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT))) {
 
       const uint32_t alignment = hk_get_buffer_alignment(
          hk_device_physical(dev), buffer->vk.usage, buffer->vk.create_flags);
@@ -561,6 +577,14 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       simple_mtx_unlock(&dev->sparse_buffers.lock);
    }
 
+   if (agx_chip_g17_m5(dev->dev.chip) &&
+       (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->sparse_bda_residency) &&
+          p_atomic_cmpxchg(&pdev->sparse_bda_residency, 0, 1) == 0)
+         hk_sparse_bda_residency_remember(pdev);
+   }
+
    *pBuffer = hk_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
@@ -736,8 +760,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
-         if (!mem->replay_va &&
-             !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
+         if (!(mem->bo->flags &
+               (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
          }
@@ -791,6 +815,15 @@ hk_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
                                  const VkBufferDeviceAddressInfo *pInfo)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   /* The address asked for is the answer (vkGetBufferOpaqueCaptureAddress),
+    * also before the bind, which this query does not need. A KHR
+    * capture/replay buffer has no address of its own until then: 0 is no
+    * specific address. */
+   if (buffer->opaque_capture_address)
+      return buffer->opaque_capture_address;
+   if (!buffer->vk.device_address)
+      return 0;
 
    return hk_buffer_address_rw(buffer, 0);
 }

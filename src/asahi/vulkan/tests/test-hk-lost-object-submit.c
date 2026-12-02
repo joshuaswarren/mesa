@@ -31,6 +31,7 @@ static mtx_t lock;
 static cnd_t cond;
 static int entered, released, quiescing, returned, cleanup_done, calls;
 static bool pending_wait;
+static bool poll_fence;
 struct test_sync {
    struct vk_sync base;
    unsigned marker;
@@ -94,6 +95,10 @@ static VkResult
 sync_wait(struct vk_device *dev, struct vk_sync *sync, uint64_t value,
           enum vk_sync_wait_flags flags, uint64_t timeout)
 {
+   if (poll_fence) {
+      CHECK(timeout == 0);
+      return VK_TIMEOUT;
+   }
    CHECK(flags & VK_SYNC_WAIT_PENDING);
    CHECK(pending_wait);
    set(&entered);
@@ -126,7 +131,7 @@ driver_submit(struct vk_queue *q, struct vk_queue_submit *s)
    VK_FROM_HANDLE(hk_device_memory, mem, s->buffer_binds[0].pBinds[0].memory);
    CHECK(buffer->vk.size == 4096 && image->vk.extent.width == 64);
    CHECK(mem->bo->size == 4096 && mem->bo->refcnt == 2);
-   CHECK(s->signal_count == 2);
+   CHECK(s->signal_count == (poll_fence ? 1 : 2));
    for (unsigned i = 0; i < s->signal_count; i++)
       CHECK(vk_sync_signal(q->base.device, s->signals[i].sync,
                            s->signals[i].signal_value) == VK_SUCCESS);
@@ -175,12 +180,32 @@ static int
 cleanup(void *data)
 {
    struct fixture *f = data;
-   destroy(f, f->kind);
+   if (poll_fence) {
+      CHECK(hk_GetFenceStatus(hk_device_to_handle(f->dev), vk_fence_to_handle(f->fence)) ==
+            VK_ERROR_DEVICE_LOST);
+   } else {
+      destroy(f, f->kind);
+   }
    /* The object may only go once the submission that uses it has returned. */
    CHECK(p_atomic_read(&returned));
    set(&cleanup_done);
    return 0;
 }
+static int
+flush(void *data)
+{
+   vk_device_flush_deferred(data);
+   return 0;
+}
+
+static VkResult
+report_fence_fault(struct vk_device *dev)
+{
+   CHECK(!vk_device_is_lost_no_report(dev));
+   p_atomic_inc(&dev->_lost.lost);
+   return VK_ERROR_DEVICE_LOST;
+}
+
 static void
 run(enum agx_chip chip, unsigned kind, bool wait)
 {
@@ -193,9 +218,11 @@ run(enum agx_chip chip, unsigned kind, bool wait)
    dev->alloc = *vk_default_allocator();
    dev->physical = &pdev->vk;
    dev->_lost.reported = true;
-   dev->submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
-   dev->timeline_mode = VK_DEVICE_TIMELINE_MODE_NATIVE;
-   list_inithead(&dev->queues);
+   dev->submit_mode = poll_fence ? VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND :
+                                  VK_QUEUE_SUBMIT_MODE_THREADED;
+   dev->timeline_mode = poll_fence ? VK_DEVICE_TIMELINE_MODE_ASSISTED :
+                                    VK_DEVICE_TIMELINE_MODE_NATIVE;
+   CHECK(vk_device_queue_list_init(dev) == VK_SUCCESS);
    f.dev->dev.chip = chip;
    uint64_t used = 4096;
    pdev->mem_heaps[0].used = &used;
@@ -257,10 +284,22 @@ run(enum agx_chip chip, unsigned kind, bool wait)
                           .pWaitSemaphores = &sem};
    entered = released = quiescing = returned = cleanup_done = calls = 0;
    pending_wait = wait;
-   CHECK(vk_common_QueueBindSparse(vk_queue_to_handle(&q.vk), 1, &bi,
-                                   vk_fence_to_handle(f.fence)) == VK_SUCCESS);
+   VkQueue queue = vk_queue_to_handle(&q.vk);
+   VkFence fence = vk_fence_to_handle(f.fence);
+   CHECK(vk_common_QueueBindSparse(queue, 1, &bi, poll_fence ? VK_NULL_HANDLE : fence) ==
+         VK_SUCCESS);
+   thrd_t flusher;
+   if (poll_fence) {
+      CHECK(vk_common_QueueSubmit2(queue, 0, NULL, fence) == VK_SUCCESS);
+      CHECK(dev->deferred_submit_count == 2);
+      CHECK(vk_sync_signal(dev, &f.semaphore->permanent, 1) == VK_SUCCESS);
+      CHECK(thrd_create(&flusher, flush, dev) == thrd_success);
+   }
    await(&entered);
-   p_atomic_set(&dev->_lost.lost, 1);
+   if (poll_fence)
+      dev->check_status = report_fence_fault;
+   else
+      p_atomic_set(&dev->_lost.lost, 1);
    thrd_t thread;
    CHECK(thrd_create(&thread, cleanup, &f) == thrd_success);
    /* Teardown must join the paused submission, not finish around it. */
@@ -269,12 +308,17 @@ run(enum agx_chip chip, unsigned kind, bool wait)
    set(&released);
    await(&cleanup_done);
    CHECK(thrd_join(thread, NULL) == thrd_success);
-   CHECK(p_atomic_read(&calls) == !wait);
+   if (poll_fence) {
+      CHECK(thrd_join(flusher, NULL) == thrd_success);
+      CHECK(!dev->deferred_submit_count && vk_queue_is_empty(&q.vk));
+   }
+   CHECK(p_atomic_read(&calls) == (poll_fence || !wait));
    vk_queue_finish(&q.vk);
    for (unsigned other = 0; other < 5; other++)
-      if (other != kind)
+      if (poll_fence || other != kind)
          destroy(&f, other);
    CHECK(bo.refcnt == 1 && used == 0);
+   vk_device_queue_list_finish(dev);
    vk_object_base_finish(&dev->base);
    free(f.dev);
    free(pdev);
@@ -283,6 +327,7 @@ run(enum agx_chip chip, unsigned kind, bool wait)
 
 static unsigned mock_query_calls, mock_wait_calls;
 static unsigned mock_eintr_remaining;
+static bool mock_idle_expired;
 static int64_t mock_last_timeout;
 static uint32_t mock_waited_handles[4];
 static uint64_t mock_waited_points[4];
@@ -324,6 +369,7 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
    CHECK(timeout_nsec > 0);
    if (handles[0] == 50 || handles[0] == 60) {
       CHECK(flags == DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT);
+      /* The idle wait blocks once; it never polls on a timer. */
       CHECK(timeout_nsec == INT64_MAX);
       ++mock_wait_calls;
       if (handles[0] == 50) {
@@ -336,6 +382,8 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
          mock_waited_points[mock_waited_count++] = points[0];
          return 0;
       }
+      if (mock_idle_expired)
+         return -ETIME;
       errno = EIO;
       return -EIO;
    }
@@ -400,8 +448,17 @@ test_wait_submitted(void)
    printf("wait_submitted: PASS\n");
 }
 
+static VkResult
+idle_status(struct vk_device *device)
+{
+   CHECK(mock_idle_expired && mock_wait_calls == 4);
+   CHECK(!vk_device_is_lost_no_report(device));
+   p_atomic_inc(&device->_lost.lost);
+   return VK_ERROR_DEVICE_LOST;
+}
+
 static void
-test_queue_wait_idle(void)
+test_queue_wait_idle(bool driver_fault)
 {
    struct hk_device *dev = calloc(1, sizeof(*dev));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -439,7 +496,11 @@ test_queue_wait_idle(void)
    CHECK(hk_QueueWaitIdle(vk_queue_to_handle(&queue.vk)) == VK_SUCCESS);
    CHECK(mock_wait_calls == 3);
 
-   /* Wait failure loses the device, and later calls short-circuit. */
+   /* Wait failure loses the device, and later calls short-circuit. A
+    * fault the driver reports on the failed wait is the recorded reason. */
+   mock_idle_expired = driver_fault;
+   if (driver_fault)
+      dev->vk.check_status = idle_status;
    queue.drm.syncobj = 60;
    queue.drm.timeline_value = 6;
    CHECK(hk_QueueWaitIdle(vk_queue_to_handle(&queue.vk)) == VK_ERROR_DEVICE_LOST);
@@ -464,8 +525,12 @@ main(void)
          run(chips[c], kind, false);
       run(chips[c], 3, true);
    }
+   poll_fence = true;
+   run(AGX_CHIP_G17P, 4, true);
+   poll_fence = false;
    test_wait_submitted();
-   test_queue_wait_idle();
+   test_queue_wait_idle(false);
+   test_queue_wait_idle(true);
    cnd_destroy(&cond);
    mtx_destroy(&lock);
    return 0;

@@ -240,6 +240,20 @@ struct drm_asahi_params_global {
 	 * buffer: older kernels leave these optional tail fields untouched.
 	 */
 	__u64 client_memory_limit;
+
+	/**
+	 * @max_mesh_workgroups: Upper bound on the mesh shader workgroups the
+	 * GPU runs at once, across all its cores, whatever their shape.
+	 * Userspace may size per-workgroup storage from it; a workgroup that
+	 * finds no free slot still makes progress once another one finishes,
+	 * so the bound decides speed, not correctness. Zero means unknown.
+	 * Older kernels leave it untouched, so userspace must zero-initialize
+	 * the reply buffer.
+	 */
+	__u32 max_mesh_workgroups;
+
+	/** @pad: MBZ */
+	__u32 pad;
 };
 
 /**

@@ -126,6 +126,8 @@ static const struct drm_asahi_params_global params_g16s = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* An explicit capability-bearing fixture tests RT exposure and eight queues.
@@ -153,6 +155,8 @@ static const struct drm_asahi_params_global params_g16s_rt = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /* The AS-only contract deliberately lacks the traversal capability. */
@@ -178,6 +182,8 @@ static const struct drm_asahi_params_global params_g16s_as = {
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3,
    .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+   /* As the t6040 kernel reports it (g17::Config::max_mesh_workgroups). */
+   .max_mesh_workgroups = 256,
 };
 
 /*

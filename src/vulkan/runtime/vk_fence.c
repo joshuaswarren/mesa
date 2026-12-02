@@ -234,12 +234,14 @@ vk_common_GetFenceStatus(VkDevice _device,
    VK_FROM_HANDLE(vk_fence, fence, _fence);
 
    if (vk_device_is_lost(device))
-      return VK_ERROR_DEVICE_LOST;
+      return vk_device_check_status_after_wait(device);
 
    VkResult result = vk_sync_wait(device, vk_fence_get_active_sync(fence),
                                   0 /* wait_value */,
                                   VK_SYNC_WAIT_COMPLETE,
                                   0 /* abs_timeout_ns */);
+   if (unlikely(result == VK_ERROR_DEVICE_LOST))
+      vk_device_reap_lost_submissions(device);
    if (result == VK_TIMEOUT)
       return VK_NOT_READY;
    else
@@ -258,12 +260,12 @@ vk_common_WaitForFences(VkDevice _device,
    VK_FROM_HANDLE(vk_device, device, _device);
 
    if (vk_device_is_lost(device))
-      return VK_ERROR_DEVICE_LOST;
+      return vk_device_check_status_after_wait(device);
 
    if (fenceCount == 0)
       return VK_SUCCESS;
 
-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(timeout);
+   uint64_t abs_timeout_ns = timeout ? os_time_get_absolute_timeout(timeout) : 0;
 
    STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);
 
@@ -279,12 +281,12 @@ vk_common_WaitForFences(VkDevice _device,
    if (!waitAll)
       wait_flags |= VK_SYNC_WAIT_ANY;
 
-   VkResult result = vk_sync_wait_many(device, fenceCount, waits,
-                                       wait_flags, abs_timeout_ns);
+   VkResult result =
+      vk_sync_wait_many_loss_aware(device, fenceCount, waits, wait_flags, abs_timeout_ns);
 
    STACK_ARRAY_FINISH(waits);
 
-   VkResult device_status = vk_device_check_status(device);
+   VkResult device_status = vk_device_check_status_after_wait(device);
    if (device_status != VK_SUCCESS)
       return device_status;
 
@@ -442,9 +444,8 @@ vk_common_GetFenceFdKHR(VkDevice _device,
        * if the fence event hasn't been submitted to the kernel yet.
        */
       if (vk_device_supports_threaded_submit(device)) {
-         result = vk_sync_wait(device, sync, 0,
-                               VK_SYNC_WAIT_PENDING,
-                               UINT64_MAX);
+         const struct vk_sync_wait wait = { .sync = sync };
+         result = vk_sync_wait_pending_from_host(device, 1, &wait);
          if (unlikely(result != VK_SUCCESS))
             return result;
       }

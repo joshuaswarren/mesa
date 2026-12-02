@@ -1066,6 +1066,10 @@ check_fetch_group(unsigned mode)
    for (unsigned i = 0; i < 3; ++i) {
       if (mode == 3 && i == 1)
          agx_mov_imm_to(b, agx_register(24, AGX_SIZE_32), 0);
+      else if (mode == 4 && i == 1)
+         agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
       agx_index coords = agx_register(mode == 1 && i ? 4 : 0, AGX_SIZE_32);
       coords.channels_m1 = 1;
       agx_index dest = agx_register(mode == 2 && !i ? 0 : 32 + i * 16,
@@ -1091,12 +1095,13 @@ check_fetch_group(unsigned mode)
       }
    }
    ASSERT_EQ(found, 3u);
-   EXPECT_EQ(fetches[0].coord_kill, mode != 0);
+   const bool shares_01 = mode == 0 || mode == 3;
+   EXPECT_EQ(fetches[0].coord_kill, !shares_01);
    EXPECT_FALSE(fetches[1].coord_kill);
    EXPECT_TRUE(fetches[2].coord_kill);
    EXPECT_EQ(fetches[1].coord, fetches[2].coord);
    EXPECT_EQ(fetches[2].wait_mask, 0u);
-   if (mode == 0) {
+   if (shares_01) {
       EXPECT_EQ(fetches[0].coord, fetches[1].coord);
       EXPECT_EQ(fetches[1].wait_mask, 0u);
    }
@@ -1108,6 +1113,7 @@ TEST(AGX3FetchGroups, SameCoordinates) { check_fetch_group(0); }
 TEST(AGX3FetchGroups, ChangedCoordinates) { check_fetch_group(1); }
 TEST(AGX3FetchGroups, OverwrittenCoordinates) { check_fetch_group(2); }
 TEST(AGX3FetchGroups, InterveningInstruction) { check_fetch_group(3); }
+TEST(AGX3FetchGroups, InterveningBarrier) { check_fetch_group(4); }
 
 TEST(AGX3FetchBanks, EightIndependentCoordinates)
 {

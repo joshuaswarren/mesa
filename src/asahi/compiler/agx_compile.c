@@ -33,6 +33,7 @@
 #include "agx_nir.h"
 #include "agx_nir_match_gemm.h"
 #include "agx3_alu_core.h"
+#include "agx3_isel_core.h"
 #include "agx3_matrix_core.h"
 #include "agx3_native_stats.h"
 #include "agx_opcodes.h"
@@ -2510,11 +2511,30 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
               nir_src_bit_size(instr->src[0]) == 8 &&
               nir_src_num_components(instr->src[0]) > 1) {
       /* Preserve one W8 vector transaction while packing its register payload
-       * two bytes per 16-bit lane. */
+       * two bytes per 16-bit lane. agx_pack_integer_8_agx3 masks low lanes to
+       * 0xff and shifts high lanes by 8 (and a trailing odd lane is truncated
+       * to 8 bits by device_store), so bypass a redundant u2u8 0xff mask. */
       const unsigned nr = nir_src_num_components(instr->src[0]);
+      const bool bypass_u2u8 = !b->shader->key->dev.emit_agx3d;
       agx_index channels[4] = {agx_null()};
-      for (unsigned i = 0; i < nr; ++i)
+      for (unsigned i = 0; i < nr; ++i) {
+         nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
+         if (bypass_u2u8 && nir_scalar_is_alu(sc_val) &&
+             nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
+            nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
+            if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                wide.def->num_components == 1 && wide.def->bit_size == 16) {
+               channels[i] = agx_def_index(wide.def);
+               continue;
+            } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                       wide.def->num_components == 1 && wide.def->bit_size == 32) {
+               channels[i] = agx_temp(b->shader, AGX_SIZE_16);
+               agx_subdivide_to(b, channels[i], agx_def_index(wide.def), 0);
+               continue;
+            }
+         }
          channels[i] = agx_extract_nir_src(b, instr->src[0], i);
+      }
 
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
@@ -5860,6 +5880,306 @@ agx3_fold_constant_fmovs(agx_context *ctx)
    free(defs);
 }
 
+/*
+ * G18G's iseli16 witnesses cover only a witnessed subset of compare-select
+ * shapes (encode_gpu1 in agx3_isel_core.c); every other compare-select shape
+ * refuses at pack time, and a refusal kills the whole shader. Ask the encoder
+ * itself which shapes pack -- mirroring its gates by hand produced false
+ * refusals that broke shaders that used to compile -- and rewrite a refusing
+ * shape into the plain word form: both comparands and both selected operands
+ * become word registers and the word result is truncated back. Runs after
+ * optimization so these moves survive copy propagation, which deliberately
+ * preserves 16-to-32 widening on AGX3.
+ */
+
+/* Before register allocation NORMAL values are SSA IDs, not physical
+ * half-register indices. Give those operands valid representative indices
+ * when asking the encoder whether their shape is supported. */
+static uint16_t
+g18g_probe_reg_value(agx_index s)
+{
+   return s.type == AGX_INDEX_NORMAL ? 0 : s.value;
+}
+
+/* Build the same encoder description the packer builds, with no waits and
+ * no lifetime hints, and report whether that shape encodes. */
+static bool
+g18g_icmpsel_encodes(const agx_instr *I)
+{
+#define G18G_IS_REG(s) (!(s).memory && ((s).type == AGX_INDEX_REGISTER || \
+                                        (s).type == AGX_INDEX_NORMAL))
+   struct agx3_isel_desc d;
+   memset(&d, 0, sizeof(d));
+
+   agx_index a = I->src[0], b = I->src[1];
+   const agx_index dest = I->dest[0];
+
+   /* Uniform source lowering copies a first uniform comparand to a GPR.
+    * Probe the eventual 32-bit register before deciding to widen the
+    * select, preserving any already encodable immediate arm.
+    */
+   if (a.type == AGX_INDEX_UNIFORM && a.size == AGX_SIZE_32 &&
+       agx_channels(a) == 1 && !a.memory && !a.abs && !a.neg)
+      a = agx_register(0, AGX_SIZE_32);
+
+   const bool narrow_first =
+      G18G_IS_REG(a) && G18G_IS_REG(b) &&
+      a.size == AGX_SIZE_16 && b.size == AGX_SIZE_32;
+   const bool swap_compare =
+      a.type == AGX_INDEX_IMMEDIATE || narrow_first;
+   if (swap_compare) {
+      const agx_index tmp = a;
+      a = b;
+      b = tmp;
+   }
+
+   const bool narrow_second =
+      G18G_IS_REG(a) && G18G_IS_REG(b) &&
+      a.size == AGX_SIZE_32 && b.size == AGX_SIZE_16;
+
+   const bool dest_ok =
+      G18G_IS_REG(dest) && agx_channels(dest) == 1 &&
+      (dest.size == AGX_SIZE_32 || dest.size == AGX_SIZE_16);
+   /* One aligned 32-bit uniform comparand is native beside a 32-bit
+    * register (agx3_isel_core.c); agx_lower_uniform_sources keeps no other
+    * uniform compare shape. */
+   const bool a_uniform = a.type == AGX_INDEX_UNIFORM;
+   const bool b_uniform = b.type == AGX_INDEX_UNIFORM;
+   const bool a_reg32 = G18G_IS_REG(a) && a.size == AGX_SIZE_32 &&
+                        agx_channels(a) == 1;
+   const bool b_reg32 = G18G_IS_REG(b) && b.size == AGX_SIZE_32 &&
+                        agx_channels(b) == 1;
+   const bool cmp_ok =
+      !a.memory && !a.abs && !a.neg &&
+      !b.memory && !b.abs && !b.neg &&
+      ((a_uniform && a.size == AGX_SIZE_32 && b_reg32) ||
+       (b_uniform && b.size == AGX_SIZE_32 && a_reg32) ||
+       (G18G_IS_REG(a) && (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
+        agx_channels(a) == 1 &&
+        ((b.type == AGX_INDEX_IMMEDIATE && b.value <= 255) ||
+         (G18G_IS_REG(b) && (b.size == a.size || narrow_second) &&
+          agx_channels(b) == 1))));
+   if (!dest_ok || !cmp_ok)
+      return false;
+
+   unsigned cond;
+   switch (I->icond) {
+   case AGX_ICOND_UEQ:
+   case AGX_ICOND_SEQ:
+      cond = AGX3_ISEL_ICOND_EQ;
+      break;
+   case AGX_ICOND_ULT: cond = AGX3_ISEL_ICOND_ULT; break;
+   case AGX_ICOND_UGT: cond = AGX3_ISEL_ICOND_UGT; break;
+   case AGX_ICOND_SLT: cond = AGX3_ISEL_ICOND_SLT; break;
+   case AGX_ICOND_SGT: cond = AGX3_ISEL_ICOND_SGT; break;
+   default: return false;
+   }
+   if (swap_compare) {
+      switch (cond) {
+      case AGX3_ISEL_ICOND_ULT: cond = AGX3_ISEL_ICOND_UGT; break;
+      case AGX3_ISEL_ICOND_UGT: cond = AGX3_ISEL_ICOND_ULT; break;
+      case AGX3_ISEL_ICOND_SLT: cond = AGX3_ISEL_ICOND_SGT; break;
+      case AGX3_ISEL_ICOND_SGT: cond = AGX3_ISEL_ICOND_SLT; break;
+      default: break;
+      }
+   }
+
+   const agx_index sel[2] = {I->src[2], I->src[3]};
+   enum agx3_isel_operand kind[2];
+   uint16_t value[2];
+   for (unsigned n = 0; n < 2; ++n) {
+      const agx_index s = sel[n];
+      if (s.type == AGX_INDEX_IMMEDIATE && !s.memory && !s.abs && !s.neg) {
+         kind[n] = AGX3_ISEL_IMMEDIATE;
+         value[n] = s.value;
+      } else if (G18G_IS_REG(s) && !s.abs && !s.neg &&
+                 s.size == dest.size && agx_channels(s) == 1) {
+         kind[n] = AGX3_ISEL_REGISTER;
+         value[n] = g18g_probe_reg_value(s);
+      } else if (s.type == AGX_INDEX_UNIFORM && !s.memory && !s.abs &&
+                 !s.neg && s.size == AGX_SIZE_32 &&
+                 dest.size == AGX_SIZE_32) {
+         kind[n] = AGX3_ISEL_UNIFORM;
+         value[n] = s.value;
+      } else {
+         return false;
+      }
+   }
+
+   d.dest = g18g_probe_reg_value(dest);
+   d.dest_16 = dest.size == AGX_SIZE_16;
+   d.cmp0 = g18g_probe_reg_value(a);
+   d.cmp1 = g18g_probe_reg_value(b);
+   d.cmp1_immediate = b.type == AGX_INDEX_IMMEDIATE;
+   d.cmp0_uniform = a_uniform;
+   d.cmp1_uniform = b_uniform;
+   d.cmp_16 = a.size == AGX_SIZE_16;
+   d.cmp1_16 = narrow_second;
+   d.explicit_hints = true;
+   d.dest_cache = dest.cache;
+   const agx_index hinted[4] = {a, b, I->src[2], I->src[3]};
+   for (unsigned n = 0; n < 4; ++n) {
+      if (hinted[n].type == AGX_INDEX_REGISTER) {
+         d.cache[n] = hinted[n].cache;
+         d.discard[n] = hinted[n].discard;
+      }
+   }
+   d.cond = cond;
+   d.true_kind = kind[0];
+   d.false_kind = kind[1];
+   d.sel_true = value[0];
+   d.sel_false = value[1];
+
+   uint8_t bytes[AGX3_ISEL_MAX_LENGTH];
+   uint8_t len = 0;
+   if (!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len))
+      return false;
+
+   /* RA may place a narrow second comparand in either half. Stock packing
+    * refuses the odd half (encode_gpu1: every witnessed narrow comparand is
+    * a low half), so keep only forms that encode at both parities. */
+   if (narrow_second && b.type == AGX_INDEX_NORMAL) {
+      d.cmp1 = 1;
+      if (!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len))
+         return false;
+   }
+
+   return true;
+#undef G18G_IS_REG
+}
+
+static char
+g18g_opchar(const agx_index s)
+{
+   switch (s.type) {
+   case AGX_INDEX_REGISTER: return 'r';
+   case AGX_INDEX_NORMAL: return 'n';
+   case AGX_INDEX_UNIFORM: return 'u';
+   case AGX_INDEX_IMMEDIATE: return 'i';
+   default: return '?';
+   }
+}
+
+static void
+g18g_log_icmpsel(const agx_context *ctx, const agx_instr *I, bool rewritten)
+{
+   if (!(agx_compiler_debug & AGX_DBG_SHADERS))
+      return;
+   fprintf(stderr,
+           "[g18g-icmpsel] %s stage=%d icond=%d dest=r%u/%u "
+           "c0=%c%u/%u%s%s c1=%c%u/%u%s%s "
+           "t=%c%u/%u%s%s f=%c%u/%u%s%s\n",
+           rewritten ? "rewrite" : "still-refuses", (int)ctx->stage,
+           (int)I->icond, I->dest[0].value,
+           I->dest[0].size == AGX_SIZE_16 ? 16 : 32,
+           g18g_opchar(I->src[0]), I->src[0].value,
+           I->src[0].size == AGX_SIZE_16 ? 16 : 32,
+           I->src[0].abs ? " abs" : "", I->src[0].neg ? " neg" : "",
+           g18g_opchar(I->src[1]), I->src[1].value,
+           I->src[1].size == AGX_SIZE_16 ? 16 : 32,
+           I->src[1].abs ? " abs" : "", I->src[1].neg ? " neg" : "",
+           g18g_opchar(I->src[2]), I->src[2].value,
+           I->src[2].size == AGX_SIZE_16 ? 16 : 32,
+           I->src[2].abs ? " abs" : "", I->src[2].neg ? " neg" : "",
+           g18g_opchar(I->src[3]), I->src[3].value,
+           I->src[3].size == AGX_SIZE_16 ? 16 : 32,
+           I->src[3].abs ? " abs" : "", I->src[3].neg ? " neg" : "");
+}
+
+bool
+agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx)
+{
+   if (!agx_is_g18g(&ctx->key->dev))
+      return false;
+
+#define G18G_IS_REG(s) (!(s).memory && ((s).type == AGX_INDEX_REGISTER || \
+                                        (s).type == AGX_INDEX_NORMAL))
+   bool progress = false;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_ICMPSEL || I->nr_dests != 1 ||
+          I->nr_srcs != 4 ||
+          (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32) ||
+          agx_channels(I->dest[0]) != 1)
+         continue;
+
+      if (g18g_icmpsel_encodes(I))
+         continue;
+
+      g18g_log_icmpsel(ctx, I, true);
+
+      const bool cond_signed =
+         I->icond == AGX_ICOND_SLT || I->icond == AGX_ICOND_SGT ||
+         I->icond == AGX_ICOND_SEQ;
+
+      agx_builder wb = agx_init_builder(ctx, agx_before_instr(I));
+      for (unsigned s = 0; s < 4; ++s) {
+         agx_index src = I->src[s];
+         const bool comparand = s < 2;
+
+         if (src.type == AGX_INDEX_IMMEDIATE) {
+            uint64_t v = src.value;
+            if (comparand && cond_signed) {
+               /* The comparison is a signed one at the immediate's width:
+                  extend the pattern the way the relation reads it. */
+               if (src.size == AGX_SIZE_16 && v >= 0x8000)
+                  v -= 0x10000ull;
+               else if (src.size == AGX_SIZE_32 && v >= 0x80000000ull)
+                  v -= 0x100000000ull;
+            }
+            I->src[s] = agx_mov_imm(&wb, 32, v);
+         } else if (src.type == AGX_INDEX_UNIFORM) {
+            /* A move zero-extends, but a signed comparison reads its
+               comparand signed: sign-extend a 16-bit uniform comparand
+               exactly like the half-register path below. */
+            agx_index w = agx_temp(ctx, AGX_SIZE_32);
+            if (comparand && cond_signed && src.size == AGX_SIZE_16) {
+               agx_index t16 = agx_temp(ctx, AGX_SIZE_16);
+               agx_mov_to(&wb, t16, src);
+               agx_signext_to(&wb, w, t16);
+            } else {
+               agx_mov_to(&wb, w, src);
+            }
+            I->src[s] = w;
+         } else if (G18G_IS_REG(src) && src.size == AGX_SIZE_32) {
+            if (!src.abs && !src.neg)
+               continue;
+            agx_index w = agx_temp(ctx, AGX_SIZE_32);
+            agx_mov_to(&wb, w, src);
+            I->src[s] = w;
+         } else {
+            /* A half register: materialize any modifier at half width,
+               then extend by the relation (a select only cares about the
+               bits, so it always zero-extends). */
+            agx_index half = src;
+            half.abs = half.neg = false;
+            if (src.abs || src.neg) {
+               agx_index t16 = agx_temp(ctx, AGX_SIZE_16);
+               agx_mov_to(&wb, t16, src);
+               half = t16;
+            }
+            agx_index w = agx_temp(ctx, AGX_SIZE_32);
+            if (comparand && cond_signed)
+               agx_signext_to(&wb, w, half);
+            else
+               agx_mov_to(&wb, w, half);
+            I->src[s] = w;
+         }
+      }
+
+      if (I->dest[0].size == AGX_SIZE_16) {
+         agx_index half = I->dest[0];
+         I->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+         wb.cursor = agx_after_instr(I);
+         agx_subdivide_to(&wb, half, I->dest[0], 0);
+      }
+      if (!g18g_icmpsel_encodes(I))
+         g18g_log_icmpsel(ctx, I, false);
+      progress = true;
+   }
+   return progress;
+#undef G18G_IS_REG
+}
+
 void
 agx_lower_agx3_fma_sources(agx_context *ctx)
 {
@@ -5935,17 +6255,36 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                }
             }
          } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                    I->op == AGX_OPCODE_FMUL && half_regs > 1) {
-            /* AGX3B f32mul accepts at most one f16 GPR alongside an f32 GPR. */
-            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index raw = I->src[1];
-            raw.abs = false;
-            raw.neg = false;
-            agx_index widened = agx_temp(ctx, AGX_SIZE_32);
-            agx_fmov_to(&b, widened, raw);
-            widened.abs = I->src[1].abs;
-            widened.neg = I->src[1].neg;
-            I->src[1] = widened;
+                    I->op == AGX_OPCODE_FMUL && !I->saturate &&
+                    half_regs > 0) {
+            /* AGX3B native unsaturated mixed f32mul (agx3_alu_fmul_mixed /
+             * agx3_alu_fmul_abs_mixed) encodes one plain f16 GPR alongside an
+             * f32 GPR that may carry abs only (never f32.neg, f16.abs,
+             * f16.neg, or two f16 GPRs).  Saturated FMUL uses
+             * agx3_falu_mul_mod_runtime, which carries per-operand widths. */
+            const bool need_all_f32 =
+               (half_regs == 1 &&
+                ((I->src[0].size == AGX_SIZE_16 &&
+                  (I->src[0].abs || I->src[0].neg || I->src[1].neg)) ||
+                 (I->src[1].size == AGX_SIZE_16 &&
+                  (I->src[1].abs || I->src[1].neg || I->src[0].neg)))) ||
+               (half_regs > 1 &&
+                (I->src[0].abs || I->src[0].neg || I->src[1].neg));
+            if (need_all_f32 || half_regs > 1) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               for (unsigned s = need_all_f32 ? 0 : 1; s < 2; ++s) {
+                  if (I->src[s].size != AGX_SIZE_16)
+                     continue;
+                  agx_index raw = I->src[s];
+                  raw.abs = false;
+                  raw.neg = false;
+                  agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+                  agx_fmov_to(&b, widened, raw);
+                  widened.abs = I->src[s].abs;
+                  widened.neg = I->src[s].neg;
+                  I->src[s] = widened;
+               }
+            }
          }
       }
 
@@ -8492,7 +8831,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           ((I->dest[0].size == AGX_SIZE_16 &&
             (I->src[0].size == AGX_SIZE_16 ||
              I->src[0].size == AGX_SIZE_32)) ||
-           (I->dest[0].size == AGX_SIZE_32 && I->src[0].size == AGX_SIZE_32 &&
+           (I->dest[0].size == AGX_SIZE_32 &&
+            (I->src[0].size == AGX_SIZE_32 ||
+             (I->src[0].size == AGX_SIZE_16 && !ctx->key->dev.emit_agx3d)) &&
             I->src[0].abs && I->src[0].neg)) &&
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type == AGX_INDEX_IMMEDIATE &&
@@ -8664,6 +9005,50 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             agx_index widened = agx_temp(ctx, AGX_SIZE_32);
             agx_fmov_to(&b, widened, I->src[s]);
             I->src[s] = widened;
+         }
+      }
+
+      /* Unmodified two-half 32-bit FADD on AGX3B has neither a compact
+       * mixed-half form (agx3_alu_fadd_mixed_half takes one f32 and one f16)
+       * nor a modifier-form trigger in agx3_try_float_modifier(); widen one
+       * half GPR so the remaining pair encodes cleanly via
+       * agx3_alu_fadd_mixed_half().  Similarly, a 16-bit GPR paired with an
+       * immediate other than unsaturated -0.0 (agx3_alu_widen_half) has no
+       * AGX3B FADD encoding and must widen the half GPR explicitly. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FADD && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          I->dest[0].size == AGX_SIZE_32) {
+         for (unsigned s = 0; s < 2; ++s) {
+            const unsigned other = s ^ 1;
+            if ((I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER) &&
+                !I->src[s].memory && I->src[s].size == AGX_SIZE_16 &&
+                agx_channels(I->src[s]) == 1 &&
+                I->src[other].type == AGX_INDEX_IMMEDIATE &&
+                (I->saturate || !agx_is_equiv(I->src[other], agx_negzero()))) {
+               agx_index raw = I->src[s];
+               raw.abs = false;
+               raw.neg = false;
+               agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmov_to(&b, widened, raw);
+               widened.abs = I->src[s].abs;
+               widened.neg = I->src[s].neg;
+               I->src[s] = widened;
+            }
+         }
+         if (!I->saturate && !I->src[0].abs && !I->src[0].neg &&
+             !I->src[1].abs && !I->src[1].neg &&
+             (I->src[0].type == AGX_INDEX_NORMAL ||
+              I->src[0].type == AGX_INDEX_REGISTER) &&
+             !I->src[0].memory && I->src[0].size == AGX_SIZE_16 &&
+             agx_channels(I->src[0]) == 1 &&
+             (I->src[1].type == AGX_INDEX_NORMAL ||
+              I->src[1].type == AGX_INDEX_REGISTER) &&
+             !I->src[1].memory && I->src[1].size == AGX_SIZE_16 &&
+             agx_channels(I->src[1]) == 1) {
+            agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmov_to(&b, widened, I->src[1]);
+            I->src[1] = widened;
          }
       }
 
@@ -9371,7 +9756,8 @@ agx_g17p_shift_boundary(agx_builder *b, unsigned shift)
 static agx_index
 agx_g17p_ushr_imm(agx_builder *b, agx_index value, unsigned shift)
 {
-   return agx_ushr(b, value, agx_g17p_shift_boundary(b, shift));
+   assert(shift >= 1 && shift <= 31);
+   return agx_ushr(b, value, agx_immediate(shift));
 }
 
 static agx_index
@@ -9462,8 +9848,8 @@ static agx_instr *
 agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
 {
    /* FT1 on G17P exposes a non-architectural logarithmic intermediate. Find
-    * the top bit with the integer forms already qualified on hardware:
-    * smear the top bit downward, popcount the resulting prefix with SWAR,
+    * the top bit with the grounded integer forms: smear the top bit downward
+    * with immediate SRL + OR, count the resulting prefix with native POPCOUNT,
     * then subtract one. Zero smears/counts to zero and therefore returns -1
     * without a compare or select. */
    assert(value.size == AGX_SIZE_32 && dst.size == AGX_SIZE_32);
@@ -9473,22 +9859,8 @@ agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
    for (unsigned i = 0; i < ARRAY_SIZE(smear_shifts); ++i)
       scan = agx_or(b, scan, agx_g17p_ushr_imm(b, scan, smear_shifts[i]));
 
-   agx_index odd = agx_g17p_and_imm(
-      b, agx_g17p_ushr_imm(b, scan, 1), UINT32_C(0x55555555));
-   scan = agx_iadd(b, scan, agx_neg(odd), 0);
-
-   agx_index pairs_lo = agx_g17p_and_imm(b, scan, UINT32_C(0x33333333));
-   agx_index pairs_hi = agx_g17p_and_imm(
-      b, agx_g17p_ushr_imm(b, scan, 2), UINT32_C(0x33333333));
-   scan = agx_iadd(b, pairs_lo, pairs_hi, 0);
-
-   scan = agx_g17p_and_imm(
-      b, agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 4), 0),
-      UINT32_C(0x0f0f0f0f));
-   scan = agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 8), 0);
-   scan = agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 16), 0);
-
-   agx_index count = agx_g17p_and_imm(b, scan, 0x3f);
+   agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+   agx_popcount_to(b, count, scan);
    return agx_iadd_to(b, dst, count, agx_neg(agx_immediate(1)), 0);
 }
 
@@ -9626,6 +9998,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          return agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                             agx_g17p_coerce_f32_src(b, s1));
 
+   case nir_op_ffma_weak:
    case nir_op_ffma:
       if (instr->def.bit_size == 16)
          return agx_hfma_to(b, dst, agx_coerce_f16_src(b, s0),
@@ -12525,13 +12898,17 @@ static bool agx3_nir_lower_uniform_dma(nir_shader *nir,
                                        struct agx_shader_info *info);
 
 /* G18 has no admitted native quad or integer min/max/bitwise prefix encoding.
- * Use the common activity-aware subgroup algorithms, then let the normal AGX
- * pass lower generated shuffles and ballots. Whole-subgroup native operations
- * stay intact. */
+ * Under DenormFlushToZero(32), G18G also preserves fp32 denormals in native
+ * whole-wave float reductions and scans, so lower fp32 fadd/fmul reduce and
+ * scan through the shuffle/ALU path where agx_nir_lower_g18_ftz flushes every
+ * input, intermediate, and result. Use the common activity-aware subgroup
+ * algorithms, then let the normal AGX pass lower generated shuffles and
+ * ballots. Other whole-subgroup native operations stay intact. */
 static bool
 agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 {
-   (void)data;
+   const bool ftz32 = data && *(const bool *)data;
+
    switch (intr->intrinsic) {
    case nir_intrinsic_quad_broadcast:
    case nir_intrinsic_quad_swap_horizontal:
@@ -12540,13 +12917,25 @@ agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
       return true;
    case nir_intrinsic_reduce: {
       unsigned cluster = nir_intrinsic_cluster_size(intr);
-      return cluster > 0 && cluster < 32;
+      if (cluster > 0 && cluster < 32)
+         return true;
+      if (ftz32 && intr->def.bit_size == 32) {
+         nir_op op = nir_intrinsic_reduction_op(intr);
+         return op == nir_op_fadd || op == nir_op_fmul;
+      }
+      return false;
    }
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
       break;
    default:
       return false;
+   }
+
+   if (ftz32 && intr->def.bit_size == 32) {
+      nir_op op = nir_intrinsic_reduction_op(intr);
+      if (op == nir_op_fadd || op == nir_op_fmul)
+         return true;
    }
 
    switch (nir_intrinsic_reduction_op(intr)) {
@@ -12564,10 +12953,47 @@ agx_g18_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 }
 
 static bool
+agx_g18_val_is_flushed(nir_def *def)
+{
+   if (!nir_def_is_alu(def))
+      return false;
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   if (alu->op == nir_op_fcanonicalize)
+      return true;
+   return alu->op == nir_op_fadd && nir_src_is_const(alu->src[1].src) &&
+          nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) ==
+             0x80000000u;
+}
+
+static bool
+agx_g18_flush_subgroup_fp32_arith(nir_builder *b, nir_intrinsic_instr *intr,
+                                  UNUSED void *data)
+{
+   if ((intr->intrinsic != nir_intrinsic_reduce &&
+        intr->intrinsic != nir_intrinsic_inclusive_scan &&
+        intr->intrinsic != nir_intrinsic_exclusive_scan) ||
+       intr->def.bit_size != 32)
+      return false;
+
+   const nir_op op = nir_intrinsic_reduction_op(intr);
+   if ((op != nir_op_fadd && op != nir_op_fmul) ||
+       agx_g18_val_is_flushed(intr->src[0].ssa))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_src_rewrite(&intr->src[0], nir_fadd_imm(b, intr->src[0].ssa, -0.0));
+   return true;
+}
+
+static bool
 agx_nir_lower_g18_subgroups(nir_shader *nir)
 {
+   const bool ftz32 =
+      nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 32);
    const nir_lower_subgroups_options options = {
       .filter = agx_g18_subgroup_filter,
+      .filter_data = &ftz32,
       .lower_reduce = true,
       .lower_quad = true,
       .lower_to_scalar = true,
@@ -12577,6 +13003,11 @@ agx_nir_lower_g18_subgroups(nir_shader *nir)
       .subgroup_size = 32,
    };
    bool progress = agx_nir_flush_subgroup_minmax(nir);
+   if (ftz32) {
+      progress |= nir_shader_intrinsics_pass(
+         nir, agx_g18_flush_subgroup_fp32_arith, nir_metadata_control_flow,
+         NULL);
+   }
    while (nir_lower_subgroups(nir, &options))
       progress = true;
    return progress;
@@ -13126,10 +13557,142 @@ agx_factor_loop_mac(nir_shader *nir)
    }
 }
 
+static uint64_t
+agx_shift_upper_bound(nir_shader *shader, struct hash_table *ranges,
+                      nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+
+   if (depth && nir_scalar_is_alu(s)) {
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_iand: {
+         uint64_t x = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1);
+         uint64_t y = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 1),
+                                            depth - 1);
+         return MIN2(x, y);
+      }
+      case nir_op_iadd: {
+         uint64_t x = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1);
+         uint64_t y = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 1),
+                                            depth - 1);
+         if (x > UINT32_MAX - y)
+            return UINT32_MAX;
+         return x + y;
+      }
+      case nir_op_ishl: {
+         nir_scalar k = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(k) || nir_scalar_as_uint(k) > 31)
+            return UINT32_MAX;
+         uint64_t x = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1);
+         unsigned sh = nir_scalar_as_uint(k);
+         return x > (UINT32_MAX >> sh) ? UINT32_MAX : (x << sh);
+      }
+      case nir_op_ushr: {
+         nir_scalar k = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(k) || nir_scalar_as_uint(k) > 31)
+            return UINT32_MAX;
+         uint64_t x = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1);
+         return x >> nir_scalar_as_uint(k);
+      }
+      case nir_op_imadshl_agx: {
+         nir_scalar k = nir_scalar_chase_alu_src(s, 3);
+         if (!nir_scalar_is_const(k) || nir_scalar_as_uint(k) > 31)
+            return UINT32_MAX;
+         uint64_t a = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 0),
+                                            depth - 1);
+         uint64_t b = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 1),
+                                            depth - 1);
+         uint64_t c = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 2),
+                                            depth - 1);
+         unsigned sh = nir_scalar_as_uint(k);
+         if ((a && b > UINT32_MAX / a) || c > (UINT32_MAX >> sh))
+            return UINT32_MAX;
+         uint64_t prod = a * b, rhs = c << sh;
+         return prod > UINT32_MAX - rhs ? UINT32_MAX : prod + rhs;
+      }
+      case nir_op_ubitfield_extract: {
+         nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+         if (nir_scalar_is_const(bits)) {
+            unsigned w = nir_scalar_as_uint(bits);
+            if (w == 0)
+               return 0;
+            if (w < 32)
+               return (UINT64_C(1) << w) - 1;
+         }
+         break;
+      }
+      case nir_op_bcsel: {
+         uint64_t x = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 1),
+                                            depth - 1);
+         uint64_t y = agx_shift_upper_bound(shader, ranges,
+                                            nir_scalar_chase_alu_src(s, 2),
+                                            depth - 1);
+         return MAX2(x, y);
+      }
+      default:
+         break;
+      }
+   }
+
+   return nir_unsigned_upper_bound(shader, ranges, s);
+}
+
+static bool
+opt_redundant_shift_mask_alu(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_iand || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32)
+      return false;
+
+   for (unsigned c = 0; c < 2; ++c) {
+      nir_scalar mask_s = nir_scalar_resolved(alu->src[c].src.ssa,
+                                              alu->src[c].swizzle[0]);
+      if (!nir_scalar_is_const(mask_s))
+         continue;
+      const uint32_t mask = (uint32_t)nir_scalar_as_uint(mask_s);
+      if (mask != 15 && mask != 31)
+         continue;
+
+      nir_scalar val_s = nir_scalar_resolved(alu->src[1 - c].src.ssa,
+                                             alu->src[1 - c].swizzle[0]);
+      if (agx_shift_upper_bound(b->shader, data, val_s, 6) <= mask) {
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def_replace(&alu->def, nir_mov_scalar(b, val_s));
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+agx_nir_opt_redundant_shift_masks(nir_shader *shader)
+{
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   bool progress = nir_shader_alu_pass(shader, opt_redundant_shift_mask_alu,
+                                       nir_metadata_control_flow, ranges);
+   _mesa_hash_table_destroy(ranges, NULL);
+   return progress;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
-                 bool g18_scans, bool checked_offsets,
+                 bool g18_scans, bool g18_ftz, bool checked_offsets,
                  uint16_t *preamble_size, uint8_t *ts_count, uint8_t *ss_count,
                  const struct agx_shader_key *dma_key,
                  struct agx_shader_info *dma_info,
@@ -13144,7 +13707,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    const bool agx3b = byte_indices;
    const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
-   const bool runtime_loop_opts = agx3_compute_opts || (m5 && !g18_scans);
+   const bool runtime_loop_opts = (agx3b || m5) && !g18_scans;
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
       .expensive_alu_ok = true,
@@ -13830,6 +14393,12 @@ pre_preamble:
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx3b || m5);
 
+   /* G18G fp32 arithmetic preserves denorms and nothing in the encoding
+    * flushes them, so DenormFlushToZero(32) shaders need the flush in
+    * software. Runs after the last float-changing optimization. */
+   if (g18_ftz)
+      NIR_PASS(_, nir, agx_nir_lower_g18_ftz);
+
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
     * normal late multiply pass cannot recognize fused backend opcodes. Keep
@@ -13928,6 +14497,7 @@ pre_preamble:
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
    if (g18_scans)
       NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
    NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
@@ -14080,7 +14650,7 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
       bit_size = 16;
-   else if (bit_size >= 32)
+   else if (bit_size >= 32 || (bit_size == 16 && bytes > 8))
       bit_size = 32;
 
    return (nir_mem_access_size_align){
@@ -16474,6 +17044,283 @@ agx_nir_fragment_output_temporaries(nir_shader *nir)
    return true;
 }
 
+struct w8_sum_load_entry {
+   nir_intrinsic_instr *load;
+   unsigned seen_mask;
+   nir_def *u2u32_defs[4];
+   unsigned nr_defs;
+};
+
+static bool
+is_packable_w8_sum_load(nir_intrinsic_instr *load, nir_block *block)
+{
+   if ((load->intrinsic != nir_intrinsic_load_agx &&
+        load->intrinsic != nir_intrinsic_load_constant_agx) ||
+       load->instr.block != block || load->def.bit_size != 8 ||
+       (load->def.num_components != 3 && load->def.num_components != 4) ||
+       nir_intrinsic_format(load) != PIPE_FORMAT_R8_UINT ||
+       (nir_intrinsic_base(load) & (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                    AGX_NIR_MEMORY_UNPACK_W8_WORD)) ||
+       (nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+      return false;
+
+   const unsigned nr = load->def.num_components;
+   unsigned seen = 0;
+   nir_foreach_use_including_if(use, &load->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->block != block || parent->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op != nir_op_u2u32 || alu->def.bit_size != 32 ||
+          alu->def.num_components != 1)
+         return false;
+      unsigned comp = alu->src[0].swizzle[0];
+      if (comp >= nr || (seen & BITFIELD_BIT(comp)))
+         return false;
+      seen |= BITFIELD_BIT(comp);
+      if (!list_is_singular(&alu->def.uses))
+         return false;
+      nir_src *add_use = list_first_entry(&alu->def.uses, nir_src, use_link);
+      if (nir_src_is_if(add_use))
+         return false;
+      nir_instr *add_instr = nir_src_use_instr(add_use);
+      if (add_instr->block != block || add_instr->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *add = nir_instr_as_alu(add_instr);
+      if (add->op != nir_op_iadd || add->def.bit_size != 32 ||
+          add->def.num_components != 1)
+         return false;
+   }
+   return seen == BITFIELD_MASK(nr);
+}
+
+static bool
+is_single_use_block_iadd32(nir_def *def, nir_block *block)
+{
+   if (def->bit_size != 32 || def->num_components != 1 ||
+       nir_def_instr(def)->block != block ||
+       nir_def_instr(def)->type != nir_instr_type_alu ||
+       !list_is_singular(&def->uses))
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   return alu->op == nir_op_iadd;
+}
+
+static int
+w8_sum_load_cmp(const void *pa, const void *pb)
+{
+   const nir_intrinsic_instr *a = *(const nir_intrinsic_instr *const *)pa;
+   const nir_intrinsic_instr *b = *(const nir_intrinsic_instr *const *)pb;
+   return (a->instr.index > b->instr.index) - (a->instr.index < b->instr.index);
+}
+
+/* Fold horizontal sums of unsigned bytes loaded from 3- or 4-byte packed
+ * AGX3 I8 memory transactions using bit-exact 16-bit-lane SWAR:
+ *   even = w & 0x00ff00ff             ([b0, b2] in two 16-bit lanes)
+ *   odd  = (w >> 8) & 0x00ff00ff      ([b1, b3] for nr=4; & 0xff for nr=3)
+ * Up to 32 words (max 32 * 510 = 16320 <= 65535 per 16-bit lane) accumulate
+ * in one packed 32-bit sum without carry between halves, then reduce once
+ * with (s & 0xffff) + (s >> 16). Preserves exact mod-2^32 semantics for all
+ * inputs and lets consecutive loads issue before unpacking. */
+bool
+agx_nir_fold_w8_byte_sum(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_index_instrs(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_loop *outer_loop = NULL;
+         for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent) {
+            if (p->type == nir_cf_node_loop)
+               outer_loop = nir_cf_node_as_loop(p);
+         }
+         nir_def *hoisted_mask = NULL;
+
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *root = nir_instr_as_alu(instr);
+            if (root->op != nir_op_iadd || root->def.bit_size != 32 ||
+                root->def.num_components != 1)
+               continue;
+
+            /* Only start from maximal iadd trees within this block. */
+            if (list_is_singular(&root->def.uses)) {
+               nir_src *u = list_first_entry(&root->def.uses, nir_src, use_link);
+               if (!nir_src_is_if(u)) {
+                  nir_instr *ui = nir_src_use_instr(u);
+                  if (ui->block == block && ui->type == nir_instr_type_alu) {
+                     nir_alu_instr *ua = nir_instr_as_alu(ui);
+                     if (ua->op == nir_op_iadd && ua->def.bit_size == 32 &&
+                         ua->def.num_components == 1)
+                        continue;
+                  }
+               }
+            }
+
+            nir_scalar stack[128];
+            nir_scalar root_value = nir_get_scalar(&root->def, 0);
+            unsigned sp = 0;
+            stack[sp++] = nir_scalar_chase_alu_src(root_value, 0);
+            stack[sp++] = nir_scalar_chase_alu_src(root_value, 1);
+
+            nir_scalar extras[128];
+            unsigned nr_extras = 0;
+            struct w8_sum_load_entry entries[32];
+            unsigned nr_entries = 0;
+            bool overflow = false;
+
+            while (sp > 0) {
+               nir_scalar leaf = stack[--sp];
+               nir_def *d = leaf.def;
+               if (is_single_use_block_iadd32(d, block)) {
+                  if (sp + 2 > ARRAY_SIZE(stack)) {
+                     overflow = true;
+                     break;
+                  }
+                  stack[sp++] = nir_scalar_chase_alu_src(leaf, 0);
+                  stack[sp++] = nir_scalar_chase_alu_src(leaf, 1);
+                  continue;
+               }
+               if (nir_def_instr(d)->block == block &&
+                   nir_def_instr(d)->type == nir_instr_type_alu) {
+                  nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(d));
+                  if (a->op == nir_op_u2u32 && a->def.bit_size == 32 &&
+                      a->def.num_components == 1 &&
+                      nir_def_instr(a->src[0].src.ssa)->type ==
+                         nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *ld =
+                        nir_instr_as_intrinsic(nir_def_instr(a->src[0].src.ssa));
+                     if (is_packable_w8_sum_load(ld, block)) {
+                        unsigned idx = 0;
+                        for (; idx < nr_entries; ++idx) {
+                           if (entries[idx].load == ld)
+                              break;
+                        }
+                        if (idx == nr_entries) {
+                           if (nr_entries >= ARRAY_SIZE(entries)) {
+                              overflow = true;
+                              break;
+                           }
+                           entries[nr_entries++] = (struct w8_sum_load_entry){
+                              .load = ld,
+                           };
+                        }
+                        unsigned comp = a->src[0].swizzle[0];
+                        entries[idx].seen_mask |= BITFIELD_BIT(comp);
+                        if (entries[idx].nr_defs < 4)
+                           entries[idx].u2u32_defs[entries[idx].nr_defs++] = d;
+                        continue;
+                     }
+                  }
+               }
+               if (nr_extras >= ARRAY_SIZE(extras)) {
+                  overflow = true;
+                  break;
+               }
+               extras[nr_extras++] = leaf;
+            }
+            if (overflow || nr_entries == 0)
+               continue;
+
+            nir_intrinsic_instr *complete[32];
+            unsigned nr_complete = 0;
+            bool has_vec4 = false;
+            for (unsigned i = 0; i < nr_entries; ++i) {
+               unsigned nr = entries[i].load->def.num_components;
+               if (entries[i].seen_mask == BITFIELD_MASK(nr)) {
+                  complete[nr_complete++] = entries[i].load;
+                  if (nr == 4)
+                     has_vec4 = true;
+               } else {
+                  for (unsigned j = 0; j < entries[i].nr_defs; ++j) {
+                     if (nr_extras >= ARRAY_SIZE(extras)) {
+                        overflow = true;
+                        break;
+                     }
+                     extras[nr_extras++] =
+                        nir_get_scalar(entries[i].u2u32_defs[j], 0);
+                  }
+               }
+            }
+            if (overflow || (!has_vec4 && nr_complete < 2))
+               continue;
+
+            qsort(complete, nr_complete, sizeof(complete[0]), w8_sum_load_cmp);
+
+            if (!hoisted_mask) {
+               nir_builder bm = outer_loop
+                  ? nir_builder_at(nir_before_cf_node(&outer_loop->cf_node))
+                  : nir_builder_at(nir_before_instr(&root->instr));
+               hoisted_mask = nir_imm_int(&bm, 0x00ff00ff);
+            }
+
+            nir_builder b = nir_builder_at(nir_before_instr(&root->instr));
+            nir_def *packed_sum = NULL;
+            for (unsigned i = 0; i < nr_complete; ++i) {
+               nir_intrinsic_instr *orig = complete[i];
+               const unsigned nr = orig->def.num_components;
+               nir_builder bl = nir_builder_at(nir_before_instr(&orig->instr));
+               nir_intrinsic_instr *pl =
+                  nir_intrinsic_instr_create(nir, orig->intrinsic);
+               pl->num_components = 1;
+               pl->src[0] = nir_src_for_ssa(orig->src[0].ssa);
+               pl->src[1] = nir_src_for_ssa(orig->src[1].ssa);
+               nir_intrinsic_set_base(
+                  pl, nir_intrinsic_base(orig) |
+                         (nr << AGX_NIR_MEMORY_PACKED_COUNT_SHIFT));
+               nir_intrinsic_set_format(pl, nir_intrinsic_format(orig));
+               nir_intrinsic_set_sign_extend(pl, nir_intrinsic_sign_extend(orig));
+               nir_intrinsic_set_access(pl, nir_intrinsic_access(orig));
+               nir_def_init(&pl->instr, &pl->def, 1, 32);
+               nir_builder_instr_insert(&bl, &pl->instr);
+
+               nir_def *w = &pl->def;
+               nir_def *even = nir_iand(&b, w, hoisted_mask);
+               nir_def *shifted = nir_ushr_imm(&b, w, 8);
+               nir_def *odd = (nr == 4)
+                  ? nir_iand(&b, shifted, hoisted_mask)
+                  : nir_iand_imm(&b, shifted, 0xff);
+               nir_def *pair = nir_iadd(&b, even, odd);
+               packed_sum = packed_sum ? nir_iadd(&b, packed_sum, pair) : pair;
+            }
+
+            nir_def *lo = nir_iand_imm(&b, packed_sum, 0xffff);
+            nir_def *hi = nir_ushr_imm(&b, packed_sum, 16);
+
+            nir_def *total = NULL;
+            for (unsigned i = 0; i < nr_extras; ++i) {
+               nir_def *addend = nir_channel(&b, extras[i].def, extras[i].comp);
+               total = total ? nir_iadd(&b, total, addend) : addend;
+            }
+            total = total ? nir_iadd(&b, total, lo) : lo;
+            total = nir_iadd(&b, total, hi);
+
+            nir_def_replace(&root->def, total);
+            impl_progress = true;
+            progress = true;
+         }
+      }
+
+      if (impl_progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+      else
+         nir_no_progress(impl);
+   }
+
+   return progress;
+}
+
 /* Fold 8-to-32 unsigned conversion into the selected result type. The
  * 3- or 4-byte transaction is still determined by the format and lane count.
  * agx_emit_load() then extracts the lanes from the byte-packed word that a
@@ -16666,6 +17513,44 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_opt_pack_bool_or_branch);
       AGX_PASS(ctx, agx_opt_compact_constants);
 
+      /* On AGX3B, f32 FADD/FMUL/FFMA has no native mixed f16+f32 form (later
+       * widened via fadd #-0.0), whereas aligned f32 uniforms fold directly
+       * into FADD/FMUL/FFMA. Widen f16 constant sources to exact f32 before
+       * constant promotion so values like -32.0h promote as f32 uniforms. */
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+         agx_instr **defs = calloc(ctx->alloc, sizeof(agx_instr *));
+         if (defs) {
+            agx_foreach_instr_global(ctx, I) {
+               agx_foreach_ssa_dest(I, d)
+                  defs[I->dest[d].value] = I;
+            }
+            agx_foreach_instr_global(ctx, I) {
+               if ((I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
+                    I->op != AGX_OPCODE_FFMA) ||
+                   I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+                   agx_channels(I->dest[0]) != 1)
+                  continue;
+               agx_foreach_src(I, s) {
+                  if (I->src[s].type != AGX_INDEX_NORMAL ||
+                      I->src[s].size != AGX_SIZE_16)
+                     continue;
+                  agx_instr *def = defs[I->src[s].value];
+                  if (!def || def->op != AGX_OPCODE_MOV_IMM ||
+                      def->dest[0].size != AGX_SIZE_16)
+                     continue;
+                  float fval = _mesa_half_to_float((uint16_t)def->imm);
+                  if (I->src[s].abs)
+                     fval = fabsf(fval);
+                  if (I->src[s].neg)
+                     fval = -fval;
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  I->src[s] = agx_mov_imm(&b, 32, fui(fval));
+               }
+            }
+            free(defs);
+         }
+      }
+
       /* After inlining constants, promote what's left */
       if (key->promote_constants && !key->secondary &&
           !(agx_compiler_debug & AGX_DBG_NOPROMOTE)) {
@@ -16676,6 +17561,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_lower_agx3_half_converts(ctx);
    agx_lower_agx3_fma_sources(ctx);
    agx_lower_agx3_mixed_width_unary(ctx);
+   AGX_PASS(ctx, agx_lower_agx3_g18g_half_icmpsel);
    agx_lower_agx3_shifted_iadd_dest(ctx);
    agx_lower_m5_alu_operands(ctx);
 
@@ -16749,6 +17635,11 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return false;
       }
       agx_validate(ctx, "agx3_lower_cprog_inputs");
+      /* Constant-program input lowering replaces uniform operands with GPRs
+       * after the main legalization passes, which can turn a 16-bit uniform
+       * operand into a 16-bit GPR on an AGX3 32-bit FADD/FMUL/FFMA. */
+      agx_materialize_agx3_alu_constants(ctx);
+      agx_lower_agx3_fma_sources(ctx);
       if (!(agx_compiler_debug & AGX_DBG_NOOPT))
          AGX_PASS(ctx, agx_opt_cse);
    }
@@ -16848,13 +17739,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* The bottom-up register-pressure scheduler moves each load next to its
     * use, which serializes the memory round trips of small compute kernels
     * (the LLM decode chain: +1.7% tokens/s with it off, bit-identical
-    * results). Chips with AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED skip it on
-    * compute shaders; other generations keep it until they are measured. */
+    * results). AGX2 skips it on compute shaders. */
    bool skip_sched = (agx_compiler_debug & AGX_DBG_NOSCHED) ||
                      (nir->info.stage == MESA_SHADER_COMPUTE &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-                      agx_chip_has_cap(ctx->key->dev.chip,
-                                       AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED));
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2);
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
@@ -16863,8 +17751,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        nir->info.stage == MESA_SHADER_COMPUTE &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS)) {
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       AGX_PASS(ctx, agx_hoist_loads);
    }
 
@@ -18457,7 +19344,9 @@ agx_assert_post_lower_invariants(const nir_shader *nir, bool g17p, bool m5,
             } else if (instr->type == nir_instr_type_intrinsic) {
                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                if (g18g) {
-                  assert(!agx_g18_subgroup_filter(intr, NULL) &&
+                  const bool ftz32 = nir_is_denorm_flush_to_zero(
+                     nir->info.float_controls_execution_mode, 32);
+                  assert(!agx_g18_subgroup_filter(intr, &ftz32) &&
                          "post_lower requires G18G subgroups already lowered");
                }
                assert(!agx_nir_subgroup_intrinsic_needs_lowering(
@@ -18482,6 +19371,16 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
 
    if (post_lower && agx_nir_has_temp_vars(nir))
       post_lower = false;
+
+   /* After the driver's agx_nir_lower_fma_rte(): lower any surviving 32-bit
+    * ffma_weak now, and drop keep_weak_ffma while preprocessing so algebraic
+    * optimization lowers ffma_weak created by later lowering passes too. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
+
+   const nir_shader_compiler_options *original_options = nir->options;
+   nir_shader_compiler_options preprocess_options = *original_options;
+   preprocess_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &preprocess_options;
 
    if (shader_quad_control)
       agx_preserve_quad_control(nir);
@@ -18690,6 +19589,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        */
       nir->info.shared_element_index_agx = false;
    }
+
+   nir->options = original_options;
 }
 
 void
@@ -18710,7 +19611,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT),
+      agx_chip_is_agx3_single_die(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -18720,7 +19621,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT),
+      agx_chip_is_agx3_single_die(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -18746,8 +19647,7 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool g18g = !g17p && chip == AGX_CHIP_G18G;
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select =
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT);
+   const bool signed_zero_select = agx_chip_is_agx3_single_die(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -20908,7 +21808,6 @@ agx_should_place_preamble_bases_low(const nir_shader *nir,
 {
    return form_preamble && nir->info.stage == MESA_SHADER_COMPUTE &&
           key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-          agx_chip_has_cap(key->dev.chip, AGX_CAP_PREAMBLE_BASES_LOW) &&
           push_count > key->reserved_preamble;
 }
 
@@ -20934,6 +21833,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
     * intrinsic. Keep the AGX2 compilation path unchanged. */
    if (key->dev.shader_quad_control)
       agx_preserve_quad_control(nir);
+
+   /* Lowering after preprocessing (interpolation, linked libagx) can still
+    * produce ffma_weak. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
 
    agx_compiler_debug = agx_get_compiler_debug();
    char *refusal = agx_refusal_buffer(false);
@@ -20995,7 +21898,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
 
    const nir_shader_compiler_options *original_options = nir->options;
-   nir_shader_compiler_options agx3_options;
+   nir_shader_compiler_options agx3_options = *original_options;
+   agx3_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &agx3_options;
 
    if (!pre_preamble_optimized) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
@@ -21079,11 +21984,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 
-      /* Bit-size and scalar lowering can still emit fdiv here; the
-       * a * frcp(d) rewrite must land before denorm-preserve so the
-       * emitted multiply gets the preserve expansion -- the ordering
-       * .lower_fdiv had inside nir_opt_algebraic.
+      /* Bit-size and scalar lowering can still emit fdiv and ffma_weak here;
+       * lower both before denorm-preserve so emitted multiplies and FMAs get
+       * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
 
@@ -21123,7 +22028,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
     * Keep the override local to this compile so the other encodings retain
     * their paths and frontends continue sharing agx_nir_options. */
    if (is_agx3) {
-      agx3_options = *original_options;
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
          /* Neither encoding has a bf16 conversion. f2bf rounds to nearest
@@ -21141,7 +22045,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          agx3_options.lower_int64_options |= nir_lower_iadd64;
       if (source_imul64)
          agx3_options.lower_int64_options &= ~nir_lower_imul64;
-      nir->options = &agx3_options;
 
       /* Lower the 64-bit multiply BEFORE agx_optimize_nir, not only after. */
       if (source_imul64)
@@ -21150,17 +22053,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       /* G18G's generated geometry shaders also add full-width addresses.
        * Apple G17G-family ulong addition uses low/add, carry and high/add;
        * keep that lowering local instead of reaching an ungrounded IADD64. */
-      agx3_options = *original_options;
       agx3_options.lower_int64_options |= nir_lower_iadd64;
-      nir->options = &agx3_options;
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       /* AGX2 has no bf16 conversion instructions. Round f2bf to nearest even;
        * the shared lowering handles exact bf2f widening. */
-      agx3_options = *original_options;
       if (!pre_preamble_optimized)
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       agx3_options.lower_bfloat16_conversions = true;
-      nir->options = &agx3_options;
    }
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
@@ -21219,12 +22118,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       MAX2(key->fs.nr_samples, 1) == 1 && !key->fs.inside_sample_loop;
 
+   const bool g18_ftz =
+      agx_is_g18g(&key->dev) &&
+      nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 32);
+
    if (!post_opt_skip) {
       agx_optimize_nir(
          nir, key->dev.soft_fault, uniform_atomics,
          key->dev.encoding == AGX_ISA_ENCODING_AGX3B, discard_word,
          key->dev.encoding == AGX_ISA_ENCODING_AGX3C,
-         key->dev.emit_agx3d, key->checked_offsets,
+         key->dev.emit_agx3d, g18_ftz, key->checked_offsets,
          form_preamble ? &info->push_count : NULL,
          (form_preamble && key->promote_textures) ? &info->texture_state_count
                                                  : NULL,
@@ -21377,15 +22280,33 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3 && nir->info.shared_size > 0) {
          bool shared_fold = false;
          NIR_PASS(shared_fold, nir, agx_nir_opt_shared_byte_offsets);
-         if (shared_fold) {
+         bool shared_reassoc = false;
+         NIR_PASS(shared_reassoc, nir, agx_nir_opt_shared_index_reassoc);
+         if (shared_fold || shared_reassoc) {
             post_opt_progress = true;
             NIR_PASS(_, nir, nir_opt_cse);
+            if (shared_reassoc) {
+               if (agx_nir_opt_shared_index_reassoc(nir))
+                  NIR_PASS(_, nir, nir_opt_cse);
+            }
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
-      if (is_agx3)
+      if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
+         /* Gate loop sinking to AGX3B compute shaders: on AGX3C
+          * already-spilling matmul loops it can increase spill/fill traffic
+          * without improving occupancy. */
+         if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) {
+            bool sunk = false;
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
+            if (sunk) {
+               post_opt_progress = true;
+               NIR_PASS(_, nir, nir_opt_dce);
+            }
+         }
+      }
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm, regs, cap_rt_compute);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
@@ -21402,6 +22323,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
    if (is_agx3) {
+      NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
       if (nir->info.shared_size > 0)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
       bool cse_progress = false;
@@ -21500,8 +22422,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
           * while loop structure is still visible, so stencil taps such as
           * (row + C) + col share one narrowed base that LICM can hoist. The
           * displacement rides in the lload/lstore index immediate. */
-         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-             agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
             bool folded = false;
             NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
             if (folded) {
@@ -21522,6 +22443,17 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          }
       }
 
+      if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !key->dev.emit_agx3d) {
+         bool swar = false;
+         NIR_PASS(swar, nir, agx_nir_fold_w8_byte_sum);
+         if (swar) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+
       /* Every AGX3B part returns a 3- or 4-lane W8 load as one byte-packed
        * word (the W8 path of agx_emit_load()), which the fold extracts with
        * integer shifts. AGX2 returns one byte per 16-bit lane, so there is no
@@ -21533,8 +22465,12 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   nir_metadata_control_flow, NULL);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !key->dev.emit_agx3d &&
+   const bool agx3_native_compute =
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+      !key->dev.emit_agx3d;
+
+   if (agx3_native_compute &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
@@ -21547,11 +22483,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          nir_divergence_analysis(nir);
       }
    }
-
-   const bool agx3_native_compute =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !key->dev.emit_agx3d;
 
    if (agx3_native_compute &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
@@ -21583,10 +22514,14 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, agx_nir_narrow_subgroup0_barriers);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-       agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       NIR_PASS(_, nir, agx_fold_shared_offsets);
       NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (uses_scs && agx_nir_dce_unused_scs_loads(nir)) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
    }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
@@ -21974,8 +22909,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       *post_opt_nir_out = NULL;
    const unsigned factor = 8;
    const bool agx3_native =
-      ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        mesa_shader_stage_is_compute(nir->info.stage)) ||
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !key->dev.emit_agx3d;
    if (!agx3_native || !agx_nir_has_loop(nir)) {
@@ -22236,7 +23170,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT), true, false,
+      agx_chip_is_agx3_single_die(chip), true, false,
       false, false);
 }
 
@@ -22245,7 +23179,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT), true, false,
+      agx_chip_is_agx3_single_die(chip), true, false,
       true, false);
 }
 

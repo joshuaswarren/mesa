@@ -165,6 +165,132 @@ lower_f2e5m2_scalar(nir_builder *b, nir_def *x, bool sat)
    return nir_u2u8(b, nir_ior(b, sign, mag));
 }
 
+static nir_def *
+lower_e4m3fn2f16_scalar(nir_builder *b, nir_def *x)
+{
+   nir_def *u = nir_u2u16(b, x);
+   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 8);
+   nir_def *mag = nir_iand_imm(b, u, 0x7f);
+
+   /* Normals (e in 1..15, mag in 0x08..0x7e): bias 7 -> 15 (+8 -> +0x2000). */
+   nir_def *normal = nir_iadd_imm(b, nir_ishl_imm(b, mag, 7), 0x2000);
+
+   /* Zero and subnormals (e == 0, m in 0..7): normal = 2^-7 + m * 2^-10,
+    * so fma(normal, 2.0, -2^-6) = m * 2^-9 exactly (normal f16 or +0.0,
+    * immune to FTZ). */
+   unsigned save = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *subnorm = nir_ffma(b, normal,
+                               nir_imm_float16(b, 2.0f),
+                               nir_imm_float16(b, -1.0f / 64.0f));
+   b->fp_math_ctrl = save;
+
+   nir_def *is_sub = nir_ult(b, mag, nir_imm_intN_t(b, 0x08, 16));
+   nir_def *is_nan = nir_ieq_imm(b, mag, 0x7f);
+
+   nir_def *res = nir_bcsel(b, is_nan, nir_imm_intN_t(b, 0x7e00, 16),
+                            nir_bcsel(b, is_sub, subnorm, normal));
+   return nir_ior(b, res, sign);
+}
+
+static nir_def *
+lower_e5m22f16_scalar(nir_builder *b, nir_def *x)
+{
+   /* E5M2 shares FP16's 5-bit exponent (bias 15), so shifting left by 8 is
+    * exact for every normal, subnormal, signed zero, infinity, and NaN. */
+   return nir_ishl_imm(b, nir_u2u16(b, x), 8);
+}
+
+/* Follow mov/vecN chains (such as those left by nir_lower_alu_to_scalar
+ * before copy propagation) to check whether (def, comp) comes directly from
+ * an e4m3fn2f or e5m22f conversion. */
+static bool
+resolve_fp8_scalar_src(nir_def *def, unsigned comp, nir_op *fp8_op,
+                       nir_def **fp8_def, unsigned *fp8_comp)
+{
+   for (unsigned depth = 0; depth < 4; ++depth) {
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_e4m3fn2f || alu->op == nir_op_e5m22f) {
+         *fp8_op = alu->op;
+         *fp8_def = alu->src[0].src.ssa;
+         *fp8_comp = alu->src[0].swizzle[comp];
+         return true;
+      }
+
+      if (alu->op == nir_op_mov) {
+         def = alu->src[0].src.ssa;
+         comp = alu->src[0].swizzle[comp];
+         continue;
+      }
+
+      if (nir_op_is_vec(alu->op)) {
+         def = alu->src[comp].src.ssa;
+         comp = alu->src[comp].swizzle[0];
+         continue;
+      }
+
+      return false;
+   }
+
+   return false;
+}
+
+static bool
+is_fp8_to_f16_op(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_f2f16 && alu->op != nir_op_f2f16_rtne &&
+       alu->op != nir_op_f2f16_rtz)
+      return false;
+
+   if (alu->src[0].src.ssa->bit_size != 32)
+      return false;
+
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      nir_op fp8_op;
+      nir_def *fp8_def;
+      unsigned fp8_comp;
+      if (!resolve_fp8_scalar_src(alu->src[0].src.ssa, alu->src[0].swizzle[c],
+                                  &fp8_op, &fp8_def, &fp8_comp))
+         return false;
+   }
+
+   return true;
+}
+
+static nir_def *
+lower_fp8_to_f16_op(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned n = alu->def.num_components;
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned c = 0; c < n; ++c) {
+      nir_op fp8_op;
+      nir_def *fp8_def;
+      unsigned fp8_comp;
+      bool ok = resolve_fp8_scalar_src(alu->src[0].src.ssa,
+                                       alu->src[0].swizzle[c], &fp8_op,
+                                       &fp8_def, &fp8_comp);
+      assert(ok);
+      (void)ok;
+      nir_def *sc = nir_channel(b, fp8_def, fp8_comp);
+      if (fp8_op == nir_op_e4m3fn2f)
+         comps[c] = lower_e4m3fn2f16_scalar(b, sc);
+      else
+         comps[c] = lower_e5m22f16_scalar(b, sc);
+   }
+
+   return nir_vec(b, comps, n);
+}
+
 static bool
 is_float8_op(const nir_instr *instr, const void *data)
 {
@@ -228,6 +354,12 @@ lower_float8_op(nir_builder *b, nir_instr *instr, void *data)
 bool
 agx_nir_lower_float8(nir_shader *shader)
 {
-   return nir_shader_lower_instructions(shader, is_float8_op, lower_float8_op,
-                                        NULL);
+   bool progress = nir_shader_lower_instructions(shader, is_fp8_to_f16_op,
+                                                 lower_fp8_to_f16_op, NULL);
+   if (progress)
+      nir_opt_dce(shader);
+
+   progress |= nir_shader_lower_instructions(shader, is_float8_op,
+                                             lower_float8_op, NULL);
+   return progress;
 }
