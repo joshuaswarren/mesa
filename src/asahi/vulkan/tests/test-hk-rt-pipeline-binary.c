@@ -452,6 +452,8 @@ main(void)
             hk_ray_tracing_pipeline_from_handle(pipeline);
          if (p->shader)
             p->shader->vk.ops = &fixture_shader_ops;
+         for (uint32_t k = 0; k < p->kernel_count; ++k)
+            p->kernels[k].shader->vk.ops = &fixture_shader_ops;
          VkPipelineBinaryKeyKHR key = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
          VkPipelineCreateInfoKHR wrapper = {
@@ -500,7 +502,11 @@ main(void)
             hk_ray_tracing_pipeline_from_handle(roundtrip);
          CHECK(r->stage_count == p->stage_count &&
                r->group_count == p->group_count);
-         CHECK(!!r->shader == !library && r->base.stages == p->base.stages);
+         CHECK(r->shader == NULL && r->kernel_count == (!library && st == 0 ? 1 : 0) &&
+               r->base.stages == p->base.stages);
+         if (r->kernel_count)
+            CHECK(r->kernels[0].raygen_handle_index ==
+                  p->kernels[0].raygen_handle_index);
          CHECK(!memcmp(r->groups, p->groups,
                        p->group_count * sizeof(p->groups[0])));
          CHECK(r->stages[0]->nir->info.stage ==
@@ -535,7 +541,96 @@ main(void)
          vk_common_DestroyPipelineBinaryKHR(device, binaries[library], &alloc);
       }
    }
-   CHECK(serialized == 6 && restored == 6);
+   CHECK(serialized == 1 && restored == 1);
+
+   /* Multi-raygen pipeline on G17P: serialize and restore two specialized
+    * raygen kernels along with their distinct group handle indices. */
+   {
+      VkShaderModule rgen_mod;
+      VkShaderModuleCreateInfo rgen_mi = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(raygen),
+         .pCode = raygen,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &rgen_mi, NULL, &rgen_mod) ==
+            VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo multi_stages[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .module = rgen_mod,
+            .pName = "main",
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .module = rgen_mod,
+            .pName = "main",
+         },
+      };
+      VkRayTracingShaderGroupCreateInfoKHR multi_groups[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = 0,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = 1,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+         },
+      };
+      VkRayTracingPipelineCreateInfoKHR mci = info(0);
+      mci.stageCount = 2;
+      mci.pStages = multi_stages;
+      mci.groupCount = 2;
+      mci.pGroups = multi_groups;
+
+      VkPipeline mp;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mp) == VK_SUCCESS);
+      struct hk_ray_tracing_pipeline *p =
+         hk_ray_tracing_pipeline_from_handle(mp);
+      CHECK(p->shader == NULL && p->kernel_count == 2);
+      CHECK(p->kernels[0].raygen_handle_index == p->groups[0].handle.index);
+      CHECK(p->kernels[1].raygen_handle_index == p->groups[1].handle.index);
+      CHECK(p->kernels[0].raygen_handle_index !=
+            p->kernels[1].raygen_handle_index);
+
+      unsigned prev_ser = serialized, prev_res = restored;
+      VkPipelineBinaryKHR bin = capture(mp);
+      CHECK(serialized == prev_ser + 2);
+
+      VkPipelineBinaryInfoKHR binfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+         .binaryCount = 1,
+         .pPipelineBinaries = &bin,
+      };
+      mci.pNext = &binfo;
+      mci.pStages = NULL;
+      unsigned prev_b = backends, prev_t = translations;
+      VkPipeline mr;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
+      CHECK(backends == prev_b && translations == prev_t);
+      CHECK(restored == prev_res + 2);
+      struct hk_ray_tracing_pipeline *r =
+         hk_ray_tracing_pipeline_from_handle(mr);
+      CHECK(r->shader == NULL && r->kernel_count == 2);
+      CHECK(r->kernels[0].raygen_handle_index ==
+            p->kernels[0].raygen_handle_index);
+      CHECK(r->kernels[1].raygen_handle_index ==
+            p->kernels[1].raygen_handle_index);
+
+      destroy(mr);
+      destroy(mp);
+      vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
+      vk_common_DestroyShaderModule(device, rgen_mod, NULL);
+   }
 
    /* The internal cache is the device's memory cache, weak as hk creates it:
     * a pipeline built without a pipeline cache is available as a binary while
