@@ -548,7 +548,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
       if (split_ok) {
          uint64_t bound = 0;
          for (unsigned t = 0; t < count; ++t)
-            bound += term_upper_bound(shader, ranges, out->terms[t], 2);
+            bound += term_upper_bound(shader, ranges, out->terms[t], 5);
          bounded = bound <= UINT16_MAX - elements;
       }
    }

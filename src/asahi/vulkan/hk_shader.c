@@ -1263,6 +1263,106 @@ struct m5_bounded_offset {
    bool valid;
 };
 
+/* Low bits of a 32-bit offset proven from SSA: the value is congruent to
+ * `value` modulo 2^bits. bits == 32 means the value is known exactly. Fail
+ * closed (bits == 0) on phis, calls and unknown values. */
+struct m5_low_bits {
+   unsigned bits;
+   uint32_t value;
+};
+
+static uint32_t
+m5_low_mask(unsigned bits)
+{
+   return bits >= 32 ? UINT32_MAX : (1u << bits) - 1;
+}
+
+static struct m5_low_bits
+m5_offset_low_bits(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s))
+      return (struct m5_low_bits){32, nir_scalar_as_uint(s)};
+   if (!depth || s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return (struct m5_low_bits){0};
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+      return m5_offset_low_bits(nir_scalar_chase_alu_src(s, 0), depth - 1);
+   case nir_op_bcsel: {
+      /* Either arm: the low bits both arms agree on. */
+      struct m5_low_bits x =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      struct m5_low_bits y =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 2), depth - 1);
+      unsigned bits = MIN2(x.bits, y.bits);
+      const uint32_t diff = (x.value ^ y.value) & m5_low_mask(bits);
+      if (diff)
+         bits = ffs(diff) - 1;
+      return (struct m5_low_bits){bits, x.value & m5_low_mask(bits)};
+   }
+   case nir_op_iadd: case nir_op_isub: case nir_op_ior: case nir_op_ixor:
+   case nir_op_iand: {
+      struct m5_low_bits x =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      struct m5_low_bits y =
+         m5_offset_low_bits(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      unsigned bits = MIN2(x.bits, y.bits);
+      uint32_t v = op == nir_op_iadd ? x.value + y.value :
+                   op == nir_op_isub ? x.value - y.value :
+                   op == nir_op_ior ? x.value | y.value :
+                   op == nir_op_ixor ? x.value ^ y.value : x.value & y.value;
+      /* A constant mask also clears the bits below its lowest set bit. */
+      if (op == nir_op_iand) {
+         if (x.bits == 32)
+            bits = MAX2(bits, x.value ? ffs(x.value) - 1 : 32);
+         if (y.bits == 32)
+            bits = MAX2(bits, y.value ? ffs(y.value) - 1 : 32);
+      }
+      return (struct m5_low_bits){bits, v & m5_low_mask(bits)};
+   }
+   case nir_op_ishl: {
+      nir_scalar xs = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ys = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(ys))
+         return (struct m5_low_bits){0};
+      const unsigned shift = nir_scalar_as_uint(ys) & 31;
+      struct m5_low_bits x = m5_offset_low_bits(xs, depth - 1);
+      const unsigned bits = MIN2(x.bits + shift, 32);
+      return (struct m5_low_bits){bits, (x.value << shift) & m5_low_mask(bits)};
+   }
+   case nir_op_imul: case nir_op_amul: {
+      nir_scalar xs = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ys = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(xs) && !nir_scalar_is_const(ys))
+         return (struct m5_low_bits){0};
+      const uint32_t k = nir_scalar_as_uint(nir_scalar_is_const(xs) ? xs : ys);
+      if (!k)
+         return (struct m5_low_bits){32, 0};
+      struct m5_low_bits x = m5_offset_low_bits(
+         nir_scalar_is_const(xs) ? ys : xs, depth - 1);
+      /* amul may be computed from the low 24 bits of its operands, which
+       * still fixes the low 24 bits of the product. */
+      const unsigned bits = MIN2(x.bits + ffs(k) - 1,
+                                 op == nir_op_amul ? 24 : 32);
+      return (struct m5_low_bits){bits, (x.value * k) & m5_low_mask(bits)};
+   }
+   default:
+      return (struct m5_low_bits){0};
+   }
+}
+
+/* Whether term + k cannot wrap 32-bit unsigned arithmetic: the largest
+ * value congruent to the proven low bits plus k still fits. */
+static bool
+m5_offset_add_no_wrap(nir_scalar term, uint32_t k, unsigned depth)
+{
+   const struct m5_low_bits low = m5_offset_low_bits(term, depth);
+   if (low.bits >= 32)
+      return (uint64_t)low.value + k <= UINT32_MAX;
+   return (uint64_t)low.value + k < (1ull << low.bits);
+}
+
 static bool
 lower_aligned_uadd_sat_instr(nir_builder *b, nir_alu_instr *alu,
                              UNUSED void *data)
@@ -1285,8 +1385,10 @@ lower_aligned_uadd_sat_instr(nir_builder *b, nir_alu_instr *alu,
       return true;
    }
 
-   uint32_t mask = UINT32_MAX >> (32 - util_last_bit(k));
-   if (!m5_offset_aligned(term, mask, 12))
+   /* uadd_sat(X, k) is X + k unless X + k wraps. Proving that from X's low
+    * bits covers aligned X and also a record base such as 64 * i + 40, whose
+    * fields at +4 ... +20 cannot wrap even though X is only 8-aligned. */
+   if (!m5_offset_add_no_wrap(term, k, 12))
       return false;
 
    nir_def *sum = nir_iadd(b, nir_mov_scalar(b, term), nir_imm_int(b, k));
@@ -1820,14 +1922,34 @@ hk_nir_merge_buffer_words(nir_shader *nir)
    return any;
 }
 
+static bool
+is_shiftable_amul(nir_scalar s)
+{
+   if (!is_op(s, nir_op_amul))
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(s, i);
+      if (nir_scalar_is_const(c)) {
+         uint64_t val = nir_scalar_as_uint(c);
+         if (util_is_power_of_two_nonzero(val) && val <= 16)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static nir_def *
 bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
              unsigned load_size)
 {
-   /* If we can, clamp the source of an amul instead of the result, to remain
-    * compatible with the hardware address mode.
+   /* If we can, clamp the source of a power-of-two amul instead of the result,
+    * to remain compatible with the hardware address-mode shift. Non-power-of-two
+    * struct strides (e.g. 144, 210) cannot fold into device_load's shift and
+    * would otherwise duplicate imad and split one bounds select into two.
     */
-   if (is_op(offset, nir_op_amul)) {
+   if (is_shiftable_amul(offset)) {
       nir_scalar srcs[] = {
          nir_scalar_chase_alu_src(offset, 0),
          nir_scalar_chase_alu_src(offset, 1),
@@ -1839,12 +1961,20 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
       return nir_amul(b, nir_bcsel(b, valid, x, nir_imm_int(b, 0)), y);
    }
 
-   /* Similar case for when there's an addition (chain) in the way */
+   /* Similar case for when there's a zero-page constant offset in the way */
    if (is_op(offset, nir_op_iadd)) {
       nir_scalar x = nir_scalar_chase_alu_src(offset, 0);
       nir_scalar y = nir_scalar_chase_alu_src(offset, 1);
 
-      if (is_op(x, nir_op_amul) || is_op(y, nir_op_amul)) {
+      bool x_zero = nir_scalar_is_const(x) &&
+                    (uint64_t)nir_scalar_as_uint(x) + load_size <=
+                       AGX_ZERO_PAGE_SIZE;
+      bool y_zero = nir_scalar_is_const(y) &&
+                    (uint64_t)nir_scalar_as_uint(y) + load_size <=
+                       AGX_ZERO_PAGE_SIZE;
+
+      if ((is_shiftable_amul(x) && y_zero) ||
+          (is_shiftable_amul(y) && x_zero)) {
          return nir_iadd(b, bound_offset(b, valid, x, load_size),
                          bound_offset(b, valid, y, load_size));
       }
