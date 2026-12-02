@@ -14058,7 +14058,7 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
       bit_size = 16;
-   else if (bit_size >= 32)
+   else if (bit_size >= 32 || (bit_size == 16 && bytes > 8))
       bit_size = 32;
 
    return (nir_mem_access_size_align){
