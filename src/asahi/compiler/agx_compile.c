@@ -5935,17 +5935,36 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
                }
             }
          } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                    I->op == AGX_OPCODE_FMUL && half_regs > 1) {
-            /* AGX3B f32mul accepts at most one f16 GPR alongside an f32 GPR. */
-            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index raw = I->src[1];
-            raw.abs = false;
-            raw.neg = false;
-            agx_index widened = agx_temp(ctx, AGX_SIZE_32);
-            agx_fmov_to(&b, widened, raw);
-            widened.abs = I->src[1].abs;
-            widened.neg = I->src[1].neg;
-            I->src[1] = widened;
+                    I->op == AGX_OPCODE_FMUL && !I->saturate &&
+                    half_regs > 0) {
+            /* AGX3B native unsaturated mixed f32mul (agx3_alu_fmul_mixed /
+             * agx3_alu_fmul_abs_mixed) encodes one plain f16 GPR alongside an
+             * f32 GPR that may carry abs only (never f32.neg, f16.abs,
+             * f16.neg, or two f16 GPRs).  Saturated FMUL uses
+             * agx3_falu_mul_mod_runtime, which carries per-operand widths. */
+            const bool need_all_f32 =
+               (half_regs == 1 &&
+                ((I->src[0].size == AGX_SIZE_16 &&
+                  (I->src[0].abs || I->src[0].neg || I->src[1].neg)) ||
+                 (I->src[1].size == AGX_SIZE_16 &&
+                  (I->src[1].abs || I->src[1].neg || I->src[0].neg)))) ||
+               (half_regs > 1 &&
+                (I->src[0].abs || I->src[0].neg || I->src[1].neg));
+            if (need_all_f32 || half_regs > 1) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               for (unsigned s = need_all_f32 ? 0 : 1; s < 2; ++s) {
+                  if (I->src[s].size != AGX_SIZE_16)
+                     continue;
+                  agx_index raw = I->src[s];
+                  raw.abs = false;
+                  raw.neg = false;
+                  agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+                  agx_fmov_to(&b, widened, raw);
+                  widened.abs = I->src[s].abs;
+                  widened.neg = I->src[s].neg;
+                  I->src[s] = widened;
+               }
+            }
          }
       }
 
@@ -8272,7 +8291,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           ((I->dest[0].size == AGX_SIZE_16 &&
             (I->src[0].size == AGX_SIZE_16 ||
              I->src[0].size == AGX_SIZE_32)) ||
-           (I->dest[0].size == AGX_SIZE_32 && I->src[0].size == AGX_SIZE_32 &&
+           (I->dest[0].size == AGX_SIZE_32 &&
+            (I->src[0].size == AGX_SIZE_32 ||
+             (I->src[0].size == AGX_SIZE_16 && !ctx->key->dev.emit_agx3d)) &&
             I->src[0].abs && I->src[0].neg)) &&
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type == AGX_INDEX_IMMEDIATE &&
@@ -8444,6 +8465,50 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
             agx_index widened = agx_temp(ctx, AGX_SIZE_32);
             agx_fmov_to(&b, widened, I->src[s]);
             I->src[s] = widened;
+         }
+      }
+
+      /* Unmodified two-half 32-bit FADD on AGX3B has neither a compact
+       * mixed-half form (agx3_alu_fadd_mixed_half takes one f32 and one f16)
+       * nor a modifier-form trigger in agx3_try_float_modifier(); widen one
+       * half GPR so the remaining pair encodes cleanly via
+       * agx3_alu_fadd_mixed_half().  Similarly, a 16-bit GPR paired with an
+       * immediate other than unsaturated -0.0 (agx3_alu_widen_half) has no
+       * AGX3B FADD encoding and must widen the half GPR explicitly. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FADD && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          I->dest[0].size == AGX_SIZE_32) {
+         for (unsigned s = 0; s < 2; ++s) {
+            const unsigned other = s ^ 1;
+            if ((I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER) &&
+                !I->src[s].memory && I->src[s].size == AGX_SIZE_16 &&
+                agx_channels(I->src[s]) == 1 &&
+                I->src[other].type == AGX_INDEX_IMMEDIATE &&
+                (I->saturate || !agx_is_equiv(I->src[other], agx_negzero()))) {
+               agx_index raw = I->src[s];
+               raw.abs = false;
+               raw.neg = false;
+               agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmov_to(&b, widened, raw);
+               widened.abs = I->src[s].abs;
+               widened.neg = I->src[s].neg;
+               I->src[s] = widened;
+            }
+         }
+         if (!I->saturate && !I->src[0].abs && !I->src[0].neg &&
+             !I->src[1].abs && !I->src[1].neg &&
+             (I->src[0].type == AGX_INDEX_NORMAL ||
+              I->src[0].type == AGX_INDEX_REGISTER) &&
+             !I->src[0].memory && I->src[0].size == AGX_SIZE_16 &&
+             agx_channels(I->src[0]) == 1 &&
+             (I->src[1].type == AGX_INDEX_NORMAL ||
+              I->src[1].type == AGX_INDEX_REGISTER) &&
+             !I->src[1].memory && I->src[1].size == AGX_SIZE_16 &&
+             agx_channels(I->src[1]) == 1) {
+            agx_index widened = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmov_to(&b, widened, I->src[1]);
+            I->src[1] = widened;
          }
       }
 
@@ -16666,6 +16731,11 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return false;
       }
       agx_validate(ctx, "agx3_lower_cprog_inputs");
+      /* Constant-program input lowering replaces uniform operands with GPRs
+       * after the main legalization passes, which can turn a 16-bit uniform
+       * operand into a 16-bit GPR on an AGX3 32-bit FADD/FMUL/FFMA. */
+      agx_materialize_agx3_alu_constants(ctx);
+      agx_lower_agx3_fma_sources(ctx);
       if (!(agx_compiler_debug & AGX_DBG_NOOPT))
          AGX_PASS(ctx, agx_opt_cse);
    }
