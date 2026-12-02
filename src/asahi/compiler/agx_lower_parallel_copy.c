@@ -443,16 +443,17 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
           * now read the saved value.  A 32-bit reader straddling the
           * destination boundary is split first so each half can be redirected
           * independently. */
-         if (width == 1) {
-            for (unsigned j = 0; j < ctx->entry_count; j++) {
-               struct agx_copy *blocking = &ctx->entries[j];
-               if (blocking->done || !is_real(blocking))
-                  continue;
-               if (blocking->src.value <= entry->dest &&
-                   blocking->src.value + 1 >= entry->dest &&
-                   agx_size_align_16(blocking->src.size) == 2)
-                  split_32bit_copy(ctx, blocking);
-            }
+         for (unsigned j = 0; j < ctx->entry_count; j++) {
+            struct agx_copy *blocking = &ctx->entries[j];
+            if (blocking->done || !is_real(blocking) ||
+                agx_size_align_16(blocking->src.size) != 2)
+               continue;
+            const bool overlaps = blocking->src.value < entry->dest + width &&
+                                  blocking->src.value + 2 > entry->dest;
+            const bool contained = blocking->src.value >= entry->dest &&
+                                   blocking->src.value + 2 <= entry->dest + width;
+            if (overlaps && !contained)
+               split_32bit_copy(ctx, blocking);
          }
 
          for (unsigned j = 0; j < ctx->entry_count; j++) {
@@ -462,12 +463,15 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             if (blocking->src.value >= entry->dest &&
                 blocking->src.value < entry->dest + width) {
                const unsigned offset = blocking->src.value - entry->dest;
+               const unsigned bw = agx_size_align_16(blocking->src.size);
                /* The temporary is live until the retargeted copies drain,
                 * which step 1 does before the next cycle break: the cycle is
                 * now a path whose every copy becomes unblocked in order. */
-               ctx->physreg_use_count[blocking->src.value]--;
+               for (unsigned k = 0; k < bw; ++k)
+                  ctx->physreg_use_count[blocking->src.value + k]--;
                blocking->src.value = temp.value + offset;
-               ctx->physreg_use_count[blocking->src.value]++;
+               for (unsigned k = 0; k < bw; ++k)
+                  ctx->physreg_use_count[blocking->src.value + k]++;
             }
          }
 

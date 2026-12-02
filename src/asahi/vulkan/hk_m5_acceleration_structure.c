@@ -711,9 +711,9 @@ hk_m5_plan_offset(const struct vk_acceleration_structure_build_state *state)
                        sizeof(struct vk_ir_box_node), 8);
 }
 
-static VkDeviceSize
-hk_get_as_size(VkDevice _device,
-               const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_get_as_size(VkDevice _device,
+                  const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (dev->m5_native_as) {
@@ -732,9 +732,9 @@ hk_get_as_size(VkDevice _device,
                      state->leaf_node_count);
 }
 
-static VkDeviceSize
-hk_get_encode_scratch_size(VkDevice _device,
-                           const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_encode_scratch_size(VkDevice _device,
+                          const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_agx3_as_layout layout;
@@ -950,26 +950,38 @@ hk_m5_refit(VkCommandBuffer commandBuffer,
    hk_cmd_dispatch_unaligned(commandBuffer, count, 1, 1);
 }
 
-static void
-hk_native_build_config(VkDevice device,
-                       struct vk_acceleration_structure_build_state *state)
+void
+hk_m5_native_build_config(VkDevice device,
+                          struct vk_acceleration_structure_build_state *state)
 {
    /* PLOC merges clusters in rounds that wait on device-wide counters every
     * round even for single-workgroup builds. H-PLOC constructs the same
     * quality tree in a single pass, matching the GEN1 backend. */
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
-   if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
+   /* Updateable bottom-level structures keep their initial binary topology
+    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
+    * build that initial binary IR with H-PLOC instead of LBVH so refitted
+    * trees retain SAH quality during ray traversal. */
+   const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
+   if (state->build_info->type ==
+          VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+       state->leaf_node_count > 4 &&
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   if (state->build_info->mode ==
+       VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
    state->config.updateable =
-      (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+      (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* The upstream runtime always builds the internal topology; the former
     * single-leaf shortcut needed a runtime hook this base does not have. */
 }
 
-static VkDeviceSize
-hk_update_scratch_size(VkDevice device,
-                       const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_update_scratch_size(VkDevice device,
+                          const struct vk_acceleration_structure_build_state *state)
 {
    /* Leaf generation writes sort IDs, which alias native encode scratch.
     * Keep live refit parent/counter state beyond both workspaces. */
@@ -978,8 +990,8 @@ hk_update_scratch_size(VkDevice device,
       return 0;
    /* The refit's records start at the end of the update's own scratch
     * layout, which reserves LBVH node space. A size query may describe a
-    * H-PLOC build instead (a top-level structure), whose layout can reserve
-    * less, so cover the LBVH node space as well. */
+    * H-PLOC build instead (a top-level or updateable bottom-level structure),
+    * whose layout can reserve less, so cover the LBVH node space as well. */
    const bool lbvh_layout =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH ||
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
@@ -1682,18 +1694,18 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_build_ops = {
-   .get_build_config = hk_native_build_config,
-   .get_as_size = hk_get_as_size,
-   .get_encode_scratch_size = hk_get_encode_scratch_size,
-   .get_update_scratch_size = hk_update_scratch_size,
+   .get_build_config = hk_m5_native_build_config,
+   .get_as_size = hk_m5_get_as_size,
+   .get_encode_scratch_size = hk_m5_encode_scratch_size,
+   .get_update_scratch_size = hk_m5_update_scratch_size,
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode_dispatch,
    .build_leaves = hk_build_leaves_batched,
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
-   .get_as_size = hk_get_as_size,
-   .get_encode_scratch_size = hk_get_encode_scratch_size,
+   .get_as_size = hk_m5_get_as_size,
+   .get_encode_scratch_size = hk_m5_encode_scratch_size,
    .encode = hk_encode_dispatch,
 };
 

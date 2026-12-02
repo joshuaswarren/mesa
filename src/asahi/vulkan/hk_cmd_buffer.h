@@ -909,6 +909,10 @@ struct hk_g17p_bg_eot_cache_entry {
    bool valid;
 };
 
+struct hk_g17p_bg_eot_cache_entry *
+hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                         bool incomplete_render_area);
+
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
@@ -1218,9 +1222,9 @@ struct hk_agx3_dynbuf_range_sync {
    uint8_t range;
 };
 
-/* Cached steady-state direct-draw emitter for HAL200 (G17P/G16G) and M5
- * (G17G/G17S/G17C). Validated in O(1) against command-buffer generations on
- * every hk_CmdDraw() / hk_CmdDrawIndexed() call so consecutive draws with
+/* Cached steady-state direct-draw emitter for native AGX3 and M5. It checks
+ * command-buffer generations in O(1) on each hk_CmdDraw() / hk_CmdDrawIndexed()
+ * call so consecutive draws with
  * unchanged non-bypass state skip state-flush bookkeeping and emit identical
  * push slices, patched Ioto loaders (push constants and/or dynamic UBO
  * offsets), VDM state updates, and draw packets directly into the open
@@ -1236,6 +1240,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t border_free_stages;
    uint32_t min_lod_free_stages;
    uint32_t bind_tail_compact;
+   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *linked_vs;
@@ -1290,7 +1295,8 @@ struct hk_agx3_direct_draw_fast {
    bool indexed;
    bool restart_enable;
    bool emit_restart_record;
-   bool is_hal200;
+   bool is_native_agx3;
+   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -2225,8 +2231,8 @@ struct hk_cs {
       uint8_t viewport_count;
    } g17p_draw_state;
 
-   /* G17P / HAL200: the last complete bind tail published into this VDM
-    * stream.  Every record in that tail latches independently in PPP state,
+   /* Native AGX3: the last complete bind tail published into this VDM stream.
+    * On HAL200 every record in that tail latches independently in PPP state,
     * so a subsequent draw whose only changed tail inputs are the fragment
     * program and/or cull/front-face mode can elide the tail (0 bytes) or emit
     * standalone 8-byte PPP_STATE_UPDATE records for the 28-byte FS and/or
@@ -4174,6 +4180,11 @@ void hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
                                     const struct hk_agx3_multi_draw_ioto_tpl *tpl,
                                     uint64_t pipeline_program,
                                     uint64_t draw_params, uint64_t draw_id_ptr);
+
+void hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 uint16_t draw_id, struct agx_draw draw,
+                                 bool needs_idx_robust, bool geom, bool tess,
+                                 bool adj);
 
 bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,

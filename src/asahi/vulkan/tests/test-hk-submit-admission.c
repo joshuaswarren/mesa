@@ -145,7 +145,7 @@ run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
                                   : VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
    dev->vk.dispatch_table.QueueSubmit2 = hk_QueueSubmit2;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = chip;
    dev->dev.ops.simple_ioctl = queue_ioctl;
 
@@ -277,6 +277,7 @@ run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
    }
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(dev);
    vk_object_base_finish(&pdev->vk.base);
@@ -311,7 +312,7 @@ run_rq(bool rq_first)
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
    dev->vk.dispatch_table.QueueSubmit2 = hk_QueueSubmit2;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = AGX_CHIP_G17P;
    dev->dev.ops.simple_ioctl = queue_ioctl;
    dev->gen1_native_fragment_rq = true;
@@ -383,6 +384,7 @@ run_rq(bool rq_first)
    CHECK(!vk_device_is_lost_no_report(&dev->vk));
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(dev);
    vk_object_base_finish(&pdev->vk.base);

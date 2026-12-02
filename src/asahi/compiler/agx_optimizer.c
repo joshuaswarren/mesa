@@ -170,6 +170,19 @@ agx_g17p_tie_zero_minmax(agx_context *ctx, agx_instr *I)
    I->fcond = max ? AGX_FCOND_GTN : AGX_FCOND_LTN;
 }
 
+static agx_index
+agx_peek_fmov_src(agx_index opnd, agx_instr **defs)
+{
+   if (opnd.type != AGX_INDEX_NORMAL || opnd.memory)
+      return opnd;
+   agx_instr *odef = defs[opnd.value];
+   if (!odef || !agx_is_fmov(odef) || odef->saturate || odef->src[0].memory)
+      return opnd;
+   if (opnd.size == AGX_SIZE_16 && odef->src[0].size == AGX_SIZE_32)
+      return opnd;
+   return agx_compose_float_src(opnd, odef->src[0]);
+}
+
 static bool
 agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
 {
@@ -180,14 +193,10 @@ agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
    unsigned half_uniforms = 0;
    bool full_gpr = false;
    agx_foreach_src(I, s) {
-      agx_index src = I->src[s];
-      agx_instr *def = src.type == AGX_INDEX_NORMAL ? defs[src.value] : NULL;
-      if (def && agx_is_fmov(def) && !def->saturate && !src.abs && !src.neg &&
-          !def->src[0].abs && !def->src[0].neg) {
-         if (def->src[0].type == AGX_INDEX_UNIFORM ||
-             def->src[0].type == AGX_INDEX_IMMEDIATE)
-            src = def->src[0];
-      }
+      agx_index src = agx_peek_fmov_src(I->src[s], defs);
+      if ((src.type == AGX_INDEX_NORMAL || src.type == AGX_INDEX_REGISTER) &&
+          src.size == AGX_SIZE_16)
+         return false;
       half_uniforms += src.type == AGX_INDEX_UNIFORM && src.size == AGX_SIZE_16;
       full_gpr |=
          (src.type == AGX_INDEX_NORMAL || src.type == AGX_INDEX_REGISTER) &&
@@ -254,6 +263,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
            ins->op == AGX_OPCODE_FFMA) &&
           src.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
          bool allow_half_uniform =
+            !ctx->is_preamble &&
             def->src[0].type == AGX_INDEX_UNIFORM && !def->src[0].memory &&
             !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg &&
             agx_can_fold_half_uniform(ins, defs);
@@ -277,15 +287,12 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             unsigned other_half_regs = 0;
             agx_foreach_src(ins, k) {
                agx_index opnd = ins->src[k];
-               if (k != s && opnd.type == AGX_INDEX_NORMAL && !opnd.abs &&
-                   !opnd.neg && !opnd.memory) {
-                  agx_instr *odef = defs[opnd.value];
-                  if (odef && agx_is_fmov(odef) && !odef->saturate &&
-                      !odef->src[0].abs && !odef->src[0].neg &&
-                      !odef->src[0].memory &&
-                      (odef->src[0].type == AGX_INDEX_UNIFORM ||
-                       odef->src[0].type == AGX_INDEX_IMMEDIATE))
-                     opnd = odef->src[0];
+               if (k != s) {
+                  agx_index peeked = agx_peek_fmov_src(opnd, defs);
+                  if (peeked.abs || peeked.neg ||
+                      peeked.type == AGX_INDEX_UNIFORM ||
+                      peeked.type == AGX_INDEX_IMMEDIATE)
+                     opnd = peeked;
                }
                eff[k] = opnd;
                const bool is_reg =
@@ -320,21 +327,19 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             ins->nr_srcs == 2;
          if (allow_agx3b_fmul_gpr) {
             agx_index other = ins->src[1 - s];
-            if (other.type == AGX_INDEX_NORMAL && !other.abs && !other.neg &&
-                !other.memory) {
-               agx_instr *odef = defs[other.value];
-               if (odef && agx_is_fmov(odef) && !odef->saturate &&
-                   !odef->src[0].abs && !odef->src[0].neg &&
-                   !odef->src[0].memory &&
-                   (odef->src[0].type == AGX_INDEX_UNIFORM ||
-                    odef->src[0].type == AGX_INDEX_IMMEDIATE))
-                  other = odef->src[0];
-            }
+            agx_index peeked = agx_peek_fmov_src(other, defs);
+            if (peeked.abs || peeked.neg ||
+                peeked.type == AGX_INDEX_UNIFORM ||
+                peeked.type == AGX_INDEX_IMMEDIATE)
+               other = peeked;
+            /* Native agx3_alu_fmul_mixed / agx3_alu_fmul_abs_mixed accept a
+             * plain f16 GPR alongside an f32 GPR with optional .abs (never
+             * .neg). */
             allow_agx3b_fmul_gpr =
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && other.size == AGX_SIZE_32 &&
-               agx_channels(other) == 1 && !other.abs && !other.neg;
+               agx_channels(other) == 1 && !other.neg;
          }
          bool allow_agx3b_fadd_gpr = false;
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -346,7 +351,12 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
               def->src[0].type == AGX_INDEX_REGISTER) &&
              !def->src[0].memory && agx_channels(def->src[0]) == 1 &&
              !def->src[0].abs && !def->src[0].neg && !src.abs && !src.neg) {
-            const agx_index other = ins->src[1 - s];
+            agx_index other = ins->src[1 - s];
+            agx_index peeked = agx_peek_fmov_src(other, defs);
+            if (peeked.abs || peeked.neg ||
+                peeked.type == AGX_INDEX_UNIFORM ||
+                peeked.type == AGX_INDEX_IMMEDIATE)
+               other = peeked;
             allow_agx3b_fadd_gpr =
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
@@ -412,7 +422,104 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           src.size == AGX_SIZE_16 && (def->src[0].abs || def->src[0].neg))
          continue;
 
-      ins->src[s] = agx_compose_float_src(src, def->src[0]);
+      const agx_index folded = agx_compose_float_src(src, def->src[0]);
+
+      /* AGX3B (and non-G18G AGX3C) native half widening (agx3_alu_widen_half)
+       * encodes abs(h16) or neg(h16), but refuses combined -abs(h16). */
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !ctx->key->dev.emit_agx3d)) &&
+          agx_is_fmov(ins) && !ins->saturate &&
+          ins->nr_dests == 1 && ins->dest[0].size == AGX_SIZE_32 &&
+          folded.size == AGX_SIZE_16 && folded.abs && folded.neg)
+         continue;
+
+      /* On AGX3B, mixed-precision f32 FMUL/FADD/FFMA with a half-width source
+       * requires operands that fit its native mixed encodings (the packer
+       * refuses f32.neg / f16.abs / f16.neg on unsaturated mixed FMUL, and
+       * half-uniform forms still require a full-width GPR).  Keep the fmov
+       * separate whenever folding it onto another operand would break that
+       * contract, while still allowing encodable modified single-half FADD
+       * and saturated mixed FMUL. */
+      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ins->nr_dests == 1 && ins->dest[0].size == AGX_SIZE_32 &&
+          !agx_is_fmov(ins) &&
+          (ins->op == AGX_OPCODE_FMUL || ins->op == AGX_OPCODE_FADD ||
+           ins->op == AGX_OPCODE_FFMA)) {
+         if (folded.size == AGX_SIZE_16 && (folded.abs || folded.neg) &&
+             !ins->saturate &&
+             (ins->op == AGX_OPCODE_FMUL || ins->op == AGX_OPCODE_FFMA))
+            continue;
+
+         unsigned other_half_gprs = 0;
+         unsigned other_half_uniforms = 0;
+         bool other_full_gpr = false;
+         agx_foreach_src(ins, k) {
+            if (k == s)
+               continue;
+            const agx_index o = ins->src[k];
+            if ((o.type == AGX_INDEX_NORMAL || o.type == AGX_INDEX_REGISTER) &&
+                o.size == AGX_SIZE_16)
+               other_half_gprs++;
+            else if (o.type == AGX_INDEX_UNIFORM && o.size == AGX_SIZE_16)
+               other_half_uniforms++;
+            else if ((o.type == AGX_INDEX_NORMAL ||
+                      o.type == AGX_INDEX_REGISTER) &&
+                     o.size == AGX_SIZE_32 && !o.memory &&
+                     agx_channels(o) == 1)
+               other_full_gpr = true;
+         }
+         if (other_half_uniforms > 0 &&
+             (folded.type == AGX_INDEX_UNIFORM ||
+              folded.type == AGX_INDEX_IMMEDIATE) &&
+             !other_full_gpr)
+            continue;
+         if (other_half_gprs > 0) {
+            if (ins->op == AGX_OPCODE_FMUL) {
+               /* Native agx3_alu_fmul_abs_mixed admits f32.abs without .neg
+                * for unsaturated mixed FMUL; saturated mixed FMUL uses
+                * agx3_falu_mul_mod_runtime (registers only). */
+               if ((!ins->saturate && folded.neg) ||
+                   folded.type == AGX_INDEX_UNIFORM ||
+                   folded.type == AGX_INDEX_IMMEDIATE)
+                  continue;
+            } else if (ins->op == AGX_OPCODE_FADD) {
+               /* Modified single-half register FADD encodes via
+                * agx3_falu_add_mod_runtime; reject non-GPR operands. */
+               if (folded.type == AGX_INDEX_UNIFORM ||
+                   folded.type == AGX_INDEX_IMMEDIATE)
+                  continue;
+            } else {
+               if (ins->saturate) {
+                  if (folded.type == AGX_INDEX_UNIFORM ||
+                      folded.type == AGX_INDEX_IMMEDIATE)
+                     continue;
+               } else {
+                  if (folded.abs || folded.neg)
+                     continue;
+                  if (folded.type == AGX_INDEX_UNIFORM &&
+                      (ctx->is_preamble || other_half_gprs > 1 ||
+                       folded.size != AGX_SIZE_32 || (folded.value & 1) ||
+                       folded.value >= 512))
+                     continue;
+                  if (folded.type == AGX_INDEX_IMMEDIATE && s == 2) {
+                     const bool mul_imm =
+                        (ins->src[0].type == AGX_INDEX_IMMEDIATE &&
+                         ins->src[0].value <= 255 && !ins->src[0].abs &&
+                         !ins->src[0].neg) !=
+                        (ins->src[1].type == AGX_INDEX_IMMEDIATE &&
+                         ins->src[1].value <= 255 && !ins->src[1].abs &&
+                         !ins->src[1].neg);
+                     if (!mul_imm || folded.value > 255)
+                        continue;
+                  }
+               }
+            }
+         }
+      }
+
+      ins->src[s] = folded;
    }
 }
 

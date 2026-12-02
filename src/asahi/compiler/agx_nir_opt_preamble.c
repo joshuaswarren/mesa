@@ -158,10 +158,13 @@ alu_cost(nir_alu_instr *alu)
    case nir_op_iadd_sat:
    case nir_op_isub_sat:
    case nir_op_uadd_sat:
-   case nir_op_usub_sat:
    case nir_op_iabs:
       /* SCIB */
       return 1.0;
+
+   case nir_op_usub_sat:
+      /* Emits iadd + icmpsel on AGX. */
+      return 2.0;
 
    case nir_op_ffloor:
    case nir_op_fceil:
@@ -318,8 +321,10 @@ execution_weight(nir_block *block, const struct set *branches)
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
       if (is_branch(branches, node))
          weight /= 8.0f;
+      else if (node->type == nir_cf_node_loop)
+         weight *= 8.0f;
    }
-   return weight;
+   return MIN2(weight, 1.0f);
 }
 
 static void
