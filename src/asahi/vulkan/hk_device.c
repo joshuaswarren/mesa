@@ -1307,6 +1307,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
+   dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
    };
