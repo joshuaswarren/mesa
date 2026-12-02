@@ -64,22 +64,40 @@ agx3_staging_hold(struct agx3_staging_banks *banks, uint16_t base,
    return true;
 }
 
+/* Whether [start, start + span) overlaps any bit set in reserved_halves
+ * (which tracks cached staging banks in halves 0..63). */
+static inline bool
+agx3_staging_range_reserved(unsigned start, unsigned span,
+                            uint64_t reserved_halves)
+{
+   if (!reserved_halves || start >= 64)
+      return false;
+   const unsigned end = start + span > 64 ? 64 : start + span;
+   const unsigned bits = end - start;
+   const uint64_t mask =
+      bits == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << bits) - 1) << start;
+   return (reserved_halves & mask) != 0;
+}
+
 /* As agx3_staging_plan(), but take a free range at or above `avoid_end`
  * first: the start of the file belongs to a later fixed-location operand. */
-static inline bool agx3_staging_plan(const struct agx3_staging_banks *banks,
-                                     unsigned span, unsigned alignment,
-                                     unsigned limit, uint16_t *base,
-                                     uint16_t *waits);
+static inline bool agx3_staging_plan_reserved(
+   const struct agx3_staging_banks *banks, unsigned span, unsigned alignment,
+   unsigned limit, uint64_t reserved_halves, uint16_t *base, uint16_t *waits);
 
 static inline bool
-agx3_staging_plan_above(const struct agx3_staging_banks *banks, unsigned span,
-                        unsigned alignment, unsigned limit,
-                        unsigned avoid_end, uint16_t *base, uint16_t *waits)
+agx3_staging_plan_above_reserved(const struct agx3_staging_banks *banks,
+                                 unsigned span, unsigned alignment,
+                                 unsigned limit, unsigned avoid_end,
+                                 uint64_t reserved_halves, uint16_t *base,
+                                 uint16_t *waits)
 {
    if (avoid_end && alignment && !(alignment & (alignment - 1)) &&
        limit <= AGX3_STAGING_HALFS && span <= limit) {
       const unsigned first = (avoid_end + alignment - 1) & ~(alignment - 1);
       for (unsigned i = first; i + span <= limit; i += alignment) {
+         if (agx3_staging_range_reserved(i, span, reserved_halves))
+            continue;
          if (!agx3_staging_conflicts(banks, i, span)) {
             *base = i;
             *waits = 0;
@@ -87,7 +105,17 @@ agx3_staging_plan_above(const struct agx3_staging_banks *banks, unsigned span,
          }
       }
    }
-   return agx3_staging_plan(banks, span, alignment, limit, base, waits);
+   return agx3_staging_plan_reserved(banks, span, alignment, limit,
+                                     reserved_halves, base, waits);
+}
+
+static inline bool
+agx3_staging_plan_above(const struct agx3_staging_banks *banks, unsigned span,
+                        unsigned alignment, unsigned limit,
+                        unsigned avoid_end, uint16_t *base, uint16_t *waits)
+{
+   return agx3_staging_plan_above_reserved(banks, span, alignment, limit,
+                                           avoid_end, 0, base, waits);
 }
 
 /* Plan an aligned allocation without changing any lifetime. Prefer a free
@@ -97,9 +125,10 @@ agx3_staging_plan_above(const struct agx3_staging_banks *banks, unsigned span,
  * addressable extent, not an arbitrary number of operations in flight.
  */
 static inline bool
-agx3_staging_plan(const struct agx3_staging_banks *banks, unsigned span,
-                 unsigned alignment, unsigned limit, uint16_t *base,
-                 uint16_t *waits)
+agx3_staging_plan_reserved(const struct agx3_staging_banks *banks,
+                           unsigned span, unsigned alignment, unsigned limit,
+                           uint64_t reserved_halves, uint16_t *base,
+                           uint16_t *waits)
 {
    if (!base || !waits || !span || !alignment ||
        (alignment & (alignment - 1)) || limit > AGX3_STAGING_HALFS || span > limit)
@@ -107,6 +136,8 @@ agx3_staging_plan(const struct agx3_staging_banks *banks, unsigned span,
 
    unsigned best_count = 17;
    for (unsigned i = 0; i <= limit - span; i += alignment) {
+      if (agx3_staging_range_reserved(i, span, reserved_halves))
+         continue;
       uint16_t conflict = agx3_staging_conflicts(banks, i, span);
       unsigned count = __builtin_popcount(conflict);
       if (count < best_count) {
@@ -118,6 +149,15 @@ agx3_staging_plan(const struct agx3_staging_banks *banks, unsigned span,
       }
    }
    return best_count != 17;
+}
+
+static inline bool
+agx3_staging_plan(const struct agx3_staging_banks *banks, unsigned span,
+                  unsigned alignment, unsigned limit, uint16_t *base,
+                  uint16_t *waits)
+{
+   return agx3_staging_plan_reserved(banks, span, alignment, limit, 0, base,
+                                     waits);
 }
 
 /* What emission knows about the generations in flight: the outstanding
