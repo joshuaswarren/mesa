@@ -1153,6 +1153,12 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test('hk_as_blas_reference', executable('hk_as_blas_reference_test',
+    files('tests/test-hk-as-blas-reference.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src,
+      inc_asahi],
+    dependencies : [idep_mesautil]),
+    suite : ['asahi'])
 endif
 
 libvulkan_asahi = shared_library(

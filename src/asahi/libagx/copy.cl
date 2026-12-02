@@ -475,7 +475,8 @@ libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4, uint a,
  * The serialized form is the Vulkan header (driver UUID twice, serialized
  * size, deserialized size, handle count), one bottom-level handle per
  * instance in instance-index order, then the native image with its driver
- * metadata, followed by the retained IR and plan.
+ * metadata, followed by the retained IR and plan. A handle is the address the
+ * application referenced, which may precede the bottom-level image.
  */
 #define AGX3_AS_SERIAL_WORDS     7
 #define AGX3_AS_SLACK            1023
@@ -536,6 +537,13 @@ agx3_as_instance_record(global uint64_t *image, uint32_t index)
    global uint32_t *words = (global uint32_t *)record;
    if (words[0] != AGX3_AS_INSTANCE_RECORD || words[25] != index)
       return NULL;
+
+   /* Its transform entry, which holds the application's reference, is in the
+    * image too. */
+   uint64_t transform =
+      offset - 4 + record[LIBAGX_M5_AS_INSTANCE_TRANSFORM_WORD];
+   if (transform > bytes || bytes - transform < 64 || (transform & 7))
+      return NULL;
    return record;
 }
 
@@ -594,7 +602,8 @@ libagx_agx3_as_serialize(global uint64_t *dst, global uint64_t *src,
 
    if (i < handles) {
       global uint64_t *record = agx3_as_instance_record(src, i);
-      dst[AGX3_AS_SERIAL_WORDS + i] = record ? record[11] : 0;
+      dst[AGX3_AS_SERIAL_WORDS + i] =
+         record ? *libagx_m5_as_instance_reference(record) : 0;
    }
 
    global uint64_t *image = dst + AGX3_AS_SERIAL_WORDS + handles;
@@ -635,16 +644,16 @@ libagx_agx3_as_relink(global uint64_t *dst, global uint64_t *src,
       return;
 
    global uint64_t *record = agx3_as_instance_record(dst, i);
-   uint64_t blas = src[AGX3_AS_SERIAL_WORDS + i];
    if (!record)
       return;
 
-   uint64_t native_blas = (blas + 1023ul) & ~1023ul;
-   record[11] = native_blas;
+   /* The object table, like traversal, uses the image address. */
+   uint64_t blas =
+      libagx_m5_as_relink_instance(record, src[AGX3_AS_SERIAL_WORDS + i]);
    if (blas) {
       global uint32_t *words = (global uint32_t *)record;
       for (uint32_t id = 1; id <= table_count; ++id) {
-         if (table[2 * id] == native_blas) {
+         if (table[2 * id] == blas) {
             words[1] = id;
             break;
          }
