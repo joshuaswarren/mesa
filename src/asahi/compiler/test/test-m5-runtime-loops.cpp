@@ -4,6 +4,8 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_constant_expressions.h"
 extern "C" {
+#include "asahi/isa/disasm.h"
+#include "agx_compile.h"
 #include "agx_nir.h"
 }
 
@@ -1941,6 +1943,139 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
          agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
       nir_validate_shader(b.shader, "rotate-main fp-skip after");
       EXPECT_EQ(loops_inside_ifs(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+static bool
+block_inside_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static unsigned
+count_alu_in_loops(nir_shader *shader, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         if (!block_inside_loop(block))
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_global_loads_outside_loops(nir_shader *shader)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         if (block_inside_loop(block))
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_global || op == nir_intrinsic_load_agx)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+TEST(M5RuntimeLoops, Agx3bFragmentRuntimeLoopUnrollAndHoist)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G16G}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b-fs-runtime-loop");
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *inv_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_def *scale = nir_load_global(&b, 1, 32, inv_ptr, .align_mul = 4);
+         nir_def *elem = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, i, 2))),
+            .align_mul = 4);
+         nir_store_var(&b, acc,
+                       nir_ffma(&b, elem, scale, nir_load_var(&b, acc)), 1);
+         nir_def *next = nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next, 1);
+         nir_break_if(&b, nir_uge(&b, next, n));
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_def *res = nir_load_var(&b, acc);
+      nir_store_local_pixel_agx(&b, nir_vec4(&b, res, res, res, res),
+                                nir_imm_intN_t(&b, 0xFF, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM);
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      agx_preprocess_nir_native(b.shader, chip);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = chip;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      key.fs.nr_samples = 1;
+
+      struct agx_shader_part part = {};
+      nir_shader *post_opt = NULL;
+      ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &part, NULL,
+                                                    &post_opt));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      const uint8_t *code =
+         (const uint8_t *)part.binary + part.info.main_offset;
+      size_t off = 0;
+      while (off < part.info.main_size) {
+         signed len =
+            agx3b_instr_length(code + off, part.info.main_size - off, NULL);
+         EXPECT_GT(len, 0);
+         if (len <= 0)
+            break;
+         off += (size_t)len;
+      }
+      EXPECT_EQ(off, part.info.main_size);
+
+      ASSERT_NE(post_opt, nullptr);
+      /* Runtime unrolling lowers the scalar remainder into a straight-line
+       * binary tail, leaving the unrolled main loop with multiple ffma
+       * iterations per back-edge and hoisting the invariant scale load out of
+       * the loop. */
+      EXPECT_GE(count_loops(post_opt), 1u);
+      EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 4u);
+      EXPECT_GE(count_global_loads_outside_loops(post_opt), 1u);
+
+      ralloc_free(post_opt);
+      free(part.binary);
       ralloc_free(b.shader);
    }
 }

@@ -74,6 +74,26 @@ new_queue(bool exact)
    return q;
 }
 
+static void
+test_submit_stream_count(void)
+{
+   const uint64_t max_streams = UINT32_MAX / 2 - 2;
+   const uint64_t empty[] = {0, 0};
+   const uint64_t at_limit[] = {max_streams - 1, 1};
+   const uint64_t over_limit[] = {max_streams - 1, 2};
+   const uint64_t wrapped_32[] = {UINT32_MAX, 1};
+   const uint64_t wrapped_64[] = {1, UINT64_MAX};
+   T("empty stream count fits", hk_sync_submit_stream_count_fits(empty));
+   T("stream count leaves room for both injected commands",
+     hk_sync_submit_stream_count_fits(at_limit));
+   T("combined stream count over the limit is rejected",
+     !hk_sync_submit_stream_count_fits(over_limit));
+   T("stream count cannot wrap to an empty submission",
+     !hk_sync_submit_stream_count_fits(wrapped_32));
+   T("count limit comparison does not overflow",
+     !hk_sync_submit_stream_count_fits(wrapped_64));
+}
+
 /* On an exact-prior queue, a tile hazard against a possibly still running
  * earlier submission names everything before the submission by its starting
  * ordinal, in both halves of a render, and no relative barrier: a relative
@@ -82,20 +102,20 @@ static bool
 waits_on_history(const struct hk_cs *cs, unsigned sq, uint64_t start)
 {
    return start != 0 &&
-          cs->sync.barrier[sq] == DRM_ASAHI_BARRIER_NONE &&
-          cs->sync.prior[sq] == start &&
-          cs->sync.barrier_ta[sq] == DRM_ASAHI_BARRIER_NONE &&
-          cs->sync.prior_ta[sq] == start;
+          cs->sync.resolved.barrier[sq] == DRM_ASAHI_BARRIER_NONE &&
+          cs->sync.resolved.prior[sq] == start &&
+          cs->sync.resolved.barrier_ta[sq] == DRM_ASAHI_BARRIER_NONE &&
+          cs->sync.resolved.prior_ta[sq] == start;
 }
 
 /* No wait on subqueue sq in either half. */
 static bool
 waits_on_nothing(const struct hk_cs *cs, unsigned sq)
 {
-   return cs->sync.barrier[sq] == DRM_ASAHI_BARRIER_NONE &&
-          cs->sync.prior[sq] == 0 &&
-          cs->sync.barrier_ta[sq] == DRM_ASAHI_BARRIER_NONE &&
-          cs->sync.prior_ta[sq] == 0;
+   return cs->sync.resolved.barrier[sq] == DRM_ASAHI_BARRIER_NONE &&
+          cs->sync.resolved.prior[sq] == 0 &&
+          cs->sync.resolved.barrier_ta[sq] == DRM_ASAHI_BARRIER_NONE &&
+          cs->sync.resolved.prior_ta[sq] == 0;
 }
 static struct hk_cmd_buffer *
 new_cmd(void)
@@ -275,8 +295,8 @@ test_timestamp_leading_top(void)
       struct hk_cmd_buffer *one[] = {cmd};
       T("fallback carrier resolves with shifted ordinal",
         hk_sync_resolve_submit(q, one, 1, true, false, 0, NULL) &&
-        dispatch->sync.index == 2 &&
-        dispatch->sync.barrier[HK_SYNC_CDM] == 1);
+        dispatch->sync.resolved.index == 2 &&
+        dispatch->sync.resolved.barrier[HK_SYNC_CDM] == 1);
       T("unbarriered submit after tail does not raise tail further",
         memcmp(q->sync.tail, saved_tail, sizeof(saved_tail)) == 0);
 
@@ -344,9 +364,9 @@ test_timestamp_execution_scopes(void)
       end_timestamp(second, 1);
       T("next timed compute resolves", submit(queue, second));
       T("timestamp execution scope follows the exact-prior capability",
-        exact ? timed->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-                   timed->sync.prior[HK_SYNC_CDM] == 0
-              : timed->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? timed->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+                   timed->sync.resolved.prior[HK_SYNC_CDM] == 0
+              : timed->sync.resolved.barrier[HK_SYNC_CDM] == 0);
 
       /* Query copy/reset commands use an ALL earlier-work scope. Record
        * that genuine scope through the production barrier entry point before
@@ -359,8 +379,8 @@ test_timestamp_execution_scopes(void)
       end_timestamp(query, 2);
       T("query consumer plus timestamp resolves", submit(queue, query));
       T("query memory consumer retains the completed producer prefix",
-        exact ? copy->sync.prior[HK_SYNC_CDM] == 2
-              : copy->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? copy->sync.resolved.prior[HK_SYNC_CDM] == 2
+              : copy->sync.resolved.barrier[HK_SYNC_CDM] == 0);
 
       struct hk_cmd_buffer *barrier = timestamp_cmd(chip, exact);
       hk_sync_barrier(barrier, HK_SYNC_ALL, HK_SYNC_ALL);
@@ -370,8 +390,8 @@ test_timestamp_execution_scopes(void)
       end_timestamp(after, 3);
       T("later timestamp with carried requirements resolves", submit(queue, after));
       T("timestamp preserves a carried query-memory requirement",
-        exact ? inherited->sync.prior[HK_SYNC_CDM] == 3
-              : inherited->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? inherited->sync.resolved.prior[HK_SYNC_CDM] == 3
+              : inherited->sync.resolved.barrier[HK_SYNC_CDM] == 0);
 
       queue = new_queue(exact);
       first = timestamp_cmd(chip, exact);
@@ -382,8 +402,8 @@ test_timestamp_execution_scopes(void)
       end_timestamp(second, 4);
       T("timestamp after render resolves", submit(queue, second));
       T("timestamp cross-engine scope is preserved",
-        exact ? timed->sync.prior[HK_SYNC_VDM] == 1
-              : timed->sync.barrier[HK_SYNC_VDM] == 0);
+        exact ? timed->sync.resolved.prior[HK_SYNC_VDM] == 1
+              : timed->sync.resolved.barrier[HK_SYNC_VDM] == 0);
 
       queue = new_queue(exact);
       first = timestamp_cmd(chip, exact);
@@ -399,10 +419,10 @@ test_timestamp_execution_scopes(void)
       end_timestamp(reset_cmd, 6);
       T("reset then later stamped stream resolves", submit(queue, reset_cmd));
       T("reset keeps the earlier timestamp publication requirement",
-        exact ? reset->sync.prior[HK_SYNC_CDM] == 1
-              : reset->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? reset->sync.resolved.prior[HK_SYNC_CDM] == 1
+              : reset->sync.resolved.barrier[HK_SYNC_CDM] == 0);
       T("later stamp keeps reset stream ordering",
-        later->sync.barrier[HK_SYNC_CDM] == 1);
+        later->sync.resolved.barrier[HK_SYNC_CDM] == 1);
 
       queue = new_queue(exact);
       first = timestamp_cmd(chip, exact);
@@ -413,8 +433,8 @@ test_timestamp_execution_scopes(void)
       end_timestamp(second, 7);
       T("render end timestamp resolves", submit(queue, second));
       T("render timestamp keeps the original compute scope",
-        exact ? render->sync.prior[HK_SYNC_CDM] == 1
-              : render->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? render->sync.resolved.prior[HK_SYNC_CDM] == 1
+              : render->sync.resolved.barrier[HK_SYNC_CDM] == 0);
    }
 
    }
@@ -432,7 +452,7 @@ test_timestamp_execution_scopes(void)
       end_timestamp(second, 0);
       T("other target timestamp resolves", submit(queue, second));
       T("unqualified target retains the original timestamp prefix",
-        timed->sync.prior[HK_SYNC_CDM] == 1);
+        timed->sync.resolved.prior[HK_SYNC_CDM] == 1);
    }
 }
 /* A timestamp-only command (HK_SYNC_STAMP) waits like work of every class
@@ -481,8 +501,8 @@ test_stamp_kind_isolation(void)
       struct hk_cs *dispatch = add(app, true);
       T("later dispatch resolves", submit(q, app));
       T("later dispatch does not wait for the stamp",
-        dispatch->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-        dispatch->sync.prior[HK_SYNC_CDM] == 0);
+        dispatch->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        dispatch->sync.resolved.prior[HK_SYNC_CDM] == 0);
       /* And a query command right after it, on a queue of its own. */
       struct hk_queue *qq = new_queue(exact);
       struct hk_cmd_buffer *stamped = timestamp_cmd(AGX_CHIP_G17S, exact);
@@ -496,11 +516,11 @@ test_stamp_kind_isolation(void)
       struct hk_cs *copy = add(query, true);
       T("later query command resolves", submit(qq, query));
       T("later query command waits for the stamp",
-        exact ? copy->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-                   copy->sync.prior[HK_SYNC_CDM] == only->sync.index
-              : copy->sync.barrier[HK_SYNC_CDM] == 0);
+        exact ? copy->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+                   copy->sync.resolved.prior[HK_SYNC_CDM] == only->sync.resolved.index
+              : copy->sync.resolved.barrier[HK_SYNC_CDM] == 0);
       T("the stamp submission's compute command is the stamp",
-        stamp->sync.index == 1 && only->sync.index == 1);
+        stamp->sync.resolved.index == 1 && only->sync.resolved.index == 1);
    }
 }
 
@@ -704,14 +724,14 @@ test_precise_tile_evictions(void)
    struct hk_cmd_buffer *pair[] = {partial, full};
    T("partial then full in one submit retains dependency",
      hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL) &&
-     write->sync.barrier[HK_SYNC_VDM] == preserve->sync.index);
+     write->sync.resolved.barrier[HK_SYNC_VDM] == preserve->sync.resolved.index);
    q = new_queue(true);
    q->sync.precise_tile_evictions = true;
    q->drm.timeline_value = 1;
    struct hk_cmd_buffer *reverse[] = {full, partial};
    T("full then partial in one submit retains dependency",
      hk_sync_resolve_submit(q, reverse, 2, false, false, 0, NULL) &&
-     preserve->sync.barrier[HK_SYNC_VDM] == write->sync.index);
+     preserve->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
 
    q = new_queue(true);
    q->drm.timeline_value = 1;
@@ -783,7 +803,7 @@ test_xfer_write_order(void)
    struct hk_queue *queue = new_queue(true);
    T("ordered transfer resolves", submit(queue, cmd));
    T("pre-graphics waits for the exact transfer ordinal",
-     pre->sync.barrier[HK_SYNC_CDM] == xfer->sync.index);
+     pre->sync.resolved.barrier[HK_SYNC_CDM] == xfer->sync.resolved.index);
 
    /* Ordered at the next pass begin (an attachment). */
    cmd = new_cmd();
@@ -891,8 +911,8 @@ test_multiview_layer_preservation(void)
    struct hk_queue *queue = new_queue(true);
    T("multiview same command buffer submit", submit(queue, cmd));
    T("layer preservation resolves to exact earlier render",
-     sparse->sync.barrier[HK_SYNC_VDM] == first->sync.index &&
-     sparse->sync.barrier_ta[HK_SYNC_VDM] == first->sync.index);
+     sparse->sync.resolved.barrier[HK_SYNC_VDM] == first->sync.resolved.index &&
+     sparse->sync.resolved.barrier_ta[HK_SYNC_VDM] == first->sync.resolved.index);
 
    cmd = new_cmd();
    first = render_pass(cmd, image, 2, false);
@@ -911,8 +931,8 @@ test_multiview_layer_preservation(void)
    T("multiview across command buffers submit",
      hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
    T("across command buffers keeps layer store ordered",
-     sparse->sync.barrier[HK_SYNC_VDM] == first->sync.index &&
-     sparse->sync.barrier_ta[HK_SYNC_VDM] == first->sync.index);
+     sparse->sync.resolved.barrier[HK_SYNC_VDM] == first->sync.resolved.index &&
+     sparse->sync.resolved.barrier_ta[HK_SYNC_VDM] == first->sync.resolved.index);
 
    queue = new_queue(true);
    a = new_cmd(); b = new_cmd();
@@ -980,7 +1000,7 @@ test_resume_after_compute_clear(void)
    hk_sync_end_rendering(cmd, false);
    T("resume after compute clear submit", submit(new_queue(true), cmd));
    T("resumed instance resolves to the clear's compute prefix",
-     resumed->sync.barrier[HK_SYNC_CDM] == clear->sync.index);
+     resumed->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index);
 
    /* A new instance is not a continuation: a whole-tile pass keeps
     * overlapping the earlier one. */
@@ -1016,8 +1036,8 @@ test_loaded_color_preservation(void)
    struct hk_queue *queue = new_queue(true);
    T("loaded color submit", submit(queue, cmd));
    T("loaded color names the exact compute producer",
-     load->sync.barrier[HK_SYNC_CDM] == clear->sync.index &&
-     load->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+     load->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     load->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    cmd = new_cmd();
    clear = compute_clear_pass(cmd, image, 0, true);
@@ -1038,8 +1058,8 @@ test_loaded_color_preservation(void)
    T("loaded color across command buffers submit",
      hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
    T("loaded color across command buffers retains compute clear",
-     load->sync.barrier[HK_SYNC_CDM] == clear->sync.index &&
-     load->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+     load->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     load->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    a = new_cmd(); b = new_cmd();
    compute_clear_pass(a, image, 0, true);
@@ -1049,8 +1069,8 @@ test_loaded_color_preservation(void)
    T("unrelated color across command buffers submit",
      hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
    T("unrelated color across command buffers stays independent",
-     load->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-     load->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+     load->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+     load->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    cmd = new_cmd();
    clear = compute_clear_pass(cmd, image, 1, true);
@@ -1091,8 +1111,8 @@ test_compute_clear_layer_preservation(void)
    struct hk_queue *queue = new_queue(true);
    T("compute clear same command buffer submit", submit(queue, cmd));
    T("compute clear resolves to correct engine prefix",
-     sparse->sync.barrier[HK_SYNC_CDM] == clear->sync.index &&
-     sparse->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+     sparse->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     sparse->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    queue = new_queue(true);
    struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
@@ -1102,8 +1122,8 @@ test_compute_clear_layer_preservation(void)
    T("compute clear across command buffers submit",
      hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
    T("across command buffers names compute not render engine",
-     sparse->sync.barrier[HK_SYNC_CDM] == clear->sync.index &&
-     sparse->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+     sparse->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     sparse->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    queue = new_queue(true);
    a = new_cmd(); b = new_cmd();
@@ -1192,28 +1212,28 @@ test_history_tile_hazard_split(void)
    T("split history later submission",
      hk_sync_resolve_submit(q, single, 1, false, false, 0, NULL));
    T("split history whole render waits on X and history",
-     y->sync.barrier[HK_SYNC_VDM] == x->sync.index &&
-     y->sync.prior[HK_SYNC_VDM] == initial[HK_SYNC_VDM]);
+     y->sync.resolved.barrier[HK_SYNC_VDM] == x->sync.resolved.index &&
+     y->sync.resolved.prior[HK_SYNC_VDM] == initial[HK_SYNC_VDM]);
    T("split history tiling waits on history alone",
-     y->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     y->sync.prior_ta[HK_SYNC_VDM] == initial[HK_SYNC_VDM]);
+     y->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     y->sync.resolved.prior_ta[HK_SYNC_VDM] == initial[HK_SYNC_VDM]);
 
    /* Y goes in a later ioctl than X and Z. */
    struct drm_asahi_cmd_render_staged staged = {0};
    staged.render.legacy.legacy.flags = DRM_ASAHI_RENDER_STAGE_PREFIXES;
-   staged.render.legacy.prior_vdm = y->sync.prior[HK_SYNC_VDM];
-   staged.render.legacy.prior_cdm = y->sync.prior[HK_SYNC_CDM];
-   staged.stage_prefixes.ta_vdm_barrier = y->sync.barrier_ta[HK_SYNC_VDM];
-   staged.stage_prefixes.ta_prior_vdm = y->sync.prior_ta[HK_SYNC_VDM];
-   staged.stage_prefixes.ta_cdm_barrier = y->sync.barrier_ta[HK_SYNC_CDM];
-   staged.stage_prefixes.ta_prior_cdm = y->sync.prior_ta[HK_SYNC_CDM];
+   staged.render.legacy.prior_vdm = y->sync.resolved.prior[HK_SYNC_VDM];
+   staged.render.legacy.prior_cdm = y->sync.resolved.prior[HK_SYNC_CDM];
+   staged.stage_prefixes.ta_vdm_barrier = y->sync.resolved.barrier_ta[HK_SYNC_VDM];
+   staged.stage_prefixes.ta_prior_vdm = y->sync.resolved.prior_ta[HK_SYNC_VDM];
+   staged.stage_prefixes.ta_cdm_barrier = y->sync.resolved.barrier_ta[HK_SYNC_CDM];
+   staged.stage_prefixes.ta_prior_cdm = y->sync.resolved.prior_ta[HK_SYNC_CDM];
    struct drm_asahi_cmd_header h = {
       .cmd_type = DRM_ASAHI_CMD_RENDER,
       .size = sizeof(staged),
-      .vdm_barrier = y->sync.barrier[HK_SYNC_VDM],
-      .cdm_barrier = y->sync.barrier[HK_SYNC_CDM],
+      .vdm_barrier = y->sync.resolved.barrier[HK_SYNC_VDM],
+      .cdm_barrier = y->sync.resolved.barrier[HK_SYNC_CDM],
    };
-   const uint32_t vdm_before = z->sync.index;
+   const uint32_t vdm_before = z->sync.resolved.index;
    T("split history rebases",
      hk_drm_rebase_prior(&h, &staged, vdm_before, 0, initial, true));
    const uint64_t base = initial[HK_SYNC_VDM] + vdm_before;
@@ -1224,7 +1244,7 @@ test_history_tile_hazard_split(void)
       staged.stage_prefixes.ta_prior_vdm);
    T("split history tiling covers history", tiling >= initial[HK_SYNC_VDM]);
    T("split history whole covers X",
-     whole >= initial[HK_SYNC_VDM] + x->sync.index);
+     whole >= initial[HK_SYNC_VDM] + x->sync.resolved.index);
    T("split history tiling within whole", tiling <= whole);
 }
 
@@ -1290,10 +1310,10 @@ test_load_hazard_frag(void)
          T(N("two command buffers resolve"),
            hk_sync_resolve_submit(q, both, 2, false, false, 0, NULL));
          T(N("the loading pass's whole render waits for the earlier one"),
-           yb->sync.barrier[HK_SYNC_VDM] == xa->sync.index);
+           yb->sync.resolved.barrier[HK_SYNC_VDM] == xa->sync.resolved.index);
          T(N("and its tiling unless only whole tiles are loaded"),
-           yb->sync.barrier_ta[HK_SYNC_VDM] ==
-              (frag ? DRM_ASAHI_BARRIER_NONE : xa->sync.index));
+           yb->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              (frag ? DRM_ASAHI_BARRIER_NONE : xa->sync.resolved.index));
 
          /* Across submissions, the earlier one possibly still running. */
          struct hk_queue *h = new_queue(exact);
@@ -1309,14 +1329,14 @@ test_load_hazard_frag(void)
          T(N("later submission"), submit(h, later));
          if (exact) {
             T(N("whole render waits for the earlier submission"),
-              lb->sync.prior[HK_SYNC_VDM] == start);
+              lb->sync.resolved.prior[HK_SYNC_VDM] == start);
             T(N("tiling too unless only whole tiles are loaded"),
-              lb->sync.prior_ta[HK_SYNC_VDM] == (frag ? 0 : start));
+              lb->sync.resolved.prior_ta[HK_SYNC_VDM] == (frag ? 0 : start));
          } else {
             T(N("whole render waits for earlier ioctls"),
-              lb->sync.barrier[HK_SYNC_VDM] == 0);
+              lb->sync.resolved.barrier[HK_SYNC_VDM] == 0);
             T(N("tiling too unless only whole tiles are loaded"),
-              lb->sync.barrier_ta[HK_SYNC_VDM] ==
+              lb->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
                  (frag ? DRM_ASAHI_BARRIER_NONE : 0));
          }
       }
@@ -1390,9 +1410,9 @@ test_pass_software_graphics_dependencies(void)
    struct hk_queue *queue = new_queue(true);
    T("submit software graphics self-dependency", submit(queue, cmd));
    T("resumed capture resolves exact earlier CDM prefix",
-     resume->sync.barrier[HK_SYNC_CDM] == first_pre->sync.index);
+     resume->sync.resolved.barrier[HK_SYNC_CDM] == first_pre->sync.resolved.index);
    T("render resolves exact resumed CDM prefix",
-     second->sync.barrier[HK_SYNC_CDM] == resume->sync.index);
+     second->sync.resolved.barrier[HK_SYNC_CDM] == resume->sync.resolved.index);
 
    cmd = new_cmd();
    add(cmd, true);
@@ -1447,9 +1467,9 @@ test_g17p_vertex_after_memory_writers(void)
       struct hk_queue *queue = new_queue(true);
       T("G17P memory-writer submit", submit(queue, cmd));
       T("G17P resolved vertex half",
-        next->sync.barrier[HK_SYNC_VDM] == 2 &&
-        next->sync.barrier_ta[HK_SYNC_VDM] == (writes ? 2 : 1) &&
-        next->sync.ta_split == !writes);
+        next->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        next->sync.resolved.barrier_ta[HK_SYNC_VDM] == (writes ? 2 : 1) &&
+        next->sync.resolved.ta_split == !writes);
 
       /* The requirement carried into a later submission (the second
        * barrier's) narrows the same way. */
@@ -1457,8 +1477,8 @@ test_g17p_vertex_after_memory_writers(void)
       struct hk_cs *carried = add(later, false);
       T("G17P carried submit", submit(queue, later));
       T("G17P carried vertex half",
-        carried->sync.prior[HK_SYNC_VDM] == 2 &&
-        carried->sync.prior_ta[HK_SYNC_VDM] == (writes ? 2 : 1));
+        carried->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+        carried->sync.resolved.prior_ta[HK_SYNC_VDM] == (writes ? 2 : 1));
    }
 
    /* A render whose attachments can alias other memory writes memory with
@@ -1498,10 +1518,10 @@ test_g17p_vertex_after_memory_writers(void)
       T("alias-image render submit", submit(aq, ac));
       T("alias-image render submit-time gen check",
         ((aliased->sync.kind & HK_SYNC_GFX_MEM) != 0) == (stale != 0) &&
-        after_alias->sync.barrier[HK_SYNC_VDM] == 1 &&
-        after_alias->sync.barrier_ta[HK_SYNC_VDM] ==
+        after_alias->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        after_alias->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
            (stale ? 1 : DRM_ASAHI_BARRIER_NONE) &&
-        after_alias->sync.ta_split == !stale);
+        after_alias->sync.resolved.ta_split == !stale);
    }
 
    struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
@@ -1660,14 +1680,14 @@ test_image_barrier_vertex_class(void)
    struct hk_queue *queue = new_queue(true);
    T("image class submit", submit(queue, cmd));
    T("plain render splits its vertex half off",
-     plain->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     plain->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-     (plain->sync.barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
-      plain->sync.prior[HK_SYNC_VDM] != 0));
+     plain->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     plain->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+     (plain->sync.resolved.barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+      plain->sync.resolved.prior[HK_SYNC_VDM] != 0));
    T("image-reading render keeps its vertex half ordered",
-     reader->sync.barrier_ta[HK_SYNC_VDM] ==
-        reader->sync.barrier[HK_SYNC_VDM] &&
-     reader->sync.prior_ta[HK_SYNC_VDM] == reader->sync.prior[HK_SYNC_VDM]);
+     reader->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+        reader->sync.resolved.barrier[HK_SYNC_VDM] &&
+     reader->sync.resolved.prior_ta[HK_SYNC_VDM] == reader->sync.resolved.prior[HK_SYNC_VDM]);
 
    /* Carried into a later command buffer of the same submission. */
    struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
@@ -1681,11 +1701,11 @@ test_image_barrier_vertex_class(void)
    T("carried image class submit",
      hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
    T("carried image class leaves a plain vertex half unordered",
-     plain->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     plain->sync.prior_ta[HK_SYNC_VDM] == 0);
+     plain->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     plain->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
    T("carried image class orders an image-reading vertex half",
-     reader->sync.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
-     reader->sync.prior_ta[HK_SYNC_VDM] != 0);
+     reader->sync.resolved.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
+     reader->sync.resolved.prior_ta[HK_SYNC_VDM] != 0);
 
    /* Pre-graphics work without software pre-rasterization stages skips
     * HK_SYNC_GFX_IMG unless the render pass spills colour attachments and
@@ -1806,22 +1826,22 @@ test_vertex_image_bloom(void)
    T("bloom cross-submit consumers", submit(q, s2));
 
    T("cross-submit disjoint bloom skips prior renders on VDM TA",
-     c_disjoint->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     c_disjoint->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-     c_disjoint->sync.prior[HK_SYNC_VDM] == 2 &&
-     c_disjoint->sync.ta_split);
+     c_disjoint->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     c_disjoint->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+     c_disjoint->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+     c_disjoint->sync.resolved.ta_split);
    T("cross-submit matching bloom waits on exact matching ordinal 1, not 2",
-     c_match_a->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     c_match_a->sync.prior_ta[HK_SYNC_VDM] == 1 &&
-     c_match_a->sync.prior[HK_SYNC_VDM] == 2 &&
-     c_match_a->sync.ta_split);
+     c_match_a->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     c_match_a->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+     c_match_a->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+     c_match_a->sync.resolved.ta_split);
    T("cross-submit empty bloom (null descriptors) skips prior renders",
-     c_zero->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-     c_zero->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-     c_zero->sync.ta_split);
+     c_zero->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     c_zero->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+     c_zero->sync.resolved.ta_split);
    T("cross-submit unsafe reader waits on full prior ordinal 2",
-     c_unsafe->sync.prior_ta[HK_SYNC_VDM] == 2 &&
-     !c_unsafe->sync.ta_split);
+     c_unsafe->sync.resolved.prior_ta[HK_SYNC_VDM] == 2 &&
+     !c_unsafe->sync.resolved.ta_split);
 
    /* Cross-submit ring eviction stays conservative at evicted ordinal. */
    struct hk_queue *qe = new_queue(true);
@@ -1839,9 +1859,9 @@ test_vertex_image_bloom(void)
    hk_sync_vertex_images_bloom(sc, c_ev, b_c);
    T("bloom eviction consumer submit", submit(qe, sc));
    T("cross-submit ring eviction waits conservatively on evicted ordinal",
-     c_ev->sync.prior_ta[HK_SYNC_VDM] == 4 &&
-     c_ev->sync.prior[HK_SYNC_VDM] == HK_SYNC_RECENT_VDM_ATT + 4 &&
-     c_ev->sync.ta_split);
+     c_ev->sync.resolved.prior_ta[HK_SYNC_VDM] == 4 &&
+     c_ev->sync.resolved.prior[HK_SYNC_VDM] == HK_SYNC_RECENT_VDM_ATT + 4 &&
+     c_ev->sync.resolved.ta_split);
 
    /* Legacy queue (exact_prior == false) falls back conservatively. */
    struct hk_queue *ql = new_queue(false);
@@ -1857,8 +1877,8 @@ test_vertex_image_bloom(void)
    T("legacy bloom submit",
      hk_sync_resolve_submit(ql, lpair, 2, false, false, 0, NULL));
    T("legacy queue keeps conservative vertex wait",
-     lr->sync.barrier_ta[HK_SYNC_VDM] == lr->sync.barrier[HK_SYNC_VDM] &&
-     lr->sync.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
+     lr->sync.resolved.barrier_ta[HK_SYNC_VDM] == lr->sync.resolved.barrier[HK_SYNC_VDM] &&
+     lr->sync.resolved.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
 }
 
 /* A layout transition the driver performs as work (the metadata clear of a
@@ -2038,8 +2058,8 @@ test_discard_transition(void)
    T("transitions across command buffers submit",
      hk_sync_resolve_submit(new_queue(true), pair, 2, false, false, 0, NULL));
    T("a later command buffer's transition waits on the earlier ones",
-     later->sync.barrier[HK_SYNC_CDM] != DRM_ASAHI_BARRIER_NONE ||
-        later->sync.prior[HK_SYNC_CDM] != 0);
+     later->sync.resolved.barrier[HK_SYNC_CDM] != DRM_ASAHI_BARRIER_NONE ||
+        later->sync.resolved.prior[HK_SYNC_CDM] != 0);
 
    /* Queue family acquire: the source stages are ignored by default. */
    const VkImageMemoryBarrier2 acquire = {
@@ -2119,8 +2139,8 @@ test_discard_transition(void)
         !dispatch->sync.dep[HK_SYNC_VDM].cut);
    T("host event set before submission submits",
      submit(new_queue(true), cmd) &&
-        clear->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-        dispatch->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+        clear->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        dispatch->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
 
    /* A device-set event, and a legacy wait on host and device events (the
     * common lowering's pipeline barrier names both source stages), keep the
@@ -2259,28 +2279,28 @@ test_discard_transition_carry(void)
             /* The render is VDM command 1 and the copy CDM command 1, of
              * this ioctl or (split, exact) as an absolute position. */
             const bool waits_render =
-               split ? clear->sync.prior[HK_SYNC_VDM] == 1
-                     : clear->sync.barrier[HK_SYNC_VDM] == 1;
+               split ? clear->sync.resolved.prior[HK_SYNC_VDM] == 1
+                     : clear->sync.resolved.barrier[HK_SYNC_VDM] == 1;
             const bool no_render =
-               clear->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-               clear->sync.prior[HK_SYNC_VDM] == 0;
+               clear->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+               clear->sync.resolved.prior[HK_SYNC_VDM] == 0;
             if (t) {
                T("chained discard waits on the earlier render", waits_render);
             } else {
                T("discard does not take the carried transfer requirement",
                  no_render);
                T("its consumer does not wait on the render",
-                 dispatch->sync.barrier[HK_SYNC_VDM] ==
+                 dispatch->sync.resolved.barrier[HK_SYNC_VDM] ==
                        DRM_ASAHI_BARRIER_NONE &&
-                    dispatch->sync.prior[HK_SYNC_VDM] == 0);
+                    dispatch->sync.resolved.prior[HK_SYNC_VDM] == 0);
             }
             T("discard follows earlier transfer work",
-              split ? clear->sync.prior[HK_SYNC_CDM] == 1
-                    : clear->sync.barrier[HK_SYNC_CDM] == copy->sync.index);
+              split ? clear->sync.resolved.prior[HK_SYNC_CDM] == 1
+                    : clear->sync.resolved.barrier[HK_SYNC_CDM] == copy->sync.resolved.index);
             T("a later copy keeps the carried requirement",
-              t || (split ? later->sync.prior[HK_SYNC_VDM] == 1
-                          : later->sync.barrier[HK_SYNC_VDM] ==
-                               render->sync.index));
+              t || (split ? later->sync.resolved.prior[HK_SYNC_VDM] == 1
+                          : later->sync.resolved.barrier[HK_SYNC_VDM] ==
+                               render->sync.resolved.index));
          }
       }
    }
@@ -2306,8 +2326,8 @@ test_discard_transition_carry(void)
    T("merged transition submits",
      hk_sync_resolve_submit(new_queue(true), pair, 2, false, false, 0, NULL));
    T("merged transition does not take the carried transfer requirement",
-     dispatch->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-        dispatch->sync.prior[HK_SYNC_VDM] == 0);
+     dispatch->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        dispatch->sync.resolved.prior[HK_SYNC_VDM] == 0);
 
    /* Merging a pre-graphics CDM stream that carries a geometry heap slot into
     * a preceding compute stream preserves the heap slot and slot pointer. */
@@ -2337,15 +2357,15 @@ test_chain_first_skips_empty_buffers(void)
       T("chain [empty, compute, render]",
         hk_sync_resolve_submit(q, ecr, 3, false, true, 0, NULL));
       T("chain first command has no barrier",
-        compute->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           compute->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+        compute->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           compute->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
       T("chain no barrier on VDM before any render",
-        render->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+        render->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
       T("chain render follows the first compute",
-        render->sync.barrier[HK_SYNC_CDM] == 1);
+        render->sync.resolved.barrier[HK_SYNC_CDM] == 1);
       T("chain vertex half matches",
-        render->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           render->sync.barrier_ta[HK_SYNC_CDM] == 1);
+        render->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
 
       q = new_queue(exact);
       empty = new_cmd();
@@ -2357,10 +2377,10 @@ test_chain_first_skips_empty_buffers(void)
       T("chain [empty, render, compute]",
         hk_sync_resolve_submit(q, erc, 3, false, true, 0, NULL));
       T("chain no barrier on CDM before any compute",
-        compute->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-           compute->sync.barrier[HK_SYNC_VDM] == 1 &&
-           render->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           render->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+        compute->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           compute->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           render->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           render->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
 
       /* Unchanged when the first command buffer has work. */
       q = new_queue(exact);
@@ -2372,9 +2392,9 @@ test_chain_first_skips_empty_buffers(void)
       T("chain [compute, render]",
         hk_sync_resolve_submit(q, cr, 2, false, true, 0, NULL));
       T("chain [compute, render] render follows compute",
-        compute->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-           render->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           render->sync.barrier[HK_SYNC_CDM] == 1);
+        compute->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           render->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           render->sync.resolved.barrier[HK_SYNC_CDM] == 1);
 
       /* No command at all: nothing to chain. */
       q = new_queue(exact);
@@ -2399,6 +2419,8 @@ test_repeated_recording(void)
          hk_sync_barrier(i < 2 ? a : b, HK_SYNC_ALL, HK_SYNC_ALL);
          add(i < 2 ? a : b, true);
       }
+      a->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      hk_sync_assign_submit_slots(a);
       struct hk_cmd_buffer *cmds[] = {a, b, a};
       struct hk_sync_resolved out[6];
       T("repeated recording submission",
@@ -2414,6 +2436,36 @@ test_repeated_recording(void)
       T("repeated recording ordinals",
         !(mode & 1) || q->sync.submitted[HK_SYNC_CDM] == 6);
    }
+}
+
+/* The same recording can have a different compute prefix on each queue. */
+static void
+test_simultaneous_recording(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   cmd->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   struct hk_cs *producer = add(cmd, true);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *consumer = add(cmd, false);
+   hk_sync_assign_submit_slots(cmd);
+
+   unsigned char producer_sync[sizeof(producer->sync)];
+   unsigned char consumer_sync[sizeof(consumer->sync)];
+   memcpy(producer_sync, &producer->sync, sizeof(producer_sync));
+   memcpy(consumer_sync, &consumer->sync, sizeof(consumer_sync));
+
+   struct hk_queue *q1 = new_queue(true), *q2 = new_queue(true);
+   struct hk_cmd_buffer *cmds[] = {cmd};
+   struct hk_sync_resolved first[2], second[2];
+   T("two queues resolve the same simultaneous-use recording",
+     hk_sync_resolve_submit(q1, cmds, 1, false, false, 0, first) &&
+     hk_sync_resolve_submit(q2, cmds, 1, true, false, 0, second));
+   T("each queue reads its own positions and prefixes",
+     first[0].index == 1 && first[1].barrier[HK_SYNC_CDM] == 1 &&
+     second[0].index == 2 && second[1].barrier[HK_SYNC_CDM] == 2);
+   T("simultaneous-use recording retains its full sync state",
+     memcmp(producer_sync, &producer->sync, sizeof(producer_sync)) == 0 &&
+     memcmp(consumer_sync, &consumer->sync, sizeof(consumer_sync)) == 0);
 }
 
 /* Native ray tracing sends the extended compute command, which only a
@@ -2446,8 +2498,8 @@ check_classic_packet(struct hk_cs *cs, const unsigned prefix[2],
                       const uint64_t base[2], bool exact)
 {
    struct drm_asahi_cmd_header packet = agx_cmd_header(
-      cs->type == HK_CS_CDM, cs->sync.barrier[0], cs->sync.barrier[1]);
-   uint64_t prior[2] = {cs->sync.prior[0], cs->sync.prior[1]};
+      cs->type == HK_CS_CDM, cs->sync.resolved.barrier[0], cs->sync.resolved.barrier[1]);
+   uint64_t prior[2] = {cs->sync.resolved.prior[0], cs->sync.resolved.prior[1]};
    T("classic payload prefix", hk_drm_serialize_prefix(
         &packet, prior, prefix[0], prefix[1], base, exact));
    const unsigned barriers[2] = {packet.vdm_barrier, packet.cdm_barrier};
@@ -2531,8 +2583,8 @@ test_classic_submission_order(void)
    add(cmd, false);
    struct hk_cs *compute = add(cmd, true);
    T("native independent submission", submit(q, cmd));
-   T("native remains unordered", compute->sync.barrier[0] ==
-      DRM_ASAHI_BARRIER_NONE && compute->sync.prior[0] == 0);
+   T("native remains unordered", compute->sync.resolved.barrier[0] ==
+      DRM_ASAHI_BARRIER_NONE && compute->sync.resolved.prior[0] == 0);
 }
 
 static void
@@ -2590,7 +2642,7 @@ test_direct_single_footprints(void)
                struct hk_cmd_buffer *cmds[] = {new_cmd(), new_cmd()};
                struct hk_cs **streams = test_alloc(
                   sizeof(*streams) * MAX2(1, 2 * sizes[s]));
-               struct hk_sync_stream *saved = test_alloc(
+               struct hk_sync_resolved *saved = test_alloc(
                   sizeof(*saved) * MAX2(1, 2 * sizes[s]));
                unsigned n = 0;
                for (unsigned c = 0; c < count; ++c) {
@@ -2610,16 +2662,18 @@ test_direct_single_footprints(void)
                   const bool flush = r % 7 == 0, chain = r % 3 == 0;
                   same &= hk_sync_resolve_submit(a, cmds, count, flush, chain, completed, NULL);
                   for (unsigned j = 0; j < n; ++j)
-                     saved[j] = streams[j]->sync;
+                     saved[j] = streams[j]->sync.resolved;
                   same &= hk_sync_resolve_submit(b, cmds, count, flush, chain, completed, NULL);
                   for (unsigned j = 0; j < n; ++j) {
-                     same &= saved[j].index == streams[j]->sync.index &&
-                             saved[j].ta_split == streams[j]->sync.ta_split;
+                     const struct hk_sync_resolved *sync =
+                        &streams[j]->sync.resolved;
+                     same &= saved[j].index == sync->index &&
+                             saved[j].ta_split == sync->ta_split;
                      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-                        same &= saved[j].barrier[sq] == streams[j]->sync.barrier[sq] &&
-                                saved[j].prior[sq] == streams[j]->sync.prior[sq] &&
-                                saved[j].barrier_ta[sq] == streams[j]->sync.barrier_ta[sq] &&
-                                saved[j].prior_ta[sq] == streams[j]->sync.prior_ta[sq];
+                        same &= saved[j].barrier[sq] == sync->barrier[sq] &&
+                                saved[j].prior[sq] == sync->prior[sq] &&
+                                saved[j].barrier_ta[sq] == sync->barrier_ta[sq] &&
+                                saved[j].prior_ta[sq] == sync->prior_ta[sq];
                      }
                   }
                   same &= a->sync.recent_count == b->sync.recent_count &&
@@ -2704,7 +2758,7 @@ test_draw_indirect_scope(void)
    }
 }
 
-/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G16G, G17P, M5) keep independent
+/* U1/U2: single-die AGX3 chips (native AGX3B and single-die M5) keep
  * compute streams split so later barriers do not retroactively stall earlier
  * compute behind a render or delay a graphics consumer behind independent
  * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
@@ -2714,7 +2768,7 @@ test_cdm_overlap_splits(void)
    unsigned tested = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(end_stamp_chips); ++i) {
       const enum agx_chip chip = end_stamp_chips[i];
-      if (!agx_chip_has_cap(chip, AGX_CAP_CDM_OVERLAP_SPLIT))
+      if (!agx_chip_is_agx3_single_die(chip))
          continue;
       tested++;
 
@@ -2741,9 +2795,9 @@ test_cdm_overlap_splits(void)
            hk_sync_merge_delays(cmd, c1, c2));
          T("U1 same-CB resolves", submit(q, cmd));
          T("U1 same-CB C1 has no VDM barrier, C2 waits for R1",
-           c1->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           c1->sync.prior[HK_SYNC_VDM] == 0 &&
-           c2->sync.barrier[HK_SYNC_VDM] == 1);
+           c1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
       }
 
       /* U1 cross-CB prior: CB1(R1), CB2(C1 -> barrier(GFX->COMPUTE) -> C2) */
@@ -2772,8 +2826,8 @@ test_cdm_overlap_splits(void)
            hk_sync_merge_delays(cb2, c1, c2));
          T("U1 cross-CB CB2 resolves", submit(q, cb2));
          T("U1 cross-CB C1 prior_vdm=0, C2 prior_vdm=1",
-           c1->sync.prior[HK_SYNC_VDM] == 0 &&
-           c2->sync.prior[HK_SYNC_VDM] == 1);
+           c1->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+           c2->sync.resolved.prior[HK_SYNC_VDM] == 1);
       }
 
       /* U2 same-CB: C1 -> barrier(COMPUTE->GFX) -> C2(indep) -> R1 */
@@ -2798,7 +2852,7 @@ test_cdm_overlap_splits(void)
            hk_sync_merge_delays(cmd, c1, c2));
          T("U2 same-CB resolves", submit(q, cmd));
          T("U2 same-CB R1 barrier_cdm=1 while C2 index=2",
-           r1->sync.barrier[HK_SYNC_CDM] == 1 && c2->sync.index == 2);
+           r1->sync.resolved.barrier[HK_SYNC_CDM] == 1 && c2->sync.resolved.index == 2);
       }
 
       /* U2 cross-CB: CB1(C1 -> barrier(COMPUTE->GFX) -> C2), CB2(R1) */
@@ -2822,7 +2876,7 @@ test_cdm_overlap_splits(void)
          r1->stats.cmds = 1;
          T("U2 cross-CB CB2 resolves", submit(q, cb2));
          T("U2 cross-CB R1 prior_cdm=1 (C1) not 2 (C2)",
-           r1->sync.prior[HK_SYNC_CDM] == 1 && q->sync.submitted[HK_SYNC_CDM] == 2);
+           r1->sync.resolved.prior[HK_SYNC_CDM] == 1 && q->sync.submitted[HK_SYNC_CDM] == 2);
       }
 
       /* Pure compute chain with ALL_COMMANDS -> ALL_COMMANDS must NOT split C1
@@ -2865,8 +2919,8 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15, G17D) do not enable compute overlap splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15G, AGX_CHIP_G17D};
+   /* Multi-die G17D does not enable compute overlap splits. */
+   const enum agx_chip excluded[] = {AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);
@@ -2874,7 +2928,7 @@ test_cdm_overlap_splits(void)
       c1->stats.cmds = 1;
       hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
       hk_sync_check_cs(cmd);
-      T("unmeasured chip keeps C1 open (no extra CDM split)",
+      T("multi-die G17D keeps C1 open (no extra CDM split)",
         cmd->current_cs.cs == c1);
    }
 }
@@ -2915,8 +2969,8 @@ test_compute_self_cut(void)
               c3->sync.dep[HK_SYNC_CDM].cut == c2);
             T("self cut: resolves", submit(new_queue(exact), cmd));
             T("self cut: B's barrier names c2",
-              c2->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-              c3->sync.barrier[HK_SYNC_CDM] == c2->sync.index);
+              c2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+              c3->sync.resolved.barrier[HK_SYNC_CDM] == c2->sync.resolved.index);
          }
 
          /* c2 already waits for c1: B goes into c2. */
@@ -3146,6 +3200,48 @@ test_compute_self_cut(void)
    }
 }
 
+static void
+test_retired_history(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *compute = new_cmd();
+   struct hk_cmd_buffer *render = new_cmd();
+   add(compute, true);
+   add(render, false);
+   struct hk_cmd_buffer *empty = new_cmd();
+
+   for (unsigned i = 1; i <= 2 * HK_SYNC_RETIRED_RING; ++i) {
+      q->drm.timeline_value = i;
+      struct hk_cmd_buffer *cb = (i & 1) ? compute : render;
+      T("record a mixed-engine submission",
+        hk_sync_resolve_submit(q, &cb, 1, false, false, 0, NULL));
+   }
+   uint64_t point = HK_SYNC_RETIRED_RING;
+   T("an evicted point cannot credit a newer submission",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == 0 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == 0);
+   for (unsigned i = 1; i <= HK_SYNC_RETIRED_RING; ++i) {
+      ++point;
+      T("consume only the completed prefix across wrap",
+        hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+        q->sync.retired_ord[HK_SYNC_VDM] == point / 2 &&
+        q->sync.retired_ord[HK_SYNC_CDM] == (point + 1) / 2 &&
+        q->sync.retired_count == HK_SYNC_RETIRED_RING - i);
+   }
+
+   q->drm.timeline_value = point + 3;
+   T("record higher point", hk_sync_resolve_submit(q, &render, 1, false, false, point, NULL));
+   q->drm.timeline_value = point;
+   T("record earlier point after completion check",
+     hk_sync_resolve_submit(q, &compute, 1, false, false, point, NULL));
+   T("repeated completion check sees the cumulative ordinals at the inserted point",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == point / 2 + 1 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == point / 2 + 1 &&
+     q->sync.retired_count == 0);
+}
+
 int
 main(void)
 {
@@ -3153,6 +3249,8 @@ main(void)
    test_classic_submission_order();
    if (!test_context)
       return EXIT_FAILURE;
+   test_submit_stream_count();
+   test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
@@ -3173,6 +3271,7 @@ main(void)
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
    test_repeated_recording();
+   test_simultaneous_recording();
    test_rt_kernel_gate();
    test_timestamp_execution_scopes();
    test_timestamp_reused_compute();
@@ -3195,7 +3294,7 @@ main(void)
       struct hk_cs *g = add(lc, false);
       T("long submission resolves", submit(lq, lc));
       T("far wait becomes an ordinal",
-        g->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE && g->sync.prior[1] == n);
+        g->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE && g->sync.resolved.prior[1] == n);
    }
 
    /* Each matching destination retains the exact old source prefix, including
@@ -3208,27 +3307,27 @@ main(void)
    T("first submit", submit(q, a));
    T("later graphics submit", submit(q, b));
    T("exact old compute prefix",
-     d->sync.prior[1] == 1 && d->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[1] == 1 && d->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE);
    struct hk_cmd_buffer *c = new_cmd();
    struct hk_cs *i = add(c, true);
    T("unrelated compute submit", submit(q, c));
    T("unrelated compute no graphics dependency",
-     i->sync.prior[0] == 0 && i->sync.barrier[0] == DRM_ASAHI_BARRIER_NONE);
+     i->sync.resolved.prior[0] == 0 && i->sync.resolved.barrier[0] == DRM_ASAHI_BARRIER_NONE);
    T("repeat recorded graphics", submit(q, b));
    T("repeat still names original1 not newer2",
-     d->sync.prior[1] == 1 && d->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[1] == 1 && d->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE);
    c = new_cmd();
    add(c, true);
    hk_sync_barrier(c, HK_SYNC_COMPUTE, HK_SYNC_GFX);
    T("new tail submit", submit(q, c));
    T("repeat after new barrier", submit(q, b));
-   T("new tail names compute3", d->sync.prior[1] == 3);
+   T("new tail names compute3", d->sync.resolved.prior[1] == 3);
    struct hk_queue *isolated = new_queue(true);
    T("other queue same CB", submit(isolated, b));
    T("queue isolation no inherited dependency",
-     d->sync.prior[1] == 0 && d->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[1] == 0 && d->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE);
    T("original queue same CB again", submit(q, b));
-   T("no baked queue-specific prior in recording", d->sync.prior[1] == 3);
+   T("no baked queue-specific prior in recording", d->sync.resolved.prior[1] == 3);
    q = new_queue(true);
    a = new_cmd();
    b = new_cmd();
@@ -3240,7 +3339,7 @@ main(void)
    T("barrier-only submit", submit(q, b));
    T("barrier-only destination", submit(q, c));
    T("barrier-only prior render1",
-     d->sync.prior[0] == 1 && d->sync.barrier[0] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[0] == 1 && d->sync.resolved.barrier[0] == DRM_ASAHI_BARRIER_NONE);
    q = new_queue(true);
    a = new_cmd();
    b = new_cmd();
@@ -3250,7 +3349,7 @@ main(void)
    struct hk_cmd_buffer *pair[] = {a, b};
    T("same-submit", hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
    T("same-submit keeps relative1",
-     d->sync.barrier[1] == 1 && d->sync.prior[1] == 0);
+     d->sync.resolved.barrier[1] == 1 && d->sync.resolved.prior[1] == 0);
    q = new_queue(true);
    a = new_cmd();
    hk_sync_barrier(a, HK_SYNC_COMPUTE, HK_SYNC_GFX);
@@ -3259,7 +3358,7 @@ main(void)
    d = add(b, false);
    T("empty source destination", submit(q, b));
    T("empty source no future dependency",
-     d->sync.prior[1] == 0 && d->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[1] == 0 && d->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE);
    q = new_queue(true);
    T("synthetic SSTT only", hk_sync_resolve_submit(q, NULL, 0, true, false, 0, NULL));
    T("SSTT increments actual CDM ordinal",
@@ -3270,7 +3369,7 @@ main(void)
    b = new_cmd();
    d = add(b, false);
    T("destination after SSTT tail", submit(q, b));
-   T("SSTT historical dependency1", d->sync.prior[1] == 1);
+   T("SSTT historical dependency1", d->sync.resolved.prior[1] == 1);
    q = new_queue(false);
    a = new_cmd();
    b = new_cmd();
@@ -3280,16 +3379,16 @@ main(void)
    T("legacy source", submit(q, a));
    T("legacy destination", submit(q, b));
    T("legacy unchanged no new history",
-     d->sync.prior[1] == 0 && q->sync.submitted[1] == 0 &&
-        d->sync.barrier[1] == DRM_ASAHI_BARRIER_NONE);
+     d->sync.resolved.prior[1] == 0 && q->sync.submitted[1] == 0 &&
+        d->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE);
    q = new_queue(true);
    q->sync.submitted[1] = UINT64_MAX;
    a = new_cmd();
    d = add(a, true);
-   d->sync.index = 73;
+   d->sync.resolved.index = 73;
    T("ordinal overflow rejected", !submit(q, a));
    T("overflow no counter/stream mutation",
-     q->sync.submitted[1] == UINT64_MAX && d->sync.index == 73);
+     q->sync.submitted[1] == UINT64_MAX && d->sync.resolved.index == 73);
    struct drm_asahi_cmd_render_with_prior r = {0};
    struct drm_asahi_cmd_header h = {.cmd_type = DRM_ASAHI_CMD_RENDER,
                                     .size = sizeof(r),
@@ -3335,12 +3434,12 @@ main(void)
    T("SSTT plus application",
      hk_sync_resolve_submit(q, single, 1, true, false, 0, NULL));
    T("SSTT plus app counters", q->sync.submitted[1] == 2 &&
-                                  d->sync.index == 2 &&
-                                  d->sync.barrier[1] == 1);
+                                  d->sync.resolved.index == 2 &&
+                                  d->sync.resolved.barrier[1] == 1);
    b = new_cmd();
    d = add(b, false);
    T("SSTT app later destination", submit(q, b));
-   T("SSTT app exact prefix2", d->sync.prior[1] == 2);
+   T("SSTT app exact prefix2", d->sync.resolved.prior[1] == 2);
    /* A later barrier-only buffer with both source kinds keeps distinct engine
     * ordinals. */
    q = new_queue(true);
@@ -3355,7 +3454,7 @@ main(void)
    d = add(c, true);
    T("all-kind destination", submit(q, c));
    T("VDM CDM order",
-     d->sync.prior[HK_SYNC_VDM] == 1 && d->sync.prior[HK_SYNC_CDM] == 1);
+     d->sync.resolved.prior[HK_SYNC_VDM] == 1 && d->sync.resolved.prior[HK_SYNC_CDM] == 1);
    /* A submission past the 16-bit relative fields resolves (far waits become
     * ordinals) and the queue counts every command. */
    q = new_queue(true);
@@ -3487,13 +3586,13 @@ main(void)
       struct hk_cs *cs_vdm = add(s1, false);
       T("ta dedup consumer submit", submit(tq, s1));
       T("compute dedup matches main and TA fields",
-        cs_cdm->sync.prior[HK_SYNC_VDM] == 1 &&
-           cs_cdm->sync.prior_ta[HK_SYNC_VDM] == 1 &&
-           cs_cdm->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-           cs_cdm->sync.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+        cs_cdm->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           cs_cdm->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+           cs_cdm->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           cs_cdm->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
       T("render fragment-only barrier still splits TA",
-        cs_vdm->sync.prior[HK_SYNC_VDM] == 1 &&
-           cs_vdm->sync.prior_ta[HK_SYNC_VDM] == 0 && cs_vdm->sync.ta_split);
+        cs_vdm->sync.resolved.prior[HK_SYNC_VDM] == 1 &&
+           cs_vdm->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 && cs_vdm->sync.resolved.ta_split);
    }
    /* hk_queue_note_signalled() advances monotonically without regressing. */
    {
@@ -3544,16 +3643,16 @@ main(void)
       memset(q->sync.wait_floor, 0, sizeof(q->sync.wait_floor));
 
       T("floor: render waits through the producer",
-        r->sync.prior[HK_SYNC_VDM] >= floor_vdm &&
-        r->sync.prior[HK_SYNC_CDM] >= floor_cdm &&
-        r->sync.prior_ta[HK_SYNC_VDM] >= floor_vdm &&
-        r->sync.prior_ta[HK_SYNC_CDM] >= floor_cdm);
+        r->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm &&
+        r->sync.resolved.prior[HK_SYNC_CDM] >= floor_cdm &&
+        r->sync.resolved.prior_ta[HK_SYNC_VDM] >= floor_vdm &&
+        r->sync.resolved.prior_ta[HK_SYNC_CDM] >= floor_cdm);
       T("floor: compute waits through the producer",
-        k->sync.prior[HK_SYNC_VDM] >= floor_vdm &&
-        k->sync.prior[HK_SYNC_CDM] >= floor_cdm);
+        k->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm &&
+        k->sync.resolved.prior[HK_SYNC_CDM] >= floor_cdm);
       T("floor: in-submission wait kept",
-        r2->sync.barrier[HK_SYNC_CDM] == 1 &&
-        r2->sync.prior[HK_SYNC_VDM] >= floor_vdm);
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm);
 
       /* Deferred host flush on a barrier-only submission also respects
        * wait_floor when no stream ran on either subqueue. */
@@ -3577,9 +3676,9 @@ main(void)
       struct hk_cs *n = add(next, true);
       T("floor: next resolves", submit(q, next));
       T("floor: not carried to the next submission",
-        n->sync.prior[HK_SYNC_VDM] == 0 && n->sync.prior[HK_SYNC_CDM] == 0 &&
-        n->sync.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
-        n->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+        n->sync.resolved.prior[HK_SYNC_VDM] == 0 && n->sync.resolved.prior[HK_SYNC_CDM] == 0 &&
+        n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
    }
    test_vertex_image_bloom();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
@@ -3630,7 +3729,7 @@ main(void)
       T("retired-prior s2 unretired",
         hk_sync_resolve_submit(rq, &s2, 1, false, false, 0, NULL));
       T("retired-prior keeps unretired GFX_MEM prior_ta",
-        r2->sync.prior[HK_SYNC_VDM] == 1 && r2->sync.prior_ta[HK_SYNC_VDM] == 1);
+        r2->sync.resolved.prior[HK_SYNC_VDM] == 1 && r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
 
       /* Submit 3 (point 12): point 10 has retired (completed = 10), point 11
        * is still live -> prior_ta[VDM] (1) prunes to 0 while prior[VDM] (2)
@@ -3641,8 +3740,8 @@ main(void)
       T("retired-prior s3 partial retirement",
         hk_sync_resolve_submit(rq, &s3, 1, false, false, 10, NULL));
       T("retired-prior prunes retired prior_ta while keeping live fragment prior",
-        r3->sync.prior[HK_SYNC_VDM] == 2 && r3->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-           r3->sync.ta_split);
+        r3->sync.resolved.prior[HK_SYNC_VDM] == 2 && r3->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+           r3->sync.resolved.ta_split);
 
       /* Submit 4 (point 13): everything through point 12 has retired -> both
        * prior and prior_ta prune to 0 and ta_split clears. */
@@ -3652,8 +3751,122 @@ main(void)
       T("retired-prior s4 full retirement",
         hk_sync_resolve_submit(rq, &s4, 1, false, false, 12, NULL));
       T("retired-prior clears both priors and ta_split when all retired",
-        r4->sync.prior[HK_SYNC_VDM] == 0 && r4->sync.prior_ta[HK_SYNC_VDM] == 0 &&
-           !r4->sync.ta_split);
+        r4->sync.resolved.prior[HK_SYNC_VDM] == 0 && r4->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+           !r4->sync.resolved.ta_split);
+
+      /* Independent submit with no tail, no wait_floor, no host_flush, and no
+       * cross-submit prior dependency does not need a syncobj query to prune. */
+      struct hk_queue *nq = new_queue(true);
+      nq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *ind1 = new_cmd();
+      add(ind1, true);
+      T("prior-prune setup ind1",
+        hk_sync_resolve_submit(nq, &ind1, 1, false, false, 0, NULL));
+      struct hk_cmd_buffer *ind2 = new_cmd();
+      add(ind2, true);
+      const uint64_t zero_floor[HK_SYNC_NUM_SQ] = {0, 0};
+      const uint64_t live_floor[HK_SYNC_NUM_SQ] = {0, 1};
+      T("prior-prune skips query for independent compute submit",
+        hk_sync_submit_has_unretired_priors(nq) &&
+           !hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
+      T("prior-prune requests query when host_flush is set",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, true));
+      T("prior-prune requests query when wait_floor is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, live_floor, false));
+
+      struct hk_cmd_buffer *bar = new_cmd();
+      hk_sync_barrier(bar, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      add(bar, true);
+      T("prior-prune requests query when submit has cross-submit dep",
+        hk_sync_submit_needs_prior_prune(nq, &bar, 1, zero_floor, false));
+
+      nq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *tail_cb = new_cmd();
+      add(tail_cb, true);
+      hk_sync_barrier(tail_cb, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      T("prior-prune setup tail_cb",
+        hk_sync_resolve_submit(nq, &tail_cb, 1, false, false, 0, NULL));
+      T("prior-prune requests query when queue tail is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
+   }
+   /* Bounded live recent tile-hazard fast path (<= 16 live entries),
+    * spill-to-hash (> 16 live entries), and non-monotonic fallback all detect
+    * the exact same cross-submission tile hazards. */
+   {
+      const void *img_hit = (const void *)0xdead0100;
+      const void *img_other = (const void *)0xdead0200;
+      struct hk_queue *tq = new_queue(true);
+      tq->sync.precise_tile_evictions = true;
+      tq->sync.direct_single_footprints = true;
+
+      /* Seed 30 retired submits so recent[] has stale history ahead of live. */
+      for (unsigned i = 0; i < 30; ++i) {
+         tq->drm.timeline_value = 10 + i;
+         struct hk_cmd_buffer *c = new_cmd();
+         render_pass(c, (const void *)(uintptr_t)(0x40000 + i * 0x100), 1, true);
+         T("recent-fast seed", hk_sync_resolve_submit(tq, &c, 1, false, false, 0, NULL));
+      }
+
+      /* 11 live preserving footprints (<= 16 -> live_recent fast path). */
+      tq->drm.timeline_value = 40;
+      struct hk_cmd_buffer *live11 = new_cmd();
+      render_pass(live11, img_hit, 1, true);
+      for (unsigned i = 0; i < 10; ++i)
+         render_pass(live11, (const void *)(uintptr_t)(0x50000 + i * 0x100), 1, true);
+      T("recent-fast live11",
+        hk_sync_resolve_submit(tq, &live11, 1, false, false, 39, NULL));
+      const uint64_t expected_ord = tq->sync.submitted[HK_SYNC_VDM];
+
+      /* Matching footprint at completed=39 hits live_recent fast path. */
+      tq->drm.timeline_value = 41;
+      struct hk_cmd_buffer *probe_hit = new_cmd();
+      struct hk_cs *ph = render_pass(probe_hit, img_hit, 1, true);
+      T("recent-fast probe hit",
+        hk_sync_resolve_submit(tq, &probe_hit, 1, false, false, 39, NULL));
+      T("recent-fast detects live conflict",
+        ph->sync.resolved.prior[HK_SYNC_VDM] == expected_ord);
+
+      /* Non-matching footprint at completed=39 sees no conflict. */
+      tq->drm.timeline_value = 42;
+      struct hk_cmd_buffer *probe_miss = new_cmd();
+      struct hk_cs *pm = render_pass(probe_miss, img_other, 1, true);
+      T("recent-fast probe miss",
+        hk_sync_resolve_submit(tq, &probe_miss, 1, false, false, 39, NULL));
+      T("recent-fast ignores disjoint image",
+        pm->sync.resolved.prior[HK_SYNC_VDM] == 0);
+
+      /* Exceed 16 live footprints (> 16 -> hash table spill) and verify hit. */
+      tq->drm.timeline_value = 43;
+      struct hk_cmd_buffer *live20 = new_cmd();
+      for (unsigned i = 0; i < 20; ++i)
+         render_pass(live20, (const void *)(uintptr_t)(0x60000 + i * 0x100), 1, true);
+      T("recent-fast live20",
+        hk_sync_resolve_submit(tq, &live20, 1, false, false, 39, NULL));
+      const uint64_t expected_ord2 = tq->sync.submitted[HK_SYNC_VDM];
+
+      tq->drm.timeline_value = 44;
+      struct hk_cmd_buffer *probe_spill = new_cmd();
+      struct hk_cs *ps = render_pass(probe_spill, img_hit, 1, true);
+      T("recent-fast spill probe",
+        hk_sync_resolve_submit(tq, &probe_spill, 1, false, false, 39, NULL));
+      T("recent-fast spill detects conflict",
+        ps->sync.resolved.prior[HK_SYNC_VDM] == expected_ord2);
+
+      /* Non-monotonic timeline point falls back to full scan safely. */
+      tq->drm.timeline_value = 41;
+      struct hk_cmd_buffer *nonmono = new_cmd();
+      render_pass(nonmono, img_other, 1, true);
+      T("recent-fast non-monotonic submit",
+        hk_sync_resolve_submit(tq, &nonmono, 1, false, false, 39, NULL));
+      T("recent-fast records non-monotonic flag", tq->sync.recent_non_monotonic);
+
+      tq->drm.timeline_value = 45;
+      struct hk_cmd_buffer *probe_nm = new_cmd();
+      struct hk_cs *pnm = render_pass(probe_nm, img_other, 1, true);
+      T("recent-fast non-monotonic probe",
+        hk_sync_resolve_submit(tq, &probe_nm, 1, false, false, 40, NULL));
+      T("recent-fast non-monotonic detects conflict",
+        pnm->sync.resolved.prior[HK_SYNC_VDM] > 0);
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);

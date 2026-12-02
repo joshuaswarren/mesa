@@ -824,10 +824,12 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
    struct hk_cmd_pending *newest =
       list_last_entry(&queue->cmd_pending, struct hk_cmd_pending, link);
 
+   const uint64_t query_point = cached_queue ? oldest->point : newest->point;
+
    uint64_t reached = p_atomic_read(&queue->drm.signalled_value);
    if (cached_queue == queue && cached_valid && *cached_valid) {
       reached = MAX2(reached, *cached_done);
-   } else if (reached < newest->point) {
+   } else if (reached < query_point) {
       uint64_t queried = 0;
       if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &queried, 1) == 0) {
          hk_queue_note_signalled(queue, queried);
@@ -1036,17 +1038,6 @@ hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
 
    if (release)
       hk_cmd_pending_release(dev, p, false);
-}
-
-static bool
-hk_device_lost_or_vm_error(struct hk_device *dev)
-{
-   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
-      return true;
-
-   return unlikely(dev->vm_status_mirror.word &&
-                   __atomic_load_n(dev->vm_status_mirror.word,
-                                   __ATOMIC_ACQUIRE) != 0);
 }
 
 /* Transfer recording ownership to the device if Vulkan or the kernel reports

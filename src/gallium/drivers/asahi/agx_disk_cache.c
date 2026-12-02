@@ -115,33 +115,23 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
    size_t size = binary->b.info.binary_size;
 
-   if (uncompiled->type == MESA_SHADER_VERTEX ||
-       uncompiled->type == MESA_SHADER_TESS_EVAL ||
-       uncompiled->type == MESA_SHADER_FRAGMENT) {
+   /* Graphics mains are fast-linked from their CPU copy, and G17P's native
+    * compute Ioto program is built from the shader bytes at dispatch time.
+    * Every variant keeps the copy while its upload may still be retried. */
+   const bool keep_binary = uncompiled->type == MESA_SHADER_VERTEX ||
+                            uncompiled->type == MESA_SHADER_TESS_EVAL ||
+                            uncompiled->type == MESA_SHADER_FRAGMENT ||
+                            agx_chip_native_or_m5(screen->dev.chip);
 
+   if (size || keep_binary) {
       binary->b.binary = malloc(size);
       blob_copy_bytes(blob, binary->b.binary, size);
+   }
 
-      if (size) {
-         binary->bo = agx_bo_create(&screen->dev, size, 0,
-                                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-         memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
-      }
-   } else if (size) {
-      /* G17P's native compute Ioto program is built from the shader bytes at
-       * dispatch time, so a cached compute shader needs the CPU copy as well
-       * as its executable BO.  Keeping only the BO made the uncached dispatch
-       * work and the identical cached dispatch fail descriptor validation. */
-      binary->bo = agx_bo_create(&screen->dev, size, 0,
-                                 AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
-      if (agx_chip_native_or_m5(screen->dev.chip)) {
-         /* Native compute Ioto programs need the cached CPU shader bytes. */
-         binary->b.binary = malloc(size);
-         blob_copy_bytes(blob, binary->b.binary, size);
-         memcpy(agx_bo_map(binary->bo), binary->b.binary, size);
-      } else {
-         blob_copy_bytes(blob, agx_bo_map(binary->bo), size);
-      }
+   binary->upload_failed = size && !agx_upload_compiled_shader(&screen->dev, binary);
+   if (size && !binary->upload_failed && !keep_binary) {
+      free(binary->b.binary);
+      binary->b.binary = NULL;
    }
 
    blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
@@ -181,6 +171,11 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
 
       if (blob_read_uint8(blob))
          binary->gs_count = read_shader(screen, blob, uncompiled, false);
+
+      /* As agx_compile_variant(): the variant is only as usable as its parts */
+      binary->failed |= binary->pre_gs->failed ||
+                        (binary->gs_copy && binary->gs_copy->failed) ||
+                        (binary->gs_count && binary->gs_count->failed);
    }
 
    return binary;
@@ -272,8 +267,22 @@ agx_disk_cache_init(struct agx_screen *screen)
    const uint8_t *id_sha1 = build_id_data(note);
    assert(id_sha1);
 
+   /* The cache identity is the build plus the kernel's feature bits, as for
+    * Borealis's pipelineCacheUUID: a shader compiled under one kernel's
+    * features (G15 compute preambles need
+    * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) is never served on a kernel
+    * without them, e.g. after booting back to an older kernel.
+    */
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, id_sha1, build_id_length(note));
+   const uint64_t features = screen->dev.params.features;
+   _mesa_blake3_update(&ctx, &features, sizeof(features));
+   blake3_hash id;
+   _mesa_blake3_final(&ctx, id);
+
    char timestamp[BLAKE3_HEX_LEN];
-   _mesa_sha1_format(timestamp, id_sha1);
+   _mesa_blake3_format(timestamp, id);
 
    uint64_t driver_flags = screen->dev.debug;
    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);

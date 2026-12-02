@@ -244,7 +244,6 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    abort();
 }
 
-/* The resolver reads only the chip from the device. */
 static enum agx_chip test_chip = AGX_CHIP_G17P;
 
 static struct hk_cmd_buffer *
@@ -847,7 +846,7 @@ test_order(void)
         dispatched[0].cs == p[0]);
 }
 
-/* The other native AGX3 chips keep recording order: while an earlier stream is
+/* Legacy G15 keeps recording order: while an earlier stream is
  * judged, the later deferred stream still waits on its later render. */
 static void
 test_order_forward(void)
@@ -869,23 +868,34 @@ test_order_forward(void)
    test_chip = AGX_CHIP_G17P;
 }
 
-/* Native HAL200 (G16G/G17P) and M5 (G17G/G17S/G17C) runtimes publish render
- * timestamps at full retirement. G15 firmware writes the vertex-end slot when
- * tiling finishes, before the fragment work writes the counts: such a stamp is
- * not availability. */
 static void
 test_stamp_chips(void)
 {
-   T("chips: native HAL200, M5, and G18G renders carry availability",
-     hk_oq_render_stamps_supported(AGX_CHIP_G16G) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17P) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17G) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G17S) &&
-        hk_oq_render_stamps_supported(AGX_CHIP_G18G));
-   T("chips: G15 renders keep the queued store",
-     !hk_oq_render_stamps_supported(AGX_CHIP_G15G) &&
-        !hk_oq_render_stamps_supported(AGX_CHIP_G15S) &&
-        !hk_oq_render_stamps_supported(AGX_CHIP_G15C));
+   struct agx_device *dev = &hk_cmd_buffer_device(new_cmd())->dev;
+   const enum agx_chip always[] = {
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(always); ++i) {
+      dev->chip = always[i];
+      T("retirement stamps without a feature bit",
+        hk_oq_render_stamps_supported(dev));
+   }
+
+   const enum agx_chip g15[] = {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C};
+   for (unsigned i = 0; i < ARRAY_SIZE(g15); ++i) {
+      dev->chip = g15[i];
+      dev->params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      T("legacy G15 keeps the queued store",
+        !hk_oq_render_stamps_supported(dev));
+      dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      T("only G15S with bit 30 uses retirement stamps",
+        hk_oq_render_stamps_supported(dev) == (dev->chip == AGX_CHIP_G15S));
+   }
+
+   dev->chip = AGX_CHIP_G14G;
+   T("the feature alone cannot enable stamps",
+     !hk_oq_render_stamps_supported(dev));
 }
 
 static void
@@ -1115,11 +1125,11 @@ test_oq_post_gfx_stamp_kind(void)
    T("cross-CB resolve succeeds",
      hk_sync_resolve_submit(&q, cbs, ARRAY_SIZE(cbs), false, false, 0, NULL));
    T("cross-CB render waits on ra, not post_a",
-     rb->sync.barrier[HK_SYNC_VDM] == ra->sync.index &&
-        rb->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-        rb->sync.prior[HK_SYNC_CDM] == 0);
+     rb->sync.resolved.barrier[HK_SYNC_VDM] == ra->sync.resolved.index &&
+        rb->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        rb->sync.resolved.prior[HK_SYNC_CDM] == 0);
    T("cross-CB query command waits on post_a",
-     copy_c->sync.barrier[HK_SYNC_CDM] == post_a->sync.index);
+     copy_c->sync.resolved.barrier[HK_SYNC_CDM] == post_a->sync.resolved.index);
 }
 
 static void
@@ -1395,7 +1405,7 @@ ts_query(uint32_t q)
 static void
 test_event_stamp_not_copied(void)
 {
-   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned exact = 0; exact < 2; ++exact) {
          /* 0: as recorded on a kernel that publishes stamps on the host;
@@ -1590,7 +1600,7 @@ test_event_after_render_query(void)
 static void
 test_event_carrier_keeps_prior_submission(void)
 {
-   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
    const unsigned compute_k = util_logbase2(HK_SYNC_COMPUTE);
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned render = 0; render < 2; ++render) {
@@ -1628,8 +1638,8 @@ test_event_carrier_keeps_prior_submission(void)
            hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, NULL));
          T(render ? "render event carrier names the earlier dispatch"
                   : "compute event carrier names the earlier dispatch",
-           carrier->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-              carrier->sync.prior[HK_SYNC_CDM] == 10);
+           carrier->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+              carrier->sync.resolved.prior[HK_SYNC_CDM] == 10);
       }
    }
 }

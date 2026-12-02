@@ -23,6 +23,7 @@
 #ifndef VK_DEVICE_H
 #define VK_DEVICE_H
 
+#include "c11/threads.h"
 #include "rmv/vk_rmv_common.h"
 #include "vk_dispatch_table.h"
 #include "vk_extensions.h"
@@ -43,6 +44,7 @@ extern "C" {
 struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
+struct vk_queue;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
@@ -232,6 +234,11 @@ struct vk_device {
    uint32_t private_data_next_index;
 
    struct list_head queues;
+   /* Keep queue links and their storage alive across runtime traversals.
+    * The mutex protects the reader count, never a driver callback. */
+   mtx_t queues_mutex;
+   cnd_t queues_idle;
+   unsigned queues_readers;
 
    struct {
       int lost;
@@ -243,8 +250,8 @@ struct vk_device {
     * This is expected to return either VK_SUCCESS or VK_ERROR_DEVICE_LOST.
     * It is called before ``vk_queue::driver_submit`` and after every non-trivial
     * wait operation to ensure the device is still around.  This gives the
-    * driver a hook to ask the kernel if its device is still valid.  If the
-    * kernel says the device has been lost, it MUST call vk_device_set_lost().
+    * driver a hook to ask the kernel if its device is still valid.  Drivers
+    * should use vk_device_set_lost() to record a driver-specific reason.
     *
     * This function may be called from any thread at any time.
     */
@@ -342,6 +349,11 @@ struct vk_device {
     */
    enum vk_queue_submit_mode submit_mode;
 
+   /** Number of submits parked in private deferred queues under
+    * VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND.
+    */
+   uint32_t deferred_submit_count;
+
    struct vk_memory_trace_data memory_trace_data;
 
    mtx_t swapchain_private_mtx;
@@ -423,7 +435,20 @@ vk_device_supports_threaded_submit(const struct vk_device *device)
           device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
 }
 
+VkResult vk_device_queue_list_init(struct vk_device *device);
+void vk_device_queue_list_finish(struct vk_device *device);
+
+/* Keep links and queue storage stable without holding the list mutex.
+ * Readers may nest. Queue teardown waits without holding any queue lock.
+ */
+void vk_device_begin_queue_walk(struct vk_device *device);
+void vk_device_end_queue_walk(struct vk_device *device);
+void vk_device_add_queue(struct vk_device *device, struct vk_queue *queue);
+void vk_device_remove_queue(struct vk_device *device, struct vk_queue *queue);
+
 VkResult vk_device_flush(struct vk_device *device);
+VkResult vk_device_flush_deferred(struct vk_device *device);
+VkResult vk_device_escalate_deferred_queues(struct vk_device *device);
 
 VkResult PRINTFLIKE(4, 5)
 _vk_device_set_lost(struct vk_device *device,
@@ -445,7 +470,8 @@ static inline bool
 vk_device_is_lost(struct vk_device *device)
 {
    int lost = vk_device_is_lost_no_report(device);
-   if (unlikely(lost && !device->_lost.reported))
+   /* Workers and host waits read this while another thread reports. */
+   if (unlikely(lost && !p_atomic_read_relaxed(&device->_lost.reported)))
       _vk_device_report_lost(device);
    return lost;
 }
@@ -462,11 +488,17 @@ vk_device_check_status(struct vk_device *device)
    VkResult result = device->check_status(device);
 
    assert(result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST);
-   if (result == VK_ERROR_DEVICE_LOST)
-      assert(vk_device_is_lost_no_report(device));
+   if (unlikely(result == VK_ERROR_DEVICE_LOST && !vk_device_is_lost_no_report(device)))
+      return vk_device_set_lost(device, "Driver reported device loss");
 
    return result;
 }
+
+void
+vk_device_reap_lost_submissions(struct vk_device *device);
+
+VkResult
+vk_device_check_status_after_wait(struct vk_device *device);
 
 /** Copy semaphore payloads to other semaphores/fences
  *

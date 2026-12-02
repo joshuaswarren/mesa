@@ -579,13 +579,25 @@ hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
    cmd->state.cs.shader = shader;
 }
 
-/* A compute shader compiled without custom-border emulation dispatches as
- * its emulating twin once the device has created a sampler that needs it. */
+/* A compute shader compiled without sparse-buffer guards, image-view minLod
+ * emulation, or custom-border emulation dispatches as its guarded / emulating
+ * twin once the device needs it. */
 static void
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
    struct hk_api_shader *shader = cmd->state.cs.shader;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (shader && unlikely(shader->sparse_bda_source) &&
+       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 
    if (shader && unlikely(shader->min_lod_source) &&
        p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
@@ -980,7 +992,7 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    const bool defer =
       allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_DEFER_FLUSH);
+      agx_chip_is_agx2(dev->dev.chip);
    assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
 
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -5260,8 +5272,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_has_cap(hk_cmd_buffer_device(cmd)->dev.chip,
-                               AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+              agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -5298,7 +5309,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        * delaying the next render. Keep the launch granularity for tiled
        * dispatches with a recorded dependency on an earlier render. */
       const bool render_dependent =
-         agx_chip_native_hal200(dev->dev.chip) && local_size.y > 1 &&
+         agx_chip_native_agx3(dev->dev.chip) && local_size.y > 1 &&
          cs->sync.dep[HK_SYNC_VDM].cut;
       uint16_t reshaped[3];
       if ((!render_dependent &&
@@ -5350,6 +5361,20 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
+
+      if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
+          selected->pack_loop_bound.valid &&
+          desc->root.cs.base_group[0] == 0 &&
+          desc->root.cs.base_group[1] == 0 &&
+          desc->root.cs.base_group[2] == 0 &&
+          grid.count[0] <= (uint32_t)INT32_MAX &&
+          grid.count[1] <= (uint32_t)INT32_MAX &&
+          grid.count[2] <= (uint32_t)INT32_MAX) {
+         hk_pack_eval_effective_instrs_dispatch(
+            &selected->pack_loop_bound, selected->b.info.stats.instrs,
+            pack_loop_params, desc->root.push, sizeof(desc->root.push),
+            orig_groups, &loop_bound);
+      }
 
       uint64_t work = 0;
       cs->pack_loops |= hk_pack_account_dispatch_work_eff_limit(
@@ -5445,6 +5470,9 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
+   /* Tiled variants are built with all sparse-buffer guards and twins have
+    * no tiled variants, so the tiled path keeps the bound shader; dispatch()
+    * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||

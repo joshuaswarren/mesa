@@ -381,39 +381,33 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
        (gen10 && three_d && legacy->level == 0 && legacy->levels == 1)) &&
       (legacy->layout == AGX_LAYOUT_GPU || (gen9 && interchange)) &&
       !multisample;
-   /* Gen10 compressed 2x/4x MSAA is admitted only for the verified single-layer
-    * 2D MSAA format subset (R32_UINT, RGBA16 F/UI, RGBA8 UNORM/sRGB).
-    */
-   const bool compressed_msaa_r32_uint =
-      gen10 && legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
+   /* Qualified Gen10 compressed 2x/4x MSAA formats: 4-byte (R32F/U32, RG16F,
+    * RGB10A2_UNORM, RGBA8_UNORM/sRGB/SNORM) and 8-byte RGBA16 (UNORM/SNORM/
+    * UINT/FLOAT), sharing the witnessed single-sample compressed PBE packet
+    * plus MSAA dimension/selector. See agx_pbe_agx3_2d_multisample_pack(). */
+   const bool compressed_gen10_msaa =
+      gen10 &&
+      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
       legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->channels == AGX_CHANNELS_R32 &&
-      legacy->type == AGX_TEXTURE_TYPE_UINT && !legacy->srgb &&
       legacy->layers == 1 && legacy->level == 0 && legacy->levels == 1 &&
       !legacy->unk_mipmapped &&
       (legacy->samples == AGX_SAMPLE_COUNT_2 ||
-       legacy->samples == AGX_SAMPLE_COUNT_4);
-   const bool compressed_msaa_rgba16 =
-      gen10 && legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
-      legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->channels == AGX_CHANNELS_R16G16B16A16 &&
-      (legacy->type == AGX_TEXTURE_TYPE_FLOAT ||
-       legacy->type == AGX_TEXTURE_TYPE_UINT) &&
-      !legacy->srgb && legacy->layers == 1 && legacy->level == 0 &&
-      legacy->levels == 1 && !legacy->unk_mipmapped &&
-      (legacy->samples == AGX_SAMPLE_COUNT_2 ||
-       legacy->samples == AGX_SAMPLE_COUNT_4);
-   const bool compressed_msaa_rgba8 =
-      gen10 && legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
-      legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->channels == AGX_CHANNELS_R8G8B8A8 &&
-      legacy->type == AGX_TEXTURE_TYPE_UNORM && legacy->layers == 1 &&
-      legacy->level == 0 && legacy->levels == 1 && !legacy->unk_mipmapped &&
-      (legacy->samples == AGX_SAMPLE_COUNT_2 ||
-       legacy->samples == AGX_SAMPLE_COUNT_4);
-   const bool compressed_gen10_msaa =
-      compressed_msaa_r32_uint || compressed_msaa_rgba16 ||
-      compressed_msaa_rgba8;
+       legacy->samples == AGX_SAMPLE_COUNT_4) &&
+      ((legacy->channels == AGX_CHANNELS_R32 &&
+        (legacy->type == AGX_TEXTURE_TYPE_UINT ||
+         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb) ||
+       (legacy->channels == AGX_CHANNELS_R16G16 &&
+        legacy->type == AGX_TEXTURE_TYPE_FLOAT && !legacy->srgb) ||
+       (legacy->channels == AGX_CHANNELS_R10G10B10A2 &&
+        legacy->type == AGX_TEXTURE_TYPE_UNORM && !legacy->srgb) ||
+       (legacy->channels == AGX_CHANNELS_R8G8B8A8 &&
+        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
+         (legacy->type == AGX_TEXTURE_TYPE_SNORM && !legacy->srgb))) ||
+       (legacy->channels == AGX_CHANNELS_R16G16B16A16 &&
+        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
+         legacy->type == AGX_TEXTURE_TYPE_SNORM ||
+         legacy->type == AGX_TEXTURE_TYPE_UINT ||
+         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb));
 
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||

@@ -468,7 +468,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      (agx_chip_native_hal200(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
+      agx_chip_native_or_m5(dev->chip) &&
       allow_agx3 && hk_g17p_compression_depth_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
@@ -550,11 +550,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
  * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
  * formats, whose image atomics would need 64-bit image atomics that the
- * device does not expose. Zero retains the uncompressed diagnostic control. B10G11R11 is not compressed whatever the bit says: a compressed
- * tile of its class reads a NaN field back as zero. */
-DEBUG_GET_ONCE_NUM_OPTION(m5_storage_compression,
-                         "ASAHI_M5_STORAGE_COMPRESSION", 32767)
-
+ * B10G11R11 is not compressed: a compressed tile of its class reads a NaN
+ * field back as zero. Use ASAHI_MESA_DEBUG=nocompress to disable compression
+ * globally. */
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                                  const VkImageCreateInfo *info,
@@ -607,7 +605,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * correct once any other writer compresses its tiles. The storage PBE
     * descriptor is byte-identical to the end-of-tile one, so there is no
     * descriptor bit to fix this with. */
-   if (agx_chip_has_cap(dev->chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION))
+   if (agx_chip_native_agx3(dev->chip))
       return false;
 
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
@@ -615,8 +613,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        (info->flags & ~allowed_flags) ||
        info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
        info->extent.width < 16 || info->extent.height < 16 ||
-       (info->mipLevels != 1 &&
-        !(debug_get_option_m5_storage_compression() & 4096)) ||
+       (info->mipLevels != 1 && !(HK_M5_STORAGE_COMPRESSION_DEFAULT & 4096)) ||
        info->arrayLayers != 1 ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -659,7 +656,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
-   case VK_FORMAT_R16_SINT: bit = 1024; break;
+   case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
    case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
@@ -689,7 +686,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * check in hk_can_compress() keeps them to the image's channel layout. */
    if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list)
       return false;
-   return debug_get_option_m5_storage_compression() & bit;
+   return (HK_M5_STORAGE_COMPRESSION_DEFAULT & bit) != 0;
 }
 
 static bool
@@ -1263,9 +1260,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
             .extent = {maxExtent.width, maxExtent.height, 1},
             .mipLevels = 1,
             .arrayLayers =
-               (agx_chip_has_cap(pdev->dev.chip,
-                                 AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
-                agx_chip_g17_m5(pdev->dev.chip)) &&
+               agx_chip_native_or_m5(pdev->dev.chip) &&
                      (pImageFormatInfo->flags &
                       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
                   ? 6
@@ -1392,10 +1387,9 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        !hk_chip_zeroed_compression_reads_zero(dev->chip))
       return false;
 
-   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
-    * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
-    * and M5 compress every image hk_g17p_compression.h admits. Other AGX3
-    * chips stay plain until their packets are recovered. */
+   /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and M5 (Gen10) compress
+    * every image hk_g17p_compression.h admits. Other AGX3 chips stay plain
+    * until their packets are recovered. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    bool allow_agx3 =
@@ -1792,7 +1786,7 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
 
    if (sparse_bound) {
       p_atomic_set(&dev->sparse_used, 1);
-      size_t size = align(plane->layout.size_B, HK_SPARSE_ALIGN_B);
+      size_t size = align64(plane->layout.size_B, HK_SPARSE_ALIGN_B);
       plane->va = capture_replay
                      ? hk_image_replay_va(dev, size,
                                           replay ? replay->plane_va[p] : 0)
@@ -2150,12 +2144,13 @@ hk_fill_sparse_image_memory_reqs(const struct ail_layout *layout,
     */
    if (tail_level == 0) {
       sparse_memory_reqs.imageMipTailSize =
-         align(layout->size_B, HK_SPARSE_ALIGN_B);
+         align64(layout->size_B, HK_SPARSE_ALIGN_B);
 
       sparse_memory_reqs.imageMipTailOffset = 0;
    } else if (tail_level < layout->levels) {
       sparse_memory_reqs.imageMipTailSize =
-         align(layout->mip_tail_stride * layout->depth_px, HK_SPARSE_ALIGN_B);
+         align64((uint64_t)layout->mip_tail_stride * layout->depth_px,
+                 HK_SPARSE_ALIGN_B);
 
       /* TODO: sparse metadata */
       sparse_memory_reqs.imageMipTailOffset = HK_MIP_TAIL_START_OFFSET;
@@ -2458,7 +2453,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
                             &dst_image->vk, &info->imageSubresource));
 
    unsigned level = info->imageSubresource.mipLevel;
-   uint32_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
+   uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
    uint32_t dst_layer_stride = layout->layer_stride_B;
    uint32_t src_layer_stride = copy_memcpy
                                   ? ail_get_level_size_B(layout, level)
@@ -2546,7 +2541,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
                             &src_image->vk, &info->imageSubresource));
    unsigned level = info->imageSubresource.mipLevel;
 
-   uint32_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
+   uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
    uint32_t src_layer_stride = layout->layer_stride_B;
    uint32_t dst_layer_stride = copy_memcpy
                                   ? ail_get_level_size_B(layout, level)
@@ -2640,9 +2635,9 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    uint32_t dst_block_B = util_format_get_blocksize(dst_layout->format);
    uint32_t src_block_B = util_format_get_blocksize(src_layout->format);
 
-   uint32_t src_image_offset = ail_get_layer_level_B(
+   uint64_t src_image_offset = ail_get_layer_level_B(
       src_layout, src_start_layer, info->srcSubresource.mipLevel);
-   uint32_t dst_image_offset = ail_get_layer_level_B(
+   uint64_t dst_image_offset = ail_get_layer_level_B(
       dst_layout, dst_start_layer, info->dstSubresource.mipLevel);
 
    bool src_tiled = ail_is_level_twiddled_uncompressed(

@@ -8644,6 +8644,61 @@ TEST(NativeForms, ShareBoundsRejectsWrappedBaseOffset)
    }
 }
 
+TEST(NativeForms, ShareBoundsRecordFieldWithoutNoWrapFlag)
+{
+   /* Algebraic folding turns iadd.nuw(iadd(X, 40), k) into iadd(X, 40 + k)
+    * without the no-wrap flag. With X = raw << 6, X + k cannot wrap for any
+    * k below 64, so the ends of a record field's words still share one bound.
+    * An add that reaches past the known zero bits (k = 64 + 4 on raw << 6,
+    * or any k on an unshifted raw) must still be refused. A shifted term built
+    * by an op with vector sources (pack_32_2x16) is walked without chasing
+    * those sources. */
+   struct {
+      unsigned shift;
+      uint32_t field;
+      bool packed;
+      bool shares;
+   } cases[] = {
+      {6, 40, false, true},
+      {6, 0, false, true},
+      {6, 64, false, false},
+      {0, 40, false, false},
+      {6, 40, true, true},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.shift);
+      SCOPED_TRACE(c.field);
+      SCOPED_TRACE(c.packed);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "share bounds record field");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *size = agx_test_load_preamble(&b, 1, 32, 8);
+      nir_def *raw = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *term =
+         c.packed ? nir_pack_32_2x16(&b, nir_unpack_32_2x16(&b, raw)) : raw;
+      nir_def *x = c.shift ? nir_ishl_imm(&b, term, c.shift) : term;
+      nir_def *end0 = nir_iadd_imm(&b, x, c.field + 4);
+      nir_def *end1 = nir_iadd_imm(&b, x, c.field + 8);
+      nir_def *v0 = nir_bounds_agx(&b, raw, end0, size);
+      nir_def *v1 = nir_bounds_agx(&b, raw, end1, size);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_iadd_imm(&b, addr, 16),
+                       .write_mask = 1, .align_mul = 4);
+
+      EXPECT_EQ(agx_nir_share_bounds(b.shader, false), c.shares);
+
+      unsigned usub_sats = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+               usub_sats++;
+         }
+      }
+      EXPECT_EQ(usub_sats, c.shares ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NativeForms, Agx3bCanonicalMinmaxSkipsFlushUnlessDenormPreserve)
 {
    auto compile_minmax = [](bool denorm_preserve) {
@@ -9056,5 +9111,268 @@ TEST(NativeForms, Agx3bFcmpselKeepsAbsAndImmediateSelectsOnG16G)
       agx_materialize_agx3_alu_constants(b->shader);
       EXPECT_FALSE(sel->src[0].abs);
       ralloc_free(mem);
+   }
+}
+
+/* On AGX3B (G17P), agx_optimizer_fmov() visits sources in index order. When
+ * src[0] is an f16->f32 widening and src[1] is a same-width fmov(-x) or
+ * fmov(|x|), folding f16 at s=0 and then folding the modifier at s=1 used to
+ * produce an unencodable mixed-precision fmul [d32, s0=16:r, s1=32:r.neg]
+ * rejected by the binary packer. Keep operand folding order-independent and
+ * ensure the legalizers also widen any modified mixed-half FMUL/FADD. */
+TEST(NativeForms, Agx3bMixedFloatModifierFoldingOrder)
+{
+   /* 1. Optimizer symmetry for FMUL/FADD/FFMA with f2f32(f16) + fmov(-f32). */
+   for (unsigned op_idx = 0; op_idx < 3; ++op_idx) {
+      for (bool half_first : {true, false}) {
+         SCOPED_TRACE(op_idx);
+         SCOPED_TRACE(half_first);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         b->shader->key = &key;
+
+         agx_index h16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+         agx_index x32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index z32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, wide, h16);
+         agx_index negx = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, negx, agx_neg(x32));
+
+         agx_index a = half_first ? wide : negx;
+         agx_index c = half_first ? negx : wide;
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *alu = NULL;
+         if (op_idx == 0)
+            alu = agx_fmul_to(b, out, a, c);
+         else if (op_idx == 1)
+            alu = agx_fadd_to(b, out, a, c);
+         else
+            alu = agx_ffma_to(b, out, a, c, z32);
+         agx_unit_test(b, out);
+
+         agx_optimizer_forward(b->shader);
+         bool has_half = false, has_mod = false;
+         agx_foreach_src(alu, s) {
+            has_half |= alu->src[s].size == AGX_SIZE_16;
+            has_mod |= alu->src[s].abs || alu->src[s].neg;
+         }
+         EXPECT_FALSE(has_half && has_mod);
+         ralloc_free(mem);
+      }
+   }
+
+   /* 2. Pre-existing half source on unsaturated FMUL must not fold fmov(-f32)
+    *    onto src[1]; plain unmodified FMUL/FADD, FMUL(f2f32(h16), |f32|),
+    *    modified single-half FADD, and saturated mixed FMUL still fold;
+    *    float(-abs(h16)) must not fold combined abs+neg onto widening fadd. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+
+      agx_index h16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index x32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index negx = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmov_to(b, negx, agx_neg(x32));
+      agx_index absx = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmov_to(b, absx, agx_abs(x32));
+      agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmov_to(b, wide, h16);
+      agx_index negabsh = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fmov_to(b, negabsh, agx_neg(agx_abs(h16)));
+
+      agx_instr *pre_mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, negx);
+      agx_instr *sat_mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, negx);
+      sat_mul->saturate = true;
+      agx_instr *mod_add =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, negx);
+      agx_instr *plain_mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), wide, x32);
+      agx_instr *abs_mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), wide, absx);
+      agx_instr *plain_add =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), wide, x32);
+      agx_instr *widen_negabs =
+         agx_fmov_to(b, agx_temp(b->shader, AGX_SIZE_32), negabsh);
+      agx_unit_test(b, pre_mul->dest[0]);
+      agx_unit_test(b, sat_mul->dest[0]);
+      agx_unit_test(b, mod_add->dest[0]);
+      agx_unit_test(b, plain_mul->dest[0]);
+      agx_unit_test(b, abs_mul->dest[0]);
+      agx_unit_test(b, plain_add->dest[0]);
+      agx_unit_test(b, widen_negabs->dest[0]);
+
+      agx_optimizer_forward(b->shader);
+      EXPECT_EQ(pre_mul->src[0].size, AGX_SIZE_16);
+      EXPECT_FALSE(pre_mul->src[1].neg);
+      EXPECT_EQ(sat_mul->src[0].size, AGX_SIZE_16);
+      EXPECT_TRUE(sat_mul->src[1].neg);
+      EXPECT_EQ(mod_add->src[0].size, AGX_SIZE_16);
+      EXPECT_TRUE(mod_add->src[1].neg);
+      EXPECT_EQ(plain_mul->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(abs_mul->src[0].size, AGX_SIZE_16);
+      EXPECT_TRUE(abs_mul->src[1].abs);
+      EXPECT_FALSE(abs_mul->src[1].neg);
+      EXPECT_EQ(plain_add->src[0].size, AGX_SIZE_16);
+      EXPECT_FALSE(widen_negabs->src[0].size == AGX_SIZE_16 &&
+                   widen_negabs->src[0].abs && widen_negabs->src[0].neg);
+      ralloc_free(mem);
+   }
+
+   /* 3. Legalizer + uniform-lowering backstops (constructed directly without
+    *    optimizer interference):
+    *    - pre-formed mixed FMUL(h16, -r32) widens h16;
+    *    - two-half FADD(h16, h16) widens one half;
+    *    - FADD(h16, #0.5), FADD(-|h16|, -0.0), and FFMA(h16, r32, #0.5)
+    *      legalize cleanly;
+    *    - direct FMUL(u16, -u32) and FFMA(u16, u32, #0.5) widen u16 when
+    *      agx_lower_uniform_sources() materializes it. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+
+      agx_index h16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h16b = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index x32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index half_imm = agx_immediate_f(0.5f);
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), h16,
+                                   agx_neg(x32));
+      agx_instr *add2h =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, h16b);
+      agx_instr *add_imm =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, half_imm);
+      agx_instr *widen_negabs = agx_fmov_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), agx_neg(agx_abs(h16)));
+      agx_instr *fma_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h16,
+                                       x32, half_imm);
+      agx_unit_test(b, mul->dest[0]);
+      agx_unit_test(b, add2h->dest[0]);
+      agx_unit_test(b, add_imm->dest[0]);
+      agx_unit_test(b, widen_negabs->dest[0]);
+      agx_unit_test(b, fma_imm->dest[0]);
+
+      agx_lower_agx3_fma_sources(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(mul->src[0].size, AGX_SIZE_32);
+      EXPECT_TRUE(add2h->src[0].size == AGX_SIZE_32 ||
+                  add2h->src[1].size == AGX_SIZE_32);
+      EXPECT_EQ(add_imm->src[0].size, AGX_SIZE_32);
+      EXPECT_FALSE(widen_negabs->src[0].abs && widen_negabs->src[0].neg);
+      EXPECT_EQ(fma_imm->src[0].size, AGX_SIZE_32);
+      ralloc_free(mem);
+   }
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+
+      agx_index half_imm = agx_immediate_f(0.5f);
+      agx_instr *umul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                     agx_uniform(4, AGX_SIZE_16),
+                     agx_neg(agx_uniform(6, AGX_SIZE_32)));
+      agx_instr *ufma =
+         agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                     agx_uniform(4, AGX_SIZE_16),
+                     agx_uniform(6, AGX_SIZE_32), half_imm);
+      agx_unit_test(b, umul->dest[0]);
+      agx_unit_test(b, ufma->dest[0]);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(umul->src[0].size, AGX_SIZE_32);
+      EXPECT_EQ(ufma->src[0].size, AGX_SIZE_32);
+      ralloc_free(mem);
+   }
+
+   /* 4. End-to-end G17P compute shader + native constant-program compilation
+    *    for f2f32(f16) * (-f32), f2f32(f16) + 0.5f, f2f32(f16) + (-f32), and
+    *    fma(f2f32(f16), -f32, z) / fma(f2f32(f16), f32, 0.5f). */
+   for (bool no_preamble : {true, false}) {
+      SCOPED_TRACE(no_preamble);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b mixed falu neg");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *p_h16 = agx_test_load_preamble(&b, 1, 16, 4);
+      nir_def *p_f32 = agx_test_load_preamble(&b, 1, 32, 6);
+
+      /* Uniform loads + mixed-width float math hoisted into the native
+       * constant program when preambles are enabled. */
+      nir_def *c_h16 = _nir_build_load_global_constant(
+         &b, 1, 16, nir_iadd_imm(&b, buf, 4096), {.align_mul = 2});
+      nir_def *c_f32 = _nir_build_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, buf, 4100), {.align_mul = 4});
+      nir_def *c_z32 = _nir_build_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, buf, 4104), {.align_mul = 4});
+      nir_def *cw = nir_f2f32(&b, c_h16);
+      nir_def *pw = nir_f2f32(&b, p_h16);
+      nir_def *nc32 = nir_fneg(&b, c_f32);
+      nir_def *np32 = nir_fneg(&b, p_f32);
+      nir_def *c_res = nir_fadd(
+         &b,
+         nir_fadd(&b, nir_fmul(&b, pw, nc32), nir_fmul(&b, cw, np32)),
+         nir_fadd(&b,
+                  nir_fadd(&b, pw, nir_imm_float(&b, 0.5f)),
+                  nir_ffma(&b, cw, c_z32, nir_imm_float(&b, 0.5f))));
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 4));
+      nir_def *addr = nir_iadd(&b, buf, off);
+      nir_def *h16 = _nir_build_load_global(&b, 1, 16, addr, {.align_mul = 2});
+      nir_def *x32 = _nir_build_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 4), {.align_mul = 4});
+      nir_def *z32 = _nir_build_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 8), {.align_mul = 4});
+
+      nir_def *w = nir_f2f32(&b, h16);
+      nir_def *nx32 = nir_fneg(&b, x32);
+      nir_def *m1 = nir_fmul(&b, w, nx32);
+      nir_def *a1 = nir_fadd(&b, w, nx32);
+      nir_def *f1 = nir_ffma(&b, w, nx32, z32);
+      nir_def *res =
+         nir_fadd(&b, nir_fadd(&b, m1, c_res),
+                  nir_fadd(&b, nir_fadd(&b, a1, f1), nir_fadd(&b, nx32, np32)));
+      _nir_build_store_global(&b, res, nir_iadd_imm(&b, addr, 12),
+                              {.align_mul = 4});
+
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = no_preamble;
+      key.agx3_native_cprog = !no_preamble;
+      key.g17p_native_uniforms = !no_preamble;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.binary_size, 0u);
+      if (!no_preamble) {
+         ASSERT_TRUE(part.info.has_preamble);
+         EXPECT_GT(part.info.preamble_size, 0u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
    }
 }

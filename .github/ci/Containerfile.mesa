@@ -1,0 +1,5 @@
+FROM registry.fedoraproject.org/fedora:44@sha256:297110caddf523473d9b74d44bbbeb8fcd23975054078b8dbbd5eeb72a24403c
+RUN dnf -y install dnf-plugins-core git \
+    && dnf -y builddep mesa \
+    && dnf -y install ccache clang libglvnd-egl \
+    && dnf clean all

@@ -826,12 +826,15 @@ typedef struct {
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
    bool ra_mem_exhausted;
-   /* Disable the optional sampled-compute occupancy cap on a retry after a
-    * capped allocation failed (including on RA_MEM exhaustion). */
-   bool disable_sampled_cap;
-   /* Set by agx_ra_impl() when agx_sampled_compute_register_cap() actually
-    * lowered max_possible_regs on this attempt. */
+   /* Which optional sampled-compute occupancy cap this attempt may apply:
+    * AGX_SAMPLED_CAP_TIGHT first, AGX_SAMPLED_CAP_LOOSE on a retry after the
+    * tight cap failed or spilled too much, AGX_SAMPLED_CAP_OFF (the whole
+    * file) after the loose one did (including on RA_MEM exhaustion). */
+   unsigned sampled_cap_level;
+   /* Set by agx_ra_impl() when a sampled-compute cap actually lowered
+    * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
+   unsigned sampled_cap_applied_level;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;
@@ -1317,6 +1320,19 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
    UNREACHABLE("Invalid cursor option");
 }
 
+/* Coordinate word c of a texel fetch or sample: that word of its coordinate
+ * vector, or its own scalar source when it takes split coordinates. */
+static inline agx_index
+agx3_tex_coord(const agx_instr *I, unsigned c)
+{
+   if (I->agx3_split_coords)
+      return c ? I->src[c + 5] : I->src[0];
+   agx_index coord = I->src[0];
+   coord.value += 2 * c;
+   coord.channels_m1 = 0;
+   return coord;
+}
+
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
@@ -1355,6 +1371,12 @@ bool agx_compile_shader_nir_without_select_shifted_half(
 void agx_lower_spill(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
+const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
+                                       const agx_instr *fetch,
+                                       bool allow_samples);
+const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
+                                        const agx_instr *sample,
+                                        bool allow_interleaved);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);

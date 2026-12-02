@@ -48,6 +48,8 @@ struct hk_queue;
  */
 
 #define HK_GPU_WAIT_TAGS 32
+#define HK_SYNC_DONE_TAGS 32
+#define HK_SYNC_DONE_HIST 8
 
 struct hk_gpu_wait_tag {
    const struct vk_sync *sync;
@@ -56,11 +58,38 @@ struct hk_gpu_wait_tag {
    uint64_t submitted[HK_SYNC_NUM_SQ];
 };
 
+struct hk_sync_done_entry {
+   /* Every value in this interval was signalled at consecutive queue points. */
+   uint64_t first_value;
+   uint64_t last_value;
+   uint64_t last_point;
+};
+
+struct hk_sync_done_tag {
+   const struct vk_sync *sync;
+   struct hk_queue *queue;
+   bool is_timeline;
+   bool multi_queue;
+   uint64_t binary_point;
+   uint64_t seq;
+   uint8_t hist_next;
+   uint8_t hist_count;
+   struct hk_sync_done_entry hist[HK_SYNC_DONE_HIST];
+};
+
 struct hk_gpu_waits {
    bool enabled;
+   bool done_enabled;
    simple_mtx_t lock;
    unsigned next;
+   unsigned done_next;
+   uint64_t done_seq;
+   const struct hk_queue *done_timeline_queue;
+   bool done_timeline_multi_queue_seen;
+   bool done_timeline_evicted;
+   bool done_timeline_disabled;
    struct hk_gpu_wait_tag tags[HK_GPU_WAIT_TAGS];
+   struct hk_sync_done_tag done_tags[HK_SYNC_DONE_TAGS];
 };
 
 /* Wrap a drm_syncobj sync type's payload-changing operations. The finish
@@ -80,13 +109,6 @@ VkResult hk_gpu_waits_copy_sync_payloads(struct vk_device *vk,
                                          uint32_t signal_count,
                                          const struct vk_sync_signal *signals);
 
-/* Before publishing a submission of queue: its binary signals now stand for
- * queue->sync.submitted. Without eligible, forgets them instead. */
-void hk_gpu_waits_note_signals(struct hk_device *dev,
-                               const struct hk_queue *queue, bool eligible,
-                               uint32_t signal_count,
-                               const struct vk_sync_signal *signals);
-
 void hk_gpu_waits_forget_signals(struct hk_device *dev, uint32_t signal_count,
                                  const struct vk_sync_signal *signals);
 
@@ -105,3 +127,20 @@ void hk_gpu_waits_forget_destroyed(struct hk_device *dev,
 bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                        const struct vk_sync *sync,
                        uint64_t floor[HK_SYNC_NUM_SQ]);
+
+/* Hold the tracker lock across fence installation and publication of its
+ * tags. This also orders observation, reset, export and destruction with
+ * the publication. A zero queue_point records timeline provenance only. */
+void hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count);
+void hk_gpu_waits_forget_submit_signals(struct hk_device *dev,
+                                       uint32_t signal_count,
+                                       const struct vk_sync_signal *signals);
+void hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
+                             uint32_t signal_count,
+                             const struct vk_sync_signal *signals,
+                             VkResult result, bool binary_eligible,
+                             uint64_t queue_point);
+
+/* A queue is being destroyed: drop every record referencing it. */
+void hk_gpu_waits_clear_queue(struct hk_device *dev,
+                              const struct hk_queue *queue);

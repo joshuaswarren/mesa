@@ -236,13 +236,20 @@ TEST(M5ByteToFloat, CompilesOnEachTarget)
    const unsigned g18 =
       compile_bytes(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, &ok);
    EXPECT_TRUE(ok);
-   compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
+   const unsigned g17p =
+      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
+   EXPECT_TRUE(ok);
+   const unsigned g16g =
+      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, &ok);
    EXPECT_TRUE(ok);
    compile_bytes(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, &ok);
    EXPECT_TRUE(ok);
-   /* M5 converts each of the eight bytes natively; G18 keeps its halfword
-    * forms, at least one more instruction each. */
+   /* M5 and AGX3B (G16G/G17P) convert each of the eight bytes natively via
+    * int2flt; G18 keeps its halfword forms, at least one more instruction
+    * each. */
    EXPECT_GE(g18, m5 + 8);
+   EXPECT_GE(g18, g16g + 8);
+   EXPECT_GE(g18, g17p + 8);
 }
 
 /* Paired low/high u8-to-f32 unpacks on AGX3B and AGX3C (not AGX3D) fold into

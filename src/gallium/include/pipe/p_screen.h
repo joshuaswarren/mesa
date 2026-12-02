@@ -338,6 +338,10 @@ struct pipe_screen {
                               struct pipe_resource *presource,
                               const char *label);
 
+   /** Prefer a PBO upload draw over image_copy_buffer for this texture. */
+   bool (*prefer_pbo_upload_draw)(struct pipe_screen *screen,
+                                  struct pipe_resource *dst);
+
    /**
     * Get info for the given pipe resource without the need to get a
     * winsys_handle.
