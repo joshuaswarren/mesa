@@ -2964,8 +2964,12 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    }
 
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+      /* do not cache the failure: a later screen may still succeed */
+      simple_mtx_unlock(&device_lock);
+      return NULL;
+   }
 
    struct zink_device *zdev = malloc(sizeof(struct zink_device));
    zdev->refcount = 1;
@@ -2985,12 +2989,17 @@ zink_create_logical_device(struct zink_screen *screen)
       screen->gfx_queue,
       screen->sparse_queue,
    };
-   float dummy = 0.0f;
+   /* Vulkan reads 0.0 as the lowest relative priority, and a driver may map
+    * it to its lowest scheduling class, which puts every zink client (a
+    * compositor too) below plain Vulkan applications. Ask for the top
+    * relative priority instead; it is only a hint within the class.
+    */
+   float queue_priority = 1.0f;
    for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
       qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
       qci[i].queueFamilyIndex = queues[i];
       qci[i].queueCount = 1;
-      qci[i].pQueuePriorities = &dummy;
+      qci[i].pQueuePriorities = &queue_priority;
    }
 
    unsigned num_queues = 1;
@@ -3814,7 +3823,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    disable_features(screen);
 
    struct zink_device *zdev = zink_create_logical_device(screen);
-   if (!zdev->dev)
+   if (!zdev)
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;
