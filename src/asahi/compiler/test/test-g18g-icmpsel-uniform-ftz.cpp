@@ -22,7 +22,10 @@ def_of(agx_context *s, agx_index value)
 
 TEST(G18GIcmpsel, SignedHalfUniformComparandSignExtends)
 {
-   for (bool is_signed : {false, true}) {
+   for (auto cond : {AGX_ICOND_ULT, AGX_ICOND_SLT,
+                     AGX_ICOND_UEQ, AGX_ICOND_SEQ}) {
+      SCOPED_TRACE(cond);
+      const bool is_signed = cond == AGX_ICOND_SLT || cond == AGX_ICOND_SEQ;
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
@@ -30,13 +33,13 @@ TEST(G18GIcmpsel, SignedHalfUniformComparandSignExtends)
       key.dev.emit_agx3d = true;
       b->shader->key = &key;
 
-      /* r60 (32-bit) SLT/ULT u90 (16-bit) ? r62 : r63 */
+      /* r60 (32-bit) compared with u90 (16-bit), selecting r62 or r63. */
       agx_icmpsel_to(b, agx_register(41, AGX_SIZE_32),
                      agx_register(60, AGX_SIZE_32),
                      agx_uniform(90, AGX_SIZE_16),
                      agx_register(62, AGX_SIZE_32),
                      agx_register(63, AGX_SIZE_32),
-                     is_signed ? AGX_ICOND_SLT : AGX_ICOND_ULT);
+                     cond);
       agx_stop(b);
 
       ASSERT_TRUE(agx_lower_agx3_g18g_half_icmpsel(b->shader));

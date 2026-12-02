@@ -6081,7 +6081,8 @@ agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx)
       g18g_log_icmpsel(ctx, I, true);
 
       const bool cond_signed =
-         I->icond == AGX_ICOND_SLT || I->icond == AGX_ICOND_SGT;
+         I->icond == AGX_ICOND_SLT || I->icond == AGX_ICOND_SGT ||
+         I->icond == AGX_ICOND_SEQ;
 
       agx_builder wb = agx_init_builder(ctx, agx_before_instr(I));
       for (unsigned s = 0; s < 4; ++s) {
