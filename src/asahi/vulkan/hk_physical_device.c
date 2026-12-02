@@ -2788,6 +2788,17 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
             memcpy(&prio->priorities, hk_global_queue_priorities,
                    sizeof(hk_global_queue_priorities));
          }
+
+         VkQueueFamilyOwnershipTransferPropertiesKHR *transfer = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
+         if (transfer) {
+            /* All exposed queue families share identical kernel queues and
+             * optimal image layouts (both compressed and uncompressed), so
+             * any optimal image can be accessed across every exposed family
+             * without a queue family ownership transfer. */
+            transfer->optimalImageTransferToQueueFamilies =
+               BITFIELD_MASK(pdev->queue_family_count);
+         }
       }
    }
 }
