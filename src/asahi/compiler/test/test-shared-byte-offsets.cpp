@@ -1289,3 +1289,123 @@ TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
    nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
    ralloc_free(b.shader);
 }
+
+/* Affine strided offsets across control-flow blocks (e.g. store at
+ * 256 + (x + (x << 1)) in block0 and conditional taps at (x +/- k)*3 + 256)
+ * combine identical scaled terms and anchor the entire bounded cluster on one
+ * minimum-offset imadshl_agx so CSE eliminates all per-tap address math. */
+TEST(SharedByteOffsets, AffineStridedCrossBlockCluster)
+{
+   nir_builder b = workgroup_shader("shared-affine-strided-cross-block");
+   b.shader->info.workgroup_size[0] = 256;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = 6144;
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4), 0);
+
+   /* block0: 256 + (x * 1 + (x << 1)) = 3*x + 256 */
+   nir_def *x3 = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), x, nir_imm_int(&b, 1));
+   nir_def *idx0 = nir_u2u16(&b, nir_iadd_imm(&b, x3, 256));
+   nir_intrinsic_instr *st0 =
+      nir_store_shared(&b, nir_imm_ivec3(&b, 1, 2, 3), idx0, .align_mul = 4);
+
+   nir_intrinsic_instr *ld_lo = NULL, *ld_hi = NULL;
+   nir_if *nif = nir_push_if(&b, cond);
+   {
+      /* (x - 8) * 3 + 256 = 3*x + 232 */
+      nir_def *xm8 = nir_iadd_imm(&b, x, (uint32_t)-8);
+      nir_def *idx_lo = nir_u2u16(&b, nir_imadshl_agx(&b, xm8, nir_imm_int(&b, 3),
+                                                      nir_imm_int(&b, 256),
+                                                      nir_imm_int(&b, 0)));
+      nir_def *v_lo = nir_load_shared(&b, 3, 32, idx_lo, .align_mul = 4);
+      ld_lo = nir_def_as_intrinsic(v_lo);
+
+      /* (x + 8) * 3 + 256 = 3*x + 280 */
+      nir_def *xp8 = nir_iadd_imm(&b, x, 8);
+      nir_def *idx_hi = nir_u2u16(&b, nir_imadshl_agx(&b, xp8, nir_imm_int(&b, 3),
+                                                      nir_imm_int(&b, 256),
+                                                      nir_imm_int(&b, 0)));
+      nir_def *v_hi = nir_load_shared(&b, 3, 32, idx_hi, .align_mul = 4);
+      ld_hi = nir_def_as_intrinsic(v_hi);
+      nir_store_global(&b, nir_iadd(&b, nir_channel(&b, v_lo, 0),
+                                    nir_channel(&b, v_hi, 0)),
+                       nir_imm_int64(&b, 0), .align_mul = 4);
+   }
+   nir_pop_if(&b, nif);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+
+   /* Anchored at 232: store base=96, ld_lo base=0, ld_hi base=192, all sharing
+    * the exact same u2u16(imadshl_agx(x, 3, 232, 0)) SSA value from block0. */
+   EXPECT_EQ(nir_intrinsic_base(st0), 96);
+   EXPECT_EQ(nir_intrinsic_base(ld_lo), 0);
+   EXPECT_EQ(nir_intrinsic_base(ld_hi), 192);
+   EXPECT_EQ(nir_get_io_offset_src(ld_lo)->ssa, nir_get_io_offset_src(st0)->ssa);
+   EXPECT_EQ(nir_get_io_offset_src(ld_hi)->ssa, nir_get_io_offset_src(st0)->ssa);
+   EXPECT_EQ(count_alu(b.shader, nir_op_imadshl_agx), 1u);
+
+   /* Second run must be a strict no-op (idempotent). */
+   EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
+
+   const uint32_t xs[] = {0u, 1u, 7u, 8u, 128u, 255u};
+   for (uint32_t lx : xs) {
+      EXPECT_EQ(eval_shared_byte_addrs(b.shader, lx, 0, 1),
+                eval_shared_byte_addrs(orig, lx, 0, 1));
+   }
+
+   nir_validate_shader(b.shader, "shared-affine-strided-cross-block result");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+/* Unbounded affine strided accesses without small_shared must not rewrite,
+ * while bounded affine strided accesses fold even without small_shared. */
+TEST(SharedByteOffsets, AffineStridedGuards)
+{
+   /* Unbounded variable without small_shared. */
+   {
+      nir_builder b = workgroup_shader("shared-affine-unbounded");
+      nir_def *u = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *i0 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, u, (uint32_t)-8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *i1 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, u, 8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *v0 = nir_load_shared(&b, 1, 32, i0, .align_mul = 4);
+      nir_def *v1 = nir_load_shared(&b, 1, 32, i1, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_imm_int64(&b, 0), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
+      nir_validate_shader(b.shader, "shared-affine-unbounded result");
+      ralloc_free(b.shader);
+   }
+
+   /* Bounded variable without small_shared folds cleanly. */
+   {
+      nir_builder b = workgroup_shader("shared-affine-bounded");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *i0 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, (uint32_t)-8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *i1 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *v0 = nir_load_shared(&b, 1, 32, i0, .align_mul = 4);
+      nir_def *v1 = nir_load_shared(&b, 1, 32, i1, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+      nir_validate_shader(b.shader, "shared-affine-bounded result");
+      ralloc_free(b.shader);
+   }
+}
