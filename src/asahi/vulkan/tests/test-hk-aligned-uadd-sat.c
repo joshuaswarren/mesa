@@ -634,6 +634,101 @@ test_merge_rejects_raw_global_wrap(void)
    ralloc_free(b.shader);
 }
 
+/* A field of an indexed record: X = 64 * i + 40 is only 8-aligned, but its
+ * low six bits are known, so X + k cannot wrap for k <= 23. Built both as a
+ * shift and as the word-index multiply robust structured-buffer reads use. */
+static void
+test_record_field_lowers(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "record_field");
+   nir_def *idx = make_input_u32(&b, 0);
+   nir_def *shifted = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 6), 40);
+   nir_def *words = nir_amul_imm(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 10), 4);
+
+   nir_def *r0 = nir_uadd_sat(&b, shifted, nir_imm_int(&b, 4));
+   nir_def *r1 = nir_uadd_sat(&b, shifted, nir_imm_int(&b, 23));
+   nir_def *r2 = nir_uadd_sat(&b, words, nir_imm_int(&b, 8));
+   nir_def *r3 = nir_uadd_sat(&b, words, nir_imm_int(&b, 20));
+   /* 64 * i + 40 + 24 wraps at i = 0x3ffffff. */
+   nir_def *n0 = nir_uadd_sat(&b, shifted, nir_imm_int(&b, 24));
+   nir_def *n1 = nir_uadd_sat(&b, words, nir_imm_int(&b, 24));
+   /* amul may use 24-bit operands: only the low 24 bits of its product are
+    * proven, so (i << 24) * 4 + 2^24 stays saturating, while the same imul
+    * is a multiple of 2^26. */
+   nir_def *big = nir_ishl_imm(&b, idx, 24);
+   nir_def *n2 = nir_uadd_sat(&b, nir_amul_imm(&b, big, 4),
+                              nir_imm_int(&b, 1u << 24));
+   nir_def *r4 = nir_uadd_sat(&b, nir_imul_imm(&b, big, 4),
+                              nir_imm_int(&b, 1u << 24));
+
+   store_at(&b, 0x200000000ull, nir_vec4(&b, r0, r1, r2, r3));
+   store_at(&b, 0x200000010ull, nir_vec4(&b, n0, n1, n2, r4));
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, hk_nir_lower_aligned_uadd_sat);
+   CHECK(progress);
+   nir_validate_shader(b.shader, "record_field");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.iadd_nuw == 5);
+   CHECK(c.uadd_sat == 3);
+
+   nir_intrinsic_instr *st = find_store_at(b.shader, 0x200000010ull);
+   CHECK(st);
+   for (unsigned i = 0; i < 3; i++) {
+      nir_scalar lane = nir_scalar_resolved(st->src[0].ssa, i);
+      CHECK(nir_scalar_is_alu(lane) &&
+            nir_scalar_alu_op(lane) == nir_op_uadd_sat);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Robust word reads of one record field, addressed as uadd_sat(X, 4) and
+ * uadd_sat(X, 8) from X = 4 * (16 * i + 10), merge into one load. */
+static void
+test_merge_record_field_succeeds(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "merge_record_field");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *idx = make_input_u32(&b, 8);
+   nir_def *size = make_input_u32(&b, 12);
+   nir_def *x = nir_amul_imm(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 10), 4);
+
+   nir_def *l0 = nir_load_global_bounded(&b, 1, 32, base, x, size,
+                                         .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   nir_def *l1 = nir_load_global_bounded(&b, 1, 32, base,
+                                         nir_uadd_sat(&b, x, nir_imm_int(&b, 4)),
+                                         size, .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   nir_def *l2 = nir_load_global_bounded(&b, 1, 32, base,
+                                         nir_uadd_sat(&b, x, nir_imm_int(&b, 8)),
+                                         size, .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   store_at(&b, 0x200000000ull, nir_vec3(&b, l0, l1, l2));
+
+   bool lowered = false, merged = false;
+   NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+   NIR_PASS(_, b.shader, hk_nir_lower_aligned_uadd_sat);
+   CHECK(lowered && merged);
+   nir_validate_shader(b.shader, "merge_record_field");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_bounded == 0);
+   CHECK(c.load_global == 1);
+   CHECK(c.load_global_max_comps == 3);
+   /* Every word keeps its own check against the descriptor size. */
+   CHECK(c.bounds_agx == 3);
+   CHECK(c.uadd_sat == 0);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -647,5 +742,7 @@ main(void)
    test_merge_rejects_const_end_overflow();
    test_merge_shared_base_iadd_nuw();
    test_merge_rejects_raw_global_wrap();
+   test_record_field_lowers();
+   test_merge_record_field_succeeds();
    return 0;
 }

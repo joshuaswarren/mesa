@@ -277,8 +277,16 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
    util_dynarray_foreach(writes, struct libagx_imm_write, write) {
-      hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
-                                sizeof(write->value));
+      if (write->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
+         hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
+                                   sizeof(struct poly_heap));
+         hk_drm_attachment_set_add(&dst->compute_attachments,
+                                   write->address + write->value,
+                                   sizeof(uint32_t));
+      } else {
+         hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
+                                   sizeof(write->value));
+      }
    }
    hk_note_dispatched_imm_write_queries(dst);
 }
@@ -426,19 +434,15 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void
 hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
 {
-   static_assert(offsetof(struct poly_heap, size) ==
-                    offsetof(struct poly_heap, bottom) + sizeof(uint32_t),
-                 "libagx_write_u32s reads size after bottom");
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
    if (!cs)
       return;
 
-   const uint64_t bottom = heap_addr + offsetof(struct poly_heap, bottom);
    const struct libagx_imm_write imm = {
-      .address = bottom,
-      .value = (uint32_t)(dev->rodata.heap_overflow_addr - bottom),
+      .address = heap_addr,
+      .value = (uint32_t)(dev->rodata.heap_overflow_addr - heap_addr),
       .kind = LIBAGX_IMM_WRITE_HEAP_RESET,
    };
    if (!cs->imm_writes.data)

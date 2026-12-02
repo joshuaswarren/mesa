@@ -706,7 +706,7 @@ vk_queue_submit_final(struct vk_queue *queue,
          continue;
       }
 
-      assert((submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE) ||
+      assert((vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE) ||
              submit->waits[i].wait_value == 0);
 
       assert(wait_count <= i);
@@ -825,7 +825,7 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
       for (uint32_t i = 0; i < submit->wait_count; i++) {
          /* In emulated timeline mode, only emulated timelines are allowed */
          if (!vk_sync_type_is_vk_sync_timeline(submit->waits[i].sync->type)) {
-            assert(!(submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
+            assert(!(vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE));
             continue;
          }
 
@@ -1151,7 +1151,7 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
       return VK_SUCCESS;
 
    for (uint32_t i = 0; i < submit->wait_count; i++) {
-      if (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
+      if (vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE)
          continue;
 
       /* From the Vulkan 1.2.194 spec:
@@ -1192,7 +1192,7 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
          continue;
 
       if (!move_non_shared &&
-          !(submit->waits[i].sync->flags & VK_SYNC_IS_SHARED))
+          !(vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_SHARED))
          continue;
 
       /* From the Vulkan 1.2.194 spec:
@@ -1256,7 +1256,7 @@ vk_queue_reset_binary_waits(struct vk_queue *queue,
       return VK_SUCCESS;
 
    for (uint32_t i = 0; i < submit->wait_count; i++) {
-      if ((submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE) ||
+      if ((vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE) ||
           submit->_wait_temps[i] != NULL)
          continue;
 
@@ -1518,7 +1518,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
             semaphore->type == VK_SEMAPHORE_TYPE_TIMELINE ? wait_info->value : 0;
 
          if (semaphore->temporary != NULL ||
-             (semaphore->permanent.flags & VK_SYNC_IS_SHARED) ||
+             (vk_sync_get_flags(&semaphore->permanent) & VK_SYNC_IS_SHARED) ||
              (check_pending &&
               !vk_sync_wait_is_known_pending(&semaphore->permanent, wait_value))) {
             can_fast_path = false;

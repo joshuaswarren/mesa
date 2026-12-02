@@ -3229,7 +3229,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
    const bool try_cs_cprog =
-      agx_chip_native_agx3(dev->chip) && agx_chip_native_preamble(dev->chip) &&
+      agx_chip_native_agx3(dev->chip) && agx_dev_native_compute_preamble(dev) &&
       stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
@@ -10369,7 +10369,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
          info->main_offset;
    const bool cs_cprog =
       !linked && agx_chip_native_agx3(dev->chip) &&
-      agx_chip_native_preamble(dev->chip) && info && info->has_preamble &&
+      agx_dev_native_compute_preamble(dev) && info && info->has_preamble &&
       agx_g17p_cs_cprog_qualified(info);
    /* The thread-private frame SPECTPR declares: register spills, and the
     * 16-byte word a device atomic returns its old value through. Declaring
@@ -10502,7 +10502,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
    struct agx3_cdm_direct_template_sources launch_sources;
    if (!agx3_cdm_direct_template_sources_compute(
           info->uses_resource_info_query &&
-             agx_chip_query_ti_spill(dev->chip),
+             (agx_chip_query_ti_spill(dev->chip) ||
+              agx_dev_g15_spill_launch(dev)),
           info->uses_ray_traversal, info->ray_traversal_depth_nonzero,
           &launch_sources))
       return agx_g17p_compute_failed("launch template");
@@ -10590,6 +10591,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
             batch->ctx->compute_blitter.active
          ? 0x5
          : 0;
+   launch.g15_hal200_launch = agx_dev_g15_spill_launch(dev);
    if (indirect_local) {
       /* The kernel that writes this grid is already its own dispatch earlier
        * in the stream, behind a full barrier, so the launch stands alone. */
@@ -11652,6 +11654,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
        * existing minimal flags-0 barrier. */
       const uint8_t barrier_flags =
          (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
+      launch.g15_hal200_launch = agx_dev_g15_spill_launch(dev);
       if (indirect_local
              ? !agx3_g17p_native_indirect_compute_launch_append(
                   &launch, grid.ptr, barrier_flags, &sink)

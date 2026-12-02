@@ -79,7 +79,7 @@ struct agx_grid { uint count[3]; };
 struct agx_draw { struct agx_grid b; uint64_t index_buffer;
  uint64_t index_buffer_range_B; uint start,index_bias,start_instance;
  bool restart; enum agx_index_size index_size; bool indexed; };
-struct poly_heap { uchar *base; uint bottom,size; };
+struct poly_heap { uchar *base; uint bottom,size,large_demand; };
 typedef struct {uint indexCount,instanceCount,firstIndex; int32_t vertexOffset;
  uint firstInstance;} VkDrawIndexedIndirectCommand;
 static _Thread_local uint lane, broadcast_value, group, emissions;
@@ -135,25 +135,25 @@ static void matrix(bool old_or_mutation) {
   uint w=1u<<size; uchar in[1024],storage[2048];
   for(uint i=0;i<sizeof(in);i++) in[i]=(i*37+11)&255;
   memset(storage,0xcd,sizeof(storage));reset_status();
-  struct poly_heap h={storage,16,sizeof(storage)};
+  struct poly_heap h={storage,16/POLY_HEAP_UNIT_B,sizeof(storage)};
   VkDrawIndexedIndirectCommand cmd={64,3,1,-17,11};
   repair(&h,&cmd,in,2*w,size,topology,chip,batch);
   uint expected=topology==AGX_PRIMITIVE_POINTS?64:33;
   assert(captured.b.count[0]==expected && captured.b.count[1]==3);
   assert(captured.index_bias==(uint)-17 && captured.start_instance==11);
   assert(captured.restart && captured.start==0 && captured.index_buffer_range_B==expected*w);
-  assert(h.bottom==16+align(expected*w,16) && !status_words[1]);
+  assert(h.bottom*POLY_HEAP_UNIT_B==16+align(expected*w,16) && !status_words[1]);
   for(uint i=0;i<expected*w;i++) assert(storage[16+i]==(i<w?in[w+i]:0));
   assert(storage[15]==0xcd && storage[16+expected*w]==0xcd);
   check_status_canaries();
 
   // Exact reviewed pressure case, independently requiring output OR failure.
-  memset(storage,0xcd,sizeof(storage));reset_status();h.bottom=16;h.size=32;
+  memset(storage,0xcd,sizeof(storage));reset_status();h.bottom=16/POLY_HEAP_UNIT_B;h.size=32;
   repair(&h,&cmd,in,2*w,size,topology,chip,batch);
   printf("pressure batch=%u chip=%u width=%u topology=%u count=%u abort=%u bottom=%u\n",
-    batch,chip,w,topology,captured.b.count[0],status_words[1],h.bottom);fflush(stdout);
+    batch,chip,w,topology,captured.b.count[0],status_words[1],h.bottom*POLY_HEAP_UNIT_B);fflush(stdout);
   assert(captured.b.count[0]==expected || status_words[1]!=0);
-  assert(h.bottom==16 && status_words[1]==1);
+  assert(h.bottom*POLY_HEAP_UNIT_B==16 && status_words[1]==1);
   assert(captured.b.count[0]==0 && captured.index_buffer==AGX_ZERO_PAGE_ADDRESS);
   for(uint i=0;i<sizeof(storage);i++) assert(storage[i]==0xcd);
   check_status_canaries();
@@ -172,7 +172,7 @@ static void matrix(bool old_or_mutation) {
    if(mode==3) cmd.firstIndex=UINT32_MAX;
    if(mode==4) range=0;
    repair(&h,&cmd,in,range,size,topology,chip,batch);
-   assert(!status_words[1] && h.bottom==0);
+   assert(!status_words[1] && h.bottom*POLY_HEAP_UNIT_B==0);
    assert(captured.b.count[0]==cmd.indexCount && captured.b.count[1]==cmd.instanceCount);
    if(mode>=3) assert(captured.index_buffer==AGX_ZERO_PAGE_ADDRESS && captured.start==0);
    check_status_canaries();
@@ -181,34 +181,34 @@ static void matrix(bool old_or_mutation) {
   cmd=(VkDrawIndexedIndirectCommand){64,1,1,0,0};
   uint span=align(expected*w,16);
   for(uint short_by=0;short_by<2;short_by++) {
-   reset_status();h.bottom=16;h.size=16+span-short_by;
+   reset_status();h.bottom=16/POLY_HEAP_UNIT_B;h.size=16+span-short_by;
    repair(&h,&cmd,in,2*w,size,topology,chip,batch);
-   assert(h.bottom==(short_by?16:16+span));assert(status_words[1]==short_by);
+   assert(h.bottom*POLY_HEAP_UNIT_B==(short_by?16:16+span));assert(status_words[1]==short_by);
   }
   // UINT32_MAX-size point shadows cannot be represented/aligned, for all widths.
-  reset_status();h.bottom=16;h.size=UINT32_MAX;cmd.indexCount=UINT32_MAX;
+  reset_status();h.bottom=16/POLY_HEAP_UNIT_B;h.size=UINT32_MAX;cmd.indexCount=UINT32_MAX;
   repair(&h,&cmd,in,2*w,size,AGX_PRIMITIVE_POINTS,chip,batch);
-  assert(status_words[1]==1 && h.bottom==16 && !captured.b.count[0]);
-  reset_status();h.bottom=UINT32_MAX-15;cmd.indexCount=64;
+  assert(status_words[1]==1 && h.bottom*POLY_HEAP_UNIT_B==16 && !captured.b.count[0]);
+  reset_status();h.bottom=(UINT32_MAX-15)/POLY_HEAP_UNIT_B;cmd.indexCount=64;
   repair(&h,&cmd,in,2*w,size,AGX_PRIMITIVE_POINTS,chip,batch);
-  assert(status_words[1]==1 && h.bottom==UINT32_MAX-15);
+  assert(status_words[1]==1 && h.bottom*POLY_HEAP_UNIT_B==UINT32_MAX-15);
   // 4 GiB and 4 GiB + 4 bindings must keep full 64-bit ranges without
   // wrapping to 0 (zero-page fast path) or 4 (truncated bounds).
   reset_status();h.bottom=h.size=0;
   cmd=(VkDrawIndexedIndirectCommand){64,3,1,-17,11};
   repair(&h,&cmd,in,UINT64_C(0x100000000),size,topology,chip,batch);
-  assert(!status_words[1] && h.bottom==0);
+  assert(!status_words[1] && h.bottom*POLY_HEAP_UNIT_B==0);
   assert(captured.index_buffer==(uintptr_t)in && captured.index_buffer_range_B==UINT64_C(0x100000000));
   assert(captured.start==1 && captured.b.count[0]==64);
   reset_status();h.bottom=h.size=0;
   repair(&h,&cmd,in,UINT64_C(0x100000004),size,topology,chip,batch);
-  assert(!status_words[1] && h.bottom==0);
+  assert(!status_words[1] && h.bottom*POLY_HEAP_UNIT_B==0);
   assert(captured.index_buffer==(uintptr_t)in && captured.index_buffer_range_B==UINT64_C(0x100000004));
   assert(captured.start==1 && captured.b.count[0]==64);
   // 4 GiB + 4 with U32 firstIndex=0x40000000 leaves 1 index available; requesting 2 shadows safely.
   // Form the synthetic base in uintptr_t arithmetic so no out-of-bounds pointer subtraction occurs.
   if(size==AGX_INDEX_SIZE_U32) {
-   reset_status();h.bottom=16;h.size=sizeof(storage);
+   reset_status();h.bottom=16/POLY_HEAP_UNIT_B;h.size=sizeof(storage);
    cmd=(VkDrawIndexedIndirectCommand){2,1,0x40000000u,0,0};
    uintptr_t synth_base=(uintptr_t)in-(uintptr_t)(UINT64_C(1)<<32);
    repair_addr(&h,&cmd,synth_base,UINT64_C(0x100000004),size,topology,chip,batch);
@@ -241,7 +241,7 @@ static void *compete(void *arg) {
 static void parallel(void) {
  for(uint batch=0;batch<2;batch++) for(uint chip=0;chip<3;chip++) for(uint size=0;size<3;size++) {
   uchar storage[4096];memset(storage,0xcd,sizeof(storage));uint span=64*(1u<<size);
-  struct poly_heap h={storage,16,16+7*span};reset_status();
+  struct poly_heap h={storage,16/POLY_HEAP_UNIT_B,16+7*span};reset_status();
   ready=go=0;
   struct worker workers[THREADS];pthread_t threads[THREADS];
   for(uint i=0;i<THREADS;i++) {
@@ -260,7 +260,7 @@ static void parallel(void) {
    for(uint j=0;j<i;j++) if(workers[j].success) assert(workers[j].result!=workers[i].result);
    for(uint b=0;b<span;b++) assert(storage[off+b]==(b<(1u<<size)?0x47:0));
   } else assert(workers[i].result==AGX_ZERO_PAGE_ADDRESS);
-  assert(winners==7 && h.bottom==h.size && status_words[1]==1);
+  assert(winners==7 && h.bottom*POLY_HEAP_UNIT_B==h.size && status_words[1]==1);
   assert(storage[15]==0xcd && storage[h.size]==0xcd);check_status_canaries();
  }
  puts("PASS 18 concurrent reservation cases, 32 workgroups each, 7 disjoint winners");
@@ -269,10 +269,10 @@ int main(int argc,char **argv) {
  if(argc==5) {
   uint batch=atoi(argv[2]),chip=atoi(argv[3]),size=atoi(argv[4]),w=1u<<size;
   uchar in[16]={0},storage[128];memset(storage,0xcd,sizeof(storage));reset_status();
-  struct poly_heap h={storage,16,32};VkDrawIndexedIndirectCommand cmd={64,1,1,0,0};
+  struct poly_heap h={storage,16/POLY_HEAP_UNIT_B,32};VkDrawIndexedIndirectCommand cmd={64,1,1,0,0};
   repair(&h,&cmd,in,2*w,size,AGX_PRIMITIVE_POINTS,chip,batch);
   printf("exact pressure batch=%u chip=%u width=%u requested=64 output=%u abort=%u bottom=%u\n",
-   batch,chip,w,captured.b.count[0],status_words[1],h.bottom);fflush(stdout);
+   batch,chip,w,captured.b.count[0],status_words[1],h.bottom*POLY_HEAP_UNIT_B);fflush(stdout);
   assert(captured.b.count[0]==64 || status_words[1]!=0);return 0;
  }
  matrix(false);parallel();return 0;
@@ -289,6 +289,13 @@ def kernels(revision=None, mutation=None):
                    "static inline struct agx_draw\nagx_draw_indexed("]:
         code += block(h, marker) + "\n"
     code += block(poly, "static inline bool\npoly_heap_allocation_fits(") + "\n"
+    if "poly_heap_large_admission_open(" in cl:
+        code += "\n".join(line for line in poly.splitlines()
+                          if line.startswith("#define POLY_HEAP_")) + "\n"
+        geometry = source("src/poly/geometry.h", revision)
+        code += block(geometry, "static inline bool\npoly_heap_large_admission_open(") + "\n"
+    else:
+        code += "#define POLY_HEAP_UNIT_B 1u\n"
     for name, typ in [("available", "uint32_t"), ("copy", "void"),
                       ("clamped_count", "uint32_t"), ("shadow_sizes", "bool")]:
         code += block(h, f"static inline {typ}\nagx_robust_index_{name}(") + "\n"
@@ -477,13 +484,13 @@ int main(void) {
  fail_on_complete=false;transport_result=VK_SUCCESS;completion_abort=&status_words[1];
  for(uint batch=0;batch<2;batch++) for(uint chip=0;chip<3;chip++) for(uint size=0;size<3;size++) {
   uchar in[16]={0},storage[128];memset(storage,0xcd,sizeof(storage));
-  struct poly_heap h={storage,16,32};VkDrawIndexedIndirectCommand cmd={64,1,1,0,0};
+  struct poly_heap h={storage,16/POLY_HEAP_UNIT_B,32};VkDrawIndexedIndirectCommand cmd={64,1,1,0,0};
   reset_status();d.vk.lost=false;
   repair(&h,&cmd,in,2*(1u<<size),size,AGX_PRIMITIVE_POINTS,chip,batch);
   VkResult result=hk_GetFenceStatus(&d,NULL);
   printf("composed batch=%u chip=%u width=%u output=%u abort=%u VkResult=%d\n",
    batch,chip,1u<<size,captured.b.count[0],status_words[1],result);fflush(stdout);
-  assert(result==VK_ERROR_DEVICE_LOST && d.vk.lost && h.bottom==16);
+  assert(result==VK_ERROR_DEVICE_LOST && d.vk.lost && h.bottom*POLY_HEAP_UNIT_B==16);
  }
  puts("PASS 18 actual repair-to-Vulkan-status composition cases");return 0;
 }

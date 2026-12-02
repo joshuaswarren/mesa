@@ -5,6 +5,7 @@
  * (see hk_m5_refit_args for the phases).
  */
 #version 460
+#pragma use_vulkan_memory_model
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -15,6 +16,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "hk_build_interface.h"
 
 layout(local_size_x = 64) in;
@@ -24,8 +26,11 @@ hk_m5_refit_args args;
 #else
 layout(push_constant) uniform CONSTS { hk_m5_refit_args args; };
 #endif
-struct refit_node { uint parent; uint arrivals; uint reserved[2]; };
-TYPE(refit_node, 4);
+/* Bounds exchanged between collaborating refit invocations follow the
+ * release/acquire sequence on the parent arrival counter. */
+layout(buffer_reference, buffer_reference_align = 4, scalar) buffer refit_bounds {
+   nonprivate vk_aabb value;
+};
 
 REF(uint32_t) parent_of(uint64_t plan, uint id)
 {
@@ -45,6 +50,8 @@ void refit(uint id)
       uint64_t retained_base = args.retained;
       /* The M5 retained copy covers the whole internal node capacity. */
       uint words = header_words + internal_bound * (SIZEOF(vk_ir_box_node) / 4);
+      if (args.phase == HK_M5_REFIT_PREPARE && args.plan_copy == 0ul)
+         words = retained_base == 0ul ? 0u : header_words;
       if (id < words) {
          uint64_t addr = id < header_words ? uint64_t(args.header) + uint64_t(id)*4ul
             : args.intermediate_bvh + uint64_t(args.root_offset) + uint64_t(id-header_words)*4ul;
@@ -58,21 +65,39 @@ void refit(uint id)
             DEREF(REF(uint32_t)(addr)) = value;
          }
       }
-      if (args.phase == HK_M5_REFIT_PREPARE && id < args.node_bound)
-         DEREF(INDEX(refit_node, args.parents, id)).arrivals = 0;
+      if (args.phase == HK_M5_REFIT_PREPARE && id < internal_bound)
+         DEREF(INDEX(uint32_t, args.parents, id)) = 0;
       return;
    }
 
    if (args.phase == HK_M5_REFIT_SAVE_PLAN) {
       /* Planning set every node's parent; inactive leaves and the root keep
        * the ~0 it started from. */
-      if (id < args.node_bound)
-         DEREF(parent_of(args.plan, id)) =
-            DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, id)).parent;
       hk_agx3_plan_state state = DEREF(REF(hk_agx3_plan_state)(args.plan_state));
-      if (id < state.job_count)
-         DEREF(retained_job(args.plan, id)) =
-            DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
+      if (id < args.node_bound) {
+         hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, id));
+         DEREF(parent_of(args.plan, id)) = node.parent;
+         if (node.job < state.job_count) {
+            /* Record each selected job's IR bounds offset and parent job index
+             * in the stale build-time address fields for direct-to-native refit. */
+            uint p = node.parent, parent_job = ~0u;
+            for (uint depth = 0u; p != ~0u && depth < args.node_bound; ++depth) {
+               hk_agx3_plan_node parent = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, p));
+               if (parent.job != ~0u) {
+                  parent_job = parent.job;
+                  break;
+               }
+               p = parent.parent;
+            }
+            hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, node.job));
+            job.intermediate_bvh = id < args.leaf_bound
+               ? uint64_t(id) * (args.root_offset / args.leaf_bound)
+               : uint64_t(args.root_offset) +
+                 uint64_t(id - args.leaf_bound) * SIZEOF(vk_ir_box_node);
+            job.output_bvh = (uint64_t(parent_job) << 1) | 1ul;
+            DEREF(retained_job(args.plan, node.job)) = job;
+         }
+      }
       if (id == 0) {
          DEREF(REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE))) = state;
          hk_agx3_envelope_job envelope =
@@ -115,21 +140,23 @@ void refit(uint id)
    for (uint steps = 0; parent != 0xffffffffu && steps < args.node_bound; ++steps) {
       REF(vk_ir_box_node) node = REF(vk_ir_box_node)(args.intermediate_bvh +
          uint64_t(args.root_offset) + uint64_t(parent-args.leaf_bound)*uint64_t(SIZEOF(vk_ir_box_node)));
-      uint expected = uint(DEREF(node).children[0] != VK_BVH_INVALID_NODE) +
-                      uint(DEREF(node).children[1] != VK_BVH_INVALID_NODE);
-      uint arrived = atomicAdd(DEREF(INDEX(refit_node, args.parents, parent)).arrivals,
-         1, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+      REF(vk_ir_box_node) topology = REF(vk_ir_box_node)(args.retained +
+         uint64_t(SIZEOF(vk_ir_header)) + uint64_t(parent-args.leaf_bound)*uint64_t(SIZEOF(vk_ir_box_node)));
+      uvec2 kids = uvec2(DEREF(topology).children[0], DEREF(topology).children[1]);
+      uint expected = uint(kids[0] != VK_BVH_INVALID_NODE) + uint(kids[1] != VK_BVH_INVALID_NODE);
+      uint arrived = atomicAdd(DEREF(INDEX(uint32_t, args.parents, parent - args.leaf_bound)),
+         1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
          gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
       if (arrived + 1 != expected) break;
       vk_aabb bounds; bounds.min = vec3(INFINITY); bounds.max = vec3(-INFINITY);
       for (uint c = 0; c < 2; ++c) {
-         uint child = DEREF(node).children[c];
+         uint child = kids[c];
          if (child == VK_BVH_INVALID_NODE) continue;
-         REF(vk_ir_node) src = REF(vk_ir_node)(args.intermediate_bvh + uint64_t(ir_id_to_offset(child)));
-         bounds.min = min(bounds.min, DEREF(src).aabb.min);
-         bounds.max = max(bounds.max, DEREF(src).aabb.max);
+         vk_aabb child_aabb = refit_bounds(args.intermediate_bvh + uint64_t(ir_id_to_offset(child))).value;
+         bounds.min = min(bounds.min, child_aabb.min);
+         bounds.max = max(bounds.max, child_aabb.max);
       }
-      DEREF(node).base.aabb = bounds;
+      refit_bounds(uint64_t(node)).value = bounds;
       parent = DEREF(parent_of(args.plan, parent));
    }
 }
@@ -137,14 +164,33 @@ void refit(uint id)
 #ifdef HK_M5_REFIT_BATCHED
 /* The node encoding of all updates: each update's restored jobs follow the
  * jobs of the updates before it. */
+shared uint s_prefix[64];
 void prefix()
 {
    uint sum = 0;
-   for (uint u = 0; u < batch.count; ++u) {
-      DEREF(INDEX(uint32_t, batch.bases, u)) = sum;
-      hk_m5_refit_args task = DEREF(INDEX(hk_m5_refit_args, batch.tasks, u));
-      sum += DEREF(REF(hk_agx3_plan_state)(task.plan_state)).job_count;
+   for (uint first = 0; first < batch.count; first += 64u) {
+      uint u = first + gl_LocalInvocationID.x, jobs = 0;
+      if (u < batch.count) {
+         hk_m5_refit_args task = DEREF(INDEX(hk_m5_refit_args, batch.tasks, u));
+         jobs = DEREF(REF(hk_agx3_plan_state)(task.plan_state)).job_count;
+      }
+      uint inclusive = subgroupInclusiveAdd(jobs);
+      if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u)
+         s_prefix[gl_SubgroupID] = inclusive;
+      barrier();
+      uint before = sum, total = 0;
+      for (uint s = 0; s < gl_NumSubgroups; ++s) {
+         if (s < gl_SubgroupID)
+            before += s_prefix[s];
+         total += s_prefix[s];
+      }
+      if (u < batch.count)
+         DEREF(INDEX(uint32_t, batch.bases, u)) = before + inclusive - jobs;
+      barrier();
+      sum += total;
    }
+   if (gl_LocalInvocationID.x != 0)
+      return;
    DEREF(INDEX(uint32_t, batch.bases, batch.count)) = sum;
    DEREF(INDEX(uint32_t, batch.dispatch, 0)) =
       (sum + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) / HK_AGX3_NODE_JOBS_PER_GROUP;
@@ -157,8 +203,7 @@ void main()
 {
 #ifdef HK_M5_REFIT_BATCHED
    if (batch.phase == HK_M5_REFIT_PREFIX) {
-      if (gl_GlobalInvocationID.x == 0)
-         prefix();
+      prefix();
       return;
    }
    /* The last update whose first workgroup is at or before this one. */

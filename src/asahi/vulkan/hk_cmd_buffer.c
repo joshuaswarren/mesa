@@ -1362,6 +1362,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_alias_sites(cmd);
 
    hk_render_pack_end_cmd(cmd);
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_sync_assign_submit_slots(cmd);
 
    hk_cmd_print_upload_stats(cmd);
    VkResult res = vk_command_buffer_end(&cmd->vk);

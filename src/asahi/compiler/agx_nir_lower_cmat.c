@@ -475,18 +475,37 @@ matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element)
 
 static nir_def *
 convert_matrix_value(nir_builder *b, nir_def *value,
-                     enum glsl_base_type src, enum glsl_base_type dst)
+                     enum glsl_base_type src, enum glsl_base_type dst,
+                     bool sat)
 {
    if (src == dst)
       return value;
    if (src == GLSL_TYPE_BFLOAT16) {
       value = nir_bf2f(b, value);
       src = GLSL_TYPE_FLOAT;
+   } else if (src == GLSL_TYPE_FLOAT_E4M3FN) {
+      value = nir_e4m3fn2f(b, value);
+      src = GLSL_TYPE_FLOAT;
+   } else if (src == GLSL_TYPE_FLOAT_E5M2) {
+      value = nir_e5m22f(b, value);
+      src = GLSL_TYPE_FLOAT;
    }
+   if (src == dst)
+      return value;
    if (dst == GLSL_TYPE_BFLOAT16) {
       if (src != GLSL_TYPE_FLOAT)
-         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT);
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
       return nir_f2bf(b, value);
+   }
+   if (dst == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (src != GLSL_TYPE_FLOAT)
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e4m3fn_sat(b, value) : nir_f2e4m3fn(b, value);
+   }
+   if (dst == GLSL_TYPE_FLOAT_E5M2) {
+      if (src != GLSL_TYPE_FLOAT)
+         value = convert_matrix_value(b, value, src, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e5m2_sat(b, value) : nir_f2e5m2(b, value);
    }
    nir_op op = nir_type_conversion_op(nir_get_nir_type_for_glsl_base_type(src),
                                       nir_get_nir_type_for_glsl_base_type(dst),
@@ -797,6 +816,22 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          break;
       }
       assert(!nir_intrinsic_saturate(intr));
+      nir_def *a = load_matrix(b, intr->src[1]);
+      nir_def *bb = load_matrix(b, intr->src[2]);
+      /* Every E4M3FN and E5M2 value is exactly representable in FP16, so widen
+       * FP8 operands to FP16 and execute on the native FP16 matrix hardware. */
+      if (input == GLSL_TYPE_FLOAT_E4M3FN || input == GLSL_TYPE_FLOAT_E5M2) {
+         b->fp_math_ctrl = nir_fp_exact;
+         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT16, false);
+         b->fp_math_ctrl = nir_fp_fast_math;
+         input = GLSL_TYPE_FLOAT16;
+      }
+      if (input_b == GLSL_TYPE_FLOAT_E4M3FN || input_b == GLSL_TYPE_FLOAT_E5M2) {
+         b->fp_math_ctrl = nir_fp_exact;
+         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT16, false);
+         b->fp_math_ctrl = nir_fp_fast_math;
+         input_b = GLSL_TYPE_FLOAT16;
+      }
       /* 8x8 matmad has a single input-type field, so mixed A/B types
        * cannot be encoded. f16 and bf16 both widen to f32 exactly;
        * promote both operands to f32 and use that form. 16x16 gemm
@@ -811,18 +846,17 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                 ((input == GLSL_TYPE_FLOAT16 && input_b == GLSL_TYPE_BFLOAT16) ||
                  (input == GLSL_TYPE_BFLOAT16 && input_b == GLSL_TYPE_FLOAT16)))) &&
              (accum == GLSL_TYPE_FLOAT || accum == GLSL_TYPE_FLOAT16 ||
-              accum == GLSL_TYPE_BFLOAT16) && result == accum);
-      nir_def *a = load_matrix(b, intr->src[1]);
-      nir_def *bb = load_matrix(b, intr->src[2]);
+              accum == GLSL_TYPE_BFLOAT16 || accum == GLSL_TYPE_FLOAT_E4M3FN ||
+              accum == GLSL_TYPE_FLOAT_E5M2) && result == accum);
       const bool widen_bf16 =
          widen_bf16_inputs && rows == 8 &&
          (input == GLSL_TYPE_BFLOAT16 || input_b == GLSL_TYPE_BFLOAT16);
       if (mixed_8x8 || widen_bf16) {
-         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT);
-         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT);
+         a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT, false);
+         bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT, false);
          input = input_b = GLSL_TYPE_FLOAT;
       }
-      /* f32matmad8x8 and the 16x16 GEMM accumulate in f32: a 16-bit
+      /* f32matmad8x8 and the 16x16 GEMM accumulate in f32: a narrower
        * accumulator is widened into them and the result rounded back once
        * per product. The rounding is the accumulator's type, so keep it
        * exact: fast-math folding of f2f32(f2f16(x)) to x would carry f32
@@ -836,7 +870,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                           accum == GLSL_TYPE_FLOAT16;
       nir_def *c = load_matrix(b, intr->src[3]);
       if (!native)
-         c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT);
+         c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT, false);
       nir_def *value = nir_cmat_muladd_agx(b, a, bb, c, .src_type =
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
          input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
@@ -845,7 +879,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          .saturate = b_transposed(matrix_desc(intr->src[2]))
                         ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
-         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result);
+         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result, false);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -856,21 +890,24 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
       nir_op op = nir_intrinsic_alu_op(intr);
       enum glsl_base_type type = matrix_desc(intr->src[1]).element_type;
+      const bool widen_f32 = type == GLSL_TYPE_BFLOAT16 ||
+                             type == GLSL_TYPE_FLOAT_E4M3FN ||
+                             type == GLSL_TYPE_FLOAT_E5M2;
       nir_def *a = load_matrix(b, intr->src[1]);
-      if (type == GLSL_TYPE_BFLOAT16)
-         a = nir_bf2f(b, a);
+      if (widen_f32)
+         a = convert_matrix_value(b, a, type, GLSL_TYPE_FLOAT, false);
       nir_def *value;
       if (intr->intrinsic == nir_intrinsic_cmat_unary_op) {
          value = nir_build_alu1(b, op, a);
       } else {
          nir_def *bb = intr->intrinsic == nir_intrinsic_cmat_scalar_op
             ? intr->src[2].ssa : load_matrix(b, intr->src[2]);
-         if (type == GLSL_TYPE_BFLOAT16)
-            bb = nir_bf2f(b, bb);
+         if (widen_f32)
+            bb = convert_matrix_value(b, bb, type, GLSL_TYPE_FLOAT, false);
          value = nir_build_alu2(b, op, a, bb);
       }
-      if (type == GLSL_TYPE_BFLOAT16)
-         value = nir_f2bf(b, value);
+      if (widen_f32)
+         value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, type, false);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;
@@ -893,6 +930,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       bool convert_first = glsl_base_type_bit_size(dst.element_type) <
                            glsl_base_type_bit_size(src.element_type);
       const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
+      const bool sat = nir_intrinsic_saturate(intr);
       enum glsl_base_type src_type = glsl_apply_signedness_to_base_type(
          src.element_type, signed_mask & NIR_CMAT_A_SIGNED);
       enum glsl_base_type dst_type = glsl_apply_signedness_to_base_type(
@@ -900,11 +938,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
       nir_def *value = load_matrix(b, intr->src[1]);
       if (convert_first)
-         value = convert_matrix_value(b, value, src_type, dst_type);
+         value = convert_matrix_value(b, value, src_type, dst_type, sat);
       if (move)
          value = permute_matrix(b, value, from, to);
       if (!convert_first)
-         value = convert_matrix_value(b, value, src_type, dst_type);
+         value = convert_matrix_value(b, value, src_type, dst_type, sat);
       store_matrix(b, intr->src[0], value);
       b->fp_math_ctrl = nir_fp_fast_math;
       break;

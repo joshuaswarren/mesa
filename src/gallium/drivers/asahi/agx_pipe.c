@@ -361,6 +361,17 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 }
 
 static bool
+agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
+{
+   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
+    * shares its G17P profile, but direct copies win on compressed textures.
+    * A storage transition on the driver thread can change the modifier.
+    */
+   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
+          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
+}
+
+static bool
 agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
                        struct pipe_resource *prsc, unsigned plane,
                        unsigned layer, unsigned level,
@@ -485,8 +496,7 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
       (templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
        (templ->nr_samples <= 1 || templ->nr_samples == 2 ||
         templ->nr_samples == 4)) ||
-      (dev->params.chip_id == AGX_CHIP_ID_A18_PRO &&
-       templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
+      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
        templ->nr_samples <= 1);
 
    return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
@@ -1876,7 +1886,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
-   rsrc->modifier = new_res->modifier;
+   p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
 
@@ -3404,10 +3414,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
     */
    struct agx_device *dev = agx_device(pscreen);
    const bool timestamps =
-      agx_params_g18g_bringup_supported(&dev->params) ||
-            dev->chip == AGX_CHIP_G17S || dev->chip == AGX_CHIP_G17C
-         ? agx_kernel_binds_timestamps(dev)
-         : !agx_params_m5_supported(&dev->params);
+      agx_chip_hal300_path(dev->chip) ? agx_kernel_binds_timestamps(dev) : true;
    caps->query_timestamp = timestamps;
    caps->query_time_elapsed = timestamps;
    caps->query_so_overflow = true;
@@ -3898,7 +3905,7 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    /* https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_433
     * https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_471
     */
-   if (dev->params.gpu_generation < 15)
+   if (agx_chip_isa(dev->chip) == AGX_ISA_AGX2)
       return "v2026-03-25-00";
 
    return NULL;
@@ -3987,6 +3994,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->resource_from_handle = agx_resource_from_handle;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
+   screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;
    screen->set_damage_region = agx_resource_set_damage_region;
    screen->get_timestamp = agx_get_timestamp;

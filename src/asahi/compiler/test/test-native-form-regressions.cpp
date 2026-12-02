@@ -8644,6 +8644,61 @@ TEST(NativeForms, ShareBoundsRejectsWrappedBaseOffset)
    }
 }
 
+TEST(NativeForms, ShareBoundsRecordFieldWithoutNoWrapFlag)
+{
+   /* Algebraic folding turns iadd.nuw(iadd(X, 40), k) into iadd(X, 40 + k)
+    * without the no-wrap flag. With X = raw << 6, X + k cannot wrap for any
+    * k below 64, so the ends of a record field's words still share one bound.
+    * An add that reaches past the known zero bits (k = 64 + 4 on raw << 6,
+    * or any k on an unshifted raw) must still be refused. A shifted term built
+    * by an op with vector sources (pack_32_2x16) is walked without chasing
+    * those sources. */
+   struct {
+      unsigned shift;
+      uint32_t field;
+      bool packed;
+      bool shares;
+   } cases[] = {
+      {6, 40, false, true},
+      {6, 0, false, true},
+      {6, 64, false, false},
+      {0, 40, false, false},
+      {6, 40, true, true},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.shift);
+      SCOPED_TRACE(c.field);
+      SCOPED_TRACE(c.packed);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "share bounds record field");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *size = agx_test_load_preamble(&b, 1, 32, 8);
+      nir_def *raw = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *term =
+         c.packed ? nir_pack_32_2x16(&b, nir_unpack_32_2x16(&b, raw)) : raw;
+      nir_def *x = c.shift ? nir_ishl_imm(&b, term, c.shift) : term;
+      nir_def *end0 = nir_iadd_imm(&b, x, c.field + 4);
+      nir_def *end1 = nir_iadd_imm(&b, x, c.field + 8);
+      nir_def *v0 = nir_bounds_agx(&b, raw, end0, size);
+      nir_def *v1 = nir_bounds_agx(&b, raw, end1, size);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_iadd_imm(&b, addr, 16),
+                       .write_mask = 1, .align_mul = 4);
+
+      EXPECT_EQ(agx_nir_share_bounds(b.shader, false), c.shares);
+
+      unsigned usub_sats = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+               usub_sats++;
+         }
+      }
+      EXPECT_EQ(usub_sats, c.shares ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NativeForms, Agx3bCanonicalMinmaxSkipsFlushUnlessDenormPreserve)
 {
    auto compile_minmax = [](bool denorm_preserve) {
