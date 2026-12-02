@@ -229,9 +229,34 @@ collect_add_terms(nir_def *def, uint8_t swiz, nir_block *blk, nir_block *pre,
        (is_root || list_is_singular(&def->uses)) &&
        is_scalar_iadd32_or_imad0(instr, &alu)) {
       if (alu->op == nir_op_iadd) {
-         return collect_add_terms(alu->src[0].src.ssa, alu->src[0].swizzle[0],
+         /* nir_opt_reassociate() builds root = iadd(last, ((t0 + t1) + ...)),
+          * placing the final operand in src[0] and the left-leaning interior
+          * chain in src[1]. Visit the interior chain before the leaf so variant
+          * terms keep their canonical order and a subsequent
+          * nir_opt_reassociate_loop() (as in the preoptimized PSO fast path) is
+          * a fixed point. */
+         nir_alu_instr *s0_alu = NULL, *s1_alu = NULL;
+         const bool s0_inner =
+            alu->src[0].swizzle[0] == 0 &&
+            !def_dominates_block(alu->src[0].src.ssa, pre) &&
+            nir_def_instr(alu->src[0].src.ssa)->block == blk &&
+            list_is_singular(&alu->src[0].src.ssa->uses) &&
+            is_scalar_iadd32_or_imad0(nir_def_instr(alu->src[0].src.ssa),
+                                      &s0_alu);
+         const bool s1_inner =
+            alu->src[1].swizzle[0] == 0 &&
+            !def_dominates_block(alu->src[1].src.ssa, pre) &&
+            nir_def_instr(alu->src[1].src.ssa)->block == blk &&
+            list_is_singular(&alu->src[1].src.ssa->uses) &&
+            is_scalar_iadd32_or_imad0(nir_def_instr(alu->src[1].src.ssa),
+                                      &s1_alu);
+         const unsigned first = (!s0_inner && s1_inner) ? 1 : 0;
+         const unsigned second = 1 - first;
+         return collect_add_terms(alu->src[first].src.ssa,
+                                  alu->src[first].swizzle[0],
                                   blk, pre, terms, false) &&
-                collect_add_terms(alu->src[1].src.ssa, alu->src[1].swizzle[0],
+                collect_add_terms(alu->src[second].src.ssa,
+                                  alu->src[second].swizzle[0],
                                   blk, pre, terms, false);
       } else {
          /* imadshl_agx(a, b, c, 0) == (a * b) + c */
@@ -358,9 +383,12 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             inv_sum = inv_sum ? nir_iadd(&b_pre, inv_sum, val) : val;
          }
 
-         /* Rebuild variant terms + inv_sum at the root instruction. */
+         /* Rebuild variant terms + inv_sum at the root instruction, matching
+          * nir_opt_reassociate()'s canonical shape iadd(last_var, ((inv + v0) + ...))
+          * so re-running nir_opt_reassociate_loop() stays bit-identical. */
          nir_builder b = nir_builder_at(nir_before_instr(&root->instr));
          nir_def *cur = inv_sum;
+         unsigned remaining_vars = var_count;
          for (unsigned i = 0; i < n; i++) {
             if (arr[i].is_inv)
                continue;
@@ -371,7 +399,11 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             } else {
                val = nir_channel(&b, arr[i].a, arr[i].swiz_a);
             }
-            cur = nir_iadd(&b, cur, val);
+            remaining_vars--;
+            if (remaining_vars == 0)
+               cur = nir_iadd(&b, val, cur);
+            else
+               cur = nir_iadd(&b, cur, val);
          }
 
          nir_def_replace(&root->def, cur);

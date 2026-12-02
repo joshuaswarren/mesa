@@ -211,6 +211,40 @@ TEST_F(SpillRepeatPair, RematerializesConstantOperand)
    }
 }
 
+TEST_F(SpillRepeatPair, RepeatsCopyWithRematerializableSource)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index seed = agx_mov_imm(b, 32, 0x3f000000);
+   agx_index k = agx_mov_imm(b, 32, 0x3f7d70a4);
+   agx_index copy = agx_mov(b, seed);
+   agx_index v = agx_ffma(b, c, k, copy);
+   agx_index q[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, ARRAY_SIZE(q), 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op != AGX_OPCODE_FFMA)
+         continue;
+
+      agx_instr *C = def(I->src[2]);
+      ASSERT_NE(C, nullptr);
+      ASSERT_EQ(C->op, AGX_OPCODE_MOV);
+      EXPECT_NE(C->dest[0].value, copy.value);
+      agx_instr *S = def(C->src[0]);
+      ASSERT_NE(S, nullptr);
+      ASSERT_EQ(S->op, AGX_OPCODE_MOV_IMM);
+      EXPECT_EQ(S->imm, 0x3f000000u);
+      EXPECT_NE(S->dest[0].value, seed.value);
+   }
+}
+
 /* The leaf s is dead at the reload: computing the operand again would extend
  * its live range, so v is filled.
  */
@@ -244,13 +278,13 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* Only one level: an operand whose own operand also left the file is not
- * computed again.
+/* A recipe stops after two intermediate ALUs.
  */
-TEST_F(SpillRepeatPair, ThreeLevelsAreFilled)
+TEST_F(SpillRepeatPair, FourLevelsAreFilled)
 {
    agx_index s = leaf(0), c = leaf(1);
-   agx_index r = agx_fadd(b, s, u(9));
+   agx_index leaf_alu = agx_fadd(b, s, u(8));
+   agx_index r = agx_fadd(b, leaf_alu, u(9));
    agx_index t = agx_fmul(b, r, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
    agx_index q[4];

@@ -823,9 +823,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
 
    /* Occlusion availability lives in 64-bit slots of a bound timestamp
     * buffer (hk_cmd_end_query_stamped()) on chips whose kernel writes them at
-    * render retirement (hk_oq_render_stamps_supported(): G17P and M5). */
+    * render retirement. */
    const bool stamped =
-      occlusion && hk_oq_render_stamps_supported(dev->dev.chip);
+      occlusion && hk_oq_render_stamps_supported(&dev->dev);
    pool->avail_shift = stamped ? 1 : 0;
 
    /* We place the availability first and then data. Pipeline-statistics pools

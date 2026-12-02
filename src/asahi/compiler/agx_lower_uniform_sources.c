@@ -1272,11 +1272,57 @@ agx_lower_uniform_sources(agx_context *ctx)
                                          I->src[s].value, I->src[s].size)))) {
             agx_index idx = I->src[s];
             idx.abs = idx.neg = false;
+            /* agx_lower_agx3_fma_sources() and
+             * agx_materialize_agx3_alu_constants() already ran before uniform
+             * lowering, so copying a 16-bit uniform into a 32-bit
+             * FADD/FMUL/FFMA that cannot take a 16-bit GPR in that position
+             * must widen it here instead of leaving an unencodable mixed-width
+             * op. */
+            bool widen_agx3b_half_uniform = false;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                idx.size == AGX_SIZE_16 && I->nr_dests == 1 &&
+                I->dest[0].size == AGX_SIZE_32) {
+               if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
+                  widen_agx3b_half_uniform =
+                     (I->src[1 - s].type == AGX_INDEX_IMMEDIATE &&
+                      (I->saturate ||
+                       !agx_is_equiv(I->src[1 - s], agx_negzero()))) ||
+                     (!I->saturate && !I->src[s].abs && !I->src[s].neg &&
+                      !I->src[1 - s].abs && !I->src[1 - s].neg &&
+                      I->src[1 - s].type != AGX_INDEX_IMMEDIATE &&
+                      I->src[1 - s].size == AGX_SIZE_16);
+               } else if (I->op == AGX_OPCODE_FMUL && I->nr_srcs == 2) {
+                  widen_agx3b_half_uniform =
+                     I->src[1 - s].type == AGX_INDEX_IMMEDIATE ||
+                     (!I->saturate &&
+                      (I->src[s].abs || I->src[s].neg || I->src[1 - s].neg ||
+                       I->src[1 - s].size == AGX_SIZE_16));
+               } else if (I->op == AGX_OPCODE_FFMA && I->nr_srcs == 3) {
+                  bool has_imm_or_mod = I->saturate || I->src[s].abs ||
+                                        I->src[s].neg;
+                  bool has_other_uniform = false;
+                  agx_foreach_src(I, k) {
+                     if (k == s)
+                        continue;
+                     has_imm_or_mod |= I->src[k].type == AGX_INDEX_IMMEDIATE ||
+                                       I->src[k].abs || I->src[k].neg;
+                     has_other_uniform |= I->src[k].type == AGX_INDEX_UNIFORM;
+                  }
+                  widen_agx3b_half_uniform =
+                     has_imm_or_mod || has_other_uniform;
+               }
+            }
             bool reused = false;
             for (unsigned m = 0; m < materialized; ++m) {
                if (agx_is_equiv(materialized_from[m], idx) &&
                    materialized_from[m].size == idx.size) {
-                  agx_replace_src(I, s, materialized_to[m]);
+                  agx_index src_val = materialized_to[m];
+                  if (widen_agx3b_half_uniform) {
+                     agx_index wide = agx_temp(ctx, AGX_SIZE_32);
+                     agx_fmov_to(&b, wide, src_val);
+                     src_val = wide;
+                  }
+                  agx_replace_src(I, s, src_val);
                   reused = true;
                   break;
                }
@@ -1300,16 +1346,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                   materialized_from[materialized] = idx;
                   materialized_to[materialized++] = extracted;
                }
-               /* agx_materialize_agx3_alu_constants() already ran before
-                * uniform lowering, so widening a 16-bit uniform into a 32-bit
-                * FADD with an immediate (e.g. saturate(f32(u16) + 1.0f)) must
-                * happen here rather than leaving a 16-bit GPR beside an
-                * immediate. */
-               if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                   I->op == AGX_OPCODE_FADD && I->nr_dests == 1 &&
-                   I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32 &&
-                   I->src[1 - s].type == AGX_INDEX_IMMEDIATE &&
-                   (I->saturate || !agx_is_equiv(I->src[1 - s], agx_negzero()))) {
+               if (widen_agx3b_half_uniform) {
                   agx_index wide = agx_temp(ctx, AGX_SIZE_32);
                   agx_fmov_to(&b, wide, extracted);
                   agx_replace_src(I, s, wide);

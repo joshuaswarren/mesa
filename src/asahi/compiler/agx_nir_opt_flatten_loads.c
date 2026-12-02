@@ -9,6 +9,7 @@
 #include "nir.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
+#include "util/hash_table.h"
 
 /*
  * Flatten small uniform ifs whose arms load from memory.
@@ -399,6 +400,233 @@ redirect_loads(nir_builder *b, nir_block *block, nir_def *taken)
 }
 
 static bool
+def_outside_if_arms(nir_def *def, nir_block *then_block, nir_block *else_block)
+{
+   nir_block *blk = nir_def_instr(def)->block;
+   return blk != then_block && blk != else_block;
+}
+
+static bool
+alu_op_is_commutative_int(nir_op op)
+{
+   switch (op) {
+   case nir_op_iadd:
+   case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
+               nir_block *else_block, unsigned depth, unsigned *budget)
+{
+   if (*budget == 0)
+      return false;
+   (*budget)--;
+
+   if (a == b)
+      return def_outside_if_arms(a, then_block, else_block);
+
+   if (depth == 0 || a->bit_size != b->bit_size ||
+       a->num_components != b->num_components)
+      return false;
+
+   nir_instr *ia = nir_def_instr(a);
+   nir_instr *ib = nir_def_instr(b);
+   if (ia->type != ib->type)
+      return false;
+
+   if (ia->type == nir_instr_type_load_const) {
+      nir_load_const_instr *ca = nir_instr_as_load_const(ia);
+      nir_load_const_instr *cb = nir_instr_as_load_const(ib);
+      for (unsigned i = 0; i < a->num_components; ++i) {
+         if (nir_const_value_as_uint(ca->value[i], a->bit_size) !=
+             nir_const_value_as_uint(cb->value[i], b->bit_size))
+            return false;
+      }
+      return true;
+   }
+
+   if (ia->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *aa = nir_instr_as_alu(ia);
+   nir_alu_instr *ab = nir_instr_as_alu(ib);
+   if (aa->op != ab->op || aa->fp_math_ctrl != ab->fp_math_ctrl ||
+       aa->no_signed_wrap != ab->no_signed_wrap ||
+       aa->no_unsigned_wrap != ab->no_unsigned_wrap)
+      return false;
+
+   const unsigned n = nir_op_infos[aa->op].num_inputs;
+   bool direct = true;
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned comps = nir_ssa_alu_instr_src_components(aa, i);
+      if (memcmp(aa->src[i].swizzle, ab->src[i].swizzle, comps) != 0 ||
+          !same_pure_expr(aa->src[i].src.ssa, ab->src[i].src.ssa, then_block,
+                          else_block, depth - 1, budget)) {
+         direct = false;
+         break;
+      }
+   }
+   if (direct)
+      return true;
+
+   if (n == 2 && alu_op_is_commutative_int(aa->op)) {
+      unsigned c0 = nir_ssa_alu_instr_src_components(aa, 0);
+      unsigned c1 = nir_ssa_alu_instr_src_components(aa, 1);
+      if (c0 == c1 &&
+          memcmp(aa->src[0].swizzle, ab->src[1].swizzle, c0) == 0 &&
+          memcmp(aa->src[1].swizzle, ab->src[0].swizzle, c1) == 0 &&
+          same_pure_expr(aa->src[0].src.ssa, ab->src[1].src.ssa, then_block,
+                         else_block, depth - 1, budget) &&
+          same_pure_expr(aa->src[1].src.ssa, ab->src[0].src.ssa, then_block,
+                         else_block, depth - 1, budget))
+         return true;
+   }
+
+   return false;
+}
+
+static nir_def *
+clone_pure_expr(nir_builder *b, nir_def *def, nir_block *then_block,
+                nir_block *else_block, struct hash_table *remap)
+{
+   if (def_outside_if_arms(def, then_block, else_block))
+      return def;
+
+   struct hash_entry *he = _mesa_hash_table_search(remap, def);
+   if (he)
+      return he->data;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         clone_pure_expr(b, alu->src[i].src.ssa, then_block, else_block, remap);
+   }
+
+   nir_instr *clone = nir_instr_clone_deep(b->shader, instr, remap);
+   nir_builder_instr_insert(b, clone);
+   nir_def *res = nir_instr_def(clone);
+   _mesa_hash_table_insert(remap, def, res);
+   return res;
+}
+
+static void
+dce_pure_arm(nir_block *block)
+{
+   nir_foreach_instr_reverse_safe(instr, block) {
+      if (instr->type != nir_instr_type_alu &&
+          instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef)
+         continue;
+      nir_def *def = nir_instr_def(instr);
+      if (def && list_is_empty(&def->uses))
+         nir_instr_remove(instr);
+   }
+}
+
+/* Sink matching terminal store_shared instructions out of a single-block
+ * if/else diamond into one store_shared(phi(v_then, v_else), saddr) after the
+ * if. This removes duplicate shared-address ALU and leaves the if with only
+ * its load arm, allowing burst flattening or peephole-select to remove the CF.
+ */
+static bool
+sink_common_store_shared(nir_builder *b, nir_block *block)
+{
+   if (nir_cf_node_is_first(&block->cf_node))
+      return false;
+
+   nir_cf_node *prev_node = nir_cf_node_prev(&block->cf_node);
+   if (prev_node->type != nir_cf_node_if)
+      return false;
+
+   nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
+   if (nir_block_ends_in_jump(prev_block))
+      return false;
+
+   nir_if *nif = nir_cf_node_as_if(prev_node);
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != then_block ||
+       nir_if_last_else_block(nif) != else_block ||
+       nir_block_ends_in_jump(then_block) ||
+       nir_block_ends_in_jump(else_block))
+      return false;
+
+   nir_instr *then_last = nir_block_last_instr(then_block);
+   nir_instr *else_last = nir_block_last_instr(else_block);
+   if (!then_last || !else_last ||
+       then_last->type != nir_instr_type_intrinsic ||
+       else_last->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *ts = nir_instr_as_intrinsic(then_last);
+   nir_intrinsic_instr *es = nir_instr_as_intrinsic(else_last);
+   if (ts->intrinsic != nir_intrinsic_store_shared ||
+       es->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(ts);
+   if (access != nir_intrinsic_access(es) ||
+       (access & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return false;
+
+   if (nir_intrinsic_base(ts) != nir_intrinsic_base(es) ||
+       nir_intrinsic_write_mask(ts) != nir_intrinsic_write_mask(es) ||
+       nir_intrinsic_align_mul(ts) != nir_intrinsic_align_mul(es) ||
+       nir_intrinsic_align_offset(ts) != nir_intrinsic_align_offset(es) ||
+       ts->src[0].ssa->bit_size != es->src[0].ssa->bit_size ||
+       ts->src[0].ssa->num_components != es->src[0].ssa->num_components ||
+       ts->src[1].ssa->bit_size != es->src[1].ssa->bit_size ||
+       ts->src[1].ssa->num_components != es->src[1].ssa->num_components)
+      return false;
+
+   unsigned expr_budget = 64;
+   if (!same_pure_expr(ts->src[1].ssa, es->src[1].ssa, then_block, else_block,
+                       8, &expr_budget))
+      return false;
+
+   b->cursor = nir_before_cf_node(&nif->cf_node);
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_def *hoisted_addr =
+      clone_pure_expr(b, ts->src[1].ssa, then_block, else_block, remap);
+   _mesa_hash_table_destroy(remap, NULL);
+
+   nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi->instr, &phi->def, ts->src[0].ssa->num_components,
+                ts->src[0].ssa->bit_size);
+   nir_phi_instr_add_src(phi, then_block, ts->src[0].ssa);
+   nir_phi_instr_add_src(phi, else_block, es->src[0].ssa);
+   b->cursor = nir_before_block(block);
+   nir_builder_instr_insert(b, &phi->instr);
+
+   b->cursor = nir_after_phis(block);
+   nir_store_shared(b, &phi->def, hoisted_addr,
+                    .base = nir_intrinsic_base(ts),
+                    .write_mask = nir_intrinsic_write_mask(ts),
+                    .align_mul = nir_intrinsic_align_mul(ts),
+                    .align_offset = nir_intrinsic_align_offset(ts),
+                    .access = access);
+
+   nir_instr_remove(&ts->instr);
+   nir_instr_remove(&es->instr);
+   dce_pure_arm(then_block);
+   dce_pure_arm(else_block);
+   return true;
+}
+
+static bool
 flatten_block(nir_builder *b, nir_block *block,
               const struct flatten_options *options)
 {
@@ -485,8 +713,10 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
-      nir_foreach_block_safe(block, impl)
+      nir_foreach_block_safe(block, impl) {
+         impl_progress |= sink_common_store_shared(&b, block);
          impl_progress |= flatten_block(&b, block, &options);
+      }
 
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }

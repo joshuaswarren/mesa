@@ -1720,7 +1720,7 @@ exact_trip_cond(nir_builder *b, const struct counted_loop *cl, nir_def *iv0,
    }
 }
 
-/* Peel `count` guaranteed straight-line iterations of a simple top-tested
+/* Peel `count` guaranteed straight-line iterations of a simple
  * counted loop. When `keep_tail` is false (exact trip == count), remove the
  * loop completely; when true (trip >= count), keep the original loop as the
  * compact remainder loop after the straight-line prefix. */
@@ -1729,13 +1729,49 @@ peel_straight_prefix(nir_function_impl *impl, nir_loop *loop, unsigned count,
                      bool keep_tail)
 {
    struct counted_loop cl;
-   if (!analyze_loop(loop, &cl) || cl.bottom)
+   if (!analyze_loop(loop, &cl))
       return false;
    if (count_unrollable(loop, cl.nif, NULL) < 0)
       return false;
 
+   const bool rotated = cl.bottom;
+   struct live_out outs[16];
+   unsigned nouts = 0;
+   nir_def *iv_back_def = NULL;
+   nir_def *bound_def = NULL;
+   if (rotated) {
+      if (cl.offset != cl.step ||
+          (cl.rel != REL_LT && cl.rel != REL_GT) ||
+          !back_edge_live_outs(loop, outs, &nouts))
+         return false;
+      nir_phi_src *iv_back =
+         nir_phi_get_src_from_block(cl.iv, nir_loop_last_block(loop));
+      if (!iv_back)
+         return false;
+      iv_back_def = iv_back->src.ssa;
+   }
+
    nir_foreach_block_in_cf_node(block, &loop->cf_node)
       nir_lower_phis_to_regs_block(block, true);
+   nir_def *iv_reg =
+      (rotated && keep_tail) ? latch_register(loop, iv_back_def) : NULL;
+   if (rotated && keep_tail && !iv_reg) {
+      nir_lower_reg_intrinsics_to_ssa_impl(impl);
+      return false;
+   }
+   if (rotated && keep_tail) {
+      nir_block *pre =
+         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+      nir_builder bb = nir_builder_at(nir_after_block_before_jump(pre));
+      if (nir_scalar_is_const(cl.bound)) {
+         bound_def = nir_imm_int(&bb, (uint32_t)nir_scalar_as_uint(cl.bound));
+      } else {
+         struct hash_table *bmap = _mesa_pointer_hash_table_create(NULL);
+         nir_def *d = rematerialize(&bb, cl.bound.def, loop, bmap);
+         _mesa_hash_table_destroy(bmap, NULL);
+         bound_def = nir_channel(&bb, d, cl.bound.comp);
+      }
+   }
    nir_foreach_block_in_cf_node(block, &loop->cf_node)
       nir_lower_ssa_defs_to_regs_block(block);
 
@@ -1763,6 +1799,24 @@ peel_straight_prefix(nir_function_impl *impl, nir_loop *loop, unsigned count,
       nir_cf_reinsert(&head, nir_before_cf_node(&cl.nif->cf_node));
       nir_cf_reinsert(&rest, nir_after_cf_list(&loop->body));
       loop->partially_unrolled = true;
+      if (rotated) {
+         /* A rotated loop runs at least one iteration on entry, so guard it
+          * with the continuation test after the straight-line prefix. */
+         nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
+         nir_def *cont = loop_continue(&b, &cl, nir_load_reg(&b, iv_reg), bound_def);
+         nir_if *tail_if = nir_push_if(&b, cont);
+         nir_pop_if(&b, tail_if);
+         nir_cf_list moved;
+         nir_cf_extract(&moved, nir_before_cf_node(&loop->cf_node),
+                        nir_after_cf_node(&loop->cf_node));
+         nir_cf_reinsert(&moved, nir_before_cf_list(&tail_if->then_list));
+      }
+   } else if (rotated) {
+      /* All `count` full iterations already ran and wrote every back-edge
+       * live-out register; remove the loop. */
+      nir_cf_delete(&head);
+      nir_cf_delete(&rest);
+      nir_cf_node_remove(&loop->cf_node);
    } else {
       /* On the exiting iteration (trip == count), the original top-tested loop
        * executes `head` once more before breaking, writing the final header-phi
@@ -1779,6 +1833,46 @@ struct small_peel_rec {
    unsigned count;
    bool keep_tail;
 };
+
+static bool
+loop_is_compact_branchless_load_loop(nir_loop *loop, nir_if *exit_if)
+{
+   if (count_unrollable(loop, exit_if, NULL) <= 0)
+      return false;
+   unsigned ops = 0;
+   bool has_load = false;
+   foreach_list_typed(nir_cf_node, n, node, &loop->body) {
+      if (n->type == nir_cf_node_loop)
+         return false;
+      if (n->type == nir_cf_node_if && nir_cf_node_as_if(n) != exit_if)
+         return false;
+   }
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_phi &&
+             instr->type != nir_instr_type_load_const &&
+             instr->type != nir_instr_type_undef &&
+             instr->type != nir_instr_type_jump)
+            ops++;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_agx:
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_load_ssbo:
+            has_load = true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   /* Cap at 40 non-const ops so a 4x straight-line peel is <= 160 ops
+    * (half of the 320-op runtime-unroll budget), bounding I-cache and GPRs. */
+   return has_load && ops <= 40;
+}
 
 static bool
 loop_has_8bit_load(nir_loop *loop)
@@ -1867,41 +1961,57 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
        * the small-window else arm (4 <= trip < 8 -> straight-line 4x + tail,
        * and trip == 3 -> straight-line 3x with zero inner loop) so 3x3..7x7
        * windows vectorize into u8x3/u8x4 loads instead of scalar byte loops. */
+      struct live_out inner_outs[16];
+      unsigned inner_nouts = 0;
+      const bool inner_rot_ok =
+         cl.bottom && cl.offset == cl.step &&
+         (cl.rel == REL_LT || cl.rel == REL_GT) &&
+         back_edge_live_outs(inner, inner_outs, &inner_nouts);
+      const bool inner_peel_ok =
+         (!cl.bottom && cl.offset == 0) || inner_rot_ok;
       const bool split_small =
-         f >= 8 && !cl.bottom && cl.offset == 0 &&
+         inner_peel_ok &&
          (cl.step == 1 || cl.step == -1) &&
          count_instrs(outer) <= 96 && !loop_has_nested_loop(&inner->body) &&
-         loop_has_8bit_load(inner);
-      nir_def *cond4 = NULL, *cond3 = NULL, *cond3_outer = NULL;
+         ((f >= 8 && loop_has_8bit_load(inner)) ||
+          (f >= 4 && inner_rot_ok &&
+           (nir_src_is_const(init->src) && nir_src_as_int(init->src) == 0) &&
+           count_instrs(outer) <= 80 &&
+           loop_is_compact_branchless_load_loop(inner, cl.nif)));
+      const bool split_peel4 = split_small && f >= 8;
+      struct counted_loop ocl;
+      nir_def *outer_start = NULL, *outer_bound = NULL;
       unsigned inner_ord = 0;
       if (split_small) {
-         nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4);
-         if (cl.rel == REL_LT || cl.rel == REL_LE)
-            cond4 = cl.is_unsigned ? nir_ult(&b, iv0, g4) : nir_ilt(&b, iv0, g4);
-         else
-            cond4 = cl.is_unsigned ? nir_ult(&b, g4, iv0) : nir_ilt(&b, g4, iv0);
-         cond3 = exact_trip_cond(&b, &cl, iv0, bound, 3);
          bool found_ord = loop_ordinal_in_list(&outer->body, inner, &inner_ord);
          assert(found_ord);
 
-         struct counted_loop ocl;
+         struct live_out outer_outs[16];
+         unsigned outer_nouts = 0;
          nir_block *pre_outer = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
-         if (analyze_loop_opts(outer, &ocl, false, true) && !ocl.bottom &&
-             ocl.offset == 0 && (ocl.step == 1 || ocl.step == -1) &&
+         if (analyze_loop_opts(outer, &ocl, false, true) &&
+             ((!ocl.bottom && ocl.offset == 0) ||
+              (ocl.bottom && ocl.offset == ocl.step &&
+               (ocl.rel == REL_LT || ocl.rel == REL_GT) &&
+               back_edge_live_outs(outer, outer_outs, &outer_nouts))) &&
+             (ocl.step == 1 || ocl.step == -1) &&
              count_nested_loops(&outer->body) == 1 &&
-             count_instrs(outer) <= 64 &&
+             /* Preserve the existing 64-op cap for top-tested 8-bit 3x3 nests;
+              * rotated nests carry extra latch step/compare/init ops before
+              * post-peel DCE, and 3 * 80 = 240 stays below the 256-op split cap. */
+             count_instrs(outer) <= (ocl.bottom ? 80u : 64u) &&
              outer_peelable(outer, ocl.nif, inner)) {
             nir_phi_src *oinit = nir_phi_get_src_from_block(ocl.iv, pre_outer);
             if (oinit && (nir_scalar_is_const(ocl.bound) ||
                           outer_invariant(ocl.bound.def, outer, 8))) {
                struct hash_table *oremap = _mesa_pointer_hash_table_create(NULL);
-               nir_def *obound =
+               outer_start = oinit->src.ssa;
+               outer_bound =
                   nir_scalar_is_const(ocl.bound)
                      ? nir_imm_int(&b, (uint32_t)nir_scalar_as_uint(ocl.bound))
                      : nir_channel(&b, remat_outer(&b, ocl.bound.def, outer, oremap),
                                    ocl.bound.comp);
                _mesa_hash_table_destroy(oremap, NULL);
-               cond3_outer = exact_trip_cond(&b, &ocl, oinit->src.ssa, obound, 3);
             }
          }
       }
@@ -1927,16 +2037,26 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
                      nir_after_cf_node(&outer->cf_node));
       if (split_small) {
          b.cursor = nir_before_cf_list(&nif->else_list);
-         nir_if *nif4 = nir_push_if(&b, cond4);
-         nir_push_else(&b, nif4);
+         nir_if *nif4 = NULL;
+         /* The wide path never uses the small-window predicates. */
+         if (split_peel4) {
+            nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4);
+            nir_def *cond4 = emit_guard_cont(&b, &cl, iv0, g4, true);
+            nif4 = nir_push_if(&b, cond4);
+            nir_push_else(&b, nif4);
+         }
+         nir_def *cond3 = exact_trip_cond(&b, &cl, iv0, bound, 3);
          nir_if *nif3 = nir_push_if(&b, cond3);
          nir_pop_if(&b, nif3);
-         nir_pop_if(&b, nif4);
+         if (nif4)
+            nir_pop_if(&b, nif4);
 
          nir_cf_list copy4, copy3;
-         struct hash_table *cmap4 = _mesa_pointer_hash_table_create(NULL);
-         nir_cf_list_clone(&copy4, &list, &nif4->cf_node, cmap4);
-         _mesa_hash_table_destroy(cmap4, NULL);
+         if (nif4) {
+            struct hash_table *cmap4 = _mesa_pointer_hash_table_create(NULL);
+            nir_cf_list_clone(&copy4, &list, &nif4->cf_node, cmap4);
+            _mesa_hash_table_destroy(cmap4, NULL);
+         }
 
          struct hash_table *cmap3 = _mesa_pointer_hash_table_create(NULL);
          nir_cf_list_clone(&copy3, &list, &nif3->cf_node, cmap3);
@@ -1949,17 +2069,21 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
          inner->partially_unrolled = false;
 
          nir_cf_reinsert(&list, nir_before_cf_list(&nif->then_list));
-         nir_cf_reinsert(&copy4, nir_before_cf_list(&nif4->then_list));
+         if (nif4)
+            nir_cf_reinsert(&copy4, nir_before_cf_list(&nif4->then_list));
          nir_cf_reinsert(&copy, nir_before_cf_list(&nif3->else_list));
 
-         unsigned idx4 = inner_ord;
-         nir_loop *inner4 = nth_loop_in_list(&nif4->then_list, &idx4);
-         assert(inner4);
-         struct small_peel_rec r4 = {inner4, 4, true};
-         util_dynarray_append(small_peels, r4);
+         if (nif4) {
+            unsigned idx4 = inner_ord;
+            nir_loop *inner4 = nth_loop_in_list(&nif4->then_list, &idx4);
+            assert(inner4);
+            struct small_peel_rec r4 = {inner4, 4, true};
+            util_dynarray_append(small_peels, r4);
+         }
 
-         if (cond3_outer) {
+         if (outer_bound) {
             b.cursor = nir_before_cf_list(&nif3->then_list);
+            nir_def *cond3_outer = exact_trip_cond(&b, &ocl, outer_start, outer_bound, 3);
             nir_if *nif33 = nir_push_if(&b, cond3_outer);
             nir_pop_if(&b, nif33);
 
@@ -2037,6 +2161,120 @@ collect_loops(struct exec_list *list, struct util_dynarray *loops)
          break;
       }
    }
+}
+
+/* The number of iterations a counted loop with a constant bound runs when
+ * its induction variable starts at `start`, or false if that is more than
+ * `limit` or the tested value or the induction variable would wrap on the
+ * way. */
+static bool
+trips_from(const struct counted_loop *cl, int64_t start, unsigned limit,
+           unsigned *trips)
+{
+   const int64_t lo = cl->is_unsigned ? 0 : INT32_MIN;
+   const int64_t hi = cl->is_unsigned ? (int64_t)UINT32_MAX : INT32_MAX;
+   const int64_t bound = cl->is_unsigned
+                            ? (int64_t)(uint32_t)nir_scalar_as_uint(cl->bound)
+                            : (int64_t)(int32_t)nir_scalar_as_uint(cl->bound);
+   int64_t iv = start;
+   for (unsigned k = 0; k <= limit; ++k) {
+      const int64_t v = iv + cl->offset;
+      if (v < lo || v > hi)
+         return false;
+      bool cont;
+      switch (cl->rel) {
+      case REL_LT: cont = v < bound; break;
+      case REL_LE: cont = v <= bound; break;
+      case REL_GT: cont = v > bound; break;
+      default:     cont = v >= bound; break;
+      }
+      if (!cont) {
+         *trips = k;
+         return true;
+      }
+      iv += cl->step;
+      if (iv < lo || iv > hi)
+         return false;
+   }
+   return false;
+}
+
+/*
+ * A top-tested counted loop with a constant bound whose induction variable
+ * starts at a value range analysis bounds, and which runs the same number of
+ * iterations from every start in that range: the cooperative loads of a
+ * workgroup tile,
+ *
+ *    for (i = local_invocation_id.x; i < 32; i += 16)
+ *       tile[i] = src[base + i];
+ *
+ * run exactly twice in every invocation of a 16-wide workgroup. Its trip
+ * count is only known at run time to the counted-loop analysis, which would
+ * build a main loop that can never run and leave both iterations to the
+ * original loop, with a loop test and branch for each and no way to issue
+ * the second iteration's load before the first iteration's store.
+ *
+ * The start is the induction variable's value on entry. Its unsigned upper
+ * bound U (an invocation index is bounded by the workgroup size) puts it in
+ * [0, U], read as signed only when U fits in 31 bits. The trip count is
+ * monotonic in the start for a fixed step and bound (analyze_loop admits
+ * only steps that move towards the bound), so it is the same for the whole
+ * range when it is the same at both ends, and the induction variable stays
+ * between its values from the two ends. Such loops are replaced by that many
+ * straight copies of the body.
+ */
+static bool
+peel_exact_range_loops(nir_function_impl *impl, unsigned max_instrs)
+{
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, NULL);
+   collect_loops(&impl->body, &loops);
+
+   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   nir_loop *peel[32];
+   unsigned counts[32];
+   unsigned n = 0;
+   util_dynarray_foreach(&loops, nir_loop *, lp) {
+      struct counted_loop cl;
+      if (n == ARRAY_SIZE(peel) || !analyze_loop(*lp, &cl) || cl.bottom ||
+          cl.step == 0 || !nir_scalar_is_const(cl.bound))
+         continue;
+
+      nir_shader *shader = impl->function->shader;
+      if (nested_workgroup_stripe(shader, &cl) ||
+          loop_step_exceeds_shared_size(shader, *lp, &cl))
+         continue;
+
+      nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&(*lp)->cf_node));
+      nir_phi_src *init = nir_phi_get_src_from_block(cl.iv, pre);
+      if (!init || init->src.ssa->num_components != 1)
+         continue;
+
+      const uint32_t ub = nir_unsigned_upper_bound(
+         shader, range_ht, nir_get_scalar(init->src.ssa, 0));
+      if (!cl.is_unsigned && ub > (uint32_t)INT32_MAX)
+         continue;
+
+      unsigned lo_trips, hi_trips;
+      if (!trips_from(&cl, 0, 4, &lo_trips) ||
+          !trips_from(&cl, ub, 4, &hi_trips) || lo_trips != hi_trips ||
+          lo_trips == 0)
+         continue;
+
+      const int size = count_unrollable(*lp, cl.nif, NULL);
+      if (size < 0 || (unsigned)size * lo_trips > max_instrs)
+         continue;
+
+      peel[n] = *lp;
+      counts[n++] = lo_trips;
+   }
+   _mesa_hash_table_destroy(range_ht, NULL);
+   util_dynarray_fini(&loops);
+
+   bool progress = false;
+   for (unsigned i = 0; i < n; ++i)
+      progress |= peel_straight_prefix(impl, peel[i], counts[i], false);
+   return progress;
 }
 
 /* True if `loop` performs no memory writes, atomics, barriers, calls, or
@@ -2878,6 +3116,15 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
 
       struct set *skip_runtime_unroll = _mesa_pointer_set_create(NULL);
       bool unswitched = false;
+      if (peel_exact_range_loops(impl, max_instrs)) {
+         nir_progress(true, impl, nir_metadata_none);
+         nir_lower_reg_intrinsics_to_ssa_impl(impl);
+         nir_metadata_require(impl, nir_metadata_block_index);
+         nir_index_ssa_defs(impl);
+         unswitched = true;
+         any = true;
+      }
+
       if (unswitch_uniform_ifs(impl)) {
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
