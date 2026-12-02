@@ -850,4 +850,45 @@ TEST(Agx3cSubgroupReduce, Agx3bWg64AndSingleLaneSinkEndToEnd)
    }
 }
 
+TEST(Agx3cSubgroupReduce, SpeculatableSharedAccessMatchesAndVolatileRejected)
+{
+   /* Real Vulkan compute shaders arrive with ACCESS_CAN_SPECULATE (set by
+    * set_speculate()) and optionally ACCESS_CAN_REORDER on load/store_shared.
+    * Verify those benign flags still match while VOLATILE/COHERENT reject. */
+   auto tag_shared_access = [](nir_shader *s, enum gl_access_qualifier flags) {
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_shared ||
+                   intr->intrinsic == nir_intrinsic_store_shared)
+                  nir_intrinsic_set_access(intr, flags);
+            }
+         }
+      }
+   };
+
+   nir_builder b_ok = build_tree_reduction(32, false, false, false, false, false);
+   tag_shared_access(
+      b_ok.shader,
+      (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER));
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b_ok.shader));
+   NIR_PASS(_, b_ok.shader, nir_opt_dce);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_load_shared), 0u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_store_shared), 0u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_reduce), 1u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_shuffle_xor), 10u);
+   ralloc_free(b_ok.shader);
+
+   for (enum gl_access_qualifier bad : {ACCESS_VOLATILE, ACCESS_COHERENT}) {
+      nir_builder b_bad =
+         build_tree_reduction(32, false, false, false, false, false);
+      tag_shared_access(b_bad.shader, bad);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b_bad.shader));
+      ralloc_free(b_bad.shader);
+   }
+}
+
 } /* namespace */
