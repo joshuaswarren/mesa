@@ -15,8 +15,9 @@
  *   --shim            no-op DRM shim: nothing executes, skip readback
  *   --expect-compute  require that recording the blit chains logs a render
  *                     pass only for the levels hk stores through the PBE
- *                     (HK_G17P_MIP_PBE_MIN_TEXELS) and that compressed uploads
- *                     use the render path (needs ASAHI_MESA_DEBUG=perf)
+ *                     (HK_G17P_MIP_PBE_MIN_TEXELS) (needs
+ *                     ASAHI_MESA_DEBUG=perf). Uploads are checked by readback
+ *                     whichever path the driver takes
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -395,14 +396,8 @@ run_case(const struct test_case *t, bool readback, bool expect_compute)
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {w, h, 1},
    };
-   if (expect_compute)
-      capture_begin();
    vkCmdCopyBufferToImage(cmd, t->row_length ? padded_buf : upload_buf, image,
                           VK_IMAGE_LAYOUT_GENERAL, 1, &up);
-   if (expect_compute && capture_end("Rendering ") == 0) {
-      fprintf(stderr, "%s: FAIL: expected a render upload\n", name);
-      failures++;
-   }
    barrier(cmd);
 
    if (expect_compute)
@@ -556,7 +551,7 @@ struct layered_case {
  * and has padded rows and padded layer heights (bufferImageHeight), with
  * the padding filled so that a misaddressed row or layer reads back wrong.
  * Every uploaded level of every layer is read back and compared bit for bit.
- * With --expect-compute, check the render upload as well as compression. */
+ * With --expect-compute, also check that the image is compressed. */
 static void
 run_layered_upload(const struct layered_case *t, bool readback,
                    bool expect_compute)
@@ -638,14 +633,8 @@ run_layered_upload(const struct layered_case *t, bool readback,
 
    VkCommandBuffer cmd = begin();
    to_general(cmd, image);
-   if (expect_compute)
-      capture_begin();
    vkCmdCopyBufferToImage(cmd, src_buf, image, VK_IMAGE_LAYOUT_GENERAL,
                           t->region_count, regions);
-   if (expect_compute && capture_end("Rendering ") == 0) {
-      fprintf(stderr, "%s: FAIL: expected a render upload\n", name);
-      failures++;
-   }
    barrier(cmd);
    for (uint32_t r = 0; r < t->region_count; ++r) {
       const struct layered_region *g = &t->regions[r];

@@ -18,6 +18,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_range.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 #include "vdrm.h"
 
@@ -121,8 +122,17 @@ agx_batch_mark_complete(struct agx_batch *batch)
 struct agx_encoder
 agx_encoder_allocate(struct agx_batch *batch, struct agx_device *dev)
 {
-   struct agx_bo *bo = agx_bo_create(dev, 0x80000, 0, 0, "Encoder");
-   uint8_t *map = agx_bo_map(bo);
+   const size_t size = 0x80000;
+   struct agx_bo *bo = agx_bo_create(dev, size, 0, 0, "Encoder");
+   uint8_t *map = bo ? agx_bo_map(bo) : NULL;
+
+   /* Without a BO, record into host memory and drop the batch at flush. */
+   if (unlikely(!map)) {
+      agx_bo_unreference(dev, bo);
+      map = agx_pool_fail(&batch->pool, size);
+      return (struct agx_encoder){.current = map, .end = map + size};
+   }
+
    return (struct agx_encoder){.bo = bo, .current = map, .end = map + bo->size};
 }
 
@@ -164,13 +174,16 @@ agx_batch_get_g17p_vdm_alias(struct agx_batch *batch, struct agx_bo *bo,
 }
 
 static void
-agx_encoder_bind_vdm_alias(struct agx_device *dev, struct agx_encoder *encoder)
+agx_encoder_bind_vdm_alias(struct agx_batch *batch, struct agx_device *dev,
+                           struct agx_encoder *encoder)
 {
-   if (!agx_chip_native_agx3(dev->chip))
+   if (!agx_chip_native_agx3(dev->chip) || !encoder->bo)
       return;
 
+   /* Mapping the alias takes VA and a bind, which can fail like a BO. */
    encoder->g17p_vdm_alias = agx_bo_get_g17p_vdm_alias(dev, encoder->bo);
-   assert(encoder->g17p_vdm_alias);
+   if (!encoder->g17p_vdm_alias)
+      batch->pool.failed = true;
 }
 
 void
@@ -412,7 +425,7 @@ agx_batch_init(struct agx_context *ctx,
       memset(&batch->vdm, 0, sizeof(batch->vdm));
    } else {
       batch->vdm = agx_encoder_allocate(batch, dev);
-      agx_encoder_bind_vdm_alias(dev, &batch->vdm);
+      agx_encoder_bind_vdm_alias(batch, dev, &batch->vdm);
       memset(&batch->cdm, 0, sizeof(batch->cdm));
    }
 
@@ -538,6 +551,11 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   if (ctx->last_submit_batch == batch)
+      ctx->last_submit_batch = NULL;
+   if (batch->exported_fence)
+      agx_fence_reference(ctx->base.screen, &batch->exported_fence, NULL);
 
    assert(batch->ctx == ctx);
    assert(!batch->submit_quarantined);
@@ -678,6 +696,22 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
       ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
 }
 
+static void
+agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
+                 bool completed)
+{
+   agx_check_batch_fence(ctx, batch);
+
+   if (completed) {
+      if (batch->exported_fence)
+         p_atomic_set(&batch->exported_fence->signaled, true);
+      if (ctx->last_submit_batch == batch)
+         ctx->last_submit_complete = true;
+   }
+
+   agx_batch_cleanup(ctx, batch, false);
+}
+
 int
 agx_cleanup_batches(struct agx_context *ctx)
 {
@@ -693,8 +727,14 @@ agx_cleanup_batches(struct agx_context *ctx)
       if (ctx->batches.slots[i].submit_quarantined)
          continue;
 
-      batches[count] = &ctx->batches.slots[i];
-      syncobjs[count++] = ctx->batches.slots[i].syncobj;
+      struct agx_batch *batch = &ctx->batches.slots[i];
+      if (batch->exported_fence && p_atomic_read(&batch->exported_fence->signaled)) {
+         agx_retire_batch(ctx, batch, true);
+         return i;
+      }
+
+      batches[count] = batch;
+      syncobjs[count++] = batch->syncobj;
    }
 
    if (!count)
@@ -706,8 +746,7 @@ agx_cleanup_batches(struct agx_context *ctx)
       return -1;
 
    assert(first < AGX_MAX_BATCHES);
-   agx_check_batch_fence(ctx, batches[first]);
-   agx_batch_cleanup(ctx, batches[first], false);
+   agx_retire_batch(ctx, batches[first], true);
    return agx_batch_idx(batches[first]);
 }
 
@@ -721,6 +760,12 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
       struct agx_batch *candidate = &ctx->batches.slots[i];
 
       if (util_framebuffer_state_equal(&candidate->key, state)) {
+         /* Its allocation failed, so it is lost: start a fresh one. */
+         if (unlikely(agx_batch_alloc_failed(candidate))) {
+            agx_flush_batch(ctx, candidate);
+            break;
+         }
+
          /* We found a match, increase the seqnum for the LRU
           * eviction logic.
           */
@@ -777,6 +822,9 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
 struct agx_batch *
 agx_get_batch(struct agx_context *ctx)
 {
+   if (ctx->batch && unlikely(agx_batch_alloc_failed(ctx->batch)))
+      agx_flush_batch(ctx, ctx->batch);
+
    if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {
       ctx->batch = agx_get_batch_for_framebuffer(ctx, &ctx->framebuffer);
       agx_dirty_all(ctx);
@@ -1425,6 +1473,34 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
    errno = error;
 }
 
+/* Drop a batch whose allocation failed (agx_batch_alloc_failed) instead of
+ * submitting it. Its draws are lost, like a batch the kernel refuses, but the
+ * context stays usable: the next batch allocates afresh. A context reset would
+ * be the louder signal, yet a compositor aborts on any reset, so it is kept
+ * for the case where BO creation failed because the kernel failed our VM.
+ */
+void
+agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   if (agx_device_vm_failed(dev)) {
+      struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
+      agx_retire_failed_submit(ctx, batch, NULL, NULL, 0, NULL, &cmdbuf, EIO, 0,
+                               0, 0);
+      return;
+   }
+
+   batch_debug(batch, "DROP");
+   mesa_loge("asahi: out of GPU memory: dropping batch %u, nothing was "
+             "submitted",
+             agx_batch_idx(batch));
+   if (ctx->batch == batch)
+      ctx->batch = NULL;
+   agx_batch_mark_submitted(batch);
+   agx_batch_cleanup(ctx, batch, false);
+}
+
 /* Drop a batch on a context that has faulted, without encoding it. This is
  * the retirement agx_batch_submit uses for the same case: the batch may write
  * BOs, so it needs the full cleanup that releases its writer entries, which
@@ -1687,6 +1763,12 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
    const unsigned cdm_dispatch_count =
       util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch);
+
+   /* Encoding the batch for submission can run out of memory too. */
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      agx_batch_drop_alloc_failed(ctx, batch);
+      return;
+   }
 
    /* Nothing from a batch that requested state without a proven native
     * encoding may reach the hardware. Retire it here without a context
@@ -2094,7 +2176,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    uint32_t compute_syncobj = 0;
    uint32_t submit_syncobj = 0;
-   int create_ret = drmSyncobjCreate(dev->fd, 0, &submit_syncobj);
+   int create_ret = agx_acquire_submit_syncobj(screen, &submit_syncobj);
    if (create_ret) {
       const int error = create_ret < -1 ? -create_ret : (errno ? errno : EIO);
       u_rwlock_rdunlock(&screen->destroy_lock);
@@ -2781,8 +2863,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    /* Record the last syncobj for fence creation */
    ctx->syncobj = batch->syncobj;
    if (ctx->last_submit_fence)
-      drmSyncobjDestroy(dev->fd, ctx->last_submit_fence);
+      agx_recycle_submit_syncobj(screen, ctx->last_submit_fence);
    ctx->last_submit_fence = submit_syncobj;
+   ctx->last_submit_batch = batch;
+   ctx->last_submit_complete = false;
 
    /* Update the last seqid in the context (must only happen if the submit
     * succeeded, otherwise the timeline point would not be valid).
@@ -2815,8 +2899,7 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (ret)
       return false;
 
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, true);
    return true;
 }
 
@@ -2838,8 +2921,7 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
    assert(batch->syncobj);
    int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
    assert(!ret);
-   agx_check_batch_fence(ctx, batch);
-   agx_batch_cleanup(ctx, batch, false);
+   agx_retire_batch(ctx, batch, !ret);
 }
 
 void

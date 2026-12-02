@@ -7,6 +7,7 @@
 #pragma once
 
 #include <xf86drm.h>
+#include "util/u_memory.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/genxml/agx_pack.h"
@@ -301,6 +302,13 @@ struct agx_compiled_shader {
     * epilogs and other secondary parts never own a BO at all.
     */
    bool failed;
+
+   /* Set before publishing a variant whose first executable upload failed.
+    * Retries publish only bo. Until bo is set the variant
+    * is unusable (agx_program_usable); the binary is kept and
+    * agx_upload_compiled_shader() retried when the program is used.
+    */
+   bool upload_failed;
 
    /* Set once the draw/dispatch path has reported that this program is
     * unusable, so a refused shader logs once instead of once per draw.
@@ -625,6 +633,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint32_t syncobj;
+   /* A GL fence that took the private output of this exact submission. */
+   struct pipe_fence_handle *exported_fence;
    /* Failed waits retain these fences and all batch resources until exit. */
    uint32_t failed_syncobjs[2];
    bool submit_quarantined;
@@ -1324,6 +1334,8 @@ struct agx_context {
    /* Private output of the last successful submit, owned until a GL fence
     * takes it or another submission replaces it. */
    uint32_t last_submit_fence;
+   struct agx_batch *last_submit_batch;
+   bool last_submit_complete;
    int in_sync_fd;
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
@@ -1400,6 +1412,9 @@ typedef void (*meta_shader_builder_t)(struct nir_builder *b, const void *key);
 void agx_init_meta_shaders(struct agx_context *ctx);
 
 void agx_destroy_meta_shaders(struct agx_context *ctx);
+
+bool agx_upload_compiled_shader(struct agx_device *dev,
+                                struct agx_compiled_shader *cs);
 
 struct agx_compiled_shader *agx_build_meta_shader(struct agx_context *ctx,
                                                   meta_shader_builder_t builder,
@@ -1596,6 +1611,13 @@ struct agx_screen {
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
    struct agx_bo *rodata;
+
+   /* Empty handles occupy the front and returned handles the back. */
+   struct {
+      simple_mtx_t lock;
+      uint32_t handles[MESA_CACHE_LINE_SIZE / sizeof(uint32_t)];
+      unsigned ready, returned;
+   } submit_syncobjs;
 
    /* Shared timeline syncobj and value to serialize flushes across contexts */
    uint32_t flush_syncobj;
@@ -2078,11 +2100,29 @@ agx_batch_is_compute(struct agx_batch *batch)
    return batch->key.width == AGX_COMPUTE_BATCH_WIDTH;
 }
 
+/* An allocation for the batch ran out of GPU memory (agx_pool_fail): it went
+ * on recording into host memory and is dropped at flush, never submitted. An
+ * upload into the context's internal-program cache fails its lookup, which
+ * runs for the batch recording now, so charge that to this batch.
+ */
+static inline bool
+agx_batch_alloc_failed(struct agx_batch *batch)
+{
+   if (unlikely(batch->ctx->bg_eot.pool.failed)) {
+      batch->ctx->bg_eot.pool.failed = false;
+      batch->pool.failed = true;
+   }
+
+   return batch->pool.failed || batch->pipeline_pool.failed;
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);
+void agx_batch_drop_alloc_failed(struct agx_context *ctx,
+                                 struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
 
 void agx_batch_add_timestamp_query(struct agx_batch *batch,

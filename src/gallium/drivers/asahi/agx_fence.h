@@ -11,6 +11,7 @@
 #include "util/u_queue.h"
 
 struct agx_context;
+struct agx_screen;
 struct tc_unflushed_batch_token;
 
 struct pipe_fence_handle {
@@ -18,9 +19,13 @@ struct pipe_fence_handle {
    struct util_queue_fence ready;
    struct tc_unflushed_batch_token *tc_token;
    uint32_t syncobj;
+   bool owns_private_handle;
    bool signaled;
    bool faulted;
 };
+
+int agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle);
+void agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle);
 
 void agx_fence_reference(struct pipe_screen *pscreen,
                          struct pipe_fence_handle **ptr,

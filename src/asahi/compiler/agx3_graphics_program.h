@@ -9,6 +9,11 @@
 #include "asahi/lib/agx_ioto_preshader_core.h"
 #include "asahi/lib/agx_ioto_state_core.h"
 
+/* The largest compiler D (twice the staging halves, agx_linker.c) an M5
+ * mesh or object program takes; vertex, fragment and compute programs take
+ * 512. The packer keeps mesh and task staging within half of it. */
+#define AGX3_G17G_MESH_COMPILER_D_MAX 256u
+
 /* Software composer capacity, not a hardware limit: matches compute so a full
  * 512-half uniform layout with odd-aligned constant-program TPS inputs fits. */
 #define AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
