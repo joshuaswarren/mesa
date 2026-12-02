@@ -908,7 +908,18 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->draw_vertex_state = screen->info.have_EXT_vertex_input_dynamic_state;
 
-   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0);
+   /* Without VK_EXT_multisampled_render_to_single_sampled, MSRTT is emulated by
+    * replicating the single-sampled image into a transient with the blitter while the
+    * renderpass begins. A queued scissored clear on that attachment is flushed by the
+    * blitter's framebuffer bind, which begins the same renderpass again until the stack
+    * overflows. Leave EXT_multisampled_render_to_texture off on honeykrisp until it has
+    * the extension; applications fall back to multisampled renderbuffers.
+    */
+   bool emulated_msrtt_broken = zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+                                zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS;
+   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0) &&
+                                (!emulated_msrtt_broken ||
+                                 screen->info.have_EXT_multisampled_render_to_single_sampled);
 
    caps->shader_group_vote =
       (screen->info.have_vulkan11 &&
@@ -1255,6 +1266,20 @@ zink_init_screen_caps(struct zink_screen *screen)
       assert(screen->info.feats.features.tessellationShader == VK_FALSE);
       caps->max_varyings = 16;
    }
+
+   /* Honeykrisp reports 116 output components (29 locations) after its own
+    * clip/cull and viewport reservations (128 on G17P). Halving that for
+    * streamout gives 14 varyings, below the 15 that GLES 3.0 and WebGL 2
+    * require, and WebGL content written for the ~30 varyings of other
+    * platforms fails to link. Keep 4 locations as headroom for position and
+    * outputs that only streamout captures, and expose the rest: 25 varyings,
+    * or 28 on G17P. Captured varyings reuse their existing output locations.
+    */
+   if ((zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+        zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS) &&
+       screen->info.props.limits.maxVertexOutputComponents >= 116)
+      caps->max_varyings =
+         MIN2(screen->info.props.limits.maxVertexOutputComponents / 4 - 4, MAX_VARYING);
 
    caps->dmabuf =
 #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
