@@ -925,6 +925,161 @@ test_shared_stage_call_sites(void)
         "records across G13G, G17P and M5");
 }
 
+/* Verify per-raygen kernel specialization on G17P:
+ *  - Multi-raygen pipelines compile one kernel per raygen group (both inlined
+ *    and continuation depths) with matching raygen_handle_index and cache
+ *    restoration of all kernels.
+ *  - Single-raygen pipelines compile one kernel (kernel_count == 1) for direct
+ *    dispatch without selection overhead.
+ *  - Legacy chips (G13G) retain the single-megakernel compilation path. */
+static void
+test_g17p_per_raygen_specialization(void)
+{
+   VkShaderModule rgen_mod, chit_mod, miss_mod;
+   const struct {
+      const uint32_t *code;
+      size_t size;
+      VkShaderModule *out;
+   } mods[] = {
+      {hk_rt_recursion_rgen_spv, sizeof(hk_rt_recursion_rgen_spv), &rgen_mod},
+      {hk_rt_recursion_chit_spv, sizeof(hk_rt_recursion_chit_spv), &chit_mod},
+      {hk_rt_recursion_miss_spv, sizeof(hk_rt_recursion_miss_spv), &miss_mod},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i) {
+      VkShaderModuleCreateInfo mi = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = mods[i].size,
+         .pCode = mods[i].code,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &mi, NULL, mods[i].out) ==
+            VK_SUCCESS);
+   }
+
+   VkPipelineShaderStageCreateInfo stages[4] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .module = rgen_mod,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .module = rgen_mod,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+         .module = chit_mod,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_MISS_BIT_KHR,
+         .module = miss_mod,
+         .pName = "main",
+      },
+   };
+   VkRayTracingShaderGroupCreateInfoKHR groups[4] = {
+      group, group, group, group,
+   };
+   groups[0].generalShader = 0;
+   groups[1].generalShader = 1;
+   groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+   groups[2].generalShader = VK_SHADER_UNUSED_KHR;
+   groups[2].closestHitShader = 2;
+   groups[3].generalShader = 3;
+
+   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+      &dev.vk,
+      &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                              .skip_disk_cache = true},
+      NULL);
+   CHECK(pc);
+   VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+   const enum agx_chip saved_chip = dev.dev.chip;
+   dev.dev.chip = AGX_CHIP_G17P;
+
+   /* Single-raygen pipeline on G17P: kernel_count == 1, shader == NULL. */
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 1);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      destroy(p);
+   }
+
+   /* Multi-raygen pipeline on G17P (inlined depth 1 and continuation depth 4). */
+   const uint32_t depths[2] = {1, 4};
+   for (unsigned d = 0; d < 2; ++d) {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = depths[d];
+
+      VkPipeline p;
+      unsigned b = backends, r = restored;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2 && last_calls == 0);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      CHECK(rt(p)->kernels[0].raygen_handle_index !=
+            rt(p)->kernels[1].raygen_handle_index);
+      destroy(p);
+
+      /* Cache hit restores both kernels with zero backend compiles. */
+      ci.flags = FAIL;
+      unsigned t = translations;
+      b = backends;
+      r = restored;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      destroy(p);
+   }
+
+   /* Legacy G13G retains single megakernel even with multiple raygen groups. */
+   dev.dev.chip = AGX_CHIP_G13G;
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 1);
+      CHECK(rt(p)->shader != NULL && rt(p)->kernel_count == 0);
+      destroy(p);
+   }
+
+   dev.dev.chip = saved_chip;
+   vk_pipeline_cache_destroy(pc, NULL);
+   vk_common_DestroyShaderModule(device, rgen_mod, NULL);
+   vk_common_DestroyShaderModule(device, chit_mod, NULL);
+   vk_common_DestroyShaderModule(device, miss_mod, NULL);
+   puts("PASS: G17P per-raygen kernel specialization (inlined, continuation, "
+        "cache hit, single-raygen, legacy G13G control)");
+}
+
 int
 main(void)
 {
@@ -1461,6 +1616,7 @@ main(void)
       puts("PASS: compiled NIR launch-ID OOB guard covers partial edge tiles at "
            "heights 1, 2, 4 and 5");
       test_shared_stage_call_sites();
+      test_g17p_per_raygen_specialization();
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

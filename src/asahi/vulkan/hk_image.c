@@ -1786,7 +1786,7 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
 
    if (sparse_bound) {
       p_atomic_set(&dev->sparse_used, 1);
-      size_t size = align(plane->layout.size_B, HK_SPARSE_ALIGN_B);
+      size_t size = align64(plane->layout.size_B, HK_SPARSE_ALIGN_B);
       plane->va = capture_replay
                      ? hk_image_replay_va(dev, size,
                                           replay ? replay->plane_va[p] : 0)
@@ -2144,12 +2144,13 @@ hk_fill_sparse_image_memory_reqs(const struct ail_layout *layout,
     */
    if (tail_level == 0) {
       sparse_memory_reqs.imageMipTailSize =
-         align(layout->size_B, HK_SPARSE_ALIGN_B);
+         align64(layout->size_B, HK_SPARSE_ALIGN_B);
 
       sparse_memory_reqs.imageMipTailOffset = 0;
    } else if (tail_level < layout->levels) {
       sparse_memory_reqs.imageMipTailSize =
-         align(layout->mip_tail_stride * layout->depth_px, HK_SPARSE_ALIGN_B);
+         align64((uint64_t)layout->mip_tail_stride * layout->depth_px,
+                 HK_SPARSE_ALIGN_B);
 
       /* TODO: sparse metadata */
       sparse_memory_reqs.imageMipTailOffset = HK_MIP_TAIL_START_OFFSET;
@@ -2452,7 +2453,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
                             &dst_image->vk, &info->imageSubresource));
 
    unsigned level = info->imageSubresource.mipLevel;
-   uint32_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
+   uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
    uint32_t dst_layer_stride = layout->layer_stride_B;
    uint32_t src_layer_stride = copy_memcpy
                                   ? ail_get_level_size_B(layout, level)
@@ -2540,7 +2541,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
                             &src_image->vk, &info->imageSubresource));
    unsigned level = info->imageSubresource.mipLevel;
 
-   uint32_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
+   uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
    uint32_t src_layer_stride = layout->layer_stride_B;
    uint32_t dst_layer_stride = copy_memcpy
                                   ? ail_get_level_size_B(layout, level)
@@ -2634,9 +2635,9 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    uint32_t dst_block_B = util_format_get_blocksize(dst_layout->format);
    uint32_t src_block_B = util_format_get_blocksize(src_layout->format);
 
-   uint32_t src_image_offset = ail_get_layer_level_B(
+   uint64_t src_image_offset = ail_get_layer_level_B(
       src_layout, src_start_layer, info->srcSubresource.mipLevel);
-   uint32_t dst_image_offset = ail_get_layer_level_B(
+   uint64_t dst_image_offset = ail_get_layer_level_B(
       dst_layout, dst_start_layer, info->dstSubresource.mipLevel);
 
    bool src_tiled = ail_is_level_twiddled_uncompressed(

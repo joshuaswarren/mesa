@@ -632,7 +632,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       libagx_trace_rays_group_count(width, height, local_size_x_log2);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    for (uint32_t k = 0; k < kernel_count; ++k) {
       const bool run = handles[k] == selected;
@@ -685,7 +686,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    const uint32_t groups_y = groups_xy.y;
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    uint32_t chosen = kernel_count;
    for (uint32_t k = 0; k < kernel_count; ++k) {

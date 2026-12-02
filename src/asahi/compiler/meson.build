@@ -55,6 +55,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
+  'agx_nir_lower_g18_ftz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
@@ -613,16 +614,24 @@ if with_tests
     suite : ['asahi'],
   )
 
+  agx3_compile_fail_closed_test = executable(
+    'agx3_compile_fail_closed_test',
+    files('test/test-agx3-compile-fail-closed.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
   test(
     'agx3_compile_fail_closed',
-    executable(
-      'agx3_compile_fail_closed_test',
-      files('test/test-agx3-compile-fail-closed.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
+    agx3_compile_fail_closed_test,
+    suite : ['asahi'],
+  )
+  test(
+    'g18g_half_icmpsel',
+    agx3_compile_fail_closed_test,
+    args : ['--g18g-half-icmpsel-only'],
+    env : ['AGX_MESA_DEBUG=shaders'],
     suite : ['asahi'],
   )
 
@@ -683,6 +692,19 @@ if with_tests
     executable(
       'agx_byte_to_float_test',
       files('test/test-agx-byte-to-float.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_mesh_spill',
+    executable(
+      'agx_mesh_spill_test',
+      files('test/test-agx-mesh-spill.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -875,6 +897,7 @@ if with_tests
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
+         'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fminmax-signed-zero.cpp',
          'test/test-shared-byte-offsets.cpp',
          'test/test-agx3c-subgroup-reduce.cpp',

@@ -49,11 +49,12 @@ main(void)
    dev.params.gpu_generation = 16;
    dev.params.gpu_variant = 'G';
    dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
-   assert(!hk_g17p_rt_enabled(&dev) && !hk_gen1_as_only_enabled(&dev));
+   assert(!hk_g17p_rt_enabled(&dev) && !hk_gen1_as_only_enabled(&dev) &&
+          !hk_gen1_mesh_exposed(&dev));
    dev.params.features = HK_G17P_RT_KERNEL_FEATURES;
-   assert(hk_g17p_rt_enabled(&dev));
+   assert(hk_g17p_rt_enabled(&dev) && !hk_gen1_mesh_exposed(&dev));
    dev.params.features = DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
-   assert(!hk_g17p_rt_enabled(&dev));
+   assert(hk_gen1_mesh_exposed(&dev) && !hk_g17p_rt_enabled(&dev));
 
    assert(!hk_m5_task_record(0));
    assert(hk_m5_task_record(DRM_ASAHI_FEATURE_TASK_MESH_STORAGE));

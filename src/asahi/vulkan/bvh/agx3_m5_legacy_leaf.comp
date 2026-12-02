@@ -25,6 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "../../libagx/m5_as_metadata.h"
 
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
 layout(local_size_x = 8 * JOBS) in;
@@ -262,7 +263,9 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
 {
    REF(vk_ir_instance_node) src = REF(vk_ir_instance_node)(
       OFFSET(job.intermediate_bvh, job.triangle_offsets[lane]));
-   uint64_t blas = DEREF(src).base_ptr;
+   /* The IR keeps the application's reference (VK_BVH_AS_ADDRESS). */
+   uint64_t reference = DEREF(src).base_ptr;
+   uint64_t blas = LIBAGX_M5_AS_IMAGE_ADDRESS(reference);
    uint64_t record_offset = uint64_t(job.child_slot + 2u * lane) * 64ul;
    uint64_t record = job.output_bvh + record_offset;
    uint index = DEREF(src).instance_id;
@@ -306,12 +309,15 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
    store128(record + 112ul, uvec4(0u));
-   /* The transform, then the instance's SBT word at 48. */
+   /* The transform, then the instance's SBT word at 48 and the application's
+    * reference at LIBAGX_M5_AS_TRANSFORM_REFERENCE_B (56). */
    uint64_t transform_address = job.output_bvh + transform;
    store128(transform_address, uvec4(t[0], t[1], t[2], t[3]));
    store128(transform_address + 16ul, uvec4(t[4], t[5], t[6], t[7]));
    store128(transform_address + 32ul, uvec4(t[8], t[9], t[10], t[11]));
-   store32(transform_address + 48ul, sbt);
+   uvec2 reference_words = unpackUint2x32(reference);
+   store128(transform_address + 48ul,
+            uvec4(sbt, 0u, reference_words.x, reference_words.y));
    uvec2 pointer = unpackUint2x32(record_offset + 4ul);
    store128(job.output_bvh + pointers + 16ul * uint64_t(index),
             uvec4(pointer.x, pointer.y, 1u, 0u));
