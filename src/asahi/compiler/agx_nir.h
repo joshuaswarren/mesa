@@ -125,6 +125,7 @@ bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
 bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
 bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
+bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_agx2_integer(struct nir_shader *shader, unsigned budget);
