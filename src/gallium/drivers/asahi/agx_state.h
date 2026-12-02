@@ -1923,7 +1923,7 @@ bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
 static inline bool
 agx_shadow_gather_custom_border(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Bytes of struct agx_stage_uniforms uploaded as the stage sysval table. Other
