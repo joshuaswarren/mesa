@@ -1580,6 +1580,73 @@ TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
    ralloc_free(b.shader);
 }
 
+/* Pass B must validate intrinsic sources on zero-reg remat leaves: a
+ * load_push_constant whose offset comes from a non-rematerializable load_global
+ * must not be cloned past a high-pressure loop. */
+TEST(SharedByteOffsets, SinkEpilogueRejectsDynamicPushConstantOffset)
+{
+   nir_builder b = workgroup_shader("sink-dyn-push-const");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *dyn_off =
+      nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   nir_def *pc = nir_load_push_constant(&b, 1, 32, dyn_off, .range = 64);
+   nir_def *remat = nir_imul_imm(&b, pc, 3);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_phi_instr *phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi, pre, zero);
+   nir_def *acc = nir_iadd(&b, &phi->def, remat);
+   for (unsigned i = 0; i < 52; i++)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, 1);
+   nir_push_if(&b, nir_uge(&b, next, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_store_global(&b, nir_iadd(&b, acc, remat), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   agx_nir_opt_sink_past_loops(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-dyn-push-const result");
+
+   unsigned global_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global)
+            global_loads++;
+      }
+   }
+   EXPECT_EQ(global_loads, 1u);
+
+   bool cloned_into_after = false;
+   nir_foreach_instr(instr, after) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_imul)
+         cloned_into_after = true;
+      if (instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_push_constant ||
+           nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_global))
+         cloned_into_after = true;
+   }
+   EXPECT_FALSE(cloned_into_after);
+   ralloc_free(b.shader);
+}
+
 /* Over-budget (> 12 terms) imadshl_agx tree with mergeable slices must never
  * drop its shifted right operand when the collector fills its 12-term buffer. */
 TEST(SharedByteOffsets, BitfieldSlicesOverBudgetImadshlPreservesValue)

@@ -1766,6 +1766,8 @@ check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx)
             ctx->ok = false;
             return false;
          }
+         nir_foreach_src(instr, check_sink_remat_src, ctx);
+         return ctx->ok;
       }
       return true;
    }
