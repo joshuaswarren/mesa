@@ -3310,6 +3310,51 @@ hk_sync_submit_has_unretired_priors(const struct hk_queue *queue)
            q->submitted[HK_SYNC_CDM] > q->retired_ord[HK_SYNC_CDM]);
 }
 
+bool
+hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
+                                 struct hk_cmd_buffer *const *cmdbufs,
+                                 unsigned count,
+                                 const uint64_t wait_floor[HK_SYNC_NUM_SQ],
+                                 bool host_flush)
+{
+   if (!hk_sync_submit_has_unretired_priors(queue))
+      return false;
+
+   const struct hk_sync_queue *q = &queue->sync;
+   if (host_flush)
+      return true;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (wait_floor && wait_floor[sq] > q->retired_ord[sq])
+         return true;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (q->tail[k][sq] > q->retired_ord[sq])
+            return true;
+      }
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd = cmdbufs[i];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            if (cmd->sync.req[k][sq].prior)
+               return true;
+         }
+      }
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->sync.dep[HK_SYNC_VDM].prior ||
+             cs->sync.dep[HK_SYNC_CDM].prior ||
+             cs->sync.dep_ta[HK_SYNC_VDM].prior ||
+             cs->sync.dep_ta[HK_SYNC_CDM].prior ||
+             cs->sync.dep_ta_img_prior || cs->sync.vtx_images ||
+             cs->sync.heap_slot)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static void
 sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
 {

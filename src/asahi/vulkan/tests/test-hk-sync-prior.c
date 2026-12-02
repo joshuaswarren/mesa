@@ -3710,6 +3710,41 @@ main(void)
       T("retired-prior clears both priors and ta_split when all retired",
         r4->sync.resolved.prior[HK_SYNC_VDM] == 0 && r4->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
            !r4->sync.resolved.ta_split);
+
+      /* Independent submit with no tail, no wait_floor, no host_flush, and no
+       * cross-submit prior dependency does not need a syncobj query to prune. */
+      struct hk_queue *nq = new_queue(true);
+      nq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *ind1 = new_cmd();
+      add(ind1, true);
+      T("prior-prune setup ind1",
+        hk_sync_resolve_submit(nq, &ind1, 1, false, false, 0, NULL));
+      struct hk_cmd_buffer *ind2 = new_cmd();
+      add(ind2, true);
+      const uint64_t zero_floor[HK_SYNC_NUM_SQ] = {0, 0};
+      const uint64_t live_floor[HK_SYNC_NUM_SQ] = {0, 1};
+      T("prior-prune skips query for independent compute submit",
+        hk_sync_submit_has_unretired_priors(nq) &&
+           !hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
+      T("prior-prune requests query when host_flush is set",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, true));
+      T("prior-prune requests query when wait_floor is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, live_floor, false));
+
+      struct hk_cmd_buffer *bar = new_cmd();
+      hk_sync_barrier(bar, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      add(bar, true);
+      T("prior-prune requests query when submit has cross-submit dep",
+        hk_sync_submit_needs_prior_prune(nq, &bar, 1, zero_floor, false));
+
+      nq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *tail_cb = new_cmd();
+      add(tail_cb, true);
+      hk_sync_barrier(tail_cb, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      T("prior-prune setup tail_cb",
+        hk_sync_resolve_submit(nq, &tail_cb, 1, false, false, 0, NULL));
+      T("prior-prune requests query when queue tail is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
    }
    /* Bounded live recent tile-hazard fast path (<= 16 live entries),
     * spill-to-hash (> 16 live entries), and non-monotonic fallback all detect
