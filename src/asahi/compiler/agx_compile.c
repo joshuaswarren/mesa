@@ -20675,6 +20675,7 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
        key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
+   NIR_PASS(_, nir, agx_nir_lower_float8);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
@@ -20889,6 +20890,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
           !nir->info.shared_element_index_agx)
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
    }
+
+   if (!pre_preamble_optimized)
+      NIR_PASS(_, nir, agx_nir_lower_float8);
 
    /* AGX2 has native 64-bit add and 32x32->64 multiply forms, so the shared
     * compiler options preserve them.  AGX3 has no grounded 64-bit add, so
