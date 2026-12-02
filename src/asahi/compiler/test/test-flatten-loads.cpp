@@ -888,3 +888,92 @@ TEST_F(FlattenLoadsKeeps, ShortCircuitUniformLoadRejectsUnsafeShapes)
       ralloc_free(s);
    }
 }
+
+TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
+{
+   /* Four sibling divergent if/else diamonds each loading one dword from
+    * global memory or zero and storing to the exact same shared-memory
+    * expression must leave one store per diamond after the merge. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink_and_burst");
+   b.shader->info.shared_size = 256;
+   b.shader->info.shared_element_index_agx = true;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_def *cond = nir_ilt(&b, nir_iadd_imm(&b, gid, k), limit);
+      nir_if *nif = nir_push_if(&b, cond);
+      {
+         nir_def *saddr_t = nir_u2u16(&b, nir_iadd_imm(&b, lid, (k + 1) * 16));
+         nir_def *gaddr = nir_iadd(
+            &b, base, nir_imul_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, gid, k)), 4));
+         nir_def *v = nir_load_global(&b, 1, 32, gaddr, .align_mul = 4);
+         nir_store_shared(&b, v, saddr_t, .base = 0, .write_mask = 1,
+                          .align_mul = 4);
+      }
+      nir_push_else(&b, nif);
+      {
+         /* Commuted add operand order to verify structural matching. */
+         nir_def *saddr_e = nir_u2u16(&b, nir_iadd(&b, nir_imm_int(&b, (k + 1) * 16), lid));
+         nir_store_shared(&b, nir_imm_int(&b, 0), saddr_e, .base = 0,
+                          .write_mask = 1, .align_mul = 4);
+      }
+      nir_pop_if(&b, nif);
+   }
+
+   ASSERT_TRUE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   nir_validate_shader(b.shader, "sink_and_burst");
+   EXPECT_EQ(count_ifs(b.shader), 4u);
+
+   unsigned stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_shared)
+            stores++;
+      }
+   }
+   EXPECT_EQ(stores, 4u);
+   ralloc_free(b.shader);
+}
+
+TEST_F(FlattenLoadsKeeps, RefusesToSinkMismatchedSharedStores)
+{
+   const struct {
+      unsigned offset;
+      gl_access_qualifier then_access, else_access;
+   } cases[] = {
+      {1, (gl_access_qualifier)0, (gl_access_qualifier)0},
+      {0, ACCESS_VOLATILE, ACCESS_VOLATILE},
+      {0, ACCESS_COHERENT, (gl_access_qualifier)0},
+   };
+   for (const auto &test : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "no_sink_shared");
+      b.shader->info.shared_size = 256;
+      b.shader->info.shared_element_index_agx = true;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+
+      nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16));
+      nir_def *v = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_store_shared(&b, v, nir_u2u16(&b, lid), .base = 0,
+                       .access = test.then_access, .write_mask = 1, .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_def *else_index = test.offset ? nir_iadd_imm(&b, lid, test.offset) : lid;
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_u2u16(&b, else_index), .base = 0,
+                       .access = test.else_access, .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+}

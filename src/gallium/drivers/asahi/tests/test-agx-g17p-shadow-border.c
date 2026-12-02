@@ -236,7 +236,7 @@ static void
 check_uniforms(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G,
-      AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P};
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P};
    const enum pipe_format formats[] = {PIPE_FORMAT_Z16_UNORM,
       PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z32_FLOAT,
       PIPE_FORMAT_Z32_FLOAT_S8X24_UINT};
@@ -258,8 +258,8 @@ check_uniforms(void)
          sampler.base.border_color_format = formats[f];
          batch->stage_uniforms[MESA_SHADER_COMPUTE].custom_border_compare_func[31] = 0xdeadbeef;
          agx_set_sampler_uniforms(batch, MESA_SHADER_COMPUTE);
-         const bool emulates = chips[c] == AGX_CHIP_G16G ||
-                               chips[c] == AGX_CHIP_G17P;
+         const bool emulates = chips[c] != AGX_CHIP_G13G &&
+                               chips[c] != AGX_CHIP_G14G;
          unsigned expected = emulates
             ? PIPE_FUNC_GREATER | (f < 2 ? AGX_BORDER_COMPARE_CLAMP_REF : 0)
             : 0xdeadbeef;
@@ -274,6 +274,8 @@ check_uniforms(void)
 int
 main(void)
 {
+   const enum agx_chip native_chips[] = {AGX_CHIP_G15G, AGX_CHIP_G15S,
+      AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P};
    glsl_type_singleton_init_or_ref();
    check_opt_out();
    check_uniforms();
@@ -304,13 +306,13 @@ main(void)
          ralloc_free(s);
          ++cases;
       }
-      check_compile(AGX_CHIP_G16G, sampler, mode != 0, false);
-      check_compile(AGX_CHIP_G17P, sampler, mode != 0, false);
+      for (unsigned c = 0; c < ARRAY_SIZE(native_chips); ++c)
+         check_compile(native_chips[c], sampler, mode != 0, false);
    }
-   check_compile(AGX_CHIP_G16G, 0, false, true);
-   check_compile(AGX_CHIP_G17P, 0, false, true);
-   printf("PASS: %u shadow border NIR evaluations; 8 G16G/G17P encodings; "
-          "3 byte-identical opt-outs; 24 uniform generation/format controls\n", cases);
+   for (unsigned c = 0; c < ARRAY_SIZE(native_chips); ++c)
+      check_compile(native_chips[c], 0, false, true);
+   printf("PASS: %u shadow border NIR evaluations; 20 native Gen9 encodings; "
+          "3 byte-identical opt-outs; 28 uniform generation/format controls\n", cases);
    glsl_type_singleton_decref();
    return 0;
 }

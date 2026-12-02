@@ -2707,7 +2707,7 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    struct hk_sync_state *st = &cmd->sync;
 
    if (!dev || !req.handle || !src_kinds || st->in_pass ||
-       !hk_oq_render_stamps_supported(dev->dev.chip) ||
+       !hk_oq_render_stamps_supported(&dev->dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
        st->host_flush_kinds || cmd->state.oq_pending_render)
       return false;
@@ -3310,6 +3310,51 @@ hk_sync_submit_has_unretired_priors(const struct hk_queue *queue)
            q->submitted[HK_SYNC_CDM] > q->retired_ord[HK_SYNC_CDM]);
 }
 
+bool
+hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
+                                 struct hk_cmd_buffer *const *cmdbufs,
+                                 unsigned count,
+                                 const uint64_t wait_floor[HK_SYNC_NUM_SQ],
+                                 bool host_flush)
+{
+   if (!hk_sync_submit_has_unretired_priors(queue))
+      return false;
+
+   const struct hk_sync_queue *q = &queue->sync;
+   if (host_flush)
+      return true;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (wait_floor && wait_floor[sq] > q->retired_ord[sq])
+         return true;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (q->tail[k][sq] > q->retired_ord[sq])
+            return true;
+      }
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd = cmdbufs[i];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            if (cmd->sync.req[k][sq].prior)
+               return true;
+         }
+      }
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->sync.dep[HK_SYNC_VDM].prior ||
+             cs->sync.dep[HK_SYNC_CDM].prior ||
+             cs->sync.dep_ta[HK_SYNC_VDM].prior ||
+             cs->sync.dep_ta[HK_SYNC_CDM].prior ||
+             cs->sync.dep_ta_img_prior || cs->sync.vtx_images ||
+             cs->sync.heap_slot)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static void
 sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
 {
@@ -3320,12 +3365,14 @@ sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
    uint64_t prev_ord[HK_SYNC_NUM_SQ] = {
       q->retired_ord[HK_SYNC_VDM], q->retired_ord[HK_SYNC_CDM],
    };
-   const uint32_t n = MIN2(q->retired_count, HK_SYNC_RETIRED_RING);
-   for (uint32_t i = 0; i < n; ++i) {
-      if (q->retired[i].point && q->retired[i].point <= completed) {
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-            q->retired_ord[sq] = MAX2(q->retired_ord[sq], q->retired[i].ord[sq]);
-      }
+   while (q->retired_count) {
+      unsigned first = (q->retired_next + HK_SYNC_RETIRED_RING -
+                        q->retired_count) % HK_SYNC_RETIRED_RING;
+      if (q->retired[first].point > completed)
+         break;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         q->retired_ord[sq] = MAX2(q->retired_ord[sq], q->retired[first].ord[sq]);
+      q->retired_count--;
    }
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -3348,6 +3395,18 @@ sync_record_retired(struct hk_sync_queue *q, uint64_t point)
       return;
    if (point <= q->retired_checked_completed)
       q->retired_checked_completed = 0;
+   /* Keep outstanding records in point order. If several records share a
+    * point (or a later record has a lower point), its cumulative ordinals
+    * subsume the older record as soon as the older point can be reached.
+    */
+   while (q->retired_count) {
+      unsigned prev = (q->retired_next + HK_SYNC_RETIRED_RING - 1) %
+                      HK_SYNC_RETIRED_RING;
+      if (q->retired[prev].point < point)
+         break;
+      q->retired_next = prev;
+      q->retired_count--;
+   }
    q->retired[q->retired_next].point = point;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       q->retired[q->retired_next].ord[sq] = q->submitted[sq];

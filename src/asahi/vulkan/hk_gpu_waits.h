@@ -59,8 +59,10 @@ struct hk_gpu_wait_tag {
 };
 
 struct hk_sync_done_entry {
-   uint64_t sem_value;
-   uint64_t queue_point;
+   /* Every value in this interval was signalled at consecutive queue points. */
+   uint64_t first_value;
+   uint64_t last_value;
+   uint64_t last_point;
 };
 
 struct hk_sync_done_tag {

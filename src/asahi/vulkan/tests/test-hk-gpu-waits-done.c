@@ -771,6 +771,48 @@ test_single_queue_eviction(void)
    free_fixture(f);
 }
 
+static void
+test_timeline_completion_runs(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct vk_sync tl = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync_signal signal = {.sync = &tl};
+
+   for (unsigned i = 0; i < 64; ++i) {
+      signal.signal_value = 10 + i;
+      publish_completion(&f->dev, &f->q1, 100 + i, 1, &signal);
+   }
+   T("a value before the run credits nothing",
+     t->wait(&f->dev.vk, &tl, 9, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+     f->q1.drm.signalled_value == 1);
+   for (unsigned i = 0; i < 64; ++i) {
+      T("a deep wait credits exactly the matching queue submission",
+        t->wait(&f->dev.vk, &tl, 10 + i, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        f->q1.drm.signalled_value == 100 + i);
+   }
+
+   signal.signal_value = 80;
+   publish_completion(&f->dev, &f->q1, 164, 1, &signal);
+   T("a hole in semaphore values does not interpolate",
+     t->wait(&f->dev.vk, &tl, 79, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+     f->q1.drm.signalled_value == 163);
+   signal.signal_value = 81;
+   publish_completion(&f->dev, &f->q1, 200, 1, &signal);
+   T("a gap in queue points does not interpolate",
+     t->wait(&f->dev.vk, &tl, 80, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+     f->q1.drm.signalled_value == 164);
+
+   signal.signal_value = UINT64_MAX - 1;
+   publish_completion(&f->dev, &f->q1, UINT64_MAX - 1, 1, &signal);
+   signal.signal_value = UINT64_MAX;
+   publish_completion(&f->dev, &f->q1, UINT64_MAX, 1, &signal);
+   T("a run ending at UINT64_MAX credits its first point",
+     t->wait(&f->dev.vk, &tl, UINT64_MAX - 1, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+     f->q1.drm.signalled_value == UINT64_MAX - 1);
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -909,6 +951,7 @@ main(void)
    test_multi_queue_eviction();
    test_single_queue_eviction();
    test_wait_payload_replacement();
+   test_timeline_completion_runs();
    test_wait_during_install(false);
    test_wait_during_install(true);
    test_multi_queue_teardown();

@@ -4,6 +4,7 @@
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx_nir_match_gemm.h"
 }
@@ -1288,4 +1289,851 @@ TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
    EXPECT_EQ(nir_intrinsic_base(intr), 16u);
    nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
    ralloc_free(b.shader);
+}
+
+/* Affine strided offsets across control-flow blocks (e.g. store at
+ * 256 + (x + (x << 1)) in block0 and conditional taps at (x +/- k)*3 + 256)
+ * combine identical scaled terms and anchor the entire bounded cluster on one
+ * minimum-offset imadshl_agx so CSE eliminates all per-tap address math. */
+TEST(SharedByteOffsets, AffineStridedCrossBlockCluster)
+{
+   nir_builder b = workgroup_shader("shared-affine-strided-cross-block");
+   b.shader->info.workgroup_size[0] = 256;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = 6144;
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4), 0);
+
+   /* block0: 256 + (x * 1 + (x << 1)) = 3*x + 256 */
+   nir_def *x3 = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), x, nir_imm_int(&b, 1));
+   nir_def *idx0 = nir_u2u16(&b, nir_iadd_imm(&b, x3, 256));
+   nir_intrinsic_instr *st0 =
+      nir_store_shared(&b, nir_imm_ivec3(&b, 1, 2, 3), idx0, .align_mul = 4);
+
+   nir_intrinsic_instr *ld_lo = NULL, *ld_hi = NULL;
+   nir_if *nif = nir_push_if(&b, cond);
+   {
+      /* (x - 8) * 3 + 256 = 3*x + 232 */
+      nir_def *xm8 = nir_iadd_imm(&b, x, (uint32_t)-8);
+      nir_def *idx_lo = nir_u2u16(&b, nir_imadshl_agx(&b, xm8, nir_imm_int(&b, 3),
+                                                      nir_imm_int(&b, 256),
+                                                      nir_imm_int(&b, 0)));
+      nir_def *v_lo = nir_load_shared(&b, 3, 32, idx_lo, .align_mul = 4);
+      ld_lo = nir_def_as_intrinsic(v_lo);
+
+      /* (x + 8) * 3 + 256 = 3*x + 280 */
+      nir_def *xp8 = nir_iadd_imm(&b, x, 8);
+      nir_def *idx_hi = nir_u2u16(&b, nir_imadshl_agx(&b, xp8, nir_imm_int(&b, 3),
+                                                      nir_imm_int(&b, 256),
+                                                      nir_imm_int(&b, 0)));
+      nir_def *v_hi = nir_load_shared(&b, 3, 32, idx_hi, .align_mul = 4);
+      ld_hi = nir_def_as_intrinsic(v_hi);
+      nir_store_global(&b, nir_iadd(&b, nir_channel(&b, v_lo, 0),
+                                    nir_channel(&b, v_hi, 0)),
+                       nir_imm_int64(&b, 0), .align_mul = 4);
+   }
+   nir_pop_if(&b, nif);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+
+   /* Anchored at 232: store base=96, ld_lo base=0, ld_hi base=192, all sharing
+    * the exact same u2u16(imadshl_agx(x, 3, 232, 0)) SSA value from block0. */
+   EXPECT_EQ(nir_intrinsic_base(st0), 96);
+   EXPECT_EQ(nir_intrinsic_base(ld_lo), 0);
+   EXPECT_EQ(nir_intrinsic_base(ld_hi), 192);
+   EXPECT_EQ(nir_get_io_offset_src(ld_lo)->ssa, nir_get_io_offset_src(st0)->ssa);
+   EXPECT_EQ(nir_get_io_offset_src(ld_hi)->ssa, nir_get_io_offset_src(st0)->ssa);
+   EXPECT_EQ(count_alu(b.shader, nir_op_imadshl_agx), 1u);
+
+   /* Second run must be a strict no-op (idempotent). */
+   EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
+
+   const uint32_t xs[] = {0u, 1u, 7u, 8u, 128u, 255u};
+   for (uint32_t lx : xs) {
+      EXPECT_EQ(eval_shared_byte_addrs(b.shader, lx, 0, 1),
+                eval_shared_byte_addrs(orig, lx, 0, 1));
+   }
+
+   nir_validate_shader(b.shader, "shared-affine-strided-cross-block result");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+/* Unbounded affine strided accesses without small_shared must not rewrite,
+ * while bounded affine strided accesses fold even without small_shared. */
+TEST(SharedByteOffsets, AffineStridedGuards)
+{
+   /* Unbounded variable without small_shared. */
+   {
+      nir_builder b = workgroup_shader("shared-affine-unbounded");
+      nir_def *u = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *i0 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, u, (uint32_t)-8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *i1 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, u, 8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *v0 = nir_load_shared(&b, 1, 32, i0, .align_mul = 4);
+      nir_def *v1 = nir_load_shared(&b, 1, 32, i1, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_imm_int64(&b, 0), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
+      nir_validate_shader(b.shader, "shared-affine-unbounded result");
+      ralloc_free(b.shader);
+   }
+
+   /* Bounded variable without small_shared folds cleanly. */
+   {
+      nir_builder b = workgroup_shader("shared-affine-bounded");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *i0 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, (uint32_t)-8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *i1 = nir_u2u16(&b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 8),
+                                                  nir_imm_int(&b, 3),
+                                                  nir_imm_int(&b, 256),
+                                                  nir_imm_int(&b, 0)));
+      nir_def *v0 = nir_load_shared(&b, 1, 32, i0, .align_mul = 4);
+      nir_def *v1 = nir_load_shared(&b, 1, 32, i1, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+      nir_validate_shader(b.shader, "shared-affine-bounded result");
+      ralloc_free(b.shader);
+   }
+}
+
+static std::vector<uint16_t>
+eval_shared_u16_offsets(const nir_shader *orig, uint32_t x_val, uint32_t y_val)
+{
+   nir_shader *s = nir_shader_clone(NULL, orig);
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            b.cursor = nir_before_instr(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_invocation_index)
+               nir_def_replace(&intr->def, nir_imm_int(&b, x_val));
+            else if (intr->intrinsic == nir_intrinsic_load_subgroup_invocation)
+               nir_def_replace(&intr->def, nir_imm_int(&b, y_val));
+         }
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(s);
+      progress |= nir_opt_copy_prop(s);
+      progress |= nir_opt_dce(s);
+   } while (progress);
+
+   std::vector<uint16_t> out;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_shared &&
+                intr->intrinsic != nir_intrinsic_store_shared)
+               continue;
+            nir_src *off = nir_get_io_offset_src(intr);
+            EXPECT_TRUE(nir_src_is_const(*off));
+            out.push_back((uint16_t)(nir_src_as_uint(*off) & 0xffffu));
+         }
+      }
+   }
+
+   ralloc_free(s);
+   return out;
+}
+
+TEST(SharedByteOffsets, SharedIndexReassocDisjointOrAndNestedImadshl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "reassoc-or-imadshl");
+   nir_def *row = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 1);
+   nir_def *col = nir_load_subgroup_invocation(&b);
+
+   /* Disjoint ior(row, 1) inside * 40 -> (row * 40 + col) + 40 */
+   nir_def *idx0 = nir_iadd(&b, nir_imul_imm(&b, row, 40), col);
+   nir_def *idx1 =
+      nir_iadd(&b, nir_imul_imm(&b, nir_ior_imm(&b, row, 1), 40), col);
+   nir_def *v0 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx0), .base = 0);
+   nir_def *v1 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx1), .base = 0);
+
+   /* Nested imadshl_agx(0, 1, imadshl_agx(row + 16, 20, col, 0), 1)
+    * = (((row + 16) * 20) + col) << 1
+    * = (row * 40 + (col << 1)) + 640 = imadshl_agx(row, 40, col, 1) + 640 */
+   nir_def *st0_in = nir_imadshl_agx(&b, row, nir_imm_int(&b, 20), col,
+                                     nir_imm_int(&b, 0));
+   nir_def *st0 = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                  st0_in, nir_imm_int(&b, 1));
+   nir_def *st1_in = nir_imadshl_agx(&b, nir_iadd_imm(&b, row, 16),
+                                     nir_imm_int(&b, 20), col,
+                                     nir_imm_int(&b, 0));
+   nir_def *st1 = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                  st1_in, nir_imm_int(&b, 1));
+   nir_store_shared(&b, v0, nir_u2u16(&b, st0), .base = 0);
+   nir_store_shared(&b, v1, nir_u2u16(&b, st1), .base = 0);
+
+   nir_shader *before = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_shared_index_reassoc(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "reassoc-or-imadshl");
+
+   const uint32_t xs[] = {0, 1, 2, 7, 19, 127, 4095};
+   const uint32_t ys[] = {0, 1, 3, 15, 31};
+   for (uint32_t x : xs) {
+      for (uint32_t y : ys)
+         EXPECT_EQ(eval_shared_u16_offsets(before, x, y),
+                   eval_shared_u16_offsets(b.shader, x, y));
+   }
+
+   unsigned iors = 0, imuls = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_ior)
+            iors++;
+         else if (op == nir_op_imul)
+            imuls++;
+      }
+   }
+   /* Disjoint ior(row, 1) was distributed out and row * 40 CSEd to 1 imul. */
+   EXPECT_EQ(iors, 0u);
+   EXPECT_EQ(imuls, 1u);
+   ralloc_free(before);
+   ralloc_free(b.shader);
+}
+
+/* Verify exact imadshl_agx(a, b, c, k) = (a * b) + (c << k) value equivalence
+ * with nonzero shifts for direct, nested ishl, nested zero-prod imadshl_agx,
+ * odd-product ior negative case, and shift-domain (> 4) guard. */
+TEST(SharedByteOffsets, SharedIndexReassocImadshlNonzeroShiftValueEquiv)
+{
+   /* 1. Direct + nested nonzero-shift rewrites must preserve exact values. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-nz");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+
+      /* Direct: imadshl_agx(x + 1, 2, y, 1) = (x*2 + (y<<1)) + 2 (NOT + 4). */
+      nir_def *d_direct = nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1),
+                                          nir_imm_int(&b, 2), y,
+                                          nir_imm_int(&b, 1));
+      /* Nested ishl: ishl(imadshl_agx(x + 1, 2, y, 1), 2)
+       *   = imadshl_agx(x, 8, y, 3) + 8. */
+      nir_def *d_ishl = nir_ishl_imm(
+         &b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1), nir_imm_int(&b, 2), y,
+                             nir_imm_int(&b, 1)),
+         2);
+      /* Nested zero-prod imadshl: imadshl_agx(0, 1, imadshl_agx(x + 1, 3, y, 1), 1)
+       *   = imadshl_agx(x, 6, y, 2) + 6. */
+      nir_def *d_nest = nir_imadshl_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+         nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1), nir_imm_int(&b, 3), y,
+                         nir_imm_int(&b, 1)),
+         nir_imm_int(&b, 1));
+
+      nir_def *v0 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_direct));
+      nir_def *v1 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_ishl));
+      nir_def *v2 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_nest));
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, v0, v1), v2),
+                       nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_TRUE(agx_nir_opt_shared_index_reassoc(b.shader));
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "reassoc-imadshl-nz");
+
+      /* Confirm all emitted imadshl_agx shifts obey hardware domain <= 4. */
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_imadshl_agx) {
+               nir_scalar sh = nir_scalar_resolved(alu->src[3].src.ssa, 0);
+               ASSERT_TRUE(nir_scalar_is_const(sh));
+               EXPECT_LE(nir_scalar_as_uint(sh), 4u);
+            }
+         }
+      }
+
+      const uint32_t xs[] = {0, 1, 2, 3, 7, 15, 255, 1024, 65535};
+      const uint32_t ys[] = {0, 1, 2, 5, 13, 31};
+      for (uint32_t xv : xs) {
+         for (uint32_t yv : ys)
+            EXPECT_EQ(eval_shared_u16_offsets(before, xv, yv),
+                      eval_shared_u16_offsets(b.shader, xv, yv));
+      }
+
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Odd-product imadshl_agx(x, 1, y, 1) can be odd when x is odd, so
+    *    ior(..., 1) must NOT be peeled into +1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-odd-or");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+      nir_def *mad = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), y,
+                                     nir_imm_int(&b, 1));
+      nir_def *idx = nir_ior_imm(&b, mad, 1);
+      nir_def *v = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx));
+      nir_store_global(&b, v, nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_FALSE(agx_nir_opt_shared_index_reassoc(b.shader));
+      for (uint32_t xv : {0u, 1u, 2u, 3u, 17u}) {
+         for (uint32_t yv : {0u, 1u, 4u, 9u})
+            EXPECT_EQ(eval_shared_u16_offsets(before, xv, yv),
+                      eval_shared_u16_offsets(b.shader, xv, yv));
+      }
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Nested shift sum > 4 must not emit out-of-domain imadshl_agx shift. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-sh5");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+      nir_def *inner = nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1),
+                                       nir_imm_int(&b, 2), y,
+                                       nir_imm_int(&b, 3));
+      nir_def *idx = nir_ishl_imm(&b, inner, 2);
+      nir_def *v = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx));
+      nir_store_global(&b, v, nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_FALSE(agx_nir_opt_shared_index_reassoc(b.shader));
+      EXPECT_EQ(eval_shared_u16_offsets(before, 5, 3),
+                eval_shared_u16_offsets(b.shader, 5, 3));
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+}
+
+/* ushr(iand(x, mask), k) folds to ubitfield_extract and adjacent slices merge. */
+TEST(SharedByteOffsets, BitfieldSlicesMaskShiftAndMerge)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-merge");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+
+   nir_def *lo = nir_iand_imm(&b, x, 0x3);
+   nir_def *hi = nir_ishl_imm(&b, nir_ushr_imm(&b, nir_iand_imm(&b, x, 0xc), 2), 2);
+   nir_def *merged = nir_ior(&b, lo, hi);
+   nir_store_global(&b, merged, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-merge result");
+
+   unsigned iors = 0, iands = 0, ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ior)
+            iors++;
+         else if (alu->op == nir_op_iand)
+            iands++;
+         else if (alu->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(iors, 0u);
+   EXPECT_EQ(ushrs, 0u);
+   EXPECT_EQ(iands, 1u);
+   ralloc_free(b.shader);
+}
+
+/* ushr(ishl(x, a), k) cancels only when x << a cannot wrap 32 bits. */
+TEST(SharedByteOffsets, BitfieldSlicesWrapGuard)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-wrap");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *bounded = nir_iand_imm(&b, x, 0xff);
+   nir_def *safe = nir_ushr_imm(&b, nir_ishl_imm(&b, bounded, 4), 2);
+   nir_def *unsafe = nir_ushr_imm(&b, nir_ishl_imm(&b, x, 4), 2);
+   nir_store_global(&b, nir_iadd(&b, safe, unsafe), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-wrap result");
+
+   unsigned ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(ushrs, 1u);
+   ralloc_free(b.shader);
+}
+
+static uint32_t
+eval_u32_nir(nir_def *def, const uint32_t *push_vals)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(instr)->value[0].u32;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      EXPECT_EQ(intr->intrinsic, nir_intrinsic_load_push_constant);
+      uint32_t off = nir_src_as_uint(intr->src[0]);
+      return push_vals[off / 4];
+   }
+   EXPECT_EQ(instr->type, nir_instr_type_alu);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   auto src = [&](unsigned i) {
+      return eval_u32_nir(alu->src[i].src.ssa, push_vals);
+   };
+   switch (alu->op) {
+   case nir_op_mov:
+      return src(0);
+   case nir_op_iadd:
+      return src(0) + src(1);
+   case nir_op_ior:
+      return src(0) | src(1);
+   case nir_op_iand:
+      return src(0) & src(1);
+   case nir_op_ishl:
+      return src(0) << (src(1) & 31u);
+   case nir_op_ushr:
+      return src(0) >> (src(1) & 31u);
+   case nir_op_ubitfield_extract: {
+      uint32_t v = src(0), off = src(1), bits = src(2);
+      return bits >= 32 ? v : ((v >> off) & ((1u << bits) - 1u));
+   }
+   case nir_op_imadshl_agx:
+      return src(0) * src(1) + (src(2) << (src(3) & 31u));
+   default:
+      ADD_FAILURE() << "unexpected nir op " << nir_op_infos[alu->op].name;
+      return 0;
+   }
+}
+
+/* Over-budget (> 8 terms) associative tree with mergeable slices must abandon
+ * the rewrite instead of dropping operands beyond the 8-term buffer. */
+TEST(SharedByteOffsets, BitfieldSlicesOverBudgetPreservesValue)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-over-budget-8");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *t[7];
+   for (unsigned i = 0; i < 7; i++)
+      t[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, (i + 1) * 4),
+                                    .range = 4);
+
+   /* 10-term tree (9 in left subtree + t7 at root, exceeding the 8-term
+    * collector): s0 sits in l0 and s1 sits in l1 so no proper subtree holds
+    * both slices. */
+   nir_def *s0 = nir_iand_imm(&b, x, 0xfu);
+   nir_def *s1 = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 4);
+   nir_def *t7 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 32), .range = 4);
+   nir_def *l0 = nir_iadd(&b, nir_iadd(&b, s0, t[0]), nir_iadd(&b, t[1], t[2]));
+   nir_def *l1 =
+      nir_iadd(&b, nir_iadd(&b, nir_iadd(&b, t[3], t[4]), nir_iadd(&b, t[5], s1)),
+               t[6]);
+   nir_def *root = nir_iadd(&b, nir_iadd(&b, l0, l1), t7);
+   nir_intrinsic_instr *st =
+      nir_store_global(&b, root, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   uint32_t vals[9] = {
+      0x12345678u, /* x */
+      0x00010001u, 0x00020003u, 0x00040005u, 0x00060007u, 0x00080009u,
+      0x000a000bu, 0x000c000du, 0x000e000fu,
+   };
+   const uint32_t expected = eval_u32_nir(st->src[0].ssa, vals);
+
+   agx_nir_opt_bitfield_slices(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-over-budget-8 result");
+
+   const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
+   EXPECT_EQ(actual, expected);
+   ralloc_free(b.shader);
+}
+
+/* imadshl_agx(a, 1, b, k) and iand(ushr(x, k), mask) merge into one extract. */
+TEST(SharedByteOffsets, BitfieldSlicesImadshlAndShiftedMask)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-imadshl");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+
+   nir_def *bit4 = nir_iand_imm(&b, nir_ushr_imm(&b, x, 4), 0x1);
+   nir_def *hi = nir_ushr_imm(&b, x, 5);
+   nir_def *comb =
+      nir_imadshl_agx(&b, bit4, nir_imm_int(&b, 1), hi, nir_imm_int(&b, 1));
+   nir_store_global(&b, comb, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-imadshl result");
+
+   unsigned imadshls = 0, iands = 0, ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_imadshl_agx)
+            imadshls++;
+         else if (alu->op == nir_op_iand)
+            iands++;
+         else if (alu->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(imadshls, 0u);
+   EXPECT_EQ(iands, 0u);
+   EXPECT_EQ(ushrs, 1u);
+   ralloc_free(b.shader);
+}
+
+/* Pure epilogue-only defs sink past high-pressure compute loops. */
+TEST(SharedByteOffsets, SinkEpilogueDefsPastHighPressureLoop)
+{
+   nir_builder b = workgroup_shader("sink-past-high-loop");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *epilogue_off = nir_imul_imm(&b, nir_iadd_imm(&b, lid, 7), 12);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(idx_phi, preheader, zero);
+
+   nir_def *acc = &idx_phi->def;
+   for (unsigned i = 0; i < 52; i++)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+   nir_push_if(&b, nir_uge(&b, next, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                    &idx_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cursor_current_block(b.cursor);
+   nir_store_global(&b, nir_iadd(&b, acc, epilogue_off), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-past-high-loop result");
+
+   bool found_imul_after = false;
+   nir_foreach_instr(instr, after) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_imul)
+         found_imul_after = true;
+   }
+   EXPECT_TRUE(found_imul_after);
+   ralloc_free(b.shader);
+}
+
+/* Two sequential high-pressure loops: Pass B on the first loop rematerializes
+ * a pure tree into the between-loops block, allocating SSA IDs >= the initial
+ * est.ssa_alloc. Pass B on the second loop must skip those out-of-range IDs
+ * without reading past est.halves. */
+TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
+{
+   nir_builder b = workgroup_shader("sink-two-high-loops");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *remat = nir_imul_imm(&b, nir_iadd_imm(&b, lid, 5), 3);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop1 = nir_push_loop(&b);
+   nir_block *pre1 = nir_loop_predecessor_block(loop1);
+   nir_phi_instr *phi1 = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi1, pre1, zero);
+   nir_def *acc1 = nir_iadd(&b, &phi1->def, remat);
+   for (unsigned i = 0; i < 52; i++)
+      acc1 = nir_iadd(&b, acc1, live[i]);
+   nir_def *next1 = nir_iadd_imm(&b, &phi1->def, 1);
+   nir_push_if(&b, nir_uge(&b, next1, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi1, nir_loop_last_block(loop1), next1);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop1)),
+                    &phi1->instr);
+   nir_pop_loop(&b, loop1);
+
+   nir_def *mid = nir_iadd(&b, acc1, remat);
+
+   nir_loop *loop2 = nir_push_loop(&b);
+   nir_block *pre2 = nir_loop_predecessor_block(loop2);
+   nir_phi_instr *phi2 = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi2, pre2, zero);
+   nir_def *acc2 = nir_iadd(&b, &phi2->def, mid);
+   for (unsigned i = 0; i < 52; i++)
+      acc2 = nir_iadd(&b, acc2, live[i]);
+   nir_def *next2 = nir_iadd_imm(&b, &phi2->def, 1);
+   nir_push_if(&b, nir_uge(&b, next2, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi2, nir_loop_last_block(loop2), next2);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop2)),
+                    &phi2->instr);
+   nir_pop_loop(&b, loop2);
+
+   nir_store_global(&b, nir_iadd(&b, acc2, remat), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   const unsigned orig_ssa_alloc = b.impl->ssa_alloc;
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops(b.shader));
+   EXPECT_GT(b.impl->ssa_alloc, orig_ssa_alloc);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-two-high-loops result");
+   ralloc_free(b.shader);
+}
+
+/* Pass B must validate intrinsic sources on zero-reg remat leaves: a
+ * load_push_constant whose offset comes from a non-rematerializable load_global
+ * must not be cloned past a high-pressure loop. */
+TEST(SharedByteOffsets, SinkEpilogueRejectsDynamicPushConstantOffset)
+{
+   nir_builder b = workgroup_shader("sink-dyn-push-const");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *dyn_off =
+      nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   nir_def *pc = nir_load_push_constant(&b, 1, 32, dyn_off, .range = 64);
+   nir_def *remat = nir_imul_imm(&b, pc, 3);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_phi_instr *phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi, pre, zero);
+   nir_def *acc = nir_iadd(&b, &phi->def, remat);
+   for (unsigned i = 0; i < 52; i++)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, 1);
+   nir_push_if(&b, nir_uge(&b, next, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_store_global(&b, nir_iadd(&b, acc, remat), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   agx_nir_opt_sink_past_loops(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-dyn-push-const result");
+
+   unsigned global_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global)
+            global_loads++;
+      }
+   }
+   EXPECT_EQ(global_loads, 1u);
+
+   bool cloned_into_after = false;
+   nir_foreach_instr(instr, after) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_imul)
+         cloned_into_after = true;
+      if (instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_push_constant ||
+           nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_global))
+         cloned_into_after = true;
+   }
+   EXPECT_FALSE(cloned_into_after);
+   ralloc_free(b.shader);
+}
+
+/* Over-budget (> 12 terms) imadshl_agx tree with mergeable slices must never
+ * drop its shifted right operand when the collector fills its 12-term buffer. */
+TEST(SharedByteOffsets, BitfieldSlicesOverBudgetImadshlPreservesValue)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-over-budget");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *t[10];
+   for (unsigned i = 0; i < 10; i++)
+      t[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, (i + 1) * 4),
+                                    .range = 4);
+   nir_def *y =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 44), .range = 4);
+   nir_def *t10 =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 48), .range = 4);
+
+   /* Place s0 in l0 and s1 in l2 so no proper subtree contains both slices.
+    * left13 has 13 terms (t0..t10 + s0 + s1), exceeding the 12-term buffer
+    * before the root imadshl_agx adds (y << 5). */
+   nir_def *s0 = nir_iand_imm(&b, x, 0xfu);
+   nir_def *s1 = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 4);
+
+   nir_def *l0 = nir_iadd(&b, nir_iadd(&b, s0, t[0]), nir_iadd(&b, t[1], t[2]));
+   nir_def *l1 = nir_iadd(&b, nir_iadd(&b, t[3], t[4]), nir_iadd(&b, t[5], t[6]));
+   nir_def *l2 =
+      nir_iadd(&b, nir_iadd(&b, t[7], t[8]), nir_iadd(&b, t[9], nir_iadd(&b, t10, s1)));
+   nir_def *left13 = nir_iadd(&b, nir_iadd(&b, l0, l1), l2);
+
+   nir_def *root =
+      nir_imadshl_agx(&b, left13, nir_imm_int(&b, 1), y, nir_imm_int(&b, 5));
+   nir_intrinsic_instr *st =
+      nir_store_global(&b, root, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   uint32_t vals[13] = {
+      0x12345678u, /* x */
+      0x00010001u, 0x00020003u, 0x00040005u, 0x00060007u, 0x00080009u,
+      0x000a000bu, 0x000c000du, 0x000e000fu, 0x00100011u, 0x00120013u,
+      0x00000077u, /* y */
+      0x00140015u, /* t10 */
+   };
+   const uint32_t expected = eval_u32_nir(st->src[0].ssa, vals);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-over-budget result");
+
+   const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
+   EXPECT_EQ(actual, expected);
+   ralloc_free(b.shader);
+}
+
+/* End-to-end compile gating: agx_nir_opt_sink_past_loops runs on AGX3B compute
+ * shaders and is disabled on AGX3C. */
+TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
+{
+   auto build_shader = []() {
+      nir_builder b = workgroup_shader("sink-past-loops-agx3b-only");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *lid3 = nir_load_local_invocation_id(&b);
+      nir_def *tid =
+         nir_iadd(&b, nir_channel(&b, lid3, 0),
+                  nir_ishl_imm(&b, nir_channel(&b, lid3, 1), 3));
+      nir_def *byte_off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+      nir_def *a =
+         nir_load_global(&b, 1, 32, nir_iadd(&b, base, byte_off), .align_mul = 4);
+      nir_def *c = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, base, byte_off), 256),
+         .align_mul = 4);
+      nir_def *ep_val = nir_imul(&b, a, c);
+
+      nir_def *live[52];
+      for (unsigned i = 0; i < 52; i++) {
+         nir_def *addr = nir_iadd_imm(
+            &b, nir_iadd(&b, base, byte_off), (i + 2) * 256);
+         live[i] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 52; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_ixor(&b, acc, ep_val),
+                       nir_iadd(&b, base, byte_off), .align_mul = 4);
+      return b.shader;
+   };
+
+   auto block_has_imul = [](nir_block *block) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_imul)
+            return true;
+      }
+      return false;
+   };
+
+   nir_shader *s_3b = build_shader();
+   agx_preprocess_nir_native(s_3b, AGX_CHIP_G16G);
+   struct agx_shader_key k_3b = {};
+   k_3b.dev.chip = AGX_CHIP_G16G;
+   k_3b.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   k_3b.reserved_preamble = 16;
+   k_3b.no_preamble = true;
+   struct agx_shader_part out_3b = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3b, &k_3b, &out_3b));
+   nir_function_impl *impl_3b = nir_shader_get_entrypoint(s_3b);
+   EXPECT_FALSE(block_has_imul(nir_start_block(impl_3b)));
+   EXPECT_TRUE(block_has_imul(nir_impl_last_block(impl_3b)));
+   free(out_3b.binary);
+   ralloc_free(s_3b);
+
+   nir_shader *s_3c = build_shader();
+   agx_preprocess_nir_m5_chip(s_3c, AGX_CHIP_G17C);
+   struct agx_shader_key k_3c = {};
+   k_3c.dev.chip = AGX_CHIP_G17C;
+   k_3c.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   k_3c.reserved_preamble = 16;
+   k_3c.no_preamble = true;
+   struct agx_shader_part out_3c = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3c, &k_3c, &out_3c));
+   nir_function_impl *impl_3c = nir_shader_get_entrypoint(s_3c);
+   EXPECT_TRUE(block_has_imul(nir_start_block(impl_3c)));
+   EXPECT_FALSE(block_has_imul(nir_impl_last_block(impl_3c)));
+   free(out_3c.binary);
+   ralloc_free(s_3c);
 }

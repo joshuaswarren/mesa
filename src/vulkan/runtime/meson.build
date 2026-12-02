@@ -382,18 +382,43 @@ if with_tests
     suite : ['vulkan'],
     timeout : 10,
   )
-  test(
-    'vk_queue_pending_wait',
-    executable(
-      'vk_queue_pending_wait_test',
-      'tests/vk_queue_pending_wait_test.c',
-      include_directories : [inc_include, inc_src],
-      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
-      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
-    ),
-    suite : ['vulkan'],
-    timeout : 10,
+  vk_queue_wrap_args = ['-Wl,--wrap=thrd_create,--wrap=cnd_signal,--wrap=cnd_wait,--wrap=mtx_lock']
+  with_vk_queue_wrap_tests = host_machine.system() == 'linux' and cc.has_link_argument(vk_queue_wrap_args[0])
+  vk_queue_pending_wait_test = executable(
+    'vk_queue_pending_wait_test',
+    'tests/vk_queue_pending_wait_test.c',
+    include_directories : [inc_include, inc_src],
+    dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+    link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    c_args : with_vk_queue_wrap_tests ? ['-DVK_QUEUE_TEST_WRAP_THREAD'] : [],
+    link_args : with_vk_queue_wrap_tests ? vk_queue_wrap_args : [],
   )
+  test('vk_queue_pending_wait', vk_queue_pending_wait_test, suite : ['vulkan'], timeout : 10)
+  if with_vk_queue_wrap_tests
+    foreach case : [
+      'handoff', 'wait_idle', 'teardown', 'failure', 'threaded_teardown',
+      'temporary_submit2', 'temporary_bind_sparse',
+      'multibatch_submit2', 'multibatch_bind_sparse',
+      'batch_alloc_failure', 'lost_idle', 'lost_idle_unrelated',
+      'idle_wait_error', 'idle_wait_error_threaded', 'idle_wait_error_claimed',
+      'driver_oom_submit2', 'driver_oom_legacy', 'driver_oom_sparse',
+      'alloc_oom_submit2', 'alloc_oom_legacy', 'alloc_oom_sparse', 'move_oom',
+      'command_batch_submit2', 'command_batch_legacy',
+      'dummy_oom', 'simultaneous_oom', 'simultaneous_oom_threaded',
+      'loss_while_flushing', 'loss_while_flushing_backend', 'loss_while_flushing_backend_zero',
+      'loss_while_flushing_status', 'loss_while_flushing_backend_status',
+      'driver_loss_fence', 'driver_loss_semaphore', 'driver_loss_idle', 'driver_loss_worker',
+      'driver_loss_prepare', 'driver_loss_copy', 'driver_loss_fence_fd', 'driver_loss_semaphore_fd',
+      'lost_host_waits', 'lost_host_waits_no_signal', 'lost_host_waits_callback',
+      'multibatch_ready_submit2', 'multibatch_ready_bind_sparse',
+      'multibatch_unready_submit2', 'multibatch_unready_bind_sparse',
+      'submit_loss_fast_path', 'submit_loss_signal', 'submit_loss_batches',
+      'submit_loss_sparse', 'submit_loss_already_lost',
+    ]
+      test('vk_queue_escalation_' + case, vk_queue_pending_wait_test,
+           args : [case], suite : ['vulkan'], timeout : 10)
+    endforeach
+  endif
   test(
     'vk_queue_signal_destroy',
     executable(
@@ -405,5 +430,17 @@ if with_tests
     ),
     suite : ['vulkan'],
     timeout : 10,
+  )
+endif
+
+if with_tests and host_machine.system() == 'linux'
+  test(
+    'vk_sync_solaris_atomic',
+    executable(
+      'vk_sync_solaris_atomic_test',
+      'tests/vk_sync_solaris_atomic_test.c',
+      include_directories : [inc_include, inc_src, include_directories('tests/solaris')],
+    ),
+    suite : ['vulkan'],
   )
 endif

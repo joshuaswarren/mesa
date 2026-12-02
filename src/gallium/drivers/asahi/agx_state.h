@@ -657,6 +657,13 @@ struct agx_batch {
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_outputs[2];
 
+   /* Batch-local upload of the stage texture and sampler table addresses. */
+   struct {
+      uint64_t texture_base;
+      uint64_t samplers;
+      uint64_t va;
+   } g17p_resource_pair[MESA_SHADER_STAGES];
+
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
    struct {
@@ -1635,8 +1642,13 @@ struct agx_sampler_view {
    struct agx_resource *rsrc;
    enum pipe_format format;
 
-   /* Prepared descriptor */
+   /* Prepared descriptor and the resource/descriptor generation it matches.
+    * desc_packed_gen == AGX_DESCRIPTOR_GENERATION_UNKNOWN (0) means not yet
+    * packed.
+    */
    struct agx_gallium_texture_descriptor desc;
+   uint64_t desc_generation;
+   enum agx_descriptor_generation desc_packed_gen;
 };
 
 struct agx_screen {
@@ -1741,6 +1753,13 @@ struct agx_resource {
     * render target or via fragment shader image/SSBO stores). Used to avoid
     * overlapping a later batch's vertex stage ahead of a render it reads. */
    bool render_written;
+
+   /* Monotonic generation bumped whenever backing storage or layout changes
+    * (e.g., shadowing, decompression/reallocation, or separate stencil update).
+    * Initialized to 1 on creation; 0 is reserved as "not yet packed" on
+    * agx_sampler_view.
+    */
+   uint64_t desc_generation;
 };
 
 
@@ -1748,6 +1767,12 @@ static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_bump_desc_generation(struct agx_resource *rsrc)
+{
+   p_atomic_inc(&rsrc->desc_generation);
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update
@@ -1966,7 +1991,7 @@ bool agx_nir_rebind_g17p_texture_crawls(nir_shader *shader);
 static inline bool
 agx_shadow_gather_custom_border(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Bytes of struct agx_stage_uniforms uploaded as the stage sysval table. Other
