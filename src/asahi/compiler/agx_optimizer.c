@@ -1278,6 +1278,23 @@ agx_opt_collect_split(agx_context *ctx)
           I->src[0].abs || I->src[0].neg)
          continue;
       agx_instr *collect = defs[I->src[0].value];
+      /* split_lo(zext_16_to_32(x16)) == x16 (low 16 bits are unchanged). */
+      if (collect && collect->op == AGX_OPCODE_MOV && collect->nr_dests == 1 &&
+          collect->nr_srcs == 1 && !collect->saturate &&
+          collect->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(collect->dest[0]) == 1 &&
+          collect->src[0].type == AGX_INDEX_NORMAL &&
+          collect->src[0].size == AGX_SIZE_16 &&
+          agx_channels(collect->src[0]) == 1 && !collect->src[0].abs &&
+          !collect->src[0].neg && !collect->src[0].memory &&
+          I->nr_dests == 2 && I->src[0].size == AGX_SIZE_32 &&
+          agx_channels(I->src[0]) == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].size == AGX_SIZE_16 && agx_channels(I->dest[0]) == 1 &&
+          agx_is_null(I->dest[1])) {
+         aliases[I->dest[0].value] = collect->src[0];
+         continue;
+      }
       if (!collect || collect->op != AGX_OPCODE_COLLECT ||
           collect->nr_dests != 1 || collect->saturate ||
           collect->dest[0].memory ||

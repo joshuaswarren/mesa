@@ -16648,6 +16648,44 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_opt_pack_bool_or_branch);
       AGX_PASS(ctx, agx_opt_compact_constants);
 
+      /* On AGX3B, f32 FADD/FMUL/FFMA has no native mixed f16+f32 form (later
+       * widened via fadd #-0.0), whereas aligned f32 uniforms fold directly
+       * into FADD/FMUL/FFMA. Widen f16 constant sources to exact f32 before
+       * constant promotion so values like -32.0h promote as f32 uniforms. */
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+         agx_instr **defs = calloc(ctx->alloc, sizeof(agx_instr *));
+         if (defs) {
+            agx_foreach_instr_global(ctx, I) {
+               agx_foreach_ssa_dest(I, d)
+                  defs[I->dest[d].value] = I;
+            }
+            agx_foreach_instr_global(ctx, I) {
+               if ((I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
+                    I->op != AGX_OPCODE_FFMA) ||
+                   I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+                   agx_channels(I->dest[0]) != 1)
+                  continue;
+               agx_foreach_src(I, s) {
+                  if (I->src[s].type != AGX_INDEX_NORMAL ||
+                      I->src[s].size != AGX_SIZE_16)
+                     continue;
+                  agx_instr *def = defs[I->src[s].value];
+                  if (!def || def->op != AGX_OPCODE_MOV_IMM ||
+                      def->dest[0].size != AGX_SIZE_16)
+                     continue;
+                  float fval = _mesa_half_to_float((uint16_t)def->imm);
+                  if (I->src[s].abs)
+                     fval = fabsf(fval);
+                  if (I->src[s].neg)
+                     fval = -fval;
+                  agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+                  I->src[s] = agx_mov_imm(&b, 32, fui(fval));
+               }
+            }
+            free(defs);
+         }
+      }
+
       /* After inlining constants, promote what's left */
       if (key->promote_constants && !key->secondary &&
           !(agx_compiler_debug & AGX_DBG_NOPROMOTE)) {
@@ -21389,6 +21427,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
    if (is_agx3) {
+      NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
       if (nir->info.shared_size > 0)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
       bool cse_progress = false;

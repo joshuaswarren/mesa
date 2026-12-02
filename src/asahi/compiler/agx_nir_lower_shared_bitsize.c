@@ -1724,3 +1724,277 @@ agx_nir_opt_shared_index_reassoc(nir_shader *shader)
    return nir_shader_intrinsics_pass(shader, reassoc_shared_offset,
                                      nir_metadata_control_flow, NULL);
 }
+
+struct agx_bit_slice {
+   bool valid;
+   nir_scalar base;
+   unsigned src_off;
+   unsigned width;
+   unsigned dst_off;
+};
+
+static struct agx_bit_slice
+parse_bit_slice(nir_scalar s)
+{
+   struct agx_bit_slice out = {.valid = false};
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return out;
+
+   unsigned dst_off = 0;
+   if (nir_scalar_alu_op(s) == nir_op_ishl) {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return out;
+      dst_off = (unsigned)(nir_scalar_as_uint(sh) & 31);
+      if (dst_off == 0)
+         return out;
+      s = nir_scalar_chase_alu_src(s, 0);
+      if (!nir_scalar_is_alu(s))
+         return out;
+   }
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ushr) {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return out;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 31);
+      if (k == 0 || k >= 32)
+         return out;
+      unsigned w = 32 - k;
+      if (dst_off + w > 32)
+         return out;
+      return (struct agx_bit_slice){
+         .valid = true,
+         .base = nir_scalar_chase_alu_src(s, 0),
+         .src_off = k,
+         .width = w,
+         .dst_off = dst_off,
+      };
+   }
+   if (op == nir_op_ubitfield_extract) {
+      nir_scalar off = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(off) || !nir_scalar_is_const(bits))
+         return out;
+      unsigned o = (unsigned)nir_scalar_as_uint(off);
+      unsigned w = (unsigned)nir_scalar_as_uint(bits);
+      if (o >= 32 || w == 0 || o + w > 32 || dst_off + w > 32)
+         return out;
+      return (struct agx_bit_slice){
+         .valid = true,
+         .base = nir_scalar_chase_alu_src(s, 0),
+         .src_off = o,
+         .width = w,
+         .dst_off = dst_off,
+      };
+   }
+   if (op == nir_op_iand) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar base, c;
+      if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+         base = s0;
+         c = s1;
+      } else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+         base = s1;
+         c = s0;
+      } else {
+         return out;
+      }
+      uint64_t mask = nir_scalar_as_uint(c);
+      if (mask == 0 || mask >= UINT32_MAX ||
+          !util_is_power_of_two_nonzero(mask + 1))
+         return out;
+      unsigned w = ffsll((long long)(mask + 1)) - 1;
+      if (w == 0 || dst_off + w > 32)
+         return out;
+      return (struct agx_bit_slice){
+         .valid = true,
+         .base = base,
+         .src_off = 0,
+         .width = w,
+         .dst_off = dst_off,
+      };
+   }
+   return out;
+}
+
+static bool
+collect_assoc_terms(nir_scalar s, nir_op op, unsigned depth,
+                    nir_scalar *terms, unsigned *count, unsigned max_terms)
+{
+   if (depth > 0 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op) {
+      return collect_assoc_terms(nir_scalar_chase_alu_src(s, 0), op, depth - 1,
+                                 terms, count, max_terms) &&
+             collect_assoc_terms(nir_scalar_chase_alu_src(s, 1), op, depth - 1,
+                                 terms, count, max_terms);
+   }
+   if (*count >= max_terms)
+      return false;
+   terms[(*count)++] = s;
+   return true;
+}
+
+static nir_def *
+emit_bit_slice(nir_builder *b, const struct agx_bit_slice *sl)
+{
+   nir_def *base = nir_mov_scalar(b, sl->base);
+   nir_def *v;
+   if (sl->src_off + sl->width == 32 && sl->src_off > 0)
+      v = nir_ushr_imm(b, base, sl->src_off);
+   else if (sl->src_off == 0 && sl->width < 32)
+      v = nir_iand_imm(b, base, (uint32_t)((UINT64_C(1) << sl->width) - 1));
+   else if (sl->src_off == 0 && sl->width == 32)
+      v = base;
+   else
+      v = nir_ubitfield_extract_imm(b, base, sl->src_off, sl->width);
+   return sl->dst_off ? nir_ishl_imm(b, v, sl->dst_off) : v;
+}
+
+static bool
+opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   struct hash_table *ranges = data;
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+
+   /* 1. ushr(iand(x, mask), shift) -> ubitfield_extract(x, shift, width),
+    *    and ushr(ishl(x, a), c) -> ishl(x, a - c) when x << a cannot wrap. */
+   if (alu->op == nir_op_ushr) {
+      nir_scalar sh = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      unsigned k = (unsigned)(nir_scalar_as_uint(sh) & 31);
+      if (k == 0 || k >= 32)
+         return false;
+
+      nir_scalar src0 =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      if (!nir_scalar_is_alu(src0))
+         return false;
+
+      if (nir_scalar_alu_op(src0) == nir_op_iand) {
+         nir_scalar a0 = nir_scalar_chase_alu_src(src0, 0);
+         nir_scalar a1 = nir_scalar_chase_alu_src(src0, 1);
+         nir_scalar x, cm;
+         if (nir_scalar_is_const(a1) && !nir_scalar_is_const(a0)) {
+            x = a0;
+            cm = a1;
+         } else if (nir_scalar_is_const(a0) && !nir_scalar_is_const(a1)) {
+            x = a1;
+            cm = a0;
+         } else {
+            return false;
+         }
+         uint64_t shifted = nir_scalar_as_uint(cm) >> k;
+         if (shifted == 0) {
+            nir_def_replace(&alu->def, nir_imm_int(b, 0));
+            return true;
+         }
+         if (shifted < UINT32_MAX && util_is_power_of_two_nonzero(shifted + 1)) {
+            unsigned w = ffsll((long long)(shifted + 1)) - 1;
+            if (w > 0 && k + w <= 32) {
+               nir_def *rep =
+                  nir_ubitfield_extract_imm(b, nir_mov_scalar(b, x), k, w);
+               nir_def_replace(&alu->def, rep);
+               return true;
+            }
+         }
+      } else if (nir_scalar_alu_op(src0) == nir_op_ishl) {
+         nir_scalar x = nir_scalar_chase_alu_src(src0, 0);
+         nir_scalar shl = nir_scalar_chase_alu_src(src0, 1);
+         if (nir_scalar_is_const(shl)) {
+            unsigned a = (unsigned)(nir_scalar_as_uint(shl) & 31);
+            if (a >= k && a < 32 &&
+                nir_unsigned_upper_bound(b->shader, ranges, x) <=
+                   (UINT32_MAX >> a)) {
+               nir_def *base = nir_mov_scalar(b, x);
+               nir_def *rep = a > k ? nir_ishl_imm(b, base, a - k) : base;
+               nir_def_replace(&alu->def, rep);
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   /* 2. Merge adjacent bitfield slices in associative iadd / ior trees. */
+   if (alu->op != nir_op_iadd && alu->op != nir_op_ior)
+      return false;
+
+   nir_scalar terms[8];
+   unsigned n = 0;
+   if (!collect_assoc_terms(nir_get_scalar(&alu->def, 0), alu->op, 4, terms,
+                            &n, 8) ||
+       n < 2)
+      return false;
+
+   struct agx_bit_slice slices[8];
+   bool alive[8];
+   for (unsigned i = 0; i < n; i++) {
+      slices[i] = parse_bit_slice(terms[i]);
+      alive[i] = true;
+   }
+
+   bool merged_any = false;
+   bool changed;
+   do {
+      changed = false;
+      for (unsigned i = 0; i < n && !changed; i++) {
+         if (!alive[i] || !slices[i].valid)
+            continue;
+         for (unsigned j = 0; j < n && !changed; j++) {
+            if (i == j || !alive[j] || !slices[j].valid)
+               continue;
+            if (slices[i].base.def != slices[j].base.def ||
+                slices[i].base.comp != slices[j].base.comp)
+               continue;
+            /* Check if slice i sits immediately above slice j. */
+            if (slices[i].src_off == slices[j].src_off + slices[j].width &&
+                slices[i].dst_off == slices[j].dst_off + slices[j].width &&
+                slices[j].dst_off + slices[j].width + slices[i].width <= 32) {
+               slices[j].width += slices[i].width;
+               alive[i] = false;
+               changed = true;
+               merged_any = true;
+            }
+         }
+      }
+   } while (changed);
+
+   if (!merged_any)
+      return false;
+
+   nir_def *acc = NULL;
+   for (unsigned i = 0; i < n; i++) {
+      if (!alive[i])
+         continue;
+      nir_def *v = slices[i].valid ? emit_bit_slice(b, &slices[i])
+                                   : nir_mov_scalar(b, terms[i]);
+      if (!acc)
+         acc = v;
+      else
+         acc = alu->op == nir_op_iadd ? nir_iadd(b, acc, v) : nir_ior(b, acc, v);
+   }
+   nir_def_replace(&alu->def, acc);
+   return true;
+}
+
+bool
+agx_nir_opt_bitfield_slices(nir_shader *shader)
+{
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+   for (unsigned pass = 0; pass < 2; pass++) {
+      bool p = nir_shader_alu_pass(shader, opt_bitfield_slice_instr,
+                                   nir_metadata_control_flow, ranges);
+      progress |= p;
+      if (!p)
+         break;
+   }
+   _mesa_hash_table_destroy(ranges, NULL);
+   return progress;
+}
