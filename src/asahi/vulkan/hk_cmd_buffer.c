@@ -6725,7 +6725,7 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * incremental FS PPP updates or tail elision in the new chunk. */
    if (vdm && agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->restart_index_set = false;
-   if (vdm && agx_chip_native_hal200(hk_cmd_buffer_device(cmd)->dev.chip))
+   if (vdm && agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_bind_tail.valid = false;
 }
 
