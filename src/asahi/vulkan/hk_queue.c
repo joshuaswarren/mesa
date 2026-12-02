@@ -1220,9 +1220,17 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                 * queue->sync.exact_prior is always false here and the
                 * legacy (non-prior) command carries everything the G18
                 * UAPI accepts (w7Q PR-10 finding 4). */
+               /* The kernel replaces its shared compute pool whenever the
+                * plan from these words differs from the bound one, and
+                * per-stream words differ on most submissions. Send the
+                * queue's high-water words instead, so the plan only grows
+                * and the pool is replaced a few times per queue. */
+               hk_g18_merge_compute_resources(&queue->g18_resources,
+                                              &cs->g18_compute_resources,
+                                              queue->g18_resources.version == 0);
                struct drm_asahi_cmd_compute_g18 g18 = {
                   .base = cmd.legacy,
-                  .resources = cs->g18_compute_resources,
+                  .resources = queue->g18_resources,
                };
                g18.base.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
                g18.resources.version = 1;

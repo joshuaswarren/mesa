@@ -9,6 +9,7 @@
 
 #include "hk_private.h"
 #include "hk_sync.h"
+#include "hk_g18_resources.h"
 #include "vk_queue.h"
 
 struct hk_device;
@@ -38,6 +39,10 @@ struct hk_queue {
 
    /* Kinds of streams this queue has ever run, see hk_sync.h. */
    struct hk_sync_queue sync;
+
+   /* G18G: running maximum of every submitted stream's resource words
+    * (hk_queue.c, the G18 compute command). version 0 until the first. */
+   struct drm_asahi_g18_compute_resources g18_resources;
 };
 
 static inline struct hk_device *
