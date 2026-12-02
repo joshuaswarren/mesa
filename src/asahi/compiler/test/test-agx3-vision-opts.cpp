@@ -2834,4 +2834,3 @@ TEST(AGX3VisionOpts, Wave8FoldSignedPow2Idiv)
       ralloc_free(b.shader);
    }
 }
-

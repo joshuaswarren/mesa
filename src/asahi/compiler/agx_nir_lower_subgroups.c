@@ -44,6 +44,22 @@ ballot_true_low_word(nir_scalar s)
 static nir_def *
 active_rank_at_ballot(nir_builder *b, nir_intrinsic_instr *ballot)
 {
+   /* Reuse a rank already inserted immediately before this ballot. These
+    * adjacent instructions observe the same execution mask as the ballot.
+    */
+   nir_instr *prev = nir_instr_prev(&ballot->instr);
+   if (prev && prev->type == nir_instr_type_alu) {
+      nir_alu_instr *convert = nir_instr_as_alu(prev);
+      if (convert->op == nir_op_u2u32) {
+         nir_instr *rank = nir_def_instr(convert->src[0].src.ssa);
+         if (rank == nir_instr_prev(prev) &&
+             rank->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(rank)->intrinsic ==
+                nir_intrinsic_load_active_subgroup_invocation_agx)
+            return &convert->def;
+      }
+   }
+
    /* A consumer in divergent control flow may have a narrower active mask. */
    b->cursor = nir_before_instr(&ballot->instr);
    return nir_u2u32(b, nir_load_active_subgroup_invocation_agx(b, 16));
