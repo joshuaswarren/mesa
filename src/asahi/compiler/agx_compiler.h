@@ -1745,6 +1745,7 @@ void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
 bool agx_lower_g17g_retry_float_operands(agx_context *ctx);
+bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */
