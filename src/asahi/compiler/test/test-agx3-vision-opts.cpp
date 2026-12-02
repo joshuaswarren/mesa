@@ -2666,6 +2666,73 @@ TEST(AGX3VisionOpts, Wave8BallotRankUsesProducerMaskAndLowWord)
    }
 }
 
+TEST(AGX3VisionOpts, Wave8InclusiveCountReusedRankAfterIf)
+{
+   /* The inclusive count after the if reuses the rank in front of ballot A.
+    * The count of ballot B inside the if is rewritten first and leaves the
+    * builder cursor in the then-block, so the +1 has to be placed at the
+    * inclusive count or it does not dominate its use. The rank rewrite runs
+    * on compute shaders for every target.
+    */
+   for (unsigned target = 0; target < 3; ++target) {
+      SCOPED_TRACE(target);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_inclusive_rank_reuse");
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *ballot_a = nir_ballot(&b, 4, 32, nir_imm_true(&b));
+      nir_def *mask_a =
+         nir_vec4(&b, nir_channel(&b, ballot_a, 0), zero, zero, zero);
+      nir_store_global(&b, nir_ballot_bit_count_exclusive(&b, mask_a),
+                       nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0));
+      nir_def *ballot_b = nir_ballot(&b, 4, 32, nir_imm_true(&b));
+      nir_def *mask_b =
+         nir_vec4(&b, nir_channel(&b, ballot_b, 0), zero, zero, zero);
+      nir_store_global(&b, nir_ballot_bit_count_exclusive(&b, mask_b),
+                       nir_imm_int64(&b, 0x2000), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, nir_ballot_bit_count_inclusive(&b, mask_a),
+                          nir_imm_int64(&b, 0x3000), .align_mul = 4);
+
+      if (target == 0)
+         agx_nir_lower_subgroups(b.shader);
+      else if (target == 1)
+         agx_nir_lower_subgroups_g17p(b.shader);
+      else
+         agx_nir_lower_subgroups_m5(b.shader, true, true);
+
+      /* nir_validate_shader() is a no-op without asserts, so check the
+       * dominance of the stored value directly as well.
+       */
+      nir_metadata_require(b.impl, nir_metadata_dominance);
+      bool dominated = nir_block_dominates(nir_def_block(store->src[0].ssa),
+                                           store->instr.block);
+      EXPECT_TRUE(dominated);
+      if (!dominated) {
+         ralloc_free(b.shader);
+         continue;
+      }
+      nir_validate_shader(b.shader, "wave8 inclusive rank reuse");
+
+      /* One rank per ballot: the inclusive count reused ballot A's. */
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned ranks = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            ranks += instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_load_active_subgroup_invocation_agx;
+         }
+      }
+      EXPECT_EQ(ranks, 2u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(AGX3VisionOpts, Wave8Agx3bSubgroupBallotLtMaskAndFirstInv)
 {
    /* Compute shader: bit_count(ballot(true) & ~(0xffffffff << (lane & 31)))
