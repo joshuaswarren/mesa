@@ -1398,7 +1398,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) ||
+   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -4420,7 +4420,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) &&
+       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);

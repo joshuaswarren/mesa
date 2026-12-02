@@ -731,8 +731,7 @@ check_m5_color(void)
    VkImageCreateInfo i = image(VK_FORMAT_R8G8B8A8_UNORM, 2048, 2048, 5, usage);
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &i) ==
-            agx_chip_has_cap((enum agx_chip)chip,
-                             AGX_CAP_GEN10_2D_COMPRESSION));
+            agx_chip_g17_m5((enum agx_chip)chip));
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &i));
    i.mipLevels = 1;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &i));
@@ -746,8 +745,7 @@ check_m5_color(void)
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-            agx_chip_has_cap((enum agx_chip)chip,
-                             AGX_CAP_GEN10_2D_COMPRESSION));
+            agx_chip_g17_m5((enum agx_chip)chip));
    c.mipLevels = 1;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
@@ -818,8 +816,7 @@ check_m5_color(void)
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
          CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_has_cap((enum agx_chip)chip,
-                                AGX_CAP_GEN10_2D_COMPRESSION));
+               agx_chip_g17_m5((enum agx_chip)chip));
       c.mipLevels = 1;
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
       c.arrayLayers = 2;
@@ -879,8 +876,7 @@ check_m5_color(void)
    c.flags = VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-            agx_chip_has_cap((enum agx_chip)chip,
-                             AGX_CAP_GEN10_2D_COMPRESSION));
+            agx_chip_g17_m5((enum agx_chip)chip));
    c.format = VK_FORMAT_R8_UNORM;
    c.mipLevels = 1;
    c.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;

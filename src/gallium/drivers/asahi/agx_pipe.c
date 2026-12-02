@@ -613,7 +613,7 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
 {
    const bool msaa = templ->nr_samples > 1;
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 &&
           (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
@@ -648,7 +648,7 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
               (dev->params.features &
                DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
           templ->width0 >= 16 && templ->height0 >= 16 &&

@@ -530,8 +530,7 @@ static inline bool
 hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION) || plane != 0 ||
-       !info)
+   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
       return false;
 
    /* Read the chain as hk_g17p_compression_eligible() does. */

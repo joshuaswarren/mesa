@@ -101,14 +101,12 @@ target_is_agx3(const char *target)
 
 /* Whether a target decompresses spilled compressed colour attachments in place
  * (libagx_agx3_decompress, and libagx_reset_compression_metadata for the
- * attachments a pass discards): native HAL200, and the chips with private
- * Gen10 compression (AGX_CAP_GEN10_2D_COMPRESSION). */
+ * attachments a pass discards): native HAL200, and M5 (Gen10 compression). */
 static bool
 target_has_spill_decompress(const char *target)
 {
    const enum agx_chip chip = target_chip(target);
-   return agx_chip_native_hal200(chip) ||
-          agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION);
+   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
 }
 
 static const struct spirv_to_nir_options spirv_options = {

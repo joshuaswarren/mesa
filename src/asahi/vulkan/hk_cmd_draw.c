@@ -6651,8 +6651,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                 * spills; 2x/4x RGBA16F takes libagx_m5_decompress_rgba16f
                 * below. */
                if (agx_chip_native_hal200(dev->dev.chip) ||
-                   (agx_chip_has_cap(dev->dev.chip,
-                                     AGX_CAP_GEN10_2D_COMPRESSION) &&
+                   (agx_chip_g17_m5(dev->dev.chip) &&
                     layout->sample_count_sa == 1 &&
                     ail_get_blocksize_B(layout) == 16)) {
                   if (!hk_agx3_decompress_attachment(

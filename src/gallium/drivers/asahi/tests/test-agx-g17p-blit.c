@@ -3776,7 +3776,7 @@ main(void)
    if (!agx2 &&
        agx_resource(dst)->layout.compressed !=
           (agx_chip_gen9_color_compression(dev->chip) ||
-           agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION))) {
+           agx_chip_g17_m5(dev->chip))) {
       fprintf(stderr,
               "AGX3 render target compression does not follow the colour "
               "compression policy\n");

@@ -2758,7 +2758,7 @@ test_draw_indirect_scope(void)
    }
 }
 
-/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G, G16G, G17P, M5) keep
+/* U1/U2: single-die AGX3 chips (native AGX3B and single-die M5) keep
  * compute streams split so later barriers do not retroactively stall earlier
  * compute behind a render or delay a graphics consumer behind independent
  * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
@@ -2768,7 +2768,7 @@ test_cdm_overlap_splits(void)
    unsigned tested = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(end_stamp_chips); ++i) {
       const enum agx_chip chip = end_stamp_chips[i];
-      if (!agx_chip_has_cap(chip, AGX_CAP_CDM_OVERLAP_SPLIT))
+      if (!agx_chip_is_agx3_single_die(chip))
          continue;
       tested++;
 
@@ -2919,10 +2919,8 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15S, G15C, G17D) do not enable compute overlap
-    * splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15S, AGX_CHIP_G15C,
-                                     AGX_CHIP_G17D};
+   /* Multi-die G17D does not enable compute overlap splits. */
+   const enum agx_chip excluded[] = {AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);
@@ -2930,7 +2928,7 @@ test_cdm_overlap_splits(void)
       c1->stats.cmds = 1;
       hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
       hk_sync_check_cs(cmd);
-      T("unmeasured chip keeps C1 open (no extra CDM split)",
+      T("multi-die G17D keeps C1 open (no extra CDM split)",
         cmd->current_cs.cs == c1);
    }
 }

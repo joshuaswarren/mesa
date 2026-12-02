@@ -1767,7 +1767,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
-      (agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_WAR_WEAK_BARRIER) &&
+      (agx_chip_is_agx3_single_die(dev->dev.chip) &&
        !hk_dependency_needs_cache_flush(pDependencyInfo));
    if (cs && weak_only && !alias_scope &&
        src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
