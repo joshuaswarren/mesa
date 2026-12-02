@@ -1896,7 +1896,13 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * completion accounting above 9 launches per stream
        * (G18_RECOVERY_PB restart loop -> G18_APP_JOB_FAILED EIO), while
        * small grids survive any batch. Raise the default only after that
-       * stall is root-caused. */
+       * stall is root-caused. The M6 bisection in
+       * docs/asahi/g18g-batch-bisection.md disproves the
+       * launches-per-stream framing: batch 4 and batch 8 wedge at the
+       * identical submission ordinal=2557 (nodes=51 work=41026), while
+       * batch 1 survives only because it is too slow to reach that
+       * ordinal in the window. The defect is a fixed submission
+       * ordinal, not a stream-size ceiling. */
       /* Clamped to 1400 so the stream stays under the kernel's 64 KiB
        * g18_compute_stream_max even with an oversized user value
        * (w7Q PR-10 smaller finding). */
