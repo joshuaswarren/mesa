@@ -2965,12 +2965,13 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
 
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
    if (result != VK_SUCCESS && dci->pQueueCreateInfos[0].pNext) {
-      /* The driver refused the global priority from ZINK_QUEUE_PRIORITY:
-       * NOT_PERMITTED for an elevated class without CAP_SYS_NICE, or
-       * INITIALIZATION_FAILED for a class the queue family does not list.
-       * Use the default.
+      /* Device creation failed with the global priority from
+       * ZINK_QUEUE_PRIORITY: NOT_PERMITTED for an elevated class without
+       * CAP_SYS_NICE, INITIALIZATION_FAILED for a class the queue family
+       * does not list, or any other error. Retry with the default.
        */
-      mesa_logw("ZINK: queue priority refused, using the default");
+      mesa_logw("ZINK: vkCreateDevice failed with the requested queue priority (%s), "
+                "retrying with the default", vk_Result_to_str(result));
       VkDeviceQueueCreateInfo *qci = (VkDeviceQueueCreateInfo *)dci->pQueueCreateInfos;
       for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
          qci[i].pNext = NULL;
