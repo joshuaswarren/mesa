@@ -652,7 +652,7 @@ hk_GetFenceStatus(VkDevice device, VkFence fence)
       return result;
 
    VK_FROM_HANDLE(hk_device, dev, device);
-   VkResult status = vk_device_check_status(&dev->vk);
+   VkResult status = vk_device_check_status_after_wait(&dev->vk);
    return status == VK_SUCCESS ? result : status;
 }
 

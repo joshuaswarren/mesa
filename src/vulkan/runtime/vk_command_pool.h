@@ -26,6 +26,7 @@
 
 #include "vk_object.h"
 #include "util/list.h"
+#include "util/simple_mtx.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,9 @@ extern "C" {
 /** Base object for implementin VkCommandPool */
 struct vk_command_pool {
    struct vk_object_base base;
+
+   /* Serializes command-buffer admissions across queues. */
+   simple_mtx_t submit_lock;
 
    /** VkCommandPoolCreateInfo::flags */
    VkCommandPoolCreateFlags flags;

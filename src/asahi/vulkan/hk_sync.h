@@ -880,6 +880,11 @@ bool hk_sync_submit_needs_completed(const struct hk_queue *queue,
                                     struct hk_cmd_buffer *const *cmdbufs,
                                     unsigned count);
 bool hk_sync_submit_has_unretired_priors(const struct hk_queue *queue);
+bool hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
+                                      struct hk_cmd_buffer *const *cmdbufs,
+                                      unsigned count,
+                                      const uint64_t wait_floor[HK_SYNC_NUM_SQ],
+                                      bool host_flush);
 
 /* The driver's own resolve pass after a render: waits on the render. */
 void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd);

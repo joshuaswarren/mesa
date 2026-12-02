@@ -1289,3 +1289,228 @@ TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
    nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
    ralloc_free(b.shader);
 }
+
+static std::vector<uint16_t>
+eval_shared_u16_offsets(const nir_shader *orig, uint32_t x_val, uint32_t y_val)
+{
+   nir_shader *s = nir_shader_clone(NULL, orig);
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            b.cursor = nir_before_instr(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_invocation_index)
+               nir_def_replace(&intr->def, nir_imm_int(&b, x_val));
+            else if (intr->intrinsic == nir_intrinsic_load_subgroup_invocation)
+               nir_def_replace(&intr->def, nir_imm_int(&b, y_val));
+         }
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(s);
+      progress |= nir_opt_copy_prop(s);
+      progress |= nir_opt_dce(s);
+   } while (progress);
+
+   std::vector<uint16_t> out;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_shared &&
+                intr->intrinsic != nir_intrinsic_store_shared)
+               continue;
+            nir_src *off = nir_get_io_offset_src(intr);
+            EXPECT_TRUE(nir_src_is_const(*off));
+            out.push_back((uint16_t)(nir_src_as_uint(*off) & 0xffffu));
+         }
+      }
+   }
+
+   ralloc_free(s);
+   return out;
+}
+
+TEST(SharedByteOffsets, SharedIndexReassocDisjointOrAndNestedImadshl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "reassoc-or-imadshl");
+   nir_def *row = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 1);
+   nir_def *col = nir_load_subgroup_invocation(&b);
+
+   /* Disjoint ior(row, 1) inside * 40 -> (row * 40 + col) + 40 */
+   nir_def *idx0 = nir_iadd(&b, nir_imul_imm(&b, row, 40), col);
+   nir_def *idx1 =
+      nir_iadd(&b, nir_imul_imm(&b, nir_ior_imm(&b, row, 1), 40), col);
+   nir_def *v0 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx0), .base = 0);
+   nir_def *v1 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx1), .base = 0);
+
+   /* Nested imadshl_agx(0, 1, imadshl_agx(row + 16, 20, col, 0), 1)
+    * = (((row + 16) * 20) + col) << 1
+    * = (row * 40 + (col << 1)) + 640 = imadshl_agx(row, 40, col, 1) + 640 */
+   nir_def *st0_in = nir_imadshl_agx(&b, row, nir_imm_int(&b, 20), col,
+                                     nir_imm_int(&b, 0));
+   nir_def *st0 = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                  st0_in, nir_imm_int(&b, 1));
+   nir_def *st1_in = nir_imadshl_agx(&b, nir_iadd_imm(&b, row, 16),
+                                     nir_imm_int(&b, 20), col,
+                                     nir_imm_int(&b, 0));
+   nir_def *st1 = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                  st1_in, nir_imm_int(&b, 1));
+   nir_store_shared(&b, v0, nir_u2u16(&b, st0), .base = 0);
+   nir_store_shared(&b, v1, nir_u2u16(&b, st1), .base = 0);
+
+   nir_shader *before = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_shared_index_reassoc(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "reassoc-or-imadshl");
+
+   const uint32_t xs[] = {0, 1, 2, 7, 19, 127, 4095};
+   const uint32_t ys[] = {0, 1, 3, 15, 31};
+   for (uint32_t x : xs) {
+      for (uint32_t y : ys)
+         EXPECT_EQ(eval_shared_u16_offsets(before, x, y),
+                   eval_shared_u16_offsets(b.shader, x, y));
+   }
+
+   unsigned iors = 0, imuls = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_ior)
+            iors++;
+         else if (op == nir_op_imul)
+            imuls++;
+      }
+   }
+   /* Disjoint ior(row, 1) was distributed out and row * 40 CSEd to 1 imul. */
+   EXPECT_EQ(iors, 0u);
+   EXPECT_EQ(imuls, 1u);
+   ralloc_free(before);
+   ralloc_free(b.shader);
+}
+
+/* Verify exact imadshl_agx(a, b, c, k) = (a * b) + (c << k) value equivalence
+ * with nonzero shifts for direct, nested ishl, nested zero-prod imadshl_agx,
+ * odd-product ior negative case, and shift-domain (> 4) guard. */
+TEST(SharedByteOffsets, SharedIndexReassocImadshlNonzeroShiftValueEquiv)
+{
+   /* 1. Direct + nested nonzero-shift rewrites must preserve exact values. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-nz");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+
+      /* Direct: imadshl_agx(x + 1, 2, y, 1) = (x*2 + (y<<1)) + 2 (NOT + 4). */
+      nir_def *d_direct = nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1),
+                                          nir_imm_int(&b, 2), y,
+                                          nir_imm_int(&b, 1));
+      /* Nested ishl: ishl(imadshl_agx(x + 1, 2, y, 1), 2)
+       *   = imadshl_agx(x, 8, y, 3) + 8. */
+      nir_def *d_ishl = nir_ishl_imm(
+         &b, nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1), nir_imm_int(&b, 2), y,
+                             nir_imm_int(&b, 1)),
+         2);
+      /* Nested zero-prod imadshl: imadshl_agx(0, 1, imadshl_agx(x + 1, 3, y, 1), 1)
+       *   = imadshl_agx(x, 6, y, 2) + 6. */
+      nir_def *d_nest = nir_imadshl_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+         nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1), nir_imm_int(&b, 3), y,
+                         nir_imm_int(&b, 1)),
+         nir_imm_int(&b, 1));
+
+      nir_def *v0 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_direct));
+      nir_def *v1 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_ishl));
+      nir_def *v2 = nir_load_shared(&b, 1, 16, nir_u2u16(&b, d_nest));
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, v0, v1), v2),
+                       nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_TRUE(agx_nir_opt_shared_index_reassoc(b.shader));
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "reassoc-imadshl-nz");
+
+      /* Confirm all emitted imadshl_agx shifts obey hardware domain <= 4. */
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_imadshl_agx) {
+               nir_scalar sh = nir_scalar_resolved(alu->src[3].src.ssa, 0);
+               ASSERT_TRUE(nir_scalar_is_const(sh));
+               EXPECT_LE(nir_scalar_as_uint(sh), 4u);
+            }
+         }
+      }
+
+      const uint32_t xs[] = {0, 1, 2, 3, 7, 15, 255, 1024, 65535};
+      const uint32_t ys[] = {0, 1, 2, 5, 13, 31};
+      for (uint32_t xv : xs) {
+         for (uint32_t yv : ys)
+            EXPECT_EQ(eval_shared_u16_offsets(before, xv, yv),
+                      eval_shared_u16_offsets(b.shader, xv, yv));
+      }
+
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Odd-product imadshl_agx(x, 1, y, 1) can be odd when x is odd, so
+    *    ior(..., 1) must NOT be peeled into +1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-odd-or");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+      nir_def *mad = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), y,
+                                     nir_imm_int(&b, 1));
+      nir_def *idx = nir_ior_imm(&b, mad, 1);
+      nir_def *v = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx));
+      nir_store_global(&b, v, nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_FALSE(agx_nir_opt_shared_index_reassoc(b.shader));
+      for (uint32_t xv : {0u, 1u, 2u, 3u, 17u}) {
+         for (uint32_t yv : {0u, 1u, 4u, 9u})
+            EXPECT_EQ(eval_shared_u16_offsets(before, xv, yv),
+                      eval_shared_u16_offsets(b.shader, xv, yv));
+      }
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Nested shift sum > 4 must not emit out-of-domain imadshl_agx shift. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "reassoc-imadshl-sh5");
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_load_subgroup_invocation(&b);
+      nir_def *inner = nir_imadshl_agx(&b, nir_iadd_imm(&b, x, 1),
+                                       nir_imm_int(&b, 2), y,
+                                       nir_imm_int(&b, 3));
+      nir_def *idx = nir_ishl_imm(&b, inner, 2);
+      nir_def *v = nir_load_shared(&b, 1, 16, nir_u2u16(&b, idx));
+      nir_store_global(&b, v, nir_imm_int64(&b, 0), .align_mul = 2);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      EXPECT_FALSE(agx_nir_opt_shared_index_reassoc(b.shader));
+      EXPECT_EQ(eval_shared_u16_offsets(before, 5, 3),
+                eval_shared_u16_offsets(b.shader, 5, 3));
+      ralloc_free(before);
+      ralloc_free(b.shader);
+   }
+}
