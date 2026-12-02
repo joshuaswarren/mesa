@@ -123,7 +123,7 @@ main(void)
    struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
    CHECK(screen);
    const struct agx_device *dev = agx_device(screen);
-   CHECK(agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION));
+   CHECK(agx_chip_g17_m5(dev->chip));
    const bool msaa_zls =
       dev->params.features & DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
    CHECK(msaa_zls == msaa_zls_expected);

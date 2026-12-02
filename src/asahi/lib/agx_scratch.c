@@ -69,12 +69,9 @@ agx_scratch_get_bucket(uint32_t dwords)
       1 + util_logbase2_ceil(DIV_ROUND_UP(dwords, AGX_SPILL_UNIT_DWORDS)));
 }
 
-static void
+static bool
 agx_scratch_realloc(struct agx_scratch *scratch)
 {
-   if (scratch->buf)
-      agx_bo_unreference(scratch->dev, scratch->buf);
-
    struct spill_size size = agx_scratch_get_spill_size(scratch->size_dwords);
 
    if (scratch->dev->debug & AGX_DBG_SCRATCH)
@@ -111,25 +108,32 @@ agx_scratch_realloc(struct agx_scratch *scratch)
 #ifdef SCRATCH_DEBUG
    flags = AGX_BO_WRITEBACK;
 #endif
-   scratch->buf = agx_bo_create(scratch->dev, total_alloc, block_size_bytes,
-                                flags, "Scratch");
-   void *map = agx_bo_map(scratch->buf);
+   struct agx_bo *buf = agx_bo_create(scratch->dev, total_alloc,
+                                      block_size_bytes, flags, "Scratch");
+   if (!buf)
+      return false;
+
+   void *map = agx_bo_map(buf);
+   if (!map) {
+      agx_bo_unreference(scratch->dev, buf);
+      return false;
+   }
+
    memset(map, 0, blocks_off);
 
    struct agx_helper_header *hdr = map;
-   scratch->header = hdr;
 
-   uint64_t blocklist_gpu = scratch->buf->va->addr + blocklist_off;
+   uint64_t blocklist_gpu = buf->va->addr + blocklist_off;
    struct agx_helper_block *blocklist_cpu =
       (struct agx_helper_block *)((uint8_t *)map + blocklist_off);
 
 #ifdef SCRATCH_DEBUG
    scratch->blocklist = blocklist_cpu;
-   scratch->data = scratch->buf->map + blocks_off;
+   scratch->data = (uint8_t *)map + blocks_off;
    scratch->core_size = block_size_bytes * block_count * scratch->subgroups;
 #endif
 
-   uint64_t blocks_gpu = scratch->buf->va->addr + blocks_off;
+   uint64_t blocks_gpu = buf->va->addr + blocks_off;
 
    hdr->subgroups = scratch->subgroups;
 
@@ -174,6 +178,9 @@ agx_scratch_realloc(struct agx_scratch *scratch)
       blocklist_gpu += sizeof(struct agx_helper_block) * scratch->subgroups;
       blocklist_cpu += scratch->subgroups;
    }
+   agx_bo_unreference(scratch->dev, scratch->buf);
+   scratch->buf = buf;
+   scratch->header = hdr;
    scratch->max_core_id = core_id;
    assert(num_cores == scratch->num_cores);
    (void)num_cores;
@@ -181,16 +188,21 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    if (scratch->dev->debug & AGX_DBG_SCRATCH)
       fprintf(stderr, "New Scratch @ 0x%" PRIx64 " (size: 0x%zx)\n",
               scratch->buf->va->addr, scratch->buf->size);
+   return true;
 }
 
-void
+/* False when the larger buffer could not be allocated: the old one stays, too
+ * small for the caller's shader. */
+bool
 agx_scratch_alloc(struct agx_scratch *scratch, unsigned dwords,
                   size_t subgroups)
 {
    bool realloc = false;
+   const uint32_t old_dwords = scratch->size_dwords;
+   const uint32_t old_subgroups = scratch->subgroups;
 
    if (!dwords)
-      return;
+      return true;
 
    assert(dwords <= AGX_MAX_SCRATCH_DWORDS && "Scratch size too large");
 
@@ -209,9 +221,13 @@ agx_scratch_alloc(struct agx_scratch *scratch, unsigned dwords,
       realloc = true;
    }
 
-   if (realloc) {
-      agx_scratch_realloc(scratch);
+   if (realloc && !agx_scratch_realloc(scratch)) {
+      scratch->size_dwords = old_dwords;
+      scratch->subgroups = old_subgroups;
+      return false;
    }
+
+   return true;
 }
 
 void

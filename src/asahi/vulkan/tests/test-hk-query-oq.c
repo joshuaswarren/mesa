@@ -1115,11 +1115,11 @@ test_oq_post_gfx_stamp_kind(void)
    T("cross-CB resolve succeeds",
      hk_sync_resolve_submit(&q, cbs, ARRAY_SIZE(cbs), false, false, 0, NULL));
    T("cross-CB render waits on ra, not post_a",
-     rb->sync.barrier[HK_SYNC_VDM] == ra->sync.index &&
-        rb->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-        rb->sync.prior[HK_SYNC_CDM] == 0);
+     rb->sync.resolved.barrier[HK_SYNC_VDM] == ra->sync.resolved.index &&
+        rb->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        rb->sync.resolved.prior[HK_SYNC_CDM] == 0);
    T("cross-CB query command waits on post_a",
-     copy_c->sync.barrier[HK_SYNC_CDM] == post_a->sync.index);
+     copy_c->sync.resolved.barrier[HK_SYNC_CDM] == post_a->sync.resolved.index);
 }
 
 static void
@@ -1628,8 +1628,8 @@ test_event_carrier_keeps_prior_submission(void)
            hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, NULL));
          T(render ? "render event carrier names the earlier dispatch"
                   : "compute event carrier names the earlier dispatch",
-           carrier->sync.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
-              carrier->sync.prior[HK_SYNC_CDM] == 10);
+           carrier->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+              carrier->sync.resolved.prior[HK_SYNC_CDM] == 10);
       }
    }
 }

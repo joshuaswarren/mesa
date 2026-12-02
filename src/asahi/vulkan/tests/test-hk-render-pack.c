@@ -1000,10 +1000,10 @@ pack(struct hk_cmd_buffer **cmds, unsigned count, struct hk_cs **out)
 static uint64_t
 wait_of(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
 {
-   const uint16_t b = cs->sync.barrier[sq];
+   const uint16_t b = cs->sync.resolved.barrier[sq];
    if (b != DRM_ASAHI_BARRIER_NONE)
       return base + b;
-   return exact ? cs->sync.prior[sq] : 0;
+   return exact ? cs->sync.resolved.prior[sq] : 0;
 }
 
 static void
@@ -1045,9 +1045,9 @@ test_fold(bool exact)
    T(N("resolves"), hk_sync_resolve_submit(new_queue(exact), submit, 3, false,
                                            false, 0, NULL));
    T(N("the packet waits for the compute stream before it"),
-     wait_of(cs, HK_SYNC_CDM, 0, exact) == first_cs(c)->sync.index);
+     wait_of(cs, HK_SYNC_CDM, 0, exact) == first_cs(c)->sync.resolved.index);
    T(N("later work waits for the packet"),
-     wait_of(ds, HK_SYNC_VDM, 0, exact) == cs->sync.index);
+     wait_of(ds, HK_SYNC_VDM, 0, exact) == cs->sync.resolved.index);
 
    /* A barrier after A in A's command buffer (its tail) holds the members
     * after A and later command buffers. */
