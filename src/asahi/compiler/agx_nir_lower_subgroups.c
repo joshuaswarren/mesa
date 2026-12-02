@@ -37,10 +37,13 @@ struct agx_subgroup_lower_options {
 static bool
 is_native_relative_shuffle(const nir_intrinsic_instr *intr)
 {
-   return (intr->intrinsic == nir_intrinsic_shuffle_xor ||
-           intr->intrinsic == nir_intrinsic_shuffle_up ||
+   if (intr->def.num_components != 1)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_shuffle_xor)
+      return intr->def.bit_size == 32 || intr->def.bit_size == 16;
+   return (intr->intrinsic == nir_intrinsic_shuffle_up ||
            intr->intrinsic == nir_intrinsic_shuffle_down) &&
-          intr->def.num_components == 1 && intr->def.bit_size == 32;
+          intr->def.bit_size == 32;
 }
 
 static bool
@@ -159,8 +162,33 @@ lower_custom_subgroup_intrinsic(
    case nir_intrinsic_shuffle: {
       if (!b)
          return true;
-      nir_def *data = intr->src[0].ssa;
+      nir_def *val = intr->src[0].ssa;
       nir_def *target = intr->src[1].ssa;
+
+      if (agx_options->native_shuffle_xor && val->num_components == 1 &&
+          (val->bit_size == 32 || val->bit_size == 16)) {
+         nir_scalar s = nir_scalar_resolved(target, 0);
+         if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_scalar k = nir_scalar_chase_alu_src(s, c);
+               nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
+               if (nir_scalar_is_const(k)) {
+                  const uint64_t mask = nir_scalar_as_uint(k);
+                  if (mask >= 1 && mask <= 31 &&
+                      nir_def_instr(lane.def)->type ==
+                         nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(nir_def_instr(lane.def))
+                            ->intrinsic ==
+                         nir_intrinsic_load_subgroup_invocation) {
+                     nir_def_rewrite_uses(
+                        &intr->def,
+                        nir_shuffle_xor(b, val, nir_imm_int(b, (uint32_t)mask)));
+                     return true;
+                  }
+               }
+            }
+         }
+      }
 
       /* The hardware shuffle instruction chooses a single index within the
        * target quad to shuffle each source quad with. Consequently, the low
@@ -172,7 +200,7 @@ lower_custom_subgroup_intrinsic(
 
       for (unsigned i = 0; i < 4; ++i) {
          nir_def *target_i = nir_iadd_imm(b, quad_start, i);
-         nir_def *shuf = nir_read_invocation(b, data, target_i);
+         nir_def *shuf = nir_read_invocation(b, val, target_i);
 
          if (result)
             result = nir_bcsel(b, nir_ieq(b, target, target_i), shuf, result);

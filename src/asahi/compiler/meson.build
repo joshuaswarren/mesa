@@ -6,6 +6,7 @@ libasahi_agx_files = files(
   'agx_compile.c',
   'agx_nir_lower_cmat.c',
   'agx_nir_lower_cmat_sw.c',
+  'agx_nir_lower_float8.c',
   'agx_nir_match_gemm.c',
   'agx_dce.c',
   'agx_liveness.c',
@@ -21,6 +22,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
+  'agx_nir_opt_subgroup_reduce.c',
   'agx_nir_opt_shared_index_sort.c',
   'agx_nir_opt_shared_vec2.c',
   'agx_nir_unroll_and_jam.c',
@@ -28,6 +30,7 @@ libasahi_agx_files = files(
   'agx_nir_narrow_barriers.c',
   'agx_nir_opt_uniform_stride.c',
   'agx_nir_merge_global_words.c',
+  'agx_nir_opt_shifted_index.c',
   'agx_nir_fold_m5_offsets.c',
   'agx_nir_opt_popcount_idiom.c',
   'agx_nir_opt_top2_min.c',
@@ -799,6 +802,7 @@ if with_tests
          'test/test-aligned-bounds.cpp',
          'test/test-agx2-image-acquire.cpp',
          'test/test-agx2-cmat.cpp',
+         'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
          'test/test-byte-swap.cpp',
@@ -873,6 +877,7 @@ if with_tests
          'test/test-denorm-preserve-fma.cpp',
          'test/test-fminmax-signed-zero.cpp',
          'test/test-shared-byte-offsets.cpp',
+         'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
          'test/test-agx3-vision-opts.cpp',
          'test/test-device-load-batches.cpp',
@@ -887,6 +892,7 @@ if with_tests
          'test/test-m5-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
+         'test/test-fold-pixel-coord.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
@@ -1163,6 +1169,28 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),
+    suite : ['asahi'],
+  )
+
+  agx3_pso_compile_wave2_test = executable(
+    'agx3_pso_compile_wave2_test',
+    files('test/test-agx3-pso-compile-wave2.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  test(
+    'agx3_pso_compile_wave2',
+    agx3_pso_compile_wave2_test,
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_licm_sparse_liveness',
+    agx3_pso_compile_wave2_test,
+    args : ['--licm-sparse-liveness'],
     suite : ['asahi'],
   )
 

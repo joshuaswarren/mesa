@@ -23,7 +23,9 @@
  * predicts every result bit.
  *
  * Run it with and without the driver compressing the images (M5:
- * ASAHI_M5_STORAGE_COMPRESSION; AGX_MESA_DEBUG=perf shows which are).
+ * ASAHI_M5_STORAGE_COMPRESSION; AGX_MESA_DEBUG=perf shows which are). The
+ * default leaves the R16 class (r16, r16_snorm, r16ui, r16i) plain; run
+ * those with ASAHI_M5_STORAGE_COMPRESSION=32767 to test them compressed.
  *
  * The M4 Pro cannot compress storage images this way (2026-11-05): with the
  * M5 selection admitted on G17P, every compressed format failed all three

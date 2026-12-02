@@ -197,6 +197,48 @@ check_refused(struct hk_device *dev, const struct hk_shader *in,
    blob_finish(&blob);
 }
 
+/* Deserialize an executable vertex variant through the same upload path as
+ * pipeline creation. A software vertex variant executes on the CDM. */
+static void
+check_vertex_scratch(struct hk_device *dev, struct hk_shader *in,
+                     struct hk_shader *out)
+{
+   const uint64_t scheduled = DRM_ASAHI_FEATURE_SCHEDULED_QUEUES;
+   const uint64_t scratch = DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
+   const struct {
+      uint64_t features;
+      mesa_shader_stage hw_stage;
+      unsigned main_bytes, preamble_bytes;
+      bool compute;
+   } cases[] = {
+      {0, MESA_SHADER_VERTEX, 16, 0, false},
+      {scheduled, MESA_SHADER_VERTEX, 0, 0, false},
+      {scheduled, MESA_SHADER_COMPUTE, 16, 0, false},
+      {scheduled, MESA_SHADER_VERTEX, 16, 0, true},
+      {scheduled, MESA_SHADER_VERTEX, 0, 16, true},
+      {scheduled | scratch, MESA_SHADER_VERTEX, 16, 0, false},
+   };
+
+   in->info.stage = MESA_SHADER_VERTEX;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      dev->dev.params.features = cases[i].features;
+      in->b.info.stage = cases[i].hw_stage;
+      in->b.info.scratch_size = cases[i].main_bytes;
+      in->b.info.preamble_scratch_size = cases[i].preamble_bytes;
+      struct blob blob;
+      serialize(dev, in, &blob);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      memset(out, 0, sizeof(*out));
+      assert(hk_deserialize_shader(dev, &reader, out, false, false) == VK_SUCCESS);
+      assert(out->compiled);
+      assert(hk_vertex_scratch_needs_compute(&dev->dev, out) == cases[i].compute);
+      _mesa_hash_table_destroy(out->linked.ht, NULL);
+      simple_mtx_destroy(&out->linked.lock);
+      blob_finish(&blob);
+   }
+}
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -315,6 +357,9 @@ check_chip(enum agx_chip chip)
    in->info.stage = MESA_SHADER_FRAGMENT;
    assert(round_trip(dev, in, out) == fragment_size);
    check_bound_equal(&none, &out->pack_loop_bound);
+
+   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2)
+      check_vertex_scratch(dev, in, out);
 
    free(out);
    free(in);

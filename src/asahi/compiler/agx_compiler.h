@@ -826,12 +826,15 @@ typedef struct {
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
    bool ra_mem_exhausted;
-   /* Disable the optional sampled-compute occupancy cap on a retry after a
-    * capped allocation failed (including on RA_MEM exhaustion). */
-   bool disable_sampled_cap;
-   /* Set by agx_ra_impl() when agx_sampled_compute_register_cap() actually
-    * lowered max_possible_regs on this attempt. */
+   /* Which optional sampled-compute occupancy cap this attempt may apply:
+    * AGX_SAMPLED_CAP_TIGHT first, AGX_SAMPLED_CAP_LOOSE on a retry after the
+    * tight cap failed or spilled too much, AGX_SAMPLED_CAP_OFF (the whole
+    * file) after the loose one did (including on RA_MEM exhaustion). */
+   unsigned sampled_cap_level;
+   /* Set by agx_ra_impl() when a sampled-compute cap actually lowered
+    * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
+   unsigned sampled_cap_applied_level;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;

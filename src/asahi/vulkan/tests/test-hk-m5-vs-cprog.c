@@ -242,6 +242,36 @@ build_stage_nir(mesa_shader_stage stage)
    return b.shader;
 }
 
+static nir_shader *
+build_scratch_stage_nir(mesa_shader_stage stage)
+{
+   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+                                                   "scheduled_vertex_scratch");
+   b.shader->info.internal = false;
+   nir_def *id;
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+      b.shader->info.tess.tcs_vertices_out = 3;
+      b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+      id = nir_channel(&b, nir_load_tess_coord(&b), 0);
+   } else {
+      id = nir_load_vertex_id(&b);
+   }
+   /* The invocation selects between two initialized locations. */
+   b.shader->scratch_size = 32;
+   nir_store_scratch(&b, id, nir_imm_int(&b, 0), .align_mul = 16);
+   nir_store_scratch(&b, nir_iadd_imm(&b, id, 1), nir_imm_int(&b, 16),
+                     .align_mul = 16);
+   nir_def *value = nir_load_scratch(&b, 1, 32, nir_iand_imm(&b, id, 16),
+                                     .align_mul = 16);
+   nir_store_output(&b, nir_replicate(&b, value, 4), nir_imm_int(&b, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf);
+   b.shader->info.io_lowered = true;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 static void
 compile_production_case(enum agx_chip chip, uint64_t features,
                         mesa_shader_stage sw_stage, bool expect_cprog)
@@ -276,7 +306,8 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
 
-   nir_shader *nir = build_stage_nir(sw_stage);
+   const bool agx2 = agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
+   nir_shader *nir = agx2 ? build_scratch_stage_nir(sw_stage) : build_stage_nir(sw_stage);
    struct vk_shader_compile_info info = {
       .stage = sw_stage,
       .nir = nir,
@@ -296,6 +327,20 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    struct hk_shader *shader = &api_shader->variants[variant];
    CHECK(shader->compiled);
    CHECK(shader->b.info.stage == MESA_SHADER_VERTEX);
+
+   if (agx2) {
+      const bool fallback = (features & DRM_ASAHI_FEATURE_SCHEDULED_QUEUES) &&
+                            !(features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH);
+      const struct hk_shader *compute = &api_shader->variants[HK_VS_VARIANT_SW];
+      CHECK(shader->b.info.scratch_size > 0);
+      CHECK(hk_vertex_scratch_needs_compute(&dev->dev, shader) == fallback);
+      CHECK(compute->compiled == fallback);
+      if (fallback) {
+         CHECK(compute->b.info.stage == MESA_SHADER_COMPUTE);
+         CHECK(compute->b.info.scratch_size > 0);
+      }
+      goto destroy_shader;
+   }
 
    if (expect_cprog) {
       CHECK(shader->b.info.has_preamble);
@@ -416,6 +461,7 @@ compile_production_case(enum agx_chip chip, uint64_t features,
 
    free(cmd);
 
+destroy_shader:
    /* Zero fake BO pointers before hk_api_shader_destroy so it does not try to
     * unreference static test storage. */
    const unsigned nvariants = hk_num_variants(sw_stage);
@@ -443,6 +489,13 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_policy();
+
+   const uint64_t scheduled = DRM_ASAHI_FEATURE_SCHEDULED_QUEUES;
+   const uint64_t scratch = DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
+   compile_production_case(AGX_CHIP_G13G, scheduled, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G14G, scheduled, MESA_SHADER_TESS_EVAL, false);
+   compile_production_case(AGX_CHIP_G13G, scheduled | scratch, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G13G, 0, MESA_SHADER_VERTEX, false);
 
    const uint64_t ep = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    const uint64_t v1 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES;

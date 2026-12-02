@@ -38,20 +38,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-asahi-${{ github.sha }}
-          restore-keys: ccache-asahi-
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
-      - name: Configure
-        run: |
-          CC="ccache clang" CXX="ccache clang++" meson setup build \
-            -Dgallium-drivers=asahi -Dvulkan-drivers=asahi \
-            -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
-
-      - name: Build
-        run: meson compile -C build
-
-      - name: Test
-        run: meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+      - name: Build and test
+        run: bash .github/ci/mesa-arm64.sh
 
       - name: Upload test logs
         if: failure()

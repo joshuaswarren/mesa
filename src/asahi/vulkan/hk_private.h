@@ -133,45 +133,33 @@ hk_g17p_rt_enabled(const struct agx_device *dev)
 /* Fallback for kernels that advertise the bounded AS execution allowance and
  * exact-prior submission contract without RENDER_RAY_QUERY: ordinary compute
  * AS construction, copies and refits can still use the GEN1 node layout
- * without creating a traversal context. Decide from the architecture and
+ * without creating a traversal context. Decide from the native AGX3B ISA and
  * kernel capability bits rather than chip IDs. Do not infer traversal support
  * from this predicate.
  */
 static inline bool
-hk_g16s_as_enabled(const struct agx_device *dev)
+hk_gen1_as_only_enabled(const struct agx_device *dev)
 {
    const uint64_t required = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                              DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
-   return dev->chip == AGX_CHIP_G17P &&
-          (dev->params.features & required) == required;
-}
-
-/* An AS-only G16G device, like the M4 Pro above: the kernel bounds AS builds
- * but does not admit traversal. */
-static inline bool
-hk_g16g_as_enabled(const struct agx_device *dev)
-{
-   const uint64_t required = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
-                             DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
-   return dev->chip == AGX_CHIP_G16G &&
+   return agx_chip_gen1_rt(dev->chip) &&
           (dev->params.features & required) == required;
 }
 
 /* Whether the device uses the GEN1 hardware ray-tracing runtime properties and
- * pipeline lowering: always on G17P, and on G16G whenever the kernel admits
- * GEN1 ray tracing or bounded AS builds. */
+ * pipeline lowering: always on G17P, and on any other native AGX3B chip
+ * whenever the kernel admits GEN1 ray tracing or bounded AS builds. */
 static inline bool
 hk_gen1_rt_chip(const struct agx_device *dev)
 {
    return dev->chip == AGX_CHIP_G17P ||
-          hk_g17p_rt_enabled(dev) || hk_g16g_as_enabled(dev);
+          hk_g17p_rt_enabled(dev) || hk_gen1_as_only_enabled(dev);
 }
 
 static inline bool
 hk_gen1_as_enabled(const struct agx_device *dev)
 {
-   return hk_g17p_rt_enabled(dev) || hk_g16s_as_enabled(dev) ||
-          hk_g16g_as_enabled(dev);
+   return hk_g17p_rt_enabled(dev) || hk_gen1_as_only_enabled(dev);
 }
 
 /* Whether a logical device enables any ray-tracing feature. Only such a

@@ -31,6 +31,8 @@ enum hk_desc_usage {
    HK_DESC_USAGE_INPUT,
    HK_DESC_USAGE_BG_EOT,
    HK_DESC_USAGE_LAYERED_BG_EOT,
+   HK_DESC_USAGE_BG_EOT_RAW32,
+   HK_DESC_USAGE_LAYERED_BG_EOT_RAW32,
    HK_DESC_USAGE_EMRT,
 };
 
@@ -59,13 +61,17 @@ translate_image_view_type(VkImageViewType view_type, bool msaa, bool layered,
                           enum hk_desc_usage usage, bool cubes_to_2d)
 {
    if (usage == HK_DESC_USAGE_EMRT || usage == HK_DESC_USAGE_INPUT ||
-       (usage == HK_DESC_USAGE_LAYERED_BG_EOT && layered)) {
+       ((usage == HK_DESC_USAGE_LAYERED_BG_EOT ||
+         usage == HK_DESC_USAGE_LAYERED_BG_EOT_RAW32) && layered)) {
       return msaa ? AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED
                   : AGX_TEXTURE_DIMENSION_2D_ARRAY;
    }
 
    /* For background/EOT, we ignore the application-provided view type */
-   if (usage == HK_DESC_USAGE_BG_EOT || usage == HK_DESC_USAGE_LAYERED_BG_EOT) {
+   if (usage == HK_DESC_USAGE_BG_EOT ||
+       usage == HK_DESC_USAGE_LAYERED_BG_EOT ||
+       usage == HK_DESC_USAGE_BG_EOT_RAW32 ||
+       usage == HK_DESC_USAGE_LAYERED_BG_EOT_RAW32) {
       return msaa ? AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED
                   : AGX_TEXTURE_DIMENSION_2D;
    }
@@ -233,6 +239,21 @@ hk_storage_view_is_sliced(const struct hk_image_view *view,
 }
 
 static bool
+hk_image_view_can_raw32_bg(const struct hk_device *dev,
+                           struct hk_image_view *view, unsigned view_plane)
+{
+   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   const uint8_t image_plane = view->planes[view_plane].image_plane;
+   const struct ail_layout *layout = &image->planes[image_plane].layout;
+   const struct hk_3d denom = view_denominator(view);
+
+   return agx_chip_native_or_m5(dev->dev.chip) && !layout->compressed &&
+          view->vk.image->samples == 1 &&
+          format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
+          denom.x == 1 && denom.y == 1;
+}
+
+static bool
 pack_texture(struct hk_device *dev, struct hk_image_view *view,
              unsigned view_plane, enum hk_desc_usage usage,
              struct hk_native_texture_descriptor *out)
@@ -278,21 +299,19 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    }
    struct hk_3d denom = view_denominator(view);
 
-   /* On M5, uncompressed R11G11B10_FLOAT colour attachments have the same
-    * 32-bit element layout as R32_UINT and live as one raw 32-bit word in the
-    * tilebuffer. Reloading them through a raw R32_UINT descriptor avoids both
-    * float3 unpack in the texture unit and PACK_RGB10A2 repack in the shader,
-    * while preserving exact bit patterns. */
+   /* On native AGX3 and M5, uncompressed R11G11B10_FLOAT colour attachments
+    * have the same 32-bit element layout as R32_UINT and live as one raw
+    * 32-bit word in the tilebuffer. Reloading them through a raw R32_UINT
+    * descriptor avoids both float3 unpack in the texture unit and PACK_RGB10A2
+    * repack in the shader, while preserving exact bit patterns. Keep the typed
+    * background descriptors intact for paths such as preserve_resolve_outside
+    * that read float3 colours from the same view. */
    const bool raw32_bg =
-      (usage == HK_DESC_USAGE_BG_EOT ||
-       usage == HK_DESC_USAGE_LAYERED_BG_EOT) &&
-      agx_chip_g17_m5(dev->dev.chip) && !layout->compressed &&
-      view->vk.image->samples == 1 &&
-      p_format == PIPE_FORMAT_R11G11B10_FLOAT &&
-      denom.x == 1 && denom.y == 1;
+      usage == HK_DESC_USAGE_BG_EOT_RAW32 ||
+      usage == HK_DESC_USAGE_LAYERED_BG_EOT_RAW32;
    if (raw32_bg) {
+      assert(hk_image_view_can_raw32_bg(dev, view, view_plane));
       p_format = PIPE_FORMAT_R32_UINT;
-      view->planes[view_plane].background_raw32 = true;
    }
 
    const struct util_format_description *desc =
@@ -444,14 +463,14 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       cfg.unk_mipmapped = layout->levels > 1;
       cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
 
-      /* On native HAL200 (G16G/G17P), spilled compressed colour attachments are
+      /* On native AGX3B / Gen9, spilled compressed colour attachments are
        * decompressed in place before the render pass and written through an
        * uncompressed eMRT PBE. Keeping emrt_texture uncompressed avoids
        * compressed-read vs uncompressed-write texture-cache hazards during
        * in-pass blending. */
       const bool compressed_tex =
          layout->compressed &&
-         !(agx_chip_native_hal200(dev->dev.chip) &&
+         !(agx_chip_native_agx3(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT);
       if (compressed_tex) {
          cfg.compressed = true;
@@ -1004,6 +1023,16 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                               &view->planes[p].layered_background))));
       if (!textures_valid)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      if (!storage_only && !sampled_only &&
+          hk_image_view_can_raw32_bg(dev, view, p)) {
+         if (!pack_texture(dev, view, p, HK_DESC_USAGE_BG_EOT_RAW32,
+                           &view->planes[p].background_raw32_desc) ||
+             !pack_texture(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT_RAW32,
+                           &view->planes[p].layered_background_raw32_desc))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         view->planes[p].background_raw32 = true;
+      }
 
       if (agx_chip_agx3_path(dev->dev.chip) && !color_att_only) {
          if (!storage_only) {

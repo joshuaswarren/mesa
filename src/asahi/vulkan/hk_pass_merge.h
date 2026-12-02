@@ -27,7 +27,7 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 {
    if (samples != 2 && samples != 4)
       return false;
-   if (!agx_chip_native_hal200(chip) && !agx_chip_g17_m5(chip))
+   if (!agx_chip_native_or_m5(chip))
       return false;
    if (sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE &&
        agx_chip_uncovered_tile_ms_reload_defect(chip, chip_id, samples))
@@ -37,11 +37,11 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether render-pass continuation may elide non-attachment layout transitions
  * and prove attachment-only layouts exclude descriptor reads. Shared across
- * HAL200 and M5. */
+ * native AGX3B and M5. */
 static inline bool
 hk_pass_merge_layout_proof_supported(enum agx_chip chip)
 {
-   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* How one barrier of a dependency recorded between two render pass instances

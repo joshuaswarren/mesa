@@ -1214,3 +1214,65 @@ TEST(FeatureMatchingOpts, BoundedDynamicUboPromotesToUniformDma)
       ralloc_free(b.shader);
    }
 }
+
+/* The G17P bounded-DMA matcher accepts only the known bounds predicates. A
+ * bounded read whose condition is an unsupported unary op over the size word
+ * must stay out of AGX3_UNIFORM_DMA_BUFFER; the matching ult form promotes. */
+TEST(FeatureMatchingOpts, BoundedDmaDeclinesUnsupportedCondition)
+{
+   for (bool unary : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "agx3-bounded-ubo-unary");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 64),
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .align_mul = 16);
+      nir_def *size = nir_channel(&b, desc, 2);
+      nir_def *valid = unary
+         ? nir_fisfinite(&b, size)
+         : nir_ult(&b, nir_imm_int(&b, 4),
+                   nir_usub_sat(&b, size, nir_imm_int(&b, 3)));
+      nir_def *base = nir_bcsel(
+         &b, valid,
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1)),
+         nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+      nir_def *v = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, base, 4),
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER |
+                                         ACCESS_CAN_SPECULATE),
+         .align_mul = 4);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *x = nir_fadd(&b, nir_u2f32(&b, vid), v);
+      nir_def *pos[4] = {x, v, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)};
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.reserved_preamble = 4;
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_buffers_B = 64;
+      key.g17p_dma_buffer_count = 4;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      bool has_buf_dma = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i)
+         has_buf_dma |= part.info.agx3_uniform_dma[i].source == AGX3_UNIFORM_DMA_BUFFER;
+      EXPECT_EQ(has_buf_dma, !unary) << "unary=" << unary;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

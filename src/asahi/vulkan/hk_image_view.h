@@ -39,7 +39,8 @@ struct hk_image_view {
       uint32_t filterable_heap_index;
 
       struct hk_native_texture_descriptor ia, sampled, ro_storage, background,
-         layered_background, emrt_texture, sampled_filterable;
+         layered_background, background_raw32_desc,
+         layered_background_raw32_desc, emrt_texture, sampled_filterable;
       bool filterable_valid;
       bool background_raw32;
 

@@ -898,3 +898,92 @@ hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
 
    return dst_addr + slice_B <= src_addr || src_addr + slice_B <= dst_addr;
 }
+
+VkFormat
+hk_g17p_block_upload_view_format(VkFormat image_format)
+{
+   switch (image_format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      return VK_FORMAT_R8G8B8A8_UINT;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+      return VK_FORMAT_R32_UINT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+bool
+hk_g17p_block_upload_row_pitch(uint32_t width, uint32_t buffer_row_length,
+                               uint32_t *pitch_B)
+{
+   if (pitch_B)
+      *pitch_B = 0;
+
+   const uint32_t row_texels = buffer_row_length ? buffer_row_length : width;
+   const uint64_t pitch = (uint64_t)row_texels * 4;
+   if (!pitch_B || !width || row_texels < width || pitch > UINT32_MAX)
+      return false;
+
+   *pitch_B = (uint32_t)pitch;
+   return true;
+}
+
+bool
+hk_g17p_block_upload_region_aligned(uint32_t mip_w, uint32_t mip_h, int32_t x,
+                                    int32_t y, uint32_t width, uint32_t height)
+{
+   if (!mip_w || !mip_h || x < 0 || y < 0 || !width || !height)
+      return false;
+
+   const uint32_t ux = (uint32_t)x;
+   const uint32_t uy = (uint32_t)y;
+   if (ux >= mip_w || uy >= mip_h || width > mip_w - ux || height > mip_h - uy)
+      return false;
+
+   if ((ux & 31u) != 0 || (uy & 31u) != 0)
+      return false;
+
+   const bool x_ok = (width & 31u) == 0 || ux + width == mip_w;
+   const bool y_ok = (height & 31u) == 0 || uy + height == mip_h;
+   return x_ok && y_ok;
+}
+
+bool
+hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
+                              uint32_t width, uint32_t height)
+{
+   if (!src_addr || (src_addr & 15u) != 0 || (row_pitch_B & 15u) != 0 ||
+       width < 4u || (width & 3u) != 0 || !height)
+      return false;
+
+   const uint64_t pitch_vec4 = row_pitch_B >> 4;
+   const uint64_t row_vec4 = width >> 2;
+   if (pitch_vec4 < row_vec4)
+      return false;
+
+   uint64_t last_row = 0;
+   if (!hk_u64_mul(height - 1u, pitch_vec4, &last_row))
+      return false;
+
+   uint64_t last_idx = 0;
+   if (!hk_u64_add(last_row, row_vec4 - 1u, &last_idx))
+      return false;
+
+   return last_idx <= UINT32_MAX;
+}
