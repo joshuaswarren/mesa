@@ -6538,11 +6538,19 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
 
       /* Three-channel tile loads are natively grounded on AGX3C only at W16
        * (e.g. F16/I16/UNORM16). For W8/W32 formats, load all four channels and
-       * keep the first three. */
+       * keep the first three. G18G's 2x/4x MSAA tile stride needs the full
+       * four-channel mask at W16 too (blending into RGB565), so widen there
+       * as well. */
+      const bool g18_msaa_tile = ctx->key->dev.emit_agx3d &&
+                                 ctx->stage == MESA_SHADER_FRAGMENT &&
+                                 (ctx->key->fs.nr_samples == 2 ||
+                                  ctx->key->fs.nr_samples == 4);
       if (I->op == AGX_OPCODE_LD_TILE && I->mask == 0x7 &&
           agx_channels(I->dest[0]) == 3 &&
-          I->format != AGX_FORMAT_I16 && I->format != AGX_FORMAT_F16 &&
-          I->format != AGX_FORMAT_U16NORM && I->format != AGX_FORMAT_S16NORM) {
+          (g18_msaa_tile ||
+           (I->format != AGX_FORMAT_I16 && I->format != AGX_FORMAT_F16 &&
+            I->format != AGX_FORMAT_U16NORM &&
+            I->format != AGX_FORMAT_S16NORM))) {
          agx_index narrow = I->dest[0];
          agx_index wide = agx_vec_temp(ctx, narrow.size, 4);
          I->dest[0] = wide;

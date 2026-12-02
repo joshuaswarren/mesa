@@ -7,6 +7,7 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
+#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 }
 
@@ -401,6 +402,43 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
    }
 }
 
+
+/* A three-channel F16 tile load, as blending into RGB565 emits, packs at every
+ * sample count: G18G widens it to four channels at 2x and 4x, where its MSAA
+ * tile stride needs the full mask, and keeps three channels elsewhere. */
+TEST(AGX3CFirstPassLegalize, ThreeChannelF16TileLoadAtEverySampleCount)
+{
+   for (const auto &t : kTargets) {
+      for (unsigned samples : {1u, 2u, 4u}) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, t);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         /* Widening splits and recollects the load, which records the
+          * channels in the vector cache. */
+         b->shader->allocated_vec = _mesa_hash_table_u64_create(b->shader);
+         key.fs.nr_samples = samples;
+
+         agx_index value = agx_vec_temp(b->shader, AGX_SIZE_16, 3);
+         /* The sample mask arrives in a register, as in multisampled
+          * fragment shaders. */
+         agx_index sample_mask =
+            agx_preload(b, agx_register(12, AGX_SIZE_16));
+         agx_instr *ld = agx_ld_tile_to(b, value, sample_mask, agx_null(),
+                                        AGX_FORMAT_F16, 0x7, 0, false, 0);
+         agx_unit_test(b, value);
+         agx_stop(b);
+
+         EXPECT_TRUE(legalize_ra_and_pack(b->shader))
+            << t.name << " " << samples << "x";
+         const bool widened = t.emit_agx3d && samples > 1;
+         EXPECT_EQ(ld->mask, widened ? 0xfu : 0x7u)
+            << t.name << " " << samples << "x";
+         ralloc_free(mem);
+      }
+   }
+}
 
 TEST(AGX3CFirstPassLegalize, EndToEndNirCompile)
 {
