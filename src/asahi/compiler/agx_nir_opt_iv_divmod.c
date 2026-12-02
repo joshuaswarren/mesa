@@ -118,6 +118,8 @@ scalar_loop_invariant(nir_scalar s, nir_loop *loop, unsigned depth)
    const nir_alu_instr *alu = nir_def_as_alu(s.def);
    const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
    for (unsigned i = 0; i < nsrcs; ++i) {
+      if (nir_op_infos[alu->op].input_sizes[i] > 1)
+         return false;
       if (!scalar_loop_invariant(nir_scalar_chase_alu_src(s, i), loop,
                                  depth - 1))
          return false;

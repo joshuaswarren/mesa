@@ -270,12 +270,10 @@ enum agx_chip_cap {
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
 #define AGX_CAPS_AGX2                                                          \
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COOPERATIVE_MATRIX)
-
-/* What the measured G13 chips (G13G, G13X) add over the AGX2 set. */
-#define AGX_CAPS_G13                                                           \
-   (AGX_CAPS_AGX2 | AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED |                      \
-    AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_CDM_DEFER_FLUSH)
+    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COOPERATIVE_MATRIX |                   \
+    AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED | AGX_CAP_FOLD_SHARED_OFFSETS |        \
+    AGX_CAP_CDM_DEFER_FLUSH | AGX_CAP_PREAMBLE_BASES_LOW |                     \
+    AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS)
 
 /* What the five native AGX3 chips (G15G, G15S, G15C, G16G, G17P) share. */
 #define AGX_CAPS_NATIVE                                                        \
@@ -299,7 +297,8 @@ enum agx_chip_cap {
    (AGX_CAP_ELIDE_APP_DISPATCH_BARRIER | AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS |   \
     AGX_CAP_HW_TXF_BOUNDS | AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS |            \
     AGX_CAP_COOPERATIVE_MATRIX | AGX_CAP_SPARSE_BINDING |                      \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
+    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |                  \
+    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_GEN10_2D_COMPRESSION |              \
     AGX_CAP_MOD3_REG_BANK_RA | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |             \
     AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY)
@@ -314,7 +313,8 @@ enum agx_chip_cap {
 
 #define AGX_CAPS_G17D_EXCLUDED                                                 \
    (AGX_CAP_VDM_INDIRECT_INDEX_BOUNDS | AGX_CAP_HW_TXF_BOUNDS |                \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
+    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |                  \
+    AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS |      \
     AGX_CAP_CDM_WAR_WEAK_BARRIER | AGX_CAP_SIGNED_ZERO_MINMAX_SELECT |         \
     AGX_CAP_CDM_OVERLAP_SPLIT | AGX_CAP_CACHED_CMD_MEMORY |                    \
     AGX_CAP_TRI_MERGE_ACROSS_SIDE_EFFECTS | AGX_CAP_MOD3_REG_BANK_RA)
@@ -329,16 +329,10 @@ enum agx_chip_cap {
  * predicates do.
  */
 #define AGX_CHIP_CAPS(X, ...)                                                  \
-   X(G13G, AGX_CAPS_G13 | AGX_CAP_COMPUTE_SMART_WAITS, __VA_ARGS__)            \
-   X(G13X,                                                                     \
-     AGX_CAPS_G13 | AGX_CAP_PREAMBLE_BASES_LOW | AGX_CAP_COMPUTE_SMART_WAITS | \
-        AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,                                      \
-     __VA_ARGS__)                                                              \
+   X(G13G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
+   X(G13X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
-   X(G14X,                                                                     \
-     AGX_CAPS_AGX2 | AGX_CAP_FOLD_SHARED_OFFSETS | AGX_CAP_PREAMBLE_BASES_LOW | \
-        AGX_CAP_COMPUTE_SMART_WAITS | AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS,        \
-     __VA_ARGS__)                                                              \
+   X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION |                   \

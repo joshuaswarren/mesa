@@ -509,6 +509,7 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
       img[n++] = (struct agx3_field_kv)KV(59, 2);
       img[n++] = (struct agx3_field_kv)KV(60, 2);
       img[n++] = (struct agx3_field_kv)KV(52, d->index);
+      img[n++] = (struct agx3_field_kv)KV(17, 1);
       img[n++] = (struct agx3_field_kv)KV(22, 1);
       if (d->index_kill)
          img[n++] = (struct agx3_field_kv)KV(63, 1);

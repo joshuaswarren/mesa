@@ -1362,6 +1362,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_alias_sites(cmd);
 
    hk_render_pack_end_cmd(cmd);
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_sync_assign_submit_slots(cmd);
 
    hk_cmd_print_upload_stats(cmd);
    VkResult res = vk_command_buffer_end(&cmd->vk);
@@ -2674,7 +2676,11 @@ hk_reserve_scratch_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    unsigned preamble_size = (s->b.info.preamble_scratch_size > 0) ? 1 : 0;
 
    /* Note: this uses the hardware stage, not the software stage */
-   hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size);
+   if (!hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    perf_debug(cmd, "Reserving %u (%u) bytes of scratch for stage %s",
               s->b.info.scratch_size, s->b.info.preamble_scratch_size,
               _mesa_shader_stage_to_abbrev(s->b.info.stage));

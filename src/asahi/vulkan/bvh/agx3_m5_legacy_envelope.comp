@@ -15,11 +15,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "agx3_m5_legacy_scale.h"
+#include "../../libagx/m5_as_metadata.h"
+
+TYPE(libagx_m5_as_metadata, 8);
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform CONSTS
 {
-   hk_agx3_envelope_args args;
+   hk_m5_envelope_args args;
 };
 
 void
@@ -35,93 +39,19 @@ store64(uint64_t address, uint64_t value)
    store32(address + 4ul, uint(value >> 32));
 }
 
-/* Use the reciprocal estimate only to locate an integer quotient. Its exact
- * 48-bit product/remainder gives round-to-nearest-even without shader f64 or
- * a general 64-bit division. A float/FMA refinement alone was insufficient
- * on the current M5 compiler path for some captured-envelope scale tests. */
-uint
-reciprocal_rte(float value)
-{
-   uint bits = floatBitsToUint(value);
-   if ((bits & 0x80000000u) != 0 || (bits & 0x7fffffffu) == 0 ||
-       (bits & 0x7f800000u) == 0x7f800000u)
-      return 0x7f800000u;
-   int exponent = int((bits >> 23) & 255u);
-   uint mantissa = bits & 0x7fffffu;
-   if (exponent != 0) {
-      mantissa |= 0x800000u;
-   } else {
-      int shift = 23 - findMSB(mantissa);
-      mantissa <<= shift;
-      exponent = 1 - shift;
-   }
-   int result_exponent = max(253 - exponent, 0);
-   if (result_exponent >= 255)
-      return 0x7f800000u;
-   int numerator_bit = result_exponent == 0 ? 299 - exponent : 47;
-   uint64_t numerator = 1ul << numerator_bit;
-   uint estimate_bits = floatBitsToUint(1.0 / float(mantissa));
-   int estimate_exponent = int((estimate_bits >> 23) & 255u);
-   uint estimate_mantissa = 0x800000u | (estimate_bits & 0x7fffffu);
-   int estimate_shift = 150 - numerator_bit - estimate_exponent;
-   /* An exact power-of-two mantissa has a reciprocal exponent one higher
-    * than the other mantissas. Scale left in that case: a negative right
-    * shift otherwise loses the estimate and makes correction take millions
-    * of iterations (or wrap), hanging the envelope dispatch. */
-   uint quotient = estimate_shift < 0
-                      ? estimate_mantissa << uint(-estimate_shift)
-                      : estimate_mantissa >> uint(estimate_shift);
-   uint64_t product = uint64_t(mantissa) * uint64_t(quotient);
-   while (product > numerator) {
-      --quotient;
-      product -= uint64_t(mantissa);
-   }
-   while (product + uint64_t(mantissa) <= numerator) {
-      ++quotient;
-      product += uint64_t(mantissa);
-   }
-   uint64_t twice_remainder = (numerator - product) * 2ul;
-   if (twice_remainder > uint64_t(mantissa) ||
-       (twice_remainder == uint64_t(mantissa) && (quotient & 1u) != 0))
-      ++quotient;
-   if (quotient == 0x1000000u) {
-      quotient >>= 1;
-      ++result_exponent;
-   }
-   return result_exponent == 0
-             ? quotient
-             : (uint(result_exponent) << 23) | (quotient & 0x7fffffu);
-}
-
 void
-publish_metadata(hk_agx3_envelope_job job, uint64_t image_bytes)
+publish_metadata(hk_agx3_envelope_job job, uint64_t image_bytes, uint id)
 {
-   if (args.metadata == 0ul)
-      return;
-   libagx_gen1_as_metadata live;
-   live.native_base = job.output_bvh;
-   live.image_bytes = image_bytes;
-   live.retained_offset = 0ul;
-   live.retained_bytes = 0ul;
-   if (args.keep_retained != 0u) {
-      /* In-place UPDATE did not re-save IR at the build-bound offset. */
-      libagx_gen1_as_metadata previous =
-         DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
-      live.retained_offset = previous.retained_offset;
-      live.retained_bytes = previous.retained_bytes;
-   } else if ((args.build_flags & 1u) != 0u) { /* Vulkan ALLOW_UPDATE */
-      live.retained_offset = args.retained_offset;
-      live.retained_bytes = uint64_t(SIZEOF(vk_ir_header)) +
-         uint64_t(DEREF(args.ir_header).ir_internal_node_count) * uint64_t(SIZEOF(vk_ir_box_node));
+   libagx_m5_as_metadata metadata;
+   metadata.retained_offset = args.retained_offset;
+   metadata.retained_bytes = args.retained_bytes;
+   if (uint64_t(args.refits) != 0ul) {
+      hk_m5_refit_args refit = DEREF(INDEX(hk_m5_refit_args, args.refits, id));
+      metadata.retained_offset = refit.retained_offset;
+      metadata.retained_bytes =
+         refit.plan - refit.retained + uint64_t(HK_M5_PLAN_BYTES(refit.node_bound));
    }
-   live.storage_bytes = max(image_bytes, live.retained_offset + live.retained_bytes);
-   live.build_flags = args.build_flags;
-   live.leaf_bound = job.leaf_bound;
-   live.node_bound = args.node_bound;
-   live.geometry_type = job.geometry_type;
-   live.resource_id = job.resource_id;
-   live.version = LIBAGX_GEN1_AS_METADATA_VERSION;
-   DEREF(REF(libagx_gen1_as_metadata)(args.metadata)) = live;
+   DEREF(REF(libagx_m5_as_metadata)(job.output_bvh + image_bytes)) = metadata;
 }
 
 void
@@ -134,14 +64,15 @@ main()
    if (job.primitive_count == 0 &&
        job.opaque_build_word == HK_AGX3_PLAN_EMPTY) {
       if (job.output_bvh == 0 || (job.output_bvh & 1023ul) != 0 ||
-          job.output_bvh >= (1ul << 48) - 192ul) {
+          job.output_bvh > (1ul << 48) - LIBAGX_M5_AS_EMPTY_IMAGE_BYTES -
+                              LIBAGX_M5_AS_METADATA_BYTES) {
          DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_RANGE;
          return;
       }
-      for (uint i = 0; i < 28; ++i)
+      for (uint i = 0; i < 32; ++i)
          store32(job.output_bvh + 64ul + uint64_t(i) * 4ul,
                  i >= 4 && i < 10 ? 0x7fc00000u : 0u);
-      publish_metadata(job, 192ul);
+      publish_metadata(job, LIBAGX_M5_AS_EMPTY_IMAGE_BYTES, id);
       DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
       return;
    }
@@ -158,23 +89,18 @@ main()
        job.depth == 0)
       status |= HK_AGX3_LEAF_INVALID_COUNT;
    if (job.output_bvh == 0 || (job.output_bvh & 63ul) != 0 ||
-       job.output_bvh >= (1ul << 48) || size > (1ul << 48) - job.output_bvh)
+       job.output_bvh >= (1ul << 48) ||
+       size + LIBAGX_M5_AS_METADATA_BYTES > (1ul << 48) - job.output_bvh)
       status |= HK_AGX3_LEAF_RANGE;
    vec3 lo = DEREF(job.bounds).aabb.min, hi = DEREF(job.bounds).aabb.max;
-   precise vec3 extent = hi - lo;
    for (uint a = 0; a < 3; ++a) {
       if (isnan(lo[a]) || isinf(lo[a]) || isnan(hi[a]) || isinf(hi[a]))
          status |= HK_AGX3_LEAF_NONFINITE;
       if (lo[a] > hi[a])
          status |= HK_AGX3_LEAF_RANGE;
    }
-   precise float xy = extent.x * extent.y;
-   precise float xz = extent.x * extent.z;
-   precise float yz = extent.y * extent.z;
-   precise float area = (xy + xz) + yz;
-   uint inverse_bits = reciprocal_rte(area);
-   float inverse = uintBitsToFloat(inverse_bits);
-   if (!(area > 0.0) || isinf(area) || isinf(inverse))
+   uint inverse_bits = m5_envelope_scale(lo, hi);
+   if (inverse_bits == 0x7f800000u)
       status |= HK_AGX3_LEAF_RANGE;
    if (status != 0) {
       DEREF(INDEX(uint32_t, args.status, id)) = status;
@@ -233,6 +159,6 @@ main()
    }
    for (uint i = 0; i < 46; ++i)
       store32(job.output_bvh + descriptor_offset + uint64_t(i) * 4ul, descriptor[i]);
-   publish_metadata(job, size);
+   publish_metadata(job, size, id);
    DEREF(INDEX(uint32_t, args.status, id)) = 0;
 }

@@ -90,7 +90,7 @@ vk_sync_type_validate(const struct vk_sync_type *type)
 static inline bool
 vk_sync_is_private(const struct vk_sync *sync)
 {
-   return !(sync->flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) &&
+   return !(vk_sync_get_flags(sync) & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) &&
           !vk_sync_type_is_vk_sync_timeline(sync->type) &&
           !vk_sync_type_is_vk_sync_binary(sync->type);
 }
@@ -121,7 +121,7 @@ vk_sync_note_pending(struct vk_sync *sync, uint64_t value, uint64_t token)
    if (!vk_sync_is_private(sync))
       return;
 
-   if (sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
       uint64_t cur = p_atomic_read(&sync->pending_value);
       while (value > cur) {
          uint64_t prev = p_atomic_cmpxchg(&sync->pending_value, cur, value);
@@ -199,7 +199,7 @@ vk_sync_wait_pending_notes(struct vk_sync *sync)
 void
 vk_sync_clear_pending(struct vk_sync *sync)
 {
-   if (sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
       p_atomic_set(&sync->pending_value, 0);
       return;
    }
@@ -221,7 +221,7 @@ bool
 vk_sync_wait_is_known_pending(struct vk_sync *sync,
                               uint64_t wait_value)
 {
-   if (sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
       if (wait_value == 0)
          return true;
       if (!vk_sync_is_private(sync))
@@ -307,7 +307,7 @@ assert_signal_valid(struct vk_sync *sync, uint64_t value)
 {
    assert(sync->type->features & VK_SYNC_FEATURE_CPU_SIGNAL);
 
-   if (sync->flags & VK_SYNC_IS_TIMELINE)
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)
       assert(value > 0);
    else
       assert(value == 0);
@@ -388,7 +388,7 @@ vk_sync_get_value(struct vk_device *device,
                   struct vk_sync *sync,
                   uint64_t *value)
 {
-   assert(sync->flags & VK_SYNC_IS_TIMELINE);
+   assert(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE);
    return sync->type->get_value(device, sync, value);
 }
 
@@ -396,7 +396,7 @@ static void
 assert_reset_valid(struct vk_sync *sync)
 {
    assert(sync->type->features & VK_SYNC_FEATURE_CPU_RESET);
-   assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
+   assert(!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE));
 }
 
 VkResult
@@ -465,8 +465,8 @@ VkResult vk_sync_move(struct vk_device *device,
                       struct vk_sync *dst,
                       struct vk_sync *src)
 {
-   assert(!(dst->flags & VK_SYNC_IS_TIMELINE));
-   assert(!(src->flags & VK_SYNC_IS_TIMELINE));
+   assert(!(vk_sync_get_flags(dst) & VK_SYNC_IS_TIMELINE));
+   assert(!(vk_sync_get_flags(src) & VK_SYNC_IS_TIMELINE));
    assert(dst->type == src->type);
 
    vk_sync_clear_pending(dst);
@@ -484,7 +484,7 @@ assert_valid_wait(struct vk_sync *sync,
 {
    assert(sync->type->features & VK_SYNC_FEATURE_CPU_WAIT);
 
-   if (!(sync->flags & VK_SYNC_IS_TIMELINE))
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
       assert(wait_value == 0);
 
    if (wait_flags & VK_SYNC_WAIT_PENDING)
@@ -658,8 +658,8 @@ vk_sync_import_opaque_fd(struct vk_device *device,
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   sync->flags |= VK_SYNC_IS_SHAREABLE |
-                  VK_SYNC_IS_SHARED;
+   /* A provider may have published sharing under its payload lock. */
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED);
 
    return VK_SUCCESS;
 }
@@ -669,13 +669,13 @@ vk_sync_export_opaque_fd(struct vk_device *device,
                          struct vk_sync *sync,
                          int *fd)
 {
-   assert(sync->flags & VK_SYNC_IS_SHAREABLE);
+   assert(vk_sync_get_flags(sync) & VK_SYNC_IS_SHAREABLE);
 
    VkResult result = sync->type->export_opaque_fd(device, sync, fd);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   sync->flags |= VK_SYNC_IS_SHARED;
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHARED);
 
    return VK_SUCCESS;
 }
@@ -685,7 +685,7 @@ vk_sync_import_sync_file(struct vk_device *device,
                          struct vk_sync *sync,
                          int sync_file)
 {
-   assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
+   assert(!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE));
    vk_sync_clear_pending(sync);
 
    /* Silently handle negative file descriptors in case the driver doesn't
@@ -706,7 +706,7 @@ vk_sync_export_sync_file(struct vk_device *device,
                          struct vk_sync *sync,
                          int *sync_file)
 {
-   assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
+   assert(!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE));
    vk_sync_clear_pending(sync);
    VkResult result = sync->type->export_sync_file(device, sync, sync_file);
    vk_sync_clear_pending(sync);
@@ -726,8 +726,7 @@ vk_sync_import_win32_handle(struct vk_device *device,
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   sync->flags |= VK_SYNC_IS_SHAREABLE |
-                  VK_SYNC_IS_SHARED;
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED);
 
    return VK_SUCCESS;
 }
@@ -737,13 +736,13 @@ vk_sync_export_win32_handle(struct vk_device *device,
                             struct vk_sync *sync,
                             void **handle)
 {
-   assert(sync->flags & VK_SYNC_IS_SHAREABLE);
+   assert(vk_sync_get_flags(sync) & VK_SYNC_IS_SHAREABLE);
 
    VkResult result = sync->type->export_win32_handle(device, sync, handle);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   sync->flags |= VK_SYNC_IS_SHARED;
+   vk_sync_add_flags(sync, VK_SYNC_IS_SHARED);
 
    return VK_SUCCESS;
 }
@@ -755,7 +754,7 @@ vk_sync_set_win32_export_params(struct vk_device *device,
                                 uint32_t access,
                                 const wchar_t *name)
 {
-   assert(sync->flags & VK_SYNC_IS_SHARED);
+   assert(vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED);
 
    return sync->type->set_win32_export_params(device, sync, security_attributes, access, name);
 }
@@ -777,7 +776,7 @@ vk_sync_wait_unwrap(struct vk_device *device,
 {
    *point_out = NULL;
 
-   if (wait->sync->flags & VK_SYNC_IS_TIMELINE) {
+   if (vk_sync_get_flags(wait->sync) & VK_SYNC_IS_TIMELINE) {
       if (wait->wait_value == 0) {
          *wait = (struct vk_sync_wait) { .sync = NULL };
          return VK_SUCCESS;
@@ -842,7 +841,7 @@ vk_sync_signal_unwrap(struct vk_device *device,
                       struct vk_sync_signal *signal,
                       struct vk_sync_timeline_point **point_out)
 {
-   if (signal->sync->flags & VK_SYNC_IS_TIMELINE)
+   if (vk_sync_get_flags(signal->sync) & VK_SYNC_IS_TIMELINE)
       assert(signal->signal_value > 0);
    else
       assert(signal->signal_value == 0);
