@@ -177,8 +177,13 @@ opt_compute_ballot_bit_count(nir_builder *b, nir_intrinsic_instr *intr,
    }
 
    nir_def *active_id = active_rank_at_ballot(b, ballot);
-   if (intr->intrinsic == nir_intrinsic_ballot_bit_count_inclusive)
+   if (intr->intrinsic == nir_intrinsic_ballot_bit_count_inclusive) {
+      /* active_rank_at_ballot() moves the cursor only when it inserts a new
+       * rank, so put the +1 in front of the count it replaces.
+       */
+      b->cursor = nir_before_instr(&intr->instr);
       active_id = nir_iadd_imm(b, active_id, 1);
+   }
 
    nir_def_rewrite_uses(&intr->def, active_id);
    nir_instr_remove(&intr->instr);
