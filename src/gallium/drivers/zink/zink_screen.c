@@ -2964,9 +2964,11 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    }
 
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
-   if (result == VK_ERROR_NOT_PERMITTED_KHR && dci->pQueueCreateInfos[0].pNext) {
-      /* The driver refused the global priority from ZINK_QUEUE_PRIORITY
-       * (an elevated class usually needs CAP_SYS_NICE): use the default.
+   if (result != VK_SUCCESS && dci->pQueueCreateInfos[0].pNext) {
+      /* The driver refused the global priority from ZINK_QUEUE_PRIORITY:
+       * NOT_PERMITTED for an elevated class without CAP_SYS_NICE, or
+       * INITIALIZATION_FAILED for a class the queue family does not list.
+       * Use the default.
        */
       mesa_logw("ZINK: queue priority refused, using the default");
       VkDeviceQueueCreateInfo *qci = (VkDeviceQueueCreateInfo *)dci->pQueueCreateInfos;
@@ -2974,8 +2976,12 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
          qci[i].pNext = NULL;
       result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
    }
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+      /* do not cache the failure: a later screen may still succeed */
+      simple_mtx_unlock(&device_lock);
+      return NULL;
+   }
 
    struct zink_device *zdev = malloc(sizeof(struct zink_device));
    zdev->refcount = 1;
@@ -3010,7 +3016,7 @@ zink_create_logical_device(struct zink_screen *screen)
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
    };
    const char *prio = os_get_option("ZINK_QUEUE_PRIORITY");
-   if (prio && screen->info.have_KHR_global_priority) {
+   if (prio && (screen->info.have_vulkan14 || screen->info.have_KHR_global_priority)) {
       if (!strcmp(prio, "low"))
          gprio.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
       else if (!strcmp(prio, "medium"))
@@ -3850,7 +3856,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    disable_features(screen);
 
    struct zink_device *zdev = zink_create_logical_device(screen);
-   if (!zdev->dev)
+   if (!zdev)
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;
