@@ -134,6 +134,24 @@ static const uint32_t agx3_refit_encode_triangles_direct_spv[] = {
 #include "bvh/hk_agx3_refit_encode_triangles_direct.spv.h"
 };
 
+/* The same leaf and refit encoders for G15 leaves, records before quantized
+ * blocks (bvh/agx3_leaf.comp, HK_AGX3_RECORDS_FIRST). */
+static const uint32_t agx3_node_records_first_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_records_first.spv.h"
+};
+static const uint32_t agx3_node_pairs_records_first_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_pairs_records_first.spv.h"
+};
+static const uint32_t agx3_refit_encode_records_first_spv[] = {
+#include "bvh/hk_agx3_refit_encode_records_first.spv.h"
+};
+static const uint32_t agx3_refit_encode_triangles_records_first_spv[] = {
+#include "bvh/hk_agx3_refit_encode_triangles_records_first.spv.h"
+};
+static const uint32_t agx3_refit_encode_triangles_direct_records_first_spv[] = {
+#include "bvh/hk_agx3_refit_encode_triangles_direct_records_first.spv.h"
+};
+
 /* The node encoder for instance structures only. */
 static const uint32_t agx3_node_instances_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_instances.spv.h"
@@ -801,6 +819,40 @@ hk_gen1_agx3_refit_encode_direct_spirv(size_t *size_B)
    return agx3_refit_encode_triangles_direct_spv;
 }
 
+#define HK_GEN1_PROGRAM(name, spv) {name, spv, sizeof(spv)}
+static const struct hk_gen1_leaf_programs hk_gen1_leaf_program_sets[2] = {
+   {
+      .node = HK_GEN1_PROGRAM("hk-agx3-node-encode", agx3_node_spv),
+      .node_pairs = HK_GEN1_PROGRAM("hk-agx3-node-encode-pairs", agx3_node_pairs_spv),
+      .refit_encode = HK_GEN1_PROGRAM("hk-agx3-refit-encode", agx3_refit_encode_spv),
+      .refit_encode_triangles = HK_GEN1_PROGRAM("hk-agx3-refit-encode-triangles",
+                                                agx3_refit_encode_triangles_spv),
+      .refit_encode_direct = HK_GEN1_PROGRAM("hk-agx3-refit-encode-triangles-direct",
+                                             agx3_refit_encode_triangles_direct_spv),
+   },
+   {
+      .node = HK_GEN1_PROGRAM("hk-agx3-node-encode-records-first",
+                              agx3_node_records_first_spv),
+      .node_pairs = HK_GEN1_PROGRAM("hk-agx3-node-encode-pairs-records-first",
+                                    agx3_node_pairs_records_first_spv),
+      .refit_encode = HK_GEN1_PROGRAM("hk-agx3-refit-encode-records-first",
+                                      agx3_refit_encode_records_first_spv),
+      .refit_encode_triangles = HK_GEN1_PROGRAM(
+         "hk-agx3-refit-encode-triangles-records-first",
+         agx3_refit_encode_triangles_records_first_spv),
+      .refit_encode_direct = HK_GEN1_PROGRAM(
+         "hk-agx3-refit-encode-triangles-direct-records-first",
+         agx3_refit_encode_triangles_direct_records_first_spv),
+   },
+};
+#undef HK_GEN1_PROGRAM
+
+const struct hk_gen1_leaf_programs *
+hk_gen1_leaf_programs(bool records_first)
+{
+   return &hk_gen1_leaf_program_sets[records_first];
+}
+
 const uint32_t *
 hk_agx3_node_encoder_spirv(enum agx_chip chip, size_t *size_B)
 {
@@ -933,6 +985,15 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                           sizeof(struct hk_agx3_envelope_args)},
    };
 
+   /* G15 leaves put their records first (hk_agx3_gen1_records_first()). */
+   const struct hk_gen1_leaf_programs *leaf =
+      hk_gen1_leaf_programs(dev->gen1_records_first);
+   struct hk_gen1_program code[STAGE_COUNT];
+   for (unsigned st = 0; st < STAGE_COUNT; ++st)
+      code[st] = (struct hk_gen1_program){stages[st].name, stages[st].code, stages[st].size};
+   code[STAGE_NODE] = leaf->node;
+   code[STAGE_NODE_PAIRS] = leaf->node_pairs;
+
    uint32_t needed_mask = 1u << STAGE_ENVELOPE;
    bool any_unfused = false;
    bool any_need_step_barrier = false;
@@ -958,7 +1019,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    VkPipelineLayout layout[STAGE_COUNT] = {0};
    u_foreach_bit(i, needed_mask) {
       VkResult result = get_pipeline_spv(
-         dev, stages[i].name, stages[i].code, stages[i].size,
+         dev, code[i].name, code[i].code, code[i].size_B,
          stages[i].push_size, &pipeline[i], &layout[i]);
       if (result != VK_SUCCESS)
          return result;
@@ -1711,22 +1772,24 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    VkPipeline pipeline[5];
    VkPipelineLayout pipeline_layout[5];
    enum { ENCODE_TRIANGLES_DIRECT, ENCODE_TRIANGLES, ENCODE, REFIT_TOP, PLACE };
+   const struct hk_gen1_leaf_programs *leaf =
+      hk_gen1_leaf_programs(dev->gen1_records_first);
    VkResult result =
-      get_pipeline_spv(dev, "hk-agx3-refit-encode-triangles-direct",
-                       agx3_refit_encode_triangles_direct_spv,
-                       sizeof(agx3_refit_encode_triangles_direct_spv),
+      get_pipeline_spv(dev, leaf->refit_encode_direct.name,
+                       leaf->refit_encode_direct.code,
+                       leaf->refit_encode_direct.size_B,
                        sizeof(struct hk_agx3_refit_direct_args),
                        &pipeline[ENCODE_TRIANGLES_DIRECT],
                        &pipeline_layout[ENCODE_TRIANGLES_DIRECT]);
    if (result == VK_SUCCESS)
-      result = get_pipeline_spv(dev, "hk-agx3-refit-encode-triangles",
-                       agx3_refit_encode_triangles_spv,
-                       sizeof(agx3_refit_encode_triangles_spv),
+      result = get_pipeline_spv(dev, leaf->refit_encode_triangles.name,
+                       leaf->refit_encode_triangles.code,
+                       leaf->refit_encode_triangles.size_B,
                        sizeof(struct hk_agx3_refit_encode_args),
                        &pipeline[ENCODE_TRIANGLES], &pipeline_layout[ENCODE_TRIANGLES]);
    if (result == VK_SUCCESS)
-      result = get_pipeline_spv(dev, "hk-agx3-refit-encode", agx3_refit_encode_spv,
-         sizeof(agx3_refit_encode_spv), sizeof(struct hk_agx3_refit_encode_args),
+      result = get_pipeline_spv(dev, leaf->refit_encode.name, leaf->refit_encode.code,
+         leaf->refit_encode.size_B, sizeof(struct hk_agx3_refit_encode_args),
          &pipeline[ENCODE], &pipeline_layout[ENCODE]);
    if (result == VK_SUCCESS)
       result = get_pipeline_spv(dev, "hk-agx3-refit-top", agx3_refit_top_spv,
@@ -2336,6 +2399,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
     * cache keys tell the two kinds of device apart (HK_FEAT_RAY_TRACING). */
    dev->g17p_native_as = hk_gen1_as_enabled(&dev->dev) &&
                          hk_rt_features_enabled(&dev->vk.enabled_features);
+   dev->gen1_records_first =
+      hk_agx3_gen1_records_first(dev->dev.params.gpu_generation);
    /* AS-only G16S devices must never allocate the generated intersectors,
     * fixed ray program binds, IFT or render/compute SCS state. The kernel
     * deliberately rejects traversal on the 25G83 firmware variant. */

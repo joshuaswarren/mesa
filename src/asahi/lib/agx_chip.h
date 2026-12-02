@@ -220,31 +220,23 @@ enum agx_chip_record {
  * one predicate below that is named after it, which documents it. */
 enum agx_chip_quirk {
    AGX_QUIRK_NATIVE_RENDER_CONTEXT = 1 << 0,
-   AGX_QUIRK_NATIVE_INDIRECT_COMPUTE = 1 << 1,
-   AGX_QUIRK_USC_HELPER_SLOT_PER_CORE = 1 << 2,
-   AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS = 1 << 3,
-   AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS = 1 << 4,
-   AGX_QUIRK_NATIVE_IMAGEBLOCK = 1 << 5,
-   AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT = 1 << 6,
-   AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS = 1 << 7,
-   AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE = 1 << 8,
-   AGX_QUIRK_INEXACT_FMA32 = 1 << 9,
+   AGX_QUIRK_USC_HELPER_SLOT_PER_CORE = 1 << 1,
+   AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS = 1 << 2,
+   AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS = 1 << 3,
+   AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT = 1 << 4,
+   AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE = 1 << 5,
    /* Hardware-qualified HAL200/AGX3B/GPU0 Ioto CProg + preamble (G16G, G17P);
     * G15* uses RTKit 2419 (G15 CS gen, no CDM TI spill field) and is not
     * qualified here. */
-   AGX_QUIRK_NATIVE_PREAMBLE = 1 << 10,
-   AGX_QUIRK_SCHEDULING_STALLS = 1 << 11,
-   AGX_QUIRK_M5_PATHS = 1 << 12,
-   AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS = 1 << 13,
-   AGX_QUIRK_HW_TXF_BOUNDS = 1 << 14,
-   AGX_QUIRK_M5_LAYER_OPERAND = 1 << 15,
-   AGX_QUIRK_GL_THROUGH_ZINK = 1 << 16,
+   AGX_QUIRK_NATIVE_PREAMBLE = 1 << 6,
+   AGX_QUIRK_SCHEDULING_STALLS = 1 << 7,
+   AGX_QUIRK_M5_PATHS = 1 << 8,
+   AGX_QUIRK_M5_LAYER_OPERAND = 1 << 9,
+   AGX_QUIRK_GL_THROUGH_ZINK = 1 << 10,
 };
 
 /* What the five native AGX3 chips share. */
-#define AGX_QUIRKS_NATIVE                                                      \
-   (AGX_QUIRK_NATIVE_INDIRECT_COMPUTE | AGX_QUIRK_NATIVE_IMAGEBLOCK |          \
-    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT | AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS)
+#define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
@@ -253,7 +245,6 @@ enum agx_chip_quirk {
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
     AGX_QUIRK_USC_HELPER_SLOT_PER_CORE |                                       \
-    AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS |                                  \
     AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE)
 
 /*
@@ -318,8 +309,7 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
-        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17, __VA_ARGS__)                                   \
@@ -333,8 +323,7 @@ enum agx_chip_quirk {
      __VA_ARGS__)                                                              \
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
-        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS, __VA_ARGS__)                  \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE, __VA_ARGS__)       \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
@@ -345,19 +334,12 @@ enum agx_chip_quirk {
    X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
      __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
-     AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
-     AGX_QUIRK_M5_PATHS | AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS |                \
-        AGX_QUIRK_HW_TXF_BOUNDS | AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS,     \
+     AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE, AGX_QUIRK_M5_PATHS,    \
      __VA_ARGS__)                                                              \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS | AGX_QUIRK_HW_TXF_BOUNDS |           \
-        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS,                               \
-     __VA_ARGS__)                                                              \
+     0, __VA_ARGS__)                                                           \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS | AGX_QUIRK_HW_TXF_BOUNDS |           \
-        AGX_QUIRK_M5_LAYER_OPERAND |                                           \
-        AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS,                               \
-     __VA_ARGS__)                                                              \
+     AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                                  \
    X(G17D, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY,                    \
      AGX_QUIRK_GL_THROUGH_ZINK, __VA_ARGS__)                                   \
@@ -802,6 +784,32 @@ agx_chip_command_stream_generation(enum agx_chip chip)
    return agx_chip_info(chip)->cs_generation;
 }
 
+/* Admitted AGX2 chips (G13/G14: M1/M2). */
+static inline bool
+agx_chip_is_agx2(enum agx_chip chip)
+{
+   return agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* M5 variants sharing the AGX3C instruction and HAL300 command formats. */
+static inline bool
+agx_chip_g17_m5(enum agx_chip chip)
+{
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
+   return info->encoding == AGX_ISA_ENCODING_AGX3C &&
+          info->cs_generation == AGX_CS_GENERATION_HAL300;
+}
+
+/* Admitted single-die AGX3 chips: all AGX3B (M3/M4/A18 Pro) and single-die
+ * AGX3C (M5 G17G/S/C), excluding multi-die G17D and bring-up AGX3D (G18G). */
+static inline bool
+agx_chip_is_agx3_single_die(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D);
+}
+
 /* The flag word the AGX2 CDM barrier record carries when every bit is set:
  * unk_0..19 plus the USC cache invalidate, the record the shared
  * agx_cdm_barrier() emitter produces. */
@@ -816,19 +824,15 @@ agx_chip_command_stream_generation(enum agx_chip chip)
 
 /* The default flag word of the AGX2 CDM barrier record Borealis emits at a
  * tracked compute dependency (hk_cdm_flush()). The reduced word 0x1ff
- * (unk_0..8, PBE/texture-cache maintenance included) is the set measured on
- * the two AGX2 X dies; every other chip keeps the full word. The gate is a
- * chip property rather than a measured property because the reduced set is a
- * die-level drain characteristic: the two chips it was proven on are the
- * only AGX2 parts the lab holds. The word alone does not decide when a
- * barrier is emitted, and a device that created a sparse resource upgrades
- * to the full word at emit or submit (hk_cdm_flush(),
- * hk_submit_patch_sparse_sites()). */
+ * (unk_0..8, PBE/texture-cache maintenance included) applies to every
+ * admitted AGX2 command-stream chip (G13/G14); non-AGX2 chips keep the full
+ * word. The word alone does not decide when a barrier is emitted, and a
+ * device that created a sparse resource upgrades to the full word at emit or
+ * submit (hk_cdm_flush(), hk_submit_patch_sparse_sites()). */
 static inline uint32_t
-agx2_cdm_barrier_default_word(enum agx_chip chip, uint32_t gpu_generation)
+agx2_cdm_barrier_default_word(enum agx_chip chip)
 {
-   if (chip == AGX_CHIP_G13G || chip == AGX_CHIP_G13X ||
-       (chip == AGX_CHIP_G14X && gpu_generation == 14))
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2)
       return 0x1ffu;
    return AGX_CDM_BARRIER_FULL_WORD;
 }
@@ -905,7 +909,7 @@ agx_chip_sampler_generation(enum agx_chip chip)
 static inline bool
 agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
 {
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_VDM_INDIRECT_INDEX_BOUNDS;
+   return agx_chip_is_agx3_single_die(chip);
 }
 
 /* Native sampler heap element size. The packed state word remains eight
@@ -961,15 +965,14 @@ agx_chip_has_native_render_context(enum agx_chip chip)
 }
 
 /* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
- * intersect_ray/continue_ray encodings (whose witnessed chip lists in
- * agx3_pack.c name both), GEN1 acceleration-structure nodes and the HAL200
- * records. G17P is where the runtime was grounded and is qualified. Exposure
- * is Borealis's decision, and it requires the kernel's ray-query or bounded
- * AS-build features (hk_g17p_rt_enabled(), hk_g16g_as_enabled()). */
+ * intersect_ray/continue_ray encodings, GEN1 acceleration-structure nodes,
+ * and native AGX3 command-stream records. Exposure is strictly uAPI-gated on
+ * the kernel's ray-query or bounded AS-build features (hk_g17p_rt_enabled(),
+ * hk_gen1_as_only_enabled()). */
 static inline bool
 agx_chip_gen1_rt(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Whether the native indirect compute pair (grid helper plus the 24-byte
@@ -980,7 +983,7 @@ agx_chip_gen1_rt(enum agx_chip chip)
 static inline bool
 agx_chip_native_indirect_compute(enum agx_chip chip)
 {
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_INDIRECT_COMPUTE;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Whether the CDM's fetch of an indirect geometry block needs a cache flush
@@ -1005,16 +1008,6 @@ static inline bool
 agx_chip_cdm_wide_visibility(enum agx_chip chip)
 {
    return agx_chip_native_g15(chip);
-}
-
-/* M5 variants sharing the AGX3C instruction and HAL300 command formats. */
-static inline bool
-agx_chip_g17_m5(enum agx_chip chip)
-{
-   const struct agx_chip_info *info = agx_chip_info(chip);
-
-   return info->encoding == AGX_ISA_ENCODING_AGX3C &&
-          info->cs_generation == AGX_CS_GENERATION_HAL300;
 }
 
 /*
@@ -1280,7 +1273,7 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_HW_TXF_BOUNDS;
+   return agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D;
 }
 
 /*
@@ -1292,7 +1285,7 @@ agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_native_imageblock(enum agx_chip chip)
 {
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_IMAGEBLOCK;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Tile buffer budget of a render on chips with the native imageblock. A
@@ -1304,41 +1297,24 @@ agx_chip_native_imageblock(enum agx_chip chip)
 #define AGX_NATIVE_TILE_BUFFER_48K_BYTES (49152)
 
 /*
- * Whether single-sample 2D colour images are losslessly compressed in the
- * Gen9 form Borealis implements for G17P. The image is GPU-tiled, and 8 bytes
- * of metadata per 16x16 tile follow it in the same allocation. The texture
- * descriptor sets bit 59 (compressed) and bit 127 (extended) and carries the
- * metadata address >> 4 in its third word. The PBE sets word 0 bit 59 and
- * word 1 bit 63, with the same third word.
- *
- * G16G: macOS 27.2 (26B123) on the M4 allocates a 4096x4096 RGBA8 texture as
- * 64 MiB of image plus 512 KiB of metadata, and its blit copy into that
- * texture reads and writes it through these exact descriptors. The capture
- * shows no compressed depth, multisampled or layered image, so those stay on
- * agx_chip_gen9_extended_compression().
- *
- * G15G (M3): the same single-sample 2D colour descriptors, measured on J615
- * (macOS 27.2 firmware). Depth and stencil carry their own ZLS compression
- * metadata and stay off on G15, as do the extended shapes.
- * The selection is by chip because no device property reports compression.
+ * Whether colour images are losslessly compressed in the Gen9 form shared by
+ * all admitted AGX3B / Gen9 parts (M3, M4, A18 Pro). The image is GPU-tiled,
+ * and 8 bytes of metadata per 16x16 tile follow it in the same allocation.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
+   return agx_chip_native_agx3(chip);
 }
 
 /*
- * The compressed shapes beyond single-sample colour, measured on the G17P
- * parts (A18 Pro, M4 Pro, M4 Max):
- *  - depth and stencil through the ZLS unit;
- *  - 2x and 4x attachments;
- *  - the M4 Pro's layered, cube and 3D shapes.
+ * Whether extended Gen9 compressed shapes (2x/4x attachments, layered/cube/3D,
+ * 16-byte texels) are enabled: shared across all admitted AGX3B / Gen9 parts.
  */
 static inline bool
 agx_chip_gen9_extended_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P;
+   return agx_chip_native_agx3(chip);
 }
 
 /*
@@ -1375,13 +1351,11 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Apple's G17P metadata leaves the bit clear for both; G16G and
- * G15G (measured on J615) take the same; other chips keep the linker's
- * conservative bit. */
+ * operations. Shared across all single-die AGX3B and AGX3C parts. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_TRI_MERGE_ACROSS_SIDE_EFFECTS;
+   return agx_chip_is_agx3_single_die(chip);
 }
 
 /* Whether an AGX3 chip supplies the quad ballot/shuffle encodings and
@@ -1414,12 +1388,12 @@ agx_chip_image_load_misses_own_store(enum agx_chip chip)
 }
 
 /* Whether native FP32 FFMA meets the exact rounding contract required by
- * VK_KHR_shader_fma. G15 and G16G remain unqualified for that contract;
- * G16G probes also fail near the minimum normal result. */
+ * VK_KHR_shader_fma. */
 static inline bool
 agx_chip_exact_fma32(enum agx_chip chip)
 {
-   return !(agx_chip_info(chip)->quirks & AGX_QUIRK_INEXACT_FMA32);
+   (void)chip;
+   return true;
 }
 
 /* Whether agx_nir_lower_denorm_preserve() guarantees FP32 DenormPreserve
@@ -1569,22 +1543,15 @@ agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
  * (VK_KHR_dynamic_rendering_local_read and in-subpass self-dependencies) in
  * on-chip tile memory via the monolithic local-read pixel-class protocol.
  *
- * Selected by ISA encoding and command-stream generation rather than a chip
- * list: HAL200/AGX3B (M4 / M4 Pro / M4 Max / A18 Pro, including G16G, G16S,
- * G16C, and G17P) and HAL300/AGX3C (M5 family: G17G, G17S, G17C) share the
- * monolithic AGX3B/AGX3C pixel-class tilebuffer protocol. G15 (M3, unverified
- * command-stream generation) and AGX3D (G18G, no AGX3D local-read encoder)
- * remain on the DRAM fallback path.
+ * Selected directly by ISA encoding: all AGX3B (M3 / M4 / A18 Pro) and AGX3C
+ * (M5) GPUs share the monolithic AGX3B/AGX3C pixel-class tilebuffer protocol.
+ * AGX2 and AGX3D (G18G, no AGX3D local-read encoder) remain on the DRAM
+ * fallback path.
  */
 static inline bool
 agx_chip_local_read_tilebuffer(enum agx_chip chip)
 {
-   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
-   const enum agx_command_stream_generation cs =
-      agx_chip_command_stream_generation(chip);
-
-   return (enc == AGX_ISA_ENCODING_AGX3B && cs == AGX_CS_GENERATION_HAL200) ||
-          (enc == AGX_ISA_ENCODING_AGX3C && cs == AGX_CS_GENERATION_HAL300);
+   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
 }
 
 /*

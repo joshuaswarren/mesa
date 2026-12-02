@@ -64,6 +64,10 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
 #else
 #define VERTICES 3u
 #endif
+/* G15 leaf layout: records at the child slot (HK_AGX3_LEAF_RECORD_SLOT_*). */
+#ifndef HK_AGX3_RECORDS_FIRST
+#define HK_AGX3_RECORDS_FIRST 0
+#endif
 layout(local_size_x = 8 * JOBS) in;
 layout(push_constant) uniform CONSTS
 {
@@ -583,7 +587,13 @@ main()
    if (leaf && lane < count) {
       /* The record: its header, the four x, y and z coordinates, then the
        * geometry and the two primitive words, as four 16-byte stores. */
-      uint64_t geometry = children + uint64_t(blocks + lane) * 64ul;
+#if HK_AGX3_RECORDS_FIRST
+      uint64_t geometry = children +
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, lane)) * 64ul;
+#else
+      uint64_t geometry = children +
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane)) * 64ul;
+#endif
       uvec3 p0 = floatBitsToUint(my_vertices[0]);
       uvec3 p1 = floatBitsToUint(my_vertices[1]);
       uvec3 p2 = floatBitsToUint(my_vertices[2]);
@@ -602,7 +612,11 @@ main()
        * the slots of triangles it does not have; each lane writes its own
        * triangle's three words. */
       uint block = lane / capacity, in_block = lane % capacity;
-      uint64_t qtb = children + uint64_t(block) * 64ul;
+#if HK_AGX3_RECORDS_FIRST
+      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)) * 64ul;
+#else
+      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
+#endif
       if (in_block == 0u) {
          store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
                              (floatBitsToUint(qbase.y) >> 16) |
