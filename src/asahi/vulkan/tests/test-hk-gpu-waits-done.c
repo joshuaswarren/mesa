@@ -56,7 +56,8 @@ publish_completion(struct hk_device *dev, struct hk_queue *queue,
                    const struct vk_sync_signal *signals)
 {
    hk_gpu_waits_begin_submit(dev, count);
-   hk_gpu_waits_end_submit(dev, queue, count, signals, VK_SUCCESS, true, point);
+   hk_gpu_waits_end_submit(dev, queue, count, signals, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, point);
 }
 
 struct thread_gate {
@@ -386,7 +387,8 @@ test_submit_signal_failure(void)
    mock_forward_result = VK_ERROR_UNKNOWN;
    T("forwarding an error fence preserves the failed submit result",
      hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit,
-                                     VK_ERROR_DEVICE_LOST, true, 3,
+                                     VK_ERROR_DEVICE_LOST,
+                                     HK_GPU_WAITS_ORDERED_ALL, 3,
                                      mock_forward_signals) == VK_ERROR_DEVICE_LOST);
    T("waiting on the forwarded error fence does not advance completion",
      binary.type->wait(&f->dev.vk, &binary, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
@@ -396,7 +398,8 @@ test_submit_signal_failure(void)
    mock_forward_expect_tag = true;
    T("a failed transfer propagates its error and removes completion tags",
      hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit, VK_SUCCESS,
-                                     true, 4, mock_forward_signals) ==
+                                     HK_GPU_WAITS_ORDERED_ALL, 4,
+                                     mock_forward_signals) ==
         VK_ERROR_UNKNOWN &&
      !has_done_tag(&f->dev.gpu_waits, &binary));
 
@@ -467,7 +470,7 @@ test_wait_during_install(bool forward)
       result = mock_install_signal(&f->dev, &f->q1, &submit);
    }
    result = hk_queue_finish_submit_signals(
-      &f->dev, &f->q1, &submit, result, true, 2,
+      &f->dev, &f->q1, &submit, result, HK_GPU_WAITS_ORDERED_ALL, 2,
       forward ? mock_install_signal : NULL);
    thrd_join(mock_install_waiter, NULL);
    mock_wait_gate = NULL;
@@ -577,7 +580,7 @@ test_opaque_fd_export_interleaved(void)
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
    uint64_t floor[HK_SYNC_NUM_SQ] = {0};
    T("an unshared binary can supply a same-queue prefix",
-     hk_gpu_waits_take(&f->dev, &f->q1, &binary, floor) &&
+     hk_gpu_waits_take(&f->dev, &f->q1, &binary, 0, floor) &&
      floor[HK_SYNC_CDM] == 7);
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
 
@@ -586,14 +589,14 @@ test_opaque_fd_export_interleaved(void)
       abort();
    thread_gate_wait(&entered);
    thread_gate_enter(&race.gate);
-   const bool taken = hk_gpu_waits_take(&f->dev, &f->q1, &binary, floor);
+   const bool taken = hk_gpu_waits_take(&f->dev, &f->q1, &binary, 0, floor);
    publish_completion(&f->dev, &f->q1, 3, 1, &signal);
    thrd_join(exporter, NULL);
 
    T("take racing opaque export cannot use the exported prefix",
      race.result == VK_SUCCESS && !taken);
    T("submitting after opaque export cannot restore either tag",
-     !hk_gpu_waits_take(&f->dev, &f->q1, &binary, floor) &&
+     !hk_gpu_waits_take(&f->dev, &f->q1, &binary, 0, floor) &&
      !has_done_tag(&f->dev.gpu_waits, &binary));
 
    mock_export_gate = NULL;

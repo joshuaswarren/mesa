@@ -294,7 +294,7 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   VkResult result, bool binary_eligible, uint64_t queue_point,
+   VkResult result, unsigned ordered, uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
 {
@@ -311,7 +311,7 @@ hk_queue_finish_submit_signals(
    }
 
    hk_gpu_waits_end_submit(dev, queue, submit->signal_count, submit->signals,
-                           result, binary_eligible, queue_point);
+                           result, ordered, queue_point);
    return result;
 }
 

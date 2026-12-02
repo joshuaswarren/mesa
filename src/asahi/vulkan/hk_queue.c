@@ -137,10 +137,17 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    if (submit->wait_count)
       queue->drm.empty_wait_point = queue->drm.timeline_value;
 
-   /* The signals also cover these waits, which no ordinal names. */
+   /* The signals also cover these waits, which no ordinal names. Without
+    * waits they cover exactly the queue's earlier submissions, which the
+    * ordinals name for timeline records; a later submission still waits
+    * for an earlier empty_wait_point itself (hk_gpu_waits.h). */
    hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
+   const unsigned ordered =
+      !submit->wait_count && queue->sync.exact_prior && !queue->sib.used
+         ? HK_GPU_WAITS_ORDERED_TIMELINE
+         : 0;
    return hk_queue_finish_submit_signals(dev, queue, submit, VK_SUCCESS,
-                                         false, 0, queue_signal_timeline);
+                                         ordered, 0, queue_signal_timeline);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -2260,7 +2267,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       alloca((submit->wait_count + kernel_signal_count + 3) *
              sizeof(struct drm_asahi_sync));
 
-   /* Same-queue binary waits become prior floors (hk_gpu_waits.h). Only while
+   /* Same-queue waits become prior floors (hk_gpu_waits.h). Only while
     * every earlier submission stayed on the primary kernel queue with exact
     * ordinals continuing from the signal: not across a kernel queue
     * replacement, not after a sibling kernel queue has run, not on a split
@@ -2300,7 +2307,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       /* The kernel rejects the submission if we try to wait on the same
-       * timeline semaphore at multiple points.
+       * timeline semaphore at multiple points: only the largest value of
+       * a timeline is waited for, which covers the others.
        *
        * TODO: Can we relax the UAPI?
        *
@@ -2321,11 +2329,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
          if (skip)
             continue;
-      } else if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
-                                   submit->waits[i].sync, wait_floor)) {
-         /* Without gpu_waits this only consumes the wait's record. */
-         continue;
       }
+
+      /* Same-queue waits become prior floors. Without gpu_waits this only
+       * consumes a binary wait's record. */
+      if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
+                            submit->waits[i].sync, submit->waits[i].wait_value,
+                            wait_floor))
+         continue;
 
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
@@ -3104,7 +3115,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool has_signals = submit->signal_count > 0;
    const bool forward_signals = has_signals && cumulative_signals &&
                                 !kernel_cumulative;
-   const bool binary_eligible = gpu_waits_ok && !sib_target;
+   /* The ordinals cover the signals on the primary kernel queue. */
+   const unsigned signals_ordered =
+      gpu_waits_ok && !sib_target ? HK_GPU_WAITS_ORDERED_ALL : 0;
    const bool completion_eligible =
       (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
@@ -3126,7 +3139,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, result,
+         signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -3153,7 +3167,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, result,
+         signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
          queue_signal_timeline);
    }
