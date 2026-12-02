@@ -13056,7 +13056,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    const bool agx3b = byte_indices;
    const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
-   const bool runtime_loop_opts = agx3_compute_opts || (m5 && !g18_scans);
+   const bool runtime_loop_opts = (agx3b || m5) && !g18_scans;
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
       .expensive_alu_ok = true,
@@ -21911,8 +21911,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       *post_opt_nir_out = NULL;
    const unsigned factor = 8;
    const bool agx3_native =
-      ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        mesa_shader_stage_is_compute(nir->info.stage)) ||
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !key->dev.emit_agx3d;
    if (!agx3_native || !agx_nir_has_loop(nir)) {
