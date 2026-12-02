@@ -5250,6 +5250,128 @@ hk_ubo_desc_can_uniform_dma(nir_def *desc, uint8_t static_set_mask)
  * neighboring fields share one bounds check and base select, while masking the
  * offset into the 64 KiB zero page keeps out-of-bounds loads within the zero
  * page without clamping the offset inside the select. */
+static unsigned
+ubo_index_trailing_zeros(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s)) {
+      uint32_t v = (uint32_t)nir_scalar_as_uint(s);
+      return v ? (unsigned)__builtin_ctz(v) : 32u;
+   }
+   if (!depth || !nir_scalar_is_alu(s) || s.def->bit_size != 32)
+      return 0;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_mov:
+      return ubo_index_trailing_zeros(nir_scalar_chase_alu_src(s, 0),
+                                      depth - 1);
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior:
+   case nir_op_ixor: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || b.def->bit_size != 32)
+         return 0;
+      return MIN2(ubo_index_trailing_zeros(a, depth - 1),
+                  ubo_index_trailing_zeros(b, depth - 1));
+   }
+   case nir_op_iand: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || b.def->bit_size != 32)
+         return 0;
+      return MAX2(ubo_index_trailing_zeros(a, depth - 1),
+                  ubo_index_trailing_zeros(b, depth - 1));
+   }
+   case nir_op_imul: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || b.def->bit_size != 32)
+         return 0;
+      return MIN2(ubo_index_trailing_zeros(a, depth - 1) +
+                     ubo_index_trailing_zeros(b, depth - 1),
+                  32u);
+   }
+   case nir_op_amul: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || b.def->bit_size != 32)
+         return 0;
+      return MIN2(MIN2(ubo_index_trailing_zeros(a, depth - 1), 24u) +
+                     MIN2(ubo_index_trailing_zeros(b, depth - 1), 24u),
+                  32u);
+   }
+   case nir_op_ishl: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || !nir_scalar_is_const(sh))
+         return 0;
+      return MIN2(ubo_index_trailing_zeros(a, depth - 1) +
+                     ((uint32_t)nir_scalar_as_uint(sh) & 31u),
+                  32u);
+   }
+   case nir_op_ushr: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (a.def->bit_size != 32 || !nir_scalar_is_const(sh))
+         return 0;
+      unsigned bits = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+      unsigned tz = ubo_index_trailing_zeros(a, depth - 1);
+      return tz >= 32u ? 32u : (tz > bits ? tz - bits : 0u);
+   }
+   case nir_op_bcsel: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 2);
+      if (a.def->bit_size != 32 || b.def->bit_size != 32)
+         return 0;
+      return MIN2(ubo_index_trailing_zeros(a, depth - 1),
+                  ubo_index_trailing_zeros(b, depth - 1));
+   }
+   default:
+      return 0;
+   }
+}
+
+/* Decompose a 32-bit UBO vec4 array index into an aligned base (trailing zeros
+ * >= align_bits) plus a 32-bit constant offset so sibling loads inside the same
+ * 64-byte (or 32-byte) UBO alignment granule share one bounds check and safe
+ * base select. */
+static bool
+peel_aligned_ubo_index(nir_scalar s, unsigned align_bits, unsigned depth,
+                       nir_scalar *base_out, uint32_t *off_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (depth && nir_scalar_is_alu(s) && s.def->bit_size == 32) {
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd || op == nir_op_ior) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar k = nir_scalar_chase_alu_src(s, i);
+            nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+            if (!nir_scalar_is_const(k) || nir_scalar_is_const(other))
+               continue;
+            const uint32_t c = (uint32_t)nir_scalar_as_uint(k);
+            if (op == nir_op_ior) {
+               const unsigned tz = ubo_index_trailing_zeros(other, 6);
+               if (tz < 32u && (c >> tz) != 0)
+                  continue;
+            }
+            if (peel_aligned_ubo_index(other, align_bits, depth - 1, base_out,
+                                       off_out)) {
+               *off_out += c;
+               return true;
+            }
+         }
+      }
+   }
+
+   if (ubo_index_trailing_zeros(s, 6) >= align_bits) {
+      *base_out = s;
+      *off_out = 0;
+      return true;
+   }
+   return false;
+}
+
 static bool
 hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -5385,6 +5507,7 @@ hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       STATIC_ASSERT((AGX_ZERO_PAGE_SIZE & (AGX_ZERO_PAGE_SIZE - 1)) == 0);
       STATIC_ASSERT(HK_MIN_UBO_ALIGNMENT <= AGX_ZERO_PAGE_SIZE);
       const unsigned record_elems = HK_MIN_UBO_ALIGNMENT / 16;
+      const unsigned align_bits = util_logbase2(record_elems);
       nir_def *desc = root->parent.ssa;
       nir_def *base = nir_pack_64_2x32_split(b, nir_channel(b, desc, 0),
                                              nir_channel(b, desc, 1));
@@ -5392,7 +5515,11 @@ hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *idx = leaf->arr.index.ssa;
       /* Round the descriptor's size using the advertised HK_MIN_UBO_ALIGNMENT
        * granule and cap at AGX_ZERO_PAGE_SIZE / 16 so oversized bindings
-       * cannot alias past the 64 KiB mask. */
+       * cannot alias past the 64 KiB mask. Because elements is a multiple of
+       * record_elems (and any power-of-two divisor group_elems), idx < elements
+       * equals record_idx < elements whenever idx = record_idx + lane with
+       * record_idx aligned to group_elems and 0 <= lane < group_elems (even
+       * across 32-bit wrap of record_idx). */
       nir_def *elements = nir_iadd(
          b, nir_iand_imm(b, nir_ushr_imm(b, bound, 4), ~(record_elems - 1)),
          nir_bcsel(
@@ -5401,15 +5528,40 @@ hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                         0),
             nir_imm_int(b, record_elems), nir_imm_int(b, 0)));
       elements = nir_umin(b, elements, nir_imm_int(b, AGX_ZERO_PAGE_SIZE / 16));
-      nir_def *valid = nir_ult(b, idx, elements);
+
+      nir_def *record_idx = idx;
+      uint32_t lane = 0;
+      nir_scalar aligned_base;
+      uint32_t aligned_off = 0;
+      unsigned group_elems = record_elems;
+      bool peeled = peel_aligned_ubo_index(nir_get_scalar(idx, 0), align_bits,
+                                           4, &aligned_base, &aligned_off);
+      if (!peeled && align_bits > 1) {
+         group_elems = 2;
+         peeled = peel_aligned_ubo_index(nir_get_scalar(idx, 0), 1, 4,
+                                         &aligned_base, &aligned_off);
+      }
+      if (peeled && aligned_off != 0) {
+         lane = aligned_off & (group_elems - 1);
+         const uint32_t record_off = aligned_off & ~(group_elems - 1);
+         nir_def *base_def = nir_channel(b, aligned_base.def, aligned_base.comp);
+         record_idx =
+            record_off ? nir_iadd_imm(b, base_def, record_off) : base_def;
+      }
+
+      nir_def *valid = nir_ult(b, record_idx, elements);
       nir_def *safe = nir_bcsel(b, valid, base,
                                 nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-      nir_def *element = nir_iand_imm(b, idx, AGX_ZERO_PAGE_SIZE / 16 - 1);
+      nir_def *element =
+         nir_iand_imm(b, record_idx, AGX_ZERO_PAGE_SIZE / 16 - 1);
       nir_def *byte = nir_ishl_imm(b, element, 4);
+      nir_def *load_base =
+         lane ? nir_iadd_imm(b, safe, (uint64_t)lane * 16) : safe;
       const bool can_speculate = ubo_root_always_valid(desc);
       nir_def *value = nir_load_global_constant(
-         b, intr->num_components, 32, nir_iadd(b, safe, nir_u2u64(b, byte)),
-         .align_mul = 16, .align_offset = 0,
+         b, intr->num_components, 32,
+         nir_iadd(b, load_base, nir_u2u64(b, byte)), .align_mul = 16,
+         .align_offset = 0,
          .access = nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE |
                    ACCESS_CAN_REORDER |
                    (can_speculate ? ACCESS_CAN_SPECULATE : 0));

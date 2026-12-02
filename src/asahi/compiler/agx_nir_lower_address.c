@@ -748,11 +748,15 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
             continue;
 
          const int64_t c = nir_scalar_as_int(k);
-         if (!sign_extend &&
-             (c < 0 || (!is_amul_sum(rest, 0) &&
-                        !u32_add_no_wrap(options, access, offset, rest,
-                                         (uint32_t)c))))
+         if (sign_extend) {
+            if (options->checked_offsets ||
+                !nir_def_as_alu(offset.def)->no_signed_wrap)
+               return;
+         } else if (c < 0 || (!is_amul_sum(rest, 0) &&
+                              !u32_add_no_wrap(options, access, offset, rest,
+                                               (uint32_t)c))) {
             return;
+         }
 
          byte_offset = c * (INT64_C(1) << scale);
          offset = nir_scalar_chase_movs(rest);
@@ -858,12 +862,39 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned format_shift = util_logbase2(util_format_get_blocksize(format));
 
    nir_src *orig_offset = nir_get_io_offset_src(intr);
-   nir_scalar base = nir_scalar_resolved(orig_offset->ssa, 0);
-   struct match match = {.base = base};
+   nir_scalar orig_base = nir_scalar_resolved(orig_offset->ssa, 0);
+   nir_scalar base = orig_base;
+   struct match match = {.base = orig_base};
    bool shift_must_match =
       (intr->intrinsic == nir_intrinsic_global_atomic) ||
       (intr->intrinsic == nir_intrinsic_global_atomic_swap);
    unsigned max_shift = format_shift + (shift_must_match ? 0 : 2);
+   int64_t outer_byte_offset = 0;
+
+   /* If algebraic reassociation placed a small 64-bit byte offset outside an
+    * indexed sum ((p + i) + c), peel c before matching the indexed address so
+    * it can fold into the hardware byte offset alongside the scaled index. */
+   if (options->byte_offsets && !shift_must_match &&
+       intr->intrinsic != nir_intrinsic_global_atomic &&
+       intr->intrinsic != nir_intrinsic_global_atomic_swap &&
+       base.def->bit_size == 64 && nir_scalar_is_alu(base) &&
+       nir_scalar_alu_op(base) == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(base, i);
+         nir_scalar inner = nir_scalar_chase_alu_src(base, 1 - i);
+         if (!nir_scalar_is_const(k) || !nir_scalar_is_alu(inner))
+            continue;
+         const nir_op inner_op = nir_scalar_alu_op(inner);
+         if (inner_op != nir_op_iadd && inner_op != nir_op_ulea_agx)
+            continue;
+         const int64_t c = nir_scalar_as_int(k);
+         if (c >= INT16_MIN && c <= INT16_MAX) {
+            outer_byte_offset = c;
+            base = inner;
+         }
+         break;
+      }
+   }
 
    if (nir_scalar_is_alu(base)) {
       nir_op op = nir_scalar_alu_op(base);
@@ -942,7 +973,8 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
             int64_t raw_scalar = nir_scalar_as_uint(const_scalar);
             assert(raw_scalar != 0 && "must have been optimized out");
 
-            uint32_t shift = MIN2(__builtin_ctz(raw_scalar), max_shift);
+            uint32_t shift =
+               MIN2((uint32_t)__builtin_ctzll((uint64_t)raw_scalar), max_shift);
             int64_t k = raw_scalar >> shift;
 
             /* See if the reduced scalar is from a sign extension. We must have
@@ -966,10 +998,34 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 matched:
 
+   if (outer_byte_offset != 0) {
+      if (match.offset.def != NULL) {
+         match.byte_offset = outer_byte_offset;
+      } else {
+         /* Inner expression did not yield an indexed address; keep orig_base
+          * untouched (do not drop the outer constant). */
+         match.base = orig_base;
+      }
+   }
+
    if (options->byte_offsets && !shift_must_match &&
        intr->intrinsic != nir_intrinsic_global_atomic &&
        intr->intrinsic != nir_intrinsic_global_atomic_swap) {
+      int16_t saved_outer = match.byte_offset;
+      match.byte_offset = 0;
       fold_byte_offset(b, options, intr, &match, format_shift, max_shift);
+      if (saved_outer != 0) {
+         int64_t sum = (int64_t)match.byte_offset + saved_outer;
+         if (sum >= INT16_MIN && sum <= INT16_MAX) {
+            match.byte_offset = sum;
+         } else {
+            match.base = orig_base;
+            match.offset.def = NULL;
+            match.shift = 0;
+            match.byte_offset = 0;
+            match.sign_extend = false;
+         }
+      }
 
       /* A constant added to the base, as to a pointer before it is indexed
        * ((p + 16) + i): the byte offset adds it after the index in the same
