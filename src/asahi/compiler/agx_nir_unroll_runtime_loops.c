@@ -1979,17 +1979,9 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
            count_instrs(outer) <= 80 &&
            loop_is_compact_branchless_load_loop(inner, cl.nif)));
       const bool split_peel4 = split_small && f >= 8;
-      nir_def *cond4 = NULL, *cond3 = NULL, *cond3_outer = NULL;
+      nir_def *cond3_outer = NULL;
       unsigned inner_ord = 0;
       if (split_small) {
-         if (split_peel4) {
-            nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4);
-            if (cl.rel == REL_LT || cl.rel == REL_LE)
-               cond4 = cl.is_unsigned ? nir_ult(&b, iv0, g4) : nir_ilt(&b, iv0, g4);
-            else
-               cond4 = cl.is_unsigned ? nir_ult(&b, g4, iv0) : nir_ilt(&b, g4, iv0);
-         }
-         cond3 = exact_trip_cond(&b, &cl, iv0, bound, 3);
          bool found_ord = loop_ordinal_in_list(&outer->body, inner, &inner_ord);
          assert(found_ord);
 
@@ -2046,10 +2038,14 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
       if (split_small) {
          b.cursor = nir_before_cf_list(&nif->else_list);
          nir_if *nif4 = NULL;
+         /* The wide path never uses the small-window predicates. */
          if (split_peel4) {
+            nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4);
+            nir_def *cond4 = emit_guard_cont(&b, &cl, iv0, g4, true);
             nif4 = nir_push_if(&b, cond4);
             nir_push_else(&b, nif4);
          }
+         nir_def *cond3 = exact_trip_cond(&b, &cl, iv0, bound, 3);
          nir_if *nif3 = nir_push_if(&b, cond3);
          nir_pop_if(&b, nif3);
          if (nif4)
