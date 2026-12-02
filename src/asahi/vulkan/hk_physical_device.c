@@ -530,6 +530,12 @@ hk_get_device_features(
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = false,
 
+      /* VK_EXT_shader_float8 */
+      .shaderFloat8 = supported_extensions->EXT_shader_float8,
+      .shaderFloat8CooperativeMatrix =
+         supported_extensions->EXT_shader_float8 &&
+         supported_extensions->KHR_cooperative_matrix,
+
       /* VK_NV_cooperative_matrix2: each feature is enabled where it is
        * implemented. */
       .cooperativeMatrixWorkgroupScope = supported_extensions->NV_cooperative_matrix2,
@@ -1846,8 +1852,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * fill page, as G17P does: a store or copy into an unbound page is read
     * back afterwards, and through the writable alias any unbound page returns
     * what another one received.  Same rule as G17P. */
-   if (dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-       dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X)
+   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
@@ -2268,6 +2273,23 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    }
    const dev_t render_dev = st.st_rdev;
 
+   /* The GPU's own primary node has no KMS, but it is the device node
+    * VK_EXT_physical_device_drm names; compositors (gamescope) need it to
+    * identify the device.
+    */
+   bool has_primary = false;
+   dev_t primary_dev = 0;
+   if (drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+      if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
+         result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                            "fstat() failed on %s: %m",
+                            drm_device->nodes[DRM_NODE_PRIMARY]);
+         goto fail_fd;
+      }
+      has_primary = true;
+      primary_dev = st.st_rdev;
+   }
+
    struct hk_physical_device *pdev =
       vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -2296,7 +2318,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
-   if (hk_g16s_as_enabled(&pdev->dev) || hk_g16g_as_enabled(&pdev->dev)) {
+   if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
    }
@@ -2333,6 +2355,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * encodings. */
    supported_extensions.KHR_shader_bfloat16 =
       agx_chip_cooperative_matrix_supported(pdev->dev.chip);
+
+   /* FP8 conversions are lowered in NIR across all encodings; FP8 cooperative
+    * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
+   supported_extensions.EXT_shader_float8 = true;
 
    /* Most of VK_NV_cooperative_matrix2 (flexible dimensions, tensor
     * addressing, block loads, per-element operations, reductions) is lowered
@@ -2389,6 +2415,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    properties.drmHasRender = true;
    properties.drmRenderMajor = major(render_dev);
    properties.drmRenderMinor = minor(render_dev);
+   properties.drmHasPrimary = has_primary;
+   properties.drmPrimaryMajor = major(primary_dev);
+   properties.drmPrimaryMinor = minor(primary_dev);
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,
@@ -2841,6 +2870,33 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             }
          }
       }
+      if (pdev->vk.supported_features.shaderFloat8CooperativeMatrix) {
+         const struct {
+            VkComponentTypeKHR a, b, c;
+         } fp8_configs[] = {
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT},
+         };
+         for (unsigned size = max_size; size >= 8; size /= 2) {
+            for (unsigned i = 0; i < ARRAY_SIZE(fp8_configs); ++i) {
+               vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+                  *p = (VkCooperativeMatrixPropertiesKHR) {
+                     .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                     .MSize = size, .NSize = size, .KSize = size,
+                     .AType = fp8_configs[i].a,
+                     .BType = fp8_configs[i].b,
+                     .CType = fp8_configs[i].c,
+                     .ResultType = fp8_configs[i].c,
+                     .saturatingAccumulation = VK_FALSE,
+                     .scope = VK_SCOPE_SUBGROUP_KHR,
+                  };
+               }
+            }
+         }
+      }
       for (unsigned size = max_size; size >= 8; size /= 2) {
          const VkComponentTypeKHR types[] = {VK_COMPONENT_TYPE_FLOAT16_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR};
@@ -2907,6 +2963,7 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
+   const bool fp8 = pdev->vk.supported_features.shaderFloat8CooperativeMatrix;
    const struct {
       VkComponentTypeKHR a, b, c;
       VkBool32 sat;
@@ -2917,6 +2974,10 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
       {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR, VK_FALSE},
@@ -2930,6 +2991,11 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
       if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                     configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+         continue;
+      if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                   configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
          continue;
       vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
          *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
@@ -2955,6 +3021,11 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
             if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+               continue;
+            if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                         configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
                continue;
             /* 32x16@128 and 32x32@256 split to 8x8 subgroup tiles; iGeMM16x16x16 is 16x16 only. */
             if (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||

@@ -27,6 +27,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include "util/macros.h"
+#include "util/u_atomic.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -348,6 +349,27 @@ struct vk_sync {
     */
    uint64_t pending_value;
 };
+
+/* Sharing flags can change while the sync is in use by another thread. */
+static inline enum vk_sync_flags
+vk_sync_get_flags(const struct vk_sync *sync)
+{
+   return (enum vk_sync_flags)p_atomic_read(&sync->flags);
+}
+
+static inline void
+vk_sync_add_flags(struct vk_sync *sync, enum vk_sync_flags flags)
+{
+   enum vk_sync_flags old = vk_sync_get_flags(sync);
+   while ((old & flags) != flags) {
+      const enum vk_sync_flags next = (enum vk_sync_flags)(old | flags);
+      const enum vk_sync_flags seen =
+         (enum vk_sync_flags)p_atomic_cmpxchg(&sync->flags, old, next);
+      if (seen == old)
+         break;
+      old = seen;
+   }
+}
 
 /* See VkSemaphoreSubmitInfo */
 struct vk_sync_wait {

@@ -204,7 +204,7 @@ query_feedback_disables_color_compression(struct hk_physical_device *pdev)
 static void
 check_r11g11b10_eot_class(const struct agx_device *dev)
 {
-   const bool own_class = agx_chip_native_hal200(dev->chip);
+   const bool own_class = agx_chip_native_agx3(dev->chip);
    assert(hk_eot_r11g11b10_own_class(dev) == own_class);
 
    const enum pipe_format pbe =
@@ -282,14 +282,8 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
 {
    const enum agx_chip chip = pdev->dev.chip;
    const bool nocompress = (pdev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
-   const bool hal200 =
-      !nocompress &&
-      agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION);
+   const bool gen9 = !nocompress && agx_chip_native_agx3(chip);
    const bool m5 = !nocompress && agx_chip_g17_m5(chip);
-   /* G15G: the private 1x 2D colour subset only. */
-   const bool color_2d =
-      !nocompress &&
-      agx_chip_has_cap(chip, AGX_CAP_HAL200_COLOR_2D_COMPRESSION);
    const VkImageUsageFlags color_rt =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -297,30 +291,29 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-   /* 16-byte rgba32f colour compresses on native HAL200 (G16G and G17P) and
-    * on single-layer 2D M5 (hk_m5_color_compression_eligible); its cube form
-    * compresses on HAL200 alone (M5 rejects 16B cube-compat). 1-8B
-    * cube-compatible colour compresses on HAL200 and M5. All three stay plain
-    * on G15*, G18G, AGX2 and unadmitted parts. */
+   /* 16-byte rgba32f colour compresses on native AGX3B/Gen9 and on
+    * single-layer 2D M5 (hk_m5_color_compression_eligible); its cube form
+    * compresses on Gen9 alone (M5 rejects 16B cube-compat). 1-8B
+    * cube-compatible colour compresses on Gen9 and M5. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_R32G32B32A32_SFLOAT, 0,
-                                        color_rt) == (hal200 || m5));
+                                        color_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_R32G32B32A32_SFLOAT,
-             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, color_rt) == hal200);
+             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, color_rt) == gen9);
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_R8G8B8A8_UNORM,
              VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, color_rt) ==
-          (hal200 || m5));
+          (gen9 || m5));
 
    assert(query_hic_detects_compression(pdev, VK_FORMAT_R8G8B8A8_UNORM, 0,
                                         VK_IMAGE_USAGE_SAMPLED_BIT) ==
-          (hal200 || m5 || color_2d));
+          (gen9 || m5));
 
-   /* Single-sample depth (d32f, d32s8) compresses across HAL200 and M5. */
+   /* Single-sample depth (d32f, d32s8) compresses across Gen9 and M5. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT, 0,
-                                        depth_rt) == (hal200 || m5));
+                                        depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
-                                        depth_rt) == (hal200 || m5));
+                                        depth_rt) == (gen9 || m5));
 
    /* DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED advertisement and feature
     * stripping (no storage/host-transfer) follow
@@ -382,8 +375,7 @@ check_image_creation(struct hk_physical_device *pdev)
    assert(!hk_image_from_handle(image)->planes[1].layout.compressed);
    hk_DestroyImage(device, image, NULL);
 
-   const bool expect_msaa_color =
-      agx_chip_has_cap(pdev->dev.chip, AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION);
+   const bool expect_msaa_color = agx_chip_native_agx3(pdev->dev.chip);
    VkImageCreateInfo msaa_color = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
@@ -497,18 +489,17 @@ main(void)
    pdev->vk.properties.framebufferDepthSampleCounts = 1 | 2 | 4;
    pdev->vk.properties.framebufferStencilSampleCounts = 1 | 2 | 4;
 
-   /* Native HAL200 (G16G, G17P) and every M5 SKU compress normal 2D colour
-    * render targets and drop compression when
-    * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present (G15G included, 1x 2D colour
-    * only). G15S/G15C and G18G keep 2D colour render targets plain in both
-    * queries. */
+   /* Native AGX3B/Gen9 (G15G/G15S/G15C/G16G/G17P) and every M5 SKU compress
+    * normal 2D colour render targets and drop compression when
+    * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present. G18G keeps 2D colour render
+    * targets plain in both queries. */
    const struct {
       enum agx_chip chip;
       bool expect_feedback_disables;
    } cases[] = {
       { AGX_CHIP_G15G, true },
-      { AGX_CHIP_G15S, false },
-      { AGX_CHIP_G15C, false },
+      { AGX_CHIP_G15S, true },
+      { AGX_CHIP_G15C, true },
       { AGX_CHIP_G16G, true },
       { AGX_CHIP_G17P, true },
       { AGX_CHIP_G17G, true },
@@ -525,7 +516,7 @@ main(void)
              cases[i].expect_feedback_disables);
       check_interchange_modifiers(pdev);
       check_r11g11b10_eot_class(&pdev->dev);
-      if (agx_chip_has_cap(pdev->dev.chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION))
+      if (agx_chip_native_agx3(pdev->dev.chip))
          check_image_creation(pdev);
       check_hal200_format_and_modifier_contracts(pdev);
    }

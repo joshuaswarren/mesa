@@ -13,12 +13,22 @@ struct libagx_xfb_counter_copy {
    DEVICE(uint32_t) src[4];
 };
 
+/* What libagx_write_u32s does with an entry. */
+enum libagx_imm_write_kind {
+   /* *address = value. */
+   LIBAGX_IMM_WRITE_STORE = 0,
+
+   /* Reset a poly_heap descriptor at address. On exhaustion, first set the
+    * device status word at the byte offset in value relative to address. */
+   LIBAGX_IMM_WRITE_HEAP_RESET = 1,
+};
+
 struct libagx_imm_write {
    DEVICE(uint32_t) address;
    uint32_t value;
-   /* i386 aligns uint64_t to 4 bytes in structs: without this word the host
-    * packs 12-byte elements while libagx_write_u32s reads 16-byte ones. */
-   uint32_t pad;
+   /* enum libagx_imm_write_kind. It also keeps the element 16 bytes on i386,
+    * which aligns uint64_t to 4 bytes in structs. */
+   uint32_t kind;
 };
 static_assert(sizeof(struct libagx_imm_write) == 16,
               "struct libagx_imm_write must match the device layout");

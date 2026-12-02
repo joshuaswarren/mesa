@@ -31,6 +31,7 @@
 struct hk_device;
 struct hk_queue;
 struct hk_cs;
+struct hk_sync_resolved;
 struct hk_shader;
 struct drm_asahi_cmd_render;
 struct drm_asahi_cmd_compute;
@@ -93,6 +94,7 @@ hk_frame_anatomy_begin_submit(struct hk_device *dev, struct hk_queue *queue,
  * one a query already owns). */
 void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              struct hk_device *dev, const struct hk_cs *cs,
+                             const struct hk_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
                              size_t header_offset);

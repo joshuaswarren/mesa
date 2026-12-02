@@ -26,25 +26,28 @@ libagx_tess_setup_indirect(
       *tcs_statistic += in_patches;
    }
 
-   size_t draw_stride = 5 * sizeof(uint32_t);
-   unsigned unrolled_patches = in_patches * instance_count;
+   uint64_t patches = (uint64_t)in_patches * instance_count;
+   uint64_t vertices = (uint64_t)count * instance_count;
+   uint64_t tcs_words = min(patches, (uint64_t)UINT32_MAX + 1) * p->tcs_stride_el;
+   uint vertex_stride = poly_tcs_in_size(1, vertex_outputs);
+   /* Each count must fit the downstream 32-bit dispatch and buffer fields. */
+   uint64_t alloc = UINT64_MAX;
+   if (patches <= UINT32_MAX && vertices <= UINT32_MAX && tcs_words <= UINT32_MAX)
+      alloc = tcs_words * 4 + patches * 8 + vertices * vertex_stride;
 
-   uint32_t alloc = 0;
-   uint32_t tcs_out_offs = alloc;
-   alloc += unrolled_patches * p->tcs_stride_el * 4;
+   uint offset = 0;
+   bool allocated = poly_heap_try_alloc_offs(p->heap, alloc, &offset);
+   if (!allocated) {
+      count = instance_count = in_patches = 0;
+      patches = 0;
+   }
 
-   uint32_t patch_coord_offs = alloc;
-   alloc += unrolled_patches * 4;
-
-   uint32_t count_offs = alloc;
-   alloc += unrolled_patches * sizeof(uint32_t);
-
-   uint vb_offs = alloc;
-   uint vb_size = poly_tcs_in_size(count * instance_count, vertex_outputs);
-   alloc += vb_size;
-
-   /* Allocate all patch calculations in one go */
-   global uchar *blob = poly_heap_alloc(p->heap, alloc);
+   unsigned unrolled_patches = patches;
+   uint tcs_out_offs = 0;
+   uint patch_coord_offs = patches * p->tcs_stride_el * 4;
+   uint count_offs = patch_coord_offs + patches * 4;
+   uint vb_offs = count_offs + patches * 4;
+   global uchar *blob = p->heap->base + offset;
 
    p->tcs_buffer = (global float *)(blob + tcs_out_offs);
    p->patches_per_instance = in_patches;
@@ -104,4 +107,11 @@ libagx_tess_setup_indirect(
    grids[15] = 64;
    grids[16] = 1;
    grids[17] = 1;
+
+   /* Gallium also uses this kernel. Preserve its abort notification after
+    * initializing the indirect records that follow this dispatch. */
+   if (!allocated) {
+      p->out_draws[0] = 0;
+      abort();
+   }
 }

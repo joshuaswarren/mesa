@@ -113,13 +113,12 @@ struct agx_ptr;
 struct hk_device;
 
 /* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
- * CPU-cached on chips with AGX_CAP_CACHED_CMD_MEMORY; recording cleans what it
- * wrote before submission (hk_cmd_buffer_publish_cached_uploads()). */
+ * CPU-cached on single-die AGX3 chips; recording cleans what it wrote before
+ * submission (hk_cmd_buffer_publish_cached_uploads()). */
 static inline bool
 hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
-   return agx_chip_has_cap(dev->chip, AGX_CAP_CACHED_CMD_MEMORY) &&
-          util_has_cache_ops();
+   return agx_chip_is_agx3_single_die(dev->chip) && util_has_cache_ops();
 }
 
 struct hk_cmd_pool;
