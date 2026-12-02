@@ -8369,6 +8369,31 @@ agx_graphics_tps_frame(const struct agx_device *dev,
    return dev->chip == AGX_CHIP_G18G ? ALIGN_POT(frame, 16) : frame;
 }
 
+static uint64_t
+agx_g17p_resource_pair_va(struct agx_batch *batch, mesa_shader_stage stage)
+{
+   const uint64_t texture_base = batch->stage_uniforms[stage].texture_base;
+   const uint64_t samplers = batch->samplers[stage];
+   if (!texture_base || !samplers)
+      return 0;
+
+   if (batch->g17p_resource_pair[stage].va &&
+       batch->g17p_resource_pair[stage].texture_base == texture_base &&
+       batch->g17p_resource_pair[stage].samplers == samplers)
+      return batch->g17p_resource_pair[stage].va;
+
+   const uint64_t pointers[2] = {texture_base, samplers};
+   const uint64_t va =
+      agx_pool_upload_aligned(&batch->pool, pointers, sizeof(pointers), 8);
+   if (!va)
+      return 0;
+
+   batch->g17p_resource_pair[stage].texture_base = texture_base;
+   batch->g17p_resource_pair[stage].samplers = samplers;
+   batch->g17p_resource_pair[stage].va = va;
+   return va;
+}
+
 /* A uniform range that agx_g17p_collect_graphics_uniform_ranges() did not
  * read from a system value table. */
 #define AGX_G17P_RANGE_NO_TABLE 0xff
@@ -8418,12 +8443,7 @@ agx_g17p_collect_graphics_uniform_ranges(
           (batch->ctx->stage[stage].custom_borders &&
            !cs->g17p_custom_border_emulation))
          return false;
-      const uint64_t pointers[2] = {
-         batch->stage_uniforms[stage].texture_base,
-         batch->samplers[stage],
-      };
-      const uint64_t pointer_va = agx_pool_upload_aligned(
-         &batch->pool, pointers, sizeof(pointers), 8);
+      const uint64_t pointer_va = agx_g17p_resource_pair_va(batch, stage);
       if (!pointer_va)
          return false;
       if (range_table)

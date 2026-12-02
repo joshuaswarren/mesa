@@ -656,6 +656,13 @@ struct agx_batch {
    uint32_t g17p_latched_vs_word0;
    uint32_t g17p_latched_vs_outputs[2];
 
+   /* Batch-local upload of the stage texture and sampler table addresses. */
+   struct {
+      uint64_t texture_base;
+      uint64_t samplers;
+      uint64_t va;
+   } g17p_resource_pair[MESA_SHADER_STAGES];
+
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
    struct {
