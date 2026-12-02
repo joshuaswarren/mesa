@@ -1297,41 +1297,24 @@ agx_chip_native_imageblock(enum agx_chip chip)
 #define AGX_NATIVE_TILE_BUFFER_48K_BYTES (49152)
 
 /*
- * Whether single-sample 2D colour images are losslessly compressed in the
- * Gen9 form Borealis implements for G17P. The image is GPU-tiled, and 8 bytes
- * of metadata per 16x16 tile follow it in the same allocation. The texture
- * descriptor sets bit 59 (compressed) and bit 127 (extended) and carries the
- * metadata address >> 4 in its third word. The PBE sets word 0 bit 59 and
- * word 1 bit 63, with the same third word.
- *
- * G16G: macOS 27.2 (26B123) on the M4 allocates a 4096x4096 RGBA8 texture as
- * 64 MiB of image plus 512 KiB of metadata, and its blit copy into that
- * texture reads and writes it through these exact descriptors. The capture
- * shows no compressed depth, multisampled or layered image, so those stay on
- * agx_chip_gen9_extended_compression().
- *
- * G15G (M3): the same single-sample 2D colour descriptors, measured on J615
- * (macOS 27.2 firmware). Depth and stencil carry their own ZLS compression
- * metadata and stay off on G15, as do the extended shapes.
- * The selection is by chip because no device property reports compression.
+ * Whether colour images are losslessly compressed in the Gen9 form shared by
+ * all admitted AGX3B / Gen9 parts (M3, M4, A18 Pro). The image is GPU-tiled,
+ * and 8 bytes of metadata per 16x16 tile follow it in the same allocation.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G || chip == AGX_CHIP_G15G;
+   return agx_chip_native_agx3(chip);
 }
 
 /*
- * The compressed shapes beyond single-sample colour, measured on the G17P
- * parts (A18 Pro, M4 Pro, M4 Max):
- *  - depth and stencil through the ZLS unit;
- *  - 2x and 4x attachments;
- *  - the M4 Pro's layered, cube and 3D shapes.
+ * Whether extended Gen9 compressed shapes (2x/4x attachments, layered/cube/3D,
+ * 16-byte texels) are enabled: shared across all admitted AGX3B / Gen9 parts.
  */
 static inline bool
 agx_chip_gen9_extended_compression(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P;
+   return agx_chip_native_agx3(chip);
 }
 
 /*
@@ -1560,22 +1543,15 @@ agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
  * (VK_KHR_dynamic_rendering_local_read and in-subpass self-dependencies) in
  * on-chip tile memory via the monolithic local-read pixel-class protocol.
  *
- * Selected by ISA encoding and command-stream generation rather than a chip
- * list: HAL200/AGX3B (M4 / M4 Pro / M4 Max / A18 Pro, including G16G, G16S,
- * G16C, and G17P) and HAL300/AGX3C (M5 family: G17G, G17S, G17C) share the
- * monolithic AGX3B/AGX3C pixel-class tilebuffer protocol. G15 (M3, unverified
- * command-stream generation) and AGX3D (G18G, no AGX3D local-read encoder)
- * remain on the DRAM fallback path.
+ * Selected directly by ISA encoding: all AGX3B (M3 / M4 / A18 Pro) and AGX3C
+ * (M5) GPUs share the monolithic AGX3B/AGX3C pixel-class tilebuffer protocol.
+ * AGX2 and AGX3D (G18G, no AGX3D local-read encoder) remain on the DRAM
+ * fallback path.
  */
 static inline bool
 agx_chip_local_read_tilebuffer(enum agx_chip chip)
 {
-   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
-   const enum agx_command_stream_generation cs =
-      agx_chip_command_stream_generation(chip);
-
-   return (enc == AGX_ISA_ENCODING_AGX3B && cs == AGX_CS_GENERATION_HAL200) ||
-          (enc == AGX_ISA_ENCODING_AGX3C && cs == AGX_CS_GENERATION_HAL300);
+   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
 }
 
 /*

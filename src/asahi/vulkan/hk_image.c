@@ -468,7 +468,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      (agx_chip_native_hal200(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
+      agx_chip_native_or_m5(dev->chip) &&
       allow_agx3 && hk_g17p_compression_depth_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
@@ -605,7 +605,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * correct once any other writer compresses its tiles. The storage PBE
     * descriptor is byte-identical to the end-of-tile one, so there is no
     * descriptor bit to fix this with. */
-   if (agx_chip_has_cap(dev->chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION))
+   if (agx_chip_native_agx3(dev->chip))
       return false;
 
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
@@ -1260,9 +1260,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
             .extent = {maxExtent.width, maxExtent.height, 1},
             .mipLevels = 1,
             .arrayLayers =
-               (agx_chip_has_cap(pdev->dev.chip,
-                                 AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
-                agx_chip_g17_m5(pdev->dev.chip)) &&
+               agx_chip_native_or_m5(pdev->dev.chip) &&
                      (pImageFormatInfo->flags &
                       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
                   ? 6
@@ -1389,10 +1387,9 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        !hk_chip_zeroed_compression_reads_zero(dev->chip))
       return false;
 
-   /* AGX3: native HAL200 (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G, G17P),
-    * G15G's private 1x 2D colour subset (AGX_CAP_HAL200_COLOR_2D_COMPRESSION)
-    * and M5 compress every image hk_g17p_compression.h admits. Other AGX3
-    * chips stay plain until their packets are recovered. */
+   /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and M5 (Gen10) compress
+    * every image hk_g17p_compression.h admits. Other AGX3 chips stay plain
+    * until their packets are recovered. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    bool allow_agx3 =

@@ -2255,7 +2255,7 @@ hk_compressed_mip_blit_supported(const struct hk_device *dev,
    const bool agx2 =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
       agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
-   if ((!agx2 && !agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION)) ||
+   if ((!agx2 && !agx_chip_native_agx3(chip)) ||
        info->regionCount == 0 ||
        !(src->planes[0].layout.compressed || dst->planes[0].layout.compressed))
       return false;
@@ -3421,8 +3421,7 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
        * tiles at least two texels wide keep it consecutive in memory. Pairs
        * are measured on HAL200 only; AGX2 keeps one texel per invocation. */
       const bool pairs =
-         agx_chip_has_cap(dev->dev.chip,
-                          AGX_CAP_HAL200_LOSSLESS_COMPRESSION) &&
+         agx_chip_native_agx3(dev->dev.chip) &&
          exact_2x2 && width % 2 == 0 && tiles.tile_width_log2 >= 1;
 
       const struct hk_g17p_mip_key key = {

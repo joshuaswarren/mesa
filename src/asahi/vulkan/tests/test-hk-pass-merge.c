@@ -24,10 +24,9 @@ main(void)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool hal200_or_m5 =
-         agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+      const bool native_or_m5 = agx_chip_native_or_m5(chip);
 
-      CHECK(hk_pass_merge_layout_proof_supported(chip) == hal200_or_m5);
+      CHECK(hk_pass_merge_layout_proof_supported(chip) == native_or_m5);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);
            ++si) {
@@ -42,7 +41,7 @@ main(void)
 
             /* Generic chip_id = 0 (conservative for reload defect). */
             const bool expect_generic =
-               hal200_or_m5 && valid_msaa &&
+               native_or_m5 && valid_msaa &&
                !(wide && agx_chip_uncovered_tile_ms_reload_defect(chip, 0, s));
             CHECK(hk_msaa_pass_merge_supported(chip, 0, s, b) ==
                   expect_generic);
@@ -89,10 +88,14 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(m5_chips[i], 0, 8, 8));
    }
 
-   /* Non-HAL200/non-M5 chips stay off. */
+   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x, wide stays off. */
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 8));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0, 4, 8));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
+
+   /* Non-AGX3B/non-M5 chips stay off. */
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G13G, 0, 2, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G14G, 0, 4, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 4, 8));
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);

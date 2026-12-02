@@ -5297,7 +5297,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        * delaying the next render. Keep the launch granularity for tiled
        * dispatches with a recorded dependency on an earlier render. */
       const bool render_dependent =
-         agx_chip_native_hal200(dev->dev.chip) && local_size.y > 1 &&
+         agx_chip_native_agx3(dev->dev.chip) && local_size.y > 1 &&
          cs->sync.dep[HK_SYNC_VDM].cut;
       uint16_t reshaped[3];
       if ((!render_dependent &&

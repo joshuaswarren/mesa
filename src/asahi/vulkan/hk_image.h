@@ -278,7 +278,7 @@ hk_agx2_packed_float_copy(enum agx_chip chip, VkFormat format)
 static inline bool
 hk_eot_r11g11b10_own_class(const struct agx_device *dev)
 {
-   return agx_chip_native_hal200(dev->chip);
+   return agx_chip_native_agx3(dev->chip);
 }
 
 /* The format an end-of-tile PBE stores a target through. */

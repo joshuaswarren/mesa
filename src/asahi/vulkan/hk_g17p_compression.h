@@ -12,13 +12,13 @@
 #include <stddef.h>
 #include <string.h>
 
-/* HAL200 lossless compression policy across native HAL200 AGX3B parts
- * (AGX_CAP_HAL200_LOSSLESS_COMPRESSION: G16G and G17P).
+/* Gen9 lossless compression policy across native AGX3B parts
+ * (agx_chip_native_agx3(): G15G, G15S, G15C, G16G, and G17P).
  *
  * The compressed Gen9 PBE (write) packet matches Apple's HAL200 StateFields
  * encoder byte-for-byte for GPU-tiled one-layer 2D images, the read
  * descriptor carries the same compression bit and metadata address, and the
- * HAL200 ZLS control word Apple's Framebuffer builds uses the same load/store
+ * ZLS control word Apple's Framebuffer builds uses the same load/store
  * compression bits (2/4/6/8), 16-bit depth format bit and metadata stride
  * encoding as Mesa's agx_pack_zls_control. The shapes below are the ones
  * whose every write path in Borealis goes through one of those three units or
@@ -27,14 +27,13 @@
  *  - Color: single-plane, 1-8 byte texels, 2D (single-layer or arrays), cube
  *    and 3D single-sample, plus 16-byte texels
  *    (R32G32B32A32_{UINT,SINT,SFLOAT}) for single-sample 2D (single-layer,
- *    arrays, and cubemaps). The 1-8 byte 2x/4x MSAA variants (attachments,
- *    arrays, input attachments, multiview) are gated by
- *    AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION (G16G and G17P), sharing the Gen9
- *    PBE/texture/AIL metadata encodings and per-layer compressed resolve split.
+ *    arrays, and cubemaps), plus 1-8 byte 2x/4x MSAA variants (attachments,
+ *    arrays, input attachments, multiview), sharing the Gen9 PBE/texture/AIL
+ *    metadata encodings and per-layer compressed resolve split.
  *    Any spilled compressed colour attachment is decompressed in-place before
  *    the render pass via libagx_agx3_decompress /
  *    libagx_reset_compression_metadata (with emrt_texture packed uncompressed
- *    on HAL200).
+ *    on Gen9).
  *  - Not R11G11B10F: attachments store through the format's own class
  *    (hk_eot_pbe_format()), and a compressed tile of that class reads a NaN
  *    field back as zero, however it was written. Rendering NaN into an
@@ -179,41 +178,23 @@ static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                unsigned plane, const VkImageCreateInfo *info)
 {
-   const bool lossless =
-      agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION);
-   /* G15G: only the private 1x single-level single-layer 2D colour subset
-    * (AGX_CAP_HAL200_COLOR_2D_COMPRESSION); the common usage, flag,
-    * external/WSI and sparse checks below still apply. */
-   const bool color_2d_only =
-      !lossless && agx_chip_has_cap(chip, AGX_CAP_HAL200_COLOR_2D_COMPRESSION);
-   if ((!lossless && !color_2d_only) || !info ||
+   if (!agx_chip_native_agx3(chip) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
-      return false;
-   if (color_2d_only &&
-       (plane != 0 || !hk_g17p_compression_color_format(info->format) ||
-        info->imageType != VK_IMAGE_TYPE_2D ||
-        info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
-        info->arrayLayers != 1 || info->extent.depth != 1 ||
-        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
-        (info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)))
       return false;
 
    /* Keep depth/stencil off the extended colour shapes: their mip chains and
     * standalone S8 reach colour-alias transfer paths that refuse them, which
     * makes legal commands fail at EndCommandBuffer. Single-level depth arrays
-    * are admitted below. Colour's layered packet support is independent of
-    * this restriction; 2x/4x MSAA colour is gated by
-    * AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION further below.
+    * are admitted below.
     *
-    * All native HAL200 AGX3B parts (G16G, G17P) share the Gen9 PBE, ZLS,
-    * texture, and AIL compression metadata encodings for layered, cube, and 3D
-    * colour, 16-byte single-sample 2D/array/cube colour, and single-level
-    * 1x/2x/4x depth (single-layer and arrays). Any spilled compressed colour
-    * target (including 2x/4x MSAA targets spilled by
-    * AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT or MRT/multiview tilebuffer pressure)
-    * is decompressed in-place before the render pass by
-    * libagx_agx3_decompress / libagx_reset_compression_metadata. */
+    * All admitted native AGX3B / Gen9 parts (G15G, G15S, G15C, G16G, G17P)
+    * share the Gen9 PBE, ZLS, texture, and AIL compression metadata encodings
+    * for layered, cube, and 3D colour, 16-byte single-sample 2D/array/cube
+    * colour, 1-8B 2x/4x MSAA colour, and single-level 1x/2x/4x depth
+    * (single-layer and arrays). Any spilled compressed colour target is
+    * decompressed in-place before the render pass by libagx_agx3_decompress /
+    * libagx_reset_compression_metadata. */
    (void)chip_id;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    /* Not B10G11R11_UFLOAT: a compressed tile of its class reads NaN back as
@@ -325,12 +306,6 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    if (color_16b && (three_d || multisampled))
       return false;
 
-   /* 1-8B 2x/4x MSAA colour is gated by AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION
-    * across native HAL200 parts (G16G and G17P). */
-   if (color && multisampled &&
-       !agx_chip_has_cap(chip, AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION))
-      return false;
-
    if ((info->imageType != VK_IMAGE_TYPE_2D && !three_d) ||
        !info->extent.depth || !info->arrayLayers ||
        (three_d ? (info->arrayLayers != 1 || multisampled)
@@ -391,13 +366,11 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through
- * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native HAL200 via
- * AGX_CAP_HAL200_LOSSLESS_COMPRESSION, or M5 HAL300). */
+ * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or M5/Gen10). */
 static inline bool
 hk_chip_shared_compression_supported(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
-          agx_chip_g17_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* HAL200 and M5 colour images shared through
