@@ -818,6 +818,12 @@ void hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd);
  * them; no application dependency does. */
 void hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd);
 
+/* When pending timestamp copies are eligible to become timestamp-only carriers
+ * of their own, emit those carriers before later work opens so each stamp stays
+ * at its recorded position. Copies that must keep a value-copy launch stay
+ * pending. */
+void hk_sync_flush_stamp_copies_as_carriers(struct hk_cmd_buffer *cmd);
+
 /* The compute stream a timestamp query reset records into: after every
  * earlier stream but other such resets (HK_SYNC_QRESET_SCOPE). Record with
  * hk_sync_state::kind_override set to HK_SYNC_QRESET, then call

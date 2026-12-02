@@ -1790,7 +1790,17 @@ stamp_carrier_launch(struct hk_cmd_buffer *cmd)
    struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
    if (!scratch.gpu)
       return;
+
+   /* Keep HK_SYNC_STAMP and pin the carrier across the executable scratch
+    * launch so hk_cmd_buffer_get_cs_general() neither replaces the carrier nor
+    * reclassifies it as application compute work. */
+   const uint8_t kind = cmd->sync.kind_override;
+   const bool pinned = cmd->sync.pin_cs;
+   cmd->sync.kind_override = HK_SYNC_STAMP;
+   cmd->sync.pin_cs = true;
    hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, scratch.gpu, 4, 0);
+   cmd->sync.pin_cs = pinned;
+   cmd->sync.kind_override = kind;
 }
 
 void
@@ -2291,6 +2301,63 @@ stamp_copies_follow(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
    return true;
 }
 
+/* Whether every pending copy still sits at the recorded tail of the command
+ * buffer with no intervening non-carrier work since its copied stamp: either
+ * all copies read a still-unflushed leading stamp, or each reads the end stamp
+ * of the latest non-carrier stream or one of the trailing timestamp-only
+ * carriers sitting on top of it. Converting copies into carriers after later
+ * work would move the begin stamp past that work and collapse GPU zone
+ * durations toward zero. */
+static bool
+stamp_copies_current(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   struct hk_cs *tail = last_stream(cmd);
+
+   if (st->lead_ts.handle) {
+      if (tail || cmd->current_cs.cs)
+         return false;
+      for (unsigned i = 0; i < st->stamp_copy_count; ++i) {
+         if (st->stamp_copies[i].src.handle != st->lead_ts.handle ||
+             st->stamp_copies[i].src.offset_B != st->lead_ts.offset_B)
+            return false;
+      }
+      return true;
+   }
+
+   if (!tail || cmd->current_cs.cs)
+      return false;
+
+   struct hk_cs *base = tail;
+   while (base && base->type == HK_CS_CDM && (base->sync.kind & HK_SYNC_STAMP) &&
+          base->timestamp.end.handle) {
+      base = base->node.prev == &cmd->control_streams
+                ? NULL
+                : list_entry(base->node.prev, struct hk_cs, node);
+   }
+
+   for (unsigned i = 0; i < st->stamp_copy_count; ++i) {
+      bool matched = base &&
+                     base->timestamp.end.handle == st->stamp_copies[i].src.handle &&
+                     base->timestamp.end.offset_B == st->stamp_copies[i].src.offset_B;
+      if (!matched) {
+         for (struct hk_cs *cs = tail; cs && cs != base;
+              cs = cs->node.prev == &cmd->control_streams
+                      ? NULL
+                      : list_entry(cs->node.prev, struct hk_cs, node)) {
+            if (cs->timestamp.end.handle == st->stamp_copies[i].src.handle &&
+                cs->timestamp.end.offset_B == st->stamp_copies[i].src.offset_B) {
+               matched = true;
+               break;
+            }
+         }
+      }
+      if (!matched)
+         return false;
+   }
+   return true;
+}
+
 /* Whether the pending copies become timestamp-only carriers of their own
  * instead of one launch. Where the kernel publishes stamps on the host, the
  * launch reads stamps whose writers may not have retired yet: it gets no
@@ -2302,7 +2369,9 @@ stamp_copies_follow(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
  * Copies left by a full run of carriers (HK_SYNC_STAMP_CARRIER_RUN) keep the
  * launch, as do more copies than such a run, so a long run still costs one
  * potential hold per batch instead of a command per stamp. Inside a render
- * pass instance, or with a pinned stream, the launch stays too. */
+ * pass instance, during an internal resolve, with a pinned stream, with a
+ * pending start timestamp, or once later work was recorded after the copied
+ * stamp, the launch stays too. */
 static bool
 stamp_copies_as_carriers(struct hk_cmd_buffer *cmd)
 {
@@ -2310,7 +2379,10 @@ stamp_copies_as_carriers(struct hk_cmd_buffer *cmd)
    return st->stamp_copy_count && !st->stamp_copy_must_copy &&
           st->stamp_copy_count <= HK_SYNC_STAMP_CARRIER_RUN &&
           stamps_host_published(hk_cmd_buffer_device(cmd)) && !st->in_pass &&
-          !st->pin_cs && !stamp_carrier_run_full(cmd, last_stream(cmd));
+          !st->internal_active && !st->pin_cs &&
+          !st->pending_start_ts.handle &&
+          !stamp_carrier_run_full(cmd, last_stream(cmd)) &&
+          stamp_copies_current(cmd);
 }
 
 /* One timestamp-only carrier per pending copy, in recording order: each after
@@ -2330,12 +2402,19 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
    memset(st->stamp_copy_after, 0, sizeof(st->stamp_copy_after));
    st->epoch++;
 
-   /* The carriers belong to the stamps alone, not to an active transfer or
-    * layout transition (as in hk_sync_flush_lead_timestamp()). */
+   /* The carriers belong to the stamps alone, not to an active transfer,
+    * layout transition, immediate-write, query-reset, or AS-build recording
+    * whose stream acquisition triggered the flush. */
    const bool brl = st->brl_transition_active;
    const uint32_t xfer = st->xfer_depth;
+   const bool imm = cmd->state.imm_write_recording;
+   const bool qreset = cmd->state.query_reset_recording;
+   const bool as_build = cmd->state.as_build_recording;
    st->brl_transition_active = false;
    st->xfer_depth = 0;
+   cmd->state.imm_write_recording = false;
+   cmd->state.query_reset_recording = false;
+   cmd->state.as_build_recording = false;
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    memcpy(dep, after, sizeof(dep));
@@ -2346,8 +2425,11 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
          hk_cmd_buffer_end_compute(cmd);
 
       struct hk_cs *cs = timestamp_only_stream(cmd, dep);
-      if (!cs)
+      if (!cs) {
+         if (cmd->vk.record_result == VK_SUCCESS)
+            cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
          break;
+      }
       assert(!cs->timestamp.end.handle);
       cs->timestamp.end = copies[i].dst;
       stamp_carrier_launch(cmd);
@@ -2359,6 +2441,31 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
 
    st->brl_transition_active = brl;
    st->xfer_depth = xfer;
+   cmd->state.imm_write_recording = imm;
+   cmd->state.query_reset_recording = qreset;
+   cmd->state.as_build_recording = as_build;
+}
+
+void
+hk_sync_flush_stamp_copies_as_carriers(struct hk_cmd_buffer *cmd)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   if (!stamp_copies_as_carriers(cmd))
+      return;
+
+   if (st->lead_ts.handle)
+      hk_sync_flush_lead_timestamp(cmd);
+
+   if (!stamp_copies_as_carriers(cmd))
+      return;
+
+   struct hk_sync_dep after[HK_SYNC_NUM_SQ];
+   qreset_dep(cmd, NULL, after);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const struct hk_sync_dep read = {.cut = st->stamp_copy_after[sq]};
+      dep_max(&after[sq], &read);
+   }
+   stamp_copies_carry(cmd, after);
 }
 
 void
@@ -2431,11 +2538,18 @@ hk_sync_flush_lead_timestamp(struct hk_cmd_buffer *cmd)
    st->epoch++;
 
    /* The carrier belongs to the leading timestamp alone, not to an active
-    * transfer or layout transition whose compute stream triggered the flush. */
+    * transfer, layout transition, immediate-write, query-reset, or AS-build
+    * recording whose compute stream triggered the flush. */
    const bool brl = st->brl_transition_active;
    const uint32_t xfer = st->xfer_depth;
+   const bool imm = cmd->state.imm_write_recording;
+   const bool qreset = cmd->state.query_reset_recording;
+   const bool as_build = cmd->state.as_build_recording;
    st->brl_transition_active = false;
    st->xfer_depth = 0;
+   cmd->state.imm_write_recording = false;
+   cmd->state.query_reset_recording = false;
+   cmd->state.as_build_recording = false;
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, st->lead_scope, NULL, dep);
@@ -2453,6 +2567,9 @@ hk_sync_flush_lead_timestamp(struct hk_cmd_buffer *cmd)
 
    st->brl_transition_active = brl;
    st->xfer_depth = xfer;
+   cmd->state.imm_write_recording = imm;
+   cmd->state.query_reset_recording = qreset;
+   cmd->state.as_build_recording = as_build;
 }
 
 void
@@ -2743,10 +2860,11 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
     * stamps, past HK_SYNC_STAMP_CARRIER_RUN carriers, so the run costs one
     * potential hold per copy batch instead of a command per stamp. */
    const bool merge_tail = pass_merge_tail(cmd, tail);
+   const bool carrier_run_full = stamp_carrier_run_full(cmd, tail);
    if (tail && st->stamp_copy_count < HK_SYNC_STAMP_COPIES &&
        !tail->timestamp.end.event &&
        (!stamps_host_published(hk_cmd_buffer_device(cmd)) || merge_tail ||
-        stamp_carrier_run_full(cmd, tail)) &&
+        carrier_run_full) &&
        stamp_covered(cmd, tail, dep)) {
       const unsigned sq = hk_sync_sq(tail);
       st->stamp_copies[st->stamp_copy_count++] = (struct hk_stamp_copy){
@@ -2754,6 +2872,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          .src = tail->timestamp.end,
       };
       st->stamp_copy_after[sq] = hk_sync_later(st->stamp_copy_after[sq], tail);
+      if (carrier_run_full)
+         st->stamp_copy_must_copy = true;
       if (merge_tail)
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       return;
@@ -2928,6 +3048,8 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    struct hk_sync_state *st = &cmd->sync;
    if (resuming && st->pending_start_ts_unordered)
       hk_sync_flush_pending_timestamp(cmd);
+   if (unlikely(st->stamp_copy_count))
+      hk_sync_flush_stamp_copies_as_carriers(cmd);
    flush_pass_heap_slot(st);
    st->epoch++;
    st->in_pass = true;

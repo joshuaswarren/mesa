@@ -3506,8 +3506,11 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       depth_bias = cs->depth_bias;
    } else {
       cs = malloc(sizeof(*cs));
-      if (!cs)
+      if (!cs) {
+         if (cmd->vk.record_result == VK_SUCCESS)
+            cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
          return NULL;
+      }
    }
    *cs = (struct hk_cs){
       .cmd = cmd,
@@ -3634,6 +3637,14 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
             return NULL;
       }
 
+      if (unlikely(cmd->sync.stamp_copy_count) &&
+          !(cmd->sync.kind_override & HK_SYNC_STAMP) &&
+          (ptr == &cmd->current_cs.cs || ptr == &cmd->current_cs.gfx)) {
+         hk_sync_flush_stamp_copies_as_carriers(cmd);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return NULL;
+      }
+
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_cs *cs = hk_cs_create(cmd, compute);
       if (!cs)
@@ -3675,6 +3686,14 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       hk_sync_stream_created(cmd, cs, ptr, compute);
       if (rpack_head_cs_ok)
          cmd->render_pack.head_epoch = cmd->sync.epoch;
+   } else if (ptr == &cmd->current_cs.cs &&
+              unlikely(cmd->sync.stamp_copy_count) &&
+              !(cmd->sync.kind_override & HK_SYNC_STAMP)) {
+      /* Intervening compute/transfer work is being appended to an already-open
+       * earlier stream while timestamp copies are pending; lock those copies
+       * to a value-copy launch so closing the open stream later cannot make
+       * them convert into post-work carriers. */
+      cmd->sync.stamp_copy_must_copy = true;
    }
 
    assert(*ptr != NULL);
