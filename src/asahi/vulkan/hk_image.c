@@ -550,11 +550,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
  * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
  * formats, whose image atomics would need 64-bit image atomics that the
- * device does not expose. Zero retains the uncompressed diagnostic control. B10G11R11 is not compressed whatever the bit says: a compressed
- * tile of its class reads a NaN field back as zero. */
-DEBUG_GET_ONCE_NUM_OPTION(m5_storage_compression,
-                         "ASAHI_M5_STORAGE_COMPRESSION", 32767)
-
+ * B10G11R11 is not compressed: a compressed tile of its class reads a NaN
+ * field back as zero. Use ASAHI_MESA_DEBUG=nocompress to disable compression
+ * globally. */
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                                  const VkImageCreateInfo *info,
@@ -615,8 +613,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        (info->flags & ~allowed_flags) ||
        info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
        info->extent.width < 16 || info->extent.height < 16 ||
-       (info->mipLevels != 1 &&
-        !(debug_get_option_m5_storage_compression() & 4096)) ||
+       (info->mipLevels != 1 && !(HK_M5_STORAGE_COMPRESSION_DEFAULT & 4096)) ||
        info->arrayLayers != 1 ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -659,7 +656,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
-   case VK_FORMAT_R16_SINT: bit = 1024; break;
+   case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
    case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
@@ -689,7 +686,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * check in hk_can_compress() keeps them to the image's channel layout. */
    if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list)
       return false;
-   return debug_get_option_m5_storage_compression() & bit;
+   return (HK_M5_STORAGE_COMPRESSION_DEFAULT & bit) != 0;
 }
 
 static bool

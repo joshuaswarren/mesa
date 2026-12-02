@@ -26,6 +26,11 @@ agx_pool_alloc_backing(struct agx_pool *pool, size_t bo_sz)
    if (unlikely(bo == NULL))
       return NULL;
 
+   if (!agx_bo_map(bo)) {
+      agx_bo_unreference(pool->dev, bo);
+      return NULL;
+   }
+
    util_dynarray_append(&pool->bos, bo);
    pool->transient_bo = bo;
    pool->transient_offset = 0;
@@ -42,6 +47,7 @@ agx_pool_init(struct agx_pool *pool, struct agx_device *dev, const char *label,
    pool->create_flags = create_flags;
    pool->label = label;
    pool->bos = UTIL_DYNARRAY_INIT;
+   pool->host = UTIL_DYNARRAY_INIT;
 
    if (prealloc)
       agx_pool_alloc_backing(pool, POOL_SLAB_SIZE);
@@ -55,10 +61,35 @@ agx_pool_cleanup(struct agx_pool *pool)
    }
 
    util_dynarray_fini(&pool->bos);
+
+   util_dynarray_foreach(&pool->host, void *, mem) {
+      free(*mem);
+   }
+
+   util_dynarray_fini(&pool->host);
 }
 
-struct agx_ptr
-agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
+/* Out of GPU memory: mark the pool failed and return zeroed host memory of sz
+ * bytes, so the caller can finish what it is recording without a check at
+ * every allocation. Its GPU address is 0 and it has no BO. The owner drops
+ * whatever it recorded since the failure (an OpenGL batch) or treats a 0
+ * address as the error (a long-lived cache), so the GPU never reads it.
+ * Host allocation failure is fatal, as everywhere else in Mesa.
+ */
+void *
+agx_pool_fail(struct agx_pool *pool, size_t sz)
+{
+   void *mem = calloc(1, MAX2(sz, 1));
+   if (!mem)
+      abort();
+
+   util_dynarray_append(&pool->host, mem);
+   pool->failed = true;
+   return mem;
+}
+
+static struct agx_ptr
+agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
                                unsigned alignment, struct agx_bo **out_bo)
 {
    assert(alignment == util_next_power_of_two(alignment));
@@ -73,33 +104,11 @@ agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
          pool, ALIGN_POT(MAX2(POOL_SLAB_SIZE, sz), 16384));
 
       if (unlikely(fresh == NULL)) {
-         /* BO creation fails once the kernel has failed this VM (a GPU
-          * recovery blamed our work: the context already reports a reset).
-          * Recycle a backing that fits rather than dereferencing NULL: what
-          * is written here is never executed on a failed VM, and the
-          * application sees the reset through GL_ARB_robustness and rebuilds
-          * its context.
-          *
-          * On a healthy VM the failure is real memory exhaustion, and a
-          * submitted batch that has not completed may still read any of our
-          * backings. Recycling one would corrupt it, so abort instead.
-          */
-         if (agx_device_vm_failed(pool->dev)) {
-            util_dynarray_foreach(&pool->bos, struct agx_bo *, it) {
-               if ((*it)->size >= sz) {
-                  fresh = *it;
-                  break;
-               }
-            }
-         }
+         if (out_bo)
+            *out_bo = NULL;
 
-         if (fresh == NULL) {
-            fprintf(stderr, "agx: pool %s cannot allocate %zu bytes\n",
-                    pool->label ? pool->label : "(unnamed)", sz);
-            abort();
-         }
-
-         pool->transient_bo = fresh;
+         pool->failed = true;
+         return (struct agx_ptr){0};
       }
 
       bo = fresh;
@@ -119,6 +128,17 @@ agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
    return ret;
 }
 
+struct agx_ptr
+agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
+                               unsigned alignment, struct agx_bo **out_bo)
+{
+   struct agx_ptr ptr =
+      agx_pool_try_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+   if (!ptr.cpu)
+      ptr.cpu = agx_pool_fail(pool, sz);
+   return ptr;
+}
+
 uint64_t
 agx_pool_upload(struct agx_pool *pool, const void *data, size_t sz)
 {
@@ -133,9 +153,12 @@ agx_pool_upload_aligned_with_bo(struct agx_pool *pool, const void *data,
    struct agx_bo *local_bo = NULL;
    struct agx_bo **out_bo = bo != NULL ? bo : &local_bo;
    struct agx_ptr transfer =
-      agx_pool_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+      agx_pool_try_alloc_aligned_with_bo(pool, sz, alignment, out_bo);
+   if (!transfer.cpu)
+      return 0;
+
    memcpy(transfer.cpu, data, sz);
-   agx_bo_assert_range(*out_bo,
-                              transfer.gpu - (*out_bo)->va->addr, sz);
+   if (*out_bo)
+      agx_bo_assert_range(*out_bo, transfer.gpu - (*out_bo)->va->addr, sz);
    return transfer.gpu;
 }

@@ -342,3 +342,44 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NarrowBarriers, Subgroup0VectorComparisonKeepsScope)
+{
+   /* Only a recognized scalar comparison against the local index may narrow
+    * the barrier after its if. A binary comparison with vector inputs that
+    * yields one Boolean (here true whenever t != 32) must keep its scope. */
+   for (bool vector_cmp : {false, true}) {
+      nir_builder b = compute_shader("vector-cmp", 64);
+      b.shader->info.shared_size = 256;
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, t, 2));
+      store_shared_word(&b, t, addr);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      nir_def *cond = vector_cmp
+         ? nir_bany_inequal2(&b, nir_vec2(&b, t, t), nir_imm_ivec2(&b, 32, 32))
+         : nir_ult_imm(&b, t, 32);
+      nir_push_if(&b, cond);
+      /* Word 32: written before the first barrier, and lane 32 fails both
+       * guards, so it stays stable through this phase. */
+      nir_def *other = load_shared_word(&b, nir_imm_intN_t(&b, 128, 16));
+      nir_def *mine = load_shared_word(&b, addr);
+      store_shared_word(&b, nir_iadd(&b, mine, other), addr);
+      nir_pop_if(&b, NULL);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+      nir_def *sum = load_shared_word(&b, nir_imm_intN_t(&b, 0, 16));
+      store_global_word(&b, sum, nir_imm_int64(&b, 0));
+      nir_pop_if(&b, NULL);
+
+      agx_nir_narrow_subgroup0_barriers(b.shader);
+      nir_validate_shader(b.shader, "vector-cmp");
+      mesa_scope scopes[2];
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, scopes, 2));
+      EXPECT_EQ(scopes[0], SCOPE_WORKGROUP) << "vector_cmp=" << vector_cmp;
+      EXPECT_EQ(scopes[1], vector_cmp ? SCOPE_WORKGROUP : SCOPE_SUBGROUP)
+         << "vector_cmp=" << vector_cmp;
+      ralloc_free(b.shader);
+   }
+}
