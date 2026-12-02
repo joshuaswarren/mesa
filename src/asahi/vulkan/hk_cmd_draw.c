@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
+#include "c11/threads.h"
 #include "agx_abi.h"
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
@@ -2245,6 +2246,42 @@ hk_m5_tile_program_bound(enum agx_chip chip,
    return true;
 }
 
+/* Per-thread storage for the G18G tile program cache (about 9 KiB). Only a
+ * pointer lives in static TLS; the cache is allocated on first use and freed
+ * on thread exit through tss_t. libvulkan_asahi builds with the initial-exec
+ * TLS model, and a dlopen() only gets glibc's small static TLS surplus, so a
+ * large _Thread_local array makes loading fail with "cannot allocate memory
+ * in static TLS block". Same scheme as agx3_binder.c. */
+static tss_t hk_g18_tile_cache_key;
+static once_flag hk_g18_tile_cache_once = ONCE_FLAG_INIT;
+static bool hk_g18_tile_cache_key_valid;
+static _Thread_local void *hk_g18_tile_cache_tls;
+
+static void
+hk_g18_tile_cache_key_init(void)
+{
+   hk_g18_tile_cache_key_valid =
+      tss_create(&hk_g18_tile_cache_key, free) == thrd_success;
+}
+
+static void *
+hk_g18_tile_cache_get(size_t size)
+{
+   void *cache = hk_g18_tile_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&hk_g18_tile_cache_once, hk_g18_tile_cache_key_init);
+   if (!hk_g18_tile_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(hk_g18_tile_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   hk_g18_tile_cache_tls = cache;
+   return cache;
+}
+
 static bool
 hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
                    const struct agx3_g17p_graphics_program_desc *d, bool store,
@@ -2280,17 +2317,23 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
          uint8_t valid;
          uint8_t bytes[512];
       };
-      static _Thread_local struct g18_tile_cache_entry g18_tile_cache[16];
-      static _Thread_local unsigned g18_tile_cache_next = 0;
+      struct g18_tile_cache {
+         struct g18_tile_cache_entry entries[16];
+         unsigned next;
+      };
+      struct g18_tile_cache *g18_tile_cache = NULL;
 
       const unsigned range_count = d->uniform_range_count;
-      const bool tcache_eligible =
+      const bool tcache_wanted =
          !d->cprog_inputs && !d->preshader &&
          d->constant_program.code_size == 0 &&
          range_count >= 1 && range_count <= 2 &&
          (uint32_t)d->uniform_ranges[0].address > 0xffffu &&
          (range_count == 1 ||
           (uint32_t)d->uniform_ranges[1].address > 0xffffu);
+      if (tcache_wanted)
+         g18_tile_cache = hk_g18_tile_cache_get(sizeof(*g18_tile_cache));
+      const bool tcache_eligible = g18_tile_cache != NULL;
       struct g18_tile_cache_key tkey;
       if (tcache_eligible) {
          memset(&tkey, 0, sizeof(tkey));
@@ -2324,7 +2367,8 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
                            d->uniform_ranges[0].address)
                : 0;
          for (unsigned e = 0; e < 16; ++e) {
-            const struct g18_tile_cache_entry *ce = &g18_tile_cache[e];
+            const struct g18_tile_cache_entry *ce =
+               &g18_tile_cache->entries[e];
             if (ce->valid && ce->len <= sizeof(program->bytes) &&
                 !memcmp(&ce->key, &tkey, sizeof(tkey))) {
                memcpy(program->bytes, ce->bytes, ce->len);
@@ -2363,7 +2407,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
       }
       util_dynarray_fini(&code);
       if (ok && tcache_eligible &&
-          program->length <= sizeof(g18_tile_cache[0].bytes)) {
+          program->length <= sizeof(g18_tile_cache->entries[0].bytes)) {
          uint16_t lo_off[2] = {0, 0};
          uint8_t has_lo[2] = {0, 0};
          bool ok_patch = true;
@@ -2393,7 +2437,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
          }
          if (ok_patch && has_lo[0]) {
             struct g18_tile_cache_entry *ce =
-               &g18_tile_cache[g18_tile_cache_next++ & 15u];
+               &g18_tile_cache->entries[g18_tile_cache->next++ & 15u];
             ce->key = tkey;
             ce->len = (uint16_t)program->length;
             ce->lo_off[0] = lo_off[0];

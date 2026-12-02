@@ -128,6 +128,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
 #include "util/macros.h"
 #include "agx3_compose/agx3_compose.h"
 #include "agx3_compose/agx3_decode.h"
@@ -661,6 +662,48 @@ struct ioto_pcache_entry {
    struct ioto_pcache_patch patches[IOTO_PCACHE_MAX_PATCHES];
 };
 
+struct ioto_pcache {
+   struct ioto_pcache_entry entries[IOTO_PCACHE_SIZE];
+   unsigned next;
+};
+
+/* Per-thread storage for the Ioto program cache (about 61 KiB). Only a
+ * pointer lives in static TLS; the cache is allocated on first use and freed
+ * on thread exit through tss_t. This file is linked into libgallium and
+ * libvulkan_asahi, which build with the initial-exec TLS model, and a
+ * dlopen() only gets glibc's small static TLS surplus, so a large
+ * _Thread_local array makes loading fail with "cannot allocate memory in
+ * static TLS block". Same scheme as agx3_binder.c. */
+static tss_t ioto_pcache_key;
+static once_flag ioto_pcache_once = ONCE_FLAG_INIT;
+static bool ioto_pcache_key_valid;
+static _Thread_local void *ioto_pcache_tls;
+
+static void
+ioto_pcache_key_init(void)
+{
+   ioto_pcache_key_valid =
+      tss_create(&ioto_pcache_key, free) == thrd_success;
+}
+
+static void *
+ioto_pcache_get(size_t size)
+{
+   void *cache = ioto_pcache_tls;
+   if (cache)
+      return cache;
+   call_once(&ioto_pcache_once, ioto_pcache_key_init);
+   if (!ioto_pcache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(ioto_pcache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   ioto_pcache_tls = cache;
+   return cache;
+}
+
 static bool
 ioto_pcache_match(const struct ioto_pcache_entry *e, const uint8_t *in,
                   unsigned len)
@@ -705,14 +748,14 @@ transcode(struct util_dynarray *binary, unsigned start,
    const unsigned len = binary->size - start;
    const uint8_t *in = (const uint8_t *)binary->data + start;
 
-   static _Thread_local struct ioto_pcache_entry ioto_pcache[IOTO_PCACHE_SIZE];
-   static _Thread_local unsigned ioto_pcache_next = 0;
-   const bool pcache_eligible = ioto && !offset_count && !long_tile_reads &&
-                                !fragment_stage && len > 0 &&
-                                len <= IOTO_PCACHE_MAX_IN;
+   struct ioto_pcache *pcache = NULL;
+   if (ioto && !offset_count && !long_tile_reads && !fragment_stage &&
+       len > 0 && len <= IOTO_PCACHE_MAX_IN)
+      pcache = ioto_pcache_get(sizeof(*pcache));
+   const bool pcache_eligible = pcache != NULL;
    if (pcache_eligible) {
       for (unsigned e = 0; e < IOTO_PCACHE_SIZE; ++e) {
-         const struct ioto_pcache_entry *ce = &ioto_pcache[e];
+         const struct ioto_pcache_entry *ce = &pcache->entries[e];
          if (ce->in_len != len ||
              ce->api_program != (uint8_t)ioto->api_program ||
              ce->shader_gprs != (uint16_t)ioto->shader_gprs)
@@ -899,7 +942,7 @@ transcode(struct util_dynarray *binary, unsigned start,
    if (pcache_eligible && !branches.size && flags.pending < 0 &&
        !flags.folded && out.size <= IOTO_PCACHE_MAX_OUT) {
       struct ioto_pcache_entry *ce =
-         &ioto_pcache[ioto_pcache_next++ % IOTO_PCACHE_SIZE];
+         &pcache->entries[pcache->next++ % IOTO_PCACHE_SIZE];
       ce->in_len = (uint16_t)len;
       ce->out_len = (uint16_t)out.size;
       ce->shader_gprs = (uint16_t)ioto->shader_gprs;
