@@ -706,7 +706,8 @@ u32_add_no_wrap(const struct lower_address_options *options,
  * array element -- needs no ALU. The split must not change any valid address:
  *
  * - A sign-extended index gives sext(x + c) = sext(x) + c unless x + c
- *   overflows, which no valid signed index does.
+ *   overflows, which no valid signed index does. Where offsets are checked an
+ *   invalid index must keep its wrapped address too, so leave it alone there.
  * - A zero-extended index gives zext(x + c) = zext(x) + c only if x + c does
  *   not wrap. An amul sum x is nonnegative and below 2^31 for a valid access,
  *   so this holds for c >= 0; likewise when u32_add_no_wrap() proves x + c
@@ -749,8 +750,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
 
          const int64_t c = nir_scalar_as_int(k);
          if (sign_extend) {
-            if (options->checked_offsets ||
-                !nir_def_as_alu(offset.def)->no_signed_wrap)
+            if (options->checked_offsets)
                return;
          } else if (c < 0 || (!is_amul_sum(rest, 0) &&
                               !u32_add_no_wrap(options, access, offset, rest,

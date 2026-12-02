@@ -858,4 +858,58 @@ TEST(LowerAddressCheckedOffsets, OuterConstantFoldsWithoutIndexedSum)
    }
 }
 
+/* A valid signed index does not overflow, so without checked offsets its
+ * constant is the byte offset whether or not the shader says NoSignedWrap.
+ * With checked offsets it must wrap where the check saw it wrap. */
+TEST(LowerAddressCheckedOffsets, SignedIndexConstantFoldsUnlessChecked)
+{
+   const uint64_t p_val = 0x0000123400000000ull;
+   const struct access load = {32, 1, LOAD};
+
+   for (bool checked : {false, true}) {
+      for (bool nsw : {false, true}) {
+         for (uint32_t x_val : {0u, 7u, 0xfffffff0u, (uint32_t)INT32_MAX}) {
+            /* x + 4 overflows: only a checked access must keep its address */
+            if (!checked && x_val == (uint32_t)INT32_MAX)
+               continue;
+
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "signed-index");
+            nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+            nir_def *sum = nir_iadd_imm(&b, x, 4);
+            nir_def_as_alu(sum)->no_signed_wrap = nsw;
+            nir_def *addr =
+               nir_iadd(&b, p, nir_ishl_imm(&b, nir_i2i64(&b, sum), 2));
+            nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+            nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                             .align_mul = 4);
+            agx_nir_lower_address(b.shader, true, true, checked);
+            nir_validate_shader(b.shader, "signed-index");
+
+            nir_intrinsic_instr *ld = find_load(b.shader);
+            ASSERT_NE(ld, nullptr);
+            EXPECT_TRUE(nir_intrinsic_sign_extend(ld));
+            EXPECT_EQ(ld->src[0].ssa, p);
+            EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >>
+                                AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                      checked ? 0 : 16)
+               << "checked " << checked << " nsw " << nsw;
+            EXPECT_EQ(ld->src[1].ssa, checked ? sum : x)
+               << "checked " << checked << " nsw " << nsw;
+
+            b.cursor = nir_before_impl(b.impl);
+            nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+            nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
+            nir_opt_constant_folding(b.shader);
+            ASSERT_TRUE(nir_src_is_const(ld->src[0]));
+            ASSERT_TRUE(nir_src_is_const(ld->src[1]));
+            EXPECT_EQ(lowered_address(ld, 0, load),
+                      p_val + (uint64_t)((int64_t)(int32_t)(x_val + 4u) * 4));
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 } // namespace
