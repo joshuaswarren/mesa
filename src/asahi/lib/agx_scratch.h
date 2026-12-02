@@ -35,5 +35,5 @@ void agx_scratch_debug_pre(struct agx_scratch *scratch);
 void agx_scratch_debug_post(struct agx_scratch *scratch);
 
 uint32_t agx_scratch_get_bucket(uint32_t dwords);
-void agx_scratch_alloc(struct agx_scratch *scratch, uint32_t dwords,
+bool agx_scratch_alloc(struct agx_scratch *scratch, uint32_t dwords,
                        size_t subgroups);

@@ -5,8 +5,10 @@ hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_includes = files(
   'agx3_node.h',
+  'agx3_m5_legacy_scale.h',
   'hk_build_interface.h',
   '../hk_bvh.h',
+  '../../libagx/m5_as_metadata.h',
 )
 
 # Reassigning bvh_spv follows the same pattern turnip uses: src/vulkan is
@@ -33,14 +35,24 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
              ['agx3_refit.comp', 'hk_agx3_refit_top', '-DHK_AGX3_REFIT_TOP=1'],
              ['agx3_refit_leaf.comp', 'hk_agx3_refit_leaf'],
              ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf'],
+             ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf_pairs', '-DHK_AGX3_LEAF_PAIRS=1'],
              ['agx3_m5_legacy_envelope.comp', 'hk_agx3_m5_legacy_envelope'],
              ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan'],
+             ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan_pairs', '-DHK_AGX3_PLAN_PAIRS=1'],
+             ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan_fused', '-DHK_M5_PLAN_FUSED=1'],
              ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit'],
              ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit_batched', '-DHK_M5_REFIT_BATCHED=1'],
              ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf_batched', '-DHK_M5_LEAF_BATCHED=1'],
+             ['agx3_m5_legacy_direct_refit.comp', 'hk_agx3_m5_legacy_direct_refit'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_pairs', '-DHK_AGX3_LEAF_PAIRS=1'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_instances', '-DHK_AGX3_LEAF_ONLY=2'],
+             # G15 leaves: records first (HK_AGX3_LEAF_RECORD_SLOT).
+             ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_records_first', '-DHK_AGX3_RECORDS_FIRST=1'],
+             ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_pairs_records_first', ['-DHK_AGX3_LEAF_PAIRS=1', '-DHK_AGX3_RECORDS_FIRST=1']],
+             ['agx3_leaf.comp', 'hk_agx3_refit_encode_records_first', ['-DHK_AGX3_REFIT=1', '-DHK_AGX3_RECORDS_FIRST=1']],
+             ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles_records_first', ['-DHK_AGX3_REFIT_TRIANGLES=1', '-DHK_AGX3_RECORDS_FIRST=1']],
+             ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles_direct_records_first', ['-DHK_AGX3_REFIT_DIRECT=1', '-DHK_AGX3_RECORDS_FIRST=1']],
              ['agx3_envelope.comp', 'hk_agx3_gen1_envelope'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_pairs', '-DHK_AGX3_PLAN_PAIRS=1'],

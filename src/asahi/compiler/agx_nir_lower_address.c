@@ -663,6 +663,9 @@ u32_add_no_wrap(const struct lower_address_options *options,
       /* `continue_on_true`: loop body runs when `cond` is true. */
       const bool continue_on_true = (break_in_then == neg);
       const nir_op cop = nir_scalar_alu_op(cond);
+      if (cop != nir_op_ult && cop != nir_op_uge && cop != nir_op_ilt &&
+          cop != nir_op_ige)
+         continue;
       nir_scalar lhs = nir_scalar_chase_alu_src(cond, 0);
       nir_scalar rhs = nir_scalar_chase_alu_src(cond, 1);
 

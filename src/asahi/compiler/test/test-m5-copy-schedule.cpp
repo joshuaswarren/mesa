@@ -575,7 +575,8 @@ emit_frag_samples_and_count(enum agx_isa_encoding enc, enum agx_chip chip,
                             enum agx_dim dim, enum frag_sample_kind kind,
                             enum frag_desc_kind desc_kind,
                             enum agx_lod_mode lod_mode, bool reg_lod,
-                            bool with_cube_array, unsigned prefix_live_32)
+                            bool with_cube_array, unsigned prefix_live_32,
+                            bool shadow = false)
 {
    copy_shader s;
    copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
@@ -689,8 +690,9 @@ emit_frag_samples_and_count(enum agx_isa_encoding enc, enum agx_chip chip,
             agx_null(), dim, lod_mode, 0xf, false, false);
       } else {
          agx_texture_sample_to(
-            b, texel, coords, lod, agx_immediate(0), tex, smp, agx_null(), dim,
-            lod_mode, 0xf, false, false, false, AGX_GATHER_NONE, false);
+            b, texel, coords, lod, agx_immediate(0), tex, smp,
+            shadow ? agx_uniform(0, AGX_SIZE_32) : agx_null(), dim, lod_mode,
+            shadow ? 1 : 0xf, false, shadow, false, AGX_GATHER_NONE, false);
       }
 
       agx_instr *sp = agx_split(b, 4, texel);
@@ -820,6 +822,22 @@ TEST(M5CopySchedule, AGX3BFragmentNonRelocatableSamplesStayInOrder)
                 AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, AGX_DIM_2D,
                 FRAG_SAMPLE_TEX_LOAD, FRAG_DESC_IMM, AGX_LOD_MODE_LOD_MIN, true,
                 false, 0),
+             1u);
+}
+
+TEST(M5CopySchedule, AGX2FragmentHoistsWithinFullOccupancy)
+{
+   for (unsigned live : {0u, 64u}) {
+      EXPECT_EQ(emit_frag_samples_and_count(
+                   AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
+                   FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                   false, false, live, true),
+                live ? 1u : 5u);
+   }
+   EXPECT_EQ(emit_frag_samples_and_count(
+                AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
+                FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                false, false, 0),
              1u);
 }
 
@@ -2793,5 +2811,310 @@ TEST(M5CopySchedule, AGX3BFragmentMultiSampleTightOccupancyInterleavesSfu)
       ASSERT_FALSE(b->shader->ra_failed);
       EXPECT_LE(b->shader->max_reg + 1, 104u);
       ralloc_free(s.mem);
+   }
+}
+
+/* Build a critical-edge-free loop (entry -> body -> {latch, exit},
+ * latch -> body) so agx_ra() can run cleanly after agx_ilp_schedule(). */
+static void
+vertex_loop_shader_init(copy_shader *s, bool loop)
+{
+   copy_shader_init(s, MESA_SHADER_VERTEX, false);
+   s->key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   s->key.dev.chip = AGX_CHIP_G17P;
+   if (loop) {
+      agx_block *entry = s->body;
+      s->body = agx_test_block(s->b->shader);
+      agx_block *latch = agx_test_block(s->b->shader);
+      agx_block *exit = agx_test_block(s->b->shader);
+      s->body->loop_header = true;
+      agx_block_add_successor(entry, s->body);
+      agx_block_add_successor(s->body, latch);
+      agx_block_add_successor(s->body, exit);
+      agx_block_add_successor(latch, s->body);
+   }
+}
+
+/* AGX3B vertex loops batch in-flight device loads and interleave independent
+ * SFU/ALU chains (RSQRT, RCP) while keeping straight-line vertex blocks in
+ * tight pressure order and staying inside the 48-half register granule. */
+TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
+{
+   for (bool loop : {false, true}) {
+      SCOPED_TRACE(loop);
+      copy_shader s;
+      vertex_loop_shader_init(&s, loop);
+      agx_builder *b = s.b;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      agx_index address = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index w = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      b->cursor = agx_after_block(s.body);
+      agx_index acc[2] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0)};
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v0, address, agx_immediate(i * 8),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, v1, address, agx_immediate(i * 8 + 4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_index s0 = agx_rsqrt(b, v0);
+         acc[0] = agx_ffma(b, s0, w, acc[0]);
+         agx_index s1 = agx_rsqrt(b, v1);
+         acc[1] = agx_ffma(b, s1, w, acc[1]);
+      }
+      agx_unit_test(b, agx_fadd(b, acc[0], acc[1]));
+
+      agx_validate(b->shader, "before agx3b vertex loop");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after agx3b vertex loop");
+
+      const unsigned in_flight = max_device_loads_in_flight(s.body);
+      unsigned rsqrts_before_first_ffma = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_FFMA)
+            break;
+         rsqrts_before_first_ffma += I->op == AGX_OPCODE_RSQRT;
+      }
+
+      if (loop) {
+         EXPECT_GE(in_flight, 4u);
+         EXPECT_LE(in_flight, 8u);
+         EXPECT_GE(rsqrts_before_first_ffma, 2u);
+         EXPECT_LE(block_peak_halves(b->shader, s.body), 40u);
+      } else {
+         EXPECT_EQ(in_flight, 2u);
+         EXPECT_EQ(rsqrts_before_first_ffma, 1u);
+      }
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_LE(b->shader->max_reg, 47u);
+      ralloc_free(s.mem);
+   }
+}
+
+/* AGX3B vertex loops enforce the 48-half and 96-half Dynamic Caching register
+ * granules: active scheduling near each granule edge (36 halves and 82 halves)
+ * reorders loads + SFUs while staying strictly inside the granule post-RA,
+ * edge bail-out cases (45 halves and 90 halves) leave the order untouched and
+ * stay <= 48 / <= 96 halves post-RA, and a >256-half loop bails cleanly
+ * without querying the occupancy table. */
+TEST(M5CopySchedule, Agx3bVertexLoopPreserves48HalfAnd96HalfGranules)
+{
+   auto run_granule_case = [](unsigned live_32, unsigned live_16,
+                              unsigned expect_peak_lo, unsigned expect_peak_hi,
+                              unsigned max_post_ra_reg, bool run_ra,
+                              bool expect_reorder, bool expect_sfu_interleave) {
+      copy_shader s;
+      vertex_loop_shader_init(&s, true);
+      agx_builder *b = s.b;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      agx_index address = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index w = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      std::vector<agx_index> held32;
+      for (unsigned i = 0; i < live_32; ++i)
+         held32.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+      std::vector<agx_index> held16;
+      for (unsigned i = 0; i < live_16; ++i)
+         held16.push_back(agx_mov_imm(b, 16, 0x3c00u + i));
+
+      b->cursor = agx_after_block(s.body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, address, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_index r = agx_rcp(b, v);
+         acc = agx_ffma(b, r, w, acc);
+      }
+      for (agx_index h : held32)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+      for (agx_index h : held16)
+         agx_unit_test(b, h);
+
+      agx_validate(b->shader, "before granule check");
+      const unsigned peak_before = block_peak_halves(b->shader, s.body);
+      EXPECT_GE(peak_before, expect_peak_lo);
+      EXPECT_LE(peak_before, expect_peak_hi);
+
+      std::vector<const agx_instr *> order_before;
+      agx_foreach_instr_in_block(s.body, I)
+         order_before.push_back(I);
+
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after granule check");
+
+      const unsigned peak_after = block_peak_halves(b->shader, s.body);
+      std::vector<const agx_instr *> order_after;
+      agx_foreach_instr_in_block(s.body, I)
+         order_after.push_back(I);
+
+      if (expect_reorder) {
+         EXPECT_NE(order_after, order_before)
+            << "expected active scheduling at pre-RA peak " << peak_before;
+         EXPECT_GE(max_device_loads_in_flight(s.body), 2u);
+         if (expect_sfu_interleave) {
+            unsigned rcps_before_first_ffma = 0;
+            agx_foreach_instr_in_block(s.body, I) {
+               if (I->op == AGX_OPCODE_FFMA)
+                  break;
+               rcps_before_first_ffma += I->op == AGX_OPCODE_RCP;
+            }
+            EXPECT_GE(rcps_before_first_ffma, 2u);
+         }
+         EXPECT_LE(peak_after, max_post_ra_reg + 1u - 8u);
+      } else {
+         EXPECT_LE(peak_after, peak_before);
+         EXPECT_EQ(order_after, order_before);
+      }
+
+      if (run_ra) {
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_LE(b->shader->max_reg, max_post_ra_reg);
+      }
+      ralloc_free(s.mem);
+   };
+
+   /* Active-scheduling boundary cases:
+    * - 34 halves (cap 40, growth = 6) and 36 halves (cap 40, growth = 4) inside
+    *   the 48-half granule actively batch loads / interleave SFUs while staying
+    *   <= 48 halves post-RA (max_reg <= 47).
+    * - 82 halves (cap 88, growth = 6) and 84 halves (cap 88, growth = 4) inside
+    *   the 96-half granule actively batch loads / interleave SFUs while staying
+    *   <= 96 halves post-RA (max_reg <= 95). */
+   run_granule_case(12, 0, 34, 34, 47, true, true, true);
+   run_granule_case(13, 0, 36, 36, 47, true, true, false);
+   run_granule_case(36, 0, 82, 82, 95, true, true, true);
+   run_granule_case(37, 0, 84, 84, 95, true, true, false);
+
+   /* Bail-out edge cases: 45-half pre-RA peak inside the 48-half granule and
+    * 90-half pre-RA peak inside the 96-half granule exceed bound - 8 and must
+    * stay untouched and <= 48 / <= 96 halves post-RA. */
+   run_granule_case(17, 1, 45, 45, 47, true, false, false);
+   run_granule_case(40, 0, 90, 90, 95, true, false, false);
+
+   /* >256-half pre-RA vertex loop must bail cleanly before querying the
+    * occupancy table (no UNREACHABLE abort). */
+   run_granule_case(130, 0, 260, 280, 0, false, false, false);
+}
+
+/* Parameterized post-RA sweep across pre-RA pressures spanning both AGX3B
+ * Dynamic Caching granule boundaries (28..48 halves and 72..96 halves):
+ * compares scheduled vs unscheduled post-RA max_reg at every point and
+ * confirms active scheduling occurs inside both bands with zero 48-half or
+ * 96-half granule crossings introduced after agx_ra(). */
+TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
+{
+   struct band {
+      unsigned lo;
+      unsigned hi;
+      unsigned max_post_ra_reg;
+   };
+   const band bands[] = {
+      {28, 48, 47},
+      {72, 96, 95},
+   };
+
+   auto build_case = [](copy_shader *s, unsigned target_peak) {
+      /* Base loop peak is 10 halves (addr=4, w=2, acc=2, v/r=2). */
+      const unsigned extra = target_peak - 10;
+      const unsigned live_32 = extra / 2;
+      const unsigned live_16 = extra % 2;
+
+      vertex_loop_shader_init(s, true);
+      agx_builder *b = s->b;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      agx_index address = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index w = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      std::vector<agx_index> held32;
+      for (unsigned i = 0; i < live_32; ++i)
+         held32.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+      std::vector<agx_index> held16;
+      for (unsigned i = 0; i < live_16; ++i)
+         held16.push_back(agx_mov_imm(b, 16, 0x3c00u + i));
+
+      b->cursor = agx_after_block(s->body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, address, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_index r = agx_rcp(b, v);
+         acc = agx_ffma(b, r, w, acc);
+      }
+      for (agx_index h : held32)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+      for (agx_index h : held16)
+         agx_unit_test(b, h);
+   };
+
+   for (const band &bnd : bands) {
+      unsigned reordered = 0;
+      unsigned crossings = 0;
+      for (unsigned target_peak = bnd.lo; target_peak <= bnd.hi;
+           ++target_peak) {
+         SCOPED_TRACE(target_peak);
+
+         /* Unscheduled baseline post-RA max_reg. */
+         copy_shader base;
+         build_case(&base, target_peak);
+         agx_validate(base.b->shader, "before baseline sweep");
+         ASSERT_EQ(block_peak_halves(base.b->shader, base.body), target_peak);
+         agx_ra(base.b->shader);
+         ASSERT_FALSE(base.b->shader->ra_failed);
+         const unsigned base_max_reg = base.b->shader->max_reg;
+         ralloc_free(base.mem);
+
+         /* Scheduled post-RA max_reg. */
+         copy_shader s;
+         build_case(&s, target_peak);
+         agx_validate(s.b->shader, "before sweep");
+         ASSERT_EQ(block_peak_halves(s.b->shader, s.body), target_peak);
+
+         std::vector<const agx_instr *> order_before;
+         agx_foreach_instr_in_block(s.body, I)
+            order_before.push_back(I);
+
+         agx_ilp_schedule(s.b->shader);
+         agx_validate(s.b->shader, "after sweep");
+
+         std::vector<const agx_instr *> order_after;
+         agx_foreach_instr_in_block(s.body, I)
+            order_after.push_back(I);
+         const bool changed = order_after != order_before;
+         if (changed)
+            reordered++;
+
+         agx_ra(s.b->shader);
+         ASSERT_FALSE(s.b->shader->ra_failed);
+         const unsigned sched_max_reg = s.b->shader->max_reg;
+
+         if (changed) {
+            EXPECT_LE(sched_max_reg, bnd.max_post_ra_reg)
+               << "active schedule at pre-RA peak " << target_peak
+               << " crossed granule";
+         } else {
+            EXPECT_EQ(sched_max_reg, base_max_reg);
+         }
+         if (base_max_reg <= bnd.max_post_ra_reg &&
+             sched_max_reg > bnd.max_post_ra_reg)
+            crossings++;
+
+         ralloc_free(s.mem);
+      }
+      EXPECT_EQ(crossings, 0u) << "band " << bnd.lo << ".." << bnd.hi;
+      EXPECT_GE(reordered, 10u) << "band " << bnd.lo << ".." << bnd.hi;
    }
 }

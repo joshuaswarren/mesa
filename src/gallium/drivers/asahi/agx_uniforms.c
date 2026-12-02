@@ -46,9 +46,15 @@ agx_const_buffer_ptr(struct agx_batch *batch, mesa_shader_stage stage,
       if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
          agx_batch_note_vtx_read(batch, rsrc);
       return agx_map_gpu(rsrc) + cb->buffer_offset;
-   } else {
-      return 0;
    }
+
+   /* agx_set_constant_buffer() could not upload a user buffer: the shader
+    * would read address 0, so drop the batch (agx_batch_alloc_failed).
+    */
+   if (cb->user_buffer)
+      batch->pool.failed = true;
+
+   return 0;
 }
 
 void
@@ -268,6 +274,8 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                agx_sampler_heap_add(
                   dev, &batch->sampler_heap,
                   &st->samplers[s]->desc_without_custom_border);
+            if (!batch->sampler_heap.bo)
+               batch->pool.failed = true;
          }
       }
    }

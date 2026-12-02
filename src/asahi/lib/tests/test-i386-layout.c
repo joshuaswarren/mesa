@@ -80,7 +80,7 @@ int
 main(void)
 {
    typedef struct libagx_imm_write imm;
-   CHECK(imm, M(imm, address), M(imm, value), M(imm, pad));
+   CHECK(imm, M(imm, address), M(imm, value), M(imm, kind));
 
    typedef struct agx_rodata rodata;
    CHECK(rodata, M(rodata, offset), M(rodata, base_uniform),

@@ -1064,6 +1064,8 @@ kk_heap(struct kk_cmd_buffer *cmd)
       mtl_compute_encoder *encoder = cs_get_compute(cmd);
       kk_cmd_write(cmd, (struct libkk_imm_write){
                            addr + offsetof(struct poly_heap, bottom), 0});
+      kk_cmd_write(cmd, (struct libkk_imm_write){
+                           addr + offsetof(struct poly_heap, large_demand), 0});
 
       /* Ensure heap is set to 0 before we allocate anything. */
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,

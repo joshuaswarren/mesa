@@ -303,6 +303,13 @@ struct agx_compiled_shader {
     */
    bool failed;
 
+   /* Set before publishing a variant whose first executable upload failed.
+    * Retries publish only bo. Until bo is set the variant
+    * is unusable (agx_program_usable); the binary is kept and
+    * agx_upload_compiled_shader() retried when the program is used.
+    */
+   bool upload_failed;
+
    /* Set once the draw/dispatch path has reported that this program is
     * unusable, so a refused shader logs once instead of once per draw.
     */
@@ -1443,6 +1450,9 @@ void agx_init_meta_shaders(struct agx_context *ctx);
 
 void agx_destroy_meta_shaders(struct agx_context *ctx);
 
+bool agx_upload_compiled_shader(struct agx_device *dev,
+                                struct agx_compiled_shader *cs);
+
 struct agx_compiled_shader *agx_build_meta_shader(struct agx_context *ctx,
                                                   meta_shader_builder_t builder,
                                                   void *data, size_t data_size);
@@ -2147,11 +2157,29 @@ agx_batch_is_compute(struct agx_batch *batch)
    return batch->key.width == AGX_COMPUTE_BATCH_WIDTH;
 }
 
+/* An allocation for the batch ran out of GPU memory (agx_pool_fail): it went
+ * on recording into host memory and is dropped at flush, never submitted. An
+ * upload into the context's internal-program cache fails its lookup, which
+ * runs for the batch recording now, so charge that to this batch.
+ */
+static inline bool
+agx_batch_alloc_failed(struct agx_batch *batch)
+{
+   if (unlikely(batch->ctx->bg_eot.pool.failed)) {
+      batch->ctx->bg_eot.pool.failed = false;
+      batch->pool.failed = true;
+   }
+
+   return batch->pool.failed || batch->pipeline_pool.failed;
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);
+void agx_batch_drop_alloc_failed(struct agx_context *ctx,
+                                 struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
 
 void agx_batch_add_timestamp_query(struct agx_batch *batch,
