@@ -234,6 +234,34 @@ agx_nir_lower_shared_element_index(nir_shader *shader)
                                      nir_metadata_control_flow, NULL);
 }
 
+struct scaled_term {
+   nir_scalar base;
+   uint32_t scale;
+};
+
+static bool
+add_scaled_term(struct scaled_term *terms, unsigned *count, nir_scalar base,
+                uint32_t scale)
+{
+   if (scale == 0)
+      return true;
+   for (unsigned i = 0; i < *count; ++i) {
+      if (terms[i].base.def == base.def && terms[i].base.comp == base.comp) {
+         terms[i].scale += scale;
+         if (terms[i].scale == 0) {
+            for (unsigned j = i + 1; j < *count; ++j)
+               terms[j - 1] = terms[j];
+            (*count)--;
+         }
+         return true;
+      }
+   }
+   if (*count == 4)
+      return false;
+   terms[(*count)++] = (struct scaled_term){.base = base, .scale = scale};
+   return true;
+}
+
 /* Flatten a 32-bit iadd tree into at most four non-constant terms and the sum
  * of its constants. */
 static bool
@@ -254,6 +282,117 @@ gather_sum(nir_scalar s, unsigned depth, nir_scalar *terms, unsigned *count,
       return false;
    terms[(*count)++] = s;
    return true;
+}
+
+/* Flatten a 32-bit affine index tree into at most four scaled non-constant
+ * terms and a modular constant offset. */
+static bool
+gather_affine_sum(nir_scalar s, uint32_t mult, unsigned depth,
+                  struct scaled_term *terms, unsigned *count,
+                  uint64_t *constant)
+{
+   if (mult == 0)
+      return true;
+   if (nir_scalar_is_const(s)) {
+      const uint64_t c = nir_scalar_as_uint(s);
+      *constant = (uint32_t)(*constant + (uint32_t)(c * (uint64_t)mult));
+      return true;
+   }
+   if (depth && nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         return gather_affine_sum(nir_scalar_chase_alu_src(s, 0), mult,
+                                  depth - 1, terms, count, constant) &&
+                gather_affine_sum(nir_scalar_chase_alu_src(s, 1), mult,
+                                  depth - 1, terms, count, constant);
+      }
+      struct scaled_term saved_terms[4];
+      memcpy(saved_terms, terms, *count * sizeof(saved_terms[0]));
+      const unsigned saved_count = *count;
+      const uint64_t saved_const = *constant;
+      bool ok = false;
+      bool merged_self = false;
+      switch (op) {
+      case nir_op_isub:
+         ok = gather_affine_sum(nir_scalar_chase_alu_src(s, 0), mult,
+                                depth - 1, terms, count, constant) &&
+              gather_affine_sum(nir_scalar_chase_alu_src(s, 1),
+                                (uint32_t)-(int32_t)mult, depth - 1, terms,
+                                count, constant);
+         break;
+      case nir_op_ishl: {
+         const nir_scalar amt = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(amt) && nir_scalar_as_uint(amt) < 32) {
+            const unsigned k = nir_scalar_as_uint(amt);
+            ok = gather_affine_sum(nir_scalar_chase_alu_src(s, 0), mult << k,
+                                   depth - 1, terms, count, constant);
+         }
+         break;
+      }
+      case nir_op_imul:
+      case nir_op_amul: {
+         const nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         const nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(s0)) {
+            ok = gather_affine_sum(s1, mult * (uint32_t)nir_scalar_as_uint(s0),
+                                   depth - 1, terms, count, constant);
+         } else if (nir_scalar_is_const(s1)) {
+            ok = gather_affine_sum(s0, mult * (uint32_t)nir_scalar_as_uint(s1),
+                                   depth - 1, terms, count, constant);
+         }
+         break;
+      }
+      case nir_op_imadshl_agx:
+      case nir_op_imsubshl_agx: {
+         const nir_scalar amt = nir_scalar_chase_alu_src(s, 3);
+         if (nir_scalar_is_const(amt) && nir_scalar_as_uint(amt) < 32) {
+            const nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+            const nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+            const nir_scalar s2 = nir_scalar_chase_alu_src(s, 2);
+            const unsigned k = nir_scalar_as_uint(amt);
+            const uint32_t s2_mult =
+               op == nir_op_imsubshl_agx ? (uint32_t)-(int32_t)(mult << k)
+                                         : (mult << k);
+            if (nir_scalar_is_const(s0)) {
+               const bool prod_var =
+                  !nir_scalar_is_const(s1) && nir_scalar_as_uint(s0) != 0;
+               ok = gather_affine_sum(s1,
+                                      mult * (uint32_t)nir_scalar_as_uint(s0),
+                                      depth - 1, terms, count, constant) &&
+                    gather_affine_sum(s2, s2_mult, depth - 1, terms, count,
+                                      constant);
+               merged_self = prod_var && !nir_scalar_is_const(s2) &&
+                             *count == saved_count + 1;
+            } else if (nir_scalar_is_const(s1)) {
+               const bool prod_var =
+                  !nir_scalar_is_const(s0) && nir_scalar_as_uint(s1) != 0;
+               ok = gather_affine_sum(s0,
+                                      mult * (uint32_t)nir_scalar_as_uint(s1),
+                                      depth - 1, terms, count, constant) &&
+                    gather_affine_sum(s2, s2_mult, depth - 1, terms, count,
+                                      constant);
+               merged_self = prod_var && !nir_scalar_is_const(s2) &&
+                             *count == saved_count + 1;
+            }
+         }
+         break;
+      }
+      default:
+         break;
+      }
+      /* Accept decomposition only if it extracted a constant, merged with
+       * an existing term, or combined two variable operands of one
+       * imadshl_agx into a single scaled term (e.g. x*1 + (x<<1) -> 3*x).
+       * Otherwise keep the op opaque so already-computed scaled values
+       * (e.g. imul(y, stride)) are reused directly without duplication. */
+      if (ok &&
+          (*constant != saved_const || *count <= saved_count || merged_self))
+         return true;
+      memcpy(terms, saved_terms, saved_count * sizeof(saved_terms[0]));
+      *count = saved_count;
+      *constant = saved_const;
+   }
+   return add_scaled_term(terms, count, s, mult);
 }
 
 /* nir_unsigned_upper_bound() with the AGX address multiply-add understood:
@@ -352,6 +491,19 @@ compare_scalars(const void *a, const void *b)
    if (x->def->index != y->def->index)
       return x->def->index < y->def->index ? -1 : 1;
    return (int)x->comp - (int)y->comp;
+}
+
+static int
+compare_scaled_terms(const void *a, const void *b)
+{
+   const struct scaled_term *x = a, *y = b;
+   if (x->base.def->index != y->base.def->index)
+      return x->base.def->index < y->base.def->index ? -1 : 1;
+   if (x->base.comp != y->base.comp)
+      return (int)x->base.comp - (int)y->base.comp;
+   if (x->scale != y->scale)
+      return x->scale < y->scale ? -1 : 1;
+   return 0;
 }
 
 /* Factor an aligned byte displacement out of a shared address. Stencil taps
@@ -455,7 +607,7 @@ struct elem_candidate {
    nir_block *block;
    unsigned segment;
    nir_scalar sum;
-   nir_scalar terms[4];
+   struct scaled_term terms[4];
    unsigned count;
    uint64_t elements;
    uint64_t e_hi;
@@ -463,6 +615,7 @@ struct elem_candidate {
    unsigned shift;
    unsigned base;
    bool bounded;
+   bool split_ok;
    bool rewritten;
 };
 
@@ -472,29 +625,135 @@ same_terms(const struct elem_candidate *a, const struct elem_candidate *b)
    if (a->count != b->count)
       return false;
    for (unsigned t = 0; t < a->count; ++t) {
-      if (a->terms[t].def != b->terms[t].def ||
-          a->terms[t].comp != b->terms[t].comp)
+      if (a->terms[t].base.def != b->terms[t].base.def ||
+          a->terms[t].base.comp != b->terms[t].base.comp ||
+          a->terms[t].scale != b->terms[t].scale)
          return false;
    }
    return true;
 }
 
-static bool
-sum_matches_canonical(nir_scalar sum, const nir_scalar *terms, unsigned count)
+static nir_def *
+emit_scaled_term(nir_builder *b, struct scaled_term term)
 {
-   if (count != 2 || !nir_scalar_is_alu(sum) ||
+   nir_def *v = nir_mov_scalar(b, term.base);
+   if (term.scale == 1)
+      return v;
+   if (util_is_power_of_two_nonzero(term.scale))
+      return nir_ishl_imm(b, v, ffs(term.scale) - 1);
+   if (term.scale == 3)
+      return nir_imadshl_agx(b, v, nir_imm_int(b, 1), v, nir_imm_int(b, 1));
+   return nir_imul_imm(b, v, term.scale);
+}
+
+static nir_def *
+emit_affine_expr(nir_builder *b, const struct scaled_term *terms,
+                 unsigned count, uint32_t anchor_c)
+{
+   if (count == 1 && terms[0].scale > 1 && anchor_c > 0) {
+      nir_def *v = nir_mov_scalar(b, terms[0].base);
+      return nir_imadshl_agx(b, v, nir_imm_int(b, terms[0].scale),
+                             nir_imm_int(b, anchor_c), nir_imm_int(b, 0));
+   }
+
+   /* Prefer starting with a term that cannot fold as the shifted addend of
+    * imadshl_agx (non-power-of-two or shift > 4) so small power-of-two terms
+    * ({2, 4, 8, 16}) stay available to fuse into imadshl_agx(acc, 1, base, k). */
+   unsigned first = 0;
+   for (unsigned t = 0; t < count; ++t) {
+      const uint32_t sc = terms[t].scale;
+      const bool small_pow2 =
+         sc > 1 && util_is_power_of_two_nonzero(sc) && ffs(sc) - 1 <= 4;
+      if (sc > 1 && !small_pow2) {
+         first = t;
+         break;
+      }
+   }
+   if (anchor_c > 0 && terms[first].scale == 1) {
+      for (unsigned t = 0; t < count; ++t) {
+         if (terms[t].scale > 1) {
+            first = t;
+            break;
+         }
+      }
+   }
+
+   nir_def *variable;
+   if (anchor_c > 0 && terms[first].scale > 1) {
+      variable = nir_imadshl_agx(b, nir_mov_scalar(b, terms[first].base),
+                                 nir_imm_int(b, terms[first].scale),
+                                 nir_imm_int(b, anchor_c), nir_imm_int(b, 0));
+      anchor_c = 0;
+   } else {
+      variable = emit_scaled_term(b, terms[first]);
+   }
+
+   for (unsigned t = 0; t < count; ++t) {
+      if (t == first)
+         continue;
+      const uint32_t sc = terms[t].scale;
+      if (sc > 1 && util_is_power_of_two_nonzero(sc) && ffs(sc) - 1 <= 4) {
+         variable = nir_imadshl_agx(b, variable, nir_imm_int(b, 1),
+                                    nir_mov_scalar(b, terms[t].base),
+                                    nir_imm_int(b, ffs(sc) - 1));
+      } else {
+         variable = nir_iadd(b, variable, emit_scaled_term(b, terms[t]));
+      }
+   }
+   if (anchor_c > 0)
+      variable = nir_iadd_imm(b, variable, anchor_c);
+   return variable;
+}
+
+static bool
+expr_matches_canonical(nir_scalar sum, const struct scaled_term *terms,
+                       unsigned count, uint32_t anchor_c)
+{
+   if (count == 1) {
+      if (terms[0].scale == 1) {
+         if (anchor_c == 0)
+            return sum.def == terms[0].base.def &&
+                   sum.comp == terms[0].base.comp;
+         if (!nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_iadd)
+            return false;
+         const nir_scalar s0 = nir_scalar_chase_alu_src(sum, 0);
+         const nir_scalar s1 = nir_scalar_chase_alu_src(sum, 1);
+         return s0.def == terms[0].base.def && s0.comp == terms[0].base.comp &&
+                nir_scalar_is_const(s1) &&
+                nir_scalar_as_uint(s1) == anchor_c;
+      }
+      if (anchor_c > 0) {
+         if (!nir_scalar_is_alu(sum) ||
+             nir_scalar_alu_op(sum) != nir_op_imadshl_agx)
+            return false;
+         const nir_scalar s0 = nir_scalar_chase_alu_src(sum, 0);
+         const nir_scalar s1 = nir_scalar_chase_alu_src(sum, 1);
+         const nir_scalar s2 = nir_scalar_chase_alu_src(sum, 2);
+         const nir_scalar s3 = nir_scalar_chase_alu_src(sum, 3);
+         return s0.def == terms[0].base.def && s0.comp == terms[0].base.comp &&
+                nir_scalar_is_const(s1) &&
+                nir_scalar_as_uint(s1) == terms[0].scale &&
+                nir_scalar_is_const(s2) &&
+                nir_scalar_as_uint(s2) == anchor_c &&
+                nir_scalar_is_const(s3) && nir_scalar_as_uint(s3) == 0;
+      }
+      return false;
+   }
+   if (count != 2 || anchor_c != 0 || terms[0].scale != 1 ||
+       terms[1].scale != 1 || !nir_scalar_is_alu(sum) ||
        nir_scalar_alu_op(sum) != nir_op_iadd)
       return false;
    nir_scalar s0 = nir_scalar_chase_alu_src(sum, 0);
    nir_scalar s1 = nir_scalar_chase_alu_src(sum, 1);
-   return s0.def == terms[0].def && s0.comp == terms[0].comp &&
-          s1.def == terms[1].def && s1.comp == terms[1].comp;
+   return s0.def == terms[0].base.def && s0.comp == terms[0].base.comp &&
+          s1.def == terms[1].base.def && s1.comp == terms[1].base.comp;
 }
 
 static bool
 analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
                        nir_block *block, unsigned segment,
-                       nir_intrinsic_instr *intr, struct elem_candidate *out)
+                       nir_intrinsic_instr *intr,
+                       struct elem_candidate *out)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
@@ -520,22 +779,29 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
    if (base > 255 || s.def->bit_size != 32)
       return false;
 
-   const bool is_iadd =
-      nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd;
-   if (!is_iadd && !small_shared)
+   const bool is_affine =
+      nir_scalar_is_alu(s) &&
+      (nir_scalar_alu_op(s) == nir_op_iadd ||
+       nir_scalar_alu_op(s) == nir_op_isub ||
+       nir_scalar_alu_op(s) == nir_op_ishl ||
+       nir_scalar_alu_op(s) == nir_op_imul ||
+       nir_scalar_alu_op(s) == nir_op_amul ||
+       nir_scalar_alu_op(s) == nir_op_imadshl_agx ||
+       nir_scalar_alu_op(s) == nir_op_imsubshl_agx);
+   if (!is_affine && !small_shared)
       return false;
 
    unsigned count = 0;
    uint64_t elements = 0;
-   if (!gather_sum(s, 5, out->terms, &count, &elements, !small_shared) || !count)
+   if (!gather_affine_sum(s, 1, 5, out->terms, &count, &elements) || !count)
       return false;
 
    const unsigned max_lo = (255u - base) >> shift;
    uint64_t e_hi = 0;
    unsigned e_lo = 0;
    bool bounded = false;
-   if (is_iadd && elements <= UINT16_MAX) {
-      bool split_ok = true;
+   bool split_ok = true;
+   if (is_affine && elements <= UINT16_MAX) {
       if (elements <= max_lo) {
          e_lo = elements;
       } else {
@@ -545,18 +811,31 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
          if (e_lo > max_lo)
             split_ok = false;
       }
-      if (split_ok) {
-         uint64_t bound = 0;
-         for (unsigned t = 0; t < count; ++t)
-            bound += term_upper_bound(shader, ranges, out->terms[t], 5);
-         bounded = bound <= UINT16_MAX - elements;
+      uint64_t bound = 0;
+      bool terms_ok = true;
+      for (unsigned t = 0; t < count; ++t) {
+         if (out->terms[t].scale > UINT16_MAX) {
+            terms_ok = false;
+            break;
+         }
+         const uint64_t ub =
+            term_upper_bound(shader, ranges, out->terms[t].base, 5);
+         if (ub > UINT16_MAX ||
+             (uint64_t)out->terms[t].scale * ub > UINT16_MAX) {
+            terms_ok = false;
+            break;
+         }
+         bound += (uint64_t)out->terms[t].scale * ub;
       }
+      bounded = terms_ok && bound <= UINT16_MAX - elements;
+   } else {
+      split_ok = false;
    }
 
    if (!bounded && !small_shared)
       return false;
 
-   qsort(out->terms, count, sizeof(out->terms[0]), compare_scalars);
+   qsort(out->terms, count, sizeof(out->terms[0]), compare_scaled_terms);
    out->intr = intr;
    out->block = block;
    out->segment = segment;
@@ -568,6 +847,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
    out->shift = shift;
    out->base = base;
    out->bounded = bounded;
+   out->split_ok = split_ok;
    out->rewritten = false;
    return true;
 }
@@ -660,7 +940,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
             continue;
          }
          struct elem_candidate cand;
-         if (analyze_elem_candidate(shader, ranges, block, segment, intr, &cand))
+         if (analyze_elem_candidate(shader, ranges, block, segment, intr,
+                                    &cand))
             util_dynarray_append(&cands, cand);
       }
    }
@@ -676,6 +957,156 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
 
+   /* Cross-block greedy min-anchor windowing for bounded affine clusters:
+    * every member is proven non-wrapping in 16 bits, so accesses across
+    * control-flow blocks (e.g. unrolled stencil taps straddling a 256-byte
+    * chunk boundary) can share one minimum anchor base whenever greedy
+    * windowing needs fewer anchor bases than fixed chunking or avoids
+    * per-block fragmentation in small_shared mode. */
+   {
+      bool *visited = calloc(num_cands, sizeof(bool));
+      for (unsigned i = 0; i < num_cands; ++i) {
+         if (visited[i] || !arr[i].bounded)
+            continue;
+         unsigned members[512];
+         unsigned m = 0;
+         for (unsigned j = i; j < num_cands && m < ARRAY_SIZE(members); ++j) {
+            if (visited[j] || !arr[j].bounded)
+               continue;
+            if (arr[j].shift != arr[i].shift || !same_terms(&arr[i], &arr[j]))
+               continue;
+            visited[j] = true;
+            members[m++] = j;
+         }
+         if (m < 2)
+            continue;
+
+         /* Insertion sort ascending by elements. */
+         for (unsigned a = 1; a < m; ++a) {
+            unsigned idx = members[a];
+            uint64_t el = arr[idx].elements;
+            unsigned k = a;
+            while (k > 0 && arr[members[k - 1]].elements > el) {
+               members[k] = members[k - 1];
+               k--;
+            }
+            members[k] = idx;
+         }
+
+         /* Count greedy windows, fixed chunks, and distinct blocks. */
+         unsigned greedy_windows = 0;
+         for (unsigned start = 0; start < m;) {
+            const uint64_t anchor_el = arr[members[start]].elements;
+            unsigned end = start + 1;
+            while (end < m) {
+               const struct elem_candidate *cand = &arr[members[end]];
+               const uint64_t delta = cand->elements - anchor_el;
+               if (delta > 255u ||
+                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+                  break;
+               end++;
+            }
+            greedy_windows++;
+            start = end;
+         }
+
+         unsigned fixed_chunks = 0;
+         uint64_t seen_hi[512];
+         unsigned seen_hi_count = 0;
+         nir_block *seen_blocks[512];
+         unsigned num_blocks = 0;
+         for (unsigned k = 0; k < m; ++k) {
+            const struct elem_candidate *cand = &arr[members[k]];
+            bool blk_found = false;
+            for (unsigned bi = 0; bi < num_blocks; ++bi) {
+               if (seen_blocks[bi] == cand->block) {
+                  blk_found = true;
+                  break;
+               }
+            }
+            if (!blk_found)
+               seen_blocks[num_blocks++] = cand->block;
+
+            if (!cand->split_ok) {
+               fixed_chunks++;
+               continue;
+            }
+            bool hi_found = false;
+            for (unsigned hi = 0; hi < seen_hi_count; ++hi) {
+               if (seen_hi[hi] == cand->e_hi) {
+                  hi_found = true;
+                  break;
+               }
+            }
+            if (!hi_found) {
+               seen_hi[seen_hi_count++] = cand->e_hi;
+               fixed_chunks++;
+            }
+         }
+
+         const uint64_t min_el = arr[members[0]].elements;
+         const uint64_t max_el = arr[members[m - 1]].elements;
+         const unsigned chunk_elems = 256u >> arr[i].shift;
+         bool any_nonzero_base = false;
+         for (unsigned k = 0; k < m; ++k)
+            any_nonzero_base |= arr[members[k]].base != 0;
+         const bool all_same_el = min_el == max_el;
+         const bool already_canonical =
+            all_same_el && any_nonzero_base && min_el >= chunk_elems &&
+            expr_matches_canonical(arr[members[0]].sum, arr[members[0]].terms,
+                                   arr[members[0]].count, (uint32_t)min_el);
+         if (already_canonical) {
+            for (unsigned k = 0; k < m; ++k)
+               arr[members[k]].rewritten = true;
+            continue;
+         }
+
+         const bool prefer_greedy =
+            min_el > 0 && max_el >= chunk_elems &&
+            (greedy_windows < fixed_chunks ||
+             (num_blocks > 1 && small_shared && greedy_windows < num_blocks));
+         if (!prefer_greedy)
+            continue;
+
+         for (unsigned start = 0; start < m;) {
+            const struct elem_candidate *anchor = &arr[members[start]];
+            const uint64_t anchor_el = anchor->elements;
+            unsigned end = start + 1;
+            while (end < m) {
+               const struct elem_candidate *cand = &arr[members[end]];
+               const uint64_t delta = cand->elements - anchor_el;
+               if (delta > 255u ||
+                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+                  break;
+               end++;
+            }
+            if (end - start >= 2) {
+               const uint32_t anchor_c = (uint32_t)anchor_el;
+               for (unsigned k = start; k < end; ++k) {
+                  struct elem_candidate *cand = &arr[members[k]];
+                  const unsigned delta = (unsigned)(cand->elements - anchor_el);
+                  cand->rewritten = true;
+                  if (delta == 0 &&
+                      expr_matches_canonical(cand->sum, cand->terms,
+                                             cand->count, anchor_c))
+                     continue;
+                  b.cursor = nir_before_instr(&cand->intr->instr);
+                  nir_def *variable = emit_affine_expr(
+                     &b, cand->terms, cand->count, anchor_c);
+                  nir_src_rewrite(nir_get_io_offset_src(cand->intr),
+                                  nir_u2u16(&b, variable));
+                  if (delta > 0)
+                     nir_intrinsic_set_base(cand->intr,
+                                            cand->base + (delta << cand->shift));
+                  progress = true;
+               }
+            }
+            start = end;
+         }
+      }
+      free(visited);
+   }
+
    /* When shared memory fits in 32 KiB, every in-bounds 16/32-bit element
     * index is strictly below 2^14 (shift >= 1), so signed 16-bit deltas
     * between same-block accesses sharing the same variable terms are exact
@@ -685,13 +1116,13 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
    if (small_shared) {
       bool *visited = calloc(num_cands, sizeof(bool));
       for (unsigned i = 0; i < num_cands; ++i) {
-         if (visited[i])
+         if (visited[i] || arr[i].rewritten)
             continue;
          unsigned members[512];
          int rel[512];
          unsigned m = 0;
          for (unsigned j = i; j < num_cands && m < ARRAY_SIZE(members); ++j) {
-            if (visited[j])
+            if (visited[j] || arr[j].rewritten)
                continue;
             if (arr[j].block != arr[i].block ||
                 arr[j].segment != arr[i].segment ||
@@ -741,15 +1172,13 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
                   struct elem_candidate *cand = &arr[members[k]];
                   const unsigned delta = (unsigned)(rel[k] - anchor_rel);
                   cand->rewritten = true;
-                  if (k == start && cand->count == 1 && anchor_c == 0)
+                  if (delta == 0 &&
+                      expr_matches_canonical(cand->sum, cand->terms,
+                                             cand->count, anchor_c))
                      continue;
                   b.cursor = nir_before_instr(&cand->intr->instr);
-                  nir_def *variable = nir_mov_scalar(&b, cand->terms[0]);
-                  for (unsigned t = 1; t < cand->count; ++t)
-                     variable =
-                        nir_iadd(&b, variable, nir_mov_scalar(&b, cand->terms[t]));
-                  if (anchor_c > 0)
-                     variable = nir_iadd_imm(&b, variable, anchor_c);
+                  nir_def *variable = emit_affine_expr(
+                     &b, cand->terms, cand->count, anchor_c);
                   nir_src_rewrite(nir_get_io_offset_src(cand->intr),
                                   nir_u2u16(&b, variable));
                   if (delta > 0)
@@ -766,24 +1195,29 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
 
    for (unsigned i = 0; i < num_cands; ++i) {
       const struct elem_candidate *c = &arr[i];
-      if (!c->bounded || c->rewritten)
+      if (!c->bounded || !c->split_ok || c->rewritten)
          continue;
       unsigned var_uses = 0;
       unsigned bucket_uses = 0;
       for (unsigned j = 0; j < num_cands; ++j) {
-         if (!arr[j].bounded || arr[j].rewritten || !same_terms(c, &arr[j]))
+         if (!arr[j].bounded || !arr[j].split_ok || arr[j].rewritten ||
+             !same_terms(c, &arr[j]))
             continue;
          var_uses++;
          if (c->e_hi == arr[j].e_hi)
             bucket_uses++;
       }
 
+      bool all_unit_scale = true;
+      for (unsigned t = 0; t < c->count; ++t)
+         all_unit_scale &= c->terms[t].scale == 1;
+
       bool rewrite = false;
       if (c->e_hi == 0) {
          if (c->e_lo > 0)
             rewrite = true;
-         else if (c->count > 1 && var_uses >= 2 &&
-                  !sum_matches_canonical(c->sum, c->terms, c->count))
+         else if (all_unit_scale && c->count > 1 && var_uses >= 2 &&
+                  !expr_matches_canonical(c->sum, c->terms, c->count, 0))
             rewrite = true;
       } else if (bucket_uses >= 2) {
          rewrite = true;
@@ -793,11 +1227,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
          continue;
 
       b.cursor = nir_before_instr(&c->intr->instr);
-      nir_def *variable = nir_mov_scalar(&b, c->terms[0]);
-      for (unsigned t = 1; t < c->count; ++t)
-         variable = nir_iadd(&b, variable, nir_mov_scalar(&b, c->terms[t]));
-      if (c->e_hi > 0)
-         variable = nir_iadd_imm(&b, variable, c->e_hi);
+      nir_def *variable =
+         emit_affine_expr(&b, c->terms, c->count, (uint32_t)c->e_hi);
       nir_src_rewrite(nir_get_io_offset_src(c->intr), nir_u2u16(&b, variable));
       if (c->e_lo > 0)
          nir_intrinsic_set_base(c->intr, c->base + (c->e_lo << c->shift));

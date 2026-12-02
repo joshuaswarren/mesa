@@ -1239,6 +1239,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t sync_epoch;
    uint32_t border_free_stages;
    uint32_t min_lod_free_stages;
+   uint32_t sparse_bda_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
@@ -1428,6 +1429,10 @@ struct hk_graphics_state {
    /* Stages bound to a shader compiled without image-view minLod emulation
     * that has an emulating twin to switch to once the device needs it. */
    uint32_t min_lod_free_stages;
+
+   /* Stages bound to an M5 shader compiled without sparse-buffer guards
+    * that has a guarded twin to switch to once a sparse buffer exists. */
+   uint32_t sparse_bda_free_stages;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
