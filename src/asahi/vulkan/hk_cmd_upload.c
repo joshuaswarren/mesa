@@ -38,8 +38,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       if (cs_shader)
          root_size = hk_shader_root_size(cs_shader);
-   } else if ((agx_chip_native_hal200(dev->dev.chip) ||
-               agx_chip_g17_m5(dev->dev.chip)) &&
+   } else if (agx_chip_native_or_m5(dev->dev.chip) &&
               bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       root_size = MIN2(root_size, hk_gfx_root_descriptor_size(cmd));
    }
@@ -80,9 +79,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
             cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
             cmd->state.gfx.root_size = root_size;
             cmd->state.gfx.root_cpu_cached = true;
-            if (verify &&
-                (agx_chip_native_hal200(dev->dev.chip) ||
-                 agx_chip_g17_m5(dev->dev.chip)) &&
+            if (verify && agx_chip_native_or_m5(dev->dev.chip) &&
                 cmd->state.gfx.root_fragment_snapshot_cpu !=
                    desc->uploaded_root.cpu) {
                hk_root_fragment_snapshot_publish(&cmd->state.gfx,
@@ -120,8 +117,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
     * directly from L1-cached root_cpu in hk_agx3_fragment_root_select(). */
    if ((!root_cached || verify) &&
        bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-       (agx_chip_native_hal200(dev->dev.chip) ||
-        agx_chip_g17_m5(dev->dev.chip))) {
+       agx_chip_native_or_m5(dev->dev.chip)) {
       struct hk_graphics_state *gfx = &cmd->state.gfx;
       hk_root_fragment_snapshot_publish(gfx, root_ptr.cpu, root, root_size);
    }

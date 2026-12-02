@@ -3900,8 +3900,7 @@ static uint8_t
 hk_resident_attachments(const struct hk_device *dev,
                         const struct hk_rendering_state *render)
 {
-   if (!(agx_chip_native_hal200(dev->dev.chip) ||
-         agx_chip_g17_m5(dev->dev.chip)) ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        render->tilebuffer.nr_samples <= 1)
       return 0;
 
@@ -6650,7 +6649,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                 * the single-sample 16-byte targets an eight-target pass
                 * spills; 2x/4x RGBA16F takes libagx_m5_decompress_rgba16f
                 * below. */
-               if (agx_chip_native_hal200(dev->dev.chip) ||
+               if (agx_chip_native_agx3(dev->dev.chip) ||
                    (agx_chip_g17_m5(dev->dev.chip) &&
                     layout->sample_count_sa == 1 &&
                     ail_get_blocksize_B(layout) == 16)) {
@@ -15695,8 +15694,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Root must be uploaded after the above, which touch the root. */
-   if ((agx_chip_native_hal200(dev->dev.chip) ||
-        agx_chip_g17_m5(dev->dev.chip)) &&
+   if (agx_chip_native_or_m5(dev->dev.chip) &&
        hk_root_upload_needs_growth(gfx->descriptors.uploaded_root_size,
                                    hk_gfx_root_descriptor_size(cmd)))
       hk_root_mark_dirty(&gfx->descriptors);
@@ -16113,8 +16111,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_root_upload_needs_growth(desc->uploaded_root_size, gfx_root_size);
 
    if (!hk_root_dirty(desc) &&
-       (agx_chip_native_hal200(dev->dev.chip) ||
-        agx_chip_g17_m5(dev->dev.chip)) &&
+       agx_chip_native_or_m5(dev->dev.chip) &&
        root_needs_growth)
       return false;
 

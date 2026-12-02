@@ -823,10 +823,17 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Non-HAL200 chips (including M3 G15G) keep full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S) trims graphics root uploads too;
+    * AGX2 and G18G keep full graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G15S;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G13G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == sizeof(desc->root));
 

@@ -41,7 +41,7 @@ hk_as_vtx_format_supported(const struct hk_physical_device *pdev,
    case VK_FORMAT_R64G64_SFLOAT:
    case VK_FORMAT_R64G64B64_SFLOAT:
    case VK_FORMAT_R64G64B64A64_SFLOAT:
-      return agx_chip_native_hal200(pdev->dev.chip);
+      return agx_chip_native_agx3(pdev->dev.chip);
    default:
       return vk_acceleration_struct_vtx_format_supported(vk_format);
    }

@@ -46,22 +46,12 @@ enum agx_chip_cap {
     * per-format partial channel masks natively). Verified on G18G. */
    AGX_CAP_NATIVE_MIXED_EPILOG = 1u << 5,
 
-   /* HAL200/Gen9 lossless colour and depth/stencil compression in Borealis. */
-   AGX_CAP_HAL200_LOSSLESS_COMPRESSION = 1u << 6,
-
-   /* HAL200/Gen9 lossless 2x/4x MSAA colour compression in Borealis. */
-   AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION = 1u << 7,
-
-   /* The private single-sample colour subset of HAL200/Gen9 lossless
-    * compression in Borealis. */
-   AGX_CAP_HAL200_COLOR_2D_COMPRESSION = 1u << 8,
-
    /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
     * benefit from writing the destination through a linear RGBA32_UINT PBE
     * storage texel buffer instead of batched compute stores without serializing
     * across queued copies. Measured on G17C and G17G; G17P serializes queued
     * PBE copies. */
-   AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 9,
+   AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 6,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -69,13 +59,12 @@ enum agx_chip_cap {
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
     AGX_CAP_DESCRIPTOR_BUFFER)
 
-/* What the five native AGX3 chips (G15G, G15S, G15C, G16G, G17P) share. */
+/* What the five native AGX3B chips (G15G, G15S, G15C, G16G, G17P) share. */
 #define AGX_CAPS_NATIVE (AGX_CAP_DESCRIPTOR_BUFFER)
 
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
-    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_HAL200_LOSSLESS_COMPRESSION |        \
-    AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION)
+    AGX_CAP_GEN9_2D_COMPRESSION)
 
 /* What the single-die M5 parts (G17G, G17S, G17C) share. */
 #define AGX_CAPS_M5                                                            \
@@ -100,15 +89,12 @@ enum agx_chip_cap {
    X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
-   X(G15G, AGX_CAPS_NATIVE | AGX_CAP_HAL200_COLOR_2D_COMPRESSION, __VA_ARGS__) \
+   X(G15G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
-   X(G16G,                                                                     \
-     AGX_CAPS_NATIVE | AGX_CAP_HAL200_LOSSLESS_COMPRESSION |                   \
-        AGX_CAP_HAL200_MSAA_COLOR_COMPRESSION,                                 \
-     __VA_ARGS__)                                                              \
+   X(G16G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \

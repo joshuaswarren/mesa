@@ -2777,7 +2777,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * keeps the forms below, which the kernel can publish directly.
              */
             bool g17p_staged =
-               agx_chip_native_hal200(dev->dev.chip) &&
+               agx_chip_native_agx3(dev->dev.chip) &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
@@ -2823,7 +2823,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * send the narrower tiling prefix via a staged render instead of
              * stalling tiling on the whole prefix. A staged render takes
              * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_hal200(dev->dev.chip) && !g17p_staged &&
+            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
