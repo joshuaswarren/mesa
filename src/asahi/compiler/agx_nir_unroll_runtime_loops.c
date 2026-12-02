@@ -1979,13 +1979,13 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
            count_instrs(outer) <= 80 &&
            loop_is_compact_branchless_load_loop(inner, cl.nif)));
       const bool split_peel4 = split_small && f >= 8;
-      nir_def *cond3_outer = NULL;
+      struct counted_loop ocl;
+      nir_def *outer_start = NULL, *outer_bound = NULL;
       unsigned inner_ord = 0;
       if (split_small) {
          bool found_ord = loop_ordinal_in_list(&outer->body, inner, &inner_ord);
          assert(found_ord);
 
-         struct counted_loop ocl;
          struct live_out outer_outs[16];
          unsigned outer_nouts = 0;
          nir_block *pre_outer = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
@@ -2005,13 +2005,13 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
             if (oinit && (nir_scalar_is_const(ocl.bound) ||
                           outer_invariant(ocl.bound.def, outer, 8))) {
                struct hash_table *oremap = _mesa_pointer_hash_table_create(NULL);
-               nir_def *obound =
+               outer_start = oinit->src.ssa;
+               outer_bound =
                   nir_scalar_is_const(ocl.bound)
                      ? nir_imm_int(&b, (uint32_t)nir_scalar_as_uint(ocl.bound))
                      : nir_channel(&b, remat_outer(&b, ocl.bound.def, outer, oremap),
                                    ocl.bound.comp);
                _mesa_hash_table_destroy(oremap, NULL);
-               cond3_outer = exact_trip_cond(&b, &ocl, oinit->src.ssa, obound, 3);
             }
          }
       }
@@ -2081,8 +2081,9 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
             util_dynarray_append(small_peels, r4);
          }
 
-         if (cond3_outer) {
+         if (outer_bound) {
             b.cursor = nir_before_cf_list(&nif3->then_list);
+            nir_def *cond3_outer = exact_trip_cond(&b, &ocl, outer_start, outer_bound, 3);
             nir_if *nif33 = nir_push_if(&b, cond3_outer);
             nir_pop_if(&b, nif33);
 
