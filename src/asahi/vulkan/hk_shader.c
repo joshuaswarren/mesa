@@ -1155,6 +1155,11 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       const uint32_t min_lod = p_atomic_read(&pdev->min_lod_emulation);
       _mesa_blake3_update(&blake3_ctx, &min_lod, sizeof(min_lod));
    }
+   if (agx_chip_g17_m5(pdev->dev.chip)) {
+      const uint32_t sparse_bda =
+         p_atomic_read(&pdev->sparse_bda_residency) != 0;
+      _mesa_blake3_update(&blake3_ctx, &sparse_bda, sizeof(sparse_bda));
+   }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
@@ -3223,6 +3228,30 @@ struct global_load_lowering {
 };
 
 static bool
+is_eligible_physical_sparse_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   const nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+   if (!leaf || leaf->modes != nir_var_mem_global)
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, (nir_deref_instr *)leaf, NULL);
+   const nir_deref_instr *root = path.path[0];
+   const bool ok = root->deref_type == nir_deref_type_cast &&
+                   root->parent.ssa->num_components == 1 &&
+                   root->parent.ssa->bit_size == 64;
+   nir_deref_path_finish(&path);
+   return ok;
+}
+
+static bool
 lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
                            UNUSED void *data)
 {
@@ -5053,10 +5082,242 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
           !nir->info.internal;
 }
 
+static bool
+hk_sparse_bda_guarded(struct hk_device *dev)
+{
+   return p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency) != 0;
+}
+
+static bool
+hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
+{
+   const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (is_eligible_physical_sparse_load(instr))
+               return true;
+
+            if (instr->type == nir_instr_type_tex) {
+               if (nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                  return true;
+               continue;
+            }
+
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_has_image_dim(intr) &&
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+               return true;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_deref_size: {
+               const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (d) {
+                  const struct glsl_type *t = glsl_without_array(d->type);
+                  if (glsl_type_is_image(t) &&
+                      glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                     return true;
+               }
+               break;
+            }
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_store_deref_block_intel:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+               if (check_ssbo) {
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                  if (d && (d->modes & nir_var_mem_ssbo))
+                     return true;
+               }
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
+{
+   return agx_chip_g17_m5(dev->dev.chip) &&
+          dev->vk.enabled_features.sparseResidencyBuffer &&
+          !nir->info.internal;
+}
+
+/* Optimize once buffer I/O is explicit, then insert the bounds checks
+ * (lower_load_global_constant_offset_instr). hk_lower_nir_ex() runs this
+ * itself unless it defers sparse-buffer guards; then global and storage-buffer
+ * I/O become explicit only after the guards, in hk_lower_nir_post_sparse(),
+ * which runs it instead. */
+static void
+hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
+                           const struct vk_pipeline_robustness_state *rs,
+                           bool optimize, bool lowered_push_const)
+{
+   /* Before inserting bounds checks, we want to do a fair bit of optimization.
+    * lower_load_global_constant_offset_instr has special optimizations for
+    * constant offsets, so we want as many offsets to be constant as possible.
+    */
+   const bool soft_fault = agx_has_soft_fault(&dev->dev);
+   const enum agx_isa_encoding isa_enc = agx_chip_isa_encoding(dev->dev.chip);
+   struct global_load_lowering global_loads = {
+      /* On soft-fault targets, takes_bounded_check() rejects both bounded load
+       * forms, so keep fold_field off to skip pre-bounds CSE and scanning. */
+      .fold_field = !soft_fault &&
+                    (isa_enc == AGX_ISA_ENCODING_AGX2 ||
+                     isa_enc == AGX_ISA_ENCODING_AGX3C ||
+                     isa_enc == AGX_ISA_ENCODING_AGX3D),
+      .soft_fault = soft_fault,
+      .storage_result_select = soft_fault,
+   };
+   if (optimize) {
+      bool alg_progress;
+      do {
+         bool cheap;
+         do {
+            cheap = false;
+            NIR_PASS(cheap, nir, nir_opt_copy_prop);
+            NIR_PASS(cheap, nir, nir_opt_constant_folding);
+            NIR_PASS(cheap, nir, nir_opt_dce);
+         } while (cheap);
+         alg_progress = false;
+         NIR_PASS(alg_progress, nir, nir_opt_algebraic);
+      } while (alg_progress);
+
+      nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
+
+      /* Unbounded storage reads are load_global here. Sinking the reorderable
+       * ones to their uses keeps large compute kernels from holding every
+       * loaded struct across unrelated branches, which is where they spill or
+       * drop occupancy. nir_opt_sink never moves these into or out of a loop.
+       */
+      nir_move_options sink_opts = opts;
+      if (agx_chip_g17_m5(dev->dev.chip) ||
+          agx_chip_native_hal200(dev->dev.chip))
+         sink_opts |= nir_move_load_global;
+
+      NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+      NIR_PASS(_, nir, nir_opt_move, opts);
+
+      const bool merge_words =
+         global_loads.storage_result_select && global_loads.soft_fault &&
+         m5_has_mergeable_buffer_words(nir);
+      if (merge_words) {
+         /* Lower provably non-overflowing uadd_sat(aligned, k) before CSE
+          * and word merging so robust structured-buffer fields coalesce. */
+         NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
+      }
+      if (merge_words || global_loads.fold_field) {
+         /* Reads of one descriptor share its base and size only after CSE. */
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+      if (merge_words)
+         NIR_PASS(_, nir, hk_nir_merge_buffer_words);
+      else if (dev->dev.chip == AGX_CHIP_G16G && !global_loads.soft_fault) {
+         /* Reads of one descriptor share its base and size only after CSE. */
+         if (!global_loads.fold_field)
+            NIR_PASS(_, nir, nir_opt_cse);
+         bool versioned = false;
+         NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
+                  rs->storage_buffers, rs->uniform_buffers);
+         if (versioned)
+            NIR_PASS(_, nir, nir_opt_cse);
+      }
+   } else if (lowered_push_const) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (global_loads.fold_field) {
+      global_loads.shared_fields = _mesa_pointer_set_create(NULL);
+      find_shared_fields(nir, &global_loads);
+   }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            lower_load_global_constant_offset_instr, nir_metadata_none,
+            &global_loads);
+   if (global_loads.shared_fields)
+      _mesa_set_destroy(global_loads.shared_fields, NULL);
+
+   if (global_loads.soft_fault) {
+      NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
+   }
+}
+
+/* Finish what hk_lower_nir_ex() left for deferred sparse-buffer guards:
+ * insert the guards when lower_sparse, make global and storage-buffer I/O
+ * explicit, then optimize and bound it as hk_lower_nir_ex() would have. */
+static void
+hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
+                         const struct vk_pipeline_robustness_state *rs,
+                         bool lower_sparse)
+{
+   if (HK_PERF(dev, NOROBUST))
+      rs = &vk_robustness_disabled;
+
+   const nir_address_format ssbo_addr_format =
+      hk_buffer_addr_format(rs->storage_buffers,
+                            rs->null_storage_buffer_descriptor,
+                            hk_ssbo_addr_has_map(dev->dev.chip));
+
+   if (lower_sparse) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_physical_sparse_load,
+               nir_metadata_none, NULL);
+      if (hk_sparse_buffer_unmapped(&dev->dev)) {
+         NIR_PASS(_, nir, hk_nir_lower_sparse_ssbo_derefs, ssbo_addr_format,
+                  true, dev->dev.sparse_ro_offset);
+      }
+   }
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+            nir_address_format_64bit_global);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
+
+   hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
+}
+
+/* While sparse-buffer guards are deferred, storage-buffer stores reach the
+ * vectorizer unguarded, and the guarded twin checks one page per store: the
+ * page of its first byte (hk_nir_lower_sparse_ssbo_derefs()). The direct path
+ * guards each store before vectorizing, so it checks every store's own page.
+ * A storage buffer's base is only HK_MIN_SSBO_ALIGNMENT aligned within its
+ * page-aligned sparse resource, so merge stores only within such a block:
+ * then a merged store never spans two pages. */
+static bool
+hk_sparse_deferred_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                                unsigned bit_size, unsigned num_components,
+                                int64_t hole_size, nir_intrinsic_instr *low,
+                                nir_intrinsic_instr *high, void *data)
+{
+   if (!agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
+                             num_components, hole_size, low, high, data))
+      return false;
+
+   if (low->intrinsic != nir_intrinsic_store_deref ||
+       !nir_deref_mode_may_be(nir_src_as_deref(low->src[0]), nir_var_mem_ssbo))
+      return true;
+
+   static_assert(AIL_PAGESIZE % HK_MIN_SSBO_ALIGNMENT == 0,
+                 "a storage-buffer alignment block must not span pages");
+   const unsigned block = MIN2(align_mul, HK_MIN_SSBO_ALIGNMENT);
+   return (align_offset % block) + num_components * (bit_size / 8) <= block;
+}
+
 static void
 hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       const struct vk_pipeline_robustness_state *rs,
-                      bool lower_min_lod, bool can_post_lower)
+                      bool lower_min_lod, bool lower_sparse_texel,
+                      bool can_post_lower)
 {
    if (HK_PERF(dev, NOROBUST))
       rs = &vk_robustness_disabled;
@@ -5101,9 +5362,11 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
          tex_gen |= AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT;
       if (hw_txf_bounds)
          tex_gen |= AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
+      const bool sparse_texel_residency =
+         lower_sparse_texel && dev->vk.enabled_features.sparseResidencyBuffer;
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_with_buffer_metadata,
                tex_gen, lower_agx3_robust_fetches, dev->dev.sparse_ro_offset,
-               dev->vk.enabled_features.sparseResidencyBuffer);
+               sparse_texel_residency);
    } else {
       if (dev->physical_sparse_map &&
           hk_sparse_texel_residency_from_map(&dev->dev)) {
@@ -5156,6 +5419,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 uint32_t set_layout_count,
                 struct vk_descriptor_set_layout *const *set_layouts,
                 enum hk_feature_key features, bool defer_min_lod,
+                bool defer_sparse_bda,
                 struct hk_pack_loop_bound *pack_loop_bound)
 {
    const bool already_preprocessed = nir->info.io_lowered;
@@ -5381,13 +5645,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    if (dev->vk.enabled_features.sparseResidencyBuffer &&
        agx_chip_g17_m5(dev->dev.chip)) {
-      NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
-               lower_physical_sparse_load, nir_metadata_none, NULL);
+      if (!defer_sparse_bda) {
+         NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+                  lower_physical_sparse_load, nir_metadata_none, NULL);
+      }
    }
 
    /* Unbound pages read as zero through soft faults, but a dropped store
     * stays visible to later reads of its address, so storage-buffer stores
-    * still check residency. */
+    * still check residency. When deferring sparse-buffer guards, keep the
+    * descriptor residency map slot in the SSBO address while skipping deref
+    * guard insertion so a later guarded twin sees the real map page. */
    const bool sparse_store_guards =
       dev->vk.enabled_features.sparseResidencyBuffer &&
       hk_sparse_buffer_unmapped(&dev->dev);
@@ -5398,9 +5666,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       hk_nir_compute_pack_loop_bound(nir, NULL, 0, pack_loop_bound);
 
    bool lowered_desc = false;
-   NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts, sparse_store_guards, sparse_store_guards,
-            dev->dev.sparse_ro_offset,
+   NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
+            set_layout_count, set_layouts, sparse_store_guards,
+            sparse_store_guards, defer_sparse_bda, dev->dev.sparse_ro_offset,
             hk_device_physical(dev)->scaled_sampling,
             agx_chip_sampler_has_lod_bias(dev->dev.chip),
             instance->drirc.misc.d3d_nearest_mip,
@@ -5408,8 +5676,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D);
    bool lowered_global_io = false;
-   NIR_PASS(lowered_global_io, nir, nir_lower_explicit_io, nir_var_mem_global,
-            nir_address_format_64bit_global);
+   if (!defer_sparse_bda) {
+      NIR_PASS(lowered_global_io, nir, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global);
+   }
    /* While UBO and SSBO offsets are still 32-bit deref offsets, merge adjacent
     * scalar and component loads: once lowered to 64-bit base + u2u64(offset32),
     * potential 32-bit wrap hides adjacency from later
@@ -5439,14 +5709,18 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
                          ? 0
                          : nir_var_mem_ssbo),
-                  .callback = agx_mem_vectorize_cb,
+                  .callback = defer_sparse_bda && sparse_store_guards
+                                 ? hk_sparse_deferred_vectorize_cb
+                                 : agx_mem_vectorize_cb,
                });
    }
    bool lowered_buf_io = false;
-   NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
-            hk_buffer_addr_format(rs->storage_buffers,
-                                  rs->null_storage_buffer_descriptor,
-                                  hk_ssbo_addr_has_map(dev->dev.chip)));
+   if (!defer_sparse_bda) {
+      NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+               hk_buffer_addr_format(rs->storage_buffers,
+                                     rs->null_storage_buffer_descriptor,
+                                     hk_ssbo_addr_has_map(dev->dev.chip)));
+   }
    if (rs->uniform_buffers ==
        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
       uint8_t static_set_mask =
@@ -5514,96 +5788,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       nir->info.ray_queries = 0;
    }
 
-   /* Before inserting bounds checks, we want to do a fair bit of optimization.
-    * lower_load_global_constant_offset_instr has special optimizations for
-    * constant offsets, so we want as many offsets to be constant as possible.
-    */
-   const bool soft_fault = agx_has_soft_fault(&dev->dev);
-   const enum agx_isa_encoding isa_enc = agx_chip_isa_encoding(dev->dev.chip);
-   struct global_load_lowering global_loads = {
-      /* On soft-fault targets, takes_bounded_check() rejects both bounded load
-       * forms, so keep fold_field off to skip pre-bounds CSE and scanning. */
-      .fold_field = !soft_fault &&
-                    (isa_enc == AGX_ISA_ENCODING_AGX2 ||
-                     isa_enc == AGX_ISA_ENCODING_AGX3C ||
-                     isa_enc == AGX_ISA_ENCODING_AGX3D),
-      .soft_fault = soft_fault,
-      .storage_result_select = soft_fault,
-   };
-   const bool need_pre_bounds_opt =
-      !already_preprocessed || lowered_desc || lowered_global_io ||
-      lowered_buf_io || lowered_complex;
-   if (need_pre_bounds_opt) {
-      bool alg_progress;
-      do {
-         bool cheap;
-         do {
-            cheap = false;
-            NIR_PASS(cheap, nir, nir_opt_copy_prop);
-            NIR_PASS(cheap, nir, nir_opt_constant_folding);
-            NIR_PASS(cheap, nir, nir_opt_dce);
-         } while (cheap);
-         alg_progress = false;
-         NIR_PASS(alg_progress, nir, nir_opt_algebraic);
-      } while (alg_progress);
-
-      nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
-
-      /* Unbounded storage reads are load_global here. Sinking the reorderable
-       * ones to their uses keeps large compute kernels from holding every
-       * loaded struct across unrelated branches, which is where they spill or
-       * drop occupancy. nir_opt_sink never moves these into or out of a loop.
-       */
-      nir_move_options sink_opts = opts;
-      if (agx_chip_g17_m5(dev->dev.chip) ||
-          agx_chip_native_hal200(dev->dev.chip))
-         sink_opts |= nir_move_load_global;
-
-      NIR_PASS(_, nir, nir_opt_sink, sink_opts);
-      NIR_PASS(_, nir, nir_opt_move, opts);
-
-      const bool merge_words =
-         global_loads.storage_result_select && global_loads.soft_fault &&
-         m5_has_mergeable_buffer_words(nir);
-      if (merge_words) {
-         /* Lower provably non-overflowing uadd_sat(aligned, k) before CSE
-          * and word merging so robust structured-buffer fields coalesce. */
-         NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
-      }
-      if (merge_words || global_loads.fold_field) {
-         /* Reads of one descriptor share its base and size only after CSE. */
-         NIR_PASS(_, nir, nir_opt_cse);
-      }
-      if (merge_words)
-         NIR_PASS(_, nir, hk_nir_merge_buffer_words);
-      else if (dev->dev.chip == AGX_CHIP_G16G && !global_loads.soft_fault) {
-         /* Reads of one descriptor share its base and size only after CSE. */
-         if (!global_loads.fold_field)
-            NIR_PASS(_, nir, nir_opt_cse);
-         bool versioned = false;
-         NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
-                  rs->storage_buffers, rs->uniform_buffers);
-         if (versioned)
-            NIR_PASS(_, nir, nir_opt_cse);
-      }
-   } else if (lowered_push_const) {
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_dce);
-   }
-
-   if (global_loads.fold_field) {
-      global_loads.shared_fields = _mesa_pointer_set_create(NULL);
-      find_shared_fields(nir, &global_loads);
-   }
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-            lower_load_global_constant_offset_instr, nir_metadata_none,
-            &global_loads);
-   if (global_loads.shared_fields)
-      _mesa_set_destroy(global_loads.shared_fields, NULL);
-
-   if (global_loads.soft_fault) {
-      NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
+   /* Deferred sparse-buffer guards leave global and storage-buffer I/O to
+    * hk_lower_nir_post_sparse(), which bounds all buffer I/O once it is
+    * explicit. */
+   if (!defer_sparse_bda) {
+      const bool need_pre_bounds_opt =
+         !already_preprocessed || lowered_desc || lowered_global_io ||
+         lowered_buf_io || lowered_complex;
+      hk_lower_nir_buffer_bounds(dev, nir, rs, need_pre_bounds_opt,
+                                 lowered_push_const);
    }
 
    bool lowered_shared_io = false;
@@ -5703,7 +5896,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                lower_viewport_fs, nir_metadata_control_flow, NULL);
    }
 
-   if (defer_min_lod)
+   if (defer_min_lod || defer_sparse_bda)
       return;
 
    const bool lowered_io_only =
@@ -5712,7 +5905,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       already_preprocessed && !lowered_complex && !lowered_shared_io &&
       !lowered_viewport && !lowered_mesh_out &&
       (!lowered_io_only || !agx_nir_has_loop(nir));
-   hk_lower_nir_post_tex(dev, nir, rs, false, can_post_lower);
+   hk_lower_nir_post_tex(dev, nir, rs, false, true, can_post_lower);
 }
 
 static void
@@ -5723,7 +5916,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              enum hk_feature_key features)
 {
    hk_lower_nir_ex(dev, nir, rs, is_multiview, next_stage_mask,
-                   set_layout_count, set_layouts, features, false, NULL);
+                   set_layout_count, set_layouts, features, false, false, NULL);
 }
 
 static bool
@@ -8847,6 +9040,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    hk_fs_sample_source_destroy(obj->sample_source);
    hk_border_source_destroy(dev, obj->border_source);
    hk_border_source_destroy(dev, obj->min_lod_source);
+   hk_border_source_destroy(dev, obj->sparse_bda_source);
    for (struct hk_mesh_fs_twin *twin = obj->mesh_twins, *next; twin;
         twin = next) {
       next = twin->next;
@@ -10644,6 +10838,12 @@ hk_maybe_build_compute_opt(struct hk_device *dev, const nir_shader *nir,
  * (hk_m5_mesh_default_layer());
  * m5_no_grid_record: an M5 task or mesh shader compiled with its partner
  * stage, leaving the grid record out (hk_m5_no_grid_record()). */
+enum hk_twin_kind {
+   HK_TWIN_BORDER,
+   HK_TWIN_MIN_LOD,
+   HK_TWIN_SPARSE_BDA,
+};
+
 static VkResult
 hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *info,
                   const struct vk_graphics_pipeline_state *state,
@@ -10662,7 +10862,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool has_ia_in,
                   bool deferred_min_lod_in,
                   bool min_lod_lowered_in,
-                  bool twin_for_min_lod,
+                  bool deferred_sparse_bda_in,
+                  bool sparse_bda_lowered_in,
+                  enum hk_twin_kind twin_kind,
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   struct hk_api_shader **shader_out)
 {
@@ -10725,7 +10927,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       local_pack_lb = *pack_loop_bound;
    bool deferred_min_lod = deferred_min_lod_in;
    bool min_lod_emulating = min_lod_lowered_in;
-   if (!nir->info.io_lowered) {
+   bool deferred_sparse_bda = deferred_sparse_bda_in;
+   bool sparse_bda_guarded = sparse_bda_lowered_in;
+   if (!twin_of && !nir->info.io_lowered &&
+       !deferred_min_lod_in && !deferred_sparse_bda_in) {
       const bool want_lazy_min_lod =
          !twin_of && hk_lazy_min_lod_enabled(dev, nir, features) &&
          hk_nir_needs_image_view_min_lod(nir);
@@ -10734,6 +10939,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             min_lod_emulating = true;
          else
             deferred_min_lod = true;
+      }
+      const bool want_lazy_sparse_bda =
+         !twin_of && hk_lazy_sparse_bda_enabled(dev, nir) &&
+         hk_nir_has_sparse_buffer_ops(dev, nir);
+      if (want_lazy_sparse_bda) {
+         if (hk_sparse_bda_guarded(dev))
+            sparse_bda_guarded = true;
+         else
+            deferred_sparse_bda = true;
       }
       if (nir->info.stage == MESA_SHADER_FRAGMENT && !lr_nir) {
          bool scanned_ia = false;
@@ -10747,10 +10961,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                hk_nir_lower_input_attachments_to_outputs(lr_nir);
                hk_lower_nir_ex(dev, lr_nir, info->robustness, false,
                                info->next_stage_mask, info->set_layout_count,
-                               info->set_layouts, features, deferred_min_lod, NULL);
-               if (deferred_min_lod)
+                               info->set_layouts, features, deferred_min_lod,
+                               deferred_sparse_bda, NULL);
+               if (deferred_sparse_bda)
+                  hk_lower_nir_post_sparse(dev, lr_nir, info->robustness, false);
+               if (deferred_min_lod || deferred_sparse_bda)
                   hk_lower_nir_post_tex(dev, lr_nir, info->robustness, false,
-                                        false);
+                                        !deferred_sparse_bda, false);
                NIR_PASS(_, lr_nir, hk_nir_widen_16bit_varyings,
                         HK_NIR_WIDEN_16BIT_INPUTS);
                NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
@@ -10760,7 +10977,39 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       hk_lower_nir_ex(dev, nir, info->robustness, false, info->next_stage_mask,
                       info->set_layout_count, info->set_layouts, features,
-                      deferred_min_lod, &local_pack_lb);
+                      deferred_min_lod, deferred_sparse_bda, &local_pack_lb);
+   }
+
+   /* On M5, defer physical sparse-BDA, sparse SSBO store/atomic, and sparse
+    * texel-buffer guards until the GPU creates its first sparse-residency
+    * buffer (hk_CreateBuffer). Until then, serialize the post-descriptor /
+    * pre-sparse NIR to compile the guarded twin from, and lower directly
+    * without sparse checks. Once deferral is decided it holds for the whole
+    * compile, local-read variant included, even if a sparse buffer appears
+    * meanwhile: binding switches to the guarded twin then. */
+   void *sparse_bda_nir = NULL;
+   size_t sparse_bda_nir_size = 0;
+   bool need_post_tex = false;
+   bool lower_sparse_texel = true;
+   if (twin_of && twin_kind == HK_TWIN_SPARSE_BDA) {
+      hk_lower_nir_post_sparse(dev, nir, info->robustness, true);
+      sparse_bda_guarded = true;
+      need_post_tex = true;
+      lower_sparse_texel = true;
+   } else if (deferred_sparse_bda) {
+      struct blob blob;
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      if (blob.out_of_memory) {
+         blob_finish(&blob);
+         ralloc_free(lr_nir);
+         ralloc_free(nir);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      blob_finish_get_buffer(&blob, &sparse_bda_nir, &sparse_bda_nir_size);
+      hk_lower_nir_post_sparse(dev, nir, info->robustness, false);
+      lower_sparse_texel = false;
+      need_post_tex = true;
    }
 
    /* Defer image-view minLod emulation until the physical device creates an
@@ -10769,13 +11018,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * minLod-emulating twin from, and finish texture lowering without minLod. */
    void *min_lod_nir = NULL;
    size_t min_lod_nir_size = 0;
-   if (twin_for_min_lod) {
-      hk_lower_nir_post_tex(dev, nir, info->robustness, true, false);
+   if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
+      const bool min_lod_sparse_texel =
+         !agx_chip_g17_m5(dev->dev.chip) || sparse_bda_guarded ||
+         hk_sparse_bda_guarded(dev);
+      hk_lower_nir_post_tex(dev, nir, info->robustness, true,
+                            min_lod_sparse_texel, false);
       min_lod_emulating = true;
    } else if (deferred_min_lod) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (p_atomic_read(&pdev->min_lod_emulation)) {
-         hk_lower_nir_post_tex(dev, nir, info->robustness, true, false);
+      if (!sparse_bda_nir && p_atomic_read(&pdev->min_lod_emulation)) {
+         hk_lower_nir_post_tex(dev, nir, info->robustness, true,
+                               lower_sparse_texel, false);
          min_lod_emulating = true;
       } else {
          struct blob blob;
@@ -10783,13 +11037,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          nir_serialize(&blob, nir, false);
          if (blob.out_of_memory) {
             blob_finish(&blob);
+            free(sparse_bda_nir);
             ralloc_free(lr_nir);
             ralloc_free(nir);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
          blob_finish_get_buffer(&blob, &min_lod_nir, &min_lod_nir_size);
-         hk_lower_nir_post_tex(dev, nir, info->robustness, false, false);
+         hk_lower_nir_post_tex(dev, nir, info->robustness, false,
+                               lower_sparse_texel, false);
       }
+   } else if (need_post_tex) {
+      hk_lower_nir_post_tex(dev, nir, info->robustness, false,
+                            lower_sparse_texel, false);
    }
 
    /* A G17P fragment shader compiled without its mesh shader cannot know
@@ -10810,6 +11069,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       nir_serialize(&blob, nir, false);
       if (blob.out_of_memory) {
          blob_finish(&blob);
+         free(sparse_bda_nir);
          free(min_lod_nir);
          ralloc_free(lr_nir);
          ralloc_free(nir);
@@ -10851,6 +11111,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             if (blob.out_of_memory) {
                blob_finish(&blob);
                util_dynarray_fini(&ifs);
+               free(sparse_bda_nir);
                free(min_lod_nir);
                free(mesh_nir);
                ralloc_free(lr_nir);
@@ -10904,6 +11165,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (blob.out_of_memory) {
          blob_finish(&blob);
          free(border_nir);
+         free(sparse_bda_nir);
          free(min_lod_nir);
          free(mesh_nir);
          ralloc_free(lr_nir);
@@ -10925,6 +11187,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (!agx_nir_lower_gen1_mesh_fragment_layout(nir,
                                                    mesh_fs ? mesh_fs : &no_mesh)) {
          free(border_nir);
+         free(sparse_bda_nir);
+         free(min_lod_nir);
          free(mesh_nir);
          free(fbl_nir);
          ralloc_free(lr_nir);
@@ -10972,6 +11236,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    if (obj == NULL) {
       free(border_nir);
+      free(sparse_bda_nir);
       free(min_lod_nir);
       free(mesh_nir);
       free(fbl_nir);
@@ -10983,6 +11248,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    obj->g17p_sample_variants = sample_variant_count;
    obj->border_emulating = border_emulating;
    obj->min_lod_emulating = min_lod_emulating;
+   obj->sparse_bda_guarded = sparse_bda_guarded;
    /* Mesh shaders decide with the pipeline state (hk_mesh_clip_m1_1()). */
    obj->clip_m1_1 = info->stage == MESA_SHADER_MESH
                        ? dev->vk.enabled_features.depthClipControl
@@ -11002,6 +11268,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (!obj->min_lod_source)
          free(min_lod_nir);
    }
+   if (sparse_bda_nir) {
+      obj->sparse_bda_source = hk_compile_source_create(
+         sparse_bda_nir, sparse_bda_nir_size, &key_tmp, has_key, info, features,
+         static_set_mask);
+      if (!obj->sparse_bda_source)
+         free(sparse_bda_nir);
+   }
    if (mesh_nir) {
       obj->mesh_source = hk_compile_source_create(
          mesh_nir, mesh_nir_size, &key_tmp, has_key, info, features,
@@ -11020,6 +11293,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
    if ((border_nir && !obj->border_source) ||
        (min_lod_nir && !obj->min_lod_source) ||
+       (sparse_bda_nir && !obj->sparse_bda_source) ||
        (mesh_nir && !obj->mesh_source) ||
        (fbl_nir && !obj->fbl_source)) {
       ralloc_free(lr_nir);
@@ -11311,6 +11585,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             obj->border_source->key.mesh.default_layer = m5_default_layer;
          if (obj->min_lod_source)
             obj->min_lod_source->key.mesh.default_layer = m5_default_layer;
+         if (obj->sparse_bda_source)
+            obj->sparse_bda_source->key.mesh.default_layer = m5_default_layer;
       }
       /* Per-primitive outputs can raise the exported vertex count. */
       shader->info.mesh.max_vertices = nir->info.mesh.max_vertices_out;
@@ -11776,7 +12052,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             bs->plan = bs_cand->plan;
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features, false,
+                         info->set_layouts, features, false, false,
                             &bs->shader.pack_loop_bound);
             VkResult bs_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
@@ -11804,7 +12080,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             s2d->plan = s2d_cand->plan;
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features, false,
+                         info->set_layouts, features, false, false,
                             &s2d->shader.pack_loop_bound);
             VkResult s2d_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
@@ -11849,7 +12125,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             co->plan = co_cand->plan;
             hk_lower_nir_ex(dev, opt_nir, info->robustness, false,
                          info->next_stage_mask, info->set_layout_count,
-                         info->set_layouts, features, false,
+                         info->set_layouts, features, false, false,
                             &co->shader.pack_loop_bound);
             VkResult co_res = hk_compile_nir(
                dev, pAllocator, opt_nir, info->flags, info->robustness, key,
@@ -11921,7 +12197,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             allocator, NULL, NULL, false, false,
                                             -1, false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, false,
-                                            false, false, NULL, shader_out);
+                                            false, false, false, HK_TWIN_BORDER,
+                                            NULL, shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -11938,7 +12215,7 @@ static VkResult
 hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
                 const struct agx_m5_mesh_varyings *mesh_fs,
-                bool for_min_lod, struct hk_api_shader **built)
+                enum hk_twin_kind twin_kind, struct hk_api_shader **built)
 {
    *built = NULL;
    nir_shader *nir =
@@ -11964,14 +12241,25 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool twin_has_vertex_robustness =
       obj->vk.stage == MESA_SHADER_VERTEX &&
       obj->variants[HK_VS_VARIANT_HW].info.vs.has_vertex_robustness;
+   const bool twin_deferred_min_lod =
+      twin_kind == HK_TWIN_SPARSE_BDA &&
+      (obj->min_lod_source != NULL || obj->sparse_bda_deferred_min_lod);
+   const bool twin_min_lod_lowered =
+      twin_kind != HK_TWIN_MIN_LOD && !twin_deferred_min_lod &&
+      obj->min_lod_emulating;
+   const bool twin_sparse_bda_lowered =
+      twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, NULL, src,
                                             mesh_fs, false, false, -1,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
-                                            false, false, for_min_lod, NULL,
-                                            &shader);
-   if (result == VK_SUCCESS && !for_min_lod && obj->min_lod_source &&
+                                            twin_deferred_min_lod,
+                                            twin_min_lod_lowered, false,
+                                            twin_sparse_bda_lowered, twin_kind,
+                                            NULL, &shader);
+   if (result == VK_SUCCESS && twin_kind != HK_TWIN_MIN_LOD &&
+       twin_kind != HK_TWIN_SPARSE_BDA && obj->min_lod_source &&
        !shader->min_lod_source) {
       shader->min_lod_source = hk_border_source_clone(obj->min_lod_source);
       if (!shader->min_lod_source) {
@@ -11980,13 +12268,25 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
+   if (result == VK_SUCCESS && twin_kind != HK_TWIN_SPARSE_BDA &&
+       obj->sparse_bda_source && !shader->sparse_bda_source) {
+      shader->sparse_bda_source = hk_border_source_clone(obj->sparse_bda_source);
+      if (!shader->sparse_bda_source) {
+         hk_api_shader_destroy(&dev->vk, &shader->vk, NULL);
+         shader = NULL;
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else if (twin_kind == HK_TWIN_MIN_LOD ||
+                 obj->sparse_bda_deferred_min_lod) {
+         shader->sparse_bda_deferred_min_lod = true;
+      }
+   }
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
 
 static struct hk_api_shader *
 hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
-               struct hk_border_source *src, bool for_min_lod)
+               struct hk_border_source *src, enum hk_twin_kind twin_kind)
 {
    struct hk_api_shader *twin = p_atomic_read(&src->twin);
    if (twin)
@@ -11994,7 +12294,7 @@ hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
 
    simple_mtx_lock(&src->lock);
    if (!src->twin) {
-      hk_compile_twin(dev, obj, src, NULL, for_min_lod, &twin);
+      hk_compile_twin(dev, obj, src, NULL, twin_kind, &twin);
       p_atomic_set(&src->twin, twin);
    }
    twin = src->twin;
@@ -12005,19 +12305,25 @@ hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
 struct hk_api_shader *
 hk_border_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
-   return hk_source_twin(dev, obj, obj->border_source, false);
+   return hk_source_twin(dev, obj, obj->border_source, HK_TWIN_BORDER);
 }
 
 struct hk_api_shader *
 hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
-   return hk_source_twin(dev, obj, obj->min_lod_source, true);
+   return hk_source_twin(dev, obj, obj->min_lod_source, HK_TWIN_MIN_LOD);
+}
+
+struct hk_api_shader *
+hk_sparse_bda_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   return hk_source_twin(dev, obj, obj->sparse_bda_source, HK_TWIN_SPARSE_BDA);
 }
 
 struct hk_api_shader *
 hk_fbl_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
-   return hk_source_twin(dev, obj, obj->fbl_source, false);
+   return hk_source_twin(dev, obj, obj->fbl_source, HK_TWIN_BORDER);
 }
 
 VkResult
@@ -12039,7 +12345,8 @@ hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
       struct agx_m5_mesh_varyings layout = {0};
       memcpy(layout.primitive_comps, comps, sizeof(twin->comps));
       agx_gen1_mesh_record_layout(&layout);
-      result = hk_compile_twin(dev, obj, src, &layout, false, &twin->shader);
+      result = hk_compile_twin(dev, obj, src, &layout, HK_TWIN_BORDER,
+                               &twin->shader);
       if (result == VK_SUCCESS) {
          memcpy(twin->comps, comps, sizeof(twin->comps));
          twin->next = obj->mesh_twins;
@@ -12863,8 +13170,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    bool deferred_min_lod[shader_count];
    bool min_lod_lowered[shader_count];
+   bool deferred_sparse_bda[shader_count];
+   bool sparse_bda_lowered[shader_count];
    memset(deferred_min_lod, 0, sizeof(deferred_min_lod));
    memset(min_lod_lowered, 0, sizeof(min_lod_lowered));
+   memset(deferred_sparse_bda, 0, sizeof(deferred_sparse_bda));
+   memset(sparse_bda_lowered, 0, sizeof(sparse_bda_lowered));
    for (uint32_t i = 0; i < shader_count; i++)
       vs_covers[i] = -1;
    bool has_mesh = false;
@@ -12953,6 +13264,15 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          else
             deferred_min_lod[i] = true;
       }
+      const bool want_lazy_sparse_bda =
+         hk_lazy_sparse_bda_enabled(dev, nir) &&
+         hk_nir_has_sparse_buffer_ops(dev, nir);
+      if (want_lazy_sparse_bda) {
+         if (hk_sparse_bda_guarded(dev))
+            sparse_bda_lowered[i] = true;
+         else
+            deferred_sparse_bda[i] = true;
+      }
       if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          const bool lr_ok =
             hk_nir_scan_input_attachments(nir, &lr_infos[i], &has_ias[i]);
@@ -12964,10 +13284,14 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                hk_lower_nir_ex(dev, lr_nirs[i], info->robustness, is_multiview,
                                info->next_stage_mask, info->set_layout_count,
                                info->set_layouts, hk_features,
-                               deferred_min_lod[i], NULL);
-               if (deferred_min_lod[i])
+                               deferred_min_lod[i], deferred_sparse_bda[i],
+                               NULL);
+               if (deferred_sparse_bda[i])
+                  hk_lower_nir_post_sparse(dev, lr_nirs[i], info->robustness,
+                                           false);
+               if (deferred_min_lod[i] || deferred_sparse_bda[i])
                   hk_lower_nir_post_tex(dev, lr_nirs[i], info->robustness,
-                                        false, false);
+                                        false, !deferred_sparse_bda[i], false);
                NIR_PASS(_, lr_nirs[i], hk_nir_widen_16bit_varyings,
                         HK_NIR_WIDEN_16BIT_INPUTS);
                NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
@@ -13042,7 +13366,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       hk_lower_nir_ex(dev, nir, info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
                       info->set_layouts, hk_features, deferred_min_lod[i],
-                      &pack_loop_bounds[i]);
+                      deferred_sparse_bda[i], &pack_loop_bounds[i]);
       if (nir->info.stage == MESA_SHADER_FRAGMENT && has_mesh)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_fs_mesh_builtin_per_primitive, nir_metadata_control_flow,
@@ -13231,7 +13555,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                 co_cands[i].opt_nir ? &co_cands[i] : NULL,
                                 lr_nirs[i], &lr_infos[i], has_ias[i],
-                                deferred_min_lod[i], min_lod_lowered[i], false, &pack_loop_bounds[i],
+                                deferred_min_lod[i], min_lod_lowered[i],
+                                deferred_sparse_bda[i], sparse_bda_lowered[i],
+                                HK_TWIN_BORDER, &pack_loop_bounds[i],
                                 (struct hk_api_shader **)&shaders_out[i]);
       if (bs_cands[i].tiled_nir) {
          ralloc_free(bs_cands[i].tiled_nir);
@@ -14131,10 +14457,15 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_min_lod_source = (variant_flags4 & 1) != 0;
    const bool min_lod_emulating = (variant_flags4 & 2) != 0;
    const bool has_static_tests_variant = (variant_flags4 & 4) != 0;
+   const bool has_sparse_bda_source = (variant_flags4 & 8) != 0;
+   const bool sparse_bda_guarded = (variant_flags4 & 16) != 0;
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
+       ((has_sparse_bda_source || sparse_bda_guarded) &&
+        !agx_chip_g17_m5(dev->dev.chip)) ||
+       (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_mesh_source &&
         (stage != MESA_SHADER_FRAGMENT || dev->dev.chip != AGX_CHIP_G17P)) ||
        (has_im2col_vec4 && !has_identity_copy4) ||
@@ -14180,6 +14511,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        !p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
+   if (sparse_bda_guarded && !hk_sparse_bda_guarded(dev))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
    if (cache_candidate && (has_identity_copy4 || has_compute_pair || has_tensor_op ||
                            has_static_tests_variant))
       return VK_NOT_READY;
@@ -14197,6 +14531,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->g17p_sample_variants = sample_variant_count;
    obj->border_emulating = border_emulating;
    obj->min_lod_emulating = min_lod_emulating;
+   obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->clip_m1_1 = clip_z;
 
    if (has_compute_pair) {
@@ -14471,6 +14806,15 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       }
    }
 
+   if (has_sparse_bda_source) {
+      VkResult result =
+         hk_border_source_deserialize(&obj->sparse_bda_source, blob, stage);
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, result);
+      }
+   }
+
    if (has_byte_stencil) {
       struct hk_byte_stencil_variant *bs = calloc(1, sizeof(*bs));
       if (!bs) {
@@ -14729,6 +15073,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->border_emulating = src_obj->border_emulating;
    obj->min_lod_emulating = src_obj->min_lod_emulating;
+   obj->sparse_bda_guarded = src_obj->sparse_bda_guarded;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->binary_cache_entry = entry;
 
@@ -14805,6 +15150,21 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    if (src_obj->min_lod_source) {
       obj->min_lod_source = hk_border_source_clone(src_obj->min_lod_source);
       if (!obj->min_lod_source) {
+         hk_border_source_destroy(dev, obj->fbl_source);
+         hk_border_source_destroy(dev, obj->mesh_source);
+         hk_border_source_destroy(dev, obj->border_source);
+         hk_fs_sample_source_destroy(obj->sample_source);
+         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+         hk_shader_binary_cache_entry_unref(dev, entry);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (src_obj->sparse_bda_source) {
+      obj->sparse_bda_source =
+         hk_border_source_clone(src_obj->sparse_bda_source);
+      if (!obj->sparse_bda_source) {
+         hk_border_source_destroy(dev, obj->min_lod_source);
          hk_border_source_destroy(dev, obj->fbl_source);
          hk_border_source_destroy(dev, obj->mesh_source);
          hk_border_source_destroy(dev, obj->border_source);
@@ -15164,7 +15524,9 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (obj->tensor_op_secondary ? 128 : 0));
    blob_write_uint8(blob, (obj->min_lod_source ? 1 : 0) |
                              (obj->min_lod_emulating ? 2 : 0) |
-                             (static_tests_variant ? 4 : 0));
+                             (static_tests_variant ? 4 : 0) |
+                             (obj->sparse_bda_source ? 8 : 0) |
+                             (obj->sparse_bda_guarded ? 16 : 0));
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);
       if (!hk_write_compute_pair_producer(blob, obj->compute_pair_producer))
@@ -15276,7 +15638,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
     * with a dynamic feedback loop what its zs_self_dep twin compiles from. */
    const struct hk_border_source *sources[] = {border, obj->mesh_source,
                                                obj->fbl_source,
-                                               obj->min_lod_source};
+                                               obj->min_lod_source,
+                                               obj->sparse_bda_source};
    for (unsigned i = 0; i < ARRAY_SIZE(sources); ++i) {
       if (!sources[i])
          continue;

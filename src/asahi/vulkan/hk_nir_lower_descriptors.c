@@ -2044,7 +2044,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       intr->intrinsic == nir_intrinsic_store_deref_block_intel;
    if (ctx->sparse_soft_unmapped &&
        (is_load ||
-        (is_store && !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
+        (is_store && ctx->sparse_guarded_stores &&
+         !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
       return false;
 
    nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
@@ -2166,6 +2167,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    nir_deref_path_finish(&path);
 
    if (is_store && resident) {
+      if (ctx->sparse_guarded_stores)
+         _mesa_set_remove_key(ctx->sparse_guarded_stores, intr);
       nir_if *nif = nir_push_if(b, resident);
       nir_instr_remove(&intr->instr);
       nir_builder_instr_insert(b, &intr->instr);
@@ -2205,17 +2208,18 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-hk_nir_lower_descriptors(nir_shader *nir,
-                         const struct vk_pipeline_robustness_state *rs,
-                         uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts,
-                         bool sparse_buffer_residency,
-                         bool sparse_soft_unmapped,
-                         uint64_t sparse_ro_offset, bool scaled_sampling,
-                         bool sampler_has_lod_bias, bool d3d_nearest_mip,
-                         bool coherent_images_in_memory,
-                         bool m5_store_window,
-                         bool lower_array_cube_lod_query)
+hk_nir_lower_descriptors_ex(nir_shader *nir,
+                            const struct vk_pipeline_robustness_state *rs,
+                            uint32_t set_layout_count,
+                            struct vk_descriptor_set_layout *const *set_layouts,
+                            bool sparse_buffer_residency,
+                            bool sparse_soft_unmapped,
+                            bool defer_sparse_ssbo,
+                            uint64_t sparse_ro_offset, bool scaled_sampling,
+                            bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                            bool coherent_images_in_memory,
+                            bool m5_store_window,
+                            bool lower_array_cube_lod_query)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -2267,7 +2271,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
       ctx.coherent_images_in_memory || ctx.m5_store_window
          ? nir_metadata_none : nir_metadata_control_flow;
    const bool lower_sparse =
-      ctx.sparse_buffer_residency &&
+      ctx.sparse_buffer_residency && !defer_sparse_ssbo &&
       (ctx.descriptor_generation == 9 || ctx.descriptor_generation == 10);
    bool pass_sparse_opt = false;
    if (lower_sparse && ctx.sparse_soft_unmapped) {
@@ -2297,4 +2301,56 @@ hk_nir_lower_descriptors(nir_shader *nir,
 
    return pass_sparse_opt || pass_lower_descriptors || pass_lower_ssbo ||
           pass_sparse_buffers;
+}
+
+bool
+hk_nir_lower_descriptors(nir_shader *nir,
+                         const struct vk_pipeline_robustness_state *rs,
+                         uint32_t set_layout_count,
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         bool sparse_buffer_residency,
+                         bool sparse_soft_unmapped,
+                         uint64_t sparse_ro_offset, bool scaled_sampling,
+                         bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                         bool coherent_images_in_memory,
+                         bool m5_store_window,
+                         bool lower_array_cube_lod_query)
+{
+   return hk_nir_lower_descriptors_ex(
+      nir, rs, set_layout_count, set_layouts, sparse_buffer_residency,
+      sparse_soft_unmapped, false, sparse_ro_offset, scaled_sampling,
+      sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
+      m5_store_window, lower_array_cube_lod_query);
+}
+
+/* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left
+ * out with defer_sparse_ssbo. Each store is guarded on the page of its first
+ * byte, like there; hk_lower_nir_ex() keeps deferred stores from merging
+ * across a page boundary. */
+bool
+hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
+                                nir_address_format ssbo_addr_format,
+                                bool sparse_soft_unmapped,
+                                uint64_t sparse_ro_offset)
+{
+   struct lower_descriptors_ctx ctx = {
+      .descriptor_generation = AGX_DESCRIPTOR_GENERATION_10,
+      .ssbo_addr_format = ssbo_addr_format,
+      .sparse_buffer_residency = true,
+      .sparse_soft_unmapped = sparse_soft_unmapped,
+      .sparse_ro_offset = sparse_ro_offset,
+   };
+
+   if (sparse_soft_unmapped) {
+      ctx.sparse_guarded_stores = _mesa_pointer_set_create(NULL);
+      collect_sparse_guarded_stores(nir, ctx.sparse_guarded_stores);
+   }
+
+   bool progress = nir_shader_intrinsics_pass(
+      nir, lower_sparse_buffer_deref, nir_metadata_none, &ctx);
+
+   if (ctx.sparse_guarded_stores)
+      _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
+
+   return progress;
 }

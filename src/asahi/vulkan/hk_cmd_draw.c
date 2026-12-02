@@ -8779,6 +8779,17 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       shader = dev->null_fs;
    }
 
+   /* An M5 shader compiled without sparse-buffer guards is replaced by its
+    * guarded twin once the device has created a sparse-residency buffer. */
+   if (shader && unlikely(shader->sparse_bda_source) &&
+       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* A shader compiled without image-view minLod emulation is replaced by its
     * emulating twin once the device has created a view with minLod > base. */
    if (shader && unlikely(shader->min_lod_source) &&
@@ -8814,6 +8825,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.min_lod_free_stages |= BITFIELD_BIT(stage);
    else
       cmd->state.gfx.min_lod_free_stages &= ~BITFIELD_BIT(stage);
+
+   if (shader && shader->sparse_bda_source)
+      cmd->state.gfx.sparse_bda_free_stages |= BITFIELD_BIT(stage);
+   else
+      cmd->state.gfx.sparse_bda_free_stages &= ~BITFIELD_BIT(stage);
 
    /* Any direct stage replacement (shader objects, meta restore, or an
     * internal passthrough GS) invalidates the common runtime's redundant
@@ -16807,8 +16823,14 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (gfx->shaders[MESA_SHADER_FRAGMENT] == NULL)
       hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, NULL);
 
-   /* The device may have created its first view with minLod > base or its first
-    * sampler that needs custom-border emulation since these shaders were bound. */
+   /* The device may have created its first sparse-residency buffer, view with
+    * minLod > base, or sampler that needs custom-border emulation since these
+    * shaders were bound. */
+   if (unlikely(gfx->sparse_bda_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
+      u_foreach_bit(stage, gfx->sparse_bda_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
    if (unlikely(gfx->min_lod_free_stages) &&
        p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
       u_foreach_bit(stage, gfx->min_lod_free_stages)
@@ -17980,6 +18002,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->sync_epoch = cmd->sync.epoch;
    fast->border_free_stages = gfx->border_free_stages;
    fast->min_lod_free_stages = gfx->min_lod_free_stages;
+   fast->sparse_bda_free_stages = gfx->sparse_bda_free_stages;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
    fast->draw_state_offset = draw_state_offset;
@@ -18041,9 +18064,13 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       return false;
 #endif
 
-   /* A stage bound without image-view minLod or custom-border emulation
-    * switches to its emulating twin in hk_draw_impl() once the device needs
-    * it; the cached draw stands for the old shader and must take that path. */
+   /* A stage bound without sparse-buffer guards, image-view minLod, or
+    * custom-border emulation switches to its guarded/emulating twin in
+    * hk_draw_impl() once the device needs it; the cached draw stands for the
+    * old shader and must take that path. */
+   if (unlikely(fast->sparse_bda_free_stages &&
+                p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)))
+      return false;
    if (unlikely(fast->min_lod_free_stages &&
                 p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)))
       return false;
@@ -19151,6 +19178,11 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (unlikely(gfx->sparse_bda_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
+      u_foreach_bit(stage, gfx->sparse_bda_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
    struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
    const bool sw_task = task_api && dev->dev.chip == AGX_CHIP_G17P;
    if (!gfx->shaders[MESA_SHADER_MESH] ||
