@@ -41,6 +41,7 @@ hk_files = files(
   'hk_ioto_arena_core.c',
   'hk_ioto_arena_core.h',
   'hk_g17p_meta_copy_core.h',
+  'hk_g18_resources.h',
   'hk_agx3_ioto_program_core.c',
   'hk_agx3_ioto_program_core.h',
   'hk_agx3_vdm_decode.c',
@@ -200,6 +201,18 @@ if with_tests
       'hk_g17p_compression_test',
       files('tests/test-hk-g17p-compression.c'),
       include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_g18_resources',
+    executable(
+      'hk_g18_resources_test',
+      files('tests/test-hk-g18-resources.c'),
+      include_directories : [include_directories('.'), inc_include],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
   )

@@ -8,6 +8,7 @@
 #include "hk_sampler_index.h"
 #include "hk_ppp_state.h"
 #include "hk_g17p_patch.h"
+#include "hk_g18_resources.h"
 
 #include "agx_abi.h"
 #include "agx_bo.h"
@@ -793,11 +794,9 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
    struct hk_cs *last = NULL;
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
-      /* G18G CDM streams never merge: launches would add past the
-       * HK_G18_BATCH cap (the >9-launch firmware ceiling) and
-       * hk_cs_merge_cdm does not combine g18_compute_resources, so the
-       * merged command would keep only the first stream's registers,
-       * staging and local size. */
+      /* G18G CDM streams never merge: hk_cs_merge_cdm does not combine
+       * g18_compute_resources, and launches would add past the
+       * HK_G18_BATCH cap. */
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM && !g18 &&
 
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
@@ -3176,9 +3175,10 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (dev->dev.chip == AGX_CHIP_G18G) {
       /* M5 compute launch (the grounded Gallium agx_launch_precomp_m5
        * shape): a per-dispatch Ioto program re-encoded as agx3d, the
-       * native direct CDM record, and one terminated dispatch per
-       * command stream. Scratch and threadgroup-memory kernels need the
-       * G18 scratch admission this kernel build does not enable. */
+       * native direct CDM record, then the stream terminate: the helper
+       * joins the open stream and seals it. Scratch and threadgroup-memory
+       * kernels need the G18 scratch admission this kernel build does not
+       * enable. */
       struct hk_cs **target =
          (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
          : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
@@ -3381,11 +3381,12 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->current = sink.data + sink.length;
       cs->stats.cmds++;
       cs->g18_dispatch_sealed = true;
-      /* Overwrite (last-wins) as in the admitted shape: this branch seals
-       * the stream, so it ends a batch rather than joining one; the
-       * validator-safe cross-launch merge is the rel28 work (per-bit flag
-       * OR, largest-product local dims). */
-      cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+      /* The helper joins an open stream when the native launches before it
+       * stayed under HK_G18_BATCH (get_cs_general reuses an unsealed
+       * stream). Replacing the words would plan those larger launches with
+       * the helper's registers and staging, so merge. cs->stats.cmds was
+       * incremented above: 1 means the helper is alone in the stream. */
+      const struct drm_asahi_g18_compute_resources helper_resources = {
          .version = 1,
          .flags = 1,
          .registers_16 = prog->info.nr_gprs,
@@ -3397,6 +3398,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
                         prog->b.workgroup.z},
       };
+      hk_g18_merge_compute_resources(&cs->g18_compute_resources,
+                                     &helper_resources, cs->stats.cmds == 1);
       hk_cmd_buffer_retain_bo(cmd, prog->bo);
       return;
    }
