@@ -1448,8 +1448,7 @@ cdm_waits_for_render_prior(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 static bool
 cdm_overlap_split_enabled(struct hk_cmd_buffer *cmd)
 {
-   return agx_chip_has_cap(hk_cmd_buffer_device(cmd)->dev.chip,
-                           AGX_CAP_CDM_OVERLAP_SPLIT);
+   return agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip);
 }
 
 /* Whether a requirement on the render subqueue would make the work a compute

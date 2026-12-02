@@ -12,7 +12,7 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_has_cap(dev->dev.chip, AGX_CAP_CACHED_CMD_MEMORY))
+   if (!agx_chip_is_agx3_single_die(dev->dev.chip))
       return hk_pool_alloc_from_cached(cmd, &cmd->uploader.main, size,
                                        alignment, HK_CMD_BO_MAIN,
                                        cpu_cached_out);

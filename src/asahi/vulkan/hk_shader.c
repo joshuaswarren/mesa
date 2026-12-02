@@ -7288,8 +7288,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.agx3_root_reads =
          hk_nir_root_reads(nir, &shader->info.agx3_dynbuf_reads,
                            &shader->info.agx3_push_read_dwords);
-      if (agx_chip_has_cap(dev->dev.chip,
-                           AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+      if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
           sw_stage == MESA_SHADER_COMPUTE &&
           hk_nir_can_coalesce_workgroup(nir))
          wg_coalesce_cand = true;

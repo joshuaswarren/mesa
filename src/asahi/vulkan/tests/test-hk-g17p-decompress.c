@@ -63,10 +63,10 @@ check_kernel(const uint32_t *bin, const char *name)
 int
 main(void)
 {
-   /* The library of a chip with Gen10 private compression (the M5's g17g)
-    * carries the spill programs; g18g compiles as G17G without it. */
-   assert(agx_chip_has_cap(AGX_CHIP_G17G, AGX_CAP_GEN10_2D_COMPRESSION));
-   assert(!agx_chip_has_cap(AGX_CHIP_G18G, AGX_CAP_GEN10_2D_COMPRESSION));
+   /* The library of an M5 chip (g17g, Gen10 private compression) carries the
+    * spill programs; g18g compiles as G17G without it. */
+   assert(agx_chip_g17_m5(AGX_CHIP_G17G));
+   assert(!agx_chip_g17_m5(AGX_CHIP_G18G));
 
    /* Verify libagx_reset_compression_metadata on HAL200 (G17P, G16G), Gen10
     * (g17g) and AGX2, and its absence from g18g. */

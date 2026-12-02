@@ -16765,13 +16765,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* The bottom-up register-pressure scheduler moves each load next to its
     * use, which serializes the memory round trips of small compute kernels
     * (the LLM decode chain: +1.7% tokens/s with it off, bit-identical
-    * results). Chips with AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED skip it on
-    * compute shaders; other generations keep it until they are measured. */
+    * results). AGX2 skips it on compute shaders. */
    bool skip_sched = (agx_compiler_debug & AGX_DBG_NOSCHED) ||
                      (nir->info.stage == MESA_SHADER_COMPUTE &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-                      agx_chip_has_cap(ctx->key->dev.chip,
-                                       AGX_CAP_COMPUTE_SKIP_PRESSURE_SCHED));
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2);
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
@@ -16780,8 +16777,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        nir->info.stage == MESA_SHADER_COMPUTE &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_COMPUTE_HOIST_LOAD_ADDRS)) {
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       AGX_PASS(ctx, agx_hoist_loads);
    }
 
@@ -18627,7 +18623,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT),
+      agx_chip_is_agx3_single_die(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -18637,7 +18633,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT),
+      agx_chip_is_agx3_single_die(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -18663,8 +18659,7 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool g18g = !g17p && chip == AGX_CHIP_G18G;
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select =
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT);
+   const bool signed_zero_select = agx_chip_is_agx3_single_die(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -20825,7 +20820,6 @@ agx_should_place_preamble_bases_low(const nir_shader *nir,
 {
    return form_preamble && nir->info.stage == MESA_SHADER_COMPUTE &&
           key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-          agx_chip_has_cap(key->dev.chip, AGX_CAP_PREAMBLE_BASES_LOW) &&
           push_count > key->reserved_preamble;
 }
 
@@ -21417,8 +21411,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
           * while loop structure is still visible, so stencil taps such as
           * (row + C) + col share one narrowed base that LICM can hoist. The
           * displacement rides in the lload/lstore index immediate. */
-         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-             agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+         if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
             bool folded = false;
             NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
             if (folded) {
@@ -21500,8 +21493,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, agx_nir_narrow_subgroup0_barriers);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-       agx_chip_has_cap(key->dev.chip, AGX_CAP_FOLD_SHARED_OFFSETS)) {
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       NIR_PASS(_, nir, agx_fold_shared_offsets);
       NIR_PASS(_, nir, nir_opt_dce);
    }
@@ -22182,7 +22174,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT), true, false,
+      agx_chip_is_agx3_single_die(chip), true, false,
       false, false);
 }
 
@@ -22191,7 +22183,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_has_cap(chip, AGX_CAP_SIGNED_ZERO_MINMAX_SELECT), true, false,
+      agx_chip_is_agx3_single_die(chip), true, false,
       true, false);
 }
 

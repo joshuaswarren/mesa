@@ -2175,7 +2175,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_OVERLAP_SPLIT) &&
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
       command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
@@ -2841,8 +2841,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                       &next_cover)) {
                   cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                   queue->sync.ta_cover = next_cover;
-               } else if (agx_chip_has_cap(dev->dev.chip,
-                                           AGX_CAP_CDM_OVERLAP_SPLIT) &&
+               } else if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
                           (dev->dev.params.features &
                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                           sync->ta_split && vertex < whole) {
