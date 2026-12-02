@@ -1857,7 +1857,11 @@ struct hk_g17p_bg_eot_cache_key {
     * too, where uint64_t members only need 4-byte alignment.
     */
    _Alignas(8) struct agx_tilebuffer_layout tib;
-   struct {
+   uint32_t layers;
+   uint8_t color_attachment_count;
+   bool incomplete_render_area;
+   bool suspend_resume;
+   _Alignas(8) struct {
       uint64_t image_view;
       uint64_t resolve_image_view;
       VkClearColorValue clear;
@@ -1866,21 +1870,17 @@ struct hk_g17p_bg_eot_cache_key {
       uint32_t resolve_mode;
       uint32_t flags;
    } attachments[HK_MAX_RTS];
-   uint32_t layers;
-   uint8_t color_attachment_count;
-   bool incomplete_render_area;
-   bool suspend_resume;
 };
 
 static uint64_t
 hk_g17p_bg_eot_cache_fingerprint(
-   const struct hk_g17p_bg_eot_cache_key *key)
+   const struct hk_g17p_bg_eot_cache_key *key, size_t size)
 {
-   static_assert(sizeof(*key) % sizeof(uint64_t) == 0,
-                 "word-addressable BG/EOT cache key");
+   static_assert(offsetof(struct hk_g17p_bg_eot_cache_key, attachments) % 8 == 0 &&
+                 sizeof(key->attachments[0]) % 8 == 0, "word-addressable key");
    const uint8_t *bytes = (const uint8_t *)key;
    uint64_t hash = UINT64_C(0x9e3779b97f4a7c15);
-   for (unsigned i = 0; i < sizeof(*key) / sizeof(uint64_t); ++i) {
+   for (unsigned i = 0; i < size / sizeof(uint64_t); ++i) {
       uint64_t word;
       memcpy(&word, bytes + i * sizeof(word), sizeof(word));
       hash ^= word + UINT64_C(0x9e3779b97f4a7c15) + (hash << 6) +
@@ -1889,7 +1889,7 @@ hk_g17p_bg_eot_cache_fingerprint(
    return hash;
 }
 
-static struct hk_g17p_bg_eot_cache_entry *
+struct hk_g17p_bg_eot_cache_entry *
 hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
                          const VkRenderingInfo *info,
                          bool incomplete_render_area)
@@ -1902,14 +1902,20 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
    if (!agx_chip_native_or_m5(dev->dev.chip))
       return NULL;
 
-   struct hk_g17p_bg_eot_cache_key cache_key = {
-      .tib = cmd->state.gfx.render.tilebuffer,
-      .layers = cmd->state.gfx.render.cr.layers,
-      .color_attachment_count = info->colorAttachmentCount,
-      .incomplete_render_area = incomplete_render_area,
-      .suspend_resume = hk_render_forbids_direct_resolve(
-         cmd->state.gfx.render.flags, cmd->state.gfx.render.resumed_in_cb),
-   };
+   /* Only declared attachment slots have state. Include holes within the
+    * declared range and every pass-wide field preceding the attachments.
+    */
+   struct hk_g17p_bg_eot_cache_key cache_key;
+   assert(info->colorAttachmentCount <= ARRAY_SIZE(cache_key.attachments));
+   const size_t key_size = offsetof(struct hk_g17p_bg_eot_cache_key, attachments) +
+                           info->colorAttachmentCount * sizeof(cache_key.attachments[0]);
+   memset(&cache_key, 0, key_size);
+   cache_key.tib = cmd->state.gfx.render.tilebuffer;
+   cache_key.layers = cmd->state.gfx.render.cr.layers;
+   cache_key.color_attachment_count = info->colorAttachmentCount;
+   cache_key.incomplete_render_area = incomplete_render_area;
+   cache_key.suspend_resume = hk_render_forbids_direct_resolve(
+      cmd->state.gfx.render.flags, cmd->state.gfx.render.resumed_in_cb);
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
       cache_key.attachments[i].image_view = (uintptr_t)att->imageView;
@@ -1922,11 +1928,10 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
          cache_key.attachments[i].resolve_image_view =
             (uintptr_t)att->resolveImageView;
          cache_key.attachments[i].resolve_mode = att->resolveMode;
-         cache_key.attachments[i].flags = vk_get_rendering_attachment_flags(att);
       }
    }
 
-   const uint64_t hash = hk_g17p_bg_eot_cache_fingerprint(&cache_key);
+   const uint64_t hash = hk_g17p_bg_eot_cache_fingerprint(&cache_key, key_size);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_bg_eot_cache_entry *cached = NULL;
    for (unsigned i = 0; i < HK_G17P_BG_EOT_CACHE_ENTRIES; ++i) {
@@ -1937,8 +1942,8 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
             cached = entry;
          continue;
       }
-      if (entry->hash == hash && entry->key_size == sizeof(cache_key) &&
-          !memcmp(entry->key, &cache_key, sizeof(cache_key))) {
+      if (entry->hash == hash && entry->key_size == key_size &&
+          !memcmp(entry->key, &cache_key, key_size)) {
          gfx->render.g17p_direct_color_resolve |=
             entry->direct_color_resolve_variants != 0;
          return entry;
@@ -1949,9 +1954,9 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
       cached = &cmd->g17p_bg_eot_cache[
          cmd->g17p_bg_eot_cache_next++ % HK_G17P_BG_EOT_CACHE_ENTRIES];
 
-   memcpy(cached->key, &cache_key, sizeof(cache_key));
+   memcpy(cached->key, &cache_key, key_size);
    cached->hash = hash;
-   cached->key_size = sizeof(cache_key);
+   cached->key_size = key_size;
    cached->valid_variants = 0;
    cached->direct_color_resolve_variants = 0;
    cached->dev_entry = NULL;

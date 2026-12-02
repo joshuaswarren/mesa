@@ -229,9 +229,12 @@ gw_done_observe_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
       }
       uint64_t best_point = 0;
       for (uint8_t i = 0; i < tag->hist_count; ++i) {
-         if (tag->hist[i].sem_value <= value &&
-             tag->hist[i].queue_point > best_point)
-            best_point = tag->hist[i].queue_point;
+         const struct hk_sync_done_entry *run = &tag->hist[i];
+         if (value >= run->first_value) {
+            uint64_t reached = MIN2(value, run->last_value);
+            uint64_t point = run->last_point - (run->last_value - reached);
+            best_point = MAX2(best_point, point);
+         }
       }
       if (best_point)
          hk_queue_note_signalled(tag->queue, best_point);
@@ -628,9 +631,22 @@ gw_note_completion_locked(struct hk_gpu_waits *gw, struct hk_queue *queue,
             tag->hist_next = 0;
             continue;
          }
+         const uint64_t value = signals[i].signal_value;
+         if (tag->hist_count) {
+            unsigned prev = (tag->hist_next + HK_SYNC_DONE_HIST - 1) %
+                            HK_SYNC_DONE_HIST;
+            struct hk_sync_done_entry *run = &tag->hist[prev];
+            if (value && value - 1 == run->last_value &&
+                queue_point - 1 == run->last_point) {
+               run->last_value = value;
+               run->last_point = queue_point;
+               continue;
+            }
+         }
          tag->hist[tag->hist_next] = (struct hk_sync_done_entry){
-            .sem_value = signals[i].signal_value,
-            .queue_point = queue_point,
+            .first_value = value,
+            .last_value = value,
+            .last_point = queue_point,
          };
          tag->hist_next = (tag->hist_next + 1) % HK_SYNC_DONE_HIST;
          if (tag->hist_count < HK_SYNC_DONE_HIST)
