@@ -1285,6 +1285,18 @@ compute_lod_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *size,
    return nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
 }
 
+/* The address of an entry of the sampler heap. */
+static nir_def *
+sampler_heap_entry(nir_builder *b, nir_def *index, unsigned element_size_B)
+{
+   nir_def *heap = load_root(
+      b, 1, 64, nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)),
+      8);
+
+   return nir_iadd(b, heap,
+                   nir_imul_imm(b, nir_u2u64(b, index), element_size_B));
+}
+
 static bool
 lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
                         const struct lower_descriptors_ctx *ctx)
@@ -1345,13 +1357,8 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
       api_bias = nir_f2f32(
          b, load_resource_deref_desc(b, 1, 16, sampler,
                                      plane_offset_B + native.lod_bias, ctx));
-      nir_def *heap = load_root(
-         b, 1, 64,
-         nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)), 8);
-      nir_def *addr = nir_iadd(
-         b, heap,
-         nir_imul_imm(b, nir_u2u64(b, index),
-                      agx_chip_sampler_heap_element_size(AGX_CHIP_G13G)));
+      nir_def *addr = sampler_heap_entry(
+         b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G13G));
       word = load_speculatable(b, 1, 32, addr, 8);
    } else {
       /* Both Gen9 and Gen10 descriptors store the unbiased sampler indices and
@@ -1366,12 +1373,8 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
          plane_offset_B + native.sampler +
             offsetof(struct hk_sampled_image_descriptor_sw, g17p.lod_bias),
          ctx);
-      nir_def *heap = load_root(
-         b, 1, 64,
-         nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)), 8);
-      nir_def *addr = nir_iadd(
-         b, heap,
-         nir_imul_imm(b, nir_u2u64(b, index), HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE));
+      nir_def *addr =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
       word = load_speculatable(b, 1, 32, addr, 8);
    }
    nir_def *min_lod =
@@ -1448,13 +1451,8 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *index = load_resource_deref_desc(
       b, 1, 16, sampler, plane * native.stride + native.sampler_index, ctx);
-   nir_def *heap = load_root(
-      b, 1, 64, nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)),
-      8);
-   nir_def *addr = nir_iadd(
-      b, heap,
-      nir_imul_imm(b, nir_u2u64(b, index),
-                   agx_chip_sampler_heap_element_size(AGX_CHIP_G15S)));
+   nir_def *addr = sampler_heap_entry(
+      b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G15S));
    nir_def *word = load_speculatable(b, 1, 32, addr, 8);
    nir_def *min_lod =
       nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);
@@ -1513,9 +1511,8 @@ clone_shadow_gather_tex(nir_builder *b, nir_tex_instr *tex, bool compare)
  * instruction, two raw non-comparing gathers return bit-identical depths for
  * interior texels (including interior NaNs) and 0.0 vs 1.0 for border texels.
  * For border texels, compare Dref directly against the custom border using the
- * sampler's compare_func from the embedded Gen5 sampler word at
- * native.sampler, clamping both for fixed-point depth formats (Texture Gen10
- * Type != FLOAT) per Vulkan 16.3.6. */
+ * sampler's compare_func from its sampler heap entry, clamping both for
+ * fixed-point depth formats (Texture Gen10 Type != FLOAT) per Vulkan 16.3.6. */
 static bool
 lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
                                        const struct lower_descriptors_ctx *ctx)
@@ -1566,12 +1563,17 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
       nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tex_word0, 13), 7);
       nir_def *is_fixed = nir_ine_imm(b, tex_type, AGX_TEXTURE_TYPE_FLOAT);
 
-      static_assert(
-         offsetof(struct hk_sampled_image_descriptor_sw, sampler) == 0 &&
-            sizeof(((struct hk_sampled_image_descriptor_sw *)0)->sampler) == 8,
-         "Gen5 sampler word sits at native.sampler[0..7]");
-      nir_def *samp_word1 = load_resource_deref_desc(
-         b, 1, 32, sampler, plane_offset_B + native.sampler + 4, ctx);
+      /* A Gen10 descriptor holds the unbiased sampler indices and the API LOD
+       * bias where AGX2 embeds the sampler word (sw.g17p), so the compare func,
+       * bits 39..41, comes from the heap entry of the published index. That
+       * index is only known to be valid here, so do not speculate the load. */
+      nir_def *index = load_resource_deref_desc(
+         b, 1, 16, sampler, plane_offset_B + native.sampler_index, ctx);
+      nir_def *entry =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+      nir_def *samp_word1 = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, entry, 4), .align_mul = 8,
+         .align_offset = 4);
       nir_def *func = nir_iand_imm(b, nir_ushr_imm(b, samp_word1, 7), 7);
 
       nir_def *ref = nir_f2f32(b, tex->src[comparator].src.ssa);

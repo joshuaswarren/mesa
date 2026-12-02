@@ -4,8 +4,14 @@
 #include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_device.h"
+#include "hk_entrypoints.h"
+#include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_native_descriptor.h"
 #include "hk_native_sampler.h"
+#include "hk_physical_device.h"
+#include "hk_sampler.h"
 #include "hk_shader.h"
 #include "asahi/compiler/agx_nir.h"
 #include "asahi/compiler/agx_nir_texture.h"
@@ -82,7 +88,7 @@ make_layout(enum agx_chip chip, enum desc_family family,
       calloc(1, sizeof(*layout) + bindings * sizeof(layout->binding[0]));
    CHECK(layout);
    layout->descriptor_generation = gen;
-   layout->native_sampler_indices = agx_chip_native_or_m5(chip);
+   layout->native_sampler_indices = agx_chip_agx3_path(chip);
    if (family == DESC_COMBINED_BUFFER)
       layout->vk.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
    if (family == DESC_SEPARATE_PUSH)
@@ -180,180 +186,328 @@ optimize(nir_shader *s)
    } while (progress);
 }
 
-static uint32_t
-pack_gen10_tex_word0(enum agx_texture_type type)
+/* Where the model places the memory the lowered shader reads. */
+#define SET_ADDR  0x10000000ull
+#define ROOT_ADDR 0x30000000ull
+#define HEAP_ADDR 0x40000000ull
+
+#define SET_SIZE     256
+#define HEAP_ENTRIES 16
+
+/* Heap entries of the API sampler, its clamp-to-0 twin, and the unbiased pair
+ * a sampler with a LOD bias also has (hk_CreateSampler()). Every other entry
+ * holds a decoy. */
+enum {
+   HEAP_API = 3,
+   HEAP_CLAMP_0 = 4,
+   HEAP_UNBIASED = 5,
+   HEAP_UNBIASED_CLAMP_0 = 6,
+};
+
+struct memory {
+   uint8_t set[SET_SIZE];
+   struct hk_native_sampler_descriptor heap[HEAP_ENTRIES];
+   unsigned heap_loads;
+};
+static_assert(sizeof(struct hk_native_sampler_descriptor) ==
+                 HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE,
+              "a sampler heap entry is one native sampler descriptor");
+
+struct gather_case {
+   enum agx_chip chip;
+   enum desc_family family;
+   enum agx_texture_type tex_type;
+   enum agx_compare_func func;
+   float ref;
+   float border;
+   bool custom;
+   float lod_bias;
+   unsigned dest_bits;
+   /* Lanes that fall on the border; the others are interior. */
+   unsigned border_lanes;
+   bool interior_edges;
+};
+
+static struct hk_native_sampler_descriptor
+pack_sampler(const struct gather_case *c, enum agx_compare_func func,
+             enum agx_border_colour border, float lod_bias)
 {
+   const struct hk_native_sampler_state state = {
+      .minimum_lod = 0.0f,
+      .maximum_lod = 15.0f,
+      .lod_bias = lod_bias,
+      .maximum_anisotropy = 1,
+      .magnify = AGX_FILTER_NEAREST,
+      .minify = AGX_FILTER_NEAREST,
+      .mip_filter = AGX_MIP_FILTER_NEAREST,
+      .wrap_s = AGX_WRAP_CLAMP_TO_BORDER,
+      .wrap_t = AGX_WRAP_CLAMP_TO_BORDER,
+      .wrap_r = AGX_WRAP_CLAMP_TO_BORDER,
+      .compare_func = func,
+      .border_colour = border,
+      .reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+      .compare_enable = true,
+   };
+   struct hk_native_sampler_descriptor out = {0};
+   CHECK(hk_pack_native_sampler(c->chip, &out, &state));
+   return out;
+}
+
+/* Fill the sampler heap as hk_CreateSampler() does and write the descriptors
+ * with the driver's own vkGetDescriptorEXT, so the shader is checked against
+ * the bytes it will read. */
+static void
+fill_memory(struct memory *mem, const struct gather_case *c,
+            const struct hk_descriptor_set_layout *layout)
+{
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(layout->descriptor_generation);
+
+   memset(mem, 0, sizeof(*mem));
+   const enum agx_compare_func decoy = (enum agx_compare_func)(c->func ^ 1);
+   for (unsigned i = 0; i < HEAP_ENTRIES; ++i) {
+      mem->heap[i] = pack_sampler(c, decoy, AGX_BORDER_COLOUR_OPAQUE_WHITE,
+                                  -c->lod_bias);
+   }
+   mem->heap[HEAP_API] = pack_sampler(
+      c, c->func, AGX_BORDER_COLOUR_OPAQUE_WHITE, c->lod_bias);
+   mem->heap[HEAP_CLAMP_0] = pack_sampler(
+      c, c->func, AGX_BORDER_COLOUR_TRANSPARENT_BLACK, c->lod_bias);
+   mem->heap[HEAP_UNBIASED] =
+      pack_sampler(c, c->func, AGX_BORDER_COLOUR_OPAQUE_WHITE, 0.0f);
+   mem->heap[HEAP_UNBIASED_CLAMP_0] =
+      pack_sampler(c, c->func, AGX_BORDER_COLOUR_TRANSPARENT_BLACK, 0.0f);
+
+   struct hk_rc_sampler rc[HEAP_ENTRIES] = {0};
+   for (unsigned i = 0; i < HEAP_ENTRIES; ++i) {
+      rc[i].index = i;
+      memcpy(&rc[i].key, mem->heap[i].opaque, sizeof(rc[i].key));
+   }
+
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_sampler *sampler = calloc(1, sizeof(*sampler));
+   struct hk_image *image = calloc(1, sizeof(*image));
+   struct hk_image_view *view = calloc(1, sizeof(*view));
+   CHECK(pdev && dev && sampler && image && view);
+
+   pdev->dev.chip = c->chip;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->dev.chip = c->chip;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+   vk_object_base_init(&dev->vk, &sampler->vk.base, VK_OBJECT_TYPE_SAMPLER);
+   sampler->plane_count = c->custom ? 2 : 1;
+   sampler->planes[0].hw = &rc[HEAP_API];
+   sampler->mip_lod_bias = c->lod_bias;
+   if (c->custom) {
+      sampler->planes[1].hw = &rc[HEAP_CLAMP_0];
+      sampler->has_border = true;
+      sampler->custom_border.float32[0] = c->border;
+   }
+   if (c->lod_bias != 0.0f) {
+      sampler->planes[0].unbiased = &rc[HEAP_UNBIASED];
+      if (c->custom)
+         sampler->planes[1].unbiased = &rc[HEAP_UNBIASED_CLAMP_0];
+   }
+
+   image->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   vk_object_base_init(&dev->vk, &view->vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view->vk.image = &image->vk;
+   view->vk.format = c->tex_type == AGX_TEXTURE_TYPE_FLOAT
+                        ? VK_FORMAT_D32_SFLOAT
+                        : VK_FORMAT_D16_UNORM;
+   view->plane_count = 1;
    struct agx_texture_gen10_packed packed = {0};
    agx_pack(&packed, TEXTURE_GEN10, cfg) {
       cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
       cfg.layout = AGX_LAYOUT_TWIDDLED;
-      cfg.type = type;
+      cfg.type = c->tex_type;
       cfg.width = 4;
       cfg.height = 4;
       cfg.first_level = 0;
       cfg.last_level = 0;
    }
-   return packed.opaque[0];
+   static_assert(sizeof(packed) <= sizeof(view->planes[0].sampled),
+                 "the native texture descriptor holds a Gen10 texture");
+   memcpy(&view->planes[0].sampled, &packed, sizeof(packed));
+
+   const VkSampler sampler_handle = hk_sampler_to_handle(sampler);
+   const VkDescriptorImageInfo info = {
+      .sampler = sampler_handle,
+      .imageView = hk_image_view_to_handle(view),
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   for (unsigned b = 0; b < layout->binding_count; ++b) {
+      VkDescriptorGetInfoEXT get = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = layout->binding[b].type,
+      };
+      if (get.type == VK_DESCRIPTOR_TYPE_SAMPLER)
+         get.data.pSampler = &sampler_handle;
+      else if (get.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+         get.data.pSampledImage = &info;
+      else
+         get.data.pCombinedImageSampler = &info;
+
+      uint8_t desc[128];
+      hk_GetDescriptorEXT(hk_device_to_handle(dev), &get, sizeof(desc), desc);
+      CHECK(layout->binding[b].offset + native.stride <= sizeof(mem->set));
+      memcpy(mem->set + layout->binding[b].offset, desc, native.stride);
+   }
+
+   free(view);
+   free(image);
+   free(sampler);
+   free(dev);
+   free(pdev);
+}
+
+/* Replace a load from a constant address by what the memory holds there. */
+static nir_def *
+load_memory(nir_builder *b, struct memory *mem, uint64_t addr,
+            const nir_def *def)
+{
+   CHECK(def->num_components == 1);
+   const unsigned size = def->bit_size / 8;
+
+   if (addr == ROOT_ADDR + hk_root_descriptor_offset(sampler_heap_address)) {
+      CHECK(def->bit_size == 64);
+      return nir_imm_int64(b, HEAP_ADDR);
+   }
+
+   const uint8_t *src;
+   if (addr >= SET_ADDR && addr + size <= SET_ADDR + sizeof(mem->set)) {
+      src = mem->set + (addr - SET_ADDR);
+   } else {
+      CHECK(addr >= HEAP_ADDR && addr + size <= HEAP_ADDR + sizeof(mem->heap));
+      src = (const uint8_t *)mem->heap + (addr - HEAP_ADDR);
+      ++mem->heap_loads;
+   }
+
+   uint64_t value = 0;
+   memcpy(&value, src, size);
+   return nir_imm_intN_t(b, value, def->bit_size);
+}
+
+static bool
+resolve_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct memory *mem = data;
+   nir_def *val = NULL;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_root_agx:
+      val = nir_imm_int64(b, ROOT_ADDR);
+      break;
+   case nir_intrinsic_load_descriptor_set_agx:
+      CHECK(nir_intrinsic_desc_set(intr) == 0);
+      val = nir_imm_int64(b, SET_ADDR);
+      break;
+   case nir_intrinsic_load_global_constant:
+      /* Only a sampler with a custom border has a heap entry to read. */
+      CHECK(!nir_src_is_const(intr->src[0]) ||
+            nir_src_as_uint(intr->src[0]) < HEAP_ADDR ||
+            !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+      if (nir_src_is_const(intr->src[0])) {
+         val = load_memory(b, mem, nir_src_as_uint(intr->src[0]), &intr->def);
+      }
+      break;
+   case nir_intrinsic_load_global_constant_offset:
+      if (nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1])) {
+         val = load_memory(b, mem,
+                           nir_src_as_uint(intr->src[0]) +
+                              nir_src_as_uint(intr->src[1]),
+                           &intr->def);
+      }
+      break;
+   default:
+      break;
+   }
+
+   if (!val)
+      return false;
+   nir_def_replace(&intr->def, val);
+   return true;
 }
 
 static void
-evaluate_case(enum agx_chip chip, enum desc_family family,
-              enum agx_texture_type tex_type, enum agx_compare_func func,
-              float ref, float border, bool custom, unsigned dest_bits,
-              bool interior_edges)
+evaluate_case(const struct gather_case *c)
 {
-   struct hk_descriptor_set_layout *layout = make_layout(chip, family, 0);
+   struct hk_descriptor_set_layout *layout = make_layout(c->chip, c->family, 0);
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
-   const struct hk_sampled_image_descriptor_layout native =
-      hk_sampled_image_descriptor_layout(layout->descriptor_generation);
 
-   nir_shader *s = build_shadow_gather(family, ref, dest_bits);
+   nir_shader *s = build_shadow_gather(c->family, c->ref, c->dest_bits);
    CHECK(hk_nir_lower_descriptors(s, &vk_robustness_disabled, 1, layouts, false,
                                   false, 0, false, false, false, false, false,
                                   false, true));
    nir_validate_shader(s, "after hk_nir_lower_descriptors");
 
-   /* Pack a real Gen5 sampler word for the target chip (M5 or G18G) and
-    * populate the descriptor bytes exactly as hk_descriptor_set.c does. */
-   struct hk_native_sampler_state state = {
-      .minimum_lod = 0.0f,
-      .maximum_lod = 15.0f,
-      .maximum_anisotropy = 1,
-      .magnify = AGX_FILTER_NEAREST,
-      .minify = AGX_FILTER_NEAREST,
-      .mip_filter = AGX_MIP_FILTER_NONE,
-      .wrap_s = AGX_WRAP_CLAMP_TO_BORDER,
-      .wrap_t = AGX_WRAP_CLAMP_TO_BORDER,
-      .wrap_r = AGX_WRAP_CLAMP_TO_BORDER,
-      .compare_func = func,
-      .border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE,
-      .reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
-      .compare_enable = true,
-   };
-   struct hk_native_sampler_descriptor samp_desc = {0};
-   CHECK(hk_pack_native_sampler(chip, &samp_desc, &state));
-
-   const uint32_t tex_word0 = pack_gen10_tex_word0(tex_type);
-   const uint32_t samp_word1 = samp_desc.opaque[1];
-   const uint16_t published_sampler_idx = hk_sampler_descriptor_index(layout, 3);
-   const int16_t clamp_0_idx =
-      custom ? (int16_t)hk_sampler_descriptor_index(layout, 4) : (int16_t)-1;
-   const uint32_t border_u32 = fui(border);
-
-   const uint64_t set0_base = 0x10000000ull;
-   const uint32_t tex_base_off = layout->binding[0].offset;
-   const uint32_t samp_base_off =
-      layout->binding_count > 1 ? layout->binding[1].offset : tex_base_off;
+   struct memory mem;
+   fill_memory(&mem, c, layout);
 
    unsigned shadow_taps = 0, raw_one_taps = 0, raw_zero_taps = 0;
    const float ord_vals[4] = {0.25f, 0.75f, 0.5f, 0.125f};
 
-   /* Verify no root descriptor / sampler_heap_address load is emitted (G18G has
-    * +28 bias on sampler_index and must read the embedded Gen5 sampler word). */
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+
             nir_builder b = nir_builder_at(nir_before_instr(instr));
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *tex = nir_instr_as_tex(instr);
-               CHECK(tex->op == nir_texop_tg4);
-               nir_def *val;
-               if (tex->is_shadow) {
-                  ++shadow_taps;
-                  if (dest_bits == 16) {
-                     val = nir_vec4(&b, nir_imm_float16(&b, ord_vals[0]),
-                                    nir_imm_float16(&b, ord_vals[1]),
-                                    nir_imm_float16(&b, ord_vals[2]),
-                                    nir_imm_float16(&b, ord_vals[3]));
-                  } else {
-                     val = nir_imm_vec4(&b, ord_vals[0], ord_vals[1],
-                                        ord_vals[2], ord_vals[3]);
-                  }
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            CHECK(tex->op == nir_texop_tg4);
+            nir_def *val;
+            if (tex->is_shadow) {
+               ++shadow_taps;
+               if (c->dest_bits == 16) {
+                  val = nir_vec4(&b, nir_imm_float16(&b, ord_vals[0]),
+                                 nir_imm_float16(&b, ord_vals[1]),
+                                 nir_imm_float16(&b, ord_vals[2]),
+                                 nir_imm_float16(&b, ord_vals[3]));
                } else {
-                  CHECK(nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0);
-                  const bool is_zero =
-                     !!(tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0);
-                  raw_zero_taps += is_zero;
-                  raw_one_taps += !is_zero;
-                  const float edge = is_zero ? 0.0f : 1.0f;
-                  /* Mixed quad:
-                   * - lane 0: interior NaN (0x7fc12345) or interior 0.0
-                   * - lane 1: interior normal (0.4) or interior 1.0
-                   * - lanes 2, 3: border (0.0 vs 1.0) */
-                  nir_def *t0 = interior_edges ? nir_imm_float(&b, 0.0f)
-                                               : nir_imm_int(&b, 0x7fc12345);
-                  nir_def *t1 = interior_edges ? nir_imm_float(&b, 1.0f)
-                                               : nir_imm_float(&b, 0.4f);
-                  val = nir_vec4(&b, t0, t1, nir_imm_float(&b, edge),
-                                 nir_imm_float(&b, edge));
+                  val = nir_imm_vec4(&b, ord_vals[0], ord_vals[1], ord_vals[2],
+                                     ord_vals[3]);
                }
-               nir_def_replace(&tex->def, val);
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               CHECK(intr->intrinsic != nir_intrinsic_load_root_agx);
-               if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
-                  CHECK(nir_intrinsic_desc_set(intr) == 0);
-                  nir_def_replace(&intr->def, nir_imm_int64(&b, set0_base));
+            } else {
+               CHECK(nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0);
+               const bool is_zero =
+                  !!(tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0);
+               raw_zero_taps += is_zero;
+               raw_one_taps += !is_zero;
+               /* Interior lanes: NaN (0x7fc12345) and 0.4, or 0.0 and 1.0. */
+               nir_def *lanes[4];
+               for (unsigned i = 0; i < 4; ++i) {
+                  if (c->border_lanes & (1 << i))
+                     lanes[i] = nir_imm_float(&b, is_zero ? 0.0f : 1.0f);
+                  else if (c->interior_edges)
+                     lanes[i] = nir_imm_float(&b, i & 1 ? 1.0f : 0.0f);
+                  else if (i & 1)
+                     lanes[i] = nir_imm_float(&b, 0.4f);
+                  else
+                     lanes[i] = nir_imm_int(&b, 0x7fc12345);
                }
+               val = nir_vec(&b, lanes, 4);
             }
+            nir_def_replace(&tex->def, val);
          }
       }
    }
    CHECK(shadow_taps == 1 && raw_one_taps == 1 && raw_zero_taps == 1);
-   optimize(s);
 
-   /* Substitute the descriptor memory loads with the packed Gen10 texture
-    * word, Gen5 sampler word1, clamp-to-0 sentinel/index, and border[0]. */
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            uint64_t off = UINT64_MAX;
-            if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
-                nir_src_is_const(intr->src[0]) &&
-                nir_src_is_const(intr->src[1])) {
-               CHECK(nir_src_as_uint(intr->src[0]) == set0_base);
-               off = nir_src_as_uint(intr->src[1]);
-            } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
-                       nir_src_is_const(intr->src[0])) {
-               uint64_t addr = nir_src_as_uint(intr->src[0]);
-               CHECK(addr >= set0_base);
-               off = addr - set0_base;
-            } else {
-               continue;
-            }
-
-            nir_builder b = nir_builder_at(nir_before_instr(instr));
-            nir_def *val = NULL;
-            if (off == samp_base_off + native.clamp_0_sampler_index) {
-               CHECK(intr->def.bit_size == 16);
-               val = nir_imm_intN_t(&b, (uint16_t)clamp_0_idx, 16);
-            } else if (off == samp_base_off + native.sampler_index) {
-               CHECK(intr->def.bit_size == 16);
-               val = nir_imm_intN_t(&b, published_sampler_idx, 16);
-            } else if (off == samp_base_off + native.sampler + 4) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, samp_word1);
-            } else if (off == samp_base_off + native.border) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, border_u32);
-            } else if (off == tex_base_off + native.texture) {
-               CHECK(intr->def.bit_size == 32);
-               val = nir_imm_int(&b, tex_word0);
-            }
-            CHECK(val != NULL);
-            nir_def_replace(&intr->def, val);
-         }
-      }
-   }
-   optimize(s);
+   /* A heap address depends on loads from the descriptor and the root. */
+   do {
+      optimize(s);
+   } while (nir_shader_intrinsics_pass(s, resolve_load,
+                                       nir_metadata_control_flow, &mem));
    nir_validate_shader(s, "evaluated gen5 shadow gather border");
 
-   const bool is_fixed = tex_type != AGX_TEXTURE_TYPE_FLOAT;
+   const bool is_fixed = c->tex_type != AGX_TEXTURE_TYPE_FLOAT;
    const float expected_border =
-      ref_compare(func, ref, border, is_fixed) ? 1.0f : 0.0f;
+      ref_compare(c->func, c->ref, c->border, is_fixed) ? 1.0f : 0.0f;
 
    unsigned stores = 0;
    nir_foreach_function_impl(impl, s) {
@@ -365,20 +519,28 @@ evaluate_case(enum agx_chip chip, enum desc_family family,
             if (intr->intrinsic != nir_intrinsic_store_global)
                continue;
             CHECK(nir_src_is_const(intr->src[0]));
-            /* Lanes 0 and 1 are interior (including interior NaN or 0/1) and
-             * must preserve ordinary_tex's compare result untouched. */
-            CHECK(nir_src_comp_as_float(intr->src[0], 0) == ord_vals[0]);
-            CHECK(nir_src_comp_as_float(intr->src[0], 1) == ord_vals[1]);
-            /* Lanes 2 and 3 are border and take expected_border iff custom. */
-            CHECK(nir_src_comp_as_float(intr->src[0], 2) ==
-                  (custom ? expected_border : ord_vals[2]));
-            CHECK(nir_src_comp_as_float(intr->src[0], 3) ==
-                  (custom ? expected_border : ord_vals[3]));
+            for (unsigned i = 0; i < 4; ++i) {
+               /* Interior lanes preserve the ordinary compare result. */
+               const bool border = c->custom && (c->border_lanes & (1 << i));
+               const float expected = border ? expected_border : ord_vals[i];
+               const float got = nir_src_comp_as_float(intr->src[0], i);
+               if (got != expected) {
+                  fprintf(stderr,
+                          "chip %u family %u type %u func %u ref %g border %g "
+                          "bias %g bits %u lanes 0x%x: lane %u got %g want %g\n",
+                          c->chip, c->family, c->tex_type, c->func, c->ref,
+                          c->border, c->lod_bias, c->dest_bits, c->border_lanes,
+                          i, got, expected);
+                  abort();
+               }
+            }
             ++stores;
          }
       }
    }
    CHECK(stores == 1);
+   /* The compare func is needed, once, if any lane takes the border. */
+   CHECK(mem.heap_loads == (c->custom && c->border_lanes ? 1 : 0));
 
    ralloc_free(s);
    free(layout);
@@ -449,9 +611,42 @@ main(void)
       AGX_COMPARE_FUNC_ALWAYS,
    };
 
+   const unsigned gather_lanes[] = {0x9, 0xc, 0x6, 0xf, 0x0};
+   /* As floats, 0.3 and -0.7 put other values than LEQUAL (0) where a sampler
+    * word has its compare func, unlike 0.0. */
+   const float biases[] = {0.0f, 0.3f, -0.7f};
+
    unsigned cases = 0;
 
-   /* 1. Fixed-point depth (D16_UNORM -> AGX_TEXTURE_TYPE_UNORM) with Dref and
+   /* 1. D16_UNORM, border 0.875: each compare op at references below, on and
+    * above the border, on every descriptor family, with and without a LOD
+    * bias, and lanes 0 and 3 of the gather on the border. */
+   const float exact_refs[] = {0.0f, 0.875f, 1.0f};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned fam = 0; fam < ARRAY_SIZE(families); ++fam) {
+         for (unsigned f = 0; f < ARRAY_SIZE(funcs); ++f) {
+            for (unsigned r = 0; r < ARRAY_SIZE(exact_refs); ++r) {
+               for (unsigned l = 0; l < ARRAY_SIZE(biases); ++l) {
+                  evaluate_case(&(struct gather_case){
+                     .chip = chips[c],
+                     .family = families[fam],
+                     .tex_type = AGX_TEXTURE_TYPE_UNORM,
+                     .func = funcs[f],
+                     .ref = exact_refs[r],
+                     .border = 0.875f,
+                     .custom = true,
+                     .lod_bias = biases[l],
+                     .dest_bits = 32,
+                     .border_lanes = 0x9,
+                  });
+                  ++cases;
+               }
+            }
+         }
+      }
+   }
+
+   /* 2. Fixed-point depth (D16_UNORM -> AGX_TEXTURE_TYPE_UNORM) with Dref and
     * border inside and outside [0, 1] across all 8 compare ops and both M5 and
     * G18G chip families. */
    const float fixed_refs[] = {-0.5f, 0.0f, 0.5f, 1.0f, 1.25f, 1.5f};
@@ -460,16 +655,25 @@ main(void)
       for (unsigned f = 0; f < ARRAY_SIZE(funcs); ++f) {
          for (unsigned r = 0; r < ARRAY_SIZE(fixed_refs); ++r) {
             for (unsigned b = 0; b < ARRAY_SIZE(fixed_borders); ++b) {
-               evaluate_case(chips[c], families[(c + r + b) % ARRAY_SIZE(families)],
-                             AGX_TEXTURE_TYPE_UNORM, funcs[f], fixed_refs[r],
-                             fixed_borders[b], true, 32, false);
+               evaluate_case(&(struct gather_case){
+                  .chip = chips[c],
+                  .family = families[(c + r + b) % ARRAY_SIZE(families)],
+                  .tex_type = AGX_TEXTURE_TYPE_UNORM,
+                  .func = funcs[f],
+                  .ref = fixed_refs[r],
+                  .border = fixed_borders[b],
+                  .custom = true,
+                  .lod_bias = biases[(f + r) % ARRAY_SIZE(biases)],
+                  .dest_bits = 32,
+                  .border_lanes = gather_lanes[b % ARRAY_SIZE(gather_lanes)],
+               });
                ++cases;
             }
          }
       }
    }
 
-   /* 2. Floating-point depth (D32_SFLOAT -> AGX_TEXTURE_TYPE_FLOAT) with
+   /* 3. Floating-point depth (D32_SFLOAT -> AGX_TEXTURE_TYPE_FLOAT) with
     * unclamped Dref/border, border NaN/Inf, interior NaN, and all 4 Vulkan
     * descriptor families on both G17S (M5) and G18G. */
    const float fp_refs[] = {-0.5f, 0.5f, 1.25f, 1.5f};
@@ -477,29 +681,44 @@ main(void)
    for (unsigned f = 0; f < ARRAY_SIZE(funcs); ++f) {
       for (unsigned r = 0; r < ARRAY_SIZE(fp_refs); ++r) {
          for (unsigned b = 0; b < ARRAY_SIZE(fp_borders); ++b) {
-            evaluate_case(AGX_CHIP_G17S, families[(r + b) % ARRAY_SIZE(families)],
-                          AGX_TEXTURE_TYPE_FLOAT, funcs[f], fp_refs[r],
-                          fp_borders[b], true, 32, false);
-            evaluate_case(AGX_CHIP_G18G, families[(r + b + 1) % ARRAY_SIZE(families)],
-                          AGX_TEXTURE_TYPE_FLOAT, funcs[f], fp_refs[r],
-                          fp_borders[b], true, 32, false);
+            struct gather_case c = {
+               .chip = AGX_CHIP_G17S,
+               .family = families[(r + b) % ARRAY_SIZE(families)],
+               .tex_type = AGX_TEXTURE_TYPE_FLOAT,
+               .func = funcs[f],
+               .ref = fp_refs[r],
+               .border = fp_borders[b],
+               .custom = true,
+               .lod_bias = biases[(f + b) % ARRAY_SIZE(biases)],
+               .dest_bits = 32,
+               .border_lanes = 0xc,
+            };
+            evaluate_case(&c);
+            c.chip = AGX_CHIP_G18G;
+            c.family = families[(r + b + 1) % ARRAY_SIZE(families)];
+            evaluate_case(&c);
             cases += 2;
          }
       }
    }
 
-   /* 3. Mixed interior 0.0/1.0 edge values, non-custom border bypass, and
+   /* 4. Mixed interior 0.0/1.0 edge values, non-custom border bypass, and
     * 16-bit (RelaxedPrecision) destination across all descriptor families. */
    for (unsigned fam = 0; fam < ARRAY_SIZE(families); ++fam) {
-      evaluate_case(AGX_CHIP_G17S, families[fam], AGX_TEXTURE_TYPE_UNORM,
-                    AGX_COMPARE_FUNC_LEQUAL, 1.5f, 0.25f, true, 32, true);
-      evaluate_case(AGX_CHIP_G18G, families[fam], AGX_TEXTURE_TYPE_FLOAT,
-                    AGX_COMPARE_FUNC_EQUAL, 1.25f, 1.25f, true, 16, true);
-      evaluate_case(AGX_CHIP_G17S, families[fam], AGX_TEXTURE_TYPE_UNORM,
-                    AGX_COMPARE_FUNC_LESS, 0.5f, 0.75f, false, 32, false);
-      evaluate_case(AGX_CHIP_G18G, families[fam], AGX_TEXTURE_TYPE_FLOAT,
-                    AGX_COMPARE_FUNC_GREATER, 0.5f, 0.25f, false, 16, false);
-      cases += 4;
+      const struct gather_case mixed[] = {
+         {AGX_CHIP_G17S, families[fam], AGX_TEXTURE_TYPE_UNORM,
+          AGX_COMPARE_FUNC_LEQUAL, 1.5f, 0.25f, true, 0.3f, 32, 0xc, true},
+         {AGX_CHIP_G18G, families[fam], AGX_TEXTURE_TYPE_FLOAT,
+          AGX_COMPARE_FUNC_EQUAL, 1.25f, 1.25f, true, 0.3f, 16, 0xc, true},
+         {AGX_CHIP_G17S, families[fam], AGX_TEXTURE_TYPE_UNORM,
+          AGX_COMPARE_FUNC_LESS, 0.5f, 0.75f, false, 0.3f, 32, 0xc, false},
+         {AGX_CHIP_G18G, families[fam], AGX_TEXTURE_TYPE_FLOAT,
+          AGX_COMPARE_FUNC_GREATER, 0.5f, 0.25f, false, 0.3f, 16, 0xc, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(mixed); ++i) {
+         evaluate_case(&mixed[i]);
+         ++cases;
+      }
    }
 
    printf("PASS: %u Gen5/Gen10 custom-border shadow gather cases (M5 + G18G, "
