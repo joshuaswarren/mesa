@@ -383,23 +383,35 @@ hk_resolve_oq_reverse(struct hk_cmd_buffer *cmd)
 }
 
 bool
-hk_oq_render_stamps_supported(enum agx_chip chip)
+hk_oq_render_stamps_supported(const struct agx_device *dev)
 {
+   const enum agx_chip chip = dev->chip;
+
    /* Native HAL200 (G16G/G17P), M5 (G17G/G17S/G17C), and G18G kernel runtimes
     * publish a render's four stage timestamps only after full retirement
     * (including end-of-render maintenance) before signalling the fence
-    * (g16/poll.rs, g17/queue/render/retirement.rs, g17/completion.rs). */
+    * (g16/poll.rs, g17/queue/render/retirement.rs, g17/completion.rs).
+    *
+    * On G15S, COMPUTE_NO_QUERY_ACCESS (bit 30) identifies aurora-g16,
+    * whose g16/poll.rs::publish_timestamps copies retirement stamps before
+    * completion. Legacy aurora-g15 omits the bit and its firmware writes
+    * vertex-end when tiling ends, before occlusion counts are ready.
+    * Bit 30 describes compute query access. Verify depth-only occlusion
+    * visibility on J516s because cross_engine_hold reflects that firmware
+    * completion alone may precede visibility.
+    */
    return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
-          chip == AGX_CHIP_G18G;
+          chip == AGX_CHIP_G18G ||
+          (chip == AGX_CHIP_G15S &&
+           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
 }
 
 void
 hk_resolve_deferred_oq_available(struct hk_cmd_buffer *cmd)
 {
    /* Reverse order applies across all chips that support retirement-stamped
-    * occlusion availability (HAL200 and M5); older chips keep recording
-    * order. */
-   if (hk_oq_render_stamps_supported(hk_cmd_buffer_device(cmd)->dev.chip))
+    * occlusion availability. */
+   if (hk_oq_render_stamps_supported(&hk_cmd_buffer_device(cmd)->dev))
       hk_resolve_oq_reverse(cmd);
    else
       hk_resolve_oq_forward(cmd);

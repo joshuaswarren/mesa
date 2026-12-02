@@ -518,6 +518,33 @@ gen1_rq_scs_sweep(nir_builder *b,
 }
 
 bool
+agx_nir_dce_unused_scs_loads(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx &&
+                intr->intrinsic != nir_intrinsic_load_scs_uniform_agx)
+               continue;
+            if (nir_intrinsic_flags(intr) != 0 ||
+                !nir_def_is_unused(&intr->def))
+               continue;
+            nir_instr_remove(instr);
+            impl_progress = true;
+         }
+      }
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+      progress |= impl_progress;
+   }
+   return progress;
+}
+
+bool
 agx_nir_lower_gen1_ray_query(nir_shader *shader,
                            const struct agx_gen1_ray_query_layout *layout)
 {
@@ -722,11 +749,22 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                        nir_vec4(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
                                 intr->src[7].ssa, nir_imm_int(&b, 0)),
                        15);
+         /* Candidate state is undefined before Proceed returns true; killing it
+          * here prevents sequential queries sharing a variable from carrying
+          * dead candidate PHIs across queries and enclosing loops. */
+         if (layout->candidates) {
+            for (unsigned i = 0; i < 4; ++i)
+               nir_store_deref(&b, candidate[i], nir_undef(&b, 4, 32), 15);
+         }
          break;
       case nir_intrinsic_rq_proceed: {
          launches = true;
          nir_variable *more=nir_local_variable_create(impl,glsl_bool_type(),"rq_more");
          nir_store_var(&b,more,nir_imm_false(&b),1);
+         if (layout->candidates) {
+            for (unsigned i = 0; i < 4; ++i)
+               nir_store_deref(&b, candidate[i], nir_undef(&b, 4, 32), 15);
+         }
          nir_push_if(&b, nir_load_deref(&b, active));
          if(layout->candidates) nir_push_if(&b,nir_inot(&b,nir_load_deref(&b,started)));
          nir_def *address = nir_load_deref(&b, as);
@@ -1068,7 +1106,16 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    nir_progress(true, impl, nir_metadata_none);
    NIR_PASS(_, shader, nir_lower_global_vars_to_local);
    NIR_PASS(_, shader, nir_lower_vars_to_ssa);
-   NIR_PASS(_, shader, nir_opt_dce);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, shader, nir_opt_copy_prop);
+      NIR_PASS(progress, shader, nir_opt_constant_folding);
+      NIR_PASS(progress, shader, nir_opt_undef);
+      NIR_PASS(progress, shader, nir_opt_remove_phis);
+      NIR_PASS(progress, shader, nir_opt_dce);
+      NIR_PASS(progress, shader, agx_nir_dce_unused_scs_loads);
+   } while (progress);
    NIR_PASS(_, shader, nir_remove_dead_variables,
             nir_var_shader_temp | nir_var_function_temp, NULL);
    return true;

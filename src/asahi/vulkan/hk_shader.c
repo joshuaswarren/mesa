@@ -825,7 +825,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
    /* A fragment library without output-interface state may acquire color
     * attachments later. Alpha-to-coverage also consumes color even without
     * an attachment, so require it to be statically disabled. */
-   if ((agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip)) &&
+   if (agx_chip_native_or_m5(chip) &&
        state->rp &&
        (state->cal || BITSET_TEST(state->dynamic,
                                    MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP)) &&
@@ -6965,12 +6965,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
 
       /* Unbounded storage reads are load_global here. Sinking the reorderable
-       * ones to their uses keeps M5's large compute kernels from holding every
-       * loaded struct across unrelated branches, which is where they spill.
-       * nir_opt_sink never moves these into or out of a loop.
+       * ones to their uses keeps large compute kernels from holding every
+       * loaded struct across unrelated branches, which is where they spill or
+       * drop occupancy. nir_opt_sink never moves these into or out of a loop.
        */
       nir_move_options sink_opts = opts;
-      if (agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_g17_m5(dev->dev.chip) ||
+          agx_chip_native_hal200(dev->dev.chip))
          sink_opts |= nir_move_load_global;
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
@@ -8764,7 +8765,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
-      if (agx_chip_g17p_or_m5(dev->dev.chip))
+      if (agx_chip_native_or_m5(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
    unsigned nr_vbos = 0;
@@ -9347,8 +9348,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                      nir_metadata_control_flow, NULL);
          }
          if (sw_stage == MESA_SHADER_VERTEX &&
-             (agx_chip_native_hal200(dev->dev.chip) ||
-              agx_chip_g17_m5(dev->dev.chip)))
+             agx_chip_native_or_m5(dev->dev.chip))
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
@@ -9420,8 +9420,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.agx3_root_reads =
          hk_nir_root_reads(nir, &shader->info.agx3_dynbuf_reads,
                            &shader->info.agx3_push_read_dwords);
-      if (agx_chip_has_cap(dev->dev.chip,
-                           AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+      if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
           sw_stage == MESA_SHADER_COMPUTE &&
           hk_nir_can_coalesce_workgroup(nir))
          wg_coalesce_cand = true;
@@ -9440,8 +9439,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
-   const bool gfx_trimmed_root =
-      agx_chip_native_hal200(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip);
+   const bool gfx_trimmed_root = agx_chip_native_or_m5(dev->dev.chip);
    shader->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    if (sw_stage == MESA_SHADER_COMPUTE ||
        (gfx_trimmed_root &&

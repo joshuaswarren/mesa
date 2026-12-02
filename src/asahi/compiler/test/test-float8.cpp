@@ -14,6 +14,7 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_nir.h"
 #include "util/float8.h"
+#include "util/half_float.h"
 #include "util/u_math.h"
 }
 
@@ -49,6 +50,65 @@ eval_fp8_unop(nir_op op, uint32_t input, unsigned src_bits, unsigned dst_bits)
          EXPECT_NE(cv, nullptr);
          if (cv) {
             folded = dst_bits == 8 ? cv[0].u8 : cv[0].u32;
+            found = true;
+         }
+      }
+   }
+   EXPECT_TRUE(found);
+   ralloc_free(b.shader);
+   return folded;
+}
+
+static bool
+is_f16_nan(uint16_t bits)
+{
+   return (bits & 0x7fffu) > 0x7c00u;
+}
+
+static uint16_t
+eval_fp8_to_f16(nir_op fp8_op, nir_op f16_op, uint8_t input)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "float8_to_f16_eval");
+   nir_def *src = nir_imm_intN_t(&b, input, 8);
+   nir_def *f32 = nir_build_alu1(&b, fp8_op, src);
+   nir_def *res = nir_build_alu1(&b, f16_op, f32);
+   nir_variable *out = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_uint16_t_type(), "out");
+   nir_store_var(&b, out, res, 1);
+
+   EXPECT_TRUE(agx_nir_lower_float8(b.shader));
+   nir_validate_shader(b.shader, "after agx_nir_lower_float8 fp16");
+
+   /* Ensure direct FP8->FP16 lowering fused away both f2f16 and 32-bit widening. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         EXPECT_NE(op, nir_op_f2f16);
+         EXPECT_NE(op, nir_op_f2f16_rtne);
+         EXPECT_NE(op, nir_op_f2f16_rtz);
+         EXPECT_NE(op, nir_op_u2u32);
+      }
+   }
+
+   nir_opt_constant_folding(b.shader);
+   nir_opt_dce(b.shader);
+
+   uint16_t folded = 0;
+   bool found = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_const_value *cv = nir_src_as_const_value(intr->src[1]);
+         EXPECT_NE(cv, nullptr);
+         if (cv) {
+            folded = cv[0].u16;
             found = true;
          }
       }
@@ -114,6 +174,40 @@ TEST(AGXFloat8, E5M2ToFloatAll256)
          EXPECT_TRUE(is_f32_nan(got)) << "i=" << i;
       else
          EXPECT_EQ(got, exp) << "i=" << i;
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(AGXFloat8, E4M3ToFloat16All256)
+{
+   glsl_type_singleton_init_or_ref();
+   const nir_op ops[] = {nir_op_f2f16, nir_op_f2f16_rtne, nir_op_f2f16_rtz};
+   for (nir_op f16_op : ops) {
+      for (unsigned i = 0; i < 256; ++i) {
+         uint16_t got = eval_fp8_to_f16(nir_op_e4m3fn2f, f16_op, i);
+         uint16_t exp = _mesa_float_to_half(_mesa_e4m3fn_to_float(i));
+         if (is_f16_nan(exp))
+            EXPECT_TRUE(is_f16_nan(got)) << "op=" << f16_op << " i=" << i;
+         else
+            EXPECT_EQ(got, exp) << "op=" << f16_op << " i=" << i;
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(AGXFloat8, E5M2ToFloat16All256)
+{
+   glsl_type_singleton_init_or_ref();
+   const nir_op ops[] = {nir_op_f2f16, nir_op_f2f16_rtne, nir_op_f2f16_rtz};
+   for (nir_op f16_op : ops) {
+      for (unsigned i = 0; i < 256; ++i) {
+         uint16_t got = eval_fp8_to_f16(nir_op_e5m22f, f16_op, i);
+         uint16_t exp = _mesa_float_to_half(_mesa_e5m2_to_float(i));
+         if (is_f16_nan(exp))
+            EXPECT_TRUE(is_f16_nan(got)) << "op=" << f16_op << " i=" << i;
+         else
+            EXPECT_EQ(got, exp) << "op=" << f16_op << " i=" << i;
+      }
    }
    glsl_type_singleton_decref();
 }
@@ -242,8 +336,24 @@ TEST(AGXFloat8, CmatLoweringValidates)
 
       ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
       nir_validate_shader(b.shader, "after agx_nir_lower_cmat fp8");
+      /* Match agx_compile_shader_nir_internal: scalarize vector ALU before
+       * agx_nir_lower_float8 (leaving vecN wrappers around e4m3fn2f/e5m22f). */
+      nir_lower_alu_to_scalar(b.shader, NULL, NULL);
       ASSERT_TRUE(agx_nir_lower_float8(b.shader));
       nir_validate_shader(b.shader, "after agx_nir_lower_float8 fp8 cmat");
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            EXPECT_NE(op, nir_op_f2f16);
+            EXPECT_NE(op, nir_op_f2f16_rtne);
+            EXPECT_NE(op, nir_op_f2f16_rtz);
+            if (tc.c == GLSL_TYPE_FLOAT) {
+               EXPECT_NE(op, nir_op_u2f32);
+            }
+         }
+      }
       ralloc_free(b.shader);
    }
    glsl_type_singleton_decref();
