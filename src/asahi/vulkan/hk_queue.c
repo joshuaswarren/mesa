@@ -137,13 +137,15 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    if (submit->wait_count)
       queue->drm.empty_wait_point = queue->drm.timeline_value;
 
-   /* The signals also cover these waits, which no ordinal names. Without
-    * waits they cover exactly the queue's earlier submissions, which the
-    * ordinals name for timeline records; a later submission still waits
-    * for an earlier empty_wait_point itself (hk_gpu_waits.h). */
+   /* Any waits transferred above are enforced by queue->drm.empty_wait_point,
+    * which every later submission on this queue carries as a kernel input
+    * sync until hk_queue_query_progress() observes it complete. Combined with
+    * the queue's current ordinals for earlier work, a timeline signal here
+    * stays ordered on this queue instead of permanently marking the timeline
+    * foreign (hk_gpu_waits.h). */
    hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
    const unsigned ordered =
-      !submit->wait_count && queue->sync.exact_prior && !queue->sib.used
+      queue->sync.exact_prior && !queue->sib.used
          ? HK_GPU_WAITS_ORDERED_TIMELINE
          : 0;
    return hk_queue_finish_submit_signals(dev, queue, submit, VK_SUCCESS,

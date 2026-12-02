@@ -82,7 +82,9 @@ struct hk_queue;
 
 /* Which signals of a submission its ordinals cover, for
  * hk_gpu_waits_end_submit(). A submission without control streams covers
- * its timeline signals only when it has no waits of its own. */
+ * its timeline signals while exact prior tracking is active on the primary
+ * queue; any waits it transferred remain enforced by empty_wait_point until
+ * observed complete. */
 #define HK_GPU_WAITS_ORDERED_BINARY   (1u << 0)
 #define HK_GPU_WAITS_ORDERED_TIMELINE (1u << 1)
 #define HK_GPU_WAITS_ORDERED_ALL \

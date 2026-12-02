@@ -630,10 +630,57 @@ test_binary_unchanged(void)
    free_fixture(f);
 }
 
+/* Empty submission with waits (e.g. D3D12 cross-queue wait + fence signal on
+ * the same queue): queue_submit_empty() records empty_wait_point for the
+ * kernel input sync and passes HK_GPU_WAITS_ORDERED_TIMELINE so the queue's
+ * timeline semaphore is not permanently marked foreign. */
+static void
+test_empty_wait_signal(void)
+{
+   struct fixture *f = new_fixture();
+   struct vk_sync tl, other_tl;
+   init_timeline(f, &tl, 0);
+   init_timeline(f, &other_tl, 0);
+
+   signal_ok(f, &f->q2, 4, &other_tl, 1);
+   submit_signal(f, &f->q1, 3, 5, &tl, 1, HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+
+   const struct vk_sync_wait ext_wait = {.sync = &other_tl, .wait_value = 1};
+   hk_gpu_waits_forget_waits(&f->dev, 1, &ext_wait);
+   submit_signal(f, &f->q1, 3, 5, &tl, 2, HK_GPU_WAITS_ORDERED_TIMELINE,
+                 VK_SUCCESS);
+
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+   T("empty wait+signal preserves timeline lowering at prior ordinals",
+     hk_gpu_waits_take(&f->dev, &f->q1, &tl, 2, floor) &&
+     floor[HK_SYNC_VDM] == 3 && floor[HK_SYNC_CDM] == 5);
+   T("other queue still keeps kernel input sync for empty wait+signal",
+     !take(f, &f->q2, &tl, 2, NULL));
+
+   uint64_t cdm = 0;
+   submit_signal(f, &f->q1, 7, 9, &tl, 3, HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   T("subsequent same-queue signals after empty wait+signal keep lowering",
+     take(f, &f->q1, &tl, 3, &cdm) && cdm == 9);
+   T("external timeline wait was not consumed or poisoned",
+     take(f, &f->q2, &other_tl, 1, &cdm) && cdm == 4);
+
+   /* Without ORDERED_TIMELINE (e.g. sibling queue or no exact_prior), the
+    * timeline is still disqualified as foreign. */
+   submit_signal(f, &f->q1, 7, 9, &tl, 4, 0, VK_SUCCESS);
+   T("empty submit with ordered=0 still disqualifies timeline",
+     !take(f, &f->q1, &tl, 4, NULL));
+   submit_signal(f, &f->q1, 8, 10, &tl, 5, HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   T("disqualified timeline stays foreign on later signals",
+     !take(f, &f->q1, &tl, 5, NULL));
+   free_fixture(f);
+}
+
+
 int
 main(void)
 {
    test_same_queue_lowered();
+   test_empty_wait_signal();
    test_between_records();
    test_host_signal();
    test_other_queue();
