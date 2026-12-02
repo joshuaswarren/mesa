@@ -7,16 +7,111 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_runner:
+        description: 'Use GCP for this CI run from an approved ref'
+        type: choice
+        options: [auto, gcp]
+        default: auto
+      pr_number:
+        description: 'Internal PR number for GCP CI'
+        type: string
+      pr_head:
+        description: 'Exact internal PR head SHA'
+        type: string
+      pr_checkout:
+        description: 'Exact PR merge SHA selected by GitHub'
+        type: string
+
+      pr_source_run:
+        description: 'GitHub workflow run for the originating PR check'
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: asahi-${{ github.ref }}
+  group: asahi-${{ inputs.pr_number && format('gcp-pr-{0}', inputs.pr_number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  request-pr-gcp:
+    if: >-
+      github.event_name == 'pull_request' && vars.AURORA_GCP_ARM64 == 'on' &&
+      vars.AURORA_GCP_ARM64_PRS == 'on' && github.base_ref == 'aurora-wip' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    outputs:
+      dispatched: ${{ steps.dispatch.outputs.dispatched }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
+      - name: Run the Mesa check on GCP
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_CHECKOUT: ${{ github.sha }}
+        run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$GITHUB_RUN_ID"
+
+  resolve-pr-gcp:
+    if: github.event_name == 'workflow_dispatch' && (inputs.pr_number || inputs.pr_head || inputs.pr_checkout || inputs.pr_source_run)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref == 'refs/heads/aurora-wip'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUNNER: ${{ inputs.build_runner }}
+          GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
+          GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD: ${{ inputs.pr_head }}
+          PR_CHECKOUT: ${{ inputs.pr_checkout }}
+          PR_SOURCE_RUN: ${{ inputs.pr_source_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/aurora-wip || "$BUILD_RUNNER" != gcp ||
+                "$GCP_ENABLED" != on || "$GCP_PRS_ENABLED" != on ]]; then
+            echo '::error::Internal GCP PR builds require a GCP dispatch on aurora-wip'
+            exit 1
+          fi
+          sha=$(bash .github/ci/gcp-pr.sh resolve "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$PR_SOURCE_RUN")
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
   build-test:
+    needs: [request-pr-gcp, resolve-pr-gcp]
+    if: >-
+      ${{ !cancelled() && (needs.request-pr-gcp.result == 'skipped' ||
+        (needs.request-pr-gcp.result == 'success' && needs.request-pr-gcp.outputs.dispatched != 'true')) &&
+      needs.resolve-pr-gcp.result == 'skipped' &&
+      !((vars.AURORA_GCP_ARM64 == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+         (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.build_runner == 'gcp')) }}
     runs-on: ubuntu-24.04-arm
     container: fedora:44
     timeout-minutes: 120
@@ -38,20 +133,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-asahi-${{ github.sha }}
-          restore-keys: ccache-asahi-
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
-      - name: Configure
-        run: |
-          CC="ccache clang" CXX="ccache clang++" meson setup build \
-            -Dgallium-drivers=asahi -Dvulkan-drivers=asahi \
-            -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
-
-      - name: Build
-        run: meson compile -C build
-
-      - name: Test
-        run: meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+      - name: Build and test
+        run: bash .github/ci/mesa-arm64.sh
 
       - name: Upload test logs
         if: failure()
@@ -60,3 +146,126 @@ jobs:
           name: asahi-meson-logs
           path: build/meson-logs/
           retention-days: 5
+
+
+  build-test-gcp:
+    needs: [request-pr-gcp, resolve-pr-gcp]
+    if: >-
+      ${{ !cancelled() && needs.request-pr-gcp.result == 'skipped' &&
+      (needs.resolve-pr-gcp.result == 'success' ||
+       (needs.resolve-pr-gcp.result == 'skipped' &&
+        ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+         (github.event_name == 'workflow_dispatch' && inputs.build_runner == 'gcp')))) }}
+    runs-on: ${{ vars.AURORA_GCP_MESA_POOL == 'on' && 'aurora-gcp-arm64-ci' || 'aurora-gcp-arm64' }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-pr-gcp.outputs.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Check the persistent compiler seed
+        id: seed
+        env:
+          SEED_PREFIX: mesa-fedora44-arm64-ccache-seed-v1-${{ hashFiles('.github/ci/Containerfile.mesa') }}-
+        run: |
+          set -euo pipefail
+          mountpoint -q /var/lib/aurora-ci
+          path=/var/lib/aurora-ci/toolchains/cache-seeds/mesa-fedora44
+          mkdir -p "$path"
+          key="$SEED_PREFIX$(date -u +%G-W%V)"
+          {
+            echo "path=$path"
+            echo "prefix=$SEED_PREFIX"
+            echo "key=$key"
+            if [[ -f "$path/.ready" && "$(<"$path/.ready")" == "$SEED_PREFIX" ]]; then
+              echo ready=true
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Find the shared compiler seed
+        if: (steps.seed.outputs.ready != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip'))
+        id: seed-restore
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}
+          restore-keys: ${{ steps.seed.outputs.prefix }}
+          lookup-only: ${{ steps.seed.outputs.ready == 'true' }}
+
+      - name: Select the compiler seed mode
+        env:
+          SEED_PATH: ${{ steps.seed.outputs.path }}
+          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+          RESTORED_KEY: ${{ steps.seed-restore.outputs.cache-matched-key }}
+          PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.seed-restore.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RESTORED_KEY" ]]; then
+            printf '%s\n' "$SEED_PREFIX" > "$SEED_PATH/.ready"
+          fi
+          echo "CCACHE_SEED_PATH=$SEED_PATH" >> "$GITHUB_ENV"
+          if [[ "$PRIME" == true ]]; then
+            echo "CCACHE_RESHARE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and test in Fedora
+        shell: bash
+        run: |
+          set -euo pipefail
+          mountpoint -q /var/lib/aurora-ci
+          # The namespace pause process belongs to Podman storage across jobs.
+          # Keep it out of the runner's per-job orphan process cleanup.
+          if ! rootless=$(env -u RUNNER_TRACKING_ID podman info --format '{{.Host.Security.Rootless}}'); then
+            env -u RUNNER_TRACKING_ID podman system migrate
+            rootless=$(env -u RUNNER_TRACKING_ID podman info --format '{{.Host.Security.Rootless}}')
+          fi
+          test "$rootless" = true
+          image="localhost/aurora-mesa-ci:$(sha256sum .github/ci/Containerfile.mesa | cut -c 1-16)"
+          if ! podman image exists "$image"; then
+            podman build --file .github/ci/Containerfile.mesa --tag "$image" .github/ci
+          fi
+          seed_options=(--volume "$CCACHE_SEED_PATH:/seed:ro"
+                        --env 'CCACHE_REMOTE_STORAGE=file:/seed|read-only=true')
+          if [[ "${CCACHE_RESHARE:-}" == true ]]; then
+            seed_options=(--volume "$CCACHE_SEED_PATH:/seed:rw"
+                          --env 'CCACHE_REMOTE_STORAGE=file:/seed|update-mtime=true'
+                          --env CCACHE_RESHARE=true)
+          fi
+          podman run "${seed_options[@]}" --rm --network=none --userns=keep-id \
+            --security-opt=no-new-privileges \
+            --volume "$GITHUB_WORKSPACE:/src:rw" \
+            --volume /var/lib/aurora-ci/ccache:/ccache:rw \
+            --env CCACHE_DIR=/ccache --env CCACHE_BASEDIR=/src \
+            --workdir /src "$image" bash .github/ci/mesa-arm64.sh
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asahi-meson-logs
+          path: build/meson-logs/
+          retention-days: 5
+
+      - name: Trim the compiler seed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && env.CCACHE_RESHARE == 'true'
+        id: seed-trim
+        continue-on-error: true
+        env:
+          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          ccache --trim-dir "$CCACHE_SEED_PATH" --trim-max-size 512M --trim-method mtime
+          du -sh "$CCACHE_SEED_PATH"
+          printf '%s\n' "$SEED_PREFIX" > "$CCACHE_SEED_PATH/.ready"
+
+      - name: Save the compiler seed for other workers
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.seed-trim.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}

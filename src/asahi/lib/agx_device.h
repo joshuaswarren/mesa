@@ -69,6 +69,8 @@ enum agx_dbg {
    /* Check cached native launch programs and root snapshots against a fresh
     * computation. */
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
+   /* Vulkan: log compute packing and memory-alias scope decisions. */
+   AGX_DBG_HKTRACE = BITFIELD_BIT(26),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen

@@ -778,7 +778,7 @@ ilp_is_hoisted(const agx_context *ctx, const agx_instr *I, bool loads)
 
 static unsigned
 ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
-            unsigned load, bool sfu_ilp)
+            unsigned load, bool sfu_ilp, bool vertex_sfu_ilp)
 {
    switch (I->op) {
    case AGX_OPCODE_DEVICE_LOAD:
@@ -795,7 +795,10 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
          return MAX2(3 * alu, 5u);
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+           !ctx->is_preamble && vertex_sfu_ilp &&
+           ctx->stage == MESA_SHADER_VERTEX) ||
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
            !ctx->key->dev.emit_agx3d) ||
           sfu_ilp)
          return 3 * alu;
@@ -809,7 +812,10 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
          return MAX2(2 * alu, 4u);
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+           !ctx->is_preamble && vertex_sfu_ilp &&
+           ctx->stage == MESA_SHADER_VERTEX) ||
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
            !ctx->key->dev.emit_agx3d) ||
           sfu_ilp)
          return 2 * alu;
@@ -1469,7 +1475,8 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
                    bool hoist_loads, bool loads_in_flight, bool interleave_alu,
                    bool split_int_pipes, bool interleave_in_flight,
                    bool chained_loads, bool sfu_ilp, bool pin_tile_loads,
-                   bool strict_ra_cap, struct sched_dag_state *dag_state)
+                   bool strict_ra_cap, bool vertex_sfu_ilp,
+                   struct sched_dag_state *dag_state)
 {
    struct util_dynarray all;
    util_dynarray_init(&all, memctx);
@@ -1542,7 +1549,8 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
     * a reverse sweep computes the critical-path height. */
    for (unsigned i = n; i-- > 0;) {
       const unsigned lat =
-         ilp_latency(ctx, nodes[i]->instr, alu_latency, load_latency, sfu_ilp);
+         ilp_latency(ctx, nodes[i]->instr, alu_latency, load_latency, sfu_ilp,
+                     vertex_sfu_ilp);
       unsigned h = lat;
       util_dynarray_foreach(&dependents[i], unsigned, d) {
          const bool data = !order_edges_free ||
@@ -1772,6 +1780,12 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
             const bool hoist_b = first_sample[best] < window;
             if (hoist_i != hoist_b)
                better = hoist_i;
+            else if (hoist_i && in_flight && !chained_loads &&
+                     first_sample[i] != first_sample[best])
+               /* Within a flat in-flight load window, prefer issuing the
+                * earlier load ordinal ahead of downstream consumers whose
+                * memory-ordering edges also place them inside the window. */
+               better = first_sample[i] < first_sample[best];
             else if (interleave_in_flight && t != best_t &&
                      ((in_flight && chained_loads && hoist_i) ||
                       (!hoist_i && first_sample[i] == ~0u &&
@@ -1880,7 +1894,7 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
          interleave_alu && nodes[best]->instr->op == AGX_OPCODE_PHI;
       const unsigned lat =
          best_is_phi ? 0 : ilp_latency(ctx, nodes[best]->instr, alu_latency,
-                                       load_latency, sfu_ilp);
+                                       load_latency, sfu_ilp, vertex_sfu_ilp);
       util_dynarray_foreach(&dependents[best], unsigned, d) {
          const bool data = !order_edges_free ||
             ilp_reads_result(nodes[*d]->instr, nodes[best]->instr);
@@ -2045,6 +2059,21 @@ ilp_block_samples(const agx_context *ctx, const agx_block *block)
    agx_foreach_instr_in_block(block, I)
       samples += ilp_is_sample(ctx, I);
    return samples;
+}
+
+static bool
+ilp_agx2_shadow_block(const agx_context *ctx, const agx_block *block)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
+      return false;
+
+   unsigned compares = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+          ++compares >= AGX_ILP_FS_MIN_SAMPLES)
+         return true;
+   }
+   return false;
 }
 
 static unsigned
@@ -2502,6 +2531,32 @@ agx_ilp_agx3b_compute_granule_cap(signed peak)
 #define AGX_ILP_AGX3B_SAMPLE_GRANULE_CAP (AGX_ILP_AGX3B_GRANULE_HALVES - 4)
 #define AGX_ILP_AGX3B_SAMPLE_GRANULE_FWD (AGX_ILP_AGX3B_GRANULE_HALVES - 6)
 
+/* Keep AGX3B vertex-loop load/SFU ILP strictly inside the shader's current
+ * 48-half / 96-half granule and occupancy step (with AGX_ILP_M5_OCCUPANCY_MARGIN
+ * headroom for RA alignment) so vertex register occupancy never regresses. */
+static signed
+agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
+{
+   const signed max_halves =
+      MIN2((signed)budget, AGX_ILP_AGX3B_MAX_HALVES);
+   if (program_peak < 0 ||
+       program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
+      return 0;
+
+   const signed step_top =
+      agx_occupancy_for_register_count(program_peak).max_registers;
+   const signed granule_top =
+      program_peak <= AGX_ILP_AGX3B_GRANULE_HALVES
+         ? AGX_ILP_AGX3B_GRANULE_HALVES
+      : program_peak <= 2 * AGX_ILP_AGX3B_GRANULE_HALVES
+         ? 2 * AGX_ILP_AGX3B_GRANULE_HALVES
+         : step_top;
+   const signed bound = MIN2(MIN2(step_top, granule_top), max_halves);
+   if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > bound)
+      return 0;
+
+   return bound - AGX_ILP_M5_OCCUPANCY_MARGIN;
+}
 static int
 agx_ilp_agx3b_fragment_max_halves(const agx_context *ctx)
 {
@@ -2551,7 +2606,11 @@ agx_ilp_agx3b_fragment_cap(agx_context *ctx, uint8_t **size16_out, void *memctx,
    if (program_peak_out)
       *program_peak_out = program_peak;
 
-   const int max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+   /* AGX2 fragments may issue independent samples together while the
+    * enlarged live range still fits the full-occupancy register budget. */
+   const int max_halves = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2
+                             ? agx_max_registers_for_occupancy(1024)
+                             : agx_ilp_agx3b_fragment_max_halves(ctx);
    if (program_peak < 0 ||
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
       return 0;
@@ -2704,6 +2763,9 @@ agx_ilp_schedule(agx_context *ctx)
    const bool m5_fragment_ilp = m5_fragment && !ctx->key->dev.emit_agx3d;
    const bool m5_vertex_ilp = m5 && !ctx->key->dev.emit_agx3d &&
       !ctx->is_preamble && ctx->stage == MESA_SHADER_VERTEX;
+   const bool agx3b_vertex_ilp =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_VERTEX && dynamic;
 
    uint8_t *size16 = NULL;
    uint8_t *ra_size16 = NULL;
@@ -2911,7 +2973,8 @@ agx_ilp_schedule(agx_context *ctx)
                         ctx, block, memctx, native_uniforms, alu_latency,
                         16 * alu_latency, w_growth, 0, NULL, false, true,
                         AGX_ILP_FS_SAMPLE_HALVES, windows[w], false, true, true,
-                        false, false, pass == 0, chained, false, false, false, &dag_state);
+                        false, false, pass == 0, chained, false, false, false,
+                        false, &dag_state);
                   }
                }
             } else {
@@ -2921,23 +2984,25 @@ agx_ilp_schedule(agx_context *ctx)
                                   copy ? AGX_ILP_M5_COPY_SAMPLES
                                        : AGX_ILP_FS_HOIST_SAMPLES,
                                   copy, loads > 0, false, false, false, false,
-                                  false, false, false, false, &dag_state);
+                                  false, false, false, false, false, &dag_state);
             }
          }
          continue;
       }
 
-      /* On AGX3C (non-G18G) graphics shaders:
+      /* On AGX3C (non-G18G) graphics shaders and AGX3B vertex loops:
        * - Vertex loop bodies (e.g. morph-target / multi-bone skinning loops)
        *   batch in-flight device loads and interleave independent ALU/SFU
-       *   chains, keeping straight-line vertex blocks tight.
-       * - Fragment blocks with >= 2 device loads and < 4 texture samples
-       *   (no discard/zs_emit/single-tile-blend) batch in-flight device loads
-       *   within the shader's occupancy step so memory latency overlaps
-       *   instead of serializing one load at a time. */
+       *   chains, keeping straight-line vertex blocks tight. On AGX3B, stay
+       *   strictly inside the shader's 48-half / 96-half register granule and
+       *   occupancy step so vertex register occupancy never regresses.
+       * - On AGX3C, fragment blocks with >= 2 device loads and < 4 texture
+       *   samples (no discard/zs_emit/single-tile-blend) batch in-flight
+       *   device loads within the shader's occupancy step so memory latency
+       *   overlaps instead of serializing one load at a time. */
       const bool gfx_ilp_candidate =
-         (m5_vertex_ilp && in_loop[block->index] && !copy && !loop_samples &&
-          (dynamic || occupancy_cap > 0)) ||
+         ((m5_vertex_ilp || agx3b_vertex_ilp) && in_loop[block->index] &&
+          !copy && !loop_samples && (dynamic || occupancy_cap > 0)) ||
          (m5_fragment_ilp && occupancy_cap > 0 &&
           samples < AGX_ILP_FS_MIN_SAMPLES &&
           !ilp_single_tile_blend(ctx, block) &&
@@ -2947,10 +3012,21 @@ agx_ilp_schedule(agx_context *ctx)
          ilp_block_compute_loads(block, &gfx_device_loads);
          if (gfx_device_loads >= 2) {
             const signed peak = ilp_block_peak(ctx, block, size16, memctx);
-            const signed load_growth = dynamic
-               ? ilp_dynamic_growth(program_peak, peak, budget,
-                                    AGX_ILP_FS_SAMPLE_HALVES)
-               : MAX2(occupancy_cap - peak, 0);
+            signed load_growth = 0;
+            signed gfx_fwd_cap = AGX_ILP_FS_SAMPLE_HALVES;
+            if (agx3b_vertex_ilp) {
+               const signed vtx_cap =
+                  agx_ilp_agx3b_vertex_cap(program_peak, budget);
+               if (vtx_cap > peak) {
+                  load_growth = MIN2(vtx_cap - peak, AGX_ILP_FS_SAMPLE_HALVES);
+                  gfx_fwd_cap = MIN2(AGX_ILP_FS_SAMPLE_HALVES, vtx_cap);
+               }
+            } else {
+               load_growth = dynamic
+                  ? ilp_dynamic_growth(program_peak, peak, budget,
+                                       AGX_ILP_FS_SAMPLE_HALVES)
+                  : MAX2(occupancy_cap - peak, 0);
+            }
             if (load_growth > 0) {
                static const unsigned gfx_windows[] = {8, 6, 4, 2, 1};
                bool scheduled = false;
@@ -2960,9 +3036,9 @@ agx_ilp_schedule(agx_context *ctx)
                      scheduled = ilp_schedule_block(
                         ctx, block, memctx, native_uniforms, alu_latency,
                         16 * alu_latency, load_growth, 0, NULL, false, true,
-                        AGX_ILP_FS_SAMPLE_HALVES, gfx_windows[w], false, true,
-                        true, false, false, pass == 0, false, false, false,
-                        false, &dag_state);
+                        gfx_fwd_cap, gfx_windows[w], false, true, true, false,
+                        false, pass == 0, false, false, false, false,
+                        agx3b_vertex_ilp, &dag_state);
                   }
                }
                if (scheduled)
@@ -3049,13 +3125,13 @@ agx_ilp_schedule(agx_context *ctx)
                             4 * alu_latency, alu_slack, alu_cap, alu_size16,
                             is_agx3, false, alu_fwd_cap, 0, false, false, false,
                             is_agx3 && !m5, split_int_pipes, false, false,
-                            false, false, alu_strict_ra, &dag_state);
+                            false, false, alu_strict_ra, false, &dag_state);
       } else if (!in_loop[block->index] && ilp_single_tile_blend(ctx, block)) {
          /* Hardware-qualified color-only budget; leave loop pressure alone. */
          ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
                             4 * alu_latency, 8, 0, NULL, is_agx3, false, 0, 0,
                             false, false, false, false, false, false, false,
-                            false, false, false, &dag_state);
+                            false, false, false, false, &dag_state);
       } else if (ilp_agx3b_tile_read_sfu_block(ctx, block)) {
          /* Keep the load/sample prefix pinned and schedule post-load SFU/ALU
           * chains strictly inside the block's 48-half register granule
@@ -3086,7 +3162,8 @@ agx_ilp_schedule(agx_context *ctx)
                scheduled = ilp_schedule_block(
                   ctx, block, memctx, native_uniforms, 1, 1, 0, hard_cap,
                   size16, in_loop[block->index], false, fwd, 0, false, false,
-                  false, false, false, false, false, false, true, false, &dag_state);
+                  false, false, false, false, false, false, true, false, false,
+                  &dag_state);
             }
          }
       } else if (!in_loop[block->index] && !ctx->is_preamble &&
@@ -3116,7 +3193,7 @@ agx_ilp_schedule(agx_context *ctx)
          if (m5_fragment) {
             peak = ilp_block_peak(ctx, block, size16, memctx);
             slack = MAX2(slack, occupancy_cap - peak);
-         } else if (agx3b_fragment) {
+         } else if (agx3b_fragment || ilp_agx2_shadow_block(ctx, block)) {
             if (!agx3b_frag_cap_ready) {
                agx3b_frag_cap = agx_ilp_agx3b_fragment_cap(
                   ctx, &size16, memctx, &agx3b_frag_program_peak);
@@ -3163,14 +3240,16 @@ agx_ilp_schedule(agx_context *ctx)
                   ctx, block, memctx, native_uniforms, alu_latency,
                   16 * alu_latency, tight_slack, 0, NULL, false, true,
                   AGX_ILP_FS_SAMPLE_HALVES, AGX_ILP_FS_HOIST_SAMPLES, false,
-                  true, false, false, false, true, false, false, false, false, &dag_state);
+                  true, false, false, false, true, false, false, false, false,
+                  false, &dag_state);
             }
             if (!scheduled) {
                scheduled = ilp_schedule_block(
                   ctx, block, memctx, native_uniforms, alu_latency,
                   16 * alu_latency, tight_slack, 0, NULL, false, true,
                   AGX_ILP_FS_SAMPLE_HALVES, AGX_ILP_FS_HOIST_SAMPLES, false,
-                  false, false, false, false, true, false, false, false, false, &dag_state);
+                  false, false, false, false, true, false, false, false, false,
+                  false, &dag_state);
             }
          } else if (agx3b_fragment && !agx3b_wait_pix_interlock &&
                     !ilp_block_has_discard_or_zs(block)) {
@@ -3181,7 +3260,8 @@ agx_ilp_schedule(agx_context *ctx)
                   size16 && agx3b_cap > 0 ? agx3b_cap : 0,
                   size16 && agx3b_cap > 0 ? size16 : NULL, false, true,
                   agx3b_fwd, AGX_ILP_FS_HOIST_SAMPLES, false, false, false,
-                  false, false, true, false, false, false, false, &dag_state);
+                  false, false, true, false, false, false, false, false,
+                  &dag_state);
             }
             if (!scheduled && agx3b_sfu_block) {
                /* When full ALU+sample interleaving exceeds the shader's
@@ -3193,7 +3273,7 @@ agx_ilp_schedule(agx_context *ctx)
                   ctx, block, memctx, native_uniforms, 1, 16,
                   agx3b_strict_slack, agx3b_cap, size16, false, true, agx3b_fwd,
                   AGX_ILP_FS_HOIST_SAMPLES, false, false, false, false, false,
-                  true, false, false, false, false, &dag_state);
+                  true, false, false, false, false, false, &dag_state);
             }
          }
          if (!scheduled && !agx3b_sfu_only && !agx3b_wait_pix_interlock) {
@@ -3208,8 +3288,8 @@ agx_ilp_schedule(agx_context *ctx)
                                   agx3b_fragment ? agx3b_fwd
                                                  : AGX_ILP_FS_SAMPLE_HALVES,
                                   AGX_ILP_FS_HOIST_SAMPLES, false, false, false,
-                                  false, false, false, false, false, false, false,
-                                  &dag_state);
+                                  false, false, false, false, false, false,
+                                  false, false, &dag_state);
             }
          }
       } else if (!in_loop[block->index] && !ctx->is_preamble &&
@@ -3248,7 +3328,7 @@ agx_ilp_schedule(agx_context *ctx)
                                   alu_latency, 4 * alu_latency, sfu_slack,
                                   sfu_cap, size16, false, false, 0, 0,
                                   false, false, false, false, false, false,
-                                  false, true, false, false, &dag_state);
+                                  false, true, false, false, false, &dag_state);
             }
          }
       } else if (!in_loop[block->index] && ctx->is_preamble) {
@@ -3281,7 +3361,8 @@ agx_ilp_schedule(agx_context *ctx)
                                16 * alu_latency, cprog_slack,
                                cprog_cap, size16, false, true,
                                cprog_cap - 16, 0, false, false, false,
-                               false, false, false, false, false, false, false, &dag_state);
+                               false, false, false, false, false, false, false,
+                               false, &dag_state);
          }
       }
    }

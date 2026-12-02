@@ -148,7 +148,12 @@ run_case(enum wait_kind kind)
 int
 main(void)
 {
-   setenv("ASAHI_M5_HOST_ALIAS_TRACE", "1", 1);
+   /* The driver's alias trace, keeping any flags the caller set. */
+   const char *flags = getenv("ASAHI_MESA_DEBUG");
+   char with_trace[256];
+   snprintf(with_trace, sizeof(with_trace), "%s%shktrace", flags ? flags : "",
+            flags && *flags ? "," : "");
+   setenv("ASAHI_MESA_DEBUG", with_trace, 1);
 
    const VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,

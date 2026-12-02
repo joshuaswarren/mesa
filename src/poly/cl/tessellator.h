@@ -193,7 +193,16 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
    }
 
    uint32_t elsize_B = sizeof(struct poly_tess_point);
-   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count);
+   uint32_t alloc_B;
+   if (!poly_heap_try_alloc_offs(p->heap, (uint64_t)elsize_B * count, &alloc_B)) {
+      /* The prefix pass already published the draw. No patch may submit
+       * TES work reading an unwritten domain point. */
+      atomic_store((volatile global atomic_uint *)&p->out_draws[0], 0u);
+      /* Retain the tessellator's abort notification for users without a
+       * post-graphics heap status check. */
+      abort();
+      return NULL;
+   }
    uint32_t alloc_el = alloc_B / elsize_B;
 
    p->coord_allocs[patch] = alloc_el;
@@ -723,6 +732,9 @@ static inline void
 poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
                           enum poly_tess_mode mode)
 {
+   if (patch >= p->nr_patches)
+      return;
+
    enum poly_tess_partitioning partitioning = p->partitioning;
 
    bool lineDensityOdd;
@@ -777,6 +789,8 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
    if (mode != POLY_TESS_MODE_COUNT) {
       global struct poly_tess_point *points =
          poly_heap_alloc_points(p, patch, num_points);
+      if (!points)
+         return;
 
       for (int line = 0, pointOffset = 0; line < numLines; line++) {
          FXP fxpV =
@@ -823,6 +837,9 @@ static inline void
 poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
                       enum poly_tess_mode mode)
 {
+   if (patch >= p->nr_patches)
+      return;
+
    enum poly_tess_partitioning partitioning = p->partitioning;
 
    global float *factors = tess_factors(p, patch);
@@ -905,6 +922,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 
          global struct poly_tess_point *points =
             poly_heap_alloc_points(p, patch, 3);
+         if (!points)
+            return;
 
          DefinePoint(&points[0], 0,
                      FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
@@ -966,6 +985,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    /* GENERATE POINTS */
    if (mode != POLY_TESS_MODE_COUNT) {
       ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+      if (!ctx.Point)
+         return;
 
       // Generate exterior ring edge points, clockwise starting from point V
       // (VW, the U==0 edge)
@@ -1149,6 +1170,9 @@ static inline void
 poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
                        enum poly_tess_mode mode)
 {
+   if (patch >= p->nr_patches)
+      return;
+
    enum poly_tess_partitioning partitioning = p->partitioning;
    global float *factors = tess_factors(p, patch);
 
@@ -1254,6 +1278,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
 
          global struct poly_tess_point *points =
             poly_heap_alloc_points(p, patch, 4);
+         if (!points)
+            return;
 
          DefinePoint(&points[0], 0, 0);
          DefinePoint(&points[1], FXP_ONE, 0);
@@ -1303,6 +1329,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
 
    if (mode != POLY_TESS_MODE_COUNT) {
       ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+      if (!ctx.Point)
+         return;
 
       // Generate exterior ring edge points, clockwise from top-left
       int pointOffset = 0;

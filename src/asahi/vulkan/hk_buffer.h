@@ -139,8 +139,8 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 static inline bool
 hk_sparse_texel_residency_from_map(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-          dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X;
+   return agx_chip_command_stream_generation(dev->chip) ==
+          AGX_CS_GENERATION_AGX2;
 }
 
 /* Whether the buffer's unbound pages are published to the device-wide map. */
