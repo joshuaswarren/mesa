@@ -2123,10 +2123,10 @@ struct NirExecResult {
 };
 
 /* Minimal structured-CF NIR interpreter for testing runtime loop unrolling
- * across arbitrary runtime inputs (push_constant[0] = start, [4] = bound). */
+ * across arbitrary runtime inputs in the first three push words. */
 static NirExecResult
 exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
-              unsigned max_iters = 512)
+              unsigned max_iters = 512, uint32_t third_word = 0)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    std::unordered_map<nir_def *, uint64_t> vals;
@@ -2208,7 +2208,9 @@ exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
                   switch (intr->intrinsic) {
                   case nir_intrinsic_load_push_constant: {
                      uint32_t off = (uint32_t)get_val(intr->src[0].ssa) + nir_intrinsic_base(intr);
-                     vals[&intr->def] = (off == 0) ? start_val : bound_val;
+                     const uint32_t words[] = {start_val, bound_val, third_word};
+                     EXPECT_LT(off / 4, ARRAY_SIZE(words));
+                     vals[&intr->def] = off / 4 < ARRAY_SIZE(words) ? words[off / 4] : 0;
                      break;
                   }
                   case nir_intrinsic_load_preamble: {
@@ -2235,7 +2237,8 @@ exec_loop_nir(nir_shader *shader, uint32_t start_val, uint32_t bound_val,
                         res.hit_step_limit = true;
                         return true;
                      }
-                     vals[&intr->def] = (idx * 2654435761u) ^ 0x5a5a5a5au;
+                     uint32_t payload = (idx * 2654435761u) ^ 0x5a5a5a5au;
+                     vals[&intr->def] = intr->def.bit_size == 8 ? payload & 0xffu : payload;
                      break;
                   }
                   case nir_intrinsic_store_agx: {
@@ -2462,4 +2465,148 @@ TEST(AGX3VisionOpts, BinaryTailRetainsInclusiveBoundFallback)
          }
       }
    }
+}
+
+TEST(AGX3VisionOpts, Rotated8BitInnerNonZeroStart)
+{
+   /* Exercise the f >= 8 && loop_has_8bit_load(inner) small-window split on a
+    * rotated 8-bit inner loop with a runtime non-zero start iv0 (both positive
+    * and negative starts, iv0 >= bound single-iteration rotated edge cases, and
+    * near-INT32_MIN/MAX boundaries) across trip counts 1..10. */
+   auto build_rot8_nonzero = [&]() {
+      nir_builder b = make_compute_shader("rot8_nonzero_start");
+      nir_def *kh = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *kx0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+      nir_def *kx_end = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+      nir_def *src = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_if *pos = nir_push_if(&b, nir_igt_imm(&b, kh, 0));
+      {
+         nir_variable *ky = nir_local_variable_create(b.impl, glsl_uint_type(), "ky");
+         nir_store_var(&b, ky, nir_imm_int(&b, 0), 1);
+         nir_loop *yloop = nir_push_loop(&b);
+         {
+            nir_def *yv = nir_load_var(&b, ky);
+            nir_variable *kx = nir_local_variable_create(b.impl, glsl_uint_type(), "kx");
+            nir_store_var(&b, kx, kx0, 1);
+            nir_loop *xloop = nir_push_loop(&b);
+            {
+               nir_def *xv = nir_load_var(&b, kx);
+               nir_def *idx = nir_iadd(&b, nir_imul_imm(&b, yv, 32), xv);
+               nir_def *b8 = nir_load_agx(
+                  &b, 1, 8, src, idx,
+                  .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                  ACCESS_CAN_REORDER),
+                  .format = PIPE_FORMAT_R8_UINT);
+               nir_def *v = nir_u2u32(&b, b8);
+               nir_def *mix = nir_ixor(&b, nir_imul_imm(&b, v, 7), nir_iadd(&b, yv, xv));
+               nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), mix), 1);
+
+               nir_def *xnext = nir_iadd_imm(&b, xv, 1);
+               nir_store_var(&b, kx, xnext, 1);
+               nir_if *xex = nir_push_if(&b, nir_ige(&b, xnext, kx_end));
+               nir_jump(&b, nir_jump_break);
+               nir_pop_if(&b, xex);
+            }
+            nir_pop_loop(&b, xloop);
+
+            nir_def *ynext = nir_iadd_imm(&b, yv, 1);
+            nir_store_var(&b, ky, ynext, 1);
+            nir_if *yex = nir_push_if(&b, nir_ige(&b, ynext, kh));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, yex);
+         }
+         nir_pop_loop(&b, yloop);
+      }
+      nir_pop_if(&b, pos);
+
+      nir_store_agx(&b, nir_load_var(&b, acc), dst, nir_imm_int(&b, 0),
+                    .access = ACCESS_NON_READABLE, .format = PIPE_FORMAT_R32_UINT);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "build_rot8_nonzero");
+      return b.shader;
+   };
+
+   nir_shader *ref = build_rot8_nonzero();
+   nir_shader *opt = nir_shader_clone(NULL, ref);
+   unsigned widest = 0;
+   ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, &widest));
+   nir_opt_dead_cf(opt);
+   nir_opt_copy_prop(opt);
+   nir_opt_constant_folding(opt);
+   nir_opt_dce(opt);
+   nir_validate_shader(opt, "after rotated 8-bit non-zero start peel");
+   EXPECT_EQ(widest, 8u);
+
+   /* Verify a straight-line 3x3 8-bit branch was emitted (9+ 8-bit loads, no loop). */
+   bool found_3x3 = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(opt);
+   std::function<unsigned(struct exec_list *, bool *)> scan =
+      [&](struct exec_list *list, bool *has_loop) -> unsigned {
+      unsigned loads = 0;
+      foreach_list_typed(nir_cf_node, n, node, list) {
+         if (n->type == nir_cf_node_block) {
+            nir_foreach_instr(instr, nir_cf_node_as_block(n)) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_agx &&
+                   nir_instr_as_intrinsic(instr)->def.bit_size == 8)
+                  loads++;
+            }
+         } else if (n->type == nir_cf_node_loop) {
+            *has_loop = true;
+         } else if (n->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(n);
+            bool tl = false, el = false;
+            unsigned tloads = scan(&nif->then_list, &tl);
+            unsigned eloads = scan(&nif->else_list, &el);
+            if (!tl && tloads >= 9)
+               found_3x3 = true;
+            if (tl || el)
+               *has_loop = true;
+            loads += tloads + eloads;
+         }
+      }
+      return loads;
+   };
+   bool top_loop = false;
+   scan(&impl->body, &top_loop);
+   EXPECT_TRUE(found_3x3);
+
+   struct Case {
+      int32_t kh, kx0, kx_end;
+   };
+   std::vector<Case> cases;
+   for (int32_t kh : {1, 3, 4}) {
+      for (int32_t trip = 1; trip <= 10; ++trip) {
+         cases.push_back({kh, 2, 2 + trip});
+         cases.push_back({kh, -3, -3 + trip});
+      }
+   }
+   cases.push_back({3, 5, 5});
+   cases.push_back({3, 5, 2});
+   cases.push_back({3, -1, -4});
+   cases.push_back({3, INT32_MIN, INT32_MIN + 3});
+   cases.push_back({3, INT32_MIN, INT32_MIN + 5});
+   cases.push_back({3, INT32_MAX - 3, INT32_MAX});
+   cases.push_back({3, INT32_MAX - 5, INT32_MAX});
+   cases.push_back({3, INT32_MAX - 1, INT32_MAX});
+
+   for (const auto &c : cases) {
+      auto r_ref = exec_loop_nir(ref, c.kh, c.kx0, 2048, c.kx_end);
+      auto r_opt = exec_loop_nir(opt, c.kh, c.kx0, 2048, c.kx_end);
+      EXPECT_FALSE(r_ref.hit_step_limit);
+      EXPECT_FALSE(r_opt.hit_step_limit);
+      EXPECT_EQ(r_opt.out_sum, r_ref.out_sum)
+         << "kh=" << c.kh << " kx0=" << c.kx0 << " kx_end=" << c.kx_end;
+      EXPECT_EQ(r_opt.iters, r_ref.iters)
+         << "kh=" << c.kh << " kx0=" << c.kx0 << " kx_end=" << c.kx_end;
+   }
+   ralloc_free(ref);
+   ralloc_free(opt);
 }
