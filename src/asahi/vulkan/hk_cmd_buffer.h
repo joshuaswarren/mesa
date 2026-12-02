@@ -1839,10 +1839,13 @@ struct hk_cs {
    /* The vertex stages read the hoisted preamble after this stream. */
    bool pre_gfx_writes_preamble;
 
-   /* M5: patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
+   /* Patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
 
+   /* current just after a barrier record that is a patch site: a later
+    * launch must not drop it (hk_tess_batch_stage()). */
+   void *alias_pin;
    /* AGX2: sparse patch sites recorded in this stream
     * (hk_cmd_buffer::sparse_sites), which a merge moves with its bytes. */
    uint32_t sparse_sites;
@@ -2349,12 +2352,10 @@ hk_root_only_flush_supported(enum agx_chip chip, const struct hk_cs *cs)
 void *hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
                                  uint64_t target, bool vdm);
 
-/* Moves the patch sites of cmd in [from, from_end), copied to `to` without
- * their first `skip` bytes, which were folded into the record just before
- * `to` (hk_cs_merge_cdm_until()). */
-void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
-                                    const void *from, const void *from_end,
-                                    uint8_t *to, size_t skip);
+static inline void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
+                                                  const void *from,
+                                                  const void *from_end,
+                                                  uint8_t *to, size_t skip);
 
 /* As hk_cmd_buffer_move_alias_sites(), for the AGX2 sparse patch sites. */
 void hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
@@ -2432,6 +2433,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       if (b->alias_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_alias_sites(a->cmd, b->start, b_current, dst,
                                         b_skip);
+      a->alias_pin =
+         b->alias_pin && a->cmd == b->cmd
+            ? dst + ((uint8_t *)b->alias_pin - (uint8_t *)b->start) - b_skip
+         : a->current == dst ? a->alias_pin
+                             : NULL;
       if (b->sparse_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_sparse_sites(a->cmd, b->start, b_current, dst,
                                          b_skip);
@@ -2468,6 +2474,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->strong_flush_end = b->strong_flush_end;
       a->weak_barrier_end = b->weak_barrier_end;
       a->memory_flush_end = b->memory_flush_end;
+      a->alias_pin = b->alias_pin;
       a->app_dispatch_end = NULL;
    }
 
@@ -2770,6 +2777,10 @@ struct hk_cmd_buffer {
        * pipeline barrier that carries its barriers. */
       bool brl_legacy_event_wait;
 
+      /* A wait for an event the host may set: its barriers name HOST or no
+       * device stage as their source (hk_CmdWaitEvents2()). */
+      bool alias_host_wait;
+
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
 
@@ -2943,7 +2954,7 @@ struct hk_cmd_buffer {
     * reference. */
    struct hk_ioto_arena ioto;
 
-   /* M5 with hk_device::host_alias.dynamic: the application dependencies
+   /* With hk_device::host_alias.dynamic: the application dependencies
     * recorded without memory scope (struct hk_alias_site), written once an
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
     * they are; alias_registered (atomic) while alias_link is in
@@ -2977,6 +2988,25 @@ struct hk_alias_site {
    uint32_t value;
 };
 
+/* Moves the patch sites of cmd in [from, from_end), copied to `to` without
+ * their first `skip` bytes, which were folded into the record just before
+ * `to` (hk_cs_merge_cdm_until()). */
+static inline void
+hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
+                               const void *from_end, uint8_t *to, size_t skip)
+{
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      if (word < (const uint8_t *)from || word >= (const uint8_t *)from_end)
+         continue;
+
+      /* A site in the folded leading record moves to the trailing record
+       * that absorbed it. */
+      const size_t offset = word - (const uint8_t *)from;
+      site->word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
+                                              : to + offset - skip);
+   }
+}
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
  * reduced flag word while the device held no sparse resource. `value` is
  * the full-word record, written at submit when a sparse resource exists by
@@ -2988,7 +3018,12 @@ struct hk_sparse_site {
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
- * buffer that uses events. */
+ * buffer that waits for an event the host may set. Such a wait is the one way
+ * an execution that already started can reach memory aliased after it
+ * started (VUID-vkCmdWaitEvents2-pEvents-03839), and by then the CDM may
+ * have read the records past the wait (about 256 bytes of stream on G17P),
+ * so writing its sites comes too late. Setting an event, as DXVK does for
+ * its event queries, lets nothing in. */
 bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
 
 /* After an application dependency was recorded into cs without memory scope

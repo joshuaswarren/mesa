@@ -335,19 +335,21 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    /* The wait orders later work behind this stream's source work, but on
     * G17P and M5 a read through another address of the same memory also
     * needs the source writes flushed with memory scope
-    * (hk_cdm_alias_scope()). A command buffer that uses events records no
-    * patch site for a later host import: it has the scope whenever an
-    * import could add such an address (hk_cmd_alias_scope()). */
+    * (hk_cdm_alias_scope()). Where only a resource created later could
+    * map it there, the stream's last record is a patch site instead. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
    }
-   if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-       hk_cmd_alias_scope(cmd) && hk_cdm_visibility_flush_needed(dev, cs, true)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_visibility_flush(dev, cs, true);
+   if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
+      if (!hk_cmd_alias_scope(cmd)) {
+         hk_cdm_note_alias_site(cmd, cs);
+      } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, true);
+      }
    }
 
    /* A host access in this dependency is made available before the status
@@ -379,6 +381,35 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    cmd->state.uses_events = true;
    perf_debug(cmd, "Reset event");
    hk_event_write(cmd, event, hk_sync_kinds_src(stageMask), false);
+}
+
+/* Whether a wait may be on an event set by vkSetEvent. Its barriers must then
+ * hold only host operations in their first synchronization scope
+ * (VUID-vkCmdWaitEvents2-pEvents-03839,
+ * VUID-vkCmdWaitEvents-srcStageMask-01158): no barriers at all, or barriers
+ * whose srcStageMask is HOST or NONE. Only a source stage on the device, with
+ * no HOST beside it, rules the host out. */
+static bool
+hk_dependency_waits_for_host(const VkDependencyInfo *info)
+{
+   const VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+   VkPipelineStageFlags2 src = 0;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      if (info->pMemoryBarriers[i].srcStageMask & host)
+         return true;
+      src |= info->pMemoryBarriers[i].srcStageMask;
+   }
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      if (info->pBufferMemoryBarriers[i].srcStageMask & host)
+         return true;
+      src |= info->pBufferMemoryBarriers[i].srcStageMask;
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (info->pImageMemoryBarriers[i].srcStageMask & host)
+         return true;
+      src |= info->pImageMemoryBarriers[i].srcStageMask;
+   }
+   return src == VK_PIPELINE_STAGE_2_NONE;
 }
 
 /* A wait polls the event word on the GPU, so a later host vkSetEvent is
@@ -430,6 +461,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;
    perf_debug(cmd, "Wait events");
+
+   /* An event the host sets (hk_cmd_alias_scope()). */
+   for (uint32_t i = 0; i < eventCount; ++i)
+      cmd->state.alias_host_wait |=
+         hk_dependency_waits_for_host(&pDependencyInfos[i]);
 
    for (uint32_t i = 0; i < eventCount; ++i) {
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);
