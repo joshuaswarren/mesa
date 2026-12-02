@@ -2134,7 +2134,7 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 }
 
 uint64_t
-hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
+hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit)
 {
    uint64_t total_ram_B = 0;
    const bool has_mem = os_get_total_physical_memory(&total_ram_B);
@@ -2146,6 +2146,7 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
       } else {
          pdev->sysmem_heap_percent = 1.0f;
       }
+      *allocation_limit = pdev->sysmem;
       return pdev->sysmem;
    }
 
@@ -2153,10 +2154,20 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
       return 0;
 
    struct hk_instance *instance = hk_physical_device_instance(pdev);
-   return hk_resolve_uma_sysmem_heap(
+   const uint64_t heap = hk_resolve_uma_sysmem_heap(
       total_ram_B, instance->drirc.misc.heap_memory_percent,
       pdev->dev.has_memory_limits, pdev->dev.params.memory_limit,
       pdev->dev.params.client_memory_limit, &pdev->sysmem_heap_percent);
+   /* Without an advertised cap, preserve the pre-all-RAM admission limit.
+    * The heap property still describes the entire addressable UMA heap. */
+   bool uncapped = !pdev->dev.has_memory_limits ||
+                   (!pdev->dev.params.memory_limit &&
+                    !pdev->dev.params.client_memory_limit);
+   bool heuristic = instance->drirc.misc.heap_memory_percent <= OS_GPU_HEAP_SIZE_HEURISTIC;
+   *allocation_limit = uncapped && heuristic
+                          ? ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20)
+                          : heap;
+   return heap;
 }
 
 static simple_mtx_t hk_heap_usage_lock = SIMPLE_MTX_INITIALIZER;
@@ -2460,7 +2471,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       }
    }
 
-   uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev);
+   uint64_t allocation_limit;
+   uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev, &allocation_limit);
    if (sysmem_size_B == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                          "Failed to query total system memory");
@@ -2476,6 +2488,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
    pdev->mem_heaps[sysmem_heap_idx] = (struct hk_memory_heap){
       .size = sysmem_size_B,
+      .allocation_limit = allocation_limit,
       .used = &pdev->heap_usage->used[sysmem_heap_idx],
       .cached = &pdev->heap_usage->cached[sysmem_heap_idx],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
@@ -2725,7 +2738,12 @@ hk_GetPhysicalDeviceMemoryProperties2(
                   &pdev->vk, percent, heap->size, used);
             }
 
-            p->heapBudget[i] = budget;
+            /* On a failed query or a sub-MiB estimate, report only what the
+             * application already holds. Every advertised heap needs a
+             * positive budget, even when it is empty. */
+            if (budget == 0)
+               budget = allocated;
+            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 
          /* From the Vulkan 1.3.278 spec:
