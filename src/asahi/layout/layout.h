@@ -229,7 +229,7 @@ ail_get_wsi_stride_B(const struct ail_layout *layout, unsigned level)
       return util_format_get_stride(layout->format, layout->width_px);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_layer_offset_B(const struct ail_layout *layout, unsigned z_px)
 {
    return z_px * layout->layer_stride_B;
@@ -241,7 +241,7 @@ ail_get_level_offset_B(const struct ail_layout *layout, unsigned level)
    return layout->level_offsets_B[level];
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_layer_level_B(const struct ail_layout *layout, unsigned z_px,
                       unsigned level)
 {
@@ -651,8 +651,8 @@ ail_is_drm_modifier_compressed(uint64_t modifier)
 #define AIL_FOLIO_SIZE_EL          (AIL_PAGES_PER_FOLIO * 2)
 #define AIL_FOLIO_SIZE_B           (AIL_FOLIO_SIZE_EL * AIL_SPARSE_ELSIZE_B)
 
-static inline unsigned
-ail_bytes_to_pages(unsigned x_B)
+static inline uint64_t
+ail_bytes_to_pages(uint64_t x_B)
 {
    assert((x_B % AIL_PAGESIZE) == 0);
    return x_B / AIL_PAGESIZE;

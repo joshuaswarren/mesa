@@ -2758,7 +2758,7 @@ test_draw_indirect_scope(void)
    }
 }
 
-/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G, G16G, G17P, M5) keep
+/* U1/U2: single-die AGX3 chips (native AGX3B and single-die M5) keep
  * compute streams split so later barriers do not retroactively stall earlier
  * compute behind a render or delay a graphics consumer behind independent
  * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
@@ -2768,7 +2768,7 @@ test_cdm_overlap_splits(void)
    unsigned tested = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(end_stamp_chips); ++i) {
       const enum agx_chip chip = end_stamp_chips[i];
-      if (!agx_chip_has_cap(chip, AGX_CAP_CDM_OVERLAP_SPLIT))
+      if (!agx_chip_is_agx3_single_die(chip))
          continue;
       tested++;
 
@@ -2919,10 +2919,8 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15S, G15C, G17D) do not enable compute overlap
-    * splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15S, AGX_CHIP_G15C,
-                                     AGX_CHIP_G17D};
+   /* Multi-die G17D does not enable compute overlap splits. */
+   const enum agx_chip excluded[] = {AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);
@@ -2930,7 +2928,7 @@ test_cdm_overlap_splits(void)
       c1->stats.cmds = 1;
       hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
       hk_sync_check_cs(cmd);
-      T("unmeasured chip keeps C1 open (no extra CDM split)",
+      T("multi-die G17D keeps C1 open (no extra CDM split)",
         cmd->current_cs.cs == c1);
    }
 }
@@ -3202,6 +3200,48 @@ test_compute_self_cut(void)
    }
 }
 
+static void
+test_retired_history(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *compute = new_cmd();
+   struct hk_cmd_buffer *render = new_cmd();
+   add(compute, true);
+   add(render, false);
+   struct hk_cmd_buffer *empty = new_cmd();
+
+   for (unsigned i = 1; i <= 2 * HK_SYNC_RETIRED_RING; ++i) {
+      q->drm.timeline_value = i;
+      struct hk_cmd_buffer *cb = (i & 1) ? compute : render;
+      T("record a mixed-engine submission",
+        hk_sync_resolve_submit(q, &cb, 1, false, false, 0, NULL));
+   }
+   uint64_t point = HK_SYNC_RETIRED_RING;
+   T("an evicted point cannot credit a newer submission",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == 0 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == 0);
+   for (unsigned i = 1; i <= HK_SYNC_RETIRED_RING; ++i) {
+      ++point;
+      T("consume only the completed prefix across wrap",
+        hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+        q->sync.retired_ord[HK_SYNC_VDM] == point / 2 &&
+        q->sync.retired_ord[HK_SYNC_CDM] == (point + 1) / 2 &&
+        q->sync.retired_count == HK_SYNC_RETIRED_RING - i);
+   }
+
+   q->drm.timeline_value = point + 3;
+   T("record higher point", hk_sync_resolve_submit(q, &render, 1, false, false, point, NULL));
+   q->drm.timeline_value = point;
+   T("record earlier point after completion check",
+     hk_sync_resolve_submit(q, &compute, 1, false, false, point, NULL));
+   T("repeated completion check sees the cumulative ordinals at the inserted point",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == point / 2 + 1 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == point / 2 + 1 &&
+     q->sync.retired_count == 0);
+}
+
 int
 main(void)
 {
@@ -3210,6 +3250,7 @@ main(void)
    if (!test_context)
       return EXIT_FAILURE;
    test_submit_stream_count();
+   test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
@@ -3712,6 +3753,41 @@ main(void)
       T("retired-prior clears both priors and ta_split when all retired",
         r4->sync.resolved.prior[HK_SYNC_VDM] == 0 && r4->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
            !r4->sync.resolved.ta_split);
+
+      /* Independent submit with no tail, no wait_floor, no host_flush, and no
+       * cross-submit prior dependency does not need a syncobj query to prune. */
+      struct hk_queue *nq = new_queue(true);
+      nq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *ind1 = new_cmd();
+      add(ind1, true);
+      T("prior-prune setup ind1",
+        hk_sync_resolve_submit(nq, &ind1, 1, false, false, 0, NULL));
+      struct hk_cmd_buffer *ind2 = new_cmd();
+      add(ind2, true);
+      const uint64_t zero_floor[HK_SYNC_NUM_SQ] = {0, 0};
+      const uint64_t live_floor[HK_SYNC_NUM_SQ] = {0, 1};
+      T("prior-prune skips query for independent compute submit",
+        hk_sync_submit_has_unretired_priors(nq) &&
+           !hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
+      T("prior-prune requests query when host_flush is set",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, true));
+      T("prior-prune requests query when wait_floor is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, live_floor, false));
+
+      struct hk_cmd_buffer *bar = new_cmd();
+      hk_sync_barrier(bar, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      add(bar, true);
+      T("prior-prune requests query when submit has cross-submit dep",
+        hk_sync_submit_needs_prior_prune(nq, &bar, 1, zero_floor, false));
+
+      nq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *tail_cb = new_cmd();
+      add(tail_cb, true);
+      hk_sync_barrier(tail_cb, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      T("prior-prune setup tail_cb",
+        hk_sync_resolve_submit(nq, &tail_cb, 1, false, false, 0, NULL));
+      T("prior-prune requests query when queue tail is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
    }
    /* Bounded live recent tile-hazard fast path (<= 16 live entries),
     * spill-to-hash (> 16 live entries), and non-monotonic fallback all detect

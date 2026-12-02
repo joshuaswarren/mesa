@@ -54,12 +54,20 @@ static const uint32_t agx3_node_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_leaf.spv.h"
 };
 
+static const uint32_t agx3_node_pairs_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_leaf_pairs.spv.h"
+};
+
 static const uint32_t agx3_envelope_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_envelope.spv.h"
 };
 
 static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_m5_legacy_plan.spv.h"
+};
+
+static const uint32_t agx3_plan_pairs_spv[] = {
+#include "bvh/hk_agx3_m5_legacy_plan_pairs.spv.h"
 };
 
 static const uint32_t agx3_plan_fused_spv[] = {
@@ -343,9 +351,7 @@ static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
 static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
-/* hk_build_interface.h is shared with the GEN1 encoders, whose leaf and plan
- * arguments end in fields (counts, leaf_bound; pairs). M5 node encoding reads
- * counts only, to bound its last workgroup; it leaves the others zero. */
+/* The M5 node encoder uses counts to bound its last workgroup. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
@@ -438,6 +444,7 @@ struct hk_m5_build_item {
    const struct vk_acceleration_structure_build_state *save;
    uint64_t retained_offset;
    uint64_t retained_bytes;
+   bool pairs;
 };
 
 static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
@@ -463,7 +470,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    enum {
       STAGE_PLAN,
       STAGE_PLAN_FUSED,
+      STAGE_PLAN_PAIRS,
       STAGE_NODE,
+      STAGE_NODE_PAIRS,
       STAGE_ENVELOPE,
       STAGE_COUNT,
    };
@@ -478,6 +487,12 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       [STAGE_PLAN_FUSED] = {"hk-agx3-plan-fused", agx3_plan_fused_spv,
                             sizeof(agx3_plan_fused_spv),
                             sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_PAIRS] = {"hk-agx3-plan-pairs", agx3_plan_pairs_spv,
+                            sizeof(agx3_plan_pairs_spv),
+                            sizeof(struct hk_agx3_plan_args)},
+      [STAGE_NODE_PAIRS] = {"hk-agx3-node-encode-pairs", agx3_node_pairs_spv,
+                            sizeof(agx3_node_pairs_spv),
+                            sizeof(struct hk_agx3_leaf_args)},
       [STAGE_NODE] = {"hk-agx3-node-encode", agx3_node_spv,
                       sizeof(agx3_node_spv), sizeof(struct hk_agx3_leaf_args)},
       [STAGE_ENVELOPE] = {"hk-agx3-as-envelope", agx3_envelope_spv,
@@ -485,12 +500,16 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                           sizeof(struct hk_m5_envelope_args)},
    };
 
-   uint32_t needed_mask = (1u << STAGE_NODE) | (1u << STAGE_ENVELOPE);
+   uint32_t needed_mask = 1u << STAGE_ENVELOPE;
    bool any_unfused = false;
    for (uint32_t i = 0; i < count; ++i) {
       const bool fused = items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
-      any_unfused |= !fused;
-      needed_mask |= 1u << (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+      const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
+                                  (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+      const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
+      assert(!items[i].pairs || (!fused && !items[i].save));
+      any_unfused |= plan_stage != STAGE_PLAN_FUSED;
+      needed_mask |= (1u << plan_stage) | (1u << node_stage);
    }
 
    VkPipeline pipeline[STAGE_COUNT] = {0};
@@ -514,7 +533,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
          if (phase > 0 && fused)
             continue;
-         const unsigned stage = fused ? STAGE_PLAN_FUSED : STAGE_PLAN;
+         const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
+                                (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
          if (bound_stage != stage) {
             vk_common_CmdBindPipeline(command_buffer,
                                       VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -556,9 +576,13 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    /* Encode nodes and envelopes for every build in the batch with no barrier
     * between them: TLAS instance encoding computes transform/pointer table
     * offsets from counts->next_slot and leaf_bound directly. */
-   vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                             pipeline[STAGE_NODE]);
    for (uint32_t i = 0; i < count; ++i) {
+      const unsigned stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
+      if (bound_stage != stage) {
+         vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   pipeline[stage]);
+         bound_stage = stage;
+      }
       const struct hk_agx3_plan_args *args = &items[i].plan;
       const struct hk_agx3_leaf_args encode = {
          .jobs = args->jobs,
@@ -567,7 +591,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
       };
-      vk_common_CmdPushConstants(command_buffer, layout[STAGE_NODE],
+      vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                  sizeof(encode), &encode);
       hk_cmd_dispatch_indirect_addr(
@@ -687,9 +711,9 @@ hk_m5_plan_offset(const struct vk_acceleration_structure_build_state *state)
                        sizeof(struct vk_ir_box_node), 8);
 }
 
-static VkDeviceSize
-hk_get_as_size(VkDevice _device,
-               const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_get_as_size(VkDevice _device,
+                  const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (dev->m5_native_as) {
@@ -708,9 +732,9 @@ hk_get_as_size(VkDevice _device,
                      state->leaf_node_count);
 }
 
-static VkDeviceSize
-hk_get_encode_scratch_size(VkDevice _device,
-                           const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_encode_scratch_size(VkDevice _device,
+                          const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    struct hk_agx3_as_layout layout;
@@ -926,26 +950,38 @@ hk_m5_refit(VkCommandBuffer commandBuffer,
    hk_cmd_dispatch_unaligned(commandBuffer, count, 1, 1);
 }
 
-static void
-hk_native_build_config(VkDevice device,
-                       struct vk_acceleration_structure_build_state *state)
+void
+hk_m5_native_build_config(VkDevice device,
+                          struct vk_acceleration_structure_build_state *state)
 {
    /* PLOC merges clusters in rounds that wait on device-wide counters every
     * round even for single-workgroup builds. H-PLOC constructs the same
     * quality tree in a single pass, matching the GEN1 backend. */
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
-   if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
+   /* Updateable bottom-level structures keep their initial binary topology
+    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
+    * build that initial binary IR with H-PLOC instead of LBVH so refitted
+    * trees retain SAH quality during ray traversal. */
+   const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
+   if (state->build_info->type ==
+          VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+       state->leaf_node_count > 4 &&
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   if (state->build_info->mode ==
+       VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
    state->config.updateable =
-      (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+      (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* The upstream runtime always builds the internal topology; the former
     * single-leaf shortcut needed a runtime hook this base does not have. */
 }
 
-static VkDeviceSize
-hk_update_scratch_size(VkDevice device,
-                       const struct vk_acceleration_structure_build_state *state)
+VkDeviceSize
+hk_m5_update_scratch_size(VkDevice device,
+                          const struct vk_acceleration_structure_build_state *state)
 {
    /* Leaf generation writes sort IDs, which alias native encode scratch.
     * Keep live refit parent/counter state beyond both workspaces. */
@@ -954,8 +990,8 @@ hk_update_scratch_size(VkDevice device,
       return 0;
    /* The refit's records start at the end of the update's own scratch
     * layout, which reserves LBVH node space. A size query may describe a
-    * PLOC build instead (a top-level structure), whose layout can reserve
-    * less, so cover the LBVH node space as well. */
+    * H-PLOC build instead (a top-level or updateable bottom-level structure),
+    * whose layout can reserve less, so cover the LBVH node space as well. */
    const bool lbvh_layout =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH ||
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
@@ -1485,8 +1521,16 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return;
          }
-         const bool updatable = (state->build_info->flags &
-            VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+         const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
+         const VkGeometryTypeKHR geometry_type =
+            vk_get_as_geometry_type(state->build_info);
+         const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+         /* Small builds keep the existing single-workgroup planner. The
+          * paired-triangle planner uses the multi-phase scratch layout. */
+         const bool pairs = layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES &&
+            geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+            !(flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR));
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);
@@ -1500,17 +1544,18 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
                .state = encode + layout.state,
                .output_bvh = hk_as_native_va(dst),
                .root_offset = state->leaf_node_count *
-                  hk_agx3_ir_leaf_size(vk_get_as_geometry_type(state->build_info)),
+                  hk_agx3_ir_leaf_size(geometry_type),
                .leaf_bound = state->leaf_node_count,
                .node_bound = layout.node_bound,
                .slot_bound = layout.slot_bound,
                .resource_id = dst->driver_resource_id,
-               .geometry_type = vk_get_as_geometry_type(state->build_info),
-               .build_flags = state->build_info->flags,
+               .geometry_type = geometry_type,
+               .build_flags = flags,
             },
             .node_status = encode + layout.node_status,
             .envelope_status = encode + layout.envelope_status,
             .save = updatable ? state : NULL,
+            .pairs = pairs,
          };
          if (updatable) {
             struct hk_m5_build_item *item = &items[item_count - 1];
@@ -1649,18 +1694,18 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_build_ops = {
-   .get_build_config = hk_native_build_config,
-   .get_as_size = hk_get_as_size,
-   .get_encode_scratch_size = hk_get_encode_scratch_size,
-   .get_update_scratch_size = hk_update_scratch_size,
+   .get_build_config = hk_m5_native_build_config,
+   .get_as_size = hk_m5_get_as_size,
+   .get_encode_scratch_size = hk_m5_encode_scratch_size,
+   .get_update_scratch_size = hk_m5_update_scratch_size,
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode_dispatch,
    .build_leaves = hk_build_leaves_batched,
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
-   .get_as_size = hk_get_as_size,
-   .get_encode_scratch_size = hk_get_encode_scratch_size,
+   .get_as_size = hk_m5_get_as_size,
+   .get_encode_scratch_size = hk_m5_encode_scratch_size,
    .encode = hk_encode_dispatch,
 };
 
@@ -1753,6 +1798,8 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 2,
+      .morton_phase_dispatch = true,
+      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,

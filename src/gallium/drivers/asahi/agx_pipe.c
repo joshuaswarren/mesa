@@ -361,6 +361,17 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 }
 
 static bool
+agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
+{
+   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
+    * shares its G17P profile, but direct copies win on compressed textures.
+    * A storage transition on the driver thread can change the modifier.
+    */
+   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
+          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
+}
+
+static bool
 agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
                        struct pipe_resource *prsc, unsigned plane,
                        unsigned layer, unsigned level,
@@ -602,7 +613,7 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
 {
    const bool msaa = templ->nr_samples > 1;
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 &&
           (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
@@ -637,7 +648,7 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
               (dev->params.features &
                DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
           templ->width0 >= 16 && templ->height0 >= 16 &&
@@ -1875,7 +1886,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
-   rsrc->modifier = new_res->modifier;
+   p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
 
@@ -3983,6 +3994,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->resource_from_handle = agx_resource_from_handle;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
+   screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;
    screen->set_damage_region = agx_resource_set_damage_region;
    screen->get_timestamp = agx_get_timestamp;

@@ -652,7 +652,7 @@ hk_GetFenceStatus(VkDevice device, VkFence fence)
       return result;
 
    VK_FROM_HANDLE(hk_device, dev, device);
-   VkResult status = vk_device_check_status(&dev->vk);
+   VkResult status = vk_device_check_status_after_wait(&dev->vk);
    return status == VK_SUCCESS ? result : status;
 }
 
@@ -1306,6 +1306,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
             goto fail_queues;
       }
    }
+
+   dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,

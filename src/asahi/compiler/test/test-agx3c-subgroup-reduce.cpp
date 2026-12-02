@@ -1,8 +1,10 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
+#include <string.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "asahi/isa/disasm.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -17,6 +19,27 @@ agx3c_key(bool emit_agx3d = false)
    key.dev.emit_agx3d = emit_agx3d;
    key.reserved_preamble = 16;
    return key;
+}
+
+static struct agx_shader_key
+agx3b_key(enum agx_chip chip)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = chip;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 16;
+   return key;
+}
+
+static bool
+display_is(const char *display, const char *name)
+{
+   if (!display)
+      return false;
+   size_t len = strlen(name);
+   if (strncmp(display, name, len) != 0)
+      return false;
+   return display[len] == '\0' || display[len] == ' ';
 }
 
 static unsigned
@@ -332,6 +355,7 @@ build_single_lane_prologue(unsigned wg, unsigned alu_chain_len, bool leak_mid)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "single-lane-prologue");
+   b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = wg;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -707,6 +731,274 @@ TEST(Agx3cSubgroupReduce, Wg64DisjointSharedNoTrailingBarrierPreservesWgBarrier)
    }
    EXPECT_EQ(wg_shared_bars, 1u);
    ralloc_free(b.shader);
+}
+
+TEST(AGX3SubgroupShuffleXor, FoldsConstantXorShuffle32And16OnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shuffle-xor-fold");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *val32 = nir_load_global(&b, 1, 32, out_addr, .align_mul = 4);
+   nir_def *val16 = nir_u2u16(&b, val32);
+   nir_def *peer32 =
+      nir_shuffle(&b, val32, nir_ixor(&b, lane, nir_imm_int(&b, 16)));
+   nir_def *peer16 =
+      nir_shuffle(&b, val16, nir_ixor(&b, lane, nir_imm_int(&b, 8)));
+   nir_def *sum = nir_iadd(&b, peer32, nir_u2u32(&b, peer16));
+   nir_store_global(&b, sum, out_addr, .align_mul = 4);
+
+   nir_shader *lowered = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_lower_subgroups_g17p(lowered));
+   NIR_PASS(_, lowered, nir_opt_dce);
+   nir_validate_shader(lowered, "agx3b shuffle xor fold");
+   EXPECT_EQ(count_intr(lowered, nir_intrinsic_shuffle_xor), 2u);
+   EXPECT_EQ(count_intr(lowered, nir_intrinsic_read_invocation), 0u);
+   ralloc_free(lowered);
+
+   /* Verify full end-to-end compile and binary packing across AGX3B, AGX3C,
+    * and G18G targets. */
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      nir_shader *s = nir_shader_clone(NULL, b.shader);
+      struct agx_shader_key key = {};
+      key.dev.encoding = targets[t].enc;
+      key.dev.chip = targets[t].chip;
+      key.dev.emit_agx3d = targets[t].emit_agx3d;
+      key.reserved_preamble = 24;
+      struct agx_shader_part out = {};
+      EXPECT_TRUE(agx_compile_shader_nir(s, &key, &out));
+      EXPECT_NE(out.binary, nullptr);
+      free(out.binary);
+      ralloc_free(s);
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "late-shift-mask");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   /* Shift count = (lane & 7) << 2 is provably in [0, 28] <= 31. */
+   nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 7), 2);
+   nir_def *res = nir_ushr(&b, val, sh);
+   nir_store_global(&b, res, addr, .align_mul = 4);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   key.reserved_preamble = 24;
+   struct agx_shader_part out = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_NE(out.binary, nullptr);
+
+   /* Late algebraic lowering adds iand(sh, 31), which redundant shift mask
+    * elimination removes because upper_bound((lane & 7) << 2) == 28 <= 31. */
+   unsigned iand_31 = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_iand)
+               continue;
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_scalar s = nir_scalar_resolved(alu->src[c].src.ssa,
+                                                  alu->src[c].swizzle[0]);
+               if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 31)
+                  iand_31++;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(iand_31, 0u);
+
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+struct agx3b_decoded_counts {
+   unsigned instrs;
+   unsigned srediadd;
+   unsigned simdbfly;
+   unsigned cndst;
+};
+
+static agx3b_decoded_counts
+decode_agx3b_main(const struct agx_shader_part *part)
+{
+   agx3b_decoded_counts c = {};
+   const uint8_t *code =
+      (const uint8_t *)part->binary + part->info.main_offset;
+   size_t size = part->info.main_size;
+   size_t off = 0;
+
+   while (off < size) {
+      const char *display = NULL;
+      signed len = agx3b_instr_length(code + off, size - off, &display);
+      EXPECT_GT(len, 0);
+      if (len <= 0)
+         break;
+      if (display_is(display, "sRediadd"))
+         c.srediadd++;
+      else if (display_is(display, "simdbfly"))
+         c.simdbfly++;
+      else if (display_is(display, "cndst"))
+         c.cndst++;
+      off += (size_t)len;
+      c.instrs++;
+   }
+
+   EXPECT_EQ(off, size);
+   return c;
+}
+
+TEST(Agx3cSubgroupReduce, Agx3bWg32EndToEnd)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G16G}) {
+      nir_builder e2e =
+         build_tree_reduction(32, false, false, false, false, false);
+      agx_preprocess_nir_native(e2e.shader, chip);
+      struct agx_shader_key key = agx3b_key(chip);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.local_size, 0u);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      agx3b_decoded_counts c = decode_agx3b_main(&part);
+      EXPECT_GT(c.instrs, 0u);
+      EXPECT_EQ(c.srediadd, 1u);
+      EXPECT_EQ(c.simdbfly, 10u);
+
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, Agx3bWg64AndSingleLaneSinkEndToEnd)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G16G}) {
+      /* wg=64 tree reduction keeps cross-subgroup step and lowers subgroup-0
+       * tail to native AGX3B sRediadd + simdbfly. */
+      nir_builder e2e =
+         build_tree_reduction(64, false, false, false, false, false);
+      agx_preprocess_nir_native(e2e.shader, chip);
+      struct agx_shader_key key = agx3b_key(chip);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      agx3b_decoded_counts c = decode_agx3b_main(&part);
+      EXPECT_GT(c.instrs, 0u);
+      EXPECT_EQ(c.srediadd, 1u);
+      EXPECT_EQ(c.simdbfly, 10u);
+
+      free(part.binary);
+      ralloc_free(e2e.shader);
+
+      /* wg=64 single-lane select prologue sinks into if (tid == 0) (cndst). */
+      nir_builder sink64 = build_single_lane_prologue(64, 16, false);
+      agx_preprocess_nir_native(sink64.shader, chip);
+      struct agx_shader_key skey = agx3b_key(chip);
+      skey.no_preamble = true;
+      struct agx_shader_part spart64 = {};
+      ASSERT_TRUE(agx_compile_shader_nir(sink64.shader, &skey, &spart64));
+      ASSERT_NE(spart64.binary, nullptr);
+      EXPECT_GT(spart64.info.main_size, 0u);
+
+      agx3b_decoded_counts c64 = decode_agx3b_main(&spart64);
+      EXPECT_GT(c64.instrs, 0u);
+      EXPECT_GT(c64.cndst, 0u);
+
+      free(spart64.binary);
+      ralloc_free(sink64.shader);
+
+      /* wg=32 single-subgroup prologue stays branchless (no cndst). */
+      nir_builder sink32 = build_single_lane_prologue(32, 16, false);
+      agx_preprocess_nir_native(sink32.shader, chip);
+      struct agx_shader_key skey32 = agx3b_key(chip);
+      skey32.no_preamble = true;
+      struct agx_shader_part spart32 = {};
+      ASSERT_TRUE(agx_compile_shader_nir(sink32.shader, &skey32, &spart32));
+      ASSERT_NE(spart32.binary, nullptr);
+      EXPECT_GT(spart32.info.main_size, 0u);
+
+      agx3b_decoded_counts c32 = decode_agx3b_main(&spart32);
+      EXPECT_GT(c32.instrs, 0u);
+      EXPECT_EQ(c32.cndst, 0u);
+
+      free(spart32.binary);
+      ralloc_free(sink32.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, SpeculatableSharedAccessMatchesAndVolatileRejected)
+{
+   /* Real Vulkan compute shaders arrive with ACCESS_CAN_SPECULATE (set by
+    * set_speculate()) and optionally ACCESS_CAN_REORDER on load/store_shared.
+    * Verify those benign flags still match while VOLATILE/COHERENT reject. */
+   auto tag_shared_access = [](nir_shader *s, enum gl_access_qualifier flags) {
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_shared ||
+                   intr->intrinsic == nir_intrinsic_store_shared)
+                  nir_intrinsic_set_access(intr, flags);
+            }
+         }
+      }
+   };
+
+   nir_builder b_ok = build_tree_reduction(32, false, false, false, false, false);
+   tag_shared_access(
+      b_ok.shader,
+      (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER));
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b_ok.shader));
+   NIR_PASS(_, b_ok.shader, nir_opt_dce);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_load_shared), 0u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_store_shared), 0u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_reduce), 1u);
+   EXPECT_EQ(count_intr(b_ok.shader, nir_intrinsic_shuffle_xor), 10u);
+   ralloc_free(b_ok.shader);
+
+   for (enum gl_access_qualifier bad : {ACCESS_VOLATILE, ACCESS_COHERENT}) {
+      nir_builder b_bad =
+         build_tree_reduction(32, false, false, false, false, false);
+      tag_shared_access(b_bad.shader, bad);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b_bad.shader));
+      ralloc_free(b_bad.shader);
+   }
 }
 
 } /* namespace */

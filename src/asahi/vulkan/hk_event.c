@@ -75,7 +75,7 @@ hk_event_slab_create(struct hk_device *dev)
     * elsewhere a timestamp binding would only add HK_SYNC_STAMP ordering and
     * query access to every event write. */
    const bool want_stamp =
-      hk_oq_render_stamps_supported(dev->dev.chip) &&
+      hk_oq_render_stamps_supported(&dev->dev) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
    enum agx_bo_flags flags = AGX_BO_WRITEBACK;
    if (want_stamp)

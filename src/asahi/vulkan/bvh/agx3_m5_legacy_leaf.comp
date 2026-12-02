@@ -25,6 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "../../libagx/m5_as_metadata.h"
 
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
 layout(local_size_x = 8 * JOBS) in;
@@ -85,6 +86,25 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
    }
    return true;
 }
+
+/* Triangle A uses (v0, v1, v2) and B uses (v2, v1, v3). Rotate A so
+ * its shared edge is v1-v2. The primitive word's top two bits tell
+ * traversal how to restore each triangle's original barycentric order. */
+#ifdef HK_AGX3_LEAF_PAIRS
+void
+arrange_pair(inout vec3 p[4], inout uint prim0, out uint prim1, vec3 b[3],
+             uint edges, uint b_id)
+{
+   uint ea = edges & 3u, eb = edges >> 2;
+   vec3 a[3] = vec3[3](p[0], p[1], p[2]);
+   p[0] = a[(ea + 2u) % 3u];
+   p[1] = a[ea];
+   p[2] = a[(ea + 1u) % 3u];
+   p[3] = b[(eb + 2u) % 3u];
+   prim0 |= ((ea + 2u) % 3u) << 30;
+   prim1 = b_id | (eb << 30);
+}
+#endif
 
 /* A QTB block's base and exponents, from the bounds of its triangles. */
 bool
@@ -243,7 +263,9 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
 {
    REF(vk_ir_instance_node) src = REF(vk_ir_instance_node)(
       OFFSET(job.intermediate_bvh, job.triangle_offsets[lane]));
-   uint64_t blas = DEREF(src).base_ptr;
+   /* The IR keeps the application's reference (VK_BVH_AS_ADDRESS). */
+   uint64_t reference = DEREF(src).base_ptr;
+   uint64_t blas = LIBAGX_M5_AS_IMAGE_ADDRESS(reference);
    uint64_t record_offset = uint64_t(job.child_slot + 2u * lane) * 64ul;
    uint64_t record = job.output_bvh + record_offset;
    uint index = DEREF(src).instance_id;
@@ -287,12 +309,15 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
    store128(record + 112ul, uvec4(0u));
-   /* The transform, then the instance's SBT word at 48. */
+   /* The transform, then the instance's SBT word at 48 and the application's
+    * reference at LIBAGX_M5_AS_TRANSFORM_REFERENCE_B (56). */
    uint64_t transform_address = job.output_bvh + transform;
    store128(transform_address, uvec4(t[0], t[1], t[2], t[3]));
    store128(transform_address + 16ul, uvec4(t[4], t[5], t[6], t[7]));
    store128(transform_address + 32ul, uvec4(t[8], t[9], t[10], t[11]));
-   store32(transform_address + 48ul, sbt);
+   uvec2 reference_words = unpackUint2x32(reference);
+   store128(transform_address + 48ul,
+            uvec4(sbt, 0u, reference_words.x, reference_words.y));
    uvec2 pointer = unpackUint2x32(record_offset + 4ul);
    store128(job.output_bvh + pointers + 16ul * uint64_t(index),
             uvec4(pointer.x, pointer.y, 1u, 0u));
@@ -356,7 +381,12 @@ main()
     * child keep empty bounds, which the reductions ignore. */
    bool mine = live && lane < count;
    vec3 my_lo = vec3(INFINITY), my_hi = vec3(-INFINITY);
+#ifdef HK_AGX3_LEAF_PAIRS
+   vec3 my_vertices[4];
+   uint my_primitive1 = 0;
+#else
    vec3 my_vertices[3];
+#endif
    uint my_primitive = 0, my_geometry_id = 0, my_type = 0;
    uint my_bad = 0;
    if (mine) {
@@ -380,6 +410,56 @@ main()
             my_primitive = DEREF(box).primitive_id & 0x3fffffffu;
          }
       } else {
+#ifdef HK_AGX3_LEAF_PAIRS
+         /* A pair names the internal node over its two triangles. */
+         uint offset = job.triangle_offsets[lane];
+         bool paired = (offset & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
+         offset &= ~3u;
+         REF(vk_ir_triangle_node)
+         src = REF(vk_ir_triangle_node)(OFFSET(job.intermediate_bvh, offset));
+         REF(vk_ir_triangle_node) second = src;
+         if (paired) {
+            REF(vk_ir_box_node) box =
+               REF(vk_ir_box_node)(OFFSET(job.intermediate_bvh, offset));
+            src = REF(vk_ir_triangle_node)(OFFSET(job.intermediate_bvh,
+               ir_id_to_offset(DEREF(box).children[0])));
+            second = REF(vk_ir_triangle_node)(OFFSET(job.intermediate_bvh,
+               ir_id_to_offset(DEREF(box).children[1])));
+         }
+         uint geometry_flags = DEREF(src).geometry_id_and_flags;
+         my_geometry_id = geometry_flags & ~VK_GEOMETRY_OPAQUE;
+         my_type = (geometry_flags & VK_GEOMETRY_OPAQUE) != 0 ? 8u : 16u;
+         vec3 p[4];
+         for (uint v = 0; v < 3; ++v)
+            for (uint a = 0; a < 3; ++a)
+               p[v][a] = DEREF(src).coords[v][a];
+         /* An unpaired record repeats its last vertex. */
+         p[3] = p[2];
+         my_primitive = DEREF(src).triangle_id;
+         my_primitive1 = my_primitive;
+         if (paired) {
+            vec3 a[3] = vec3[3](p[0], p[1], p[2]), b[3];
+            for (uint v = 0; v < 3; ++v)
+               for (uint k = 0; k < 3; ++k)
+                  b[v][k] = DEREF(second).coords[v][k];
+            uint edges = hk_agx3_shared_edge(a, b);
+            if (edges == ~0u)
+               my_bad |= HK_AGX3_LEAF_RANGE;
+            else
+               arrange_pair(p, my_primitive, my_primitive1, b, edges,
+                            DEREF(second).triangle_id);
+         }
+         for (uint v = 0; v < 4; ++v) {
+            for (uint a = 0; a < 3; ++a)
+               if (!finite(p[v][a]))
+                  my_bad |= HK_AGX3_LEAF_NONFINITE;
+            my_vertices[v] = p[v];
+         }
+         my_lo = min(min(my_vertices[0], my_vertices[1]),
+                     min(my_vertices[2], my_vertices[3]));
+         my_hi = max(max(my_vertices[0], my_vertices[1]),
+                     max(my_vertices[2], my_vertices[3]));
+#else
          REF(vk_ir_triangle_node)
          src = REF(vk_ir_triangle_node)(
             OFFSET(job.intermediate_bvh, job.triangle_offsets[lane]));
@@ -398,6 +478,7 @@ main()
          }
          my_lo = min(my_vertices[0], min(my_vertices[1], my_vertices[2]));
          my_hi = max(my_vertices[0], max(my_vertices[1], my_vertices[2]));
+#endif
       }
    }
 
@@ -432,7 +513,11 @@ main()
          /* The QTB holds the record's vertices in reverse order; an
           * unpaired record repeats v2 as v3. A triangle's twelve vertex
           * bytes are three whole words of its block. */
+#ifdef HK_AGX3_LEAF_PAIRS
+         const uint order[4] = uint[4](3, 2, 1, 0);
+#else
          const uint order[4] = uint[4](2, 2, 1, 0);
+#endif
          for (uint v = 0; v < 4 && ok; ++v)
             for (uint a = 0; a < 3; ++a) {
                /* Power-of-two scaling avoids reciprocal overflow on small
@@ -470,17 +555,23 @@ main()
       store128(record + 32ul, uvec4(my_primitive, 0u, 0u, 0u));
    }
    if (leaf && lane < count) {
-      /* The record: its header, the four x, y and z coordinates (v2 again
-       * as v3), then the geometry and the primitive word twice, as four
-       * 16-byte stores. */
+      /* The record: its header, the four x, y and z coordinates, then the
+       * geometry and the two primitive words, as four 16-byte stores. */
       uint64_t geometry = children + uint64_t(blocks + lane) * 64ul;
       uvec3 p0 = floatBitsToUint(my_vertices[0]);
       uvec3 p1 = floatBitsToUint(my_vertices[1]);
       uvec3 p2 = floatBitsToUint(my_vertices[2]);
+#ifdef HK_AGX3_LEAF_PAIRS
+      uvec3 p3 = floatBitsToUint(my_vertices[3]);
+      uint second = my_primitive1;
+#else
+      uvec3 p3 = p2;
+      uint second = my_primitive;
+#endif
       store128(geometry, uvec4(0x40u | my_type, p0.x, p1.x, p2.x));
-      store128(geometry + 16ul, uvec4(p2.x, p0.y, p1.y, p2.y));
-      store128(geometry + 32ul, uvec4(p2.y, p0.z, p1.z, p2.z));
-      store128(geometry + 48ul, uvec4(p2.z, my_geometry_id, my_primitive, my_primitive));
+      store128(geometry + 16ul, uvec4(p3.x, p0.y, p1.y, p2.y));
+      store128(geometry + 32ul, uvec4(p3.y, p0.z, p1.z, p2.z));
+      store128(geometry + 48ul, uvec4(p3.z, my_geometry_id, my_primitive, second));
 
       /* QTB block: the first lane of a block writes its header and clears
        * the slots of triangles it does not have; each lane writes its own

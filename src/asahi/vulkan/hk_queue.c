@@ -1368,16 +1368,30 @@ hk_submit_needs_render_rq(const struct hk_device *dev,
  */
 static void hk_queue_restart_sync(struct hk_queue *queue);
 
+static unsigned
+hk_queue_supported_render_rq(const struct hk_device *dev, unsigned render_rq)
+{
+   if (!dev->gen1_native_graphics_rq)
+      render_rq &= ~HK_RENDER_RQ_VERTEX;
+   if (!dev->gen1_native_fragment_rq)
+      render_rq &= ~HK_RENDER_RQ_FRAGMENT;
+   return render_rq;
+}
+
+static bool
+hk_queue_drm_covers(struct hk_queue *queue, unsigned render_rq)
+{
+   return p_atomic_read(&queue->drm.id) != UINT32_MAX &&
+          !(render_rq & ~queue->drm.render_rq);
+}
+
 static VkResult
 hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
                     unsigned render_rq, bool *replaced)
 {
    *replaced = false;
-   if (!dev->gen1_native_graphics_rq)
-      render_rq &= ~HK_RENDER_RQ_VERTEX;
-   if (!dev->gen1_native_fragment_rq)
-      render_rq &= ~HK_RENDER_RQ_FRAGMENT;
-   if (queue->drm.id != UINT32_MAX && !(render_rq & ~queue->drm.render_rq))
+   render_rq = hk_queue_supported_render_rq(dev, render_rq);
+   if (hk_queue_drm_covers(queue, render_rq))
       return VK_SUCCESS;
    /* A replacement keeps every stage the queue reserved. */
    render_rq |= queue->drm.render_rq;
@@ -1515,6 +1529,37 @@ hk_queue_admit(struct hk_queue *queue, unsigned render_rq)
    return result;
 }
 
+/* The submit callback runs on whichever thread flushes a parked submission
+ * (vkSignalSemaphore, another queue's submit), concurrently with admission
+ * on the thread that owns the queue. Create or replace the kernel queue
+ * under the lock admission takes. vk_queue_submit_final() already holds it
+ * around the callback of an internally synchronized or emulated queue, the
+ * queue passed here being the backing one. As in admission, nothing else
+ * is acquired under it.
+ */
+static VkResult
+hk_queue_ensure_drm_for_submit(struct hk_device *dev, struct hk_queue *queue,
+                               unsigned render_rq, bool *replaced)
+{
+   *replaced = false;
+   /* Admission only creates a missing kernel queue and only this callback,
+    * which runs once at a time per queue, replaces one: a kernel queue that
+    * covers the submission stays. */
+   if (hk_queue_drm_covers(queue, hk_queue_supported_render_rq(dev, render_rq)))
+      return VK_SUCCESS;
+
+   const bool locked =
+      queue->vk.real_queue != NULL || queue->vk.internally_synchronized;
+   if (locked)
+      simple_mtx_assert_locked(&queue->vk.lock);
+   else
+      simple_mtx_lock(&queue->vk.lock);
+   VkResult result = hk_queue_ensure_drm(dev, queue, render_rq, replaced);
+   if (!locked)
+      simple_mtx_unlock(&queue->vk.lock);
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                 const VkSubmitInfo2 *pSubmits, VkFence fence)
@@ -1606,29 +1651,49 @@ hk_QueueWaitIdle(VkQueue _queue)
    struct hk_device *dev = hk_queue_device(queue);
 
    if (vk_device_is_lost(&dev->vk))
-      return VK_ERROR_DEVICE_LOST;
+      return vk_device_check_status_after_wait(&dev->vk);
 
-   if (queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE ||
+   if (!vk_queue_has_immediate_submit(&queue->vk) ||
        vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj)
       return vk_common_QueueWaitIdle(_queue);
 
    uint64_t target = queue->drm.timeline_value;
+
+   /* A parked submission that another thread flushed may have failed after
+    * taking a timeline point, which then never materializes. The loss is
+    * recorded before the deferred count drops, so look for it again now
+    * that the count is zero.
+    */
+   if (vk_device_is_lost_no_report(&dev->vk))
+      return vk_device_check_status_after_wait(&dev->vk);
+
    if (target > p_atomic_read(&queue->drm.signalled_value)) {
+      /* Every point up to target is with the kernel, which signals it, with
+       * an error fence if the VM fails (hk_check_status()). The wait needs
+       * no timer to notice device loss.
+       */
       int err;
       do {
          err = drmSyncobjTimelineWait(
             dev->dev.fd, &queue->drm.syncobj, &target, 1, INT64_MAX,
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
-      } while (err == -EINTR || (err < 0 && errno == EINTR));
+      } while (err == -EINTR || (err == -1 && errno == EINTR));
 
-      if (err)
-         return vk_queue_set_lost(
-            &queue->vk, "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT failed: %m");
+      if (err) {
+         const int error = err == -1 ? errno : -err;
+         /* A fault the driver can see explains the failure better. */
+         VkResult status = vk_device_check_status_after_wait(&dev->vk);
+         if (status != VK_SUCCESS)
+            return status;
+         vk_queue_set_lost(&queue->vk, "DRM timeline wait failed: %s",
+                           strerror(error));
+         return vk_device_check_status_after_wait(&dev->vk);
+      }
 
       hk_queue_note_signalled(queue, target);
    }
 
-   return vk_device_check_status(&dev->vk);
+   return vk_device_check_status_after_wait(&dev->vk);
 }
 
 /* Sibling kernel queues (hk_queue::sib) on G17P: kernel queues per VkQueue,
@@ -2148,7 +2213,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    bool replaced;
    VkResult queue_result =
-      hk_queue_ensure_drm(dev, queue, render_rq, &replaced);
+      hk_queue_ensure_drm_for_submit(dev, queue, render_rq, &replaced);
    if (queue_result != VK_SUCCESS) {
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, queue_result);
@@ -2175,7 +2240,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_OVERLAP_SPLIT) &&
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
       command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
@@ -2369,7 +2434,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       (hk_sync_submit_needs_completed(
           queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
           submit->command_buffer_count) ||
-       hk_sync_submit_has_unretired_priors(queue));
+       hk_sync_submit_needs_prior_prune(
+          queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
+          submit->command_buffer_count, wait_floor, host_flush));
    if (need_query &&
        !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
@@ -2777,7 +2844,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * keeps the forms below, which the kernel can publish directly.
              */
             bool g17p_staged =
-               agx_chip_native_hal200(dev->dev.chip) &&
+               agx_chip_native_agx3(dev->dev.chip) &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
@@ -2823,7 +2890,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
              * send the narrower tiling prefix via a staged render instead of
              * stalling tiling on the whole prefix. A staged render takes
              * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_hal200(dev->dev.chip) && !g17p_staged &&
+            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -2841,8 +2908,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                       &next_cover)) {
                   cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                   queue->sync.ta_cover = next_cover;
-               } else if (agx_chip_has_cap(dev->dev.chip,
-                                           AGX_CAP_CDM_OVERLAP_SPLIT) &&
+               } else if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
                           (dev->dev.params.features &
                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                           sync->ta_split && vertex < whole) {
@@ -9389,17 +9455,17 @@ hk_queue_create(struct hk_device *dev,
        pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
       drm_priority = DRM_ASAHI_PRIORITY_LOW;
 
-   result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+   /* Only the kicker thread submits to a kick queue. Keep it out of
+    * application queue walks, including while it is being initialized. */
+   if (kick)
+      result = vk_queue_init_unlisted(&queue->vk, &dev->vk, pCreateInfo,
+                                      index_in_family);
+   else
+      result = vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
    if (result != VK_SUCCESS) {
       vk_free(&dev->vk.alloc, queue);
       return result;
    }
-
-   /* The kicker owns a kick queue: keep it out of the walks of the
-    * application's queues (vkDeviceWaitIdle, lost-device quiescing, queue
-    * sharing). Only the kicker thread submits to it. */
-   if (kick)
-      list_delinit(&queue->vk.link);
 
    queue->vk.driver_submit = hk_queue_submit;
    queue->sync.precise_tile_evictions = true;
