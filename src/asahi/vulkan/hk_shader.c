@@ -4843,12 +4843,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
 
       /* Unbounded storage reads are load_global here. Sinking the reorderable
-       * ones to their uses keeps M5's large compute kernels from holding every
-       * loaded struct across unrelated branches, which is where they spill.
-       * nir_opt_sink never moves these into or out of a loop.
+       * ones to their uses keeps large compute kernels from holding every
+       * loaded struct across unrelated branches, which is where they spill or
+       * drop occupancy. nir_opt_sink never moves these into or out of a loop.
        */
       nir_move_options sink_opts = opts;
-      if (agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_g17_m5(dev->dev.chip) ||
+          agx_chip_native_hal200(dev->dev.chip))
          sink_opts |= nir_move_load_global;
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
