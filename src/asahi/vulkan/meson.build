@@ -1847,6 +1847,15 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk]),
     timeout : 30, suite : ['asahi'])
+  test('hk_geometry_heap_slots', executable('hk_geometry_heap_slots_test',
+    files('tests/test-hk-geometry-heap-slots.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps, dep_thread], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=os_time_get_nano']),
+    timeout : 30, suite : ['asahi'])
   test('hk_pack_atomics', executable('hk_pack_atomics_test',
     files('tests/test-hk-pack-atomics.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

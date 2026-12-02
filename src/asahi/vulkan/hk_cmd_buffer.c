@@ -425,6 +425,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sparse_sites);
    hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
+   hk_cmd_release_heap_slots(cmd);
 
    /* The cached span is only valid while this recording owns its leases. */
    cmd->g17p_vdm_last_allocation = NULL;
@@ -1766,7 +1767,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
-      (agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_WAR_WEAK_BARRIER) &&
+      (agx_chip_is_agx3_single_die(dev->dev.chip) &&
        !hk_dependency_needs_cache_flush(pDependencyInfo));
    if (cs && weak_only && !alias_scope &&
        src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&

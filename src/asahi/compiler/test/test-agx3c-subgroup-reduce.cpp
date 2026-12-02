@@ -733,6 +733,116 @@ TEST(Agx3cSubgroupReduce, Wg64DisjointSharedNoTrailingBarrierPreservesWgBarrier)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3SubgroupShuffleXor, FoldsConstantXorShuffle32And16OnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shuffle-xor-fold");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *val32 = nir_load_global(&b, 1, 32, out_addr, .align_mul = 4);
+   nir_def *val16 = nir_u2u16(&b, val32);
+   nir_def *peer32 =
+      nir_shuffle(&b, val32, nir_ixor(&b, lane, nir_imm_int(&b, 16)));
+   nir_def *peer16 =
+      nir_shuffle(&b, val16, nir_ixor(&b, lane, nir_imm_int(&b, 8)));
+   nir_def *sum = nir_iadd(&b, peer32, nir_u2u32(&b, peer16));
+   nir_store_global(&b, sum, out_addr, .align_mul = 4);
+
+   nir_shader *lowered = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_lower_subgroups_g17p(lowered));
+   NIR_PASS(_, lowered, nir_opt_dce);
+   nir_validate_shader(lowered, "agx3b shuffle xor fold");
+   EXPECT_EQ(count_intr(lowered, nir_intrinsic_shuffle_xor), 2u);
+   EXPECT_EQ(count_intr(lowered, nir_intrinsic_read_invocation), 0u);
+   ralloc_free(lowered);
+
+   /* Verify full end-to-end compile and binary packing across AGX3B, AGX3C,
+    * and G18G targets. */
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      nir_shader *s = nir_shader_clone(NULL, b.shader);
+      struct agx_shader_key key = {};
+      key.dev.encoding = targets[t].enc;
+      key.dev.chip = targets[t].chip;
+      key.dev.emit_agx3d = targets[t].emit_agx3d;
+      key.reserved_preamble = 24;
+      struct agx_shader_part out = {};
+      EXPECT_TRUE(agx_compile_shader_nir(s, &key, &out));
+      EXPECT_NE(out.binary, nullptr);
+      free(out.binary);
+      ralloc_free(s);
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "late-shift-mask");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   /* Shift count = (lane & 7) << 2 is provably in [0, 28] <= 31. */
+   nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 7), 2);
+   nir_def *res = nir_ushr(&b, val, sh);
+   nir_store_global(&b, res, addr, .align_mul = 4);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   key.reserved_preamble = 24;
+   struct agx_shader_part out = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_NE(out.binary, nullptr);
+
+   /* Late algebraic lowering adds iand(sh, 31), which redundant shift mask
+    * elimination removes because upper_bound((lane & 7) << 2) == 28 <= 31. */
+   unsigned iand_31 = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_iand)
+               continue;
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_scalar s = nir_scalar_resolved(alu->src[c].src.ssa,
+                                                  alu->src[c].swizzle[0]);
+               if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 31)
+                  iand_31++;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(iand_31, 0u);
+
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
 struct agx3b_decoded_counts {
    unsigned instrs;
    unsigned srediadd;
