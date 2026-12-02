@@ -570,6 +570,22 @@ check_shared(void)
                                            base.imageType, base.flags,
                                            base.usage));
 
+   /* M5 admits non-atomic storage usage on shared compressed swapchain formats
+    * via Gen10 compressed storage PBE, while excluding non-whitelisted/atomic
+    * formats and keeping non-M5 chips unchanged. */
+   VkImageCreateInfo m5_swap = swapchain_image(
+      VK_FORMAT_B8G8R8A8_UNORM, 2560, 1440,
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &m5_swap));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17C, 0, &m5_swap));
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &m5_swap));
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &m5_swap));
+   m5_swap.format = VK_FORMAT_R32_UINT;
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+   m5_swap.format = VK_FORMAT_R8_UNORM;
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+
    /* zink's kopper swapchain and imports carry feedback-loop usage. The
     * shape admits it so an import of a compressed buffer succeeds;
     * hk_can_compress() still refuses it when allocating. */

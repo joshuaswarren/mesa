@@ -317,23 +317,221 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
                                         depth_rt) == (gen9 || m5));
 
    /* DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED advertisement and feature
-    * stripping (no storage/host-transfer) follow
-    * hk_chip_shared_compression_supported() across HAL200 (G16G/G17P) and M5. */
+    * stripping follow hk_chip_shared_compression_supported() across HAL200
+    * (G16G/G17P) and M5. On M5, Gen10 compressed storage PBE retains
+    * non-atomic storage features for hk_m5_shared_storage_compression_format()
+    * while stripping storage on unsupported/atomic formats and all non-M5
+    * chips. */
    const bool want_shared =
       !nocompress && hk_chip_shared_compression_supported(chip);
-   VkFormatFeatureFlags2 feats = 0;
-   assert(format_list_has_modifier(pdev, VK_FORMAT_R8G8B8A8_UNORM,
-                                   DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-                                   &feats) == want_shared);
-   if (want_shared) {
-      assert(feats & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT);
-      assert(feats & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
-      assert(!(feats & (VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
-                        VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT)));
+   const bool want_m5_storage =
+      want_shared && hk_chip_supports_compressed_storage_pbe(chip);
+   const VkFormatFeatureFlags2 storage_feats =
+      VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+      VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+      VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+   static const VkFormat m5_shared_storage_formats[] = {
+      VK_FORMAT_B8G8R8A8_UNORM,
+      VK_FORMAT_B8G8R8A8_SRGB,
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_shared_storage_formats); ++i) {
+      VkFormatFeatureFlags2 feats = 0;
+      assert(format_list_has_modifier(pdev, m5_shared_storage_formats[i],
+                                      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+                                      &feats) == want_shared);
+      if (want_shared) {
+         assert(feats & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT);
+         assert(feats & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
+         assert(!(feats & (VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+                           VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT)));
+         if (want_m5_storage)
+            assert((feats & storage_feats) == storage_feats);
+         else
+            assert(!(feats & storage_feats));
+      }
+   }
+   static const VkFormat non_storage_shared_formats[] = {
+      VK_FORMAT_R32_UINT,
+      VK_FORMAT_R32_SINT,
+      VK_FORMAT_R32_SFLOAT,
+      VK_FORMAT_R8_UNORM,
+      VK_FORMAT_R8G8B8A8_SNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(non_storage_shared_formats); ++i) {
+      VkFormatFeatureFlags2 feats = 0;
+      assert(format_list_has_modifier(pdev, non_storage_shared_formats[i],
+                                      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+                                      &feats) == want_shared);
+      if (want_shared) {
+         assert(!(feats & (storage_feats |
+                           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+                           VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT)));
+      }
    }
    assert(!format_list_has_modifier(pdev, VK_FORMAT_R32G32B32A32_SFLOAT,
                                     DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
                                     NULL));
+}
+
+static void
+check_m5_shared_storage_creation(struct hk_physical_device *pdev)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_instance instance = {0};
+   assert(dev);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->vk.instance = &instance.vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev.chip = pdev->dev.chip;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   VkDevice device = hk_device_to_handle(dev);
+
+   const bool m5_storage = hk_chip_supports_compressed_storage_pbe(pdev->dev.chip);
+   const uint64_t comp_mod = DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED;
+   const uint64_t mod_pair[] = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+   };
+
+   VkPhysicalDeviceImageDrmFormatModifierInfoEXT query_mod = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+      .drmFormatModifier = comp_mod,
+   };
+   VkPhysicalDeviceExternalImageFormatInfo query_external = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .pNext = &query_mod,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkPhysicalDeviceImageFormatInfo2 query = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &query_external,
+      .format = VK_FORMAT_B8G8R8A8_UNORM,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+   };
+   VkImageFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+   };
+   assert((hk_GetPhysicalDeviceImageFormatProperties2(
+              hk_physical_device_to_handle(pdev), &query, &props) ==
+           VK_SUCCESS) == m5_storage);
+
+   /* Atomic-capable and non-whitelisted formats remain rejected for shared
+    * compressed storage even on M5. */
+   query.format = VK_FORMAT_R32_UINT;
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(
+             hk_physical_device_to_handle(pdev), &query, &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+   query.format = VK_FORMAT_R8_UNORM;
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(
+             hk_physical_device_to_handle(pdev), &query, &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   VkImageDrmFormatModifierListCreateInfoEXT list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+      .drmFormatModifierCount = ARRAY_SIZE(mod_pair),
+      .pDrmFormatModifiers = mod_pair,
+   };
+   VkExternalMemoryImageCreateInfo external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .pNext = &list,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &external,
+      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_B8G8R8A8_UNORM,
+      .extent = {2560, 1440, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+   };
+   VkImage image = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &info, NULL, &image) == VK_SUCCESS);
+   struct hk_image *hk_img = hk_image_from_handle(image);
+   assert(hk_img->vk.drm_format_mod ==
+          (m5_storage ? DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED
+                      : DRM_FORMAT_MOD_APPLE_GPU_TILED));
+   assert(hk_img->planes[0].layout.compressed == m5_storage);
+   assert(hk_img->planes[0].layout.writeable_image == !m5_storage);
+
+   if (m5_storage) {
+      /* Verify exporter (storage swapchain) and importer (compositor sampled +
+       * render target + feedback loop) derive the exact same compressed layout
+       * and metadata offset. */
+      const struct ail_layout exp_layout = hk_img->planes[0].layout;
+      const uint64_t exp_pitch = ail_get_wsi_stride_B(&exp_layout, 0);
+
+      VkSubresourceLayout imp_plane = {.rowPitch = exp_pitch};
+      VkImageDrmFormatModifierExplicitCreateInfoEXT import_mod = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+         .drmFormatModifier = comp_mod,
+         .drmFormatModifierPlaneCount = 1,
+         .pPlaneLayouts = &imp_plane,
+      };
+      VkExternalMemoryImageCreateInfo import_ext = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &import_mod,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      VkImageCreateInfo import_info = info;
+      import_info.pNext = &import_ext;
+      import_info.flags = 0;
+      import_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      VkImage imported = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &import_info, NULL, &imported) == VK_SUCCESS);
+      const struct ail_layout imp_layout =
+         hk_image_from_handle(imported)->planes[0].layout;
+      assert(imp_layout.compressed);
+      assert(!imp_layout.writeable_image);
+      assert(imp_layout.size_B == exp_layout.size_B);
+      assert(imp_layout.metadata_offset_B == exp_layout.metadata_offset_B);
+      assert(ail_get_wsi_stride_B(&imp_layout, 0) == exp_pitch);
+      hk_DestroyImage(device, imported, NULL);
+
+      /* Atomic-capable format with only the compressed modifier must be rejected. */
+      VkImageDrmFormatModifierListCreateInfoEXT comp_only = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &comp_mod,
+      };
+      VkExternalMemoryImageCreateInfo atomic_ext = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &comp_only,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      VkImageCreateInfo atomic_info = info;
+      atomic_info.pNext = &atomic_ext;
+      atomic_info.format = VK_FORMAT_R32_UINT;
+      VkImage rejected = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &atomic_info, NULL, &rejected) ==
+             VK_ERROR_UNKNOWN);
+   }
+   hk_DestroyImage(device, image, NULL);
+
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   pdev->vk.instance = NULL;
+   free(dev);
 }
 
 static void
@@ -550,6 +748,8 @@ main(void)
       check_r11g11b10_eot_class(&pdev->dev);
       if (agx_chip_native_agx3(pdev->dev.chip))
          check_image_creation(pdev);
+      if (hk_chip_shared_compression_supported(pdev->dev.chip))
+         check_m5_shared_storage_creation(pdev);
       check_hal200_format_and_modifier_contracts(pdev);
    }
 
