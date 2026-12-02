@@ -561,6 +561,14 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       simple_mtx_unlock(&dev->sparse_buffers.lock);
    }
 
+   if (agx_chip_g17_m5(dev->dev.chip) &&
+       (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      if (!p_atomic_read(&pdev->sparse_bda_residency) &&
+          p_atomic_cmpxchg(&pdev->sparse_bda_residency, 0, 1) == 0)
+         hk_sparse_bda_residency_remember(pdev);
+   }
+
    *pBuffer = hk_buffer_to_handle(buffer);
 
    return VK_SUCCESS;

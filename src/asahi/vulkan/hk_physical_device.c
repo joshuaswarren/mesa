@@ -2077,6 +2077,57 @@ hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+/* Like the border emulation above: a program that creates its first
+ * sparse-residency buffer after compiling pipelines needs guarded twins and
+ * misses the cache next run unless the guards start on. */
+static bool
+hk_sparse_bda_residency_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk sparse bda residency";
+   const char *process = util_get_process_name();
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   if (process)
+      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_sparse_bda_residency_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   size_t size;
+   if (!hk_sparse_bda_residency_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_sparse_bda_residency_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2112,6 +2163,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    if (pdev->vk.disk_cache != NULL) {
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);
+      hk_sparse_bda_residency_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;

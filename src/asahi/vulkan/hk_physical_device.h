@@ -107,6 +107,12 @@ struct hk_physical_device {
     * image-view minLod emulation out and are replaced by emulating twins when
     * bound (hk_min_lod_twin); the shader cache key carries it. */
    uint32_t min_lod_emulation;
+
+   /* Set once a device of this GPU creates a sparse-residency buffer
+    * (hk_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
+    * guards out and are replaced by guarded twins when bound or
+    * dispatched/drawn (hk_sparse_bda_twin); the shader cache key carries it. */
+   uint32_t sparse_bda_residency;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -142,6 +148,8 @@ void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
+void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
+void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
 
 uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev);
 

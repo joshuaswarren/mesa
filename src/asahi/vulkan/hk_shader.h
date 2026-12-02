@@ -612,6 +612,21 @@ struct hk_api_shader {
     * non-zero minLod view would have left out (serialized; refused there). */
    bool min_lod_emulating;
 
+   /* Non-NULL for an M5 shader compiled without sparse-buffer guards because
+    * no sparse-residency buffer had been created yet: what its guarded twin
+    * compiles from, and the twin once built (hk_sparse_bda_twin). */
+   struct hk_border_source *sparse_bda_source;
+
+   /* Compiled with sparse-buffer guards that an M5 device without any
+    * sparse-residency buffer would have left out (serialized; refused there so
+    * a cache never hands out a guarded binary unneeded). */
+   bool sparse_bda_guarded;
+
+   /* In-memory only: set on a minLod twin cloned from a shader whose
+    * sparse_bda_source was captured before image-view minLod lowering, so a
+    * later sparse_bda twin applies minLod lowering too. */
+   bool sparse_bda_deferred_min_lod;
+
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
     * without it is refused by a device that enabled the feature). */
@@ -666,6 +681,12 @@ struct hk_api_shader *hk_border_twin(struct hk_device *dev,
  * built on first use. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
                                       struct hk_api_shader *obj);
+
+/* The sparse-buffer-guarded twin of an M5 shader with a sparse_bda source,
+ * built on first use once a sparse-residency buffer exists. Thread-safe; NULL
+ * if it cannot be built. */
+struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
+                                         struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it
@@ -1142,6 +1163,20 @@ bool hk_nir_layout_has_descriptors(
    struct vk_descriptor_set_layout *const *set_layouts);
 
 bool
+hk_nir_lower_descriptors_ex(nir_shader *nir,
+                            const struct vk_pipeline_robustness_state *rs,
+                            uint32_t set_layout_count,
+                            struct vk_descriptor_set_layout *const *set_layouts,
+                            bool sparse_buffer_residency,
+                            bool sparse_soft_unmapped,
+                            bool defer_sparse_ssbo,
+                            uint64_t sparse_ro_offset, bool scaled_sampling,
+                            bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                            bool coherent_images_in_memory,
+                            bool m5_store_window,
+                            bool lower_array_cube_lod_query);
+
+bool
 hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
@@ -1153,6 +1188,12 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool coherent_images_in_memory,
                          bool m5_store_window,
                          bool lower_array_cube_lod_query);
+
+bool
+hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
+                                nir_address_format ssbo_addr_format,
+                                bool sparse_soft_unmapped,
+                                uint64_t sparse_ro_offset);
 
 VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,
