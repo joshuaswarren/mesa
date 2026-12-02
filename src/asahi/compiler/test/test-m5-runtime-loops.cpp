@@ -528,16 +528,21 @@ striped_loop(uint32_t n, bool pc_start)
    return b.shader;
 }
 
-/* The iterations per test the pass gives a striped loop at factor 8, or 0
- * when it leaves the loop as it is. */
+/* The iterations per test of a striped loop at factor 8, or zero when the
+ * loop stays in its original form or is fully peeled. */
 static unsigned
-striped_factor(uint32_t n, bool pc_start = false)
+striped_factor(uint32_t n, bool pc_start = false, bool expect_peeled = false)
 {
    nir_shader *s = striped_loop(n, pc_start);
    unsigned widest = 0;
    const bool progress = agx_nir_unroll_runtime_loops(s, 8, 320, &widest);
    nir_validate_shader(s, "striped loop");
-   EXPECT_EQ(count_loops(s), progress ? 2u : 1u);
+   if (expect_peeled) {
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(count_loops(s), 0u);
+   } else {
+      EXPECT_EQ(count_loops(s), progress ? 2u : 1u);
+   }
    ralloc_free(s);
    return progress ? widest : 0;
 }
@@ -582,12 +587,12 @@ runtime_step_factor(uint32_t n)
 
 TEST(M5RuntimeLoops, TripBoundLimitsFactor)
 {
-   /* At most two iterations, like a halo fill: any main loop could run at
-    * most once, so the loop stays as it is. */
-   EXPECT_EQ(striped_factor(64), 0u);
+   /* Exactly two or four iterations peel completely. At most two
+    * iterations with a varying trip count keeps the source loop. */
+   EXPECT_EQ(striped_factor(64, false, true), 0u);
+   EXPECT_EQ(striped_factor(128, false, true), 0u);
    EXPECT_EQ(striped_factor(33), 0u);
-   /* At most 4, 15 and 16 iterations. */
-   EXPECT_EQ(striped_factor(128), 2u);
+   /* At most 15 and 16 iterations. */
    EXPECT_EQ(striped_factor(32 * 15), 4u);
    EXPECT_EQ(striped_factor(32 * 16), 8u);
    /* A start that may be negative gives no bound. */
