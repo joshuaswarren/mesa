@@ -2707,7 +2707,7 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    struct hk_sync_state *st = &cmd->sync;
 
    if (!dev || !req.handle || !src_kinds || st->in_pass ||
-       !hk_oq_render_stamps_supported(dev->dev.chip) ||
+       !hk_oq_render_stamps_supported(&dev->dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
        st->host_flush_kinds || cmd->state.oq_pending_render)
       return false;
