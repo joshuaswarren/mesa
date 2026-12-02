@@ -16440,12 +16440,6 @@ agx_nir_fragment_output_temporaries(nir_shader *nir)
    return true;
 }
 
-/* Fold 8-to-32 unsigned conversion into the selected result type. The
- * 3- or 4-byte transaction is still determined by the format and lane count.
- * agx_emit_load() then extracts the lanes from the byte-packed word that a
- * 3- or 4-lane W8 load returns on AGX3B.
- */
-
 struct w8_sum_load_entry {
    nir_intrinsic_instr *load;
    unsigned seen_mask;
@@ -16570,27 +16564,28 @@ agx_nir_fold_w8_byte_sum(nir_shader *nir)
                }
             }
 
-            nir_def *stack[128];
+            nir_scalar stack[128];
+            nir_scalar root_value = nir_get_scalar(&root->def, 0);
             unsigned sp = 0;
-            stack[sp++] = root->src[0].src.ssa;
-            stack[sp++] = root->src[1].src.ssa;
+            stack[sp++] = nir_scalar_chase_alu_src(root_value, 0);
+            stack[sp++] = nir_scalar_chase_alu_src(root_value, 1);
 
-            nir_def *extras[128];
+            nir_scalar extras[128];
             unsigned nr_extras = 0;
             struct w8_sum_load_entry entries[32];
             unsigned nr_entries = 0;
             bool overflow = false;
 
             while (sp > 0) {
-               nir_def *d = stack[--sp];
+               nir_scalar leaf = stack[--sp];
+               nir_def *d = leaf.def;
                if (is_single_use_block_iadd32(d, block)) {
-                  nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(d));
                   if (sp + 2 > ARRAY_SIZE(stack)) {
                      overflow = true;
                      break;
                   }
-                  stack[sp++] = a->src[0].src.ssa;
-                  stack[sp++] = a->src[1].src.ssa;
+                  stack[sp++] = nir_scalar_chase_alu_src(leaf, 0);
+                  stack[sp++] = nir_scalar_chase_alu_src(leaf, 1);
                   continue;
                }
                if (nir_def_instr(d)->block == block &&
@@ -16629,7 +16624,7 @@ agx_nir_fold_w8_byte_sum(nir_shader *nir)
                   overflow = true;
                   break;
                }
-               extras[nr_extras++] = d;
+               extras[nr_extras++] = leaf;
             }
             if (overflow || nr_entries == 0)
                continue;
@@ -16649,7 +16644,8 @@ agx_nir_fold_w8_byte_sum(nir_shader *nir)
                         overflow = true;
                         break;
                      }
-                     extras[nr_extras++] = entries[i].u2u32_defs[j];
+                     extras[nr_extras++] =
+                        nir_get_scalar(entries[i].u2u32_defs[j], 0);
                   }
                }
             }
@@ -16699,8 +16695,10 @@ agx_nir_fold_w8_byte_sum(nir_shader *nir)
             nir_def *hi = nir_ushr_imm(&b, packed_sum, 16);
 
             nir_def *total = NULL;
-            for (unsigned i = 0; i < nr_extras; ++i)
-               total = total ? nir_iadd(&b, total, extras[i]) : extras[i];
+            for (unsigned i = 0; i < nr_extras; ++i) {
+               nir_def *addend = nir_channel(&b, extras[i].def, extras[i].comp);
+               total = total ? nir_iadd(&b, total, addend) : addend;
+            }
             total = total ? nir_iadd(&b, total, lo) : lo;
             total = nir_iadd(&b, total, hi);
 
@@ -16719,6 +16717,11 @@ agx_nir_fold_w8_byte_sum(nir_shader *nir)
    return progress;
 }
 
+/* Fold 8-to-32 unsigned conversion into the selected result type. The
+ * 3- or 4-byte transaction is still determined by the format and lane count.
+ * agx_emit_load() then extracts the lanes from the byte-packed word that a
+ * 3- or 4-lane W8 load returns on AGX3B.
+ */
 static bool
 fold_w8_word_unpack(nir_builder *b, nir_intrinsic_instr *load,
                     UNUSED void *data)

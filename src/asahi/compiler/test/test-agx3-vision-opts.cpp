@@ -2835,6 +2835,33 @@ TEST(AGX3VisionOpts, Wave8FoldSignedPow2Idiv)
    }
 }
 
+TEST(AGX3VisionOpts, Wave8SwarW8ByteSumWithVectorAddends)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_swar_vector_addends");
+   nir_def *base = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0));
+   nir_def *index = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+   nir_def *bytes = nir_load_agx(&b, 4, 8, base, index,
+                                 .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                                 .format = PIPE_FORMAT_R8_UINT);
+   nir_def *words = nir_load_global(&b, 4, 32, base, .align_mul = 4);
+   nir_def *sum = nir_channel(&b, words, 0);
+   for (unsigned c = 1; c < 4; ++c)
+      sum = nir_iadd(&b, sum, nir_channel(&b, words, c));
+   for (unsigned c = 0; c < 4; ++c)
+      sum = nir_iadd(&b, sum, nir_u2u32(&b, nir_channel(&b, bytes, c)));
+   nir_intrinsic_instr *store = nir_store_global(&b, sum, base, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   EXPECT_TRUE(agx_nir_fold_w8_byte_sum(b.shader));
+   EXPECT_EQ(store->src[0].ssa->num_components, 1u);
+   if (store->src[0].ssa->num_components == 1) {
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wave8 SWAR vector addends");
+   }
+   ralloc_free(b.shader);
+}
+
 TEST(AGX3VisionOpts, Wave8SwarW8ByteSum)
 {
    /* Positive 1: two u8x4 R8_UINT loads summed into an accumulator -> SWAR. */
