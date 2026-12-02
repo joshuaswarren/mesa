@@ -2964,6 +2964,16 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    }
 
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+   if (result == VK_ERROR_NOT_PERMITTED_KHR && dci->pQueueCreateInfos[0].pNext) {
+      /* The driver refused the global priority from ZINK_QUEUE_PRIORITY
+       * (an elevated class usually needs CAP_SYS_NICE): use the default.
+       */
+      mesa_logw("ZINK: queue priority refused, using the default");
+      VkDeviceQueueCreateInfo *qci = (VkDeviceQueueCreateInfo *)dci->pQueueCreateInfos;
+      for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
+         qci[i].pNext = NULL;
+      result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+   }
    if (result != VK_SUCCESS)
       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
 
@@ -2985,12 +2995,38 @@ zink_create_logical_device(struct zink_screen *screen)
       screen->gfx_queue,
       screen->sparse_queue,
    };
-   float dummy = 0.0f;
+   /* Vulkan reads 0.0 as the lowest relative priority, and a driver may map
+    * it to its lowest scheduling class, which puts every zink client (a
+    * compositor too) below plain Vulkan applications. Ask for the top
+    * relative priority instead; it is only a hint within the class.
+    */
+   float queue_priority = 1.0f;
+
+   /* ZINK_QUEUE_PRIORITY=low|medium|high asks for a global priority class
+    * for the whole screen (zink has one queue for all its contexts). If
+    * the driver refuses it, get_device() falls back to the default.
+    */
+   VkDeviceQueueGlobalPriorityCreateInfoKHR gprio = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+   };
+   const char *prio = os_get_option("ZINK_QUEUE_PRIORITY");
+   if (prio && screen->info.have_KHR_global_priority) {
+      if (!strcmp(prio, "low"))
+         gprio.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+      else if (!strcmp(prio, "medium"))
+         gprio.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+      else if (!strcmp(prio, "high"))
+         gprio.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+      else
+         mesa_logw("ZINK: unknown ZINK_QUEUE_PRIORITY '%s' ignored", prio);
+   }
+
    for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
       qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+      qci[i].pNext = gprio.globalPriority ? &gprio : NULL;
       qci[i].queueFamilyIndex = queues[i];
       qci[i].queueCount = 1;
-      qci[i].pQueuePriorities = &dummy;
+      qci[i].pQueuePriorities = &queue_priority;
    }
 
    unsigned num_queues = 1;
