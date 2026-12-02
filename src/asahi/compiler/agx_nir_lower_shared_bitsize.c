@@ -820,3 +820,476 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
    _mesa_hash_table_destroy(ranges, NULL);
    return progress;
 }
+
+static uint32_t known_zero_bits_u32(nir_scalar s, unsigned depth);
+
+static uint32_t
+trailing_zeros_u32(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s)) {
+      uint32_t c = (uint32_t)nir_scalar_as_uint(s);
+      return c == 0 ? 32u : (uint32_t)__builtin_ctz(c);
+   }
+   uint32_t kz = known_zero_bits_u32(s, depth);
+   return ~kz == 0 ? 32u : (uint32_t)__builtin_ctz(~kz);
+}
+
+static uint32_t
+known_zero_bits_u32(nir_scalar s, unsigned depth)
+{
+   if (s.def->bit_size != 32)
+      return 0;
+   if (nir_scalar_is_const(s))
+      return ~(uint32_t)nir_scalar_as_uint(s);
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return 0;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_iand:
+      return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) |
+             known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
+   case nir_op_ior:
+      return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) &
+             known_zero_bits_u32(nir_scalar_chase_alu_src(s, 1), depth - 1);
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      uint32_t k = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+      if (k == 0)
+         return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t low = (1u << k) - 1u;
+      return (known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) << k) |
+             low;
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      uint32_t k = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+      if (k == 0)
+         return known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t high = ~((1u << (32u - k)) - 1u);
+      return (known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) >> k) |
+             high;
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(bits))
+         return 0;
+      uint32_t n = (uint32_t)nir_scalar_as_uint(bits);
+      return n < 32u ? ~((1u << n) - 1u) : 0;
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
+      uint32_t tz = 0;
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar op = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(op)) {
+            uint32_t c = (uint32_t)nir_scalar_as_uint(op);
+            if (c == 0)
+               return ~0u;
+            tz += __builtin_ctz(c);
+         } else {
+            uint32_t kz = known_zero_bits_u32(op, depth - 1);
+            if (~kz == 0)
+               return ~0u;
+            tz += __builtin_ctz(~kz);
+         }
+      }
+      return tz >= 32u ? ~0u : (tz ? ((1u << tz) - 1u) : 0);
+   }
+   case nir_op_u2u32: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return src.def->bit_size < 32u ? ~((1u << src.def->bit_size) - 1u) : 0;
+   }
+   case nir_op_imadshl_agx: {
+      /* imadshl_agx(a, b, c, k) = (a * b) + (c << k). */
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      uint32_t k = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+      bool zero_prod =
+         (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0) ||
+         (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0);
+      if (zero_prod) {
+         if (k == 0)
+            return known_zero_bits_u32(c, depth - 1);
+         uint32_t low = (1u << k) - 1u;
+         return (known_zero_bits_u32(c, depth - 1) << k) | low;
+      }
+      uint32_t tz_prod =
+         trailing_zeros_u32(a, depth - 1) + trailing_zeros_u32(b, depth - 1);
+      uint32_t tz_c = trailing_zeros_u32(c, depth - 1);
+      if (tz_c < 32u)
+         tz_c = MIN2(32u, tz_c + k);
+      uint32_t tz = MIN2(tz_prod, tz_c);
+      return tz >= 32u ? ~0u : (tz ? ((1u << tz) - 1u) : 0);
+   }
+   default:
+      return 0;
+   }
+}
+
+/* Split an affine constant out of (x + c) or disjoint (x | c) mod 2^32. */
+static bool
+peel_const_add_u32(nir_scalar s, nir_scalar *base_out, uint32_t *const_out)
+{
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_iadd && op != nir_op_ior)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(s, i);
+      nir_scalar v = nir_scalar_chase_alu_src(s, 1 - i);
+      if (!nir_scalar_is_const(c) || nir_scalar_is_const(v))
+         continue;
+      uint32_t cv = (uint32_t)nir_scalar_as_uint(c);
+      if (cv == 0)
+         continue;
+      if (op == nir_op_ior && (known_zero_bits_u32(v, 5) & cv) != cv)
+         continue;
+      *base_out = v;
+      *const_out = cv;
+      return true;
+   }
+   return false;
+}
+
+struct sum_term {
+   nir_scalar s;
+   nir_scalar addend; /* valid when is_imadshl */
+   uint32_t mul;      /* 1 = plain scalar, >1 = distribute s * mul */
+   uint8_t sh;        /* valid when is_imadshl */
+   bool is_amul;
+   bool is_imadshl;
+};
+
+static bool
+gather_sum_mod32(nir_scalar s, unsigned depth, struct sum_term *terms,
+                 unsigned *count, uint32_t *constant, bool *distributed)
+{
+   if (nir_scalar_is_const(s)) {
+      *constant += (uint32_t)nir_scalar_as_uint(s);
+      return true;
+   }
+   if (depth && nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         return gather_sum_mod32(nir_scalar_chase_alu_src(s, 0), depth - 1,
+                                 terms, count, constant, distributed) &&
+                gather_sum_mod32(nir_scalar_chase_alu_src(s, 1), depth - 1,
+                                 terms, count, constant, distributed);
+      }
+      if (op == nir_op_ior) {
+         nir_scalar base;
+         uint32_t cv = 0;
+         if (peel_const_add_u32(s, &base, &cv)) {
+            *constant += cv;
+            *distributed = true;
+            return gather_sum_mod32(base, depth - 1, terms, count, constant,
+                                    distributed);
+         }
+      }
+      if (op == nir_op_imul || op == nir_op_amul) {
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar k = nir_scalar_chase_alu_src(s, i);
+            nir_scalar v = nir_scalar_chase_alu_src(s, 1 - i);
+            if (!nir_scalar_is_const(k))
+               continue;
+            uint32_t kv = (uint32_t)nir_scalar_as_uint(k);
+            nir_scalar inner;
+            uint32_t cv = 0;
+            if (kv > 1 && peel_const_add_u32(v, &inner, &cv)) {
+               if (*count == 4)
+                  return false;
+               *constant += cv * kv;
+               *distributed = true;
+               terms[(*count)++] = (struct sum_term){
+                  .s = inner,
+                  .mul = kv,
+                  .is_amul = op == nir_op_amul,
+               };
+               return true;
+            }
+         }
+      }
+      if (op == nir_op_imadshl_agx) {
+         nir_scalar sh_s = nir_scalar_chase_alu_src(s, 3);
+         if (nir_scalar_is_const(sh_s)) {
+            uint32_t sh = (uint32_t)nir_scalar_as_uint(sh_s) & 31u;
+            nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+            nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+            nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+            /* imadshl_agx(a, b, c, sh) = (a * b) + (c << sh): peel const from
+             * a (if b const) or b (if a const). The peeled product cv * kv is
+             * NOT shifted by sh. */
+            if (sh <= 4) {
+               for (unsigned i = 0; i < 2; i++) {
+                  nir_scalar k = i == 0 ? b : a;
+                  nir_scalar v = i == 0 ? a : b;
+                  if (!nir_scalar_is_const(k))
+                     continue;
+                  uint32_t kv = (uint32_t)nir_scalar_as_uint(k);
+                  nir_scalar inner;
+                  uint32_t cv = 0;
+                  if (kv > 0 && peel_const_add_u32(v, &inner, &cv)) {
+                     if (*count == 4)
+                        return false;
+                     *constant += cv * kv;
+                     *distributed = true;
+                     terms[(*count)++] = (struct sum_term){
+                        .s = inner,
+                        .addend = c,
+                        .mul = kv,
+                        .sh = (uint8_t)sh,
+                        .is_imadshl = true,
+                     };
+                     return true;
+                  }
+               }
+            }
+            /* Pure shift-left encoded as imadshl_agx(0, _, c, sh) = c << sh:
+             * peel affine constants out of c (including nested imadshl_agx). */
+            bool zero_prod =
+               (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0) ||
+               (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0);
+            if (zero_prod && sh > 0 && sh < 31) {
+               nir_scalar inner;
+               uint32_t cv = 0;
+               if (peel_const_add_u32(c, &inner, &cv)) {
+                  if (*count == 4)
+                     return false;
+                  *constant += cv << sh;
+                  *distributed = true;
+                  terms[(*count)++] = (struct sum_term){
+                     .s = inner,
+                     .mul = 1u << sh,
+                  };
+                  return true;
+               }
+               if (nir_scalar_is_alu(c) &&
+                   nir_scalar_alu_op(c) == nir_op_imadshl_agx) {
+                  nir_scalar sh2_s = nir_scalar_chase_alu_src(c, 3);
+                  if (nir_scalar_is_const(sh2_s)) {
+                     uint32_t sh2 = (uint32_t)nir_scalar_as_uint(sh2_s) & 31u;
+                     uint32_t tot_sh = sh + sh2;
+                     /* (((inner + cv) * kv) + (c2 << sh2)) << sh
+                      *   = (inner * (kv << sh) + (c2 << (sh + sh2))) +
+                      *     ((cv * kv) << sh) */
+                     if (tot_sh <= 4) {
+                        nir_scalar a2 = nir_scalar_chase_alu_src(c, 0);
+                        nir_scalar b2 = nir_scalar_chase_alu_src(c, 1);
+                        nir_scalar c2 = nir_scalar_chase_alu_src(c, 2);
+                        for (unsigned i = 0; i < 2; i++) {
+                           nir_scalar k = i == 0 ? b2 : a2;
+                           nir_scalar v = i == 0 ? a2 : b2;
+                           if (!nir_scalar_is_const(k))
+                              continue;
+                           uint32_t kv = (uint32_t)nir_scalar_as_uint(k);
+                           uint32_t scaled_mul = kv << sh;
+                           if (scaled_mul > 0 &&
+                               peel_const_add_u32(v, &inner, &cv)) {
+                              if (*count == 4)
+                                 return false;
+                              *constant += (cv * kv) << sh;
+                              *distributed = true;
+                              terms[(*count)++] = (struct sum_term){
+                                 .s = inner,
+                                 .addend = c2,
+                                 .mul = scaled_mul,
+                                 .sh = (uint8_t)tot_sh,
+                                 .is_imadshl = true,
+                              };
+                              return true;
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+      if (op == nir_op_ishl) {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(sh)) {
+            uint32_t k = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+            nir_scalar base_c = nir_scalar_chase_alu_src(s, 0);
+            nir_scalar inner;
+            uint32_t cv = 0;
+            if (k > 0 && k < 31 && peel_const_add_u32(base_c, &inner, &cv)) {
+               if (*count == 4)
+                  return false;
+               *constant += cv << k;
+               *distributed = true;
+               terms[(*count)++] = (struct sum_term){.s = inner, .mul = 1u << k};
+               return true;
+            }
+            if (k > 0 && k <= 4 && nir_scalar_is_alu(base_c) &&
+                nir_scalar_alu_op(base_c) == nir_op_imadshl_agx) {
+               nir_scalar sh2_s = nir_scalar_chase_alu_src(base_c, 3);
+               if (nir_scalar_is_const(sh2_s)) {
+                  uint32_t sh2 = (uint32_t)nir_scalar_as_uint(sh2_s) & 31u;
+                  uint32_t tot_sh = k + sh2;
+                  if (tot_sh <= 4) {
+                     nir_scalar a2 = nir_scalar_chase_alu_src(base_c, 0);
+                     nir_scalar b2 = nir_scalar_chase_alu_src(base_c, 1);
+                     nir_scalar c2 = nir_scalar_chase_alu_src(base_c, 2);
+                     for (unsigned i = 0; i < 2; i++) {
+                        nir_scalar kk = i == 0 ? b2 : a2;
+                        nir_scalar vv = i == 0 ? a2 : b2;
+                        if (!nir_scalar_is_const(kk))
+                           continue;
+                        uint32_t kv = (uint32_t)nir_scalar_as_uint(kk);
+                        uint32_t scaled_mul = kv << k;
+                        if (scaled_mul > 0 &&
+                            peel_const_add_u32(vv, &inner, &cv)) {
+                           if (*count == 4)
+                              return false;
+                           *constant += (cv * kv) << k;
+                           *distributed = true;
+                           terms[(*count)++] = (struct sum_term){
+                              .s = inner,
+                              .addend = c2,
+                              .mul = scaled_mul,
+                              .sh = (uint8_t)tot_sh,
+                              .is_imadshl = true,
+                           };
+                           return true;
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   if (*count == 4)
+      return false;
+   terms[(*count)++] = (struct sum_term){.s = s, .mul = 1};
+   return true;
+}
+
+static int
+compare_sum_terms(const void *a, const void *b)
+{
+   const struct sum_term *x = a, *y = b;
+   if (x->is_imadshl != y->is_imadshl)
+      return x->is_imadshl < y->is_imadshl ? -1 : 1;
+   if (x->mul != y->mul)
+      return x->mul < y->mul ? -1 : 1;
+   if (x->sh != y->sh)
+      return x->sh < y->sh ? -1 : 1;
+   int r = compare_scalars(&x->s, &y->s);
+   if (r != 0 || !x->is_imadshl)
+      return r;
+   return compare_scalars(&x->addend, &y->addend);
+}
+
+static bool
+is_canonical_var_sum(nir_scalar s, const struct sum_term *terms, unsigned count)
+{
+   if (count == 1)
+      return terms[0].mul == 1 && s.def == terms[0].s.def &&
+             s.comp == terms[0].s.comp;
+
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+      return false;
+
+   nir_scalar lhs = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar rhs = nir_scalar_chase_alu_src(s, 1);
+   return terms[count - 1].mul == 1 &&
+          rhs.def == terms[count - 1].s.def &&
+          rhs.comp == terms[count - 1].s.comp &&
+          is_canonical_var_sum(lhs, terms, count - 1);
+}
+
+/* Reassociate u2u16(iadd-tree) shared offsets into canonical
+ * u2u16((sorted variable terms) + constant) form even when the constant
+ * exceeds LDTG/STTG's 8-bit byte offset. Modular 32-bit addition truncated
+ * to 16 bits is unconditionally associative and commutative, so this lets
+ * nir_opt_cse share the variable base sum across accesses with different
+ * constant offsets. Also peels affine constants out of disjoint ior(x, c)
+ * and imul/ishl(x + c, k) terms so sibling row/col bases share one window. */
+static bool
+reassoc_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shared &&
+       intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   nir_scalar s = nir_scalar_resolved(offset->ssa, 0);
+   if (s.def->bit_size != 16 || !nir_scalar_is_alu(s) ||
+       nir_scalar_alu_op(s) != nir_op_u2u16)
+      return false;
+   s = nir_scalar_chase_alu_src(s, 0);
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return false;
+   nir_op root_op = nir_scalar_alu_op(s);
+   if (root_op != nir_op_iadd && root_op != nir_op_ior &&
+       root_op != nir_op_imul && root_op != nir_op_amul &&
+       root_op != nir_op_ishl && root_op != nir_op_imadshl_agx)
+      return false;
+
+   struct sum_term terms[4];
+   unsigned count = 0;
+   uint32_t constant = 0;
+   bool distributed = false;
+   if (!gather_sum_mod32(s, 4, terms, &count, &constant, &distributed) ||
+       count == 0)
+      return false;
+   if (!distributed && count < 2)
+      return false;
+
+   qsort(terms, count, sizeof(terms[0]), compare_sum_terms);
+
+   if (!distributed) {
+      if (constant == 0) {
+         if (is_canonical_var_sum(s, terms, count))
+            return false;
+      } else {
+         nir_scalar lhs = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar rhs = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(rhs) &&
+             (uint32_t)nir_scalar_as_uint(rhs) == constant &&
+             is_canonical_var_sum(lhs, terms, count))
+            return false;
+      }
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *variable = NULL;
+   for (unsigned t = 0; t < count; ++t) {
+      nir_def *term = nir_mov_scalar(b, terms[t].s);
+      if (terms[t].is_imadshl) {
+         term = nir_imadshl_agx(b, term, nir_imm_int(b, terms[t].mul),
+                                nir_mov_scalar(b, terms[t].addend),
+                                nir_imm_int(b, terms[t].sh));
+      } else if (terms[t].mul > 1) {
+         if (util_is_power_of_two_nonzero(terms[t].mul))
+            term = nir_ishl_imm(b, term, util_logbase2(terms[t].mul));
+         else if (terms[t].is_amul)
+            term = nir_amul(b, term, nir_imm_int(b, terms[t].mul));
+         else
+            term = nir_imul_imm(b, term, terms[t].mul);
+      }
+      variable = variable ? nir_iadd(b, variable, term) : term;
+   }
+   if (constant != 0)
+      variable = nir_iadd_imm(b, variable, constant);
+   nir_src_rewrite(offset, nir_u2u16(b, variable));
+   return true;
+}
+
+bool
+agx_nir_opt_shared_index_reassoc(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader, reassoc_shared_offset,
+                                     nir_metadata_control_flow, NULL);
+}
