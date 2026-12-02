@@ -71,6 +71,29 @@ TEST(G18GIcmpsel, SignedHalfUniformComparandSignExtends)
    }
 }
 
+TEST(G18GIcmpsel, WordUniformFirstPreservesImmediateSelect)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+
+   agx_index uniform = agx_uniform(90, AGX_SIZE_32);
+   agx_instr *sel = agx_icmpsel_to(b, agx_register(42, AGX_SIZE_32),
+                                  uniform, agx_register(60, AGX_SIZE_32),
+                                  agx_immediate(7),
+                                  agx_register(64, AGX_SIZE_32), AGX_ICOND_ULT);
+   agx_stop(b);
+
+   EXPECT_FALSE(agx_lower_agx3_g18g_half_icmpsel(b->shader));
+   EXPECT_TRUE(agx_is_equiv(sel->src[0], uniform));
+   EXPECT_TRUE(agx_is_equiv(sel->src[2], agx_immediate(7)));
+
+   ralloc_free(mem);
+}
+
 TEST(G18GFtz, LoadsKeepBitsAndFloatOperationsFlush)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,

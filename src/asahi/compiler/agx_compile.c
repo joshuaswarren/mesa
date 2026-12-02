@@ -5895,6 +5895,14 @@ g18g_icmpsel_encodes(const agx_instr *I)
    agx_index a = I->src[0], b = I->src[1];
    const agx_index dest = I->dest[0];
 
+   /* Uniform source lowering copies a first uniform comparand to a GPR.
+    * Probe the eventual 32-bit register before deciding to widen the
+    * select, preserving any already encodable immediate arm.
+    */
+   if (a.type == AGX_INDEX_UNIFORM && a.size == AGX_SIZE_32 &&
+       agx_channels(a) == 1 && !a.memory && !a.abs && !a.neg)
+      a = agx_register(0, AGX_SIZE_32);
+
    const bool narrow_first =
       G18G_IS_REG(a) && G18G_IS_REG(b) &&
       a.size == AGX_SIZE_16 && b.size == AGX_SIZE_32;
