@@ -942,9 +942,17 @@ TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
    ralloc_free(b.shader);
 }
 
-TEST_F(FlattenLoadsKeeps, StoreSharedMismatchedOrVolatileNotSunk)
+TEST_F(FlattenLoadsKeeps, RefusesToSinkMismatchedSharedStores)
 {
-   for (unsigned mode = 0; mode < 2; ++mode) {
+   const struct {
+      unsigned offset;
+      gl_access_qualifier then_access, else_access;
+   } cases[] = {
+      {1, (gl_access_qualifier)0, (gl_access_qualifier)0},
+      {0, ACCESS_VOLATILE, ACCESS_VOLATILE},
+      {0, ACCESS_COHERENT, (gl_access_qualifier)0},
+   };
+   for (const auto &test : cases) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "no_sink_shared");
       b.shader->info.shared_size = 256;
@@ -956,15 +964,12 @@ TEST_F(FlattenLoadsKeeps, StoreSharedMismatchedOrVolatileNotSunk)
 
       nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16));
       nir_def *v = nir_load_global(&b, 1, 32, base, .align_mul = 4);
-      const gl_access_qualifier access = mode == 1 ? ACCESS_VOLATILE :
-         (gl_access_qualifier)0;
-      nir_store_shared(&b, v, nir_u2u16(&b, lid), .base = 0, .access = access,
-                       .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&b, v, nir_u2u16(&b, lid), .base = 0,
+                       .access = test.then_access, .write_mask = 1, .align_mul = 4);
       nir_push_else(&b, nif);
-      nir_def *e_addr =
-         mode == 0 ? nir_u2u16(&b, nir_iadd_imm(&b, lid, 1)) : nir_u2u16(&b, lid);
-      nir_store_shared(&b, nir_imm_int(&b, 0), e_addr, .base = 0,
-                       .access = access, .write_mask = 1, .align_mul = 4);
+      nir_def *else_index = test.offset ? nir_iadd_imm(&b, lid, test.offset) : lid;
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_u2u16(&b, else_index), .base = 0,
+                       .access = test.else_access, .write_mask = 1, .align_mul = 4);
       nir_pop_if(&b, nif);
 
       EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));

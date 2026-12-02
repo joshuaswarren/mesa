@@ -577,8 +577,9 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
        es->intrinsic != nir_intrinsic_store_shared)
       return false;
 
-   if ((nir_intrinsic_access(ts) | nir_intrinsic_access(es)) &
-       (ACCESS_VOLATILE | ACCESS_ATOMIC))
+   const enum gl_access_qualifier access = nir_intrinsic_access(ts);
+   if (access != nir_intrinsic_access(es) ||
+       (access & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
       return false;
 
    if (nir_intrinsic_base(ts) != nir_intrinsic_base(es) ||
@@ -616,8 +617,7 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
                     .write_mask = nir_intrinsic_write_mask(ts),
                     .align_mul = nir_intrinsic_align_mul(ts),
                     .align_offset = nir_intrinsic_align_offset(ts),
-                    .access = nir_intrinsic_access(ts) &
-                              nir_intrinsic_access(es));
+                    .access = access);
 
    nir_instr_remove(&ts->instr);
    nir_instr_remove(&es->instr);
