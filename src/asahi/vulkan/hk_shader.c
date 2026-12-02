@@ -1922,14 +1922,34 @@ hk_nir_merge_buffer_words(nir_shader *nir)
    return any;
 }
 
+static bool
+is_shiftable_amul(nir_scalar s)
+{
+   if (!is_op(s, nir_op_amul))
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(s, i);
+      if (nir_scalar_is_const(c)) {
+         uint64_t val = nir_scalar_as_uint(c);
+         if (util_is_power_of_two_nonzero(val) && val <= 16)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static nir_def *
 bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
              unsigned load_size)
 {
-   /* If we can, clamp the source of an amul instead of the result, to remain
-    * compatible with the hardware address mode.
+   /* If we can, clamp the source of a power-of-two amul instead of the result,
+    * to remain compatible with the hardware address-mode shift. Non-power-of-two
+    * struct strides (e.g. 144, 210) cannot fold into device_load's shift and
+    * would otherwise duplicate imad and split one bounds select into two.
     */
-   if (is_op(offset, nir_op_amul)) {
+   if (is_shiftable_amul(offset)) {
       nir_scalar srcs[] = {
          nir_scalar_chase_alu_src(offset, 0),
          nir_scalar_chase_alu_src(offset, 1),
@@ -1941,12 +1961,20 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
       return nir_amul(b, nir_bcsel(b, valid, x, nir_imm_int(b, 0)), y);
    }
 
-   /* Similar case for when there's an addition (chain) in the way */
+   /* Similar case for when there's a zero-page constant offset in the way */
    if (is_op(offset, nir_op_iadd)) {
       nir_scalar x = nir_scalar_chase_alu_src(offset, 0);
       nir_scalar y = nir_scalar_chase_alu_src(offset, 1);
 
-      if (is_op(x, nir_op_amul) || is_op(y, nir_op_amul)) {
+      bool x_zero = nir_scalar_is_const(x) &&
+                    (uint64_t)nir_scalar_as_uint(x) + load_size <=
+                       AGX_ZERO_PAGE_SIZE;
+      bool y_zero = nir_scalar_is_const(y) &&
+                    (uint64_t)nir_scalar_as_uint(y) + load_size <=
+                       AGX_ZERO_PAGE_SIZE;
+
+      if ((is_shiftable_amul(x) && y_zero) ||
+          (is_shiftable_amul(y) && x_zero)) {
          return nir_iadd(b, bound_offset(b, valid, x, load_size),
                          bound_offset(b, valid, y, load_size));
       }

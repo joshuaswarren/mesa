@@ -5,8 +5,10 @@ hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_includes = files(
   'agx3_node.h',
+  'agx3_m5_legacy_scale.h',
   'hk_build_interface.h',
   '../hk_bvh.h',
+  '../../libagx/m5_as_metadata.h',
 )
 
 # Reassigning bvh_spv follows the same pattern turnip uses: src/vulkan is
@@ -35,9 +37,11 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
              ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf'],
              ['agx3_m5_legacy_envelope.comp', 'hk_agx3_m5_legacy_envelope'],
              ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan'],
+             ['agx3_m5_legacy_plan.comp', 'hk_agx3_m5_legacy_plan_fused', '-DHK_M5_PLAN_FUSED=1'],
              ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit'],
              ['agx3_m5_legacy_refit.comp', 'hk_agx3_m5_legacy_refit_batched', '-DHK_M5_REFIT_BATCHED=1'],
              ['agx3_m5_legacy_leaf.comp', 'hk_agx3_m5_legacy_leaf_batched', '-DHK_M5_LEAF_BATCHED=1'],
+             ['agx3_m5_legacy_direct_refit.comp', 'hk_agx3_m5_legacy_direct_refit'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_pairs', '-DHK_AGX3_LEAF_PAIRS=1'],
              ['agx3_leaf.comp', 'hk_agx3_gen1_leaf_instances', '-DHK_AGX3_LEAF_ONLY=2'],

@@ -7,109 +7,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      build_runner:
-        description: 'Use GCP for this CI run from an approved ref'
-        type: choice
-        options: [auto, gcp]
-        default: auto
-      pr_number:
-        description: 'Internal PR number for GCP CI'
-        type: string
-      pr_head:
-        description: 'Exact internal PR head SHA'
-        type: string
-      pr_checkout:
-        description: 'Exact PR merge SHA selected by GitHub'
-        type: string
-
-      pr_source_run:
-        description: 'GitHub workflow run for the originating PR check'
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: asahi-${{ inputs.pr_number && format('gcp-pr-{0}', inputs.pr_number) || github.ref }}
+  group: asahi-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  request-pr-gcp:
-    if: >-
-      github.event_name == 'pull_request' && vars.AURORA_GCP_ARM64 == 'on' &&
-      vars.AURORA_GCP_ARM64_PRS == 'on' && github.base_ref == 'aurora-wip' &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    permissions:
-      actions: write
-      contents: read
-      pull-requests: read
-    outputs:
-      dispatched: ${{ steps.dispatch.outputs.dispatched }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-          sparse-checkout: .github/ci/gcp-pr.sh
-          sparse-checkout-cone-mode: false
-      - name: Run the Mesa check on GCP
-        id: dispatch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_CHECKOUT: ${{ github.sha }}
-        run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$GITHUB_RUN_ID"
-
-  resolve-pr-gcp:
-    if: github.event_name == 'workflow_dispatch' && (inputs.pr_number || inputs.pr_head || inputs.pr_checkout || inputs.pr_source_run)
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    outputs:
-      sha: ${{ steps.resolve.outputs.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.ref == 'refs/heads/aurora-wip'
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/ci/gcp-pr.sh
-          sparse-checkout-cone-mode: false
-      - id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_RUNNER: ${{ inputs.build_runner }}
-          GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
-          GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-          PR_HEAD: ${{ inputs.pr_head }}
-          PR_CHECKOUT: ${{ inputs.pr_checkout }}
-          PR_SOURCE_RUN: ${{ inputs.pr_source_run }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF" != refs/heads/aurora-wip || "$BUILD_RUNNER" != gcp ||
-                "$GCP_ENABLED" != on || "$GCP_PRS_ENABLED" != on ]]; then
-            echo '::error::Internal GCP PR builds require a GCP dispatch on aurora-wip'
-            exit 1
-          fi
-          sha=$(bash .github/ci/gcp-pr.sh resolve "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$PR_SOURCE_RUN")
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-
   build-test:
-    needs: [request-pr-gcp, resolve-pr-gcp]
-    if: >-
-      ${{ !cancelled() && (needs.request-pr-gcp.result == 'skipped' ||
-        (needs.request-pr-gcp.result == 'success' && needs.request-pr-gcp.outputs.dispatched != 'true')) &&
-      needs.resolve-pr-gcp.result == 'skipped' &&
-      !((vars.AURORA_GCP_ARM64 == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-         (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-        (github.event_name == 'workflow_dispatch' && inputs.build_runner == 'gcp')) }}
     runs-on: ubuntu-24.04-arm
     container: fedora:44
     timeout-minutes: 120
@@ -136,50 +43,6 @@ jobs:
 
       - name: Build and test
         run: bash .github/ci/mesa-arm64.sh
-
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: asahi-meson-logs
-          path: build/meson-logs/
-          retention-days: 5
-
-
-  build-test-gcp:
-    needs: [request-pr-gcp, resolve-pr-gcp]
-    if: >-
-      ${{ !cancelled() && needs.request-pr-gcp.result == 'skipped' &&
-      (needs.resolve-pr-gcp.result == 'success' ||
-       (needs.resolve-pr-gcp.result == 'skipped' &&
-        ((vars.AURORA_GCP_ARM64 == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-         (github.event_name == 'workflow_dispatch' && inputs.build_runner == 'gcp')))) }}
-    runs-on: ${{ vars.AURORA_GCP_MESA_POOL == 'on' && 'aurora-gcp-arm64-ci' || 'aurora-gcp-arm64' }}
-    timeout-minutes: 120
-    steps:
-      - name: Check out
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve-pr-gcp.outputs.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Build and test in Fedora
-        shell: bash
-        run: |
-          set -euo pipefail
-          mountpoint -q /var/lib/aurora-ci
-          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
-          image="localhost/aurora-mesa-ci:$(sha256sum .github/ci/Containerfile.mesa | cut -c 1-16)"
-          if ! podman image exists "$image"; then
-            podman build --file .github/ci/Containerfile.mesa --tag "$image" .github/ci
-          fi
-          podman run --rm --network=none --userns=keep-id \
-            --security-opt=no-new-privileges \
-            --volume "$GITHUB_WORKSPACE:/src:rw" \
-            --volume /var/lib/aurora-ci/ccache:/ccache:rw \
-            --env CCACHE_DIR=/ccache --env CCACHE_BASEDIR=/src \
-            --workdir /src "$image" bash .github/ci/mesa-arm64.sh
 
       - name: Upload test logs
         if: failure()
