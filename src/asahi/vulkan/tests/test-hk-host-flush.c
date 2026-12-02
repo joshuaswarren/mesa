@@ -426,8 +426,8 @@ test_render_barrier_render(bool exact)
    T("barrier-only command buffer sends no command",
      list_is_empty(&c1->control_streams));
    T("second render waits on the first render",
-     r1->sync.barrier[HK_SYNC_VDM] == 1 &&
-        r1->sync.barrier[HK_SYNC_CDM] == NONE && r1->sync.prior[1] == 0);
+     r1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == NONE && r1->sync.resolved.prior[1] == 0);
    T("flush follows both renders",
      f.barrier[HK_SYNC_VDM] == 2 && f.prior[HK_SYNC_VDM] == 0);
    T("flush waits on no compute",
@@ -444,11 +444,11 @@ test_render_barrier_render(bool exact)
    const struct flush g = submit(q, later, 1, false);
    T("next submission resolves", g.ok && g.kinds == 0);
    T("later compute does not wait on the flush",
-     next->sync.barrier[HK_SYNC_CDM] == NONE &&
-        next->sync.prior[HK_SYNC_CDM] == 0);
+     next->sync.resolved.barrier[HK_SYNC_CDM] == NONE &&
+        next->sync.resolved.prior[HK_SYNC_CDM] == 0);
    T("later compute waits on the renders",
-     exact ? next->sync.prior[HK_SYNC_VDM] == 2
-           : next->sync.barrier[HK_SYNC_VDM] == 0);
+     exact ? next->sync.resolved.prior[HK_SYNC_VDM] == 2
+           : next->sync.resolved.barrier[HK_SYNC_VDM] == 0);
 }
 
 /* A render, then a copy in the open compute stream and TRANSFER_WRITE ->
@@ -472,8 +472,8 @@ test_copy_host_read_in_stream(void)
    T("submission sends no flush command of its own",
      f.ok && f.kinds == 0 && f.cdm_after == 1);
    T("the copy keeps its waits",
-     copy->sync.barrier[HK_SYNC_VDM] == NONE &&
-        copy->sync.prior[HK_SYNC_VDM] == 0);
+     copy->sync.resolved.barrier[HK_SYNC_VDM] == NONE &&
+        copy->sync.resolved.prior[HK_SYNC_VDM] == 0);
 
    /* SHADER_WRITE -> HOST_READ after a dispatch in the same stream. */
    q = new_queue(true);
@@ -564,8 +564,8 @@ test_deferred_behind_render(void)
 
 /* A render before the open compute stream, then COLOR_WRITE -> HOST_READ: the
  * stream takes the flush and waits for the render on chips without CDM overlap
- * splitting (G15S, G15C), while on chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G,
- * G16G, G17P and M5) it defers instead of delaying the work the open stream
+ * splitting (G17D), while on single-die AGX3 chips (native AGX3B and
+ * single-die M5) it defers instead of delaying the work the open stream
  * already holds behind an unrelated render. */
 static void
 test_render_scope_in_stream(void)
@@ -575,25 +575,26 @@ test_render_scope_in_stream(void)
 
    struct hk_queue *q = new_queue(true);
    struct hk_cmd_buffer *c = new_cmd();
-   set_chip(c, AGX_CHIP_G15S);
+   set_chip(c, AGX_CHIP_G17D);
    struct hk_cs *r = add(c, false);
    struct hk_cs *s = open_compute(c);
-   T("G15S: the open stream takes the flush", pipeline_barrier(c, &d) == s);
+   T("G17D: the open stream takes the flush", pipeline_barrier(c, &d) == s);
    T("and waits for the render", s->sync.dep[HK_SYNC_VDM].cut == r);
    struct hk_cmd_buffer *cmds[] = {c};
    const struct flush f = submit(q, cmds, 1, false);
-   T("G15S: no flush command",
-     f.ok && f.kinds == 0 && s->sync.barrier[HK_SYNC_VDM] == 1);
+   T("G17D: no flush command",
+     f.ok && f.kinds == 0 && s->sync.resolved.barrier[HK_SYNC_VDM] == 1);
 
    const enum agx_chip split_chips[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17C,
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(split_chips); ++i) {
       c = new_cmd();
       set_chip(c, split_chips[i]);
       add(c, false);
       open_compute(c);
-      T("G15G/G16G/G17P/M5: deferred instead of delaying the stream's work",
+      T("single-die AGX3: deferred instead of delaying the stream's work",
         !pipeline_barrier(c, &d) && c->sync.host_flush_kinds == HK_SYNC_GFX);
    }
 }

@@ -541,10 +541,19 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return;
 
    const uint32_t mode = I->src[0].value;
+   /* Only the native AGX3C byte conversion forms can elide wider masks. */
+   const bool agx3c_byte =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !I->saturate && I->round == AGX_ROUND_RTE &&
+      agx_channels(I->src[1]) == 1 &&
+      ((mode == AGX_CONVERT_U8_TO_F && I->dest[0].size == AGX_SIZE_32) ||
+       (mode == AGX_CONVERT_S8_TO_F &&
+        (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32)));
+
    if (is_agx2) {
       if (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_S8_TO_F)
          return;
-   } else {
+   } else if (!agx3c_byte) {
       if (I->dest[0].size != AGX_SIZE_32 ||
           (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_U16_TO_F))
          return;
@@ -559,12 +568,17 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
    for (unsigned s = 0; s < 2; ++s) {
       agx_index mask = def->src[s];
       agx_index val = def->src[1 - s];
-      const bool mask_ok =
-         is_agx2 ? ((mask.value & 0xff) == 0xff) : (mask.value == 0xff);
-      if (mask.type == AGX_INDEX_IMMEDIATE && mask_ok &&
+      const bool covers_low_byte = (mask.value & 0xff) == 0xff;
+      const bool existing_mask = is_agx2 ? covers_low_byte :
+         (mode != AGX_CONVERT_S8_TO_F && mask.value == 0xff);
+      const bool extended_mask =
+         agx3c_byte && covers_low_byte && agx_channels(val) == 1 &&
+         !mask.abs && !mask.neg;
+      if (mask.type == AGX_INDEX_IMMEDIATE &&
+          (existing_mask || extended_mask) &&
           val.type == AGX_INDEX_NORMAL && val.size == AGX_SIZE_16 &&
           !val.abs && !val.neg && !val.memory) {
-         if (!is_agx2)
+         if (mode == AGX_CONVERT_U16_TO_F)
             I->src[0] = agx_immediate(AGX_CONVERT_U8_TO_F);
          agx_replace_src(I, 1, val);
          return;

@@ -980,7 +980,7 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    const bool defer =
       allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_DEFER_FLUSH);
+      agx_chip_is_agx2(dev->dev.chip);
    assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
 
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -5260,8 +5260,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_has_cap(hk_cmd_buffer_device(cmd)->dev.chip,
-                               AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+              agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -5350,6 +5349,20 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
+
+      if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
+          selected->pack_loop_bound.valid &&
+          desc->root.cs.base_group[0] == 0 &&
+          desc->root.cs.base_group[1] == 0 &&
+          desc->root.cs.base_group[2] == 0 &&
+          grid.count[0] <= (uint32_t)INT32_MAX &&
+          grid.count[1] <= (uint32_t)INT32_MAX &&
+          grid.count[2] <= (uint32_t)INT32_MAX) {
+         hk_pack_eval_effective_instrs_dispatch(
+            &selected->pack_loop_bound, selected->b.info.stats.instrs,
+            pack_loop_params, desc->root.push, sizeof(desc->root.push),
+            orig_groups, &loop_bound);
+      }
 
       uint64_t work = 0;
       cs->pack_loops |= hk_pack_account_dispatch_work_eff_limit(

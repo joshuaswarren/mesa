@@ -10,6 +10,13 @@
  * from wrapping the 32-bit size), and the fence wait must then report
  * VK_ERROR_DEVICE_LOST. The overflowing draw writes nothing, so the
  * GPU never runs on unallocated memory. Needs the GPU.
+ *
+ * --tess runs the same check through the tessellator's per-patch reservations
+ * (poly_heap_alloc_points(), the single-add path of poly_heap_try_alloc_offs()):
+ * triangle patches at level 20 in point mode each reserve 331 domain points
+ * (2648 bytes) but only 331 indices (1324 bytes). 341 patches fit; 65536
+ * patches keep their indices and setup within a 128 MiB slot (about 95 MB)
+ * while their points (about 174 MB) do not, so the points overflow it.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -70,7 +77,8 @@ int
 main(int argc, char **argv)
 {
    bool fit_only = argc == 2 && !strcmp(argv[1], "--fit-only");
-   if (argc != 1 && !fit_only)
+   bool tess = argc == 2 && !strcmp(argv[1], "--tess");
+   if (argc != 1 && !fit_only && !tess)
       return 2;
    VkInstance inst;
    CK(vkCreateInstance(&(VkInstanceCreateInfo){
@@ -93,7 +101,8 @@ main(int argc, char **argv)
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueCount = 1, .pQueuePriorities = &prio},
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
-         .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE}},
+         .geometryShader = VK_TRUE, .tessellationShader = VK_TRUE,
+         .shaderTessellationAndGeometryPointSize = VK_TRUE}},
       NULL, &dev));
    VkQueue q;
    vkGetDeviceQueue(dev, 0, 0, &q);
@@ -115,7 +124,8 @@ main(int argc, char **argv)
       .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view));
 
-   /* Indirect commands: [0] 1024 points, [1] 32M points. */
+   /* Indirect commands: [0] 1024 points or 341 patches, [1] 32M points or
+    * 65536 patches. */
    VkBuffer ind;
    CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -127,8 +137,10 @@ main(int argc, char **argv)
    CK(vkBindBufferMemory(dev, ind, ind_mem, 0));
    VkDrawIndirectCommand *cmds;
    CK(vkMapMemory(dev, ind_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cmds));
-   cmds[0] = (VkDrawIndirectCommand){.vertexCount = 1024, .instanceCount = 1, .firstVertex = 1};
-   cmds[1] = (VkDrawIndirectCommand){.vertexCount = 32u << 20, .instanceCount = 1};
+   cmds[0] = (VkDrawIndirectCommand){.vertexCount = tess ? 341 * 3 : 1024,
+                                     .instanceCount = 1, .firstVertex = 1};
+   cmds[1] = (VkDrawIndirectCommand){.vertexCount = tess ? 65536 * 3 : 32u << 20,
+                                     .instanceCount = 1};
 
    uint32_t *pixel = (uint32_t *)&cmds[2];
    *pixel = 0;
@@ -137,7 +149,7 @@ main(int argc, char **argv)
    CK(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &layout));
    const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
-   const VkPipelineShaderStageCreateInfo stages[] = {
+   const VkPipelineShaderStageCreateInfo gs_stages[] = {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
        VK_SHADER_STAGE_VERTEX_BIT, module(ho_vert, sizeof(ho_vert)), "main"},
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
@@ -145,18 +157,30 @@ main(int argc, char **argv)
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
        VK_SHADER_STAGE_FRAGMENT_BIT, module(ho_frag, sizeof(ho_frag)), "main"},
    };
+   const VkPipelineShaderStageCreateInfo tess_stages[] = {
+      gs_stages[0],
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+       VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, module(ho_tesc, sizeof(ho_tesc)), "main"},
+      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+       VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, module(ho_tese, sizeof(ho_tese)), "main"},
+      gs_stages[2],
+   };
    VkPipeline pipe;
    CK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &(VkPipelineRenderingCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
          .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt},
-      .stageCount = 3, .pStages = stages,
+      .stageCount = tess ? 4 : 3, .pStages = tess ? tess_stages : gs_stages,
       .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-         .topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST},
+         .topology = tess ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
+                          : VK_PRIMITIVE_TOPOLOGY_POINT_LIST},
+      .pTessellationState = &(VkPipelineTessellationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+         .patchControlPoints = 3},
       .pViewportState = &(VkPipelineViewportStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
          .viewportCount = 1, .pViewports = &(VkViewport){0, 0, 1, 1, 0, 1},
@@ -240,8 +264,9 @@ main(int argc, char **argv)
          puts("fitting draw: white RGBA8 pixel");
          return 0;
       }
-      printf("%s draw (%u points): %d\n", i ? "overflowing" : "fitting",
-             cmds[i].vertexCount, results[i]);
+      printf("%s draw (%u %s): %d\n", i ? "overflowing" : "fitting",
+             tess ? cmds[i].vertexCount / 3 : cmds[i].vertexCount,
+             tess ? "patches" : "points", results[i]);
    }
 
    const bool ok = results[0] == VK_SUCCESS &&

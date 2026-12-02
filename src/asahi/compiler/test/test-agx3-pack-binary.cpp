@@ -18966,8 +18966,7 @@ TEST_F(AGX3PackBinary, AGX3SignedMemoryByteOffsetLoadAndStore)
                }
                if (!is_store)
                   d.slot = 1;
-               else if (agx_chip_has_cap(t.chip,
-                                         AGX_CAP_COMPUTE_COHERENT_STORE))
+               else if (agx_chip_native_agx3(t.chip))
                   d.coherent = true;
 
                uint8_t bytes[AGX3_MEM_MAX_LENGTH], len = 0;
@@ -19816,7 +19815,7 @@ block_store_b(uint16_t x, uint16_t y, bool kill, int lane_class,
    else if (kind == AGX3_BLOCK_STORE_INDEX_UNIFORM)
       img.insert(img.end(), {{59, 3}, {60, 2}, {53, index}, {17, 1}});
    else
-      img.insert(img.end(), {{59, 2}, {60, 2}, {52, index}, {22, 1},
+      img.insert(img.end(), {{59, 2}, {60, 2}, {52, index}, {17, 1}, {22, 1},
                              {63, index_kill}});
    const std::vector<uint8_t> store = compose_b(AGX3_MN_imgwblk, img);
    v.insert(v.end(), store.begin(), store.end());
@@ -19878,6 +19877,35 @@ TEST(AGX3ComputeImageblock, ImageblockBarrierFieldMap)
                                          AGX3_BARRIER_SCOPE_IMAGEBLOCK, &got));
 }
 
+TEST_F(AGX3PackBinary, ShortBlockImageStoreArmSkipsEmptyExec)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G16G;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_block *branch = agx_start_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+
+   agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+               AGX_ICOND_UEQ, false, merge);
+
+   b->cursor = agx_after_block(body);
+   agx_index origin = agx_register(8, AGX_SIZE_32);
+   origin.channels_m1 = 1;
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64),
+                         agx_register(12, AGX_SIZE_32), agx_immediate(0),
+                         origin, AGX_FORMAT_I8, AGX_DIM_2D, true);
+
+   b->cursor = agx_after_block(merge);
+   agx_pop_exec(b, 1);
+
+   agx_opt_jmp_none(b->shader);
+
+   const agx_instr *jump = agx_last_instr(branch);
+   ASSERT_EQ(jump->op, AGX_OPCODE_JMP_EXEC_NONE);
+   EXPECT_EQ(jump->target, merge);
+}
+
 /* A compute kernel's imageblock store, imageblock barrier and block store pack
  * to those encoders' output: the store is the program's last imageblock store,
  * the block store's heap is a uniform and its record index a register. */
@@ -19914,11 +19942,82 @@ TEST_F(AGX3PackBinary, ComputeImageblockBlockStorePacks)
    const std::vector<uint8_t> store =
       block_store_b(8, 10, false, 3, 12, AGX3_BLOCK_STORE_INDEX_REGISTER, 12,
                     false);
+   const size_t imgwblk_length = 12;
+   const size_t imgwblk_offset = want.size() + store.size() - imgwblk_length;
    want.insert(want.end(), store.begin(), store.end());
    struct agx3_encoded_end end;
    ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
    append(want, end.bytes, end.length);
-   EXPECT_EQ(pack(b), want);
+   const auto packed = pack(b);
+   ASSERT_EQ(packed, want);
+   uint64_t fields[AGX3_MAX_FIELDS];
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + imgwblk_offset,
+                         imgwblk_length, AGX3_MN_imgwblk, fields), 0);
+   EXPECT_EQ(fields[17], 1u) << "staging wait on slot 1";
+   EXPECT_EQ(fields[22], 1u) << "wait on slot 6";
+}
+
+/* A decoupled 8x32 compute upload writes four explicit-coordinate pixels per
+ * thread into the 32x32 imageblock (only the final st_tile releases the write
+ * transaction) and flushes the tile with I8 (lane_class 0) or I32 (lane_class
+ * 2) through imgwblk. */
+TEST_F(AGX3PackBinary, ComputeImageblockMultiStoreI8AndI32Packs)
+{
+   const struct {
+      enum agx_format format;
+      enum agx3_tile_width width;
+      uint8_t mask;
+      int lane_class;
+   } cases[] = {
+      {AGX_FORMAT_I8, AGX3_TILE_W8, 0xf, 0},
+      {AGX_FORMAT_I32, AGX3_TILE_W32, 0x1, 2},
+   };
+   for (const auto &c : cases) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      std::vector<uint8_t> want;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index data =
+            c.width == AGX3_TILE_W8 ? agx_register(2 * i, AGX_SIZE_16)
+                                    : agx_register(2 * i, AGX_SIZE_32);
+         if (c.width == AGX3_TILE_W8)
+            data.channels_m1 = 1;
+         agx_index coords = agx_register(8 + 2 * i, AGX_SIZE_16);
+         coords.channels_m1 = 1;
+         agx_st_tile(b, data, agx_immediate(1), coords, c.format, c.mask, 0,
+                     true, 0);
+
+         uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
+         ASSERT_TRUE(agx3_tile_store_explicit(
+            AGX_ISA_ENCODING_AGX3B, 2 * i, c.width, c.mask, 0, 8 + 2 * i,
+            i == 3, tile, &tile_len));
+         append(want, tile, tile_len);
+      }
+
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_IMAGEBLOCK);
+      struct agx3_encoded_scoped_barrier barrier;
+      ASSERT_TRUE(agx3_pack_scoped_barrier(
+         AGX_ISA_ENCODING_AGX3B, AGX3_BARRIER_SCOPE_IMAGEBLOCK, &barrier));
+      append(want, barrier.bytes, barrier.length);
+
+      agx_index origin = agx_register(16, AGX_SIZE_32);
+      origin.channels_m1 = 1;
+      agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64),
+                            agx_immediate(0), agx_immediate(0), origin,
+                            c.format, AGX_DIM_2D, true);
+      const std::vector<uint8_t> store = block_store_b(
+         16, 18, false, c.lane_class, 12, AGX3_BLOCK_STORE_INDEX_IMMEDIATE, 0,
+         false);
+      want.insert(want.end(), store.begin(), store.end());
+
+      agx_stop(b);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want);
+   }
 }
 
 TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
@@ -19933,14 +20032,13 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, MESA_SHADER_VERTEX, false},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, MESA_SHADER_FRAGMENT, false},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, MESA_SHADER_COMPUTE, true},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE, false},
    };
    for (const auto &c : cases) {
       EXPECT_EQ(c.expect_coherent,
-                c.stage == MESA_SHADER_COMPUTE &&
-                   agx_chip_has_cap(c.chip, AGX_CAP_COMPUTE_COHERENT_STORE));
+                c.stage == MESA_SHADER_COMPUTE && agx_chip_native_agx3(c.chip));
       agx_builder *b = builder(c.enc);
       key.dev.chip = c.chip;
       b->shader->stage = c.stage;

@@ -1398,7 +1398,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) ||
+   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -4095,15 +4095,25 @@ agx_ra(agx_context *ctx)
    }
 
    /* Keep more threads resident in ordinary compute programs with several
-    * texture reads (agx_sampled_compute_register_cap() derives the budget).
-    * Helpers and unspillable programs keep their hardware budget. The cap
-    * only trades spills for occupancy, so a retry after a failed allocation
-    * (including RA_MEM exhaustion) drops it and compiles from the whole
-    * file rather than refusing a program that fits there.
+    * texture reads. The first attempt takes the tight budget
+    * (agx_sampled_compute_register_cap_tight()), a retry the loose one
+    * (agx_sampled_compute_register_cap()). Helpers and unspillable programs
+    * keep their hardware budget. The caps only trade spills for occupancy,
+    * so a retry after a failed allocation (including RA_MEM exhaustion)
+    * moves to the next looser cap and finally compiles from the whole file
+    * rather than refusing a program that fits there.
     */
-   const unsigned sampled_cap =
-      agx_sampled_compute_register_cap(&ctx->key->dev);
-   if (sampled_cap && !ctx->ra_budget_cut && !ctx->disable_sampled_cap &&
+   unsigned sampled_cap = 0;
+   unsigned sampled_cap_level = ctx->sampled_cap_level;
+   if (sampled_cap_level == AGX_SAMPLED_CAP_TIGHT) {
+      sampled_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
+      if (!sampled_cap)
+         sampled_cap_level = AGX_SAMPLED_CAP_LOOSE;
+   }
+   if (sampled_cap_level == AGX_SAMPLED_CAP_LOOSE)
+      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
+   if (sampled_cap && !ctx->ra_budget_cut &&
+       sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
        ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
        !ctx->key->is_helper && ctx->key->has_scratch &&
        ctx->key->optional_spills &&
@@ -4116,6 +4126,7 @@ agx_ra(agx_context *ctx)
       if (samples >= 4 && sampled_cap < max_possible_regs) {
          max_possible_regs = sampled_cap;
          ctx->sampled_cap_applied = true;
+         ctx->sampled_cap_applied_level = sampled_cap_level;
       }
    }
 
@@ -4409,7 +4420,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) &&
+       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
@@ -5307,7 +5318,8 @@ cleanup:
  *  - ALU-heavy shaders with few texture reads (8 fetches, 82–290 spills)
  *    regress +8.7% to +47.9% even on G17C.
  *
- * Reject the optional cap (falling back to the whole register file) when the
+ * Reject the optional cap (falling back to the next looser cap, then the
+ * whole register file) when the
  * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
  * when loop-weighted spill/fill traffic outpaces loop-weighted texture ops.
  */

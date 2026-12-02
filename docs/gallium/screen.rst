@@ -1025,6 +1025,15 @@ resource_destroy
 
 Destroy a resource. A resource is destroyed if it has no more references.
 
+prefer_pbo_upload_draw
+^^^^^^^^^^^^^^^^^^^^^^
+
+This optional query selects the first path for a pixel unpack buffer upload
+to a given texture. Return true to try a draw first and fall back to
+``pipe_context::image_copy_buffer`` for compatible uploads the draw cannot
+handle. If the query is absent or returns false, a compatible upload tries
+``image_copy_buffer`` first.
+
 resource_get_address
 ^^^^^^^^^^^^^^^^^^^^
 

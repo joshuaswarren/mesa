@@ -425,6 +425,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sparse_sites);
    hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
+   hk_cmd_release_heap_slots(cmd);
 
    /* The cached span is only valid while this recording owns its leases. */
    cmd->g17p_vdm_last_allocation = NULL;
@@ -1362,6 +1363,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_alias_sites(cmd);
 
    hk_render_pack_end_cmd(cmd);
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_sync_assign_submit_slots(cmd);
 
    hk_cmd_print_upload_stats(cmd);
    VkResult res = vk_command_buffer_end(&cmd->vk);
@@ -1764,7 +1767,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
-      (agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_WAR_WEAK_BARRIER) &&
+      (agx_chip_is_agx3_single_die(dev->dev.chip) &&
        !hk_dependency_needs_cache_flush(pDependencyInfo));
    if (cs && weak_only && !alias_scope &&
        src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
@@ -2674,7 +2677,11 @@ hk_reserve_scratch_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    unsigned preamble_size = (s->b.info.preamble_scratch_size > 0) ? 1 : 0;
 
    /* Note: this uses the hardware stage, not the software stage */
-   hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size);
+   if (!hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    perf_debug(cmd, "Reserving %u (%u) bytes of scratch for stage %s",
               s->b.info.scratch_size, s->b.info.preamble_scratch_size,
               _mesa_shader_stage_to_abbrev(s->b.info.stage));

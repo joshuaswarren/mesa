@@ -49,9 +49,11 @@ load_pr() {
 
 pr_is_eligible() {
   jq -e --arg repo "$repository" --arg base "$base" --arg head "$head" \
-    --arg checkout "$checkout" '
+    --arg checkout "$checkout" --arg trusted "${AURORA_GCP_PR_AUTHOR_IDS:-}" '
+    (.user.id | numbers | tostring) as $id |
     .state == "open" and
-    (.author_association == "MEMBER" or .author_association == "OWNER") and
+    (.author_association == "MEMBER" or .author_association == "OWNER" or
+      ($trusted | split(" ") | index($id)) != null) and
     .user.type == "User" and
     .base.repo.full_name == $repo and .base.ref == $base and
     .head.repo.full_name == $repo and .head.repo.id == .base.repo.id and

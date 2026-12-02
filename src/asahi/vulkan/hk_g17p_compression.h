@@ -530,8 +530,7 @@ static inline bool
 hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION) || plane != 0 ||
-       !info)
+   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
       return false;
 
    /* Read the chain as hk_g17p_compression_eligible() does. */
@@ -662,7 +661,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
           !(info->usage & ~allowed_usage);
 }
 
-/* ASAHI_M5_STORAGE_COMPRESSION bit of the R16 UNORM, SNORM, UINT and SINT
+/* Storage compression bit of the R16 UNORM, SNORM, UINT and SINT
  * storage images (hk_m5_storage_compression_eligible() in hk_image.c).
  *
  * It is clear in the default, so these images stay plain. A single-channel
@@ -676,7 +675,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
  * compressing. */
 #define HK_M5_STORAGE_R16 (1u << 10)
 
-/* Every class ASAHI_M5_STORAGE_COMPRESSION selects (bits 0-14), less R16. */
+/* Every M5 storage compression class (bits 0-14), less R16. */
 #define HK_M5_STORAGE_COMPRESSION_DEFAULT (0x7fffu & ~HK_M5_STORAGE_R16)
 
 /* M5 lossless compression of depth attachments.
