@@ -21411,7 +21411,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         if (mesa_shader_stage_is_compute(nir->info.stage)) {
+         /* Gate loop sinking to AGX3B compute shaders: on AGX3C
+          * already-spilling matmul loops it can increase spill/fill traffic
+          * without improving occupancy. */
+         if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
             if (sunk) {

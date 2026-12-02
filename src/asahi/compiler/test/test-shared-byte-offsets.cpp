@@ -4,6 +4,7 @@
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx_nir_match_gemm.h"
 }
@@ -1920,4 +1921,99 @@ TEST(SharedByteOffsets, BitfieldSlicesOverBudgetImadshlPreservesValue)
    const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
    EXPECT_EQ(actual, expected);
    ralloc_free(b.shader);
+}
+
+/* End-to-end compile gating: agx_nir_opt_sink_past_loops runs on AGX3B compute
+ * shaders and is disabled on AGX3C. */
+TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
+{
+   auto build_shader = []() {
+      nir_builder b = workgroup_shader("sink-past-loops-agx3b-only");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *lid3 = nir_load_local_invocation_id(&b);
+      nir_def *tid =
+         nir_iadd(&b, nir_channel(&b, lid3, 0),
+                  nir_ishl_imm(&b, nir_channel(&b, lid3, 1), 3));
+      nir_def *byte_off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+      nir_def *a =
+         nir_load_global(&b, 1, 32, nir_iadd(&b, base, byte_off), .align_mul = 4);
+      nir_def *c = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, base, byte_off), 256),
+         .align_mul = 4);
+      nir_def *ep_val = nir_imul(&b, a, c);
+
+      nir_def *live[52];
+      for (unsigned i = 0; i < 52; i++) {
+         nir_def *addr = nir_iadd_imm(
+            &b, nir_iadd(&b, base, byte_off), (i + 2) * 256);
+         live[i] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 52; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_ixor(&b, acc, ep_val),
+                       nir_iadd(&b, base, byte_off), .align_mul = 4);
+      return b.shader;
+   };
+
+   auto block_has_imul = [](nir_block *block) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_imul)
+            return true;
+      }
+      return false;
+   };
+
+   nir_shader *s_3b = build_shader();
+   agx_preprocess_nir_native(s_3b, AGX_CHIP_G16G);
+   struct agx_shader_key k_3b = {};
+   k_3b.dev.chip = AGX_CHIP_G16G;
+   k_3b.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   k_3b.reserved_preamble = 16;
+   k_3b.no_preamble = true;
+   struct agx_shader_part out_3b = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3b, &k_3b, &out_3b));
+   nir_function_impl *impl_3b = nir_shader_get_entrypoint(s_3b);
+   EXPECT_FALSE(block_has_imul(nir_start_block(impl_3b)));
+   EXPECT_TRUE(block_has_imul(nir_impl_last_block(impl_3b)));
+   free(out_3b.binary);
+   ralloc_free(s_3b);
+
+   nir_shader *s_3c = build_shader();
+   agx_preprocess_nir_m5_chip(s_3c, AGX_CHIP_G17C);
+   struct agx_shader_key k_3c = {};
+   k_3c.dev.chip = AGX_CHIP_G17C;
+   k_3c.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   k_3c.reserved_preamble = 16;
+   k_3c.no_preamble = true;
+   struct agx_shader_part out_3c = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3c, &k_3c, &out_3c));
+   nir_function_impl *impl_3c = nir_shader_get_entrypoint(s_3c);
+   EXPECT_TRUE(block_has_imul(nir_start_block(impl_3c)));
+   EXPECT_FALSE(block_has_imul(nir_impl_last_block(impl_3c)));
+   free(out_3c.binary);
+   ralloc_free(s_3c);
 }
