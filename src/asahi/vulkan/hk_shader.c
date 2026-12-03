@@ -8442,6 +8442,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             const struct hk_m5_rt *rt = &dev->m5_rt;
             m5_hw = (struct hk_m5_rt_hw_config){
                .scs_layout = rt->scs_layout,
+               .cliques = rt->layout.cliques,
                .stacks_end = rt->stacks_end,
                .driver_end = rt->driver_end,
                .user_start = rt->user_start,

@@ -16,9 +16,10 @@
 int
 main(void)
 {
-   /* Shipped M5 layout: 32 cliques (1,024 thread slots), depth 232, 1 level,
-    * 512 B driver payload. Verify against the compiler occupancy table ceiling. */
-   CHECK(HK_M5_RT_SHIPPED_CLIQUES * 32u ==
+   /* Shipped M5 layout: 28 cliques (896 thread slots), depth 232, 1 level,
+    * 512 B driver payload. Verify it stays within the occupancy ceiling. */
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES == 28u);
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES * 32u <=
          agx_occupancy_for_register_count(1).max_threads);
    const struct hk_m5_rt_layout shipped = {
       .cliques = HK_M5_RT_SHIPPED_CLIQUES,
@@ -28,7 +29,7 @@ main(void)
       .driver_B = HK_M5_RT_S10_STRIDE_B,
    };
    const uint64_t shipped_packed = hk_m5_rt_pack_layout(&shipped);
-   CHECK(shipped_packed == UINT64_C(0x02000000200100e8));
+   CHECK(shipped_packed == UINT64_C(0x020000001c0100e8));
    uint32_t stacks, driver, total;
    CHECK(hk_m5_rt_layout_ends(shipped_packed, &stacks, &driver, &total));
    CHECK(stacks == 0x68000u + HK_M5_RT_SHIPPED_CLIQUES * 32u * 232u * 8u);

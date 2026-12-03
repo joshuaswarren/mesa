@@ -2641,6 +2641,29 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    _mesa_hash_table_insert(ht, var, vars);
 }
 
+/* The M5 hardware intersector requires each compute workgroup's resident
+ * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique
+ * budget (hk_m5_rt_hw_config::cliques). Workgroups that exceed cliques * 32
+ * threads or whose size is not statically known (variable workgroup size or
+ * zero dimensions) fall back to software traversal instead of faulting on
+ * launch. */
+static bool
+m5_hw_workgroup_fits_cliques(const nir_shader *shader,
+                             const struct hk_m5_rt_hw_config *hw)
+{
+   if (!hw || hw->cliques == 0 || shader->info.stage != MESA_SHADER_COMPUTE ||
+       shader->info.workgroup_size_variable)
+      return false;
+
+   const uint64_t wg_threads = (uint64_t)shader->info.workgroup_size[0] *
+                               (uint64_t)shader->info.workgroup_size[1] *
+                               (uint64_t)shader->info.workgroup_size[2];
+   if (wg_threads == 0)
+      return false;
+
+   return wg_threads <= (uint64_t)hw->cliques * 32u;
+}
+
 bool
 hk_nir_lower_m5_ray_queries(nir_shader *shader,
                             const struct hk_m5_rt_hw_config *hw)
@@ -2648,9 +2671,12 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader,
    struct hash_table *site_ht = _mesa_pointer_hash_table_create(NULL);
    m5_coalesce_disjoint_ray_queries(shader, site_ht);
 
+   const struct hk_m5_rt_hw_config *eligible_hw =
+      m5_hw_workgroup_fits_cliques(shader, hw) ? hw : NULL;
+
    bool progress = false;
    bool has_proceed = false;
-   if (hw) {
+   if (eligible_hw) {
       nir_foreach_function_impl(impl, shader) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -2668,7 +2694,7 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader,
             break;
       }
    }
-   const struct hk_m5_rt_hw_config *active_hw = has_proceed ? hw : NULL;
+   const struct hk_m5_rt_hw_config *active_hw = has_proceed ? eligible_hw : NULL;
    const bool use_hw = active_hw != NULL;
    unsigned total_queries = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
