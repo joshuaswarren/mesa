@@ -231,6 +231,169 @@ TEST(SharedVec2, NarrowWrap) { shared_pair_case(PairBoundary::NarrowWrap); }
 TEST(SharedVec2, MixedAddressUnits) { shared_pair_case(PairBoundary::ImmediateBase); }
 TEST(SharedVec2, VolatileRead) { shared_pair_case(PairBoundary::Volatile); }
 
+TEST(SharedVec2, GuardedReadOnlyIfDisjointOr)
+{
+   for (bool with_store : {false, true}) {
+      nir_builder b = workgroup_shader("shared-vec2-guarded-if");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 4100;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_ishl_imm(&b, nir_iand_imm(&b, lid, 7), 1);
+      nir_def *x = nir_ishl_imm(&b, nir_ushr_imm(&b, lid, 3), 5);
+      fence();
+      nir_def *unused_undef = nir_undef(&b, 1, 32);
+      (void)unused_undef;
+
+      nir_push_if(&b, nir_ult_imm(&b, lid, 64));
+      nir_def *base0 = nir_iadd(&b, y, x);
+      nir_def *base1 = nir_iadd(&b, nir_ior_imm(&b, y, 1), x);
+      nir_def *a = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base0, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base1, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      if (with_store) {
+         nir_store_shared(&b, sum, nir_u2u16(&b, base0), .base = 4,
+                          .align_mul = 4);
+      } else {
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_store_global(&b, sum, out, .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+      fence();
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_EQ(agx_nir_opt_shared_vec2(b.shader), !with_store);
+      nir_validate_shader(b.shader, "shared-vec2-guarded-if");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(SharedVec2, Native16BitAddAndConstantOrBound)
+{
+   /* 1. Native 16-bit constant adds: iadd16(u2u16(lid), 1) and +2 in 40B. */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-iadd16");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 40;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *x = nir_u2u16(&b, nir_load_local_invocation_index(&b));
+      fence();
+      nir_def *a = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, x, 1),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, x, 2),
+                                   .base = 0, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      fence();
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, sum, out, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-iadd16");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Constant OR bound precision: (lid & 7) | 0x100 has upper bound 263,
+    * so bases 0 and 4 fit in 1060B (263*4 + 4 + 4 = 1060). */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-const-or-bound");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 1060;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *idx =
+         nir_u2u16(&b, nir_ior_imm(&b, nir_iand_imm(&b, lid, 7), 0x100));
+      fence();
+      nir_def *a = nir_load_shared(&b, 1, 32, idx, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32, idx, .base = 4, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      fence();
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, sum, out, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-const-or-bound");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Fused imadshl_agx(1, 1, y, 1) + x pairs with imadshl_agx(x, 1, y, 1). */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-imadshl-fused");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 4100;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iand_imm(&b, lid, 7);
+      nir_def *x = nir_ishl_imm(&b, nir_ushr_imm(&b, lid, 3), 5);
+      fence();
+
+      nir_push_if(&b, nir_ult_imm(&b, lid, 64));
+      nir_def *base0 = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), y,
+                                       nir_imm_int(&b, 1));
+      nir_def *base1 =
+         nir_iadd(&b,
+                  nir_imadshl_agx(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 1), y,
+                                  nir_imm_int(&b, 1)),
+                  x);
+      nir_def *a = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base0, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base1, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, nir_iadd(&b, a, c), out, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      fence();
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-imadshl-fused");
+      ralloc_free(b.shader);
+   }
+}
+
 enum class GemmMutation {
    None,
    NoContraction,
