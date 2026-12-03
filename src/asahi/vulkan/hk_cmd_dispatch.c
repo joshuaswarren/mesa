@@ -2433,10 +2433,13 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * with adjacent application dispatches too. Ray-tracing pipeline kernels
     * keep their barrier, and so does a kernel with a large per-thread scratch
     * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. Ray traversal kernels keep their barrier too: the next dispatch
-    * must not start while the intersector still runs this one's rays. */
+    * alone. Independent ray-query compute dispatches without an API barrier
+    * execute in disjoint hardware SCS cliques (each warp initializes its own
+    * s3/s6/s10 header before launching traversal), so they may overlap with
+    * adjacent compute and ray-query dispatches; explicit API barriers and
+    * ray-tracing pipelines still force a full CDM barrier. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal && !s->b.info.uses_ray_traversal &&
+      !cmd->in_meta && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
