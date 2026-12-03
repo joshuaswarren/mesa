@@ -517,7 +517,6 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                         continue;
                      }
                   } else if (imm0 && !imm1 &&
-                             !ctx->agx3_reg_float_consts &&
                              I->src[0].size == AGX_SIZE_32 &&
                              !I->src[0].abs && !I->src[0].neg &&
                              I->src[1].type == AGX_INDEX_NORMAL &&
@@ -839,7 +838,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                         continue;
                      }
                   }
-               } else if (imm0 && !imm1 && !ctx->agx3_reg_float_consts &&
+               } else if (imm0 && !imm1 &&
                           I->src[0].size == AGX_SIZE_32 &&
                           !I->src[0].abs && !I->src[0].neg &&
                           I->src[1].type == AGX_INDEX_NORMAL &&
