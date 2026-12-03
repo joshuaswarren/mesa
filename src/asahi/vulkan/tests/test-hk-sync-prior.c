@@ -3478,6 +3478,23 @@ main(void)
    T("legacy split", hk_drm_rebase_prior(&h, &co, 0, 1, base, false));
    T("legacy split old zero", h.cdm_barrier == 0);
 
+   /* CDM 65536 is last in the slice after 65472 CDMs. An absolute
+    * dependency on another CDM in that slice must become local. */
+   const uint64_t zero_base[2] = {0, 0};
+   const unsigned slice_base = 65472;
+   const uint64_t in_slice_priors[] = {65535, 65500};
+   h.size = sizeof(co);
+   h.vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+   for (unsigned i = 0; i < ARRAY_SIZE(in_slice_priors); ++i) {
+      h.cdm_barrier = i == 0 ? DRM_ASAHI_BARRIER_NONE : slice_base + 10;
+      co.prior_cdm = in_slice_priors[i];
+      T("in-slice absolute CDM dependency rebases",
+        hk_drm_rebase_prior(&h, &co, 0, slice_base, zero_base, true));
+      T("in-slice absolute CDM dependency folds into local barrier",
+        h.cdm_barrier == in_slice_priors[i] - slice_base &&
+        co.prior_cdm == slice_base);
+   }
+
    /* Sparse maintenance contributes exactly one hardware ordinal before app
     * streams. */
    q = new_queue(true);
