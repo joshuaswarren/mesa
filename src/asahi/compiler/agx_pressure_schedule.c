@@ -2951,11 +2951,22 @@ agx_ilp_schedule(agx_context *ctx)
                const unsigned nwindows =
                   chained ? ARRAY_SIZE(chained_windows)
                           : ARRAY_SIZE(flat_windows);
-               /* Allow room for the load window's operands and results. */
-               const signed load_growth = dynamic
+               /* Allow room for the load window's operands and results. On
+                * AGX3B compute, keep dynamic load-hoist growth inside the
+                * shader's current occupancy step (chained_step_cap) only when
+                * at least AGX_ILP_M5_LOAD_HEADROOM halves remain in the step,
+                * so low-headroom blocks keep multi-load windows instead of
+                * serializing memory waits. */
+               const signed dyn_growth = dynamic
                   ? ilp_dynamic_growth(program_peak, peak, budget,
                                        AGX_ILP_FS_SAMPLE_HALVES)
                   : MAX2(load_cap - peak, 0);
+               const signed load_growth =
+                  (dynamic &&
+                   ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                   chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
+                     ? MIN2(dyn_growth, chained_step_cap - peak)
+                     : dyn_growth;
                const bool m5_load_loop =
                   m5_compute && !ctx->key->dev.emit_agx3d &&
                   in_loop[block->index] && device_loads > 4;
