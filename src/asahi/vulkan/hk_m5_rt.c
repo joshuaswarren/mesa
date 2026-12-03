@@ -911,6 +911,13 @@ hk_m5_rt_init(struct hk_device *dev)
    if (!hk_m5_rt_supported(&dev->dev))
       return VK_SUCCESS;
 
+   /* Ray tracing pipelines on M5 require the native intersector; silently
+    * leaving rt->enabled false would fall back to legacy BVH traversal
+    * against M5-format structures. */
+   const VkResult fail_result = dev->vk.enabled_features.rayTracingPipeline
+                                   ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                   : VK_SUCCESS;
+
    /* One instance level (a TLAS over BLASes). The stack covers the deepest
     * node chain the M5 planner builds, seven pending siblings per level.
     * The 512-byte driver payload holds the per-ray query state, committed
@@ -925,8 +932,10 @@ hk_m5_rt_init(struct hk_device *dev)
    rt->scs_layout = hk_m5_rt_pack_layout(&rt->layout);
    uint32_t total_B;
    if (!hk_m5_rt_layout_ends(rt->scs_layout, &rt->stacks_end, &rt->driver_end,
-                             &total_B))
-      return VK_SUCCESS;
+                             &total_B)) {
+      hk_m5_rt_finish(dev);
+      return fail_result;
+   }
    /* The auxiliary allocation is a per-USC page count on top of the
     * layout's pages; the kernel allots at least 8. Take the fixed state
     * (sections 1 and 2) and the level records (section 6). */
@@ -949,7 +958,7 @@ hk_m5_rt_init(struct hk_device *dev)
        !agx_bo_map(rt->pool) || !agx_bo_map(rt->code) ||
        !agx_bo_map(rt->as_table_uniform)) {
       hk_m5_rt_finish(dev);
-      return VK_SUCCESS;
+      return fail_result;
    }
    memset(agx_bo_map(rt->pool), 0, rt->pool_B);
    memset(agx_bo_map(rt->code), 0, HK_M5_RT_CODE_B);
@@ -962,7 +971,7 @@ hk_m5_rt_init(struct hk_device *dev)
    rt->table_blocks = HK_M5_RT_BLOCKS;
    if (!hk_m5_rt_init_table(dev)) {
       hk_m5_rt_finish(dev);
-      return VK_SUCCESS;
+      return fail_result;
    }
    rt->enabled = true;
    return VK_SUCCESS;
