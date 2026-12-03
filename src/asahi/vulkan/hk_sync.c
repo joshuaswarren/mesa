@@ -1118,8 +1118,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * it records mark it if they write other memory
     * (hk_m5_note_render_resources). */
    const bool xfer_render = !compute && cs->sync.kind == HK_SYNC_XFER;
-   if ((cs->sync.kind != HK_SYNC_GFX && !xfer_render) ||
-       slot == &cmd->current_cs.pre_gfx || slot == &cmd->current_cs.post_gfx)
+   const bool query_only = cs->sync.kind == HK_SYNC_STAMP ||
+                           cs->sync.kind == HK_SYNC_QRESET;
+   if (!query_only &&
+       ((cs->sync.kind != HK_SYNC_GFX && !xfer_render) ||
+        slot == &cmd->current_cs.pre_gfx || slot == &cmd->current_cs.post_gfx))
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    /* Attachment stores (clears, resolves) reach memory other resources can
     * read whenever the attachments can alias them (hk_begin_rendering()),
@@ -1166,6 +1169,13 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             dep_max(&dep[sq], &st->req[k][sq]);
       }
+   } else if (post_gfx && cs->sync.kind == HK_SYNC_STAMP &&
+              st->oq_single_render_post_gfx) {
+      /* Single-render occlusion availability depends only on this render
+       * (added below) and prior graphics/query requirements (such as query
+       * resets), without stalling behind unrelated compute or transfer
+       * barriers. */
+      req_for_kinds(cmd, HK_SYNC_GFX, dep);
    } else {
       req_for_kinds(cmd, cs->sync.kind, dep);
    }

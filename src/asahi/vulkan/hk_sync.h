@@ -451,6 +451,7 @@ struct hk_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
+   bool oq_single_render_post_gfx;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
