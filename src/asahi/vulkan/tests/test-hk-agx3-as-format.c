@@ -266,7 +266,35 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+      assert(!m5_build_config_probe.u64_keys);
    }
+
+   /* Large non-update M5 TLAS builds (>512 leaves) enable 64-bit Morton keys;
+    * <=512 leaves, updates, and BLAS builds stay on 32-bit keys. */
+   run_m5_build_config_probe(&dev,
+                             VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                             0, 512);
+   assert(!m5_build_config_probe.u64_keys);
+
+   run_m5_build_config_probe(&dev,
+                             VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                             0, 1600);
+   assert(m5_build_config_probe.u64_keys);
+   assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
+
+   run_m5_build_config_probe(&dev,
+                             VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+                             upd, 1600);
+   assert(!m5_build_config_probe.u64_keys);
+
+   run_m5_build_config_probe(&dev,
+                             VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                             0, 1600);
+   assert(!m5_build_config_probe.u64_keys);
 
    /* Scratch-size compatibility: H-PLOC initial builds and subsequent LBVH
     * refits share the same AS and build scratch sizes (dominated by M5 encode
