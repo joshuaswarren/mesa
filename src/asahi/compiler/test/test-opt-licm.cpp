@@ -371,3 +371,54 @@ TEST(OptLicm, HoistsUniformUsedByBranchCompare)
       }
    }
 }
+
+/* When batch hoisting every invariant group in a loop exceeds max_demand,
+ * greedy fallback hoists the highest-frequency repeated (count >= 2) groups
+ * that fit within budget and leaves the rest inside the loop. */
+TEST(OptLicm, GreedyFallbackHoistsHighestFrequencyRepeatedGroup)
+{
+   Loop l;
+   agx_builder *b = l.b;
+   b->cursor = agx_after_block(l.entry);
+   agx_index keep = agx_mov_imm(b, 32, 1);
+
+   b->cursor = agx_after_block(l.body);
+   /* Group A (u8): repeated 3x (count = 3, 2 halves) */
+   agx_index a1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index s1 = agx_iadd(b, keep, a1, 0);
+   agx_index a2 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index s2 = agx_iadd(b, s1, a2, 0);
+   agx_index a3 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index s3 = agx_iadd(b, s2, a3, 0);
+
+   /* Group B (u12): repeated 2x (count = 2, 2 halves) */
+   agx_index b1 = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
+   agx_index s4 = agx_iadd(b, s3, b1, 0);
+   agx_index b2 = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
+   agx_index s5 = agx_iadd(b, s4, b2, 0);
+
+   /* Group C (u16): single occurrence (count = 1, 2 halves) */
+   agx_index c1 = agx_mov(b, agx_uniform(16, AGX_SIZE_32));
+   agx_index s6 = agx_iadd(b, s5, c1, 0);
+
+   /* Pressure peak inside the loop so hoisting 1 group fits (+2 halves) while
+    * batch-hoisting all 3 groups (+6 halves) exceeds max_demand. */
+   agx_index p0 = agx_mov_imm(b, 32, 10);
+   agx_index p1 = agx_mov_imm(b, 32, 11);
+   agx_index p2 = agx_mov_imm(b, 32, 12);
+   agx_index p3 = agx_mov_imm(b, 32, 13);
+   agx_index p4 = agx_iadd(b, p0, p1, 0);
+   agx_index p5 = agx_iadd(b, p2, p3, 0);
+   agx_index out = agx_iadd(b, s6, agx_iadd(b, p4, p5, 0), 0);
+
+   b->cursor = agx_after_block(l.exit);
+   agx_unit_test(b, out);
+
+   agx_compute_liveness(b->shader);
+   unsigned base_demand = agx_calc_register_demand(b->shader, false);
+
+   EXPECT_TRUE(agx_opt_licm(b->shader, base_demand + 2, 64));
+   EXPECT_EQ(count(l.entry, AGX_OPCODE_MOV), 1u);
+   EXPECT_EQ(count(l.body, AGX_OPCODE_MOV), 3u);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), base_demand + 2);
+}

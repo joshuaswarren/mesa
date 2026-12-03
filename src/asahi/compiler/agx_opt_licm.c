@@ -47,6 +47,20 @@ struct licm_rewrite {
    agx_index old;
 };
 
+struct licm_cand {
+   agx_instr *I;
+   agx_block *block;
+};
+
+struct licm_group {
+   unsigned first;
+   unsigned count;
+   unsigned live_halves;
+   struct licm_cand *items;
+   unsigned nr_items;
+   unsigned cap_items;
+};
+
 /* Whether I reads its sources as ordinary ALU operands. Vector construction
  * and phis want a value in a particular register, as do memory, texture and
  * export operands: defined right before such a use, allocation places the
@@ -123,6 +137,82 @@ current_demand(agx_context *ctx)
    return agx_calc_register_demand(ctx, false);
 }
 
+static int
+cmp_group_priority(const void *a, const void *b)
+{
+   const struct licm_group *x = a, *y = b;
+   if (x->count != y->count)
+      return x->count > y->count ? -1 : 1;
+   if (x->live_halves != y->live_halves)
+      return x->live_halves < y->live_halves ? -1 : 1;
+   return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+}
+
+static void
+hoist_group(agx_cursor *cursor, const struct licm_group *g, agx_index *replace,
+            struct util_dynarray *moves, struct util_dynarray *merged)
+{
+   agx_instr *rep = g->items[0].I;
+
+   for (unsigned i = 0; i < g->nr_items; ++i) {
+      agx_instr *I = g->items[i].I;
+      agx_block *blk = g->items[i].block;
+      struct licm_move m = {
+         .I = I,
+         .block = blk,
+         .prev = I->link.prev == &blk->instructions
+                    ? NULL
+                    : list_entry(I->link.prev, agx_instr, link),
+      };
+      util_dynarray_append(moves, m);
+      agx_remove_instruction(I);
+
+      if (i == 0) {
+         agx_builder_insert(cursor, I);
+      } else {
+         replace[I->dest[0].value] = rep->dest[0];
+         util_dynarray_append(merged, I->dest[0].value);
+      }
+   }
+}
+
+static void
+apply_rewrites(agx_context *ctx, const agx_index *replace,
+               const struct util_dynarray *merged,
+               struct util_dynarray *rewrites)
+{
+   if (!util_dynarray_num_elements(merged, unsigned))
+      return;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s) {
+         agx_index r = replace[I->src[s].value];
+         if (r.type != AGX_INDEX_NORMAL)
+            continue;
+
+         struct licm_rewrite rw = {I, s, I->src[s]};
+         util_dynarray_append(rewrites, rw);
+         agx_replace_src(I, s, r);
+      }
+   }
+}
+
+static void
+clear_replace(agx_index *replace, struct util_dynarray *merged)
+{
+   util_dynarray_foreach(merged, unsigned, v)
+      replace[*v] = agx_null();
+   util_dynarray_clear(merged);
+}
+
+static void
+free_groups(struct util_dynarray *groups)
+{
+   util_dynarray_foreach(groups, struct licm_group, g)
+      free(g->items);
+   util_dynarray_clear(groups);
+}
+
 static void
 revert(struct util_dynarray *moves, struct util_dynarray *rewrites)
 {
@@ -193,12 +283,13 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
          BITSET_SET(pinned, I->src[1].value);
       }
    }
-   struct util_dynarray hoisted, moves, rewrites, merged;
-   util_dynarray_init(&hoisted, NULL);
+   struct util_dynarray groups, moves, rewrites, merged;
+   util_dynarray_init(&groups, NULL);
    util_dynarray_init(&moves, NULL);
    util_dynarray_init(&rewrites, NULL);
    util_dynarray_init(&merged, NULL);
    bool progress = false;
+   unsigned shader_greedy_trials = 0;
 
    for (unsigned l = 0; l < nr_loops; ++l) {
       const struct licm_loop loop = loops[l];
@@ -218,12 +309,12 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
       if (outside != 1 || agx_num_successors(pre) != 1)
          continue;
 
-      util_dynarray_clear(&hoisted);
+      free_groups(&groups);
       util_dynarray_clear(&moves);
       util_dynarray_clear(&rewrites);
       util_dynarray_clear(&merged);
-      agx_cursor cursor = agx_after_block_logical(pre);
       unsigned width = 0;
+      unsigned order = 0;
 
       for (unsigned b = loop.header; b <= loop.latch; ++b) {
          if (!blocks[b])
@@ -242,7 +333,7 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
             }
          }
 
-         agx_foreach_instr_in_block_safe(blocks[b], I) {
+         agx_foreach_instr_in_block(blocks[b], I) {
             agx_foreach_ssa_dest(I, d) {
                width = MAX2(width, util_next_power_of_two(
                                       agx_index_size_16(I->dest[d])));
@@ -251,69 +342,124 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
             if (outside_inner_loop || !hoistable(ctx, I, pinned))
                continue;
 
-            agx_instr *same = NULL;
-            util_dynarray_foreach(&hoisted, agx_instr *, H) {
-               if (agx_instrs_equal_for_cse(*H, I)) {
-                  same = *H;
+            int same_idx = -1;
+            unsigned nr_groups =
+               util_dynarray_num_elements(&groups, struct licm_group);
+            for (unsigned gi = 0; gi < nr_groups; ++gi) {
+               struct licm_group *g =
+                  util_dynarray_element(&groups, struct licm_group, gi);
+               if (agx_instrs_equal_for_cse(g->items[0].I, I)) {
+                  same_idx = (int)gi;
                   break;
                }
             }
 
-            struct licm_move m = {
+            if (same_idx < 0) {
+               /* A group always has an item, also when allocation fails. */
+               const unsigned cap = 4;
+               struct licm_group g = {
+                  .first = order,
+                  .count = 0,
+                  .live_halves = agx_index_size_16(I->dest[0]),
+                  .items = malloc(cap * sizeof(*g.items)),
+                  .cap_items = cap,
+               };
+               if (!g.items)
+                  continue;
+               order++;
+               same_idx = (int)nr_groups;
+               util_dynarray_append(&groups, g);
+            }
+
+            struct licm_group *g =
+               util_dynarray_element(&groups, struct licm_group, same_idx);
+            if (g->nr_items == g->cap_items) {
+               unsigned next_cap = g->cap_items * 2;
+               struct licm_cand *next =
+                  realloc(g->items, next_cap * sizeof(*next));
+               if (!next)
+                  continue;
+               g->items = next;
+               g->cap_items = next_cap;
+            }
+            g->items[g->nr_items++] = (struct licm_cand){
                .I = I,
                .block = blocks[b],
-               .prev = I->link.prev == &blocks[b]->instructions
-                          ? NULL
-                          : list_entry(I->link.prev, agx_instr, link),
             };
-            util_dynarray_append(&moves, m);
-            agx_remove_instruction(I);
-
-            if (same) {
-               replace[I->dest[0].value] = same->dest[0];
-               util_dynarray_append(&merged, I->dest[0].value);
-            } else {
-               agx_builder_insert(&cursor, I);
-               util_dynarray_append(&hoisted, I);
-            }
+            g->count++;
          }
       }
 
-      if (!util_dynarray_num_elements(&moves, struct licm_move))
+      unsigned nr_groups =
+         util_dynarray_num_elements(&groups, struct licm_group);
+      if (!nr_groups)
          continue;
 
-      if (util_dynarray_num_elements(&merged, unsigned)) {
-         agx_foreach_instr_global(ctx, I) {
-            agx_foreach_ssa_src(I, s) {
-               agx_index r = replace[I->src[s].value];
-               if (r.type != AGX_INDEX_NORMAL)
-                  continue;
-
-               struct licm_rewrite rw = {I, s, I->src[s]};
-               util_dynarray_append(&rewrites, rw);
-               agx_replace_src(I, s, r);
-            }
-         }
+      /* Fast path: batch-hoist every invariant group in the loop together. */
+      agx_cursor cursor = agx_after_block_logical(pre);
+      for (unsigned gi = 0; gi < nr_groups; ++gi) {
+         struct licm_group *g =
+            util_dynarray_element(&groups, struct licm_group, gi);
+         hoist_group(&cursor, g, replace, &moves, &merged);
       }
+      apply_rewrites(ctx, replace, &merged, &rewrites);
 
       const unsigned demand = current_demand(ctx);
       if (demand <= max_demand && demand + width <= file_regs) {
          progress = true;
-      } else {
-         revert(&moves, &rewrites);
+         clear_replace(replace, &merged);
+         continue;
       }
 
-      util_dynarray_foreach(&merged, unsigned, v)
-         replace[*v] = agx_null();
+      revert(&moves, &rewrites);
+      clear_replace(replace, &merged);
+
+      /* Greedy fallback: when batch hoisting exceeds budget, try hoisting the
+       * highest-frequency repeated (count >= 2) groups one by one within the
+       * same budget. */
+      if (shader_greedy_trials >= 64)
+         continue;
+
+      qsort(groups.data, nr_groups, sizeof(struct licm_group),
+            cmp_group_priority);
+
+      unsigned loop_trials = 0;
+      for (unsigned gi = 0;
+           gi < nr_groups && loop_trials < 16 && shader_greedy_trials < 64;
+           ++gi) {
+         struct licm_group *g =
+            util_dynarray_element(&groups, struct licm_group, gi);
+         if (g->count < 2)
+            break;
+
+         loop_trials++;
+         shader_greedy_trials++;
+         util_dynarray_clear(&moves);
+         util_dynarray_clear(&rewrites);
+         util_dynarray_clear(&merged);
+
+         cursor = agx_after_block_logical(pre);
+         hoist_group(&cursor, g, replace, &moves, &merged);
+         apply_rewrites(ctx, replace, &merged, &rewrites);
+
+         const unsigned g_demand = current_demand(ctx);
+         if (g_demand <= max_demand && g_demand + width <= file_regs) {
+            progress = true;
+         } else {
+            revert(&moves, &rewrites);
+         }
+         clear_replace(replace, &merged);
+      }
    }
 
    /* Leave liveness describing the final program. */
    agx_compute_liveness(ctx);
 
+   free_groups(&groups);
+   util_dynarray_fini(&groups);
    util_dynarray_fini(&merged);
    util_dynarray_fini(&rewrites);
    util_dynarray_fini(&moves);
-   util_dynarray_fini(&hoisted);
    free(pinned);
    free(replace);
    free(loops);
