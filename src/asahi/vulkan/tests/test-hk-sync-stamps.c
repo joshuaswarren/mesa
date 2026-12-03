@@ -1214,6 +1214,69 @@ test_host_published_zone_placement(void)
         VK_ERROR_OUT_OF_HOST_MEMORY);
 }
 
+/* Renders that follow one another in one command buffer, each with an end
+ * stamp and the next zone's begin stamp: no carrier goes between two renders.
+ * The begin stamps stay value copies of the render before them and share one
+ * launch at the end. Stamps after a pass-merge candidate that the next render
+ * does not continue, and stamps inside the render pass instance. A single
+ * such render at the end of the command buffer still gets a carrier. */
+static void
+test_host_published_render_zones_share_a_launch(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips) + 1; ++c) {
+      const enum agx_chip chip =
+         c < ARRAY_SIZE(chips) ? chips[c] : AGX_CHIP_G16G;
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         for (unsigned in_pass = 0; in_pass < 2; ++in_pass) {
+            for (unsigned n = 1; n <= 4; ++n) {
+               record_count = 0;
+               struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+               struct hk_cs *r[4];
+               for (unsigned i = 0; i < n; ++i) {
+                  r[i] = begin_render(cmd);
+                  if (in_pass) {
+                     stamp_all(cmd, 2 * i);
+                     stamp_all(cmd, 2 * i + 1);
+                     end_render(cmd);
+                  } else {
+                     end_render(cmd);
+                     cmd->pass_merge.valid = true;
+                     cmd->pass_merge.cs = r[i];
+                     cmd->pass_merge.next_seq = cmd->sync.next_seq;
+                     cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+                     stamp_all(cmd, 2 * i);
+                     stamp_all(cmd, 2 * i + 1);
+                  }
+               }
+               cmd->pass_merge.valid = false;
+               hk_sync_flush_stamp_copies(cmd);
+
+               bool ends = true, copies = true;
+               for (unsigned i = 0; i < n; ++i)
+                  ends &= is_end(r[i], 2 * i);
+               if (n == 1) {
+                  T("render zones: a lone copy is a carrier",
+                    ends && !record_count && is_end(last_cs(cmd), 1) &&
+                    list_length(&cmd->control_streams) == 2);
+               } else {
+                  for (unsigned i = 0; i < n; ++i) {
+                     copies &= record_count == 1 && records[0].count == n &&
+                               copy_is(&records[0].copies[i], 2 * i + 1,
+                                       query(2 * i));
+                  }
+                  T("render zones: no carrier between renders, one copy launch",
+                    ends && copies &&
+                    list_length(&cmd->control_streams) == n + 1 &&
+                    records[0].cs == last_cs(cmd) &&
+                    records[0].cs->sync.dep[HK_SYNC_VDM].cut == r[n - 1]);
+               }
+               T("render zones resolve", submit(new_queue(exact), &cmd, 1));
+            }
+         }
+      }
+   }
+}
+
 /* Work or a wider scope between two stamps keeps them distinct. */
 static void
 test_stamps_with_work_stay_distinct(void)
@@ -1980,6 +2043,7 @@ main(void)
    test_host_published_stamps_keep_pass_merge();
    test_host_published_copies_get_carriers();
    test_host_published_zone_placement();
+   test_host_published_render_zones_share_a_launch();
    test_stamps_with_work_stay_distinct();
    test_batched_copies();
    test_in_pass_copies();

@@ -3048,7 +3048,13 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    struct hk_sync_state *st = &cmd->sync;
    if (resuming && st->pending_start_ts_unordered)
       hk_sync_flush_pending_timestamp(cmd);
-   if (unlikely(st->stamp_copy_count))
+   /* Copies of a leading stamp get their carriers ahead of the pass. Copies
+    * of an earlier render's end stamp stay pending: the value they copy marks
+    * their place already, and a carrier between two renders would make the
+    * later render's stamps wait for the earlier one across engines, once per
+    * pair of stamps. Work between them keeps the batch on one launch
+    * (stamp_copies_current()). */
+   if (unlikely(st->stamp_copy_count) && st->lead_ts.handle)
       hk_sync_flush_stamp_copies_as_carriers(cmd);
    flush_pass_heap_slot(st);
    st->epoch++;
