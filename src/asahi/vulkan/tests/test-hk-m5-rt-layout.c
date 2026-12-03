@@ -17,20 +17,20 @@ main(void)
 {
    /* Shipped M5 layout: 96 cliques, depth 232, 1 level, 512 B driver payload. */
    const struct hk_m5_rt_layout shipped = {
-      .cliques = 96,
+      .cliques = 32,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
       .driver_B = HK_M5_RT_S10_STRIDE_B,
    };
    const uint64_t shipped_packed = hk_m5_rt_pack_layout(&shipped);
-   CHECK(shipped_packed == UINT64_C(0x02000000600100e8));
+   CHECK(shipped_packed == UINT64_C(0x02000000200100e8));
    uint32_t stacks, driver, total;
    CHECK(hk_m5_rt_layout_ends(shipped_packed, &stacks, &driver, &total));
-   CHECK(stacks == 0x68000u + 3072u * 232u * 8u);
-   CHECK(driver == stacks + 3072u * 512u);
+   CHECK(stacks == 0x68000u + 1024u * 232u * 8u);
+   CHECK(driver == stacks + 1024u * 512u);
    CHECK(driver <= 0xffffffu);
-   CHECK(total == driver + 96u * 256u);
+   CHECK(total == driver + 32u * 256u);
 
    const struct hk_m5_rt_layout l = {
       .cliques = 96, .depth = 64, .levels = 1, .user_B = 0, .driver_B = 128,

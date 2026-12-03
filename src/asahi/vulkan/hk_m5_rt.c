@@ -1203,7 +1203,7 @@ hk_m5_rt_init(struct hk_device *dev)
     * The 512-byte driver payload holds the per-ray query state, committed
     * opaque hit, and up to 14 non-opaque/AABB candidates. */
    rt->layout = (struct hk_m5_rt_layout){
-      .cliques = 96,
+      .cliques = 32,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
@@ -1216,8 +1216,7 @@ hk_m5_rt_init(struct hk_device *dev)
       return VK_SUCCESS;
    /* The auxiliary allocation is a per-USC page count on top of the
     * layout's pages; the kernel allots at least 8. Take the fixed state
-    * (sections 1 and 2) and the level records (section 6), which gives 14
-    * for a 96-clique single-level layout. */
+    * (sections 1 and 2) and the level records (section 6). */
    const uint32_t level_B =
       rt->layout.cliques * 256 * (rt->layout.levels + (rt->layout.levels > 1));
    rt->user_start = rt->driver_end + level_B;
