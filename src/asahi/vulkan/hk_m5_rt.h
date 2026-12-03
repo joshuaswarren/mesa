@@ -119,12 +119,16 @@ static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Shipped per-USC resident clique count for compute ray queries: 32 cliques
- * (1,024 thread slots), matching the compiler's per-USC compute occupancy
- * ceiling (agx_occupancy_for_register_count(1).max_threads / 32). Sizing the
- * SCS window to 32 cliques keeps per-USC scratch ~2.7 MiB instead of ~7.4 MiB
- * at 96 cliques; checked against the occupancy table in hk_m5_rt_layout_test. */
-#define HK_M5_RT_SHIPPED_CLIQUES 32u
+/* Shipped per-USC resident clique count for compute ray queries: 28 cliques
+ * (896 thread slots), down from 32 cliques (1,024 thread slots). Sizing the
+ * SCS window to 28 cliques trims per-USC scratch (~2.4 MiB vs ~2.7 MiB at
+ * 32 cliques) while keeping 28 resident warps per USC. On M5 compute shaders,
+ * the hardware intersector requires each workgroup's clique count
+ * (ceil(wg_threads / 32)) to fit inside the declared SCS clique budget, so
+ * hk_nir_lower_m5_ray_queries() falls back to software traversal for compute
+ * workgroups exceeding cliques * 32 threads or with variable workgroup size.
+ * Checked against the occupancy ceiling in hk_m5_rt_layout_test. */
+#define HK_M5_RT_SHIPPED_CLIQUES 28u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */

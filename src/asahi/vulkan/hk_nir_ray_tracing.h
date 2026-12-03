@@ -118,6 +118,7 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader);
  * candidate overflow or invalid ray edge cases. */
 struct hk_m5_rt_hw_config {
    uint64_t scs_layout;
+   uint32_t cliques;
    uint32_t stacks_end;
    uint32_t driver_end;
    uint32_t user_start;

@@ -448,6 +448,9 @@ check_coalesced_opaque(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_coalesced");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q1 = new_query(&b, "q1");
@@ -545,6 +548,9 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
    const bool hw_overlap = which == 0 || which == 1;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_loop_liveness");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q1 = new_query(&b, "q1");
@@ -624,6 +630,9 @@ check_candidate_elision(const struct hk_m5_rt_hw_config *hw, unsigned which)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_candidate_elision");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q = new_query(&b, "q");
@@ -775,6 +784,9 @@ check_aabb_side_effect(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_aabb_side_effect");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q = new_query(&b, "q");
@@ -824,6 +836,9 @@ check_eager_launch(const struct hk_m5_rt_hw_config *hw, unsigned which)
    };
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_eager");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q = new_query(&b, "q");
@@ -880,6 +895,9 @@ check_resume_keeps_committed_t(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_resume_t");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q = new_query(&b, "q");
@@ -922,6 +940,9 @@ check_coalesced_per_site(const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_coalesced_per_site");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
                                           .align_mul = 8);
    nir_def *q_full = new_query(&b, "q_full");
@@ -975,6 +996,71 @@ check_coalesced_per_site(const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+static bool
+check_workgroup_clique_fallback_case(const struct hk_m5_rt_hw_config *hw,
+                                     uint16_t wg_x, uint16_t wg_y, uint16_t wg_z,
+                                     bool variable, bool expect_hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "m5_rq_wg");
+   b.shader->info.workgroup_size[0] = wg_x;
+   b.shader->info.workgroup_size[1] = wg_y;
+   b.shader->info.workgroup_size[2] = wg_z;
+   b.shader->info.workgroup_size_variable = variable;
+
+   nir_def *as = nir_imm_int64(&b, 0x100000);
+   nir_def *rq = new_query(&b, "q");
+   init(&b, rq, as);
+   nir_def *res = use(&b, rq);
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x200000), .write_mask = 1);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after hk_nir_lower_m5_ray_queries wg check");
+
+   unsigned enter_count = 0, intersect_count = 0, rq_left = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_enter_query_agx)
+            ++enter_count;
+         else if (op == nir_intrinsic_intersect_ray_agx)
+            ++intersect_count;
+         else if (op == nir_intrinsic_rq_initialize ||
+                  op == nir_intrinsic_rq_proceed ||
+                  op == nir_intrinsic_rq_load ||
+                  op == nir_intrinsic_rq_confirm_intersection ||
+                  op == nir_intrinsic_rq_generate_intersection ||
+                  op == nir_intrinsic_rq_terminate)
+            ++rq_left;
+      }
+   }
+   CHECK(rq_left == 0);
+   if (expect_hw) {
+      CHECK(enter_count > 0);
+      CHECK(intersect_count > 0);
+   } else {
+      CHECK(enter_count == 0);
+      CHECK(intersect_count == 0);
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_workgroup_clique_fallback(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint16_t max_threads = (uint16_t)(hw->cliques * 32u);
+   return check_workgroup_clique_fallback_case(hw, max_threads, 1, 1, false, true) &&
+          check_workgroup_clique_fallback_case(hw, 28, 32, 1, false, true) &&
+          check_workgroup_clique_fallback_case(hw, max_threads + 1, 1, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, 1024, 1, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, 32, 32, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, 32, 1, 1, true, false) &&
+          check_workgroup_clique_fallback_case(hw, 0, 0, 0, false, false);
+}
+
 int
 main(void)
 {
@@ -990,6 +1076,7 @@ main(void)
    CHECK(hk_m5_rt_layout_ends(packed, &stacks_end, &driver_end, &total_B));
    struct hk_m5_rt_hw_config hw = {
       .scs_layout = packed,
+      .cliques = layout.cliques,
       .stacks_end = stacks_end,
       .driver_end = driver_end,
       .user_start = driver_end + layout.cliques * 256u,
@@ -1008,6 +1095,7 @@ main(void)
    bool ok = check(false, NULL) && check(true, NULL) &&
              check(false, &hw) && check(true, &hw) &&
              check_owner_guard(&hw) &&
+             check_workgroup_clique_fallback(&hw) &&
              check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
