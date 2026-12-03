@@ -3168,7 +3168,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled,
                &key.reserved_preamble, uniform_base,
                agx_chip_agx3_path(dev->chip));
-      if (agx_chip_native_agx3(dev->chip))
+      if (agx_chip_native_or_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_g17p_storage_records,
                   texture_descriptor_size);
    }
@@ -4741,6 +4741,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   &(nir_lower_tex_options){.lower_txf_offset = true,
                                            .lower_txd = true});
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
+      if (agx_chip_g17_m5(dev->chip))
+         NIR_PASS(_, nir, agx_nir_lower_rectangle_lod);
    }
 
    /* Keep API image bindings alive after atomics/stores become global memory
@@ -9428,10 +9430,9 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
    const mesa_shader_stage stage = cs->stage;
-   /* A tessellation evaluation shader run as the vertex shader takes the
-    * pair like the vertex shader. */
-   const bool vertex_stage =
-      stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL;
+   /* A tessellation evaluation shader and a geometry shader's copy program
+    * run as the vertex shader and take the pair like it. */
+   const bool vertex_stage = stage != MESA_SHADER_FRAGMENT;
    const bool resource_pair =
       batch->texture_count[stage] != 0 &&
       (stage == MESA_SHADER_FRAGMENT ||
@@ -9446,7 +9447,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
     * m5-texture-abi-witness-20260913.txt). The resource pair below is that
     * prefix. */
 
-   if (batch->texture_count[stage] && !resource_pair)
+   /* The table is bound for the whole geometry shader, whose copy program
+    * may read none of it. */
+   if (batch->texture_count[stage] && !resource_pair &&
+       stage != MESA_SHADER_GEOMETRY)
       AGX3_PROGRAM_REFUSE("textures without the resource prefix");
    if (resource_pair) {
       if (!batch->stage_uniforms[stage].texture_base ||
