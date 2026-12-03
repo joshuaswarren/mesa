@@ -918,8 +918,9 @@ if with_tests
     executable(
       'hk_m5_rt_layout_test',
       files('tests/test-hk-m5-rt-layout.c'),
-      include_directories : [include_directories('.'), inc_include, inc_src],
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir_headers, idep_mesautil],
+      link_with : [libasahi_compiler],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],

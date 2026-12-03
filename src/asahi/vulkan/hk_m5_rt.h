@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -54,8 +55,8 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_AABB_SLOT          560u
 #define HK_M5_RT_SERIAL_SLOT_BASE   768u
 #define HK_M5_RT_SERIAL_SLOT_COUNT  64u
-#define HK_M5_RT_TRI_CTRL     UINT64_C(0x800003d000000000)
-#define HK_M5_RT_AABB_CTRL    UINT64_C(0x800001d000000000)
+#define HK_M5_RT_TRI_CTRL     UINT64_C(0x800001c000000000)
+#define HK_M5_RT_AABB_CTRL    UINT64_C(0x800001c000000000)
 #define HK_M5_RT_NOP_CTRL     UINT64_C(0x8000016000000000)
 #define HK_M5_RT_NONLEAF_CTRL UINT64_C(0x8000015000000000)
 #define HK_M5_RT_SERIAL_CTRL  UINT64_C(0x8000018000000000)
@@ -74,8 +75,8 @@ struct drm_asahi_cmd_compute_with_prior;
  *   +0x40..+0x1ff 14 candidate slots x 32 bytes:
  *                 {t, u, v, prim}, {geom, cflags, inst_lo, inst_hi}
  *                 cflags: bit 0 frontface, bit 1 is_aabb, bit 2 opaque.
- * With max_parallel_leaves_log2 = 2 (up to 4 leaves/ray, 8 hits/wave),
- * suspending whenever cand_count > 6 guarantees 6 + 8 = 14 <= MAX_CANDS
+ * With max_parallel_leaves_log2 = 0 (1 leaf/ray, at most 2 hits/wave),
+ * suspending whenever cand_count > 12 guarantees 12 + 2 = 14 <= MAX_CANDS
  * (zero candidate overflow). */
 #define HK_M5_RT_S10_STRIDE_B        512u
 #define HK_M5_RT_S10_FLAGS_B         0x08u
@@ -86,7 +87,11 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_S10_CANDS_B         0x40u
 #define HK_M5_RT_S10_CAND_STRIDE_B   32u
 #define HK_M5_RT_S10_MAX_CANDS       14u
-#define HK_M5_RT_S10_SUSPEND_THRESH  6u
+#define HK_M5_RT_S10_SUSPEND_THRESH  12u
+#define HK_M5_RT_S10_MAX_WAVE_HITS   2u
+static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
+                 HK_M5_RT_S10_MAX_CANDS,
+              "a wave cannot overflow the candidate slots");
 
 #define HK_M5_RT_S10_CAND_MASK       0xffu
 #define HK_M5_RT_S10_OVERFLOW        (1u << 8)
@@ -113,6 +118,13 @@ struct drm_asahi_cmd_compute_with_prior;
 /* The programs' code. Entries name 64-byte-aligned addresses in it. */
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
+
+/* Shipped per-USC resident clique count for compute ray queries: 32 cliques
+ * (1,024 thread slots), matching the compiler's per-USC compute occupancy
+ * ceiling (agx_occupancy_for_register_count(1).max_threads / 32). Sizing the
+ * SCS window to 32 cliques keeps per-USC scratch ~2.7 MiB instead of ~7.4 MiB
+ * at 96 cliques; checked against the occupancy table in hk_m5_rt_layout_test. */
+#define HK_M5_RT_SHIPPED_CLIQUES 32u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
