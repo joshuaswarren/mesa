@@ -2642,6 +2642,11 @@ hk_cmd_build_acceleration_structures(
    }
 
 
+   /* Flush pending deferred image clears before the split and before
+    * cmd->sync.as_build masks graphics barriers, so later graphics passes
+    * still wait on the clear while overlapping the acceleration-structure
+    * build. */
+   hk_flush_deferred_clears(cmd);
    hk_sync_end_cs_if_gfx_waits(cmd);
    const bool was_sync_as_build = cmd->sync.as_build;
    cmd->sync.as_build = true;
