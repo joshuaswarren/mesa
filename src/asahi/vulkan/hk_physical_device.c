@@ -2814,11 +2814,11 @@ hk_GetPhysicalDeviceMemoryProperties2(
                }
             }
 
-            /* On a failed query or a sub-MiB estimate, report only what the
-             * application already holds. Every advertised heap needs a
-             * positive budget, even when it is empty. */
-            if (budget == 0)
-               budget = allocated;
+            /* The budget includes what the application already holds, also
+             * on a failed query and when rounding down to MiB would drop
+             * below it. Every advertised heap needs a positive budget, even
+             * when it is empty. */
+            budget = MAX2(budget, allocated);
             p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 

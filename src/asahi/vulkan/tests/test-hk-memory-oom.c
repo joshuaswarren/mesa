@@ -508,7 +508,7 @@ test_budget_admission(struct hk_device *dev)
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct hk_memory_heap *heap = &pdev->mem_heaps[0];
    const uint64_t gib = 1024 * MIB;
-   VkDeviceMemory memory, held;
+   VkDeviceMemory memory, held, small;
 
    passing = 1024;
    limited = false;
@@ -575,6 +575,12 @@ test_budget_admission(struct hk_device *dev)
                                                2 * gib) - 2 * gib);
    fake_available = 512 * MIB;
    check_budget(dev, "8 GiB RAM, 2 GiB in use, 512 MiB free", 0);
+
+   /* Allocations under 1 MiB always pass. The budget still covers a usage
+    * that is not a whole number of MiB. */
+   assert(alloc(dev, 64 * 1024, &small) == VK_SUCCESS);
+   check_budget(dev, "8 GiB RAM, 2 GiB + 64 KiB in use, 512 MiB free", 0);
+   hk_FreeMemory(hk_device_to_handle(dev), small, &allocator);
    hk_FreeMemory(hk_device_to_handle(dev), held, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
