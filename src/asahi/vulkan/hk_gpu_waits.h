@@ -128,10 +128,18 @@ bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                        const struct vk_sync *sync,
                        uint64_t floor[HK_SYNC_NUM_SQ]);
 
-/* Hold the tracker lock across fence installation and publication of its
- * tags. This also orders observation, reset, export and destruction with
- * the publication. A zero queue_point records timeline provenance only. */
-void hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count);
+/* Around a submission that installs signal payloads: begin drops the
+ * records of its binary signals before the payloads can change, end
+ * publishes the new records once they are installed (or forgets them on
+ * failure). Each takes the tracker lock briefly; the lock is not held across
+ * the installation, so submissions to other queues and host waits do not
+ * wait for the kernel. Until end, a wait that completes on a new binary
+ * payload finds no record and credits nothing. Timeline records are kept:
+ * a timeline reaches a value only after every earlier point, so a wait
+ * credits only points it has passed. A zero queue_point records timeline
+ * provenance only. */
+void hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count,
+                               const struct vk_sync_signal *signals);
 void hk_gpu_waits_forget_submit_signals(struct hk_device *dev,
                                        uint32_t signal_count,
                                        const struct vk_sync_signal *signals);

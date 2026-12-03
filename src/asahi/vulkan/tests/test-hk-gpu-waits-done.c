@@ -32,7 +32,6 @@ static struct hk_queue *mock_wait_submit_queue;
 static uint64_t mock_wait_submit_point;
 static VkResult mock_opaque_fd_result = VK_SUCCESS;
 static VkResult mock_forward_result;
-static bool mock_forward_expect_tag;
 
 static const struct hk_sync_done_tag *
 find_done_tag(const struct hk_gpu_waits *gw, const struct vk_sync *sync)
@@ -55,7 +54,7 @@ publish_completion(struct hk_device *dev, struct hk_queue *queue,
                    uint64_t point, uint32_t count,
                    const struct vk_sync_signal *signals)
 {
-   hk_gpu_waits_begin_submit(dev, count);
+   hk_gpu_waits_begin_submit(dev, count, signals);
    hk_gpu_waits_end_submit(dev, queue, count, signals, VK_SUCCESS, true, point);
 }
 
@@ -367,9 +366,8 @@ mock_forward_signals(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit)
 {
    struct vk_sync *sync = submit->signals[0].sync;
-   simple_mtx_assert_locked(&dev->gpu_waits.lock);
-   T("forward sees only the previous completion tag after a successful submit",
-     has_done_tag(&dev->gpu_waits, sync) == mock_forward_expect_tag);
+   T("forward sees no completion tag of the binary payload it replaces",
+     !has_done_tag(&dev->gpu_waits, sync));
    return mock_forward_result;
 }
 
@@ -382,7 +380,6 @@ test_submit_signal_failure(void)
    struct vk_queue_submit submit = {.signal_count = 1, .signals = &signal};
 
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
-   mock_forward_expect_tag = false;
    mock_forward_result = VK_ERROR_UNKNOWN;
    T("forwarding an error fence preserves the failed submit result",
      hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit,
@@ -393,7 +390,6 @@ test_submit_signal_failure(void)
         VK_SUCCESS && p_atomic_read(&f->q1.drm.signalled_value) == 1);
 
    publish_completion(&f->dev, &f->q1, 3, 1, &signal);
-   mock_forward_expect_tag = true;
    T("a failed transfer propagates its error and removes completion tags",
      hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit, VK_SUCCESS,
                                      true, 4, mock_forward_signals) ==
@@ -434,13 +430,19 @@ static VkResult
 mock_install_signal(struct hk_device *dev, struct hk_queue *queue,
                     struct vk_queue_submit *submit)
 {
-   simple_mtx_assert_locked(&dev->gpu_waits.lock);
    T("the new binary point is unpublished before the fence is installed",
      p_atomic_read(&dev->gpu_waits.done_seq) == 1);
+   T("the replaced binary payload has no completion tag during installation",
+     !has_done_tag(&dev->gpu_waits, submit->signals[0].sync));
    if (thrd_create(&mock_install_waiter, wait_on_old_payload,
                    mock_install_race) != thrd_success)
       abort();
    thread_gate_wait(&mock_install_race->gate);
+   /* The waiter observes its wait while the fence is being installed: the
+    * tracker lock is not held across the installation. */
+   thrd_join(mock_install_waiter, NULL);
+   T("a wait that completes during installation credits nothing",
+     p_atomic_read(&queue->drm.signalled_value) == 1);
    return VK_SUCCESS;
 }
 
@@ -463,13 +465,12 @@ test_wait_during_install(bool forward)
 
    VkResult result = VK_SUCCESS;
    if (!forward) {
-      hk_gpu_waits_begin_submit(&f->dev, 1);
+      hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
       result = mock_install_signal(&f->dev, &f->q1, &submit);
    }
    result = hk_queue_finish_submit_signals(
       &f->dev, &f->q1, &submit, result, true, 2,
       forward ? mock_install_signal : NULL);
-   thrd_join(mock_install_waiter, NULL);
    mock_wait_gate = NULL;
    mock_install_race = NULL;
    thread_gate_finish(&race.gate);

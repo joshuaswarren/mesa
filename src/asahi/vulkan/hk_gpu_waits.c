@@ -661,11 +661,33 @@ gw_note_completion_locked(struct hk_gpu_waits *gw, struct hk_queue *queue,
 }
 
 void
-hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count)
+hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count,
+                          const struct vk_sync_signal *signals)
 {
    struct hk_gpu_waits *gw = &dev->gpu_waits;
-   if (signal_count && (gw->enabled || gw->done_enabled))
-      simple_mtx_lock(&gw->lock);
+   if (!signal_count || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   simple_mtx_lock(&gw->lock);
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      if (!(vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE))
+         gw_forget_locked(gw, signals[i].sync);
+   }
+   simple_mtx_unlock(&gw->lock);
+}
+
+static void
+gw_forget_submit_signals_locked(struct hk_gpu_waits *gw, uint32_t signal_count,
+                                const struct vk_sync_signal *signals)
+{
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      const struct vk_sync *sync = signals[i].sync;
+      gw_forget_locked(gw, sync);
+      /* A failed transfer can have installed some of the output fences. */
+      if (!gw->done_timeline_disabled &&
+          (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+         gw_disable_timeline_locked(gw);
+   }
 }
 
 void
@@ -676,15 +698,9 @@ hk_gpu_waits_forget_submit_signals(struct hk_device *dev, uint32_t signal_count,
    if (!signal_count || (!gw->enabled && !gw->done_enabled))
       return;
 
-   simple_mtx_assert_locked(&gw->lock);
-   for (uint32_t i = 0; i < signal_count; ++i) {
-      const struct vk_sync *sync = signals[i].sync;
-      gw_forget_locked(gw, sync);
-      /* A failed transfer can have installed some of the output fences. */
-      if (!gw->done_timeline_disabled &&
-          (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
-         gw_disable_timeline_locked(gw);
-   }
+   simple_mtx_lock(&gw->lock);
+   gw_forget_submit_signals_locked(gw, signal_count, signals);
+   simple_mtx_unlock(&gw->lock);
 }
 
 void
@@ -697,12 +713,12 @@ hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
    if (!signal_count || (!gw->enabled && !gw->done_enabled))
       return;
 
-   simple_mtx_assert_locked(&gw->lock);
+   simple_mtx_lock(&gw->lock);
    if (result == VK_SUCCESS) {
       gw_note_signals_locked(gw, queue, binary_eligible, signal_count, signals);
       gw_note_completion_locked(gw, queue, queue_point, signal_count, signals);
    } else {
-      hk_gpu_waits_forget_submit_signals(dev, signal_count, signals);
+      gw_forget_submit_signals_locked(gw, signal_count, signals);
    }
    simple_mtx_unlock(&gw->lock);
 }

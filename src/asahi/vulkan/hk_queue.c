@@ -3115,7 +3115,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       (!sib_target || kernel_cumulative);
 
    if (has_signals && !forward_signals)
-      hk_gpu_waits_begin_submit(dev, submit->signal_count);
+      hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
 
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {

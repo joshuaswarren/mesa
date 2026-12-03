@@ -299,9 +299,9 @@ hk_queue_finish_submit_signals(
                        struct vk_queue_submit *))
 {
    /* With fallback transfers, this is where the payload becomes visible.
-    * The direct path already holds the lock from before the submit ioctl. */
+    * The direct path began before the submit ioctl. */
    if (forward) {
-      hk_gpu_waits_begin_submit(dev, submit->signal_count);
+      hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
       if (result != VK_SUCCESS)
          hk_gpu_waits_forget_submit_signals(dev, submit->signal_count,
                                            submit->signals);
