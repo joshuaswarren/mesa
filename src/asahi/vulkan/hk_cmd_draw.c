@@ -504,11 +504,6 @@ hk_bg_load_texture_desc(const struct hk_image_view *view, bool layered,
                   : &view->planes[0].background;
 }
 
-/* Build the BG or EOT program of an AGX_G17P_MRT_MIXED layout. Only the
- * targets the operation touches are numbered, each keeping its framebuffer
- * tile offset. Reloads are numbered before clears: a reload reads its texture
- * and sampler pointers from uniform halves 0..7, which the clear value of a
- * target zero would otherwise overlap at halves 4..11. */
 struct hk_g17p_bg_eot_dev_cache;
 
 static uint64_t
@@ -524,6 +519,11 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
                        struct hk_g17p_bg_eot_dev_cache *dc,
                        const struct hk_ioto_reservation *r, size_t length);
 
+/* Build the BG or EOT program of an AGX_G17P_MRT_MIXED layout. Only the
+ * targets the operation touches are numbered, each keeping its framebuffer
+ * tile offset. Reloads are numbered before clears: a reload reads its texture
+ * and sampler pointers from uniform halves 0..7, which the clear value of a
+ * target zero would otherwise overlap at halves 4..11. */
 static struct hk_bg_eot
 hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                            const struct agx_bg_eot_key *framebuffer_key,
@@ -914,19 +914,39 @@ hk_g17p_bg_eot_ops_uniform(const struct agx_bg_eot_key *key)
  * application that re-records each frame (the depth-2 benchmark, most games)
  * regenerates and republishes its background and end-of-tile launch programs
  * for every pass: about a third of the host-side recording cost of a light
- * pass (frg-codegen/v4/hostpath profile). For the single-attachment,
- * unspilled, non-resolving layouts the RT0 builder handles, the programs
- * depend only on the BG/EOT key, the attachment's clear value and ops, and the
- * descriptors of its image view -- all value-compared below -- plus
- * device-lifetime state (the precompiled BG/EOT shaders, rodata). Build those
- * programs and their argument blocks once into device-lifetime memory and
- * reuse them from any command buffer. Entries are immutable and never freed
- * before the device; the cache stops growing at a fixed bound. */
+ * pass (frg-codegen/v4/hostpath profile). For the layouts
+ * hk_g17p_bg_eot_dev_key_init() admits, the programs depend only on the BG/EOT
+ * key, each attachment's clear value and ops, and the descriptors of its image
+ * views -- all value-compared below -- plus device-lifetime state (the
+ * precompiled BG/EOT shaders, rodata). Build those programs and their argument
+ * blocks once into device-lifetime memory and reuse them from any command
+ * buffer. Entries are immutable and never freed before the device; the cache
+ * stops growing at a fixed bound. */
 #define HK_G17P_BG_EOT_DEV_ENTRIES       512
 #define HK_G17P_BG_EOT_DEV_CHUNK         (64 * 1024)
 #define HK_G17P_BG_EOT_DEV_MAX_CHUNKS    16
 #define HK_G17P_BG_EOT_DEV_PROGRAM_MAX   1024
 #define HK_G17P_BG_EOT_DEV_DATA_MAX      768
+
+/* Multi-target and resolving passes may use half of the entries, so that they
+ * cannot crowd out the single-target passes. */
+#define HK_G17P_BG_EOT_DEV_MAX_MULTI     (HK_G17P_BG_EOT_DEV_ENTRIES / 2)
+
+/* The largest program a builder reserves, and the most argument data one
+ * program uploads: eight clear values, the texture table of eight reloads and
+ * its two pointers, with room to align each. */
+static_assert(AGX_IOTO_G17P_OCTA_BACKGROUND_PROGRAM_MAX_SIZE <=
+                    HK_G17P_BG_EOT_DEV_PROGRAM_MAX &&
+                 AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE <=
+                    HK_G17P_BG_EOT_DEV_PROGRAM_MAX &&
+                 AGX_IOTO_G17P_OCTA_EOT_PROGRAM_MAX_SIZE <=
+                    HK_G17P_BG_EOT_DEV_PROGRAM_MAX,
+              "G17P BG/EOT program room");
+static_assert(HK_MAX_RTS * sizeof(VkClearColorValue) +
+                    (2 * HK_MAX_RTS - 1) * AGX_TEXTURE_GEN9_LENGTH +
+                    2 * sizeof(uint64_t) + 3 * 32 <=
+                 HK_G17P_BG_EOT_DEV_DATA_MAX,
+              "G17P BG/EOT argument room");
 
 #define HK_DEV_ATT_PRESENT               (1u << 0)
 #define HK_DEV_ATT_EOT_PBE_VALID         (1u << 1)
@@ -984,7 +1004,7 @@ struct hk_g17p_bg_eot_dev_cache {
    simple_mtx_t lock;
    struct hk_g17p_bg_eot_arena program, data;
    struct agx_bo *bos[2 * HK_G17P_BG_EOT_DEV_MAX_CHUNKS];
-   unsigned bo_count, count;
+   unsigned bo_count, count, multi_count;
    bool full;
    /* Open-addressed index: entry number + 1, or 0 when free. */
    uint16_t index[2 * HK_G17P_BG_EOT_DEV_ENTRIES];
@@ -1106,7 +1126,7 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
 }
 
 /* Fill the value key of a render pass whose BG/EOT programs depend only on
- * the pass layout, attachment ops/clear values, and view descriptors. On G17P
+ * the pass layout, attachment ops/clear values, and view descriptors. On AGX3B
  * this covers single-RT, MRT > 1, mixed-MRT, spilled-MRT, and full-area MSAA
  * resolve passes; M5 retains its single-RT non-resolving gate. */
 static bool
@@ -1273,6 +1293,13 @@ hk_g17p_bg_eot_dev_insert(struct hk_g17p_bg_eot_dev_cache *dc,
 {
    if (dc->count >= HK_G17P_BG_EOT_DEV_ENTRIES)
       return NULL;
+   const bool multi =
+      dk->color_attachment_count > 1 ||
+      (dk->color_attachment_count == 1 &&
+       (dk->att[0].flags & HK_DEV_ATT_HAS_RESOLVE));
+   if (multi && dc->multi_count >= HK_G17P_BG_EOT_DEV_MAX_MULTI)
+      return NULL;
+   dc->multi_count += multi;
    const unsigned mask = ARRAY_SIZE(dc->index) - 1;
    unsigned i = hash & mask;
    while (dc->index[i])
@@ -3238,7 +3265,9 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                   next_state |= BITFIELD_BIT(4 + variant);
                __atomic_store_n(&de->variant_state, next_state,
                                 __ATOMIC_RELEASE);
-            } else if (!program.usc || !in_device) {
+            } else if (!program.usc) {
+               /* Give the room of a failed build back. A program built outside
+                * the device memory may still read arguments uploaded to it. */
                dc->program.cursor = saved_prog_cursor;
                dc->data.cursor = saved_data_cursor;
             }
