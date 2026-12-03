@@ -1761,25 +1761,13 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
                   grow -= agx_index_size_16(I->src[si]);
             }
          }
-         const signed node_fwd_cap =
-            (hoist_loads && cap > 0 &&
-             nodes[i]->instr->op == AGX_OPCODE_DEVICE_LOAD)
-               ? eff_fwd_cap + 6
-               : (hoist_loads && cap > 0 && ready[i] <= cycle + alu_latency)
-                    ? eff_fwd_cap + 12
-                    : eff_fwd_cap;
          const bool fits =
-            fwd_cap <= 0 || grow <= 0 || live + grow <= node_fwd_cap;
+            fwd_cap <= 0 || grow <= 0 || live + grow <= eff_fwd_cap;
          bool better;
          if (best < 0)
             better = true;
          else if (fits != best_fits)
             better = fits;
-         else if (hoist_loads && cap > 0 && fits &&
-                  (t > cycle + alu_latency) != (best_t > cycle + alu_latency) &&
-                  nodes[i]->instr->op != AGX_OPCODE_DEVICE_LOAD &&
-                  nodes[best]->instr->op != AGX_OPCODE_DEVICE_LOAD)
-            better = (t <= cycle + alu_latency);
          else if (!fits && grow != best_grow)
             better = grow < best_grow;
          else if (hoist_samples) {
@@ -2940,117 +2928,62 @@ agx_ilp_schedule(agx_context *ctx)
                 * loads must fit inside the program's current occupancy step. */
                static const unsigned flat_windows[] = {8, 6, 4, 2, 1};
                static const unsigned chained_windows[] = {12, 8, 4, 2, 1};
-               static const unsigned coopmat_windows[] = {12, 8, 6, 4, 2, 1};
                const bool chained =
                   ctx->key->has_scratch &&
                   (!ctx->nir || !ctx->nir->info.internal) &&
                   ilp_block_has_chained_loads(ctx, block, memctx);
-               const bool agx3b_compute =
-                  ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-                  ctx->stage == MESA_SHADER_COMPUTE;
-               /* On AGX3B compute, cap load-hoist register growth inside the
-                * shader's occupancy step so memory-bound decode kernels never
-                * lose threads/core. For cooperative-matrix kernels with fixed
-                * workgroup size, extend to the highest register step that
-                * preserves floor(max_threads / tpw) resident workgroups/core. */
-               signed agx3b_wg_cap = chained_step_cap;
-               if (agx3b_compute &&
-                   program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= (signed)budget) {
-                  struct agx_occupancy occ = agx_occupancy_for_register_count(
-                     program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN);
-                  signed best_top = (signed)occ.max_registers;
-                  if (ctx->nir && !ctx->nir->info.workgroup_size_variable &&
-                      ctx->nir->info.cs.has_cooperative_matrix) {
-                     const unsigned tpw = ctx->nir->info.workgroup_size[0] *
-                                          ctx->nir->info.workgroup_size[1] *
-                                          ctx->nir->info.workgroup_size[2];
-                     if (tpw > 0) {
-                        const unsigned cur_wgs = occ.max_threads / tpw;
-                        while (occ.max_registers < budget) {
-                           struct agx_occupancy nxt =
-                              agx_occupancy_for_register_count(occ.max_registers + 1);
-                           if (nxt.max_registers > budget ||
-                               (nxt.max_threads / tpw) < cur_wgs)
-                              break;
-                           best_top = (signed)nxt.max_registers;
-                           occ = nxt;
-                        }
-                     }
-                  }
-                  agx3b_wg_cap = MIN2(best_top - 6,
-                                      (signed)budget - AGX_ILP_FS_SAMPLE_SLACK);
-               }
-               const bool agx3b_coopmat_wide =
-                  agx3b_compute && !chained &&
-                  ctx->nir && ctx->nir->info.cs.has_cooperative_matrix &&
-                  loads >= 32 && agx3b_wg_cap > 0;
                const unsigned *windows =
-                  chained ? chained_windows
-                          : (agx3b_coopmat_wide ? coopmat_windows : flat_windows);
+                  chained ? chained_windows : flat_windows;
                const unsigned nwindows =
                   chained ? ARRAY_SIZE(chained_windows)
-                          : (agx3b_coopmat_wide ? ARRAY_SIZE(coopmat_windows)
-                                                : ARRAY_SIZE(flat_windows));
-               /* Allow room for the load window's operands and results. */
+                          : ARRAY_SIZE(flat_windows);
+               /* Allow room for the load window's operands and results. On
+                * AGX3B compute, keep dynamic load-hoist growth inside the
+                * shader's current occupancy step (chained_step_cap) so
+                * memory-bound kernels do not drop resident threads per core. */
                const signed dyn_growth = dynamic
                   ? ilp_dynamic_growth(program_peak, peak, budget,
                                        AGX_ILP_FS_SAMPLE_HALVES)
                   : MAX2(load_cap - peak, 0);
                const signed load_growth =
-                  (dynamic && agx3b_compute && agx3b_wg_cap > 0)
-                     ? MIN2(dyn_growth, MAX2(agx3b_wg_cap - peak, 0))
+                  (dynamic &&
+                   ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                   chained_step_cap > 0)
+                     ? MIN2(dyn_growth, MAX2(chained_step_cap - peak, 0))
                      : dyn_growth;
                const bool m5_load_loop =
                   m5_compute && !ctx->key->dev.emit_agx3d &&
                   in_loop[block->index] && device_loads > 4;
                const signed loop_load_cap =
                   m5_load_loop ? MAX2(device_load_cap, next_step_cap)
-                               : (agx3b_coopmat_wide ? agx3b_wg_cap : device_load_cap);
+                               : device_load_cap;
                const bool wide_flat =
                   ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                     device_loads == loads && loads > 4 &&
                     device_load_cap > peak) ||
-                   agx3b_coopmat_wide ||
                    (m5_load_loop && loop_load_cap > peak));
                const signed step_cap = small_loop_loads || !chained
                                           ? loop_load_cap : chained_step_cap;
                /* Each window first tries interleaving independent ALU chains
-                * while loads are in flight, then the source order. Large
-                * multi-tile cooperative-matrix loops (loads >= 32) also retry
-                * tighter forward caps so wide shared-load windows stay inside
-                * the whole-workgroup occupancy ceiling. */
+                * while loads are in flight, then the source order. */
                bool scheduled = false;
-               static const signed cm_fcaps[] = {
-                  AGX_ILP_FS_SAMPLE_HALVES, 30, 28, 26, 24
-               };
-               const bool cm_fcap_retry = agx3b_coopmat_wide && loads >= 32;
-               const unsigned nfwd = cm_fcap_retry ? ARRAY_SIZE(cm_fcaps) : 1;
-               for (unsigned fi = 0; fi < nfwd && !scheduled; ++fi) {
-                  const signed fcap = cm_fcap_retry
-                                         ? cm_fcaps[fi]
-                                         : AGX_ILP_FS_SAMPLE_HALVES;
-                  for (unsigned w = 0; w < nwindows && !scheduled; ++w) {
-                     if (!chained && windows[w] > 4 && !wide_flat)
-                        continue;
-                     if (cm_fcap_retry && fi + 1 < nfwd && windows[w] < 6)
-                        continue;
+               for (unsigned w = 0; w < nwindows && !scheduled; ++w) {
+                  if (!chained && windows[w] > 4 && !wide_flat)
+                     continue;
 
-                     const bool occ_cap = windows[w] > 4 || small_loop_loads;
-                     const signed w_growth =
-                        occ_cap ? MIN2(load_growth, MAX2(step_cap - peak, 0))
-                                : load_growth;
-                     if (occ_cap && w_growth <= 0 && !agx3b_coopmat_wide)
-                        continue;
-                     for (unsigned pass = 0; pass < 2 && !scheduled; ++pass) {
-                        scheduled = ilp_schedule_block(
-                           ctx, block, memctx, native_uniforms, alu_latency,
-                           16 * alu_latency, w_growth,
-                           agx3b_coopmat_wide ? agx3b_wg_cap : 0,
-                           agx3b_coopmat_wide ? size16 : NULL,
-                           false, true, fcap, windows[w], false, true, true,
-                           false, false, pass == 0, chained, false, false,
-                           false, false, &dag_state);
-                     }
+                  const bool occ_cap = windows[w] > 4 || small_loop_loads;
+                  const signed w_growth =
+                     occ_cap ? MIN2(load_growth, MAX2(step_cap - peak, 0))
+                             : load_growth;
+                  if (occ_cap && w_growth <= 0)
+                     continue;
+                  for (unsigned pass = 0; pass < 2 && !scheduled; ++pass) {
+                     scheduled = ilp_schedule_block(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        16 * alu_latency, w_growth, 0, NULL, false, true,
+                        AGX_ILP_FS_SAMPLE_HALVES, windows[w], false, true, true,
+                        false, false, pass == 0, chained, false, false, false,
+                        false, &dag_state);
                   }
                }
             } else {
