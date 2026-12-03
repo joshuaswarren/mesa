@@ -2358,3 +2358,107 @@ TEST(SharedByteOffsets, BitfieldSlicesMergeBeforeDisjointIorFusion)
       ralloc_free(b.shader);
    }
 }
+
+/* Every implementation numbers its SSA defs from zero, so range bounds must not
+ * be carried from the main shader into the preamble (or back). Both bodies
+ * below are numbered alike and differ only in how tightly idx is bounded. */
+TEST(SharedByteOffsets, BitfieldSlicesRangesPerImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-per-impl");
+   nir_function *fn = nir_function_create(b.shader, "preamble");
+   fn->is_preamble = true;
+   nir_builder p = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+
+   struct body {
+      nir_intrinsic_instr *wrap, *mask;
+   };
+   auto build = [](nir_builder *pb, uint32_t wrap_mask, uint32_t shift_mask) {
+      nir_builder &b = *pb;
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+      /* ushr(ishl(v, 12), 4) -> ishl(v, 8) only when v << 12 cannot wrap. */
+      nir_def *v = nir_iand_imm(&b, idx, wrap_mask);
+      nir_def *wrap = nir_ushr_imm(&b, nir_ishl_imm(&b, v, 12), 4);
+
+      /* The extract at s + 4 is only in range when s <= 26. */
+      nir_def *s = nir_iand_imm(&b, idx, shift_mask);
+      nir_def *mask = nir_ior(&b, nir_ubitfield_extract_imm(&b, x, 0, 4),
+                              nir_iand_imm(&b, nir_ushr(&b, y, s), 0x30u));
+      return body{
+         nir_store_global(&b, wrap, nir_imm_int64(&b, 0), .align_mul = 4),
+         nir_store_global(&b, mask, nir_imm_int64(&b, 4), .align_mul = 4),
+      };
+   };
+
+   const body main = build(&b, 0xffu, 7u);
+   const body preamble = build(&p, 0x0fffffffu, 31u);
+   nir_foreach_function_impl(impl, b.shader)
+      nir_index_ssa_defs(impl);
+
+   const uint32_t push[3] = {0x12345678u, 0xffffffffu, 0xffffffffu};
+   const uint32_t before[4] = {
+      eval_u32_def(main.wrap->src[0].ssa, push),
+      eval_u32_def(main.mask->src[0].ssa, push),
+      eval_u32_def(preamble.wrap->src[0].ssa, push),
+      eval_u32_def(preamble.mask->src[0].ssa, push),
+   };
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-per-impl");
+
+   /* eval_u32_def() also rejects an extract offset that reaches 32. */
+   EXPECT_EQ(eval_u32_def(main.wrap->src[0].ssa, push), before[0]);
+   EXPECT_EQ(eval_u32_def(main.mask->src[0].ssa, push), before[1]);
+   EXPECT_EQ(eval_u32_def(preamble.wrap->src[0].ssa, push), before[2]);
+   EXPECT_EQ(eval_u32_def(preamble.mask->src[0].ssa, push), before[3]);
+
+   /* The main body still fuses; the preamble keeps its shift and its ior. */
+   EXPECT_EQ(nir_def_as_alu(main.mask->src[0].ssa)->op, nir_op_imadshl_agx);
+   EXPECT_EQ(nir_def_as_alu(preamble.mask->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
+
+/* Overlaps that only show up through a carry or through a masked shift: both
+ * must keep their ior. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorOverlap)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-overlap");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* 3 + (3 << 1) carries into bit 3, which neither part of the sum sets. */
+   nir_def *sum =
+      nir_imadshl_agx(&b, nir_iand_imm(&b, x, 3u), nir_imm_int(&b, 1),
+                      nir_iand_imm(&b, y, 3u), nir_imm_int(&b, 1));
+   nir_def *carry =
+      nir_ior(&b, sum, nir_ishl_imm(&b, nir_iand_imm(&b, z, 1u), 3));
+
+   /* The shift is bounded, but both operands can set bit 4. */
+   nir_def *shifted = nir_ushr(&b, y, nir_iand_imm(&b, z, 7u));
+   nir_def *masked =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x1fu), nir_iand_imm(&b, shifted, 0x30u));
+
+   nir_intrinsic_instr *st[2] = {
+      nir_store_global(&b, carry, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, masked, nir_imm_int64(&b, 4), .align_mul = 4),
+   };
+
+   const uint32_t push[3] = {0x13u, 0x23u, 1u};
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_validate_shader(b.shader, "bitfield-slices-overlap");
+
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+   EXPECT_EQ(nir_def_as_alu(st[0]->src[0].ssa)->op, nir_op_ior);
+   EXPECT_EQ(nir_def_as_alu(st[1]->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
