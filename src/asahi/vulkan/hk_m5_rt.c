@@ -916,7 +916,7 @@ hk_m5_rt_init(struct hk_device *dev)
     * The 512-byte driver payload holds the per-ray query state, committed
     * opaque hit, and up to 14 non-opaque/AABB candidates. */
    rt->layout = (struct hk_m5_rt_layout){
-      .cliques = 32,
+      .cliques = HK_M5_RT_SHIPPED_CLIQUES,
       .depth = 232,
       .levels = 1,
       .user_B = 0,

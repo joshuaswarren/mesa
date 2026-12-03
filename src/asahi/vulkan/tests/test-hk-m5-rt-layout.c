@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "agx_compile.h"
 #include "hk_m5_rt.h"
 
 #define CHECK(cond)                                                               do {                                                                              if (!(cond)) {                                                                    fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,                      #cond);                                                                return 1;                                                                   }                                                                           } while (0)
@@ -15,9 +16,12 @@
 int
 main(void)
 {
-   /* Shipped M5 layout: 96 cliques, depth 232, 1 level, 512 B driver payload. */
+   /* Shipped M5 layout: 32 cliques (1,024 thread slots), depth 232, 1 level,
+    * 512 B driver payload. Verify against the compiler occupancy table ceiling. */
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES * 32u ==
+         agx_occupancy_for_register_count(1).max_threads);
    const struct hk_m5_rt_layout shipped = {
-      .cliques = 32,
+      .cliques = HK_M5_RT_SHIPPED_CLIQUES,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
@@ -27,10 +31,10 @@ main(void)
    CHECK(shipped_packed == UINT64_C(0x02000000200100e8));
    uint32_t stacks, driver, total;
    CHECK(hk_m5_rt_layout_ends(shipped_packed, &stacks, &driver, &total));
-   CHECK(stacks == 0x68000u + 1024u * 232u * 8u);
-   CHECK(driver == stacks + 1024u * 512u);
+   CHECK(stacks == 0x68000u + HK_M5_RT_SHIPPED_CLIQUES * 32u * 232u * 8u);
+   CHECK(driver == stacks + HK_M5_RT_SHIPPED_CLIQUES * 32u * 512u);
    CHECK(driver <= 0xffffffu);
-   CHECK(total == driver + 32u * 256u);
+   CHECK(total == driver + HK_M5_RT_SHIPPED_CLIQUES * 256u);
 
    const struct hk_m5_rt_layout l = {
       .cliques = 96, .depth = 64, .levels = 1, .user_B = 0, .driver_B = 128,

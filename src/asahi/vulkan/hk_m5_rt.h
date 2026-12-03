@@ -114,6 +114,13 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
+/* Shipped per-USC resident clique count for compute ray queries: 32 cliques
+ * (1,024 thread slots), matching the compiler's per-USC compute occupancy
+ * ceiling (agx_occupancy_for_register_count(1).max_threads / 32). Sizing the
+ * SCS window to 32 cliques keeps per-USC scratch ~2.5 MiB instead of ~7.5 MiB
+ * at 96 cliques; checked against the occupancy table in hk_m5_rt_layout_test. */
+#define HK_M5_RT_SHIPPED_CLIQUES 32u
+
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
    uint32_t depth;    /* per-thread stack entries, 8 bytes each */
