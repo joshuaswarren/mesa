@@ -13,8 +13,9 @@
  * ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION=1 the shim reports a kernel without
  * it, whose render validation refuses a single-layer multisample render with
  * compressed ZLS with EOPNOTSUPP, so a compressed multisample depth buffer
- * fails the run there. This test does not execute GPU work or compare
- * rendered pixels.
+ * fails the run there. CPU transfers of compressed colour images must render
+ * through their staging image too. This test does not execute GPU work or
+ * compare rendered pixels.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -27,6 +28,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/box.h"
 #include "util/driconf.h"
 #include "util/u_inlines.h"
 #include "util/u_simple_shaders.h"
@@ -101,6 +103,36 @@ render(struct pipe_screen *screen, struct pipe_context *pipe,
 
    struct pipe_framebuffer_state none = {0};
    pipe->set_framebuffer_state(pipe, &none);
+}
+
+/* Map a compressed image for writing, then for reading. Both copy through a
+ * linear staging image. The staging view of an SNORM format is SINT, so that
+ * copy reinterprets the format; it must still be a render, not a CPU copy
+ * that maps the image again.
+ */
+static void
+transfer(struct pipe_screen *screen, struct pipe_context *pipe,
+         enum pipe_format format)
+{
+   struct pipe_resource *res =
+      create(screen, format, 1, PIPE_BIND_RENDER_TARGET);
+   CHECK(compressed(res));
+
+   struct pipe_box box;
+   u_box_2d(0, 0, SIZE, SIZE, &box);
+   struct pipe_transfer *transfer;
+   void *map = pipe->texture_map(pipe, res, 0, PIPE_MAP_WRITE, &box, &transfer);
+   CHECK(map);
+   memset(map, 0, transfer->stride * SIZE);
+   pipe->texture_unmap(pipe, transfer);
+   flush_and_wait(screen, pipe);
+   CHECK(compressed(res));
+
+   CHECK(pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer));
+   pipe->texture_unmap(pipe, transfer);
+   flush_and_wait(screen, pipe);
+   CHECK(compressed(res));
+   pipe_resource_reference(&res, NULL);
 }
 
 int
@@ -218,6 +250,15 @@ main(void)
       pipe_resource_reference(&z32, NULL);
       pipe_resource_reference(&z16, NULL);
    }
+
+   static const enum pipe_format transfer_formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8_SNORM,
+      PIPE_FORMAT_R8G8_SNORM,     PIPE_FORMAT_R8G8B8A8_SNORM,
+      PIPE_FORMAT_R8G8B8X8_SNORM, PIPE_FORMAT_R16_SNORM,
+      PIPE_FORMAT_R16G16_SNORM,   PIPE_FORMAT_R16G16B16A16_SNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(transfer_formats); ++i)
+      transfer(screen, pipe, transfer_formats[i]);
 
    /* Beyond the 2D single-level shape, and below 16x16 pixels, nothing is
     * compressed. */

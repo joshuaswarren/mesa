@@ -1330,7 +1330,7 @@ agx_blit_from_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.src.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 static void
@@ -1350,7 +1350,7 @@ agx_blit_to_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.dst.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 /*
