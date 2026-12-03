@@ -3654,6 +3654,37 @@ main(void)
       T("merge keeps deferred clear separate from AS build",
         hk_sync_merge_delays(m, clear, as_build));
    }
+   /* A run of acceleration-structure builds with an application barrier into
+    * every stage after each, as for one build per bottom-level structure:
+    * the stream that ends with the previous build stays open, so the run
+    * shares one stream. Other compute work after a build still splits. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *builds = add(m, true);
+      m->current_cs.cs = builds;
+      builds->stats.cmds = 3;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build right after a build keeps the build stream open",
+        m->current_cs.cs == builds);
+
+      builds->stats.cmds = 6;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      /* An application dispatch after the build. */
+      builds->stats.cmds = 7;
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build after other compute work splits the stream",
+        m->current_cs.cs == NULL);
+   }
    /* hk_sync_resolve_submit_ex() tail_raised_out and barrier-free empty CBs. */
    {
       struct hk_queue *eq = new_queue(true);
