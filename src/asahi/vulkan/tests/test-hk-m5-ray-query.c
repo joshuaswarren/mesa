@@ -352,16 +352,82 @@ check_callback(const char *name, nir_shader *nir)
    CHECK(program.length > 0);
    printf("callback %s: %u bytes, %u registers, %u entry bytes\n",
           name, part.info.main_size, part.info.nr_gprs, program.length);
+   if (!strcmp(name, "tri"))
+      CHECK(part.info.nr_gprs <= 104);
    free(part.binary);
    ralloc_free(nir);
    return true;
 }
 
+static bool
+check_coalesced_opaque(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_coalesced");
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q1 = new_query(&b, "q1");
+   nir_def *q2 = new_query(&b, "q2");
+
+   init(&b, q1, as);
+   nir_loop *l1 = nir_push_loop(&b);
+   nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q1)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, l1);
+   nir_def *t1 = nir_rq_load(&b, 1, 32, q1, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_t);
+
+   init(&b, q2, as);
+   nir_loop *l2 = nir_push_loop(&b);
+   nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q2)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, l2);
+   nir_def *t2 = nir_rq_load(&b, 1, 32, q2, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_t);
+
+   nir_store_global(&b, nir_fadd(&b, t1, t2), nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "built coalesced");
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after coalesced opaque m5 ray query lowering");
+
+   /* Disjoint opaque queries coalesce to a single query: no hw_owner variable,
+    * no SW traversal stack variable. */
+   nir_foreach_variable_with_modes(var, b.shader, nir_var_shader_temp) {
+      CHECK(strcmp(var->name, "m5_hw_owner") != 0);
+      CHECK(!strstr(var->name, "_stack"));
+   }
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part part = {0};
+   if (!agx_compile_shader_nir(b.shader, &key, &part)) {
+      fprintf(stderr, "coalesced compile refused: %s\n", agx_last_compile_refusal());
+      return false;
+   }
+   printf("coalesced opaque (hw): %u bytes, %u registers, %u bytes scratch\n",
+          part.info.binary_size, part.info.nr_gprs, part.info.scratch_size);
+   CHECK(part.info.scratch_size == 0);
+   free(part.binary);
+   ralloc_free(b.shader);
+   return true;
+}
 int
 main(void)
 {
    struct hk_m5_rt_layout layout = {
-      .cliques = 96,
+      .cliques = 32,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
@@ -390,6 +456,7 @@ main(void)
    bool ok = check(false, NULL) && check(true, NULL) &&
              check(false, &hw) && check(true, &hw) &&
              check_owner_guard(&hw) &&
+             check_coalesced_opaque(&hw) &&
              check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));
