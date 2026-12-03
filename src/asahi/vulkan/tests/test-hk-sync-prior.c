@@ -3725,6 +3725,21 @@ main(void)
         r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
         r2->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm);
 
+      /* A render that samples images in its vertex half takes a vertex
+       * prefix from the image bloom alone; the floor still applies to it. */
+      struct hk_cmd_buffer *vi = new_cmd();
+      struct hk_cs *v = add(vi, false);
+      hk_sync_vertex_images_bloom(vi, v, 1);
+      q->sync.wait_floor[HK_SYNC_VDM] = floor_vdm;
+      q->sync.wait_floor[HK_SYNC_CDM] = floor_cdm;
+      T("floor: vertex-image consumer resolves", submit(q, vi));
+      memset(q->sync.wait_floor, 0, sizeof(q->sync.wait_floor));
+      T("floor: vertex-image render waits through the producer in both halves",
+        v->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm &&
+        v->sync.resolved.prior[HK_SYNC_CDM] >= floor_cdm &&
+        v->sync.resolved.prior_ta[HK_SYNC_VDM] >= floor_vdm &&
+        v->sync.resolved.prior_ta[HK_SYNC_CDM] >= floor_cdm);
+
       /* Deferred host flush on a barrier-only submission also respects
        * wait_floor when no stream ran on either subqueue. */
       uint16_t fb[HK_SYNC_NUM_SQ];
