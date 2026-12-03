@@ -1014,6 +1014,22 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'hk_m5_rt_init',
+    executable(
+      'hk_m5_rt_init_test',
+      files('tests/test-hk-m5-rt-init.c', 'hk_nir_m5_rt_packet.c', 'hk_m5_rt.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps],
+      link_with : [libasahi_lib, libasahi_compiler],
+      link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+        '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
+        '-Wl,--wrap=agx_compile_shader_nir'],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
   test('hk_sparse_alias', executable('hk_sparse_alias_test',
     files('tests/test-hk-sparse-alias.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

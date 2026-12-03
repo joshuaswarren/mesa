@@ -59,7 +59,7 @@ extern "C" {
  * pipelines run their stages as continuations from one scheduler loop, which
  * holds one copy of every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
-/* The specification's maximum; KHR requires at least one level. */
+/* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
 /* Defensive ceiling for invalid requests from older stage-library clients. */
 #define HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH 31
