@@ -44,6 +44,9 @@ struct nir_def;
  * checked_offsets: see agx_shader_key::checked_offsets. */
 bool agx_nir_lower_address(struct nir_shader *shader, bool byte_indices,
                            bool byte_offsets, bool checked_offsets);
+bool agx_nir_lower_address_ex(struct nir_shader *shader, bool byte_indices,
+                              bool byte_offsets, bool checked_offsets,
+                              bool full_u32_range);
 bool agx_nir_preserve_position_order(struct nir_shader *shader);
 bool agx_nir_opt_shared_phase_cse(struct nir_shader *shader);
 bool agx_nir_scalarize_int64(struct nir_shader *shader);
@@ -452,7 +455,8 @@ bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);
-bool agx_nir_opt_shifted_index(struct nir_shader *shader);
+bool agx_nir_opt_shifted_index(struct nir_shader *shader,
+                               uint64_t max_binding_range);
 bool agx_nir_hoist_readonly_loop_loads(struct nir_shader *shader);
 bool agx_nir_fold_w8_byte_sum(struct nir_shader *nir);
 bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
