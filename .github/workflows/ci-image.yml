@@ -55,7 +55,7 @@ jobs:
             ccache --version
             meson --version
             git --version
-            pkg-config --exists egl
+            ldconfig -p | grep -q 'libEGL\.so\.1'
           '
 
       - name: Push image to GHCR
