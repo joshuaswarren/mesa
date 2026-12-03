@@ -4201,14 +4201,17 @@ agx_ra(agx_context *ctx)
     * as long as its demand, and so every decision below, stays the same and
     * the registers assignment will use keep room for each loop's values
     * (agx_licm_demand_bound()). */
-   const unsigned licm_demand =
-      agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
-   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT) &&
-       agx_opt_licm(ctx, licm_demand,
-                    assignment_file(ctx, licm_demand,
-                                    ra_file_alignment(ctx), max_possible_regs,
-                                    force_spilling)))
-      effective_demand = agx_calc_register_demand(ctx, false);
+   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      const unsigned licm_demand =
+         agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
+      const unsigned licm_file = assignment_file(
+         ctx, licm_demand, ra_file_alignment(ctx), max_possible_regs,
+         force_spilling);
+      if (agx_opt_licm(ctx, licm_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+      if (agx_opt_cse_uniform_dom(ctx, effective_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+   }
 
    bool remat = false;
    const unsigned full_budget = max_possible_regs;
