@@ -2178,6 +2178,9 @@ void agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
 
 void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
+void agx_blit_render(struct pipe_context *pipe,
+                     const struct pipe_blit_info *info);
+
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,
                            enum pipe_format format);
