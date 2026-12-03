@@ -9858,6 +9858,9 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    if (!compiled) {
       /* A rejected backend instruction leaves an empty part. Caching that
        * as success lets fast-link silently omit required output/blend code. */
+      mesa_loge("shader part refused by the backend: %s",
+                agx_last_compile_refusal()[0] ? agx_last_compile_refusal()
+                                              : "no reason recorded");
       ralloc_free(part);
       return NULL;
    }
