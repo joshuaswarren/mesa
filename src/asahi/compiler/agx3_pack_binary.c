@@ -12522,8 +12522,19 @@ agx3_reusable_cube_scratch(agx_context *ctx, unsigned maximum,
    return true;
 }
 
+/* A refusal outside any instruction's encoder still names the packer line
+ * that closed the door, unless an instruction refusal already did. */
+static void
+agx3_report_pack_failure(unsigned line)
+{
+   char *first = agx3_refusal_buffer(true);
+   if (first && !first[0])
+      snprintf(first, AGX3_REFUSAL_SIZE, "at agx3_pack_binary.c:%u", line);
+}
+
 /* Keep refusal diagnostics optional and emission failure transactional. */
 #define AGX3_PACK_FAIL() do { \
+   agx3_report_pack_failure(__LINE__); \
    if (agx_compiler_debug & AGX_DBG_SHADERS) \
       fprintf(stderr, "AGX3 pack failure at line %u\n", __LINE__); \
    goto fail; \
@@ -13967,7 +13978,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       ctx->stage == MESA_SHADER_FRAGMENT;
    if (fragment_ray_query && (ctx->key->fs.nr_samples > 1 ||
        (ctx->agx3_colour_link.colour_classes & ~1u)))
-      goto fail;
+      AGX3_PACK_FAIL();
    bool ray_query_acquired = false;
    unsigned g17p_link_packs_seen = 0;
    unsigned g17p_mrt_stores_seen = 0;
@@ -14185,7 +14196,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 I->nr_srcs != 3 || !agx_is_null(I->src[2]) ||
                 active_coord_resource == UINT32_MAX || !I->imm ||
                 I->imm > resource_capacity || publication_values[I->imm])
-               goto fail;
+               AGX3_PACK_FAIL();
             publication_values[I->imm] = active_coord_resource + 1;
             active_coord_resource = UINT32_MAX;
             continue;
@@ -14386,7 +14397,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          }
          if (I->agx3_tex_coord_stage) {
             if (active_coord_resource == UINT32_MAX)
-               goto fail;
+               AGX3_PACK_FAIL();
             native_coord_values[k - 1] = active_coord_resource + 1;
          }
          if (I->agx3_tex_coords_staged) {
@@ -14840,7 +14851,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          const unsigned base =
             (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
          if (base >= 128)
-            goto fail;
+            AGX3_PACK_FAIL();
          g17g_lod_relay = base;
          ctx->max_reg = MAX2(ctx->max_reg, base + 1);
       }
@@ -14929,7 +14940,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       if (!agx3_pixel_wait(enc, g17p_mrt.combined_classes | 1, 0, bytes,
                            &len) ||
           !agx3_append(emission, bytes, len))
-         goto fail;
+         AGX3_PACK_FAIL();
       g17p_mrt_acquired = true;
    }
 
@@ -15001,7 +15012,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       uint8_t entry[AGX3_PIXEL_MAX_LENGTH], entry_len;
       if (!agx3_pixel_colour_entry(enc, entry, &entry_len) ||
           !agx3_append(emission, entry, entry_len))
-         goto fail;
+         AGX3_PACK_FAIL();
       ctx->agx3_colour_link.entry_emitted = true;
       ctx->agx3_colour_link.entry_offset = emission->size - entry_len - initial_size;
       g17p_colour_open = true;
@@ -15014,7 +15025,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
        * That background body has no colour-entry or release instruction. */
       if (!agx3_pixel_wait(enc, 252, 0x7f, acquire, &acquire_len) ||
           !agx3_append(emission, acquire, acquire_len))
-         goto fail;
+         AGX3_PACK_FAIL();
    }
 
    /* The previous instruction's asynchronous producer of r0, which joins
@@ -24859,7 +24870,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          fprintf(stderr, "G18G vertex texture reads stage to half %u, past "
                  "the output staging at %u\n",
                  g18g_read_staging_end, g18g_output_staging_base);
-      goto fail;
+      AGX3_PACK_FAIL();
    }
 
    /* Every G18G image write was staged from g18g_image_write_floor up.
@@ -24870,7 +24881,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       if (!g18g_image_write_placed || staging_banks.end > 16 ||
           g18g_other_staging_end < 24 ||
           g18g_other_staging_end > AGX3_G18G_READ_STAGING_LIMIT)
-         goto fail;
+         AGX3_PACK_FAIL();
       /* Reserve the read's full eight-half block, matching the native
        * load/store program's f22=12 for read slot 1 and write bank 0. */
       ctx->agx3_staging_halfs = MAX2(ctx->agx3_staging_halfs,
@@ -24881,7 +24892,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          fprintf(stderr, "G18G imgwci refusal: other staging reaches half "
                  "%u, past the image-write banks at %u\n",
                  g18g_other_staging_end, g18g_image_write_floor);
-      goto fail;
+      AGX3_PACK_FAIL();
    }
 
    if (enc == AGX_ISA_ENCODING_AGX3B) {
@@ -24917,12 +24928,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       uint8_t pixel[AGX3_PIXEL_MAX_LENGTH], length = 0;
       if (!agx3_pixel_colour_entry(enc, pixel, &length) ||
           !agx3_append(emission, pixel, length))
-         goto fail;
+         AGX3_PACK_FAIL();
       ctx->agx3_colour_link.entry_emitted = true;
       ctx->agx3_colour_link.entry_offset = 0;
       if (!agx3_pixel_release(enc, 0, true, 0, pixel, &length) ||
           !agx3_append(emission, pixel, length))
-         goto fail;
+         AGX3_PACK_FAIL();
    }
 
    if (!ctx->key->no_stop || ctx->is_preamble) {
