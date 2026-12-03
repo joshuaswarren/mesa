@@ -851,12 +851,29 @@ u32_add_no_wrap(const struct lower_address_options *options,
    return false;
 }
 
+/* Prove that the 32-bit sum rest + c does not overflow as a signed integer.
+ * As in scale_is_exact(), a no-wrap flag counts only without checked offsets.
+ */
+static bool
+s32_add_no_wrap(const struct lower_address_options *options,
+                nir_scalar add_scalar, nir_scalar rest, int64_t c)
+{
+   if (!options->checked_offsets &&
+       nir_def_as_alu(add_scalar.def)->no_signed_wrap)
+      return true;
+
+   /* A nonnegative rest only overflows upwards. */
+   return nir_unsigned_upper_bound(options->shader, options->ranges, rest) <=
+          INT32_MAX - MAX2(c, 0);
+}
+
 /* AGX3C loads and stores add a signed 16-bit byte offset after scaling the
  * index, so a constant addend in the index -- a struct member or a constant
  * array element -- needs no ALU. The split must not change any valid address:
  *
  * - A sign-extended index gives sext(x + c) = sext(x) + c unless x + c
- *   overflows, which no valid signed index does.
+ *   overflows. An index cast from unsigned arithmetic may overflow in a valid
+ *   address, so fold only where s32_add_no_wrap() proves it does not.
  * - A zero-extended index gives zext(x + c) = zext(x) + c only if x + c does
  *   not wrap. An amul sum x is nonnegative and below 2^31 for a valid access,
  *   so this holds for c >= 0; likewise when u32_add_no_wrap() proves x + c
@@ -947,8 +964,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
                 !u32_add_no_wrap(options, access, offset, rest, (uint32_t)c))
                return;
          } else if (sign_extend) {
-            if (options->checked_offsets ||
-                !nir_def_as_alu(offset.def)->no_signed_wrap)
+            if (!s32_add_no_wrap(options, offset, rest, c))
                return;
          } else if (c < 0 ||
                     ((!options->checked_offsets ? !is_amul_sum(rest, 0)
@@ -1121,13 +1137,41 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned format_shift = util_logbase2(util_format_get_blocksize(format));
 
    nir_src *orig_offset = nir_get_io_offset_src(intr);
-   nir_scalar base = nir_scalar_resolved(orig_offset->ssa, 0);
-   struct match match = {.base = base};
+   nir_scalar orig_base = nir_scalar_resolved(orig_offset->ssa, 0);
+   nir_scalar base = orig_base;
+   struct match match = {.base = orig_base};
    bool shift_must_match =
       (intr->intrinsic == nir_intrinsic_global_atomic) ||
       (intr->intrinsic == nir_intrinsic_global_atomic_swap);
    unsigned max_shift = format_shift + (shift_must_match ? 0 : 2);
+   int64_t outer_byte_offset = 0;
 
+   /* If algebraic reassociation placed a small 64-bit byte offset outside an
+    * indexed sum ((p + i) + c), peel c before matching the indexed address so
+    * it can fold into the hardware byte offset alongside the scaled index. */
+   if (options->byte_offsets && !shift_must_match &&
+       intr->intrinsic != nir_intrinsic_global_atomic &&
+       intr->intrinsic != nir_intrinsic_global_atomic_swap &&
+       base.def->bit_size == 64 && nir_scalar_is_alu(base) &&
+       nir_scalar_alu_op(base) == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(base, i);
+         nir_scalar inner = nir_scalar_chase_alu_src(base, 1 - i);
+         if (!nir_scalar_is_const(k) || !nir_scalar_is_alu(inner))
+            continue;
+         const nir_op inner_op = nir_scalar_alu_op(inner);
+         if (inner_op != nir_op_iadd && inner_op != nir_op_ulea_agx)
+            continue;
+         const int64_t c = nir_scalar_as_int(k);
+         if (c >= INT16_MIN && c <= INT16_MAX) {
+            outer_byte_offset = c;
+            base = inner;
+         }
+         break;
+      }
+   }
+
+match_base:
    if (nir_scalar_is_alu(base)) {
       nir_op op = nir_scalar_alu_op(base);
       if (op == nir_op_ulea_agx || op == nir_op_ilea_agx) {
@@ -1211,7 +1255,8 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
             int64_t raw_scalar = nir_scalar_as_uint(const_scalar);
             assert(raw_scalar != 0 && "must have been optimized out");
 
-            uint32_t shift = MIN2(__builtin_ctz(raw_scalar), max_shift);
+            uint32_t shift =
+               MIN2((uint32_t)__builtin_ctzll((uint64_t)raw_scalar), max_shift);
             int64_t k = raw_scalar >> shift;
 
             /* See if the reduced scalar is from a sign extension. We must have
@@ -1291,6 +1336,21 @@ matched:
        intr->intrinsic != nir_intrinsic_global_atomic &&
        intr->intrinsic != nir_intrinsic_global_atomic_swap) {
       fold_byte_offset(b, options, intr, &match, format_shift, max_shift);
+
+      if (outer_byte_offset != 0) {
+         const int64_t sum = match.byte_offset + outer_byte_offset;
+         if (match.offset.def == NULL || sum < INT16_MIN || sum > INT16_MAX) {
+            /* What is inside the constant is no indexed address, or has a byte
+             * offset that leaves no room for the constant. Match the address
+             * as it is, so that the constant still folds as an index.
+             */
+            match = (struct match){.base = orig_base};
+            base = orig_base;
+            outer_byte_offset = 0;
+            goto match_base;
+         }
+         match.byte_offset = sum;
+      }
 
       /* A constant added to the base, as to a pointer before it is indexed
        * ((p + 16) + i): the byte offset adds it after the index in the same
