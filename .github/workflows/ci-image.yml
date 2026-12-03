@@ -56,6 +56,8 @@ jobs:
             meson --version
             git --version
             ldconfig -p | grep -q 'libEGL\.so\.1'
+            zstd --version
+            zstdmt --version
           '
 
       - name: Push image to GHCR
