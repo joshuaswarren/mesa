@@ -440,8 +440,9 @@ agx_ppp_hal300_graphics_core_pack(
        (uint32_t)fields->varying_table, (uint32_t)ti_staging_quads, 0, 0, 0},
       {0x00000001, 0x000007aa, 0xe2e00000, 0xf0c00000,
        0x00023020, 0x0001ffff},
-      {0x0c280000, output_select, 0,
-       fields->viewport_count ? fields->viewport_count - 1 : 0, uvs_words},
+      /* The viewport payload carries the count. Leave this OUTPUT word
+       * zero, as in the single-viewport case. */
+      {0x0c280000, output_select, 0, 0, uvs_words},
       {0x020000e0, control,
        face | fields->front_stencil_reference,
        face | fields->back_stencil_reference,
