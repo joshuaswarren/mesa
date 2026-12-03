@@ -787,6 +787,13 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_QUAD_PREFIX))
          continue;
 
+      /* The same goes for the data of an AGX3 shuffle: only its lane or delta
+       * has an immediate form. A shuffle of a constant gets here when its data
+       * becomes constant after the last nir_opt_uniform_subgroup(). */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          agx_is_shuffle(I) && s == 0)
+         continue;
+
       /* Coverage-stack address/data operands, traversal addresses, and UVB
        * allocation/descriptor and child-count operands have register forms
        * only. Keep constant materialization intact. */
