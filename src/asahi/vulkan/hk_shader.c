@@ -450,6 +450,24 @@ hk_nir_has_ray_query(nir_shader *nir)
    return false;
 }
 
+static bool
+hk_nir_has_m5_ray_traversal(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_intersect_ray_agx ||
+                op == nir_intrinsic_enter_query_agx)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* nir_lower_system_values() builds gl_GlobalInvocationID as the invocation ID
  * plus a base global invocation ID, a global offset only OpenCL has. Borealis
  * applies the vkCmdDispatchBase base workgroup itself (has_base_workgroup_id
@@ -8262,7 +8280,24 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          /* Sequential queries share one state before it is expanded. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
          NIR_PASS(_, nir, nir_opt_ray_query_ranges);
-         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries);
+         struct hk_m5_rt_hw_config m5_hw = {0};
+         const struct hk_m5_rt_hw_config *m5_hw_ptr = NULL;
+         if (nir->info.stage == MESA_SHADER_COMPUTE &&
+             dev->m5_rt.enabled && dev->m5_as_table_va &&
+             dev->m5_rt.as_table_uniform) {
+            const struct hk_m5_rt *rt = &dev->m5_rt;
+            m5_hw = (struct hk_m5_rt_hw_config){
+               .scs_layout = rt->scs_layout,
+               .stacks_end = rt->stacks_end,
+               .driver_end = rt->driver_end,
+               .user_start = rt->user_start,
+               .levels = rt->layout.levels,
+               .user_B = rt->layout.user_B,
+               .driver_B = rt->layout.driver_B,
+            };
+            m5_hw_ptr = &m5_hw;
+         }
+         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries, m5_hw_ptr);
       } else {
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
@@ -10658,10 +10693,16 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    else if (sw_stage == MESA_SHADER_VERTEX)
       root = vertex_uniform_base + AGX_ABI_VUNI_COUNT_VK(nr_vbos);
 
+   /* On M5, intersect_ray implicitly reads the 64-bit AS-ID table base VA
+    * from fixed uniform half-registers u32..u35 (byte offset +0x40..+0x47).
+    * Reserve u0..u39 below root, texture pointers, rodata, preamble, and
+    * uniform DMA so nothing clobbers u32..u35. */
    const unsigned texture_uniform_base =
       ((sw_stage == MESA_SHADER_COMPUTE && dev->gen1_native_rq &&
         hk_nir_has_ray_query(nir)) ||
-       shader->info.agx3_gen1_fragment_rq) ? 168 : 0;
+       shader->info.agx3_gen1_fragment_rq) ? 168 :
+      (sw_stage == MESA_SHADER_COMPUTE && dev->m5_rt.enabled &&
+       hk_nir_has_m5_ray_traversal(nir)) ? 40 : 0;
    if (sw_stage != MESA_SHADER_VERTEX || !shader->info.agx3_gen1_fragment_rq)
       root += texture_uniform_base;
    shader->info.set_count = set_count;

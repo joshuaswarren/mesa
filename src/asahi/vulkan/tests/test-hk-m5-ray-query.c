@@ -5,6 +5,7 @@
  * read-only global loads, and sequential queries share one state while
  * overlapping ones keep their own.
  */
+#include "hk_m5_rt.h"
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
@@ -119,7 +120,7 @@ count_queries(nir_shader *nir)
 }
 
 static bool
-check(bool overlapping)
+check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
                                                   "M5 ray query");
@@ -145,11 +146,11 @@ check(bool overlapping)
    CHECK(count_queries(b.shader) == (overlapping ? 2 : 1));
 
    bool progress = false;
-   NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries);
+   NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries, hw);
    CHECK(progress);
    nir_validate_shader(b.shader, "lowered");
 
-   unsigned loads = 0, stores = 0;
+   unsigned loads = 0, stores = 0, intersect = 0, cont = 0, enter = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -164,12 +165,27 @@ check(bool overlapping)
          }
          if (intr->intrinsic == nir_intrinsic_store_global)
             ++stores;
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx)
+            ++intersect;
+         if (intr->intrinsic == nir_intrinsic_continue_ray_agx)
+            ++cont;
+         if (intr->intrinsic == nir_intrinsic_enter_query_agx)
+            ++enter;
       }
    }
    CHECK(loads > 0);
    /* Only the shader's own store: traversal never writes memory. */
    CHECK(stores == 1);
    CHECK(count_queries(b.shader) == 0);
+   if (hw) {
+      CHECK(enter == 1);
+      CHECK(intersect > 0);
+      CHECK(cont > 0);
+   } else {
+      CHECK(enter == 0);
+      CHECK(intersect == 0);
+      CHECK(cont == 0);
+   }
 
    /* The M5 backend takes the traversal with the compute key the driver
     * uses. hk_lower_nir() clears the query count after lowering, as here. */
@@ -177,6 +193,7 @@ check(bool overlapping)
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
       .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = hw ? 40 : 0,
       .has_scratch = true,
       .max_scratch_B = 1u << 16,
    };
@@ -186,9 +203,9 @@ check(bool overlapping)
       fprintf(stderr, "M5 backend refused: %s\n", why ? why : "(no reason)");
       return false;
    }
-   printf("%s queries: %u bytes, %u registers, %u bytes scratch\n",
-          overlapping ? "overlapping" : "sequential", out.info.binary_size,
-          out.info.nr_gprs, out.info.scratch_size);
+   printf("%s (%s) queries: %u bytes, %u registers, %u bytes scratch\n",
+          overlapping ? "overlapping" : "sequential", hw ? "hw" : "sw",
+          out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
    free(out.binary);
    ralloc_free(b.shader);
    return true;
@@ -197,8 +214,28 @@ check(bool overlapping)
 int
 main(void)
 {
+   struct hk_m5_rt_layout layout = {
+      .cliques = 96,
+      .depth = 232,
+      .levels = 1,
+      .user_B = 0,
+      .driver_B = HK_M5_RT_S10_STRIDE_B,
+   };
+   uint64_t packed = hk_m5_rt_pack_layout(&layout);
+   uint32_t stacks_end = 0, driver_end = 0, total_B = 0;
+   CHECK(hk_m5_rt_layout_ends(packed, &stacks_end, &driver_end, &total_B));
+   struct hk_m5_rt_hw_config hw = {
+      .scs_layout = packed,
+      .stacks_end = stacks_end,
+      .driver_end = driver_end,
+      .user_start = driver_end + layout.cliques * 256u,
+      .levels = layout.levels,
+      .user_B = layout.user_B,
+      .driver_B = layout.driver_B,
+   };
    glsl_type_singleton_init_or_ref();
-   bool ok = check(false) && check(true);
+   bool ok = check(false, NULL) && check(true, NULL) &&
+             check(false, &hw) && check(true, &hw);
    glsl_type_singleton_decref();
    if (!ok)
       return 1;

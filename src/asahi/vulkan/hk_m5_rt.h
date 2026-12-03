@@ -21,19 +21,83 @@ struct agx_bo;
 struct drm_asahi_cmd_compute_with_prior;
 
 /* Table geometry (drm_asahi_cmd_compute_with_prior): 128-byte blocks of
- * eight 16-byte entries in a 16 KiB-aligned pool. */
+ * eight 16-byte entries in a 16 KiB-aligned pool. Blocks 1..127 cover
+ * 1016 slots, which includes both the triangle slot (50) and the AABB
+ * slot (560). */
 #define HK_M5_RT_POOL_B      0x4000u
 #define HK_M5_RT_BLOCK_B     128u
 #define HK_M5_RT_ENTRY_B     16u
 #define HK_M5_RT_FIRST_BLOCK 1u
-#define HK_M5_RT_BLOCKS      16u
+#define HK_M5_RT_BLOCKS      127u
 #define HK_M5_RT_SLOTS       (HK_M5_RT_BLOCKS * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B))
 
 /* Bytes of the pool after the table that the device keeps for itself. */
 #define HK_M5_RT_POOL_DATA_B (HK_M5_RT_POOL_B - (HK_M5_RT_FIRST_BLOCK + HK_M5_RT_BLOCKS) * HK_M5_RT_BLOCK_B)
 
+/* Intersection-function table slots dispatched by the M5 intersector and
+ * their per-entry / default control words (bits [34:32]=threads_per_leaf_log2,
+ * [37:35]=max_parallel_leaves_log2, [38]=parallel, [39]=leaf_req,
+ * [40]=valid, [41]=triangle_parallel_flag, [63]=present). */
+#define HK_M5_RT_TRI_SLOT     50u
+#define HK_M5_RT_AABB_SLOT    560u
+#define HK_M5_RT_TRI_CTRL     UINT64_C(0x800003d000000000)
+#define HK_M5_RT_AABB_CTRL    UINT64_C(0x800001d000000000)
+#define HK_M5_RT_NOP_CTRL     UINT64_C(0x8000016000000000)
+#define HK_M5_RT_NONLEAF_CTRL UINT64_C(0x8000015000000000)
+#define HK_M5_RT_SERIAL_CTRL  UINT64_C(0x8000018000000000)
+#define HK_M5_RT_DEFAULT_CTRL UINT64_C(0x0000016000000000)
+
+/* Per-ray section-10 driver payload (512 bytes per resident ray):
+ *   +0x00..+0x07  reserved (zeroed; +0x07 read by hardware completion wait)
+ *   +0x08         ray_flags (SpvRayFlags)
+ *   +0x0c         tmin (binary32)
+ *   +0x10         status: bits 0..7 cand_count (0..14), bit 8 overflow,
+ *                 bit 9 suspended, bit 16 committed_valid,
+ *                 bit 17 new_committed (written in current HW batch)
+ *   +0x14         committed_t (binary32, initialized to tmax)
+ *   +0x20..+0x3f  committed opaque triangle hit:
+ *                 {t, u, v, prim}, {geom, frontface, inst_lo, inst_hi}
+ *   +0x40..+0x1ff 14 candidate slots x 32 bytes:
+ *                 {t, u, v, prim}, {geom, cflags, inst_lo, inst_hi}
+ *                 cflags: bit 0 frontface, bit 1 is_aabb, bit 2 opaque.
+ * With max_parallel_leaves_log2 = 2 (up to 4 leaves/ray, 8 hits/wave),
+ * suspending whenever cand_count > 6 guarantees 6 + 8 = 14 <= MAX_CANDS
+ * (zero candidate overflow). */
+#define HK_M5_RT_S10_STRIDE_B        512u
+#define HK_M5_RT_S10_FLAGS_B         0x08u
+#define HK_M5_RT_S10_TMIN_B          0x0cu
+#define HK_M5_RT_S10_STATUS_B        0x10u
+#define HK_M5_RT_S10_COMMITTED_T_B   0x14u
+#define HK_M5_RT_S10_COMMITTED_B     0x20u
+#define HK_M5_RT_S10_CANDS_B         0x40u
+#define HK_M5_RT_S10_CAND_STRIDE_B   32u
+#define HK_M5_RT_S10_MAX_CANDS       14u
+#define HK_M5_RT_S10_SUSPEND_THRESH  6u
+
+#define HK_M5_RT_S10_CAND_MASK       0xffu
+#define HK_M5_RT_S10_OVERFLOW        (1u << 8)
+#define HK_M5_RT_S10_SUSPENDED       (1u << 9)
+#define HK_M5_RT_S10_COMMITTED       (1u << 16)
+#define HK_M5_RT_S10_NEW_COMMITTED   (1u << 17)
+
+#define HK_M5_RT_CAND_FRONTFACE     (1u << 0)
+#define HK_M5_RT_CAND_IS_AABB       (1u << 1)
+#define HK_M5_RT_CAND_OPAQUE        (1u << 2)
+
+/* Fixed compute uniform half-register slots reserved below root (u0..u39)
+ * for M5 hardware ray traversal:
+ *   u24..u27: 64-bit zeroed scratch VA (as_table_uniform + 64)
+ *   u28..u31: 64-bit record-end VA (as_table_uniform + 176)
+ *   u32..u35: 64-bit AS-ID table base VA (read directly by intersect_ray)
+ */
+#define HK_M5_RT_UNIFORM_BASE       24u
+#define HK_M5_RT_UNIFORM_HALFS      12u
+#define HK_M5_RT_UNIFORM_ZERO_VA    24u
+#define HK_M5_RT_UNIFORM_RECORD_END 28u
+#define HK_M5_RT_UNIFORM_AS_TABLE   32u
+
 /* The programs' code. Entries name 64-byte-aligned addresses in it. */
-#define HK_M5_RT_CODE_B     0x10000u
+#define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
 /* Program-address bits of a table entry or the default program word; the
@@ -57,10 +121,21 @@ struct hk_m5_rt {
     * stacks (section 5) and driver payload (section 10). */
    uint32_t stacks_end;
    uint32_t driver_end;
+   /* Start of the user payload (section 11): the end of the level records
+    * (section 6). */
+   uint32_t user_start;
 
    struct agx_bo *pool;
    struct agx_bo *code;
+   /* 4 KiB zeroed buffer: bytes 0..7 hold the 64-bit AS-ID table base GPU VA
+    * loaded into fixed uniform slot u32..u35; bytes 64..4095 serve as the
+    * read-only zeroed scratch region referenced by the section-2 context. */
+   struct agx_bo *as_table_uniform;
    uint32_t code_used;
+   /* Table blocks the command names, from HK_M5_RT_FIRST_BLOCK. */
+   uint32_t table_blocks;
+   /* The intersection pool size (HK_M5_RT_POOL_B). */
+   uint32_t pool_B;
    uint64_t default_program;
    uint64_t default_control;
 };
@@ -93,36 +168,64 @@ hk_m5_rt_layout_ends(uint64_t packed, uint32_t *stacks_end,
    const uint64_t depth = packed & 0xffff;
    const uint64_t levels = (packed >> 16) & 0xff;
    const uint64_t cliques = (packed >> 24) & 0xff;
-   const uint64_t user = (packed >> 32) & 0xffff;
-   const uint64_t driver = packed >> 48;
-   const uint64_t threads = cliques * 32;
+   const uint64_t user_B = (packed >> 32) & 0xffff;
+   const uint64_t driver_B = (packed >> 48) & 0xffff;
 
-   const uint64_t stacks = HK_M5_RT_SCS_FIXED_B + threads * depth * 8;
-   const uint64_t drivers = stacks + threads * driver;
-   /* The kernel names the driver end in a 24-bit field. */
-   if (!cliques || drivers > 0xffffff)
+   if (!cliques)
       return false;
-   const uint64_t total =
-      drivers + cliques * 256 * (levels + (levels > 1)) + threads * user;
+
+   const uint64_t stacks = HK_M5_RT_SCS_FIXED_B + cliques * 32 * depth * 8;
+   const uint64_t driver = stacks + cliques * 32 * driver_B;
+   if (driver > 0xffffffu)
+      return false;
+
+   const uint64_t level_B = cliques * 256 * (levels + (levels > 1));
+   const uint64_t total = driver + level_B + cliques * 32 * user_B;
    if (total > UINT32_MAX)
       return false;
-   *stacks_end = stacks;
-   *driver_end = drivers;
-   *total_B = total;
+
+   *stacks_end = (uint32_t)stacks;
+   *driver_end = (uint32_t)driver;
+   *total_B = (uint32_t)total;
    return true;
 }
 
 VkResult hk_m5_rt_init(struct hk_device *dev);
 void hk_m5_rt_finish(struct hk_device *dev);
 
-/* Compile `nir`, a compute-stage program of our own, for the device and
- * append its code to the program heap. Returns the program address, or 0. */
-uint64_t hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
-                                 unsigned *nr_gprs);
+/* A compiled intersection-table program placed in rt->code. */
+struct hk_m5_rt_program {
+   uint64_t va;
+   uint32_t size;
+   uint8_t nr_gprs;
+   bool staging_known;
+   uint16_t staging_halfs;
+};
 
-/* Write table slot `slot`: program address and resource bits. */
+/* Compile a compute NIR shader for the M5 chip and copy its code into
+ * rt->code at a 64-byte boundary. */
+bool hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
+                             struct hk_m5_rt_program *out);
+
+/* Emit a compute state program in rt->code that launches body with its
+ * register and staging counts, returning its 64-byte-aligned address or zero
+ * on failure. */
+uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
+                               const struct hk_m5_rt_program *body);
+
+/* Write one intersection-table slot. */
 void hk_m5_rt_set_slot(struct hk_device *dev, unsigned slot, uint64_t entry);
 
-/* Fill the SCS and intersection fields of a traversal dispatch's command. */
+/* Bytes of per-dispatch secondary storage a dispatch declares for the
+ * intersector: none when the shader does not traverse, otherwise the layout's
+ * end. */
+static inline uint32_t
+hk_m5_rt_secondary_bytes(const struct hk_device *dev, bool traversal)
+{
+   return traversal ? 128u : 0u;
+}
+
+/* Copy the device's intersector fields into a compute submit. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,
                            struct drm_asahi_cmd_compute_with_prior *cmd);
+

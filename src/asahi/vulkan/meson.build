@@ -892,7 +892,7 @@ if with_tests
     executable(
       'hk_gs_ray_query_test',
       files('tests/test-hk-gs-ray-query.c', 'hk_nir_lower_gs.c',
-            'hk_nir_lower_m5_ray_queries.c'),
+            'hk_nir_lower_m5_ray_queries.c', 'hk_nir_m5_rt_packet.c'),
       include_directories : [include_directories('.'), inc_asahi, inc_poly],
       dependencies : [idep_nir, idep_mesautil, idep_libpoly],
       link_with : [libpoly_nir, libasahi_compiler],
@@ -929,7 +929,7 @@ if with_tests
     'hk_m5_ray_query',
     executable(
       'hk_m5_ray_query_test',
-      files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c'),
+      files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c', 'hk_nir_m5_rt_packet.c'),
       include_directories : [include_directories('.'), inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
