@@ -11103,6 +11103,11 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                 key->epilog.rt_formats[2], key->epilog.rt_formats[3],
                 key->epilog.remap[0], key->epilog.remap[1],
                 key->epilog.remap[2], key->epilog.remap[3]);
+      /* The whole key, so that the failing part can be rebuilt offline. */
+      char hex[2 * sizeof(key->epilog) + 1];
+      for (unsigned i = 0; i < sizeof(key->epilog); ++i)
+         snprintf(hex + 2 * i, 3, "%02x", ((const uint8_t *)&key->epilog)[i]);
+      mesa_loge("fragment epilog key: %s", hex);
       return NULL;
    }
 
