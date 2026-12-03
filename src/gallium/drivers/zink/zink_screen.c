@@ -1267,13 +1267,13 @@ zink_init_screen_caps(struct zink_screen *screen)
       caps->max_varyings = 16;
    }
 
-   /* Borealis reports 116 output components (29 locations) after its own
-    * clip/cull and viewport reservations (128 on G17P). Halving that for
-    * streamout gives 14 varyings, below the 15 that GLES 3.0 and WebGL 2
-    * require, and WebGL content written for the ~30 varyings of other
-    * platforms fails to link. Keep 4 locations as headroom for position and
-    * outputs that only streamout captures, and expose the rest: 25 varyings,
-    * or 28 on G17P. Captured varyings reuse their existing output locations.
+   /* Borealis reports 116 or 128 output components (29 or 32 locations),
+    * depending on the GPU, after its own clip/cull and viewport reservations.
+    * Halving 116 for streamout gives 14 varyings, below the 15 that GLES 3.0
+    * and WebGL 2 require, and WebGL content written for the ~30 varyings of
+    * other platforms fails to link. Keep 4 locations as headroom for position
+    * and outputs that only streamout captures, and expose the rest: 25 or 28
+    * varyings. Captured varyings reuse their existing output locations.
     */
    if ((zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
         zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS) &&
