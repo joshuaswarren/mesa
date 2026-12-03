@@ -912,7 +912,7 @@ zink_init_screen_caps(struct zink_screen *screen)
     * replicating the single-sampled image into a transient with the blitter while the
     * renderpass begins. A queued scissored clear on that attachment is flushed by the
     * blitter's framebuffer bind, which begins the same renderpass again until the stack
-    * overflows. Leave EXT_multisampled_render_to_texture off on honeykrisp until it has
+    * overflows. Leave EXT_multisampled_render_to_texture off on Borealis until it has
     * the extension; applications fall back to multisampled renderbuffers.
     */
    bool emulated_msrtt_broken = zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
@@ -1267,7 +1267,7 @@ zink_init_screen_caps(struct zink_screen *screen)
       caps->max_varyings = 16;
    }
 
-   /* Honeykrisp reports 116 output components (29 locations) after its own
+   /* Borealis reports 116 output components (29 locations) after its own
     * clip/cull and viewport reservations (128 on G17P). Halving that for
     * streamout gives 14 varyings, below the 15 that GLES 3.0 and WebGL 2
     * require, and WebGL content written for the ~30 varyings of other
