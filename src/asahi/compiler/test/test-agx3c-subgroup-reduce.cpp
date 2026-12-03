@@ -791,6 +791,47 @@ TEST(AGX3SubgroupShuffleXor, FoldsConstantXorShuffle32And16OnAGX3B)
    ralloc_free(b.shader);
 }
 
+/* Once the pass drops `count & 31`, copy propagation hands the shift the half
+ * the count was widened from. Every target has to encode the result. */
+TEST(AGX3SubgroupShuffleXor, ShiftsByStrippedHalfCountsCompile)
+{
+   for (unsigned chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
+      for (nir_op op : {nir_op_ushr, nir_op_ishl, nir_op_ishr}) {
+         for (bool sysval : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "half-shift-count");
+            b.shader->info.internal = false;
+            b.shader->info.io_lowered = true;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+            nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+            nir_def *count =
+               sysval ? nir_load_local_invocation_index(&b)
+                      : nir_u2u32(&b, nir_iand_imm(
+                           &b, nir_load_global(&b, 1, 16, addr, .align_mul = 4),
+                           15));
+            nir_def *res = nir_build_alu2(&b, op, val, count);
+            nir_store_global(&b, res, addr, .align_mul = 4);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, (enum agx_chip)chip);
+            key.reserved_preamble = 24;
+            struct agx_shader_part out = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out))
+               << agx_chip_infos[chip].name << " " << nir_op_infos[op].name
+               << (sysval ? " local index" : " ushort");
+            EXPECT_NE(out.binary, nullptr);
+
+            free(out.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
 {
    nir_builder b = nir_builder_init_simple_shader(

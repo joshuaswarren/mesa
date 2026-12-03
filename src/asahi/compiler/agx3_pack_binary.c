@@ -24140,12 +24140,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 value.memory || value.abs || value.neg || value.kill ||
                 (value.size != AGX_SIZE_16 && value.size != AGX_SIZE_32) ||
                 agx_channels(value) != 1 || shift.memory ||
-                shift.size != AGX_SIZE_32 || agx_channels(shift) != 1 ||
+                (shift.size != AGX_SIZE_32 &&
+                 (shift.size != AGX_SIZE_16 || agx_is_g18g(&ctx->key->dev))) ||
+                agx_channels(shift) != 1 ||
                 shift.abs || shift.neg || shift.kill ||
                 (value.cache && value.discard) || (shift.cache && shift.discard))
                AGX3_REFUSE(I);
+            /* A count widened from a half arrives as that half: f39 is the
+             * count's own width, as in the extract by a half count below.
+             * G18G keeps the widening (agx_optimizer_copyprop). */
             const uint16_t src[2] = {value.value, shift.value};
-            const bool narrow[2] = {value.size == AGX_SIZE_16, false};
+            const bool narrow[2] = {value.size == AGX_SIZE_16,
+                                    shift.size == AGX_SIZE_16};
             const enum agx3_alu_hint hints[2] = {
                agx3_post_ra_hint(value),
                shift.cache ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(shift),
