@@ -21,6 +21,7 @@
 #include "util/u_math.h"
 
 #include "hk_device.h"
+#include "hk_nir_m5_rt_packet.h"
 
 static_assert(HK_M5_RT_POOL_B % 0x4000 == 0, "the pool is a multiple of 16 KiB");
 static_assert((HK_M5_RT_FIRST_BLOCK + HK_M5_RT_BLOCKS) * HK_M5_RT_BLOCK_B <=
@@ -28,9 +29,12 @@ static_assert((HK_M5_RT_FIRST_BLOCK + HK_M5_RT_BLOCKS) * HK_M5_RT_BLOCK_B <=
               "the table blocks fit the pool");
 static_assert(HK_M5_RT_BLOCKS > 0 && HK_M5_RT_BLOCKS < (1u << 18),
               "the block count fits its 18-bit field");
-static_assert(HK_M5_RT_TRI_SLOT < HK_M5_RT_SLOTS &&
-                 HK_M5_RT_AABB_SLOT < HK_M5_RT_SLOTS,
-              "triangle and AABB slots fit the table");
+static_assert(HK_M5_RT_TRI_SLOT >= HK_M5_RT_TRI_SLOT_BASE &&
+                 HK_M5_RT_TRI_SLOT < HK_M5_RT_TRI_SLOT_BASE + HK_M5_RT_TRI_SLOT_COUNT &&
+                 HK_M5_RT_AABB_SLOT >= HK_M5_RT_AABB_SLOT_BASE &&
+                 HK_M5_RT_AABB_SLOT < HK_M5_RT_AABB_SLOT_BASE + HK_M5_RT_AABB_SLOT_COUNT &&
+                 HK_M5_RT_SERIAL_SLOT_BASE + HK_M5_RT_SERIAL_SLOT_COUNT <= HK_M5_RT_SLOTS,
+              "triangle, AABB, and serial slots fit the table");
 static_assert(HK_M5_RT_S10_CANDS_B +
                     HK_M5_RT_S10_MAX_CANDS * HK_M5_RT_S10_CAND_STRIDE_B ==
                  HK_M5_RT_S10_STRIDE_B,
@@ -301,8 +305,8 @@ rt_segmented_prefix_sum(nir_builder *b, nir_def *val, nir_def *slane,
 }
 
 /* Stage-B triangle intersection callback (IFT slot 50). */
-static nir_shader *
-build_m5_rt_tri_program(const struct hk_m5_rt *rt)
+nir_shader *
+hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
@@ -596,7 +600,8 @@ build_m5_rt_tri_program(const struct hk_m5_rt *rt)
          st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
          rt_scs_store(&b, nir_vec2(&b, st, op_t),
                       nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_STATUS_B));
-         rt_scs_store(&b, op_t, nir_iadd_imm(&b, s3_base, 0x18));
+         rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
+                      nir_iadd_imm(&b, s3_base, 0x18));
       }
       nir_push_else(&b, NULL);
       {
@@ -680,7 +685,8 @@ build_m5_rt_tri_program(const struct hk_m5_rt *rt)
                                   nir_load_var(&b, op_ff_v), inst_lo, inst_hi),
                          nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_COMMITTED_B + 16));
             rt_scs_store(&b, op_t, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_COMMITTED_T_B));
-            rt_scs_store(&b, op_t, nir_iadd_imm(&b, s3_base, 0x18));
+            rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
+                         nir_iadd_imm(&b, s3_base, 0x18));
          }
          nir_pop_if(&b, NULL);
       }
@@ -798,8 +804,8 @@ build_m5_rt_tri_program(const struct hk_m5_rt *rt)
 }
 
 /* Stage-B AABB intersection callback (IFT slot 560). */
-static nir_shader *
-build_m5_rt_aabb_program(const struct hk_m5_rt *rt)
+nir_shader *
+hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
@@ -1016,8 +1022,8 @@ build_m5_rt_aabb_program(const struct hk_m5_rt *rt)
    return b.shader;
 }
 
-static nir_shader *
-build_m5_rt_nop_program(const struct hk_m5_rt *rt)
+nir_shader *
+hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
@@ -1072,9 +1078,18 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
       return false;
    }
 
+   if (part.info.rodata.size_16) {
+      mesa_loge("M5 RT intersection program has unexpected rodata (%s: %u halfs)",
+                nir->info.name ? nir->info.name : "?",
+                part.info.rodata.size_16);
+      free(part.binary);
+      return false;
+   }
+
    const unsigned size = part.info.main_size;
    const unsigned at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
-   bool ok = size && at + size <= HK_M5_RT_CODE_B;
+   bool ok = size && part.info.main_offset + size <= part.info.binary_size &&
+             at + size <= HK_M5_RT_CODE_B;
    if (ok) {
       memcpy((uint8_t *)agx_bo_map(rt->code) + at,
              (const uint8_t *)part.binary + part.info.main_offset, size);
@@ -1114,35 +1129,25 @@ hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body
    return desc.program_va;
 }
 
-void
-hk_m5_rt_set_slot(struct hk_device *dev, unsigned slot, uint64_t entry)
-{
-   assert(slot < dev->m5_rt.table_blocks * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B));
-   uint64_t *table = (uint64_t *)((uint8_t *)agx_bo_map(dev->m5_rt.pool) +
-                                  HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
-   table[slot * 2] = entry;
-   table[slot * 2 + 1] = 0;
-}
-
 static bool
 hk_m5_rt_init_table(struct hk_device *dev)
 {
    struct hk_m5_rt *rt = &dev->m5_rt;
    struct hk_m5_rt_program tri_body, aabb_body, nop_body;
 
-   nir_shader *tri_nir = build_m5_rt_tri_program(rt);
+   nir_shader *tri_nir = hk_m5_rt_build_tri_program(rt);
    bool ok = hk_m5_rt_upload_program(dev, tri_nir, &tri_body);
    ralloc_free(tri_nir);
    if (!ok)
       return false;
 
-   nir_shader *aabb_nir = build_m5_rt_aabb_program(rt);
+   nir_shader *aabb_nir = hk_m5_rt_build_aabb_program(rt);
    ok = hk_m5_rt_upload_program(dev, aabb_nir, &aabb_body);
    ralloc_free(aabb_nir);
    if (!ok)
       return false;
 
-   nir_shader *nop_nir = build_m5_rt_nop_program(rt);
+   nir_shader *nop_nir = hk_m5_rt_build_nop_program(rt);
    ok = hk_m5_rt_upload_program(dev, nop_nir, &nop_body);
    ralloc_free(nop_nir);
    if (!ok)
@@ -1158,16 +1163,20 @@ hk_m5_rt_init_table(struct hk_device *dev)
                                   HK_M5_RT_FIRST_BLOCK * HK_M5_RT_BLOCK_B);
    const unsigned slots = rt->table_blocks * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B);
    for (unsigned s = 0; s < slots; ++s) {
-      if (s < 64u) {
+      if (s >= HK_M5_RT_TRI_SLOT_BASE &&
+          s < HK_M5_RT_TRI_SLOT_BASE + HK_M5_RT_TRI_SLOT_COUNT) {
          table[2 * s] = tri_entry;
          table[2 * s + 1] = HK_M5_RT_TRI_CTRL;
-      } else if (s >= 512u && s < 576u) {
+      } else if (s >= HK_M5_RT_AABB_SLOT_BASE &&
+                 s < HK_M5_RT_AABB_SLOT_BASE + HK_M5_RT_AABB_SLOT_COUNT) {
          table[2 * s] = aabb_entry;
          table[2 * s + 1] = HK_M5_RT_AABB_CTRL;
-      } else if (s == 448u || s == 449u) {
+      } else if (s >= HK_M5_RT_NONLEAF_SLOT_BASE &&
+                 s < HK_M5_RT_NONLEAF_SLOT_BASE + HK_M5_RT_NONLEAF_SLOT_COUNT) {
          table[2 * s] = nop_entry;
          table[2 * s + 1] = HK_M5_RT_NONLEAF_CTRL;
-      } else if (s >= 768u && s < 832u) {
+      } else if (s >= HK_M5_RT_SERIAL_SLOT_BASE &&
+                 s < HK_M5_RT_SERIAL_SLOT_BASE + HK_M5_RT_SERIAL_SLOT_COUNT) {
          table[2 * s] = nop_entry;
          table[2 * s + 1] = HK_M5_RT_SERIAL_CTRL;
       } else {
@@ -1228,7 +1237,7 @@ hk_m5_rt_init(struct hk_device *dev)
        !agx_bo_map(rt->pool) || !agx_bo_map(rt->code) ||
        !agx_bo_map(rt->as_table_uniform)) {
       hk_m5_rt_finish(dev);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return VK_SUCCESS;
    }
    memset(agx_bo_map(rt->pool), 0, rt->pool_B);
    memset(agx_bo_map(rt->code), 0, HK_M5_RT_CODE_B);

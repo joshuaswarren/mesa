@@ -1831,10 +1831,12 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
          hk_device_finish_accel_struct_state(dev);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
-      VkResult result = hk_m5_rt_init(dev);
-      if (result != VK_SUCCESS) {
-         hk_device_finish_accel_struct_state(dev);
-         return result;
+      if (hk_rt_features_enabled(&dev->vk.enabled_features)) {
+         VkResult result = hk_m5_rt_init(dev);
+         if (result != VK_SUCCESS) {
+            hk_device_finish_accel_struct_state(dev);
+            return result;
+         }
       }
    }
    return VK_SUCCESS;

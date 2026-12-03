@@ -293,11 +293,19 @@ encode_instance(hk_agx3_leaf_job job, uint lane)
       }
    uint bounds[6];
    for (uint i = 0; i < 6; ++i)
-      bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+      bounds[i] = blas != 0ul
+                     ? DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul))
+                     : 0u;
+   /* An ALLOW_UPDATE TLAS can retain an instance whose BLAS is empty (ready
+    * word at +160 is zero, AS ID at +176 is zero). Make it unhittable with
+    * mask 0 so hardware traversal never enters AS ID 0 until an update gives
+    * it a non-empty BLAS. */
+   uint blas_ready = blas != 0ul ? DEREF(REF(uint32_t)(blas + 160ul)) : 0u;
+   uint blas_id = blas_ready != 0u ? DEREF(REF(uint32_t)(blas + 176ul)) : 0u;
+   uint inst_mask = blas_id != 0u ? (custom_and_mask >> 24) : 0u;
    uvec2 blas_words = unpackUint2x32(blas);
    uvec2 relative = unpackUint2x32(transform - record_offset);
-   store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
-                          custom_and_mask >> 24));
+   store128(record, uvec4(26u, blas_id, sbt >> 24, inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));

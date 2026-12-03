@@ -2,15 +2,15 @@
  * SPDX-License-Identifier: MIT
  *
  * The M5 intersector ray packet folds to the expected words: the tmax
- * admission rule for zero and subnormal maxima, the control word's
- * opacity, shear axes, facing cull and cull mask, and the setup word's
- * major axis and rounded-up error bound.
+ * admission rule for zero and subnormal maxima, the callback control word's
+ * FORCE_CALLBACK/COMMIT_OPAQUE bits, shear axes and cull mask, and the setup
+ * word's major axis and rounded-up error bound.
  */
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "compiler/spirv/spirv.h"
 #include "hk_nir_m5_rt_packet.h"
 
 static const nir_shader_compiler_options options = {
@@ -59,15 +59,7 @@ fbits(float f)
 }
 
 static int failures;
-#define EXPECT(a, e)                                                           \
-   do {                                                                        \
-      uint32_t a_ = (a), e_ = (e);                                             \
-      if (a_ != e_) {                                                          \
-         fprintf(stderr, "%s:%d: %s = 0x%08x, expected 0x%08x\n", __FILE__,    \
-                 __LINE__, #a, a_, e_);                                        \
-         failures++;                                                           \
-      }                                                                        \
-   } while (0)
+#define EXPECT(a, e)                                                              do {                                                                              uint32_t a_ = (a), e_ = (e);                                                   if (a_ != e_) {                                                                   fprintf(stderr, "%s:%d: %s = 0x%08x, expected 0x%08x\n", __FILE__,                    __LINE__, #a, a_, e_);                                                 failures++;                                                                 }                                                                           } while (0)
 
 static nir_def *
 v3(float x, float y, float z)
@@ -89,28 +81,26 @@ main(void)
    EXPECT(fold(hk_m5_rt_admit_tmax(&b, nir_imm_float(&b, 10.0f))), fbits(10.0f));
    EXPECT(fold(hk_m5_rt_admit_tmax(&b, nir_imm_float(&b, INFINITY))), fbits(INFINITY));
 
-   /* Control word. */
-   const uint32_t opaque_first = SpvRayFlagsOpaqueKHRMask |
-                                 SpvRayFlagsTerminateOnFirstHitKHRMask;
-   EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, opaque_first),
-                                nir_imm_int(&b, 0xff), v3(0, 0, 1))),
-          0x03fc0c11);
-   /* A negative major component swaps the shear axes. */
-   EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, opaque_first),
-                                nir_imm_int(&b, 0xff), v3(0, 0, -1))),
-          0x03fc0c05);
-   /* X major: kx = y, ky = z; no forced opacity sets bit 14; back-face cull
-    * is 1 in bits 8..9; only the low 8 bits of the cull mask count. */
-   EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask),
-                                nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
-          (1u << 14) | (1u << 2) | (2u << 4) | (1u << 8) | (1u << 10) | (0xf0u << 18));
-   EXPECT(fold(hk_m5_rt_control(&b, nir_imm_int(&b, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
-                                nir_imm_int(&b, 1), v3(0, -3, 1))),
-          (1u << 14) | (0u << 2) | (2u << 4) | (2u << 8) | (1u << 10) | (1u << 18));
-
-   EXPECT(fold(nir_b2i32(&b, hk_m5_rt_flags_supported(&b, nir_imm_int(&b, opaque_first)))), 1);
-   EXPECT(fold(nir_b2i32(&b, hk_m5_rt_flags_supported(&b, nir_imm_int(&b, SpvRayFlagsNoOpaqueKHRMask)))), 0);
-   EXPECT(fold(nir_b2i32(&b, hk_m5_rt_flags_supported(&b, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask)))), 0);
+   /* Callback control word: always sets FORCE_CALLBACK and COMMIT_OPAQUE,
+    * shear axes (swapped on negative major component), and low 8 bits of
+    * cull_mask. */
+   const uint32_t cb_base =
+      HK_M5_RT_CTRL_FORCE_CALLBACK | HK_M5_RT_CTRL_COMMIT_OPAQUE;
+   /* +Z major: kx = 0 (x), ky = 1 (y). */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
+   /* -Z major: shear axes swap -> kx = 1 (y), ky = 0 (x). */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, -1))),
+          cb_base | (1u << 2) | (0u << 4) | (0xffu << 18));
+   /* +X major: kx = 1 (y), ky = 2 (z); only low 8 bits of cull_mask kept. */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
+          cb_base | (1u << 2) | (2u << 4) | (0xf0u << 18));
+   /* -Y major: kx = 0 (x), ky = 2 (z). */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 1), v3(0, -3, 1))),
+          cb_base | (0u << 2) | (2u << 4) | (1u << 18));
+   /* +Y major: kx = 2 (z), ky = 0 (x). */
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x5a), v3(0, 3, 1))),
+          cb_base | (2u << 2) | (0u << 4) | (0x5au << 18));
 
    /* Bound encoding rounds up. */
    EXPECT(fold(hk_m5_rt_encode_bound(&b, nir_imm_int(&b, 0x3a800000))), 0x1d40);
@@ -124,7 +114,7 @@ main(void)
    struct hk_m5_rt_ray ray = {
       .origin = v3(0, 0, 0), .direction = v3(0, 0.5f, 1),
       .tmin = nir_imm_float(&b, 0), .tmax = nir_imm_float(&b, 10),
-      .flags = nir_imm_int(&b, opaque_first), .cull_mask = nir_imm_int(&b, 0xff),
+      .flags = nir_imm_int(&b, 0), .cull_mask = nir_imm_int(&b, 0xff),
       .root_min = v3(-1, -1, -1), .root_max = v3(1, 1, 2),
    };
    EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (0x1b01u << 18));

@@ -31,15 +31,29 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_BLOCKS      127u
 #define HK_M5_RT_SLOTS       (HK_M5_RT_BLOCKS * (HK_M5_RT_BLOCK_B / HK_M5_RT_ENTRY_B))
 
-/* Bytes of the pool after the table that the device keeps for itself. */
-#define HK_M5_RT_POOL_DATA_B (HK_M5_RT_POOL_B - (HK_M5_RT_FIRST_BLOCK + HK_M5_RT_BLOCKS) * HK_M5_RT_BLOCK_B)
+/* Intersector dispatch configuration word passed to intersect_ray_agx. */
+#define HK_M5_RT_INTERSECT_CONFIG 0x00216000u
 
-/* Intersection-function table slots dispatched by the M5 intersector and
- * their per-entry / default control words (bits [34:32]=threads_per_leaf_log2,
- * [37:35]=max_parallel_leaves_log2, [38]=parallel, [39]=leaf_req,
- * [40]=valid, [41]=triangle_parallel_flag, [63]=present). */
-#define HK_M5_RT_TRI_SLOT     50u
-#define HK_M5_RT_AABB_SLOT    560u
+/* Intersection-function table slot ranges dispatched by the M5 intersector:
+ *   0..63    triangle leaf callbacks (including HK_M5_RT_TRI_SLOT = 50)
+ *   448..449 non-leaf callbacks
+ *   512..575 procedural / AABB leaf callbacks (including HK_M5_RT_AABB_SLOT = 560)
+ *   768..831 serial callbacks
+ *   other    default no-op callbacks
+ * Per-entry and default control words encode:
+ *   bits [34:32] threads_per_leaf_log2, [37:35] max_parallel_leaves_log2,
+ *   [38] parallel, [39] leaf_req, [40] valid, [41] triangle_parallel_flag,
+ *   [63] present. */
+#define HK_M5_RT_TRI_SLOT_BASE      0u
+#define HK_M5_RT_TRI_SLOT_COUNT     64u
+#define HK_M5_RT_TRI_SLOT           50u
+#define HK_M5_RT_NONLEAF_SLOT_BASE  448u
+#define HK_M5_RT_NONLEAF_SLOT_COUNT 2u
+#define HK_M5_RT_AABB_SLOT_BASE     512u
+#define HK_M5_RT_AABB_SLOT_COUNT    64u
+#define HK_M5_RT_AABB_SLOT          560u
+#define HK_M5_RT_SERIAL_SLOT_BASE   768u
+#define HK_M5_RT_SERIAL_SLOT_COUNT  64u
 #define HK_M5_RT_TRI_CTRL     UINT64_C(0x800003d000000000)
 #define HK_M5_RT_AABB_CTRL    UINT64_C(0x800001d000000000)
 #define HK_M5_RT_NOP_CTRL     UINT64_C(0x8000016000000000)
@@ -100,10 +114,6 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Program-address bits of a table entry or the default program word; the
- * bits above are resource-specification bits. */
-#define HK_M5_RT_PROGRAM_ADDRESS_MASK UINT64_C(0x0000ffffffffffff)
-
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
    uint32_t depth;    /* per-thread stack entries, 8 bytes each */
@@ -127,9 +137,11 @@ struct hk_m5_rt {
 
    struct agx_bo *pool;
    struct agx_bo *code;
-   /* 4 KiB zeroed buffer: bytes 0..7 hold the 64-bit AS-ID table base GPU VA
-    * loaded into fixed uniform slot u32..u35; bytes 64..4095 serve as the
-    * read-only zeroed scratch region referenced by the section-2 context. */
+   /* 4 KiB zeroed buffer:
+    *   bytes 0..7     64-bit zeroed scratch VA (as_table_uniform + 64), u24..u27
+    *   bytes 8..15    64-bit record-end VA (as_table_uniform + 176), u28..u31
+    *   bytes 16..23   64-bit AS-ID table base VA, u32..u35
+    *   bytes 64..4095 read-only zeroed scratch region referenced by section 2. */
    struct agx_bo *as_table_uniform;
    uint32_t code_used;
    /* Table blocks the command names, from HK_M5_RT_FIRST_BLOCK. */
@@ -213,17 +225,10 @@ bool hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
 uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
                                const struct hk_m5_rt_program *body);
 
-/* Write one intersection-table slot. */
-void hk_m5_rt_set_slot(struct hk_device *dev, unsigned slot, uint64_t entry);
-
-/* Bytes of per-dispatch secondary storage a dispatch declares for the
- * intersector: none when the shader does not traverse, otherwise the layout's
- * end. */
-static inline uint32_t
-hk_m5_rt_secondary_bytes(const struct hk_device *dev, bool traversal)
-{
-   return traversal ? 128u : 0u;
-}
+/* Build the Stage-B intersection callback NIR shaders (triangle, AABB, nop). */
+nir_shader *hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt);
+nir_shader *hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt);
+nir_shader *hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt);
 
 /* Copy the device's intersector fields into a compute submit. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,

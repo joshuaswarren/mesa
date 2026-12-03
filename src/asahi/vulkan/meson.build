@@ -926,19 +926,6 @@ if with_tests
   )
 
   test(
-    'hk_m5_ray_query',
-    executable(
-      'hk_m5_ray_query_test',
-      files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c', 'hk_nir_m5_rt_packet.c'),
-      include_directories : [include_directories('.'), inc_asahi],
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-      gnu_symbol_visibility : 'hidden',
-    ),
-    suite : ['asahi'],
-  )
-
-  test(
     'hk_vertex_preamble_shift',
     executable(
       'hk_vertex_preamble_shift_test',
@@ -1012,6 +999,20 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  test(
+    'hk_m5_ray_query',
+    executable(
+      'hk_m5_ray_query_test',
+      files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c',
+            'hk_nir_m5_rt_packet.c', 'hk_m5_rt.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps],
+      link_with : [libasahi_lib, libasahi_compiler],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
   test('hk_sparse_alias', executable('hk_sparse_alias_test',
     files('tests/test-hk-sparse-alias.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

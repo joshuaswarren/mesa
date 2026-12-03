@@ -952,64 +952,57 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
    nir_def *z_hi = nir_unpack_64_2x32_split_y(b, zero_va);
    nir_def *z0 = nir_imm_int(b, 0);
 
-   /* Initialize the 128-byte per-USC traversal context at s2 +0x00..+0x7f. */
+   /* Unconditionally initialize the 128-byte per-USC traversal context at
+    * s2 +0x00..+0x7f. The kernel reuses compute pool pages across dispatches
+    * without re-zeroing them, so never test SCS memory to skip setup. */
    nir_push_if(b, nir_ieq_imm(b, lid, 0));
    {
-      nir_def *cur = m5_scs_load(b, 1, nir_imm_int(b, 0x6050u));
-      nir_push_if(b, nir_ine_imm(b, cur, hw->stacks_end));
-      {
-         nir_def *rec_end =
-            nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_RECORD_END);
-         nir_def *as_tbl =
-            nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_AS_TABLE);
-         nir_def *re_lo = nir_unpack_64_2x32_split_x(b, rec_end);
-         nir_def *re_hi = nir_unpack_64_2x32_split_y(b, rec_end);
-         nir_def *as_lo = nir_unpack_64_2x32_split_x(b, as_tbl);
-         nir_def *as_hi = nir_unpack_64_2x32_split_y(b, as_tbl);
+      nir_def *rec_end =
+         nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_RECORD_END);
+      nir_def *as_tbl =
+         nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_AS_TABLE);
+      nir_def *re_lo = nir_unpack_64_2x32_split_x(b, rec_end);
+      nir_def *re_hi = nir_unpack_64_2x32_split_y(b, rec_end);
+      nir_def *as_lo = nir_unpack_64_2x32_split_x(b, as_tbl);
+      nir_def *as_hi = nir_unpack_64_2x32_split_y(b, as_tbl);
 
-         m5_scs_store(b,
-                      nir_imm_ivec4(b, 0, 0, (uint32_t)hw->scs_layout,
-                                    (uint32_t)(hw->scs_layout >> 32)),
-                      nir_imm_int(b, 0x6000u));
-         m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
-                      nir_imm_int(b, 0x6010u));
-         m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
-                      nir_imm_int(b, 0x6020u));
-         m5_scs_store(b, nir_vec4(b, as_lo, as_hi, z_lo, z_hi),
-                      nir_imm_int(b, 0x6030u));
-         m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
-                      nir_imm_int(b, 0x6040u));
-         m5_scs_store(b,
-                      nir_imm_ivec4(b, hw->stacks_end, 0,
-                                    hw->driver_end - hw->stacks_end,
-                                    (hw->levels + (hw->levels > 1)) * 8),
-                      nir_imm_int(b, 0x6050u));
-         m5_scs_store(b,
-                      nir_vec4(b, nir_imm_int(b, hw->user_start), z0, re_lo, re_hi),
-                      nir_imm_int(b, 0x6060u));
-         m5_scs_store(b, nir_vec4(b, z0, z0, z_lo, z_hi),
-                      nir_imm_int(b, 0x6070u));
-      }
-      nir_pop_if(b, NULL);
+      m5_scs_store(b,
+                   nir_imm_ivec4(b, 0, 0, (uint32_t)hw->scs_layout,
+                                 (uint32_t)(hw->scs_layout >> 32)),
+                   nir_imm_int(b, 0x6000u));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6010u));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6020u));
+      m5_scs_store(b, nir_vec4(b, as_lo, as_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6030u));
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
+                   nir_imm_int(b, 0x6040u));
+      m5_scs_store(b,
+                   nir_imm_ivec4(b, hw->stacks_end, 0,
+                                 hw->driver_end - hw->stacks_end,
+                                 (hw->levels + (hw->levels > 1)) * 8),
+                   nir_imm_int(b, 0x6050u));
+      m5_scs_store(b,
+                   nir_vec4(b, nir_imm_int(b, hw->user_start), z0, re_lo, re_hi),
+                   nir_imm_int(b, 0x6060u));
+      m5_scs_store(b, nir_vec4(b, z0, z0, z_lo, z_hi),
+                   nir_imm_int(b, 0x6070u));
    }
    nir_pop_if(b, NULL);
 
-   /* Initialize this clique's 48-byte query descriptor at s2 +0x100 once. */
+   /* Unconditionally initialize this clique's 48-byte query descriptor at
+    * s2 +0x100. */
    nir_push_if(b, nir_elect(b, 1));
    {
       nir_def *desc_at =
          nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, lane, 5), 48), 0x6100u);
-      nir_def *cur_valid = m5_scs_load(b, 1, nir_iadd_imm(b, desc_at, 4u));
-      nir_push_if(b, nir_ine_imm(b, cur_valid, 1u));
-      {
-         m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
-                      nir_iadd_imm(b, desc_at, 16));
-         m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z0, z0),
-                      nir_iadd_imm(b, desc_at, 32));
-         m5_scs_store(b, nir_imm_ivec4(b, 0, 1, (uint32_t)hw->scs_layout, 0),
-                      desc_at);
-      }
-      nir_pop_if(b, NULL);
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
+                   nir_iadd_imm(b, desc_at, 16));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z0, z0),
+                   nir_iadd_imm(b, desc_at, 32));
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 1, (uint32_t)hw->scs_layout, 0),
+                   desc_at);
    }
    nir_pop_if(b, NULL);
 
@@ -1042,8 +1035,10 @@ m5_hw_launch(nir_builder *b, struct m5_proceed *p,
    nir_def *org_max_a = nir_umax(b, ox_a, nir_umax(b, oy_a, oz_a));
    nir_def *tmin_a = nir_iand_imm(b, tmin, 0x7fffffff);
    nir_def *tmax_a = nir_iand_imm(b, tmax, 0x7fffffff);
-   nir_def *dir_ok = nir_iand(b, nir_ine_imm(b, dir_max_a, 0),
-                              nir_ult_imm(b, dir_max_a, 0x7f800000));
+   /* Require at least one normal finite direction component so the hardware
+    * shear-axis setup never divides by zero or a subnormal. */
+   nir_def *dir_ok = nir_iand(b, nir_uge_imm(b, dir_max_a, 0x00800000u),
+                              nir_ult_imm(b, dir_max_a, 0x7f800000u));
    nir_def *org_ok = nir_ult_imm(b, org_max_a, 0x7f800000);
    nir_def *t_ok = nir_iand(
       b, nir_iand(b, nir_ult_imm(b, tmin_a, 0x7f800000),
@@ -1109,7 +1104,8 @@ m5_hw_launch(nir_builder *b, struct m5_proceed *p,
 
       /* Launch M5 hardware traversal and wait for completion/suspension. */
       nir_intersect_ray_agx(b, nir_imm_int64(b, 0), nir_u2u64(b, as_id),
-                            nir_imm_int(b, 0x00216000u), nir_imm_int(b, 0), lane);
+                            nir_imm_int(b, HK_M5_RT_INTERSECT_CONFIG),
+                            nir_imm_int(b, 0), lane);
       nir_def *wait_b = nir_load_scs_base_agx(b, 1, 16, nir_iadd_imm(b, s10_base, 7),
                                               .base = 0,
                                               .format = PIPE_FORMAT_R8_UINT,
@@ -1231,6 +1227,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             nir_def *status =
                m5_scs_load(b, 1, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_STATUS_B));
             nir_def *new_cnt = nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
+            nir_def *new_ovf = nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
             nir_def *new_susp = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
             nir_def *new_committed =
                nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
@@ -1261,6 +1258,18 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             {
                rq_store(b, index, vars->active, nir_imm_false(b));
                m5_hw_release_owner(b, index, vars);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            nir_push_if(b, new_ovf);
+            {
+               m5_hw_release_owner(b, index, vars);
+               rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
+               rq_store(b, index, vars->sp, nir_imm_int(b, 0));
+               rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
+               rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+               rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
                nir_jump(b, nir_jump_break);
             }
             nir_pop_if(b, NULL);

@@ -9,6 +9,8 @@
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
+#include "asahi/compiler/agx3_graphics_program.h"
+#include <string.h>
 #include "nir_builder.h"
 #include <stdio.h>
 
@@ -211,6 +213,150 @@ check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+static bool
+def_depends_on_owner_phi(nir_def *def, unsigned depth)
+{
+   if (!def || depth > 16)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      bool has_zero = false, has_qid = false;
+      nir_foreach_phi_src(src, phi) {
+         if (nir_src_is_const(src->src)) {
+            uint64_t v = nir_src_as_uint(src->src);
+            if (v == 0)
+               has_zero = true;
+            else if (v == 1 || v == 2)
+               has_qid = true;
+         }
+      }
+      if (has_zero && has_qid)
+         return true;
+      nir_foreach_phi_src(src, phi) {
+         if (def_depends_on_owner_phi(src->src.ssa, depth + 1))
+            return true;
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (def_depends_on_owner_phi(alu->src[i].src.ssa, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Verify that when a second ray query launches while a first query may still
+ * own the per-invocation hardware slot (returned true from proceed), the
+ * second query's intersect_ray_agx is guarded by the m5_hw_owner state phi
+ * (0 vs non-zero query ID), whereas the first query is not. */
+static bool
+check_owner_guard(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "M5 owner guard");
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q1 = new_query(&b, "q1"), *q2 = new_query(&b, "q2");
+   init(&b, q1, as);
+   nir_def *p1 = nir_rq_proceed(&b, 1, q1);
+   nir_push_if(&b, p1);
+   {
+      init(&b, q2, as);
+      nir_def *p2 = nir_rq_proceed(&b, 1, q2);
+      nir_def *t1 = nir_rq_load(&b, 1, 32, q1, .ray_query_value = nir_ray_query_value_intersection_type, .committed = true);
+      nir_store_global(&b, nir_iadd(&b, nir_b2i32(&b, p2), t1),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+   nir_validate_shader(b.shader, "owner-guard built");
+
+   NIR_PASS(_, b.shader, nir_opt_ray_queries);
+   NIR_PASS(_, b.shader, nir_opt_ray_query_ranges);
+   CHECK(count_queries(b.shader) == 2);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries, hw);
+   CHECK(progress);
+   nir_validate_shader(b.shader, "owner-guard lowered");
+
+   unsigned seen = 0;
+   bool first_guarded = false, second_guarded = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_intersect_ray_agx)
+            continue;
+         nir_cf_node *parent = block->cf_node.parent;
+         CHECK(parent && parent->type == nir_cf_node_if);
+         nir_if *nif = nir_cf_node_as_if(parent);
+         bool guarded = def_depends_on_owner_phi(nif->condition.ssa, 0);
+         if (seen == 0)
+            first_guarded = guarded;
+         else if (seen == 1)
+            second_guarded = guarded;
+         ++seen;
+      }
+   }
+   CHECK(seen == 2);
+   CHECK(!first_guarded);
+   CHECK(second_guarded);
+   ralloc_free(b.shader);
+   printf("owner guard: ok\n");
+   return true;
+}
+
+static bool
+check_callback(const char *name, nir_shader *nir)
+{
+   CHECK(nir != NULL);
+   nir_validate_shader(nir, name);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   agx_preprocess_nir(nir);
+
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .no_preamble = true,
+   };
+   struct agx_shader_part part = {0};
+   if (!agx_compile_shader_nir(nir, &key, &part)) {
+      const char *why = agx_last_compile_refusal();
+      fprintf(stderr, "M5 callback %s compile failed: %s\n", name,
+              why ? why : "(no reason)");
+      ralloc_free(nir);
+      return false;
+   }
+   CHECK(part.info.main_size > 0);
+   CHECK(part.info.main_offset + part.info.main_size <= part.info.binary_size);
+   /* Callbacks upload only main code; any compiler rodata would be lost. */
+   CHECK(part.info.rodata.size_16 == 0);
+
+   const struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = 0x100000,
+      .shader_va = 0x101000,
+      .shader_binary_size = part.info.main_size,
+      .nr_gprs = part.info.nr_gprs,
+      .compiler_d_valid = part.info.agx3_staging_known,
+      .compiler_d = part.info.agx3_staging_halfs * 2,
+      .usc_clusters = 1,
+   };
+   struct agx3_g17p_graphics_program program;
+   CHECK(agx3_g17g_compute_program_generate(AGX_CHIP_G17S, &desc, &program));
+   CHECK(program.length > 0);
+   printf("callback %s: %u bytes, %u registers, %u entry bytes\n",
+          name, part.info.main_size, part.info.nr_gprs, program.length);
+   free(part.binary);
+   ralloc_free(nir);
+   return true;
+}
+
 int
 main(void)
 {
@@ -233,9 +379,20 @@ main(void)
       .user_B = layout.user_B,
       .driver_B = layout.driver_B,
    };
+   struct hk_m5_rt rt = {
+      .layout = layout,
+      .scs_layout = packed,
+      .stacks_end = stacks_end,
+      .driver_end = driver_end,
+      .user_start = hw.user_start,
+   };
    glsl_type_singleton_init_or_ref();
    bool ok = check(false, NULL) && check(true, NULL) &&
-             check(false, &hw) && check(true, &hw);
+             check(false, &hw) && check(true, &hw) &&
+             check_owner_guard(&hw) &&
+             check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
+             check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
+             check_callback("nop", hk_m5_rt_build_nop_program(&rt));
    glsl_type_singleton_decref();
    if (!ok)
       return 1;
