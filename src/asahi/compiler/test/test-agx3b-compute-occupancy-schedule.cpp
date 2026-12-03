@@ -125,19 +125,20 @@ class Agx3bComputeOccupancySchedule : public testing::Test {
 };
 
 /* AGX3B compute shaders bound dynamic load-hoist register growth inside their
- * current occupancy step (chained_step_cap) so memory-bound kernels do not drop
- * resident threads per core. */
+ * current occupancy step (chained_step_cap) when at least
+ * AGX_ILP_M5_LOAD_HEADROOM (16 halves) remain in the step, so memory-bound
+ * kernels keep multi-load windows without dropping resident threads per core. */
 TEST_F(Agx3bComputeOccupancySchedule, StaysInOccupancyStep)
 {
    agx_shader_key key;
    agx_builder *b =
       make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 128);
    agx_context *ctx = b->shader;
-   agx_block *body = build_device_load_loop(b, 40, 8);
+   agx_block *body = build_device_load_loop(b, 32, 8);
 
    agx_validate(ctx, "before");
    const int before = block_peak_halves(ctx, body);
-   ASSERT_LE(before, 104);
+   ASSERT_LE(before, 80);
    const unsigned threads_before =
       agx_occupancy_for_register_count(before).max_threads;
    EXPECT_EQ(threads_before, 1024u);
@@ -149,6 +150,38 @@ TEST_F(Agx3bComputeOccupancySchedule, StaysInOccupancyStep)
    EXPECT_LE(after, 104);
    EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads,
              threads_before);
+}
+
+/* When fewer than AGX_ILP_M5_LOAD_HEADROOM (16 halves) remain below the
+ * occupancy-step ceiling, clamping load_growth starves the load window down
+ * to single serialized loads; keep dynamic hoisting instead. */
+TEST_F(Agx3bComputeOccupancySchedule, LowHeadroomKeepsDynamicLoadGrowth)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 128);
+   agx_context *ctx = b->shader;
+   agx_block *body = build_device_load_loop(b, 40, 8);
+
+   agx_validate(ctx, "before");
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_GT(before, 80);
+   ASSERT_LE(before, 104);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after");
+
+   const int after = block_peak_halves(ctx, body);
+   EXPECT_GT(after, 104);
+
+   unsigned hoisted_before_first_fadd = 0;
+   agx_foreach_instr_in_block(body, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         hoisted_before_first_fadd++;
+      else if (I->op == AGX_OPCODE_FADD)
+         break;
+   }
+   EXPECT_GE(hoisted_before_first_fadd, 2u);
 }
 
 /* When the shader has register headroom inside its current occupancy step,
@@ -191,11 +224,11 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeKeepsDynamicLoadGrowth)
    agx_builder *b =
       make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
    agx_context *ctx = b->shader;
-   agx_block *body = build_device_load_loop(b, 40, 8);
+   agx_block *body = build_device_load_loop(b, 32, 8);
 
    agx_validate(ctx, "before");
    const int before = block_peak_halves(ctx, body);
-   ASSERT_LE(before, 104);
+   ASSERT_LE(before, 80);
 
    agx_ilp_schedule(ctx);
    agx_validate(ctx, "after");
