@@ -880,6 +880,71 @@ TEST(AGX3SubgroupShuffleXor, ShiftMaskRangesStayInTheirImpl)
    ralloc_free(b.shader);
 }
 
+/* llama.cpp's conv2d with a 2x1 kernel: the shuffled (x & 1) >> 1 becomes zero
+ * in agx_nir_opt_bitfield_slices(), after the last nir_opt_uniform_subgroup(),
+ * and a shuffle of a constant reaches instruction selection. */
+TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      SCOPED_TRACE(t);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "late-constant-shuffle");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *x = nir_load_subgroup_invocation(&b);
+      nir_def *lane = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *shifted = nir_ushr_imm(&b, nir_iand_imm(&b, x, 1), 1);
+      nir_def *sum = nir_iadd(&b, nir_shuffle(&b, shifted, lane), x);
+      nir_store_global(
+         &b, sum, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, x, 2))),
+         .align_mul = 4);
+
+      agx_preprocess_nir_native(b.shader, targets[t].chip);
+      struct agx_shader_key key = {};
+      key.dev.encoding = targets[t].enc;
+      key.dev.chip = targets[t].chip;
+      key.dev.emit_agx3d = targets[t].emit_agx3d;
+      key.reserved_preamble = 24;
+      struct agx_shader_part out = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      EXPECT_NE(out.binary, nullptr);
+
+      unsigned constant_shuffles = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               constant_shuffles +=
+                  intr->intrinsic == nir_intrinsic_read_invocation &&
+                  nir_src_is_const(intr->src[0]);
+            }
+         }
+      }
+      EXPECT_EQ(constant_shuffles, 4u);
+
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 struct agx3b_decoded_counts {
    unsigned instrs;
    unsigned srediadd;
