@@ -16,14 +16,15 @@
  * ((y + c0) >> s) + ((c - c0) >> s) unless y + c and y + c0 lie on opposite
  * sides of a 2^32 wrap. Then the two indices differ by 2^(32 - s) elements,
  * less the small (c - c0) >> s. Every valid index of a buffer binding is
- * below INT32_MAX / stride (bindings span at most INT32_MAX bytes on M5, see
- * agx_lin_binding_base), so when 2^(32 - s) - |c - c0| / 2^s elements of the
- * stride span at least 2^31 bytes, at most one of the two accesses is in
- * bounds. A shader that executes both, in one block with nothing between
- * them that can end the invocation, has undefined behaviour whenever they
- * are not adjacent this way, so the later index may be computed from the
- * earlier one with one add, and its constant then folds into the access
- * like any other array element addend.
+ * below max_binding_range / stride (2^31 on AGX3C/M5 where
+ * maxStorageBufferRange <= INT32_MAX, 2^32 on AGX3B where it is UINT32_MAX;
+ * see agx_lin_binding_base), so when 2^(32 - s) - |c - c0| / 2^s elements of
+ * the stride span at least max_binding_range bytes, at most one of the two
+ * accesses is in bounds. A shader that executes both, in one block with
+ * nothing between them that can end the invocation, has undefined behaviour
+ * whenever they are not adjacent this way, so the later index may be computed
+ * from the earlier one with one add, and its constant then folds into the
+ * access like any other array element addend.
  *
  * Accesses count only where the program performs them: this runs before
  * set_speculate() marks every access speculatable under soft faults, and
@@ -169,7 +170,8 @@ collect(struct util_dynarray *out, nir_scalar s, unsigned depth,
 }
 
 static bool
-opt_block(nir_builder *b, nir_block *block, void *memctx)
+opt_block(nir_builder *b, nir_block *block, void *memctx,
+          uint64_t max_binding_range)
 {
    struct hash_table *pos = _mesa_pointer_hash_table_create(memctx);
    struct util_dynarray cands;
@@ -246,7 +248,7 @@ opt_block(nir_builder *b, nir_block *block, void *memctx)
          const uint64_t mag = d < 0 ? -d : d;
          const uint64_t apart = ((UINT64_C(1) << (32 - a->s)) - (mag >> a->s)) *
                                 (uint64_t)a->stride;
-         if (apart < (UINT64_C(1) << 31))
+         if (apart < max_binding_range)
             continue;
 
          b->cursor = nir_after_instr(&q->shr->instr);
@@ -266,7 +268,7 @@ opt_block(nir_builder *b, nir_block *block, void *memctx)
 }
 
 bool
-agx_nir_opt_shifted_index(nir_shader *shader)
+agx_nir_opt_shifted_index(nir_shader *shader, uint64_t max_binding_range)
 {
    bool any = false;
    void *memctx = ralloc_context(NULL);
@@ -275,7 +277,7 @@ agx_nir_opt_shifted_index(nir_shader *shader)
       nir_builder b = nir_builder_create(impl);
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= opt_block(&b, block, memctx);
+         progress |= opt_block(&b, block, memctx, max_binding_range);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 

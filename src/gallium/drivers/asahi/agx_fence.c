@@ -220,6 +220,11 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
    if (ctx->any_faults)
       return false;
 
+   /* Ensure ctx->syncobj reflects any queued work before snapshotting it. */
+   agx_submit_pending(ctx);
+   if (ctx->any_faults)
+      return false;
+
    /* Common path with no deferred server-wait fence: snapshot ctx->syncobj
     * without allocating a sync_file. */
    if (ctx->in_sync_fd < 0) {
@@ -406,6 +411,10 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
     */
    if (f->faulted || !f->syncobj)
       return;
+
+   /* Batches queued before this server wait must not depend on the incoming
+    * acquire fence (which may even depend on those earlier batches). */
+   agx_submit_pending(ctx);
 
    ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
    if (ret || fd < 0) {

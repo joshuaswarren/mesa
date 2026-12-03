@@ -231,6 +231,169 @@ TEST(SharedVec2, NarrowWrap) { shared_pair_case(PairBoundary::NarrowWrap); }
 TEST(SharedVec2, MixedAddressUnits) { shared_pair_case(PairBoundary::ImmediateBase); }
 TEST(SharedVec2, VolatileRead) { shared_pair_case(PairBoundary::Volatile); }
 
+TEST(SharedVec2, GuardedReadOnlyIfDisjointOr)
+{
+   for (bool with_store : {false, true}) {
+      nir_builder b = workgroup_shader("shared-vec2-guarded-if");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 4100;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_ishl_imm(&b, nir_iand_imm(&b, lid, 7), 1);
+      nir_def *x = nir_ishl_imm(&b, nir_ushr_imm(&b, lid, 3), 5);
+      fence();
+      nir_def *unused_undef = nir_undef(&b, 1, 32);
+      (void)unused_undef;
+
+      nir_push_if(&b, nir_ult_imm(&b, lid, 64));
+      nir_def *base0 = nir_iadd(&b, y, x);
+      nir_def *base1 = nir_iadd(&b, nir_ior_imm(&b, y, 1), x);
+      nir_def *a = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base0, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base1, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      if (with_store) {
+         nir_store_shared(&b, sum, nir_u2u16(&b, base0), .base = 4,
+                          .align_mul = 4);
+      } else {
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_store_global(&b, sum, out, .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+      fence();
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_EQ(agx_nir_opt_shared_vec2(b.shader), !with_store);
+      nir_validate_shader(b.shader, "shared-vec2-guarded-if");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(SharedVec2, Native16BitAddAndConstantOrBound)
+{
+   /* 1. Native 16-bit constant adds: iadd16(u2u16(lid), 1) and +2 in 40B. */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-iadd16");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 40;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *x = nir_u2u16(&b, nir_load_local_invocation_index(&b));
+      fence();
+      nir_def *a = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, x, 1),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, x, 2),
+                                   .base = 0, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      fence();
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, sum, out, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-iadd16");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Constant OR bound precision: (lid & 7) | 0x100 has upper bound 263,
+    * so bases 0 and 4 fit in 1060B (263*4 + 4 + 4 = 1060). */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-const-or-bound");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 1060;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *idx =
+         nir_u2u16(&b, nir_ior_imm(&b, nir_iand_imm(&b, lid, 7), 0x100));
+      fence();
+      nir_def *a = nir_load_shared(&b, 1, 32, idx, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32, idx, .base = 4, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, a, c);
+      fence();
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, sum, out, .align_mul = 4);
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-const-or-bound");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Fused imadshl_agx(1, 1, y, 1) + x pairs with imadshl_agx(x, 1, y, 1). */
+   {
+      nir_builder b = workgroup_shader("shared-vec2-imadshl-fused");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.shared_element_index_agx = true;
+      b.shader->info.shared_size = 4100;
+
+      auto fence = [&]() {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_shared);
+      };
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iand_imm(&b, lid, 7);
+      nir_def *x = nir_ishl_imm(&b, nir_ushr_imm(&b, lid, 3), 5);
+      fence();
+
+      nir_push_if(&b, nir_ult_imm(&b, lid, 64));
+      nir_def *base0 = nir_imadshl_agx(&b, x, nir_imm_int(&b, 1), y,
+                                       nir_imm_int(&b, 1));
+      nir_def *base1 =
+         nir_iadd(&b,
+                  nir_imadshl_agx(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 1), y,
+                                  nir_imm_int(&b, 1)),
+                  x);
+      nir_def *a = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base0, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&b, 1, 32,
+                                   nir_u2u16(&b, nir_iadd_imm(&b, base1, 0x101)),
+                                   .base = 0, .align_mul = 4);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, nir_iadd(&b, a, c), out, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      fence();
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_opt_shared_vec2(b.shader));
+      nir_validate_shader(b.shader, "shared-vec2-imadshl-fused");
+      ralloc_free(b.shader);
+   }
+}
+
 enum class GemmMutation {
    None,
    NoContraction,
@@ -2178,4 +2341,329 @@ TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
    EXPECT_FALSE(block_has_imul(nir_impl_last_block(impl_3c)));
    free(out_3c.binary);
    ralloc_free(s_3c);
+}
+
+static uint32_t
+eval_u32_def(nir_def *def, const uint32_t push[3])
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(instr)->value[0].u32;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      EXPECT_EQ(intr->intrinsic, nir_intrinsic_load_push_constant);
+      unsigned off = nir_src_as_uint(intr->src[0]) / 4;
+      EXPECT_LT(off, 3u);
+      return off < 3u ? push[off] : 0u;
+   }
+   EXPECT_EQ(instr->type, nir_instr_type_alu);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   auto src = [&](unsigned i) { return eval_u32_def(alu->src[i].src.ssa, push); };
+   switch (alu->op) {
+   case nir_op_mov:
+      return src(0);
+   case nir_op_iand:
+      return src(0) & src(1);
+   case nir_op_ior:
+      return src(0) | src(1);
+   case nir_op_ishl:
+      return src(0) << (src(1) & 31u);
+   case nir_op_ushr:
+      return src(0) >> (src(1) & 31u);
+   case nir_op_iadd:
+      return src(0) + src(1);
+   case nir_op_imul:
+      return src(0) * src(1);
+   case nir_op_ult:
+      return src(0) < src(1) ? 1u : 0u;
+   case nir_op_bcsel:
+      return src(0) ? src(1) : src(2);
+   case nir_op_ubitfield_extract: {
+      uint32_t v = src(0), o = src(1), w = src(2);
+      EXPECT_LT(o, 32u);
+      if (w == 0 || o >= 32u)
+         return 0u;
+      uint32_t mask = w >= 32u ? ~0u : ((1u << w) - 1u);
+      return (v >> o) & mask;
+   }
+   case nir_op_imadshl_agx:
+      return (src(0) * src(1)) + (src(2) << (src(3) & 31u));
+   default:
+      ADD_FAILURE() << "Unexpected ALU op " << nir_op_infos[alu->op].name;
+      return 0u;
+   }
+}
+
+/* Disjoint ior(a, b << k) (1 <= k <= 4) and ior(a, (x >> s) & mask) with a
+ * proven non-wrapping shift fuse into imadshl_agx(a, 1, ..., k); overlapping
+ * bits or an unbounded shift that could wrap across 32 bits stay untouched. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorShlAndShiftedMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "disjoint-ior-shl-mask");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* Case 1: (x & 0x0f0f) | ((y & 0x0303) << 4) -> imadshl_agx */
+   nir_def *lo = nir_iand_imm(&b, x, 0x0f0fu);
+   nir_def *hi = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0303u), 4);
+   nir_def *r1 = nir_ior(&b, lo, hi);
+
+   /* Case 2: ubfx(x, 0, 4) | ((y >> s_safe) & 0x30) where s_safe <= 26 */
+   nir_def *s_base = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, idx, 0, 2), 3);
+   nir_def *s_safe = nir_bcsel(&b, nir_ult_imm(&b, idx, 4), s_base,
+                               nir_iadd_imm(&b, s_base, 2));
+   nir_def *a2 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b2 = nir_iand_imm(&b, nir_ushr(&b, y, s_safe), 0x30u);
+   nir_def *r2 = nir_ior(&b, a2, b2);
+
+   /* Case 3 (negative): unbounded shift idx could be 28 -> must NOT fuse. */
+   nir_def *a3 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b3 = nir_iand_imm(&b, nir_ushr(&b, y, idx), 0x30u);
+   nir_def *r3 = nir_ior(&b, a3, b3);
+
+   /* Case 4 (negative): overlapping bit positions (bit 4) -> must NOT fuse. */
+   nir_def *lo4 = nir_iand_imm(&b, x, 0x1fu);
+   nir_def *hi4 = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0fu), 4);
+   nir_def *r4 = nir_ior(&b, lo4, hi4);
+
+   nir_intrinsic_instr *st[4] = {
+      nir_store_global(&b, r1, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, r2, nir_imm_int64(&b, 4), .align_mul = 4),
+      nir_store_global(&b, r3, nir_imm_int64(&b, 8), .align_mul = 4),
+      nir_store_global(&b, r4, nir_imm_int64(&b, 12), .align_mul = 4),
+   };
+
+   const uint32_t samples[][3] = {
+      {0x12345678u, 0x9abcdef0u, 0u},
+      {0xffffffffu, 0x5a5a5a5au, 3u},
+      {0x0f0f0f0fu, 0xf0e1d2c3u, 7u},
+      {0x87654321u, 0x01234567u, 28u},
+   };
+   uint32_t before[4][4];
+   for (unsigned s = 0; s < 4; s++)
+      for (unsigned k = 0; k < 4; k++)
+         before[s][k] = eval_u32_def(st[k]->src[0].ssa, samples[s]);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "disjoint-ior-shl-mask");
+
+   for (unsigned s = 0; s < 4; s++)
+      for (unsigned k = 0; k < 4; k++)
+         EXPECT_EQ(eval_u32_def(st[k]->src[0].ssa, samples[s]), before[s][k]);
+
+   unsigned iors = 0, imadshls = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_ior)
+            iors++;
+         else if (op == nir_op_imadshl_agx)
+            imadshls++;
+      }
+   }
+   /* Cases 1 and 2 fused to imadshl_agx; Cases 3 and 4 kept their ior. */
+   EXPECT_EQ(imadshls, 2u);
+   EXPECT_EQ(iors, 2u);
+   ralloc_free(b.shader);
+}
+
+/* Adjacent slice merging must run before disjoint ior -> imadshl_agx fusion so
+ * an inner ior never hides terms from collect_add_or_terms(), and carry-free
+ * imadshl_agx propagates known-zero bits so chained shifts still fuse. */
+TEST(SharedByteOffsets, BitfieldSlicesMergeBeforeDisjointIorFusion)
+{
+   struct {
+      const char *name;
+      unsigned kind;
+      unsigned expected_alus;
+      unsigned expected_imadshls;
+      unsigned expected_iors;
+   } cases[] = {
+      /* ((x & 3) | ((y & 3) << 4)) | (ubfe(x, 2, 2) << 2) -> (x & 15) + ((y & 3) << 4) */
+      {"merge-then-fuse-slice", 0, 3u, 1u, 0u},
+      /* ((x & 3) | ((y & 3) << 2)) | ((z & 3) << 4) -> two chained imadshl_agx */
+      {"chained-disjoint-ior", 1, 5u, 2u, 0u},
+      /* ((x & 15) | ((y & 15) << 4)) | (ubfe(x, 4, 4) << 8) -> inner fuses, outer keeps ior */
+      {"inner-fuse-outer-shl8", 2, 6u, 1u, 1u},
+      /* ((x & 3) | ((y & 0x0f0f) << 4)) | (ubfe(x, 2, 2) << 2) -> non-slice term still fuses */
+      {"merge-then-fuse-nonslice", 3, 3u, 1u, 0u},
+   };
+
+   const uint32_t samples[][3] = {
+      {0x12345678u, 0x9abcdef0u, 0x0fedcba9u},
+      {0xffffffffu, 0x55555555u, 0xaaaaaaaau},
+      {0x0000000du, 0x00000f0bu, 0x00000003u},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "%s", tc.name);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+      nir_def *res = NULL;
+
+      if (tc.kind == 0) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 3u), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 2, 2), 2));
+      } else if (tc.kind == 1) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 3u), 2));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 4));
+      } else if (tc.kind == 2) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 15u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 15u), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 8));
+      } else {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0f0fu), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 2, 2), 2));
+      }
+
+      nir_intrinsic_instr *st =
+         nir_store_global(&b, res, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      uint32_t before[3];
+      for (unsigned s = 0; s < 3; s++)
+         before[s] = eval_u32_def(st->src[0].ssa, samples[s]);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader)) << tc.name;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, tc.name);
+
+      for (unsigned s = 0; s < 3; s++)
+         EXPECT_EQ(eval_u32_def(st->src[0].ssa, samples[s]), before[s]) << tc.name;
+
+      unsigned alus = 0, iors = 0, imadshls = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            alus++;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            if (op == nir_op_ior)
+               iors++;
+            else if (op == nir_op_imadshl_agx)
+               imadshls++;
+         }
+      }
+      EXPECT_EQ(alus, tc.expected_alus) << tc.name;
+      EXPECT_EQ(imadshls, tc.expected_imadshls) << tc.name;
+      EXPECT_EQ(iors, tc.expected_iors) << tc.name;
+      ralloc_free(b.shader);
+   }
+}
+
+/* Every implementation numbers its SSA defs from zero, so range bounds must not
+ * be carried from the main shader into the preamble (or back). Both bodies
+ * below are numbered alike and differ only in how tightly idx is bounded. */
+TEST(SharedByteOffsets, BitfieldSlicesRangesPerImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-per-impl");
+   nir_function *fn = nir_function_create(b.shader, "preamble");
+   fn->is_preamble = true;
+   nir_builder p = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+
+   struct body {
+      nir_intrinsic_instr *wrap, *mask;
+   };
+   auto build = [](nir_builder *pb, uint32_t wrap_mask, uint32_t shift_mask) {
+      nir_builder &b = *pb;
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+      /* ushr(ishl(v, 12), 4) -> ishl(v, 8) only when v << 12 cannot wrap. */
+      nir_def *v = nir_iand_imm(&b, idx, wrap_mask);
+      nir_def *wrap = nir_ushr_imm(&b, nir_ishl_imm(&b, v, 12), 4);
+
+      /* The extract at s + 4 is only in range when s <= 26. */
+      nir_def *s = nir_iand_imm(&b, idx, shift_mask);
+      nir_def *mask = nir_ior(&b, nir_ubitfield_extract_imm(&b, x, 0, 4),
+                              nir_iand_imm(&b, nir_ushr(&b, y, s), 0x30u));
+      return body{
+         nir_store_global(&b, wrap, nir_imm_int64(&b, 0), .align_mul = 4),
+         nir_store_global(&b, mask, nir_imm_int64(&b, 4), .align_mul = 4),
+      };
+   };
+
+   const body main = build(&b, 0xffu, 7u);
+   const body preamble = build(&p, 0x0fffffffu, 31u);
+   nir_foreach_function_impl(impl, b.shader)
+      nir_index_ssa_defs(impl);
+
+   const uint32_t push[3] = {0x12345678u, 0xffffffffu, 0xffffffffu};
+   const uint32_t before[4] = {
+      eval_u32_def(main.wrap->src[0].ssa, push),
+      eval_u32_def(main.mask->src[0].ssa, push),
+      eval_u32_def(preamble.wrap->src[0].ssa, push),
+      eval_u32_def(preamble.mask->src[0].ssa, push),
+   };
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-per-impl");
+
+   /* eval_u32_def() also rejects an extract offset that reaches 32. */
+   EXPECT_EQ(eval_u32_def(main.wrap->src[0].ssa, push), before[0]);
+   EXPECT_EQ(eval_u32_def(main.mask->src[0].ssa, push), before[1]);
+   EXPECT_EQ(eval_u32_def(preamble.wrap->src[0].ssa, push), before[2]);
+   EXPECT_EQ(eval_u32_def(preamble.mask->src[0].ssa, push), before[3]);
+
+   /* The main body still fuses; the preamble keeps its shift and its ior. */
+   EXPECT_EQ(nir_def_as_alu(main.mask->src[0].ssa)->op, nir_op_imadshl_agx);
+   EXPECT_EQ(nir_def_as_alu(preamble.mask->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
+
+/* Overlaps that only show up through a carry or through a masked shift: both
+ * must keep their ior. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorOverlap)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-overlap");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* 3 + (3 << 1) carries into bit 3, which neither part of the sum sets. */
+   nir_def *sum =
+      nir_imadshl_agx(&b, nir_iand_imm(&b, x, 3u), nir_imm_int(&b, 1),
+                      nir_iand_imm(&b, y, 3u), nir_imm_int(&b, 1));
+   nir_def *carry =
+      nir_ior(&b, sum, nir_ishl_imm(&b, nir_iand_imm(&b, z, 1u), 3));
+
+   /* The shift is bounded, but both operands can set bit 4. */
+   nir_def *shifted = nir_ushr(&b, y, nir_iand_imm(&b, z, 7u));
+   nir_def *masked =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x1fu), nir_iand_imm(&b, shifted, 0x30u));
+
+   nir_intrinsic_instr *st[2] = {
+      nir_store_global(&b, carry, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, masked, nir_imm_int64(&b, 4), .align_mul = 4),
+   };
+
+   const uint32_t push[3] = {0x13u, 0x23u, 1u};
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_validate_shader(b.shader, "bitfield-slices-overlap");
+
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+   EXPECT_EQ(nir_def_as_alu(st[0]->src[0].ssa)->op, nir_op_ior);
+   EXPECT_EQ(nir_def_as_alu(st[1]->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
 }

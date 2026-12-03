@@ -142,6 +142,9 @@ struct sched_dag_state {
    struct sched_node **last_write;
    unsigned start;
    unsigned end;
+
+   /* Allocations of the last ilp_schedule_block() call */
+   void *scratch;
 };
 
 enum sched_mem_space {
@@ -974,6 +977,8 @@ ilp_block_ra_demand(agx_context *ctx, agx_block *block,
       sched_liveness_update_dense(live, I);
       max_demand = MAX2(max_demand, live_after);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return max_demand;
 }
 
@@ -1478,6 +1483,13 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
                    bool strict_ra_cap, bool vertex_sfu_ilp,
                    struct sched_dag_state *dag_state)
 {
+   /* Nothing allocated here is used after the next call: keep one call's worth
+    * alive, since several of the arrays below have an entry for every value in
+    * the shader. */
+   ralloc_free(dag_state->scratch);
+   dag_state->scratch = ralloc_context(memctx);
+   memctx = dag_state->scratch;
+
    struct util_dynarray all;
    util_dynarray_init(&all, memctx);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
@@ -2474,6 +2486,8 @@ ilp_block_peak(agx_context *ctx, agx_block *block, const uint8_t *size16,
       peak = MAX2(peak, pressure);
       sched_liveness_update_dense(live, I);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return out + peak;
 }
 
@@ -2937,11 +2951,22 @@ agx_ilp_schedule(agx_context *ctx)
                const unsigned nwindows =
                   chained ? ARRAY_SIZE(chained_windows)
                           : ARRAY_SIZE(flat_windows);
-               /* Allow room for the load window's operands and results. */
-               const signed load_growth = dynamic
+               /* Allow room for the load window's operands and results. On
+                * AGX3B compute, keep dynamic load-hoist growth inside the
+                * shader's current occupancy step (chained_step_cap) only when
+                * at least AGX_ILP_M5_LOAD_HEADROOM halves remain in the step,
+                * so low-headroom blocks keep multi-load windows instead of
+                * serializing memory waits. */
+               const signed dyn_growth = dynamic
                   ? ilp_dynamic_growth(program_peak, peak, budget,
                                        AGX_ILP_FS_SAMPLE_HALVES)
                   : MAX2(load_cap - peak, 0);
+               const signed load_growth =
+                  (dynamic &&
+                   ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                   chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
+                     ? MIN2(dyn_growth, chained_step_cap - peak)
+                     : dyn_growth;
                const bool m5_load_loop =
                   m5_compute && !ctx->key->dev.emit_agx3d &&
                   in_loop[block->index] && device_loads > 4;

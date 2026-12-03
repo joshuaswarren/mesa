@@ -501,9 +501,44 @@ test_defer_flush_g13(enum agx_chip chip)
    fixture_fini(&f);
 }
 
+/* hk_cdm_flush_recorded() and hk_cdm_flush_orders_image_writes() describe what
+ * the flush does: a chip whose stream gets no record must not claim that the
+ * stream orders anything. */
+static void
+test_flush_capability_matches_stream(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen, clusters;
+   } cases[] = {
+      {AGX_CHIP_G13G, 13, 1}, {AGX_CHIP_G13X, 13, 2}, {AGX_CHIP_G14G, 14, 1},
+      {AGX_CHIP_G14X, 14, 2}, {AGX_CHIP_G15G, 15, 1}, {AGX_CHIP_G15S, 15, 2},
+      {AGX_CHIP_G15C, 15, 4}, {AGX_CHIP_G16G, 16, 1}, {AGX_CHIP_G17P, 17, 1},
+      {AGX_CHIP_G17G, 17, 1}, {AGX_CHIP_G17S, 17, 2}, {AGX_CHIP_G17C, 17, 4},
+      {AGX_CHIP_G17D, 17, 8}, {AGX_CHIP_G18G, 18, 1},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned memory = 0; memory < 2; ++memory) {
+         struct fixture f;
+         fixture_init(&f, cases[i].chip, cases[i].gen, 0);
+         f.dev.dev.params.num_clusters_total = cases[i].clusters;
+         f.cs.stats.cmds = 1;
+         hk_cdm_visibility_flush(&f.dev, &f.cs, memory);
+
+         const bool recorded = f.cs.current != f.cs.start;
+         assert(recorded == (f.cs.strong_flush_end != NULL));
+         assert(recorded == hk_cdm_flush_recorded(&f.dev));
+         assert(recorded || !hk_cdm_flush_orders_image_writes(&f.dev));
+         fixture_fini(&f);
+      }
+   }
+}
+
 int
 main(void)
 {
+   test_flush_capability_matches_stream();
    test_pure_ssbo_narrows_between_launches(AGX_CHIP_G14X, 14);
    test_pure_ssbo_narrows_before_chunk_switch();
    test_conservative_cases_keep_default_word();
