@@ -151,6 +151,7 @@ bool agx_nir_lower_log(struct nir_shader *s);
 bool agx_nir_lower_sincos(struct nir_shader *s);
 
 bool agx_nir_lower_texture_early(struct nir_shader *s, bool support_lod_bias);
+bool agx_nir_lower_rectangle_lod(struct nir_shader *s);
 bool agx_nir_lower_bound_image_atomics(struct nir_shader *s);
 bool agx_nir_lower_bound_ms_image_stores(struct nir_shader *s);
 bool agx_nir_lower_g17p_helper_samples(struct nir_shader *s);
