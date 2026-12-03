@@ -701,13 +701,29 @@ u32_add_no_wrap(const struct lower_address_options *options,
    return false;
 }
 
+/* Prove that the 32-bit sum rest + c does not overflow as a signed integer.
+ * As in scale_is_exact(), a no-wrap flag counts only without checked offsets.
+ */
+static bool
+s32_add_no_wrap(const struct lower_address_options *options,
+                nir_scalar add_scalar, nir_scalar rest, int64_t c)
+{
+   if (!options->checked_offsets &&
+       nir_def_as_alu(add_scalar.def)->no_signed_wrap)
+      return true;
+
+   /* A nonnegative rest only overflows upwards. */
+   return nir_unsigned_upper_bound(options->shader, options->ranges, rest) <=
+          INT32_MAX - MAX2(c, 0);
+}
+
 /* AGX3C loads and stores add a signed 16-bit byte offset after scaling the
  * index, so a constant addend in the index -- a struct member or a constant
  * array element -- needs no ALU. The split must not change any valid address:
  *
  * - A sign-extended index gives sext(x + c) = sext(x) + c unless x + c
- *   overflows, which no valid signed index does. Where offsets are checked an
- *   invalid index must keep its wrapped address too, so leave it alone there.
+ *   overflows. An index cast from unsigned arithmetic may overflow in a valid
+ *   address, so fold only where s32_add_no_wrap() proves it does not.
  * - A zero-extended index gives zext(x + c) = zext(x) + c only if x + c does
  *   not wrap. An amul sum x is nonnegative and below 2^31 for a valid access,
  *   so this holds for c >= 0; likewise when u32_add_no_wrap() proves x + c
@@ -750,7 +766,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
 
          const int64_t c = nir_scalar_as_int(k);
          if (sign_extend) {
-            if (options->checked_offsets)
+            if (!s32_add_no_wrap(options, offset, rest, c))
                return;
          } else if (c < 0 || (!is_amul_sum(rest, 0) &&
                               !u32_add_no_wrap(options, access, offset, rest,

@@ -858,55 +858,76 @@ TEST(LowerAddressCheckedOffsets, OuterConstantFoldsWithoutIndexedSum)
    }
 }
 
-/* A valid signed index does not overflow, so without checked offsets its
- * constant is the byte offset whether or not the shader says NoSignedWrap.
- * With checked offsets it must wrap where the check saw it wrap. */
-TEST(LowerAddressCheckedOffsets, SignedIndexConstantFoldsUnlessChecked)
+/* sext(x + c) is sext(x) + c only if the 32-bit sum does not overflow. It may:
+ * x + c can be unsigned arithmetic cast to int, and 0x7fffffff + 1 then reaches
+ * the buffer from a pointer 2 GiB past it. So the constant is the byte offset
+ * only where NoSignedWrap (without checked offsets) or the range of x says so,
+ * and every other index keeps its 32-bit wraparound. */
+TEST(LowerAddressCheckedOffsets, SignedIndexConstantNeedsNoWrapProof)
 {
-   const uint64_t p_val = 0x0000123400000000ull;
-   const struct access load = {32, 1, LOAD};
+   const uint64_t buffer = 0x0000123400000000ull;
 
-   for (bool checked : {false, true}) {
-      for (bool nsw : {false, true}) {
-         for (uint32_t x_val : {0u, 7u, 0xfffffff0u, (uint32_t)INT32_MAX}) {
-            /* x + 4 overflows: only a checked access must keep its address */
-            if (!checked && x_val == (uint32_t)INT32_MAX)
-               continue;
+   enum { NONE, NSW, RANGE, RANGE_TOO_WIDE };
+   for (unsigned scale : {0u, 2u}) {
+      for (int32_t c : {1, 4, -4}) {
+         for (int proof : {NONE, NSW, RANGE, RANGE_TOO_WIDE}) {
+            for (bool checked : {false, true}) {
+               const unsigned bits = 8u << scale;
+               const struct access load = {bits, 1, LOAD};
+               nir_builder b = nir_builder_init_simple_shader(
+                  MESA_SHADER_COMPUTE, &agx_nir_options, "signed-index");
+               nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+               nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+               nir_def *rest = x;
+               if (proof == RANGE)
+                  rest = nir_iand_imm(&b, x, INT32_MAX - MAX2(c, 0));
+               else if (proof == RANGE_TOO_WIDE)
+                  rest = nir_iand_imm(&b, x, c > 0 ? INT32_MAX : 0x80000003u);
+               nir_def *sum = nir_iadd_imm(&b, rest, c);
+               nir_def_as_alu(sum)->no_signed_wrap = proof == NSW;
+               nir_def *addr =
+                  nir_iadd(&b, p, nir_ishl_imm(&b, nir_i2i64(&b, sum), scale));
+               nir_def *v = nir_load_global(&b, 1, bits, addr,
+                                            .align_mul = bits / 8);
+               nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                                .align_mul = bits / 8);
+               agx_nir_lower_address(b.shader, true, true, checked);
+               nir_validate_shader(b.shader, "signed-index");
 
-            nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options, "signed-index");
-            nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
-            nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
-            nir_def *sum = nir_iadd_imm(&b, x, 4);
-            nir_def_as_alu(sum)->no_signed_wrap = nsw;
-            nir_def *addr =
-               nir_iadd(&b, p, nir_ishl_imm(&b, nir_i2i64(&b, sum), 2));
-            nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
-            nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
-                             .align_mul = 4);
-            agx_nir_lower_address(b.shader, true, true, checked);
-            nir_validate_shader(b.shader, "signed-index");
+               const bool folds = proof == RANGE || (proof == NSW && !checked);
+               nir_intrinsic_instr *ld = find_load(b.shader);
+               ASSERT_NE(ld, nullptr);
+               EXPECT_TRUE(nir_intrinsic_sign_extend(ld));
+               EXPECT_EQ(ld->src[0].ssa, p);
+               EXPECT_EQ(ld->src[1].ssa, folds ? rest : sum)
+                  << "proof " << proof << " checked " << checked << " c " << c;
+               EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >>
+                                   AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                         folds ? c * (1 << scale) : 0)
+                  << "proof " << proof << " checked " << checked << " c " << c;
 
-            nir_intrinsic_instr *ld = find_load(b.shader);
-            ASSERT_NE(ld, nullptr);
-            EXPECT_TRUE(nir_intrinsic_sign_extend(ld));
-            EXPECT_EQ(ld->src[0].ssa, p);
-            EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >>
-                                AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
-                      checked ? 0 : 16)
-               << "checked " << checked << " nsw " << nsw;
-            EXPECT_EQ(ld->src[1].ssa, checked ? sum : x)
-               << "checked " << checked << " nsw " << nsw;
+               /* x + c overflows; with a flag and no check that is undefined. */
+               const uint32_t x_val = c > 0 ? INT32_MAX : 0x80000000u;
+               if (proof != NSW || checked) {
+                  uint32_t wrapped = x_val;
+                  if (proof == RANGE)
+                     wrapped &= INT32_MAX - MAX2(c, 0);
+                  wrapped += (uint32_t)c;
+                  const uint64_t p_val =
+                     buffer - ((uint64_t)(int64_t)(int32_t)wrapped << scale);
 
-            b.cursor = nir_before_impl(b.impl);
-            nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
-            nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
-            nir_opt_constant_folding(b.shader);
-            ASSERT_TRUE(nir_src_is_const(ld->src[0]));
-            ASSERT_TRUE(nir_src_is_const(ld->src[1]));
-            EXPECT_EQ(lowered_address(ld, 0, load),
-                      p_val + (uint64_t)((int64_t)(int32_t)(x_val + 4u) * 4));
-            ralloc_free(b.shader);
+                  b.cursor = nir_before_impl(b.impl);
+                  nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+                  nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
+                  nir_opt_constant_folding(b.shader);
+                  ASSERT_TRUE(nir_src_is_const(ld->src[0]));
+                  ASSERT_TRUE(nir_src_is_const(ld->src[1]));
+                  EXPECT_EQ(lowered_address(ld, 0, load), buffer)
+                     << "proof " << proof << " checked " << checked << " c "
+                     << c << " scale " << scale;
+               }
+               ralloc_free(b.shader);
+            }
          }
       }
    }
