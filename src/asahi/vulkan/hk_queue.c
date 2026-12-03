@@ -139,7 +139,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    /* The signals also cover these waits, which no ordinal names. */
    hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
-   return hk_queue_finish_submit_signals(dev, queue, submit, VK_SUCCESS,
+   return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
                                          false, 0, queue_signal_timeline);
 }
 
@@ -3114,8 +3114,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
 
+   uint64_t gpu_waits_token = 0;
    if (has_signals && !forward_signals)
-      hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
+      gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                  submit->signals);
 
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {
@@ -3131,7 +3133,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, gpu_waits_token, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -3158,7 +3160,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, 0, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0,
          queue_signal_timeline);
    }
