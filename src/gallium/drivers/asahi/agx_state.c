@@ -3168,7 +3168,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled,
                &key.reserved_preamble, uniform_base,
                agx_chip_agx3_path(dev->chip));
-      if (agx_chip_native_agx3(dev->chip))
+      if (agx_chip_native_or_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_g17p_storage_records,
                   texture_descriptor_size);
    }
