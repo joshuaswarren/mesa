@@ -1509,6 +1509,8 @@ struct zink_screen {
    uint32_t sparse_queue;
    uint32_t max_queues;
    uint32_t timestamp_valid_bits;
+   /* global priority class the device queues were created with */
+   VkQueueGlobalPriorityKHR queue_global_priority;
    VkDevice dev;
    VkQueue queue; //gfx+compute
    VkQueue queue_sparse;

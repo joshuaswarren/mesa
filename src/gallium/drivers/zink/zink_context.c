@@ -5973,6 +5973,10 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 
    ctx->base.screen = pscreen;
    ctx->base.priv = priv;
+   /* report the priority the shared queue actually runs at */
+   ctx->base.context_priority =
+      screen->queue_global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ?
+      PIPE_CONTEXT_PRIORITY_HIGH : PIPE_CONTEXT_PRIORITY_MEDIUM;
 
    ctx->base.destroy = zink_context_destroy;
    ctx->base.set_debug_callback = zink_set_debug_callback;
