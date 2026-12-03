@@ -17295,11 +17295,12 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* Face culling state needs to be specialized for tess */
    ctx->dirty |= AGX_DIRTY_RS;
 
-   /* M5 refuses a draw with rasterization discarded (agx_draw_vbo()): the
-    * prepass above has already counted, and with no geometry shader there
-    * is nothing else to do. */
+   /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
+    * prepass above has already counted, and with no geometry shader and no
+    * memory write in the evaluation shader there is nothing else to do. */
    if (m5 && ctx->rast->base.rasterizer_discard &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].shader) {
+       !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader->info.writes_memory) {
       if (unbind_tcs_when_done)
          ctx->base.bind_tcs_state(&ctx->base, NULL);
       return;
@@ -19513,11 +19514,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       xfb_on_cpu = true;
    }
 
-   /* With rasterization discarded a G17G draw has nothing left for the GPU
-    * (the draw profile refuses it, and a render of refused draws is dropped
-    * with its clears). Only the primitives-generated count remains. */
+   /* With rasterization discarded, a G17G draw whose vertex shader writes no
+    * memory has nothing left for the GPU. Only the primitives-generated count
+    * remains. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->rast->base.rasterizer_discard && !indirect &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory &&
        !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        (xfb_on_cpu || !ctx->streamout.num_targets ||
