@@ -2099,6 +2099,170 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
 }
 
 static bool
+m5_rq_intr_uses_hw(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_rq_proceed:
+   case nir_intrinsic_rq_terminate:
+   case nir_intrinsic_rq_confirm_intersection:
+   case nir_intrinsic_rq_generate_intersection:
+      return true;
+   case nir_intrinsic_rq_load:
+      return !nir_intrinsic_committed(intr);
+   default:
+      return false;
+   }
+}
+
+/* Return true if any two ray queries may have overlapping active hardware
+ * traversal intervals (or cannot be statically proven disjoint, such as array
+ * ray queries or indirect derefs). Post-traversal rq_load(committed == true)
+ * reads per-query NIR variables (vars->closest.*) and does not occupy the
+ * M5 hardware intersector (s3/s10). */
+static bool
+m5_ray_queries_may_overlap_hw(nir_shader *shader)
+{
+   if (exec_list_length(&shader->functions) != 1)
+      return true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl)
+      return true;
+
+   nir_variable *qvars[64];
+   unsigned n = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (!var->data.ray_query)
+         continue;
+      if (glsl_type_is_array(var->type) || n >= 64)
+         return true;
+      qvars[n++] = var;
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (!var->data.ray_query)
+         continue;
+      if (glsl_type_is_array(var->type) || n >= 64)
+         return true;
+      qvars[n++] = var;
+   }
+   if (n < 2)
+      return false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type != nir_deref_type_var || !d->var->data.ray_query)
+            continue;
+         nir_foreach_use(src, &d->def) {
+            nir_instr *u = nir_src_use_instr(src);
+            if (u->type != nir_instr_type_intrinsic ||
+                !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
+                src != &nir_instr_as_intrinsic(u)->src[0])
+               return true;
+         }
+      }
+   }
+
+   nir_index_blocks(impl);
+   unsigned nb = impl->num_blocks;
+   uint64_t *live_in = calloc(nb, sizeof(uint64_t));
+   uint64_t *live_out = calloc(nb, sizeof(uint64_t));
+   if (!live_in || !live_out) {
+      free(live_in);
+      free(live_out);
+      return true;
+   }
+
+   bool changed;
+   do {
+      changed = false;
+      nir_foreach_block_reverse(block, impl) {
+         uint64_t live = 0;
+         for (unsigned si = 0; si < 2; ++si) {
+            if (block->successors[si] && block->successors[si] != impl->end_block)
+               live |= live_in[block->successors[si]->index];
+         }
+         live_out[block->index] = live;
+         nir_foreach_instr_reverse(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize &&
+                !m5_rq_intr_uses_hw(intr))
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || d->deref_type != nir_deref_type_var) {
+               free(live_in);
+               free(live_out);
+               return true;
+            }
+            int q = -1;
+            for (unsigned i = 0; i < n; ++i) {
+               if (qvars[i] == d->var) {
+                  q = (int)i;
+                  break;
+               }
+            }
+            if (q < 0)
+               continue;
+            uint64_t bit = UINT64_C(1) << q;
+            if (intr->intrinsic == nir_intrinsic_rq_initialize)
+               live &= ~bit;
+            else
+               live |= bit;
+         }
+         if (live != live_in[block->index]) {
+            live_in[block->index] = live;
+            changed = true;
+         }
+      }
+   } while (changed);
+
+   bool overlap = util_bitcount64(live_in[nir_start_block(impl)->index]) > 1;
+   nir_foreach_block_reverse(block, impl) {
+      if (overlap)
+         break;
+      uint64_t live = live_out[block->index];
+      nir_foreach_instr_reverse(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_rq_initialize &&
+             !m5_rq_intr_uses_hw(intr))
+            continue;
+         nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+         if (!d || d->deref_type != nir_deref_type_var) {
+            overlap = true;
+            break;
+         }
+         int q = -1;
+         for (unsigned i = 0; i < n; ++i) {
+            if (qvars[i] == d->var) {
+               q = (int)i;
+               break;
+            }
+         }
+         if (q < 0)
+            continue;
+         uint64_t bit = UINT64_C(1) << q;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            live &= ~bit;
+         else
+            live |= bit;
+         if ((live & ~bit) != 0) {
+            overlap = true;
+            break;
+         }
+      }
+   }
+
+   free(live_in);
+   free(live_out);
+   return overlap;
+}
+
+static bool
 instr_is_pure_between_init_and_proceed(nir_instr *instr, nir_variable *var)
 {
    switch (instr->type) {
@@ -2456,16 +2620,17 @@ m5_rq_site_for_instr(struct hash_table *site_ht, nir_intrinsic_instr *intr,
 
 static void
 add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
-          bool use_hw, bool single_query, unsigned *next_qid)
+          bool use_hw, bool hw_overlap, unsigned *next_qid)
 {
    struct m5_rq_usage u = analyze_query_usage(shader, var);
    struct m5_rq_site site = m5_site_from_usage(&u);
-   /* A single hardware query has no hw_owner contention, handles subnormal and
-    * zero-length directions on hardware, and cannot overflow the 14-slot s10
-    * candidate ring (Stage-B suspends at >12 with at most 2 tri / 1 AABB hits
-    * per wave, 12 + 2 <= 14), so the SW traversal fallback is only needed
-    * without HW or when multiple ray queries remain live concurrently. */
-   bool needs_sw = !use_hw || !single_query;
+   /* Hardware queries with no overlapping active traversal intervals have no
+    * hw_owner contention, handle subnormal and zero-length directions on
+    * hardware, and cannot overflow the 14-slot s10 candidate ring (Stage-B
+    * suspends at >12 with at most 2 tri / 1 AABB hits per wave, 12 + 2 <= 14),
+    * so the SW traversal fallback is only needed without HW or when multiple
+    * ray queries overlap on the hardware intersector. */
+   bool needs_sw = !use_hw || hw_overlap;
    bool eager_launch =
       use_hw && !needs_sw && u.num_inits > 0 && u.all_inits_eager;
    if (needs_sw)
@@ -2516,14 +2681,15 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader,
             total_queries += glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
       }
    }
-   const bool single_query = total_queries == 1;
+   const bool hw_overlap =
+      use_hw && total_queries > 1 && m5_ray_queries_may_overlap_hw(shader);
 
    unsigned next_qid = 0;
    struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
 
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query) {
-         add_query(shader, var, ht, use_hw, single_query, &next_qid);
+         add_query(shader, var, ht, use_hw, hw_overlap, &next_qid);
          progress = true;
       }
    }
@@ -2531,13 +2697,13 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader,
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (var->data.ray_query) {
-            add_query(shader, var, ht, use_hw, single_query, &next_qid);
+            add_query(shader, var, ht, use_hw, hw_overlap, &next_qid);
             progress = true;
          }
       }
    }
 
-   if (use_hw && !single_query) {
+   if (hw_overlap) {
       nir_variable *hw_owner = nir_variable_create(
          shader, nir_var_shader_temp, glsl_uint_type(), "m5_hw_owner");
       hash_table_foreach(ht, entry) {

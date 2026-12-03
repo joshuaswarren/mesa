@@ -270,6 +270,7 @@ check_owner_guard(const struct hk_m5_rt_hw_config *hw)
    {
       init(&b, q2, as);
       nir_def *p2 = nir_rq_proceed(&b, 1, q2);
+      nir_rq_terminate(&b, q1);
       nir_def *t1 = nir_rq_load(&b, 1, 32, q1, .ray_query_value = nir_ray_query_value_intersection_type, .committed = true);
       nir_store_global(&b, nir_iadd(&b, nir_b2i32(&b, p2), t1),
                        nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
@@ -310,6 +311,88 @@ check_owner_guard(const struct hk_m5_rt_hw_config *hw)
    CHECK(second_guarded);
    ralloc_free(b.shader);
    printf("owner guard: ok\n");
+   return true;
+}
+
+/* Verify that when two ray queries have disjoint active HW traversal intervals
+ * but overlapping committed-hit lifetimes (q1 committed hit is read after q2
+ * finishes tracing), coalescing keeps both variables separate yet HW lowering
+ * avoids SW fallback (zero scratch, no hw_owner guard, eager_launch enabled). */
+static void proceed_all(nir_builder *b, nir_def *rq);
+
+static bool
+check_disjoint_hw_traversal(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "M5 disjoint HW traversal");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q1 = new_query(&b, "q1"), *q2 = new_query(&b, "q2");
+   init(&b, q1, as);
+   proceed_all(&b, q1);
+   init(&b, q2, as);
+   proceed_all(&b, q2);
+   nir_def *t1 = nir_rq_load(&b, 1, 32, q1,
+                             .ray_query_value = nir_ray_query_value_intersection_t,
+                             .committed = true);
+   nir_def *t2 = nir_rq_load(&b, 1, 32, q2,
+                             .ray_query_value = nir_ray_query_value_intersection_t,
+                             .committed = true);
+   nir_store_global(&b, nir_fadd(&b, t1, t2),
+                    nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+   nir_validate_shader(b.shader, "disjoint-hw built");
+
+   NIR_PASS(_, b.shader, nir_opt_ray_queries);
+   NIR_PASS(_, b.shader, nir_opt_ray_query_ranges);
+   CHECK(count_queries(b.shader) == 2);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, hk_nir_lower_m5_ray_queries, hw);
+   CHECK(progress);
+   nir_validate_shader(b.shader, "disjoint-hw lowered");
+
+   unsigned intersect_cnt = 0, scratch_ops = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx) {
+            nir_cf_node *parent = block->cf_node.parent;
+            CHECK(parent && parent->type == nir_cf_node_if);
+            nir_if *nif = nir_cf_node_as_if(parent);
+            CHECK(!def_depends_on_owner_phi(nif->condition.ssa, 0));
+            ++intersect_cnt;
+         } else if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                    intr->intrinsic == nir_intrinsic_store_scratch) {
+            ++scratch_ops;
+         }
+      }
+   }
+   CHECK(intersect_cnt == 2);
+   CHECK(scratch_ops == 0);
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   CHECK(out.info.scratch_size == 0);
+   printf("disjoint hw traversal: %u bytes, %u regs, %u scratch\n",
+          out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
+   free(out.binary);
+   ralloc_free(b.shader);
    return true;
 }
 
@@ -459,7 +542,7 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
       "live across loop", "live across back edge", "disjoint in loop",
       "read after second initialize",
    };
-   const bool shared = which == 2;
+   const bool hw_overlap = which == 0 || which == 1;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_loop_liveness");
    nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
@@ -526,7 +609,7 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
    nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(b.shader))
       stacks += var->name && strstr(var->name, "_stack") != NULL;
    CHECK(launches == 2);
-   if (stacks != (shared ? 0 : 2)) {
+   if (stacks != (hw_overlap ? 2u : 0u)) {
       fprintf(stderr, "%s: %u software stacks\n", names[which], stacks);
       return false;
    }
@@ -925,6 +1008,7 @@ main(void)
    bool ok = check(false, NULL) && check(true, NULL) &&
              check(false, &hw) && check(true, &hw) &&
              check_owner_guard(&hw) &&
+             check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
              check_loop_liveness(&hw, 2) && check_loop_liveness(&hw, 3) &&
