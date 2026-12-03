@@ -161,6 +161,62 @@ TEST_F(Optimizer, AGX3FmaInlinesOneConstantMultiplicand)
    }
 }
 
+/* The data of an AGX3 shuffle is a register. Its lane or delta folds. */
+TEST_F(Optimizer, AGX3ShuffleKeepsConstantDataInARegister)
+{
+   const enum agx_opcode ops[] = {
+      AGX_OPCODE_SHUFFLE,         AGX_OPCODE_SHUFFLE_XOR,
+      AGX_OPCODE_SHUFFLE_UP,      AGX_OPCODE_SHUFFLE_DOWN,
+      AGX_OPCODE_QUAD_SHUFFLE,    AGX_OPCODE_QUAD_SHUFFLE_XOR,
+      AGX_OPCODE_QUAD_SHUFFLE_UP, AGX_OPCODE_QUAD_SHUFFLE_DOWN,
+   };
+
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      for (bool agx3d : {false, true}) {
+         if (agx3d && encoding != AGX_ISA_ENCODING_AGX3C)
+            continue;
+
+         for (enum agx_opcode op : ops) {
+            for (unsigned size : {16, 32}) {
+               SCOPED_TRACE(testing::Message()
+                            << "encoding " << encoding << " agx3d " << agx3d
+                            << " op " << op << " size " << size);
+               agx_builder *actual = agx_test_builder(mem_ctx);
+               agx_builder *expected = agx_test_builder(mem_ctx);
+               struct agx_shader_key key = {};
+               key.dev.encoding = encoding;
+               key.dev.emit_agx3d = agx3d;
+               actual->shader->key = &key;
+               expected->shader->key = &key;
+
+               for (agx_builder *b : {actual, expected}) {
+                  const enum agx_size agx_size =
+                     size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+                  agx_index data = agx_mov_imm(b, size, 7);
+                  agx_index lane = agx_mov_imm(b, 32, 2);
+                  agx_index out = agx_temp(b->shader, agx_size);
+                  agx_instr *I = agx_shuffle_to(b, out, data, lane);
+                  I->op = op;
+
+                  if (b == expected) {
+                     I->src[1] = agx_immediate(2);
+                     if (encoding == AGX_ISA_ENCODING_AGX2)
+                        I->src[0] = agx_immediate(7);
+                  }
+                  agx_unit_test(b, out);
+               }
+
+               agx_optimize_and_dce(actual->shader);
+               agx_dce(expected->shader, true);
+               ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+            }
+         }
+      }
+   }
+}
+
 TEST_F(Optimizer, G17PPreservesNarrowingAfterAdd)
 {
    agx_builder *actual = agx_test_builder(mem_ctx);

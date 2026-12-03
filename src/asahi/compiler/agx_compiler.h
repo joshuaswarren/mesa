@@ -565,6 +565,24 @@ agx_is_vertex_store(const agx_instr *I)
           I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
 }
 
+static inline bool
+agx_is_shuffle(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
 {

@@ -575,6 +575,35 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
 }
 
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
+ * grounded standalone strong flush, so its stream is left as it is. */
+static inline bool
+hk_cdm_flush_recorded(const struct hk_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2 ||
+          agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_STANDALONE_FLUSH);
+}
+
+/* Whether that flush is known to make a dispatch's image writes visible to
+ * texture reads in the next dispatch or render pass, so that a shader need
+ * not end with a fence of its own (hk_nir_opt_dead_tex_fences()).
+ *
+ * It is not where no flush is recorded, nor on AGX2 with more than one
+ * cluster: on G13S the flush after the last dispatch did not order its PBE
+ * stores before the next render pass (libagx_decompress()), and no other
+ * multi-cluster AGX2 result says that it does. */
+static inline bool
+hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
+{
+   if (!hk_cdm_flush_recorded(dev))
+      return false;
+
+   return agx_chip_command_stream_generation(dev->dev.chip) !=
+             AGX_CS_GENERATION_AGX2 ||
+          dev->dev.params.num_clusters_total == 1;
+}
+
 /* Whether a compute command whose stream ends with the strong memory-scoped
  * flush says so (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION), so the kernel can
  * let another queue's kick wait for its completion in firmware. */
