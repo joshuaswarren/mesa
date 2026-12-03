@@ -2754,6 +2754,8 @@ agx_get_sr_native_width_to(agx_builder *b, agx_index dst, enum agx_sr sr)
    case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
    case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
    case AGX_SR_SCS_THREAD_INDEX:
+   case AGX_SR_SCS_BATCH_INDEX:
+   case AGX_SR_SCS_RAY_INDEX:
    case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
    case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
    case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
@@ -4562,6 +4564,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_scs_thread_index_agx:
       return agx_get_sr_native_width_to(b, dst, AGX_SR_SCS_THREAD_INDEX);
+   case nir_intrinsic_load_scs_batch_index_agx:
+      return agx_get_sr_native_width_to(b, dst, AGX_SR_SCS_BATCH_INDEX);
+   case nir_intrinsic_load_scs_ray_index_agx:
+      return agx_get_sr_native_width_to(b, dst, AGX_SR_SCS_RAY_INDEX);
+   case nir_intrinsic_rt_scs_barrier_agx:
+      return agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_SCS_PUBLISH);
 
    case nir_intrinsic_load_local_invocation_index:
       return agx_get_sr_native_width_to(

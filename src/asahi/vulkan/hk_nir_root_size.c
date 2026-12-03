@@ -226,6 +226,8 @@ hk_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_rq_confirm_intersection:
    case nir_intrinsic_rq_load:
    case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
    case nir_intrinsic_intersect_ray_gen1_agx:
    case nir_intrinsic_continue_ray_gen1_agx:
    case nir_intrinsic_intersect_ray_agx:
