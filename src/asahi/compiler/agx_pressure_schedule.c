@@ -142,6 +142,9 @@ struct sched_dag_state {
    struct sched_node **last_write;
    unsigned start;
    unsigned end;
+
+   /* Allocations of the last ilp_schedule_block() call */
+   void *scratch;
 };
 
 enum sched_mem_space {
@@ -974,6 +977,8 @@ ilp_block_ra_demand(agx_context *ctx, agx_block *block,
       sched_liveness_update_dense(live, I);
       max_demand = MAX2(max_demand, live_after);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return max_demand;
 }
 
@@ -1478,6 +1483,13 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
                    bool strict_ra_cap, bool vertex_sfu_ilp,
                    struct sched_dag_state *dag_state)
 {
+   /* Nothing allocated here is used after the next call: keep one call's worth
+    * alive, since several of the arrays below have an entry for every value in
+    * the shader. */
+   ralloc_free(dag_state->scratch);
+   dag_state->scratch = ralloc_context(memctx);
+   memctx = dag_state->scratch;
+
    struct util_dynarray all;
    util_dynarray_init(&all, memctx);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
@@ -2474,6 +2486,8 @@ ilp_block_peak(agx_context *ctx, agx_block *block, const uint8_t *size16,
       peak = MAX2(peak, pressure);
       sched_liveness_update_dense(live, I);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return out + peak;
 }
 
