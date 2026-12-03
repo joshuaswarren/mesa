@@ -14117,13 +14117,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    /* Constant index addends that agx_nir_lower_address cannot see through
-    * its LEA fusion go to M5's byte offsets first. Skip when offsets are
+    * its LEA fusion go to native byte offsets first. Skip when offsets are
     * bounds-checked (robustness); with soft faults on non-robust shaders,
-    * agx_nir_fold_m5_offsets() sign-extends speculative byte-sibling indices
-    * so wrapping past 2^32 cannot shift an executed lane. */
-   if (m5 && !g18_scans && !checked_offsets) {
+    * agx_nir_fold_m5_offsets_ex() sign-extends speculative byte-sibling indices
+    * so wrapping past 2^32 cannot shift an executed lane. On AGX3B (4 GiB
+    * bindings), pass full_u32_range = true so only provably non-wrapping
+    * scaled array elements (stride >= 4 any sign, stride == 2 sibling groups
+    * and non-negative lone offsets) are folded. */
+   if ((agx3b || m5) && !g18_scans && !checked_offsets) {
       bool folded = false;
-      NIR_PASS(folded, nir, agx_nir_fold_m5_offsets, soft_fault);
+      NIR_PASS(folded, nir, agx_nir_fold_m5_offsets_ex, soft_fault, agx3b);
       if (folded)
          NIR_PASS(_, nir, nir_opt_dce);
    }
