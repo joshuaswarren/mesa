@@ -352,6 +352,8 @@ check_callback(const char *name, nir_shader *nir)
    CHECK(program.length > 0);
    printf("callback %s: %u bytes, %u registers, %u entry bytes\n",
           name, part.info.main_size, part.info.nr_gprs, program.length);
+   if (!strcmp(name, "tri"))
+      CHECK(part.info.nr_gprs <= 104);
    free(part.binary);
    ralloc_free(nir);
    return true;
@@ -425,7 +427,7 @@ int
 main(void)
 {
    struct hk_m5_rt_layout layout = {
-      .cliques = 96,
+      .cliques = 32,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
