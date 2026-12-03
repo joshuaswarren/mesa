@@ -843,6 +843,43 @@ TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
    ralloc_free(b.shader);
 }
 
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index, so a bound proven in the main shader must not answer for the
+ * def with the same index in the preamble. AGX shifts by 32 and up give zero,
+ * so dropping the mask of an unbounded shift count changes the result. */
+TEST(AGX3SubgroupShuffleXor, ShiftMaskRangesStayInTheirImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "late-shift-mask-two-impls");
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *bounded = nir_load_local_invocation_index(&b);
+   nir_intrinsic_instr *main = nir_store_global(
+      &b, nir_iand_imm(&b, bounded, 31), nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_builder p =
+      nir_builder_at(nir_after_impl(nir_shader_get_preamble(b.shader)));
+   nir_def *unbounded = agx_test_load_preamble(&p, 1, 32, 0);
+   nir_intrinsic_instr *preamble =
+      agx_test_store_preamble(&p, nir_iand_imm(&p, unbounded, 31), 2);
+   ASSERT_EQ(bounded->index, unbounded->index);
+
+   EXPECT_TRUE(agx_nir_opt_redundant_shift_masks(b.shader));
+   nir_validate_shader(b.shader, "late-shift-mask-two-impls result");
+
+   /* The main shader's mask is redundant, the preamble's is not. */
+   EXPECT_EQ(nir_scalar_chase_movs(nir_get_scalar(main->src[0].ssa, 0)).def,
+             bounded);
+   nir_scalar count =
+      nir_scalar_chase_movs(nir_get_scalar(preamble->src[0].ssa, 0));
+   EXPECT_NE(count.def, unbounded);
+   ASSERT_TRUE(nir_scalar_is_alu(count));
+   EXPECT_EQ(nir_scalar_alu_op(count), nir_op_iand);
+   ralloc_free(b.shader);
+}
+
 struct agx3b_decoded_counts {
    unsigned instrs;
    unsigned srediadd;
