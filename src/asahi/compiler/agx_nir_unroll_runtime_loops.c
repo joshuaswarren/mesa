@@ -575,12 +575,71 @@ analyze_loop(nir_loop *loop, struct counted_loop *out)
    return analyze_loop_opts(loop, out, false, false);
 }
 
+/* A comparison around the entire loop can prove that subtracting the guard
+ * span from the original bound stays above the minimum. */
+static bool
+enclosing_if_proves_bound(const struct counted_loop *cl, nir_def *bound,
+                           unsigned factor)
+{
+   if (cl->step <= 0 || (cl->rel != REL_LT && cl->rel != REL_LE) ||
+       bound->bit_size != 32)
+      return false;
+
+   const bool u = cl->is_unsigned;
+   const int64_t minimum = u ? 0 : INT32_MIN;
+   const int64_t needed = minimum + (int64_t)(factor - 1) * cl->step;
+   const nir_op lt = u ? nir_op_ult : nir_op_ilt;
+   const nir_op ge = u ? nir_op_uge : nir_op_ige;
+   const nir_scalar bound_scalar = nir_scalar_resolved(bound, 0);
+
+   for (nir_cf_node *node = &cl->loop->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+
+      nir_if *nif = nir_cf_node_as_if(node->parent);
+      bool truth = false;
+      foreach_list_typed(nir_cf_node, child, node, &nif->then_list) {
+         if (child == node) {
+            truth = true;
+            break;
+         }
+      }
+
+      nir_scalar condition = nir_scalar_resolved(nif->condition.ssa, 0);
+      while (nir_scalar_is_alu(condition) &&
+             nir_scalar_alu_op(condition) == nir_op_inot) {
+         condition = nir_scalar_chase_alu_src(condition, 0);
+         truth = !truth;
+      }
+
+      if (!nir_scalar_is_alu(condition))
+         continue;
+
+      const nir_op op = nir_scalar_alu_op(condition);
+      if (op != lt && op != ge)
+         continue;
+
+      /* Normalize a taken comparison to limit < bound or bound >= limit. */
+      const bool strict = (op == lt) == truth;
+      nir_scalar candidate = nir_scalar_chase_alu_src(condition, strict ? 1 : 0);
+      nir_scalar limit = nir_scalar_chase_alu_src(condition, strict ? 0 : 1);
+      if (!nir_scalar_equal(candidate, bound_scalar) || !nir_scalar_is_const(limit))
+         continue;
+
+      int64_t lower = u ? (int64_t)nir_scalar_as_uint(limit) : nir_scalar_as_int(limit);
+      if (lower + strict >= needed)
+         return true;
+   }
+
+   return false;
+}
+
 /* The loop-invariant value G such that "iv < G" (REL_LT, REL_LE) or
  * "iv > G" (REL_GT, REL_GE) proves the next `factor` iterations run without
  * the induction variable wrapping. */
 static nir_def *
 guard_bound(nir_builder *b, const struct counted_loop *cl, nir_def *bound,
-            nir_def *step_val, unsigned factor)
+            nir_def *step_val, unsigned factor, bool bound_proven)
 {
    const bool u = cl->is_unsigned;
    const int64_t min = u ? 0 : INT32_MIN;
@@ -620,11 +679,14 @@ guard_bound(nir_builder *b, const struct counted_loop *cl, nir_def *bound,
    switch (cl->rel) {
    case REL_LT:
    case REL_LE: {
+      int64_t sub = cl->rel == REL_LT ? span : span - 1;
+      adj = nir_iadd_imm(b, bound, -sub);
+      if (bound_proven)
+         return adj;
+
       /* bound - span must not wrap below the minimum. */
       nir_def *lowest = nir_imm_int(b, (uint32_t)(min + span));
       valid = u ? nir_uge(b, bound, lowest) : nir_ige(b, bound, lowest);
-      int64_t sub = cl->rel == REL_LT ? span : span - 1;
-      adj = nir_iadd_imm(b, bound, -sub);
       never = nir_imm_int(b, (uint32_t)min);
       break;
    }
@@ -885,7 +947,8 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
    /* The guard bound, in the preheader. */
    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
    b.cursor = nir_after_block_before_jump(pre);
-   nir_def *g = guard_bound(&b, cl, bound, step_val, factor);
+   const bool bound_proven = enclosing_if_proves_bound(cl, bound, factor);
+   nir_def *g = guard_bound(&b, cl, bound, step_val, factor, bound_proven);
 
    /* A rotated loop runs its body before its test, so the original loop,
     * reached after the main loop, runs at least one more iteration. When
@@ -1055,7 +1118,7 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
          nir_def *iv_reg = iv_load->src[0].ssa;
          b.cursor = nir_before_cf_node(&loop->cf_node);
          for (unsigned count = 4; count >= 2; count /= 2) {
-            nir_def *g_tail = guard_bound(&b, cl, bound, NULL, count);
+            nir_def *g_tail = guard_bound(&b, cl, bound, NULL, count, bound_proven);
             nir_def *iv = nir_load_reg(&b, iv_reg);
             nir_def *run = emit_guard_cont(&b, cl, iv, g_tail, true);
             emit_tail_chunk(&b, run, &head, &rest, count);
@@ -1950,7 +2013,7 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
       _mesa_hash_table_destroy(remap, NULL);
       if (cl.offset && !cl.bottom)
          iv0 = nir_iadd_imm(&b, iv0, cl.offset);
-      nir_def *g = guard_bound(&b, &cl, bound, NULL, f);
+      nir_def *g = guard_bound(&b, &cl, bound, NULL, f, false);
       nir_def *cond;
       if (cl.rel == REL_LT || cl.rel == REL_LE)
          cond = cl.is_unsigned ? nir_ult(&b, iv0, g) : nir_ilt(&b, iv0, g);
@@ -2040,7 +2103,7 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
          nir_if *nif4 = NULL;
          /* The wide path never uses the small-window predicates. */
          if (split_peel4) {
-            nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4);
+            nir_def *g4 = guard_bound(&b, &cl, bound, NULL, 4, false);
             nir_def *cond4 = emit_guard_cont(&b, &cl, iv0, g4, true);
             nif4 = nir_push_if(&b, cond4);
             nir_push_else(&b, nif4);

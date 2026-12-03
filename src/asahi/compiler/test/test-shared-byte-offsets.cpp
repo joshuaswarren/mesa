@@ -1781,6 +1781,48 @@ TEST(SharedByteOffsets, BitfieldSlicesOverBudgetPreservesValue)
    ralloc_free(b.shader);
 }
 
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index, so a bound proven in the main shader must not answer for the
+ * def with the same index in the preamble: ushr(ishl(x, 12), 4) of an unbounded
+ * x would keep the bits that x << 12 drops. */
+TEST(SharedByteOffsets, BitfieldSlicesRangesStayInTheirImpl)
+{
+   for (bool imadshl : {false, true}) {
+      nir_builder b = workgroup_shader("bitfield-slices-two-impls");
+      nir_builder p = nir_builder_at(
+         nir_after_impl(nir_shader_get_preamble(b.shader)));
+
+      auto build = [&](nir_builder *c, uint32_t mask) {
+         nir_def *x = nir_load_push_constant(c, 1, 32, nir_imm_int(c, 0),
+                                             .range = 4);
+         nir_def *v = nir_iand_imm(c, x, mask);
+         nir_def *shl = imadshl ? nir_imadshl_agx(c, nir_imm_int(c, 0),
+                                                  nir_imm_int(c, 1), v,
+                                                  nir_imm_int(c, 4))
+                                : nir_ishl_imm(c, v, 12);
+         return nir_store_global(c, nir_ushr_imm(c, shl, imadshl ? 2 : 4),
+                                 nir_imm_int64(c, 0), .align_mul = 4);
+      };
+      nir_intrinsic_instr *main = build(&b, 0xffu);
+      nir_intrinsic_instr *preamble = build(&p, 0x7fffffffu);
+
+      const uint32_t x = 0xffffffffu;
+      const uint32_t main_before = eval_u32_nir(main->src[0].ssa, &x);
+      const uint32_t preamble_before = eval_u32_nir(preamble->src[0].ssa, &x);
+      ASSERT_EQ(main->src[0].ssa->index, preamble->src[0].ssa->index);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "bitfield-slices-two-impls result");
+
+      EXPECT_EQ(nir_def_as_alu(main->src[0].ssa)->op, nir_op_ishl);
+      EXPECT_EQ(nir_def_as_alu(preamble->src[0].ssa)->op, nir_op_ushr);
+      EXPECT_EQ(eval_u32_nir(main->src[0].ssa, &x), main_before);
+      EXPECT_EQ(eval_u32_nir(preamble->src[0].ssa, &x), preamble_before);
+      ralloc_free(b.shader);
+   }
+}
+
 /* imadshl_agx(a, 1, b, k) and iand(ushr(x, k), mask) merge into one extract. */
 TEST(SharedByteOffsets, BitfieldSlicesImadshlAndShiftedMask)
 {

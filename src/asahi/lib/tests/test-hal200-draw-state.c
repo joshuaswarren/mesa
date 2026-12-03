@@ -139,6 +139,30 @@ main(void)
    struct agx_hal200_draw_state_packed good, packed;
    CHECK(agx_hal200_draw_state_pack(vectors[0].chip, &state, &good));
 
+   /* The viewport count belongs to the viewport record only. The bind
+    * group's output record has a word that repeats every primitive: with
+    * N - 1 there, G16 rasterized each one min(N, 8) times, at viewport 0
+    * when the vertex program wrote no viewport index and at the indexed
+    * viewport when it did, so a blended draw blended that many times. */
+   for (unsigned i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+      struct agx_hal200_draw_state one = vectors[i].state;
+      struct agx_hal200_draw_state many = vectors[i].state;
+      struct agx_hal200_draw_state_packed one_vp, many_vp;
+      one.viewport_count = 1;
+      many.viewport_count = AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS;
+      for (unsigned v = 1; v < many.viewport_count; ++v)
+         many.viewports[v] = many.viewports[0];
+      CHECK(agx_hal200_draw_state_pack(vectors[i].chip, &one, &one_vp));
+      CHECK(agx_hal200_draw_state_pack(vectors[i].chip, &many, &many_vp));
+      CHECK(!memcmp(one_vp.bind_group, many_vp.bind_group,
+                    sizeof(one_vp.bind_group)));
+      CHECK(one_vp.viewport_count == 1);
+      CHECK(many_vp.viewport_count == AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS);
+      CHECK(one_vp.viewport.length != many_vp.viewport.length ||
+            memcmp(one_vp.viewport.bytes, many_vp.viewport.bytes,
+                   one_vp.viewport.length));
+   }
+
    state.viewport_count = 0;
    CHECK(!agx_hal200_draw_state_pack(vectors[0].chip, &state, &packed));
    CHECK(packed.viewport_count == 0);

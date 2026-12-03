@@ -6688,7 +6688,9 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    if (!nir_tex_instr_need_sampler(tex) || nir_tex_instr_is_query(tex))
       return false;
 
-   /* XXX: this is a really weird edge case, is this even well-defined? */
+   /* XXX: this is a really weird edge case, is this even well-defined?
+    * Gen5/Gen10 shadow gathers are lowered in hk_nir_lower_descriptors() where
+    * the sampler compare op and texture format type are directly accessible. */
    if (tex->is_shadow)
       return false;
 
@@ -7659,7 +7661,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    const bool post_lower = can_post_lower && !lowered_complex && !lowered_tex;
    if (nir->info.stage != MESA_SHADER_MESH &&
        !(nir->info.stage == MESA_SHADER_TASK &&
-         agx_chip_g17p_or_m5(dev->dev.chip))) {
+         (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip)))) {
       if (post_lower)
          agx_preprocess_nir_post_lower(nir, dev->dev.chip);
       else if (agx_chip_native_agx3(dev->dev.chip))
@@ -7907,9 +7909,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod);
    }
 
-   if (((features & HK_FEAT_CUSTOM_BORDER) ||
-        agx_chip_native_agx3(dev->dev.chip)) &&
-       !HK_PERF(dev, NOBORDER)) {
+   const bool lower_custom_border =
+      ((features & HK_FEAT_CUSTOM_BORDER) ||
+       agx_chip_native_agx3(dev->dev.chip)) &&
+      !HK_PERF(dev, NOBORDER);
+   if (lower_custom_border) {
       NIR_PASS(lowered_complex, nir, agx_nir_lower_custom_border);
    }
 
@@ -7935,6 +7939,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
        !pack_loop_bound->valid && !nir->info.internal)
       hk_nir_compute_pack_loop_bound(nir, NULL, 0, pack_loop_bound);
 
+   const bool gen5_shadow_gather_border =
+      lower_custom_border &&
+      agx_chip_sampler_generation(dev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
+
    bool lowered_desc = false;
    NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
             set_layout_count, set_layouts, sparse_store_guards,
@@ -7944,7 +7952,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             instance->drirc.misc.d3d_nearest_mip,
             hk_coherent_images_in_memory(&dev->dev),
             agx_chip_g17_m5(dev->dev.chip),
-            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D);
+            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
+            gen5_shadow_gather_border);
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(lowered_global_io, nir, nir_lower_explicit_io, nir_var_mem_global,
@@ -12311,7 +12320,7 @@ hk_build_predicated_mesh_object(enum agx_chip chip)
    nir_pop_if(&b, NULL);
    nir_def *lane = nir_load_local_invocation_index(&b);
    nir_def *value;
-   if (chip == AGX_CHIP_G17P) {
+   if (agx_chip_gen1_mesh(chip)) {
       /* This launch's rows of the grid (hk_mesh_launch_shape()). */
       nir_def *g = nir_load_global_constant(&b, 3, 32, grid, .align_mul = 4);
       nir_def *launch = nir_load_global_constant(&b, 1, 32,
@@ -12954,7 +12963,7 @@ static bool
 hk_mesh_task_grid(struct hk_device *dev, nir_shader *nir,
                   VkShaderCreateFlagsEXT flags)
 {
-   if (dev->dev.chip == AGX_CHIP_G17P) {
+   if (agx_chip_gen1_mesh(dev->dev.chip)) {
       if (nir->info.stage == MESA_SHADER_MESH) {
          if (flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT)
             hk_g17p_mesh_rows(nir);
@@ -13331,7 +13340,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    void *mesh_nir = NULL;
    size_t mesh_nir_size = 0;
    bool reads_primitive_input = false;
-   if (dev->dev.chip == AGX_CHIP_G17P && !mesh_fs &&
+   if (agx_chip_gen1_mesh(dev->dev.chip) && !mesh_fs &&
        nir->info.stage == MESA_SHADER_FRAGMENT &&
        dev->vk.enabled_features.meshShader)
       nir_shader_intrinsics_pass(nir, hk_fs_reads_primitive_input,
@@ -13450,7 +13459,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    /* Per-primitive inputs read zero without a mesh shader's records: a mesh
     * draw uses the twin instead. */
-   if (dev->dev.chip == AGX_CHIP_G17P &&
+   if (agx_chip_gen1_mesh(dev->dev.chip) &&
        nir->info.stage == MESA_SHADER_FRAGMENT) {
       static const struct agx_m5_mesh_varyings no_mesh;
       if (mesh_fs)
@@ -13640,7 +13649,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    if (sw_stage == MESA_SHADER_MESH) {
       struct hk_shader *shader = hk_main_mesh_variant(obj);
-      if (!agx_chip_g17p_or_m5(dev->dev.chip)) {
+      if (!(agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))) {
          ralloc_free(nir);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_UNKNOWN);
@@ -13649,12 +13658,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          NIR_PASS(_, nir, agx_nir_m5_canonicalize_empty_mesh);
       else
          NIR_PASS(_, nir, hk_g17p_mesh_default_counts);
-      if (agx_chip_g17p_or_m5(dev->dev.chip) &&
+      if ((agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip)) &&
           nir->info.mesh.primitive_type == MESA_PRIM_POINTS &&
           !(nir->info.outputs_written & VARYING_BIT_PSIZ))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_mesh_default_point_size, nir_metadata_control_flow, NULL);
-      if ((dev->dev.chip == AGX_CHIP_G17P ||
+      if ((agx_chip_gen1_mesh(dev->dev.chip) ||
            (state && agx_chip_g17_m5(dev->dev.chip))) &&
           nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
           !(nir->info.outputs_read & VARYING_BIT_PSIZ))
@@ -13685,15 +13694,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
 
       NIR_PASS(_, nir, nir_opt_constant_folding);
-      const bool sw_task = dev->dev.chip == AGX_CHIP_G17P &&
+      const bool sw_task = agx_chip_gen1_mesh(dev->dev.chip) &&
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
-      if (dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))
          NIR_PASS(_, nir, hk_lower_mesh_queries, !sw_task);
       const bool clip_m1_1 =
          hk_mesh_clip_m1_1(dev->vk.enabled_features.depthClipControl, state);
       /* G17P and M5 remap the exported z instead (agx_nir_lower_gen1_mesh /
        * agx_nir_lower_m5_mesh). */
-      if (clip_m1_1 && !agx_chip_g17p_or_m5(dev->dev.chip)) {
+      if (clip_m1_1 && !(agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))) {
          /* Mesh outputs cannot go through output temporaries. Refuse what
           * the lowering cannot convert rather than render the wrong depth. */
          if (!agx_nir_clip_m1_1_complete(nir)) {
@@ -13724,8 +13733,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    m5_mesh_layout:;
       bool layout_ok = m5_mesh ? agx_m5_mesh_gather_varyings(nir, &varyings)
                               : agx_gen1_mesh_gather_varyings(nir, &varyings);
-      varyings.clip_m1_1 = clip_m1_1 && agx_chip_g17p_or_m5(dev->dev.chip);
-      if ((dev->dev.chip == AGX_CHIP_G17P || m5_mesh) &&
+      varyings.clip_m1_1 = clip_m1_1 && (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip));
+      if ((agx_chip_gen1_mesh(dev->dev.chip) || m5_mesh) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES)
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
       /* Without the kernel's bound the pool cannot be sized: such shaders
@@ -13884,7 +13893,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * API write class was gathered. They do not change this declaration. */
       shader->info.writes_external_memory = api_writes_external_memory;
       struct hk_shader *object = &obj->variants[HK_MESH_VARIANT_RAST];
-      if (dev->dev.chip == AGX_CHIP_G17P) {
+      if (agx_chip_gen1_mesh(dev->dev.chip)) {
       nir_shader *object_nir = sw_task
          ? hk_build_task_mesh_object(dev->dev.chip)
          : hk_build_predicated_mesh_object(dev->dev.chip);
@@ -13953,7 +13962,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* This compiler-generated object only transports the mesh launch. */
       predicated->info.writes_external_memory = false;
    } else if (sw_stage == MESA_SHADER_TASK &&
-              dev->dev.chip == AGX_CHIP_G17P) {
+              agx_chip_gen1_mesh(dev->dev.chip)) {
       /* The software task stage: a compute kernel run ahead of the render. */
       const unsigned stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
                                 ALIGN_POT(nir->info.task_payload_size, 16);
@@ -15759,7 +15768,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records with that mesh shader's record layout. */
-   if (dev->dev.chip == AGX_CHIP_G17P && has_mesh) {
+   if (agx_chip_gen1_mesh(dev->dev.chip) && has_mesh) {
       nir_shader *mesh_nir = NULL, *fs_nir = NULL;
       for (uint32_t i = 0; i < shader_count; i++) {
          if (shaders[i]->info.stage == MESA_SHADER_MESH)
@@ -16148,7 +16157,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0};
-   if (dev->dev.chip == AGX_CHIP_G17P && info.stage == MESA_SHADER_MESH)
+   if (agx_chip_gen1_mesh(dev->dev.chip) && info.stage == MESA_SHADER_MESH)
       blob_copy_bytes(blob, mesh_primitive_comps, sizeof(mesh_primitive_comps));
 
    struct agx_shader_info b_info;
@@ -16745,7 +16754,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         !agx_chip_g17_m5(dev->dev.chip)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_mesh_source &&
-        (stage != MESA_SHADER_FRAGMENT || dev->dev.chip != AGX_CHIP_G17P)) ||
+        (stage != MESA_SHADER_FRAGMENT || !agx_chip_gen1_mesh(dev->dev.chip))) ||
        (has_im2col_vec4 && !has_identity_copy4) ||
        (has_tensor_op_alt && !has_tensor_op) ||
        (has_tensor_op && (has_identity_copy4 || has_compute_pair)) ||
@@ -17713,7 +17722,7 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    blob_write_uint32(blob, shader->root_descriptor_size);
-   if (dev->dev.chip == AGX_CHIP_G17P &&
+   if (agx_chip_gen1_mesh(dev->dev.chip) &&
        shader->info.stage == MESA_SHADER_MESH)
       blob_write_bytes(blob, shader->g17p_mesh_primitive_comps,
                        sizeof(shader->g17p_mesh_primitive_comps));

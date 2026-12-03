@@ -2054,7 +2054,6 @@ u32_upper_bound(nir_scalar s, unsigned depth)
       return maxv;
    }
 }
-
 struct bitfield_slice_state {
    struct hash_table *ranges;
    nir_function_impl *impl;

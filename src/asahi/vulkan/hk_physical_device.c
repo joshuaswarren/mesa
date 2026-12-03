@@ -429,13 +429,13 @@ hk_get_device_features(
 
       
       .taskShader = supported_extensions->EXT_mesh_shader &&
-                    (dev->chip == AGX_CHIP_G17P ||
+                    (agx_chip_gen1_mesh(dev->chip) ||
                      (agx_chip_g17_m5(dev->chip) &&
                       hk_m5_task_record(dev->params.features))),
       .meshShader = supported_extensions->EXT_mesh_shader,
       /* G17P and M5 replay a multiview mesh draw per view, as other draws,
        * with the view index as every vertex's layer (hk_lower_multiview). */
-      .multiviewMeshShader = (dev->chip == AGX_CHIP_G17P ||
+      .multiviewMeshShader = (agx_chip_gen1_mesh(dev->chip) ||
                               agx_chip_g17_m5(dev->chip)) &&
                              supported_extensions->EXT_mesh_shader,
       .primitiveFragmentShadingRateMeshShader = false,
@@ -1177,7 +1177,7 @@ hk_get_device_properties(const struct agx_device *dev,
       agx_chip_agx3_path(dev->chip);
    /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
     * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = dev->chip == AGX_CHIP_G17P ? 256 : 1024;
+   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1207,13 +1207,14 @@ hk_get_device_properties(const struct agx_device *dev,
     * giving a theoretical limit of 119. We round down to 116 to give a sensible
     * limit in vec4s.
     */
-   /* G17P's 8-bit UVS indices and native vertex-state counts also cover the
-    * fixed-function copies above and the unlinked shader's default Layer and
-    * PointSize. The API's 128 components include position; these defaults and
-    * fixed copies are internal reservations. Fragment coefficients retain
+   /* G17P and M5 8-bit UVS indices and native vertex-state counts also cover
+    * the fixed-function copies above and the unlinked shader's default Layer
+    * and PointSize. The API's 128 components include position; these defaults
+    * and fixed copies are internal reservations. Fragment coefficients retain
     * their independent bound. The 136-word clip boundary is hardware-tested.
     */
-   unsigned max_vgt_output_components = dev->chip == AGX_CHIP_G17P ? 128 : 116;
+   unsigned max_vgt_output_components =
+      agx_chip_max_vgt_output_components(dev->chip);
 
    *properties = (struct vk_properties){
       .cooperativeMatrixSupportedStages = features->cooperativeMatrix
@@ -1501,7 +1502,7 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
-         (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+         (agx_chip_gen1_mesh(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
          features->meshShader,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
@@ -1594,7 +1595,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .requiredSubgroupSizeStages =
          VK_SHADER_STAGE_COMPUTE_BIT |
          (features->rayTracingPipeline ? HK_RAY_TRACING_STAGES : 0) |
-         (dev->chip == AGX_CHIP_G17P && features->meshShader
+         (agx_chip_gen1_mesh(dev->chip) && features->meshShader
              ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
              : 0),
       .maxInlineUniformBlockSize = HK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
@@ -2441,8 +2442,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
 
    struct vk_features supported_features;
-   /* G17P runs mesh shaders natively and task shaders in software. */
-   if (pdev->dev.chip == AGX_CHIP_G17P)
+   /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
+   if (hk_gen1_mesh_exposed(&pdev->dev))
       supported_extensions.EXT_mesh_shader = true;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
