@@ -686,6 +686,151 @@ check_direction_and_aabb_specialization(const struct hk_m5_rt_hw_config *hw,
    return true;
 }
 
+/* A loop that does anything for an AABB candidate keeps AABBs enabled. */
+static bool
+check_aabb_side_effect(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_aabb_side_effect");
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q = new_query(&b, "q");
+   init(&b, q, as);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+   nir_def *ctype = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_push_if(&b, nir_ieq_imm(&b, ctype, 0));
+   nir_rq_confirm_intersection(&b, q);
+   nir_push_else(&b, NULL);
+   nir_store_global(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0x400000000ull),
+                    .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, loop);
+   store_committed_t(&b, q, 0);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after aabb side effect lowering");
+   unsigned headers = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_scs_indexed_agx ||
+             nir_src_num_components(intr->src[0]) != 4)
+            continue;
+         nir_scalar f = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 2));
+         CHECK(!nir_scalar_is_const(f) || !(nir_scalar_as_uint(f) & 0x200u));
+         ++headers;
+      }
+   }
+   CHECK(headers > 0);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* The launch sits at rayQueryInitializeEXT (outside the proceed loop) only
+ * when every initialize is directly followed by a proceed of the same query. */
+static bool
+check_eager_launch(const struct hk_m5_rt_hw_config *hw, unsigned which)
+{
+   static const char *const names[] = {
+      "initialize then loop", "terminate first", "store first",
+      "proceed under a condition", "second initialize on the back edge",
+   };
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_eager");
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q = new_query(&b, "q");
+   init(&b, q, as);
+   if (which == 1)
+      nir_rq_terminate(&b, q);
+   if (which == 2)
+      nir_store_global(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0x400000000ull),
+                       .align_mul = 4);
+   if (which == 3)
+      nir_push_if(&b, opaque_condition(&b, 0));
+   nir_loop *loop = nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+   if (which == 4)
+      init(&b, q, as);
+   nir_pop_loop(&b, loop);
+   if (which == 3)
+      nir_pop_if(&b, NULL);
+   store_committed_t(&b, q, 0);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after eager launch lowering");
+   unsigned launches = 0, in_loop = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_intersect_ray_agx)
+            continue;
+         ++launches;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+            if (n->type == nir_cf_node_loop) {
+               ++in_loop;
+               break;
+            }
+         }
+      }
+   }
+   CHECK(launches == 1);
+   if (in_loop != (which != 0)) {
+      fprintf(stderr, "%s: launch %s the loop\n", names[which],
+              in_loop ? "inside" : "outside");
+      return false;
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* A forced suspend makes the resume write closest.t back as the ray maximum,
+ * so an opaque-only query that reads any field of the committed hit must load
+ * the committed t at the launch and at every resume. */
+static bool
+check_resume_keeps_committed_t(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_resume_t");
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q = new_query(&b, "q");
+   init(&b, q, as);
+   proceed_all(&b, q);
+   nir_def *geom = nir_rq_load(&b, 1, 32, q, .committed = true,
+                               .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+   nir_store_global(&b, geom, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after resume committed t lowering");
+
+   unsigned t_loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
+             intr->def.num_components != 1)
+            continue;
+         nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
+         if (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+            nir_scalar off = nir_scalar_chase_alu_src(addr, 1);
+            t_loads += nir_scalar_is_const(off) &&
+                       nir_scalar_as_uint(off) == HK_M5_RT_S10_COMMITTED_B;
+         }
+      }
+   }
+   CHECK(t_loads == 2);
+   ralloc_free(b.shader);
+   return true;
+}
+
 /* Verify per-site usage specialization across coalesced queries: when an
  * opaque-only query coalesces with a candidate-observing query, the opaque
  * site still emits CullNoOpaque|SkipAABBs (0x280) and skips committed c1. */
@@ -789,6 +934,11 @@ main(void)
              check_direction_and_aabb_specialization(&hw, true) &&
              check_direction_and_aabb_specialization(&hw, false) &&
              check_coalesced_per_site(&hw) &&
+             check_aabb_side_effect(&hw) &&
+             check_resume_keeps_committed_t(&hw) &&
+             check_eager_launch(&hw, 0) && check_eager_launch(&hw, 1) &&
+             check_eager_launch(&hw, 2) && check_eager_launch(&hw, 3) &&
+             check_eager_launch(&hw, 4) &&
              check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));

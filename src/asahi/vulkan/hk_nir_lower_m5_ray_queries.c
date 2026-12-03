@@ -225,7 +225,7 @@ struct m5_rq_vars {
 
    /* Hardware intersector state (non-NULL only when hw != NULL).
     * hw_meta packs: [7:0] cand_idx, [15:8] cand_count, [16] suspended,
-    * [17] dir_sub. */
+    * [17] dir_sub, [18] dir_zero. */
    unsigned qid;
    nir_variable *hw_owner;
    rq_variable *hw_state;
@@ -1858,7 +1858,10 @@ m5_site_from_usage(const struct m5_rq_usage *u)
    s.needs_aabb = s.needs_candidates &&
       (u->uses_generate || u->uses_cand_aabb_opaque || !u->all_proceeds_ignore_aabb);
    s.committed_c0_full = u->uses_comm_c0_full;
-   s.committed_c0_t = u->uses_comm_c0_t || s.needs_candidates;
+   /* Stage-B may suspend a ray with no candidate at all, and the resume writes
+    * closest.t back as the ray maximum: without the committed t it would admit
+    * a farther triangle over the committed one. */
+   s.committed_c0_t = u->uses_comm_c0_t || u->uses_comm_c1 || s.needs_candidates;
    s.committed_c1 = u->uses_comm_c1;
    return s;
 }

@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -87,6 +88,10 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_S10_CAND_STRIDE_B   32u
 #define HK_M5_RT_S10_MAX_CANDS       14u
 #define HK_M5_RT_S10_SUSPEND_THRESH  12u
+#define HK_M5_RT_S10_MAX_WAVE_HITS   2u
+static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
+                 HK_M5_RT_S10_MAX_CANDS,
+              "a wave cannot overflow the candidate slots");
 
 #define HK_M5_RT_S10_CAND_MASK       0xffu
 #define HK_M5_RT_S10_OVERFLOW        (1u << 8)
@@ -117,7 +122,7 @@ struct drm_asahi_cmd_compute_with_prior;
 /* Shipped per-USC resident clique count for compute ray queries: 32 cliques
  * (1,024 thread slots), matching the compiler's per-USC compute occupancy
  * ceiling (agx_occupancy_for_register_count(1).max_threads / 32). Sizing the
- * SCS window to 32 cliques keeps per-USC scratch ~2.5 MiB instead of ~7.5 MiB
+ * SCS window to 32 cliques keeps per-USC scratch ~2.7 MiB instead of ~7.4 MiB
  * at 96 cliques; checked against the occupancy table in hk_m5_rt_layout_test. */
 #define HK_M5_RT_SHIPPED_CLIQUES 32u
 
