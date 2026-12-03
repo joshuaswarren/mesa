@@ -2013,6 +2013,7 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->sync.as_build = was_sync_as_build;
+   hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
 }

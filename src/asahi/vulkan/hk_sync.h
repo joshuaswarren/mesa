@@ -509,6 +509,10 @@ struct hk_sync_state {
    /* Recording the commands of an acceleration-structure build
     * (hk_sync_barrier()). */
    bool as_build;
+   /* The compute stream the latest acceleration-structure build ended in,
+    * and its launch count then (hk_sync_note_as_build_end()). */
+   struct hk_cs *as_build_end_cs;
+   uint32_t as_build_end_cmds;
 
    /* Timestamps written as copies of an earlier end stamp
     * (hk_sync_write_timestamp()), and the latest stream on each subqueue
@@ -803,6 +807,7 @@ struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
  * command that follows cannot run before the stamp is taken. */
 void hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd);
 void hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd);
+void hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd);
 
 /* Timestamps. */
 void hk_sync_write_timestamp(struct hk_cmd_buffer *cmd,

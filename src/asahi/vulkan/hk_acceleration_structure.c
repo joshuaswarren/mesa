@@ -2702,6 +2702,7 @@ hk_cmd_build_acceleration_structures(
    cmd->sync.as_build = was_sync_as_build;
    if (cmd->current_cs.cs)
       cmd->current_cs.cs->app_dispatch_end = NULL;
+   hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
    free(nonempty_indirect);

@@ -1842,13 +1842,21 @@ hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd)
  * (such as acceleration-structure builds) when a graphics barrier already
  * points at it. Keeping that prefix in its own stream lets the upcoming render
  * pass wait only for the work before the barrier and overlap the new compute
- * work. */
+ * work.
+ *
+ * A stream that ends with the launches of the previous build stays open: the
+ * graphics wait on it is a dependency on that build, and splitting there would
+ * give a run of builds with a barrier after each (one build per bottom-level
+ * structure) one stream per build, which costs far more than the overlap. */
 void
 hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!cs || !cs->stats.cmds || cmd->sync.pin_cs ||
        cmd->sync.brl_transition_active)
+      return;
+   if (cs == cmd->sync.as_build_end_cs &&
+       cs->stats.cmds == cmd->sync.as_build_end_cmds)
       return;
 
    const uint8_t gfx_kinds =
@@ -1861,6 +1869,16 @@ hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd)
          return;
       }
    }
+}
+
+/* Note the stream an acceleration-structure build ended in, and its launch
+ * count, for hk_sync_end_cs_if_gfx_waits(). */
+void
+hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = cmd->current_cs.cs;
+   cmd->sync.as_build_end_cs = cs;
+   cmd->sync.as_build_end_cmds = cs ? cs->stats.cmds : 0;
 }
 
 /* The stream on the same subqueue that precedes cs in the list. */
