@@ -1957,10 +1957,29 @@ emit_bit_slice(nir_builder *b, const struct agx_bit_slice *sl)
    return sl->dst_off ? nir_ishl_imm(b, v, sl->dst_off) : v;
 }
 
+struct bitfield_slice_state {
+   struct hash_table *ranges;
+   nir_function_impl *impl;
+};
+
+/* nir_unsigned_upper_bound() caches by SSA index, which every implementation
+ * numbers from zero, so each one starts with an empty table. Otherwise a bound
+ * found in the main shader is used for an unrelated value of the preamble. */
+static struct hash_table *
+bitfield_slice_ranges(struct bitfield_slice_state *state,
+                      nir_function_impl *impl)
+{
+   if (state->impl != impl) {
+      _mesa_hash_table_clear(state->ranges, NULL);
+      state->impl = impl;
+   }
+   return state->ranges;
+}
+
 static bool
 opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   struct hash_table *ranges = data;
+   struct hash_table *ranges = bitfield_slice_ranges(data, b->impl);
    if (alu->def.bit_size != 32 || alu->def.num_components != 1)
       return false;
 
@@ -2154,15 +2173,17 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_bitfield_slices(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   struct bitfield_slice_state state = {
+      .ranges = _mesa_pointer_hash_table_create(NULL),
+   };
    bool progress = false;
    for (unsigned pass = 0; pass < 2; pass++) {
       bool p = nir_shader_alu_pass(shader, opt_bitfield_slice_instr,
-                                   nir_metadata_control_flow, ranges);
+                                   nir_metadata_control_flow, &state);
       progress |= p;
       if (!p)
          break;
    }
-   _mesa_hash_table_destroy(ranges, NULL);
+   _mesa_hash_table_destroy(state.ranges, NULL);
    return progress;
 }

@@ -1255,7 +1255,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
-                            bool lower_array_cube_lod_query);
+                            bool lower_array_cube_lod_query,
+                            bool gen5_shadow_gather_border);
 
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
@@ -1268,7 +1269,8 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool sampler_has_lod_bias, bool d3d_nearest_mip,
                          bool coherent_images_in_memory,
                          bool m5_store_window,
-                         bool lower_array_cube_lod_query);
+                         bool lower_array_cube_lod_query,
+                         bool gen5_shadow_gather_border);
 
 bool
 hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,

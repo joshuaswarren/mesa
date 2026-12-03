@@ -324,11 +324,12 @@ agx3_lower_m5_modified_fma_immediates(agx_context *ctx, agx_instr *I)
       if (literal.type != AGX_INDEX_IMMEDIATE)
          continue;
 
-      agx_index value = agx_mov_imm(
-         &b, 32, fui(agx_minifloat_decode(literal.value)));
-      value.abs = literal.abs;
-      value.neg = literal.neg;
-      I->src[s] = value;
+      uint32_t bits = fui(agx_minifloat_decode(literal.value));
+      if (literal.abs)
+         bits &= 0x7fffffffu;
+      if (literal.neg)
+         bits ^= 0x80000000u;
+      I->src[s] = agx_mov_imm(&b, 32, bits);
    }
 }
 
@@ -580,6 +581,12 @@ m5_float_uniforms_to_keep(const agx_context *ctx, const agx_instr *I,
 }
 
 bool
+agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I)
+{
+   return m5_native_float_uniform(ctx, I);
+}
+
+bool
 agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                               unsigned s, unsigned uniform,
                               enum agx_size size)
@@ -688,21 +695,9 @@ m5_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
 }
 
 bool
-agx3_m5_isel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                             unsigned s, unsigned uniform, enum agx_size size)
+agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_ICMPSEL || s == 0 || s >= 4 || I->nr_srcs != 4 ||
-       size != AGX_SIZE_32 || (uniform & 1) || uniform >= 512)
-      return false;
-
-   agx_instr candidate = *I;
-   agx_index sources[4];
-   memcpy(sources, I->src, sizeof(sources));
-   candidate.src = sources;
-   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
-   return m5_native_isel_uniform(ctx, &candidate);
+   return !ctx->key->dev.emit_agx3d && m5_native_isel_uniform(ctx, I);
 }
 
 /* On AGX3C, native uniform ISEL takes a uniform right comparand (cmp1_uniform)
@@ -819,6 +814,19 @@ m5_native_fsel_uniforms(const agx_context *ctx, const agx_instr *I,
    struct agx3_fsel32_gpu1_desc d;
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
    return agx3_m5_fcmpsel_gpu1_desc(ctx, &candidate, true, &d) &&
+          agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
+}
+
+bool
+agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
+      return false;
+   struct agx3_fsel32_gpu1_desc d;
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
+   return agx3_m5_fcmpsel_gpu1_desc(ctx, I, true, &d) &&
           agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
 }
 

@@ -791,6 +791,47 @@ TEST(AGX3SubgroupShuffleXor, FoldsConstantXorShuffle32And16OnAGX3B)
    ralloc_free(b.shader);
 }
 
+/* Once the pass drops `count & 31`, copy propagation hands the shift the half
+ * the count was widened from. Every target has to encode the result. */
+TEST(AGX3SubgroupShuffleXor, ShiftsByStrippedHalfCountsCompile)
+{
+   for (unsigned chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
+      for (nir_op op : {nir_op_ushr, nir_op_ishl, nir_op_ishr}) {
+         for (bool sysval : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "half-shift-count");
+            b.shader->info.internal = false;
+            b.shader->info.io_lowered = true;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+            nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+            nir_def *count =
+               sysval ? nir_load_local_invocation_index(&b)
+                      : nir_u2u32(&b, nir_iand_imm(
+                           &b, nir_load_global(&b, 1, 16, addr, .align_mul = 4),
+                           15));
+            nir_def *res = nir_build_alu2(&b, op, val, count);
+            nir_store_global(&b, res, addr, .align_mul = 4);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, (enum agx_chip)chip);
+            key.reserved_preamble = 24;
+            struct agx_shader_part out = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out))
+               << agx_chip_infos[chip].name << " " << nir_op_infos[op].name
+               << (sysval ? " local index" : " ushort");
+            EXPECT_NE(out.binary, nullptr);
+
+            free(out.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -840,6 +881,43 @@ TEST(AGX3SubgroupShuffleXor, StripsRedundantLateShiftMask)
    EXPECT_EQ(iand_31, 0u);
 
    free(out.binary);
+   ralloc_free(b.shader);
+}
+
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index, so a bound proven in the main shader must not answer for the
+ * def with the same index in the preamble. AGX shifts by 32 and up give zero,
+ * so dropping the mask of an unbounded shift count changes the result. */
+TEST(AGX3SubgroupShuffleXor, ShiftMaskRangesStayInTheirImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "late-shift-mask-two-impls");
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *bounded = nir_load_local_invocation_index(&b);
+   nir_intrinsic_instr *main = nir_store_global(
+      &b, nir_iand_imm(&b, bounded, 31), nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_builder p =
+      nir_builder_at(nir_after_impl(nir_shader_get_preamble(b.shader)));
+   nir_def *unbounded = agx_test_load_preamble(&p, 1, 32, 0);
+   nir_intrinsic_instr *preamble =
+      agx_test_store_preamble(&p, nir_iand_imm(&p, unbounded, 31), 2);
+   ASSERT_EQ(bounded->index, unbounded->index);
+
+   EXPECT_TRUE(agx_nir_opt_redundant_shift_masks(b.shader));
+   nir_validate_shader(b.shader, "late-shift-mask-two-impls result");
+
+   /* The main shader's mask is redundant, the preamble's is not. */
+   EXPECT_EQ(nir_scalar_chase_movs(nir_get_scalar(main->src[0].ssa, 0)).def,
+             bounded);
+   nir_scalar count =
+      nir_scalar_chase_movs(nir_get_scalar(preamble->src[0].ssa, 0));
+   EXPECT_NE(count.def, unbounded);
+   ASSERT_TRUE(nir_scalar_is_alu(count));
+   EXPECT_EQ(nir_scalar_alu_op(count), nir_op_iand);
    ralloc_free(b.shader);
 }
 

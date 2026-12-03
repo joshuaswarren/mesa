@@ -2494,3 +2494,290 @@ TEST(AGX3UniformALU, Agx3bIselImmComparandKeepsUniformSelects)
    EXPECT_EQ(isel->src[3].type, AGX_INDEX_UNIFORM);
    ralloc_free(mem_ctx);
 }
+
+TEST(AGX3UniformALU, M5LoopWeightedConstantPromotionAndRodataReuse)
+{
+   /* 1. With only 1 f32 uniform slot left (push_count = 510), a constant used
+    *    once inside a loop beats a constant used 3 times outside the loop. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, struct agx_shader_info);
+      ctx->out->push_count = 510;
+      ctx->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      entry->index = 0;
+      loop->index = 1;
+
+      agx_index x = agx_temp(ctx, AGX_SIZE_32);
+      agx_index cold = agx_mov_imm(b, 32, fui(3.1415926f));
+      agx_instr *c1 = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), x, cold);
+      agx_instr *c2 = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), c1->dest[0], cold);
+      agx_instr *c3 = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), c2->dest[0], cold);
+
+      b->cursor = agx_after_block(loop);
+      agx_index hot = agx_mov_imm(b, 32, fui(2.7182818f));
+      agx_instr *h1 = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), c3->dest[0], hot);
+
+      agx_opt_promote_constants(ctx);
+      EXPECT_EQ(h1->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(h1->src[1].value, 510u);
+      EXPECT_EQ(c1->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(ctx->out->push_count, 512u);
+
+      /* 2. Late M5 float round reuses already-uploaded rodata constants even
+       *    when push_count has already reached 512, including FMA pairs. */
+      agx_index hot2 = agx_mov_imm(b, 32, fui(2.7182818f));
+      agx_instr *h2 = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), h1->dest[0], hot2);
+      agx_index hot3 = agx_mov_imm(b, 32, fui(2.7182818f));
+      agx_index hot4 = agx_mov_imm(b, 32, fui(2.7182818f));
+      agx_instr *h3 = agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                  agx_neg(h2->dest[0]), hot3, hot4);
+      agx_opt_promote_m5_float_constants(ctx);
+      EXPECT_EQ(h2->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(h2->src[1].value, 510u);
+      EXPECT_EQ(h3->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(h3->src[1].value, 510u);
+      EXPECT_EQ(h3->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(h3->src[2].value, 510u);
+      EXPECT_EQ(ctx->out->push_count, 512u);
+
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
+{
+   /* 1. ICMPSEL with constant in src[0] swaps comparands and reverses icond on
+    *    M5 (and leaves G18G untouched). */
+   for (unsigned g18 = 0; g18 < 2; ++g18) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = g18 ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+      key.dev.emit_agx3d = g18 != 0;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index bound = agx_mov_imm(b, 32, 0x240u);
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index t = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                      bound, x, t, f, AGX_ICOND_ULT);
+      agx_opt_promote_constants(b->shader);
+      if (!g18) {
+         EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(sel->icond, AGX_ICOND_UGT);
+      } else {
+         EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(sel->src[1].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(sel->icond, AGX_ICOND_ULT);
+      }
+      ralloc_free(mem);
+   }
+
+   /* 2. FCMPSEL general uniform, tied fmin/fmax in both orders, non-swap
+    *    guard for ±0.0f / subnormal / NaN, and first-pass legalization. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index t = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c9 = agx_mov_imm(b, 32, fui(0.9f));
+      agx_index c04 = agx_mov_imm(b, 32, fui(0.04f));
+      agx_index cz = agx_mov_imm(b, 32, 0u);
+      agx_index csub = agx_mov_imm(b, 32, 0x00000001u);
+      agx_index cnan = agx_mov_imm(b, 32, 0x7fc00000u);
+
+      agx_instr *gen = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                      x, c9, t, f, AGX_FCOND_LT);
+      agx_instr *max_r = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        x, c04, x, c04, AGX_FCOND_GTN);
+      agx_instr *max_l = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        c04, x, c04, x, AGX_FCOND_GTN);
+      agx_instr *max_z = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        cz, x, cz, x, AGX_FCOND_GTN);
+      agx_instr *max_sub = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          csub, x, csub, x, AGX_FCOND_GTN);
+      agx_instr *max_nan = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                          cnan, x, cnan, x, AGX_FCOND_GTN);
+
+      agx_opt_promote_constants(b->shader);
+      EXPECT_EQ(gen->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(max_r->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(max_r->src[3].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(max_r->src[1].value, max_r->src[3].value);
+      EXPECT_TRUE(agx_is_equiv(max_l->src[0], x));
+      EXPECT_EQ(max_l->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(max_l->src[3].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(max_l->src[1].value, max_l->src[3].value);
+      EXPECT_TRUE(agx_is_equiv(max_z->src[0], cz));
+      EXPECT_TRUE(agx_is_equiv(max_z->src[1], x));
+      EXPECT_TRUE(agx_is_equiv(max_sub->src[0], csub));
+      EXPECT_TRUE(agx_is_equiv(max_sub->src[1], x));
+      EXPECT_TRUE(agx_is_equiv(max_nan->src[0], cnan));
+      EXPECT_TRUE(agx_is_equiv(max_nan->src[1], x));
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      EXPECT_EQ(max_l->fcond, AGX_FCOND_GTN);
+      EXPECT_TRUE(agx_is_equiv(max_l->src[0], x));
+      EXPECT_EQ(max_l->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_TRUE(agx_is_equiv(max_l->src[0], max_l->src[2]));
+      EXPECT_TRUE(agx_is_equiv(max_l->src[1], max_l->src[3]));
+      ralloc_free(mem);
+   }
+
+   /* 3. Paired M5 FFMA R.neg * C1 + C2 promotes both constants, and modified
+    *    FMA immediate lowering folds .neg into the literal so Round 2 promotes
+    *    R * R + (-1.0f) cleanly. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_mov_imm(b, 32, fui(0.107509f));
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.318310f));
+      agx_instr *pair = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    agx_neg(x), c1, c2);
+      agx_instr *mod_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                       x, y, agx_neg(agx_immediate(0x30)));
+
+      agx_opt_promote_constants(b->shader);
+      EXPECT_EQ(pair->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(pair->src[2].type, AGX_INDEX_UNIFORM);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_FALSE(mod_imm->src[2].neg);
+      agx_opt_promote_m5_float_constants(b->shader);
+      ASSERT_EQ(mod_imm->src[2].type, AGX_INDEX_UNIFORM);
+      uint32_t bits = 0;
+      memcpy(&bits,
+             &b->shader->rodata[mod_imm->src[2].value -
+                                b->shader->out->rodata.base_uniform],
+             sizeof(bits));
+      EXPECT_EQ(bits, fui(-1.0f));
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
+{
+   struct env {
+      void *mem;
+      agx_shader_key key;
+      agx_builder *b;
+      agx_index x, t, f;
+
+      env(bool g18g, unsigned push_count)
+      {
+         mem = ralloc_context(NULL);
+         key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = g18g;
+         key.promote_constants = true;
+         b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->out = rzalloc(mem, struct agx_shader_info);
+         b->shader->out->push_count = push_count;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         x = agx_temp(b->shader, AGX_SIZE_32);
+         t = agx_temp(b->shader, AGX_SIZE_32);
+         f = agx_temp(b->shader, AGX_SIZE_32);
+      }
+      ~env() { ralloc_free(mem); }
+      agx_index dst() { return agx_temp(b->shader, AGX_SIZE_32); }
+   };
+
+   /* c op x becomes x op' c for every condition, signed ones included. */
+   const std::array<std::array<enum agx_icond, 2>, 6> conds = {{
+      {AGX_ICOND_UEQ, AGX_ICOND_UEQ}, {AGX_ICOND_SEQ, AGX_ICOND_SEQ},
+      {AGX_ICOND_ULT, AGX_ICOND_UGT}, {AGX_ICOND_UGT, AGX_ICOND_ULT},
+      {AGX_ICOND_SLT, AGX_ICOND_SGT}, {AGX_ICOND_SGT, AGX_ICOND_SLT},
+   }};
+   for (const auto &c : conds) {
+      env e(false, 16);
+      agx_instr *I = agx_icmpsel_to(e.b, e.dst(), agx_mov_imm(e.b, 32, 0x240u),
+                                    e.x, e.t, e.f, c[0]);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_TRUE(agx_is_equiv(I->src[0], e.x));
+      EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(I->icond, c[1]);
+   }
+
+   /* The comparand moves into the uniform file on M5 and stays in a register
+    * on G18G, which has its own compare-select forms. */
+   for (bool g18g : {false, true}) {
+      env e(g18g, 16);
+      agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
+                                    agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+                                    agx_zero(), e.f, AGX_FCOND_GE);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_EQ(I->src[0].type,
+                g18g ? AGX_INDEX_NORMAL : AGX_INDEX_UNIFORM);
+   }
+
+   /* Two constants of one value share a uniform, but (x LTN c) ? x : c' takes
+    * x when x is NaN and must not become the minimum of x and c. */
+   {
+      env e(false, 16);
+      agx_instr *I = agx_fcmpsel_to(
+         e.b, e.dst(), e.x, agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+         agx_mov_imm(e.b, 32, fui(0.3f)), AGX_FCOND_LTN);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_FALSE(agx_fcmpsel_is_tied_minmax(I));
+   }
+
+   /* The late round reuses a constant only when the whole word matches, and
+    * appends any other without moving the uploaded range. */
+   {
+      env e(false, 16);
+      agx_instr *first = agx_fmul_to(e.b, e.dst(), e.x,
+                                     agx_mov_imm(e.b, 32, 0x3fc01234u));
+      agx_opt_promote_constants(e.b->shader);
+      ASSERT_EQ(first->src[1].type, AGX_INDEX_UNIFORM);
+      ASSERT_EQ(first->src[1].value, 16u);
+      agx_instr *other = agx_fmul_to(e.b, e.dst(), e.x,
+                                     agx_mov_imm(e.b, 32, 0x40001234u));
+      agx_opt_promote_m5_float_constants(e.b->shader);
+      EXPECT_EQ(other->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(other->src[1].value, 18u);
+      EXPECT_EQ(e.b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(e.b->shader->out->rodata.size_16, 4u);
+   }
+}
