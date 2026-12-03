@@ -1964,6 +1964,15 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
          return;
       }
    }
+   /* Flush pending deferred image clears before the split and before
+    * cmd->sync.as_build masks graphics barriers, so later graphics passes
+    * still wait on the clear while overlapping the acceleration-structure
+    * build. */
+   hk_flush_deferred_clears(cmd);
+   hk_sync_end_cs_if_gfx_waits(cmd);
+   const bool was_sync_as_build = cmd->sync.as_build;
+   cmd->sync.as_build = true;
+
    /* A build binds its own compute pipelines and push constants, so the
     * application's compute state has to survive it. */
    struct hk_meta_save save;
@@ -2003,6 +2012,7 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
          &dev->accel_struct_args);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->sync.as_build = was_sync_as_build;
    free(nonempty_infos);
    free(nonempty_ranges);
 }
