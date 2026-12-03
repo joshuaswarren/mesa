@@ -13959,7 +13959,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * performs, and after merging words, which would otherwise merge the
        * reads of different unrolled iterations into wide loads that stay
        * live across the whole loop body. */
-      if (m5 && !g18_scans && shifted_index) {
+      if ((agx3b || m5) && !g18_scans && shifted_index) {
          /* (x + 256 * k) & 31 is x & 31: one term for every iteration. */
          bool masks;
          do {
@@ -13969,7 +13969,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                NIR_PASS(_, nir, nir_opt_cse);
          } while (masks);
          bool shifted = false;
-         NIR_PASS(shifted, nir, agx_nir_opt_shifted_index);
+         const uint64_t max_binding_range =
+            (m5 && !agx3b) ? (UINT64_C(1) << 31) : (UINT64_C(1) << 32);
+         NIR_PASS(shifted, nir, agx_nir_opt_shifted_index, max_binding_range);
          if (shifted && shifted_index_fired)
             *shifted_index_fired = true;
       }
@@ -14136,8 +14138,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * want to vectorize first since nir_opt_load_store_vectorize doesn't know
     * how to handle our loads. Likewise for uniform atomic optimization.
     */
-   NIR_PASS(addr_progress, nir, agx_nir_lower_address, byte_indices || m5,
-            byte_indices || m5, checked_offsets);
+   NIR_PASS(addr_progress, nir, agx_nir_lower_address_ex, byte_indices || m5,
+            byte_indices || m5, checked_offsets, agx3b);
 
    /* Flatten serial uniform-stride 32-bit addition chains into base + (j * s)
     * when preamble formation is enabled so the hoistable stride multiples
@@ -23101,8 +23103,9 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
                                 nir_shader **post_opt_nir_out,
                                 bool opt_select_shifted_half)
 {
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C || key->dev.emit_agx3d ||
-       !agx_nir_has_loop(nir))
+   if ((key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
+        key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
+       key->dev.emit_agx3d || !agx_nir_has_loop(nir))
       return agx_compile_shader_nir_unroll_choice(
          nir, key, out, pre_preamble_blob, post_opt_nir_out,
          opt_select_shifted_half, true, NULL);

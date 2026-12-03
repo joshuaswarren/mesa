@@ -21,6 +21,7 @@ struct lower_address_options {
    bool byte_indices;
    bool byte_offsets;
    bool checked_offsets;
+   bool full_u32_range;
    nir_shader *shader;
    struct hash_table *ranges;
 };
@@ -988,12 +989,26 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
             continue;
 
          const int64_t c = nir_scalar_as_int(k);
-         if (c < 0 && scale == 0)
+         if (c < 0 && (scale == 0 || (options->full_u32_range && scale == 1)))
+            break;
+
+         /* On AGX3B, storage bindings reach UINT32_MAX (4 GiB). At byte scale
+          * (scale == 0), a valid offset >= 2 GiB has bit 31 set, so switching
+          * the index to sign-extended would address 4 GiB too low. Keep it
+          * zero-extended and fold only when rest + c provably cannot wrap. At
+          * scale == 1 (16-bit elements), valid indices reach 2^31 - 1, so c < 0
+          * could push rest * stride past 2^31 (rejected above), while c >= 0
+          * keeps sext(rest * stride) + c * stride exact. */
+         const bool zext =
+            options->full_u32_range && scale == 0 && !sign_extend;
+         if (zext &&
+             !u32_add_no_wrap(options, access, index, rest, (uint32_t)c))
             break;
 
          byte_offset += c * (int64_t)stride * (INT64_C(1) << scale);
          index = nir_scalar_chase_movs(rest);
-         sign_extend = true;
+         if (!zext)
+            sign_extend = true;
          index_folded = true;
          break;
       }
@@ -1372,13 +1387,14 @@ amul_to_imul(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 }
 
 bool
-agx_nir_lower_address(nir_shader *nir, bool byte_indices, bool byte_offsets,
-                      bool checked_offsets)
+agx_nir_lower_address_ex(nir_shader *nir, bool byte_indices, bool byte_offsets,
+                         bool checked_offsets, bool full_u32_range)
 {
    struct lower_address_options options = {
       .byte_indices = byte_indices,
       .byte_offsets = byte_offsets,
       .checked_offsets = checked_offsets,
+      .full_u32_range = full_u32_range,
       .shader = nir,
    };
    bool progress = false;
@@ -1419,6 +1435,14 @@ agx_nir_lower_address(nir_shader *nir, bool byte_indices, bool byte_offsets,
    NIR_PASS(progress, nir, nir_opt_dce);
 
    return progress;
+}
+
+bool
+agx_nir_lower_address(nir_shader *nir, bool byte_indices, bool byte_offsets,
+                      bool checked_offsets)
+{
+   return agx_nir_lower_address_ex(nir, byte_indices, byte_offsets,
+                                   checked_offsets, false);
 }
 
 static bool
