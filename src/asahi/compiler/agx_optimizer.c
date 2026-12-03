@@ -699,7 +699,6 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
 {
    if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->key->dev.emit_agx3d ||
-       ctx->agx3_reg_float_consts ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
        I->fcmpsel_minifloat_select || I->saturate ||
        I->dest[0].size != AGX_SIZE_32)
@@ -785,6 +784,13 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_SIMD_PREFIX ||
            I->op == AGX_OPCODE_QUAD_REDUCE ||
            I->op == AGX_OPCODE_QUAD_PREFIX))
+         continue;
+
+      /* The same goes for the data of an AGX3 shuffle: only its lane or delta
+       * has an immediate form. A shuffle of a constant gets here when its data
+       * becomes constant after the last nir_opt_uniform_subgroup(). */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          agx_is_shuffle(I) && s == 0)
          continue;
 
       /* Coverage-stack address/data operands, traversal addresses, and UVB
@@ -979,9 +985,6 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
          continue;
 
       if (float_src) {
-         if (ctx->agx3_reg_float_consts)
-            continue;
-
          bool fp16 = (def->dest[0].size == AGX_SIZE_16);
          assert(fp16 || (def->dest[0].size == AGX_SIZE_32));
 

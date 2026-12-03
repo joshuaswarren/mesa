@@ -7,24 +7,6 @@
 #include "agx_compiler.h"
 #include "agx_opcodes.h"
 
-static bool
-is_shuffle(enum agx_opcode op)
-{
-   switch (op) {
-   case AGX_OPCODE_SHUFFLE:
-   case AGX_OPCODE_SHUFFLE_UP:
-   case AGX_OPCODE_SHUFFLE_DOWN:
-   case AGX_OPCODE_SHUFFLE_XOR:
-   case AGX_OPCODE_QUAD_SHUFFLE:
-   case AGX_OPCODE_QUAD_SHUFFLE_UP:
-   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
-   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
-      return true;
-   default:
-      return false;
-   }
-}
-
 /*
  * AGX shuffle instructions read indices to shuffle with from the entire quad
  * and accumulate them. That means that an inactive thread anywhere in the quad
@@ -58,7 +40,7 @@ agx_lower_divergent_shuffle(agx_context *ctx)
       agx_instr *last_shuffle = NULL;
 
       agx_foreach_instr_in_block_safe(block, I) {
-         if (is_shuffle(I->op) && I->src[1].type == AGX_INDEX_REGISTER) {
+         if (agx_is_shuffle(I) && I->src[1].type == AGX_INDEX_REGISTER) {
             assert(I->dest[0].value != scratch.value);
             assert(I->src[0].value != scratch.value);
             assert(I->src[1].value != scratch.value);

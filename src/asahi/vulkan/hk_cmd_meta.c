@@ -350,10 +350,20 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
       cmd->sync.pin_cs = true;
    }
 
+   /* Carriers flushed during compute stream acquisition (hk_cmd_buffer_get_cs)
+    * invoke this helper after the application dispatch already populated
+    * root.cs (base_group, group_count_addr, sparse map). Preserve root.cs
+    * across the internal meta fill so those dispatch parameters survive. */
+   struct hk_descriptor_state *cs_desc = &cmd->state.cs.descriptors;
+   uint8_t saved_root_cs[sizeof(cs_desc->root.cs)];
+   memcpy(saved_root_cs, &cs_desc->root.cs, sizeof(saved_root_cs));
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, value);
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   memcpy(&cs_desc->root.cs, saved_root_cs, sizeof(saved_root_cs));
+   hk_root_mark_dirty(cs_desc);
    if (size && cmd->current_cs.cs)
       hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
                                 address, size);

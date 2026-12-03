@@ -99,14 +99,20 @@ agx_hal200_draw_state_pack_bind_group(
 {
    const unsigned viewport_count = state->viewport_count;
 
+   /* The viewport count is the viewport record's alone. Word 2 of the
+    * output record repeats each primitive: with viewport_count - 1 there,
+    * G16 rasterized it min(viewport_count, 8) times, so a blended draw with
+    * several viewports blended that many times. The viewport index still
+    * selects among the viewport record's viewports with 0 here. */
    uint32_t output_size, output_select, viewport_count_word;
    if (!agx_ppp_hal200_output_size_pack(state->vertex_output_size, 0,
                                         &output_size) ||
        !agx_ppp_hal200_output_select_pack(
           chip, state->vertex_output_select, state->nr_bindings != 0,
           state->fragment_reads_z, &output_select) ||
-       !agx_ppp_hal200_viewport_count_pack(chip, viewport_count,
-                                           &viewport_count_word))
+       !agx_ppp_hal200_viewport_count_pack(chip, 1, &viewport_count_word) ||
+       viewport_count == 0 ||
+       viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
       return false;
 
    /* PRIMARY face words: stencil reference, line width, polygon mode and the

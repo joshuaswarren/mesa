@@ -47,6 +47,7 @@
 #include "hk_queue.h"
 #include "libagx_shaders.h"
 
+#include "c11/threads.h"
 #include "util/cache_ops.h"
 #include "util/os_misc.h"
 #include "util/u_atomic.h"
@@ -4634,7 +4635,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!linked ||
-       (dev->dev.chip == AGX_CHIP_G17P
+       (agx_chip_gen1_mesh(dev->dev.chip)
           ? !linked->b.g17p_compiler_d_valid
           : (!agx_chip_g17_m5(dev->dev.chip) ||
              !(dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2))))
@@ -4661,7 +4662,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       /* Promoted constants, as for the other graphics programs
        * (hk_g17p_graphics_uniform_ranges()). */
       const struct agx_rodata *rodata = &s->b.info.rodata;
-      if (dev->dev.chip == AGX_CHIP_G17P && rodata->size_16 != 0 &&
+      if (agx_chip_gen1_mesh(dev->dev.chip) && rodata->size_16 != 0 &&
           (!s->bo || !s->bo->va ||
            !hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
                                       hk_shader_code_va(s), rodata->offset,
@@ -4679,7 +4680,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       .shader_binary_size = linked->b.size,
       /* The thread-private frame also holds returned atomic words
        * (agx3_spectpr_scratch_size), as for the vertex and fragment programs. */
-      .scratch_size = dev->dev.chip == AGX_CHIP_G17P
+      .scratch_size = agx_chip_gen1_mesh(dev->dev.chip)
                          ? MAX3(linked->b.scratch_size, s->b.info.scratch_size,
                                 linked->b.agx3_spectpr_scratch_size)
                          : MAX2(linked->b.scratch_size,
@@ -4687,11 +4688,11 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       .nr_gprs = linked->b.nr_gprs,
       .compiler_d_valid = linked->b.g17p_compiler_d_valid,
       .compiler_d = linked->b.g17p_compiler_d,
-      .threadgroup_memory_size_B = dev->dev.chip == AGX_CHIP_G17P && object
+      .threadgroup_memory_size_B = agx_chip_gen1_mesh(dev->dev.chip) && object
                                     ? 0 : s->b.info.local_size,
    };
    size_t bound;
-   if (!(dev->dev.chip == AGX_CHIP_G17P
+   if (!(agx_chip_gen1_mesh(dev->dev.chip)
           ? agx3_g17p_graphics_program_bound(dev->dev.chip, ranges, count, &bound)
           : agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound)))
       goto refused;
@@ -4700,7 +4701,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return 0;
    d.program_va = allocation.gpu;
    struct agx3_g17p_graphics_program program;
-   if (!(dev->dev.chip == AGX_CHIP_G17P
+   if (!(agx_chip_gen1_mesh(dev->dev.chip)
           ? agx3_g17p_graphics_program_generate(dev->dev.chip, &d, &program)
           : agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program)))
       goto refused;
@@ -5348,6 +5349,42 @@ hk_agx3_indirect_ioto_prepare(
    return true;
 }
 
+/* Per-thread storage for the G18G graphics program cache (about 26 KiB).
+ * Only a pointer lives in static TLS; the cache is allocated on first use and
+ * freed on thread exit through tss_t. libvulkan_asahi builds with the
+ * initial-exec TLS model, and a dlopen() only gets glibc's small static TLS
+ * surplus, so a large _Thread_local array makes loading fail with "cannot
+ * allocate memory in static TLS block". Same scheme as agx3_binder.c. */
+static tss_t hk_g18_gfx_cache_key;
+static once_flag hk_g18_gfx_cache_once = ONCE_FLAG_INIT;
+static bool hk_g18_gfx_cache_key_valid;
+static _Thread_local void *hk_g18_gfx_cache_tls;
+
+static void
+hk_g18_gfx_cache_key_init(void)
+{
+   hk_g18_gfx_cache_key_valid =
+      tss_create(&hk_g18_gfx_cache_key, free) == thrd_success;
+}
+
+static void *
+hk_g18_gfx_cache_get(size_t size)
+{
+   void *cache = hk_g18_gfx_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&hk_g18_gfx_cache_once, hk_g18_gfx_cache_key_init);
+   if (!hk_g18_gfx_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(hk_g18_gfx_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   hk_g18_gfx_cache_tls = cache;
+   return cache;
+}
+
 static ATTRIBUTE_NOINLINE uint64_t
 hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
                                 struct hk_device *dev, struct hk_shader *s,
@@ -5392,17 +5429,95 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       return 0;
    }
 
-   struct hk_agx3_g17p_graphics_program program;
-   if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
-                                                     &program)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return 0;
-   }
-   if (program.length > capacity) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return 0;
-   }
    if (dev->dev.chip == AGX_CHIP_G18G) {
+      struct g18_gfx_cache_key {
+         uint64_t shader_va;
+         uint32_t shader_binary_size;
+         uint32_t scratch_size;
+         uint32_t compiler_d;
+         uint32_t tib_sample_size_B;
+         uint32_t tib_nr_samples;
+         uint32_t tib_tile_size;
+         uint32_t usc_clusters;
+         uint16_t nr_gprs;
+         uint8_t flags;
+         uint8_t colour_classes;
+         uint8_t range_count;
+         uint16_t start_halfs[8];
+         uint16_t size_halfs[8];
+         uint32_t hi[8];
+      };
+      struct g18_gfx_cache_entry {
+         struct g18_gfx_cache_key key;
+         uint16_t len;
+         uint16_t lo_off[8];
+         uint8_t valid;
+         uint8_t bytes[768];
+      };
+      struct g18_gfx_cache {
+         struct g18_gfx_cache_entry entries[32];
+         unsigned next;
+      };
+      struct g18_gfx_cache *g18_gfx_cache = NULL;
+
+      bool gcache_eligible = !desc.cprog_inputs &&
+                             desc.constant_program.code_size == 0 &&
+                             range_count <= 8;
+      for (unsigned r = 0; gcache_eligible && r < range_count; ++r) {
+         if ((uint32_t)ranges[r].address <= 0xffffu)
+            gcache_eligible = false;
+      }
+      if (gcache_eligible) {
+         g18_gfx_cache = hk_g18_gfx_cache_get(sizeof(*g18_gfx_cache));
+         gcache_eligible = g18_gfx_cache != NULL;
+      }
+      struct g18_gfx_cache_key gkey;
+      if (gcache_eligible) {
+         memset(&gkey, 0, sizeof(gkey));
+         gkey.shader_va = desc.shader_va;
+         gkey.shader_binary_size = desc.shader_binary_size;
+         gkey.scratch_size = desc.scratch_size;
+         gkey.compiler_d = desc.compiler_d;
+         gkey.tib_sample_size_B = desc.imageblock.sample_size_B;
+         gkey.tib_nr_samples = desc.imageblock.nr_samples;
+         gkey.tib_tile_size = desc.imageblock.tile_size_px;
+         gkey.usc_clusters = desc.usc_clusters;
+         gkey.nr_gprs = desc.nr_gprs;
+         gkey.flags = (desc.compiler_d_valid ? 1u : 0u) |
+                      (desc.fragment ? 2u : 0u) |
+                      (desc.writes_sample_mask ? 4u : 0u) |
+                      (desc.preloaded_root ? 8u : 0u) |
+                      (desc.patchable ? 16u : 0u);
+         gkey.colour_classes = desc.colour_classes;
+         gkey.range_count = (uint8_t)range_count;
+         for (unsigned r = 0; r < range_count; ++r) {
+            gkey.start_halfs[r] = ranges[r].start_halfs;
+            gkey.size_halfs[r] = ranges[r].size_halfs;
+            gkey.hi[r] = (uint32_t)(ranges[r].address >> 32);
+         }
+         for (unsigned e = 0; e < 32; ++e) {
+            const struct g18_gfx_cache_entry *ce =
+               &g18_gfx_cache->entries[e];
+            if (ce->valid && ce->len <= reserve_capacity &&
+                !memcmp(&ce->key, &gkey, sizeof(gkey))) {
+               memcpy(reservation.map, ce->bytes, ce->len);
+               for (unsigned r = 0; r < range_count; ++r) {
+                  uint32_t lo = (uint32_t)ranges[r].address;
+                  memcpy((uint8_t *)reservation.map + ce->lo_off[r], &lo, 4);
+               }
+               return hk_cmd_publish_ioto_program(cmd, &reservation, ce->len);
+            }
+         }
+      }
+
+      struct hk_agx3_g17p_graphics_program program;
+      if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
+                                                        &program) ||
+          program.length > capacity) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return 0;
+      }
+
       /* G18G consumes the canonical GPU1 record re-encoded as agx3d. The
        * G17G program embeds no address of its own, so the longer text
        * stays position-independent (agx_ioto_capacity). */
@@ -5428,10 +5543,56 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          return 0;
       }
       const size_t published_size = code.size;
+      if (gcache_eligible &&
+          published_size <= sizeof(g18_gfx_cache->entries[0].bytes)) {
+         const uint8_t *cb = code.data;
+         uint16_t lo_off[8] = {0};
+         bool ok_patch = true;
+         for (unsigned r = 0; r < range_count; ++r) {
+            uint32_t want = (uint32_t)ranges[r].address;
+            unsigned matches = 0;
+            for (unsigned o = 0; o + 6 <= published_size; o += 2) {
+               uint8_t op = cb[o] & 0x7fu;
+               if (op != 0x11u && op != 0x51u)
+                  continue;
+               uint32_t v;
+               memcpy(&v, cb + o + 2, 4);
+               if (v == want) {
+                  lo_off[r] = (uint16_t)(o + 2);
+                  matches++;
+               }
+            }
+            if (matches != 1) {
+               ok_patch = false;
+               break;
+            }
+         }
+         if (ok_patch) {
+            struct g18_gfx_cache_entry *ce =
+               &g18_gfx_cache->entries[g18_gfx_cache->next++ & 31u];
+            ce->key = gkey;
+            ce->len = (uint16_t)published_size;
+            for (unsigned r = 0; r < range_count; ++r)
+               ce->lo_off[r] = lo_off[r];
+            memcpy(ce->bytes, cb, published_size);
+            ce->valid = 1;
+         }
+      }
       memcpy(reservation.map, code.data, code.size);
       util_dynarray_fini(&code);
       return hk_cmd_publish_ioto_program(cmd, &reservation,
                                          published_size);
+   }
+
+   struct hk_agx3_g17p_graphics_program program;
+   if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
+                                                     &program)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return 0;
+   }
+   if (program.length > capacity) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return 0;
    }
    memcpy(reservation.map, program.bytes, program.length);
    return hk_cmd_publish_ioto_program(cmd, &reservation, program.length);

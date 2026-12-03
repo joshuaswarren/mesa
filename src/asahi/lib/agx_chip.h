@@ -181,6 +181,9 @@ enum agx_chip_record {
     * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
     * device. Hardware results on G17D. */
    AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
+   /* The strong CDM flush (flags 5) as a record of its own, not only as the
+    * tail of a launch (hk_cdm_flush_recorded()). */
+   AGX_RECORD_CDM_STANDALONE_FLUSH = 1 << 25,
 };
 
 /* AGX2 chips that use the genxml 8-byte non-returning VDM_STREAM_LINK. */
@@ -195,7 +198,8 @@ enum agx_chip_record {
     AGX_RECORD_CDM_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH |                   \
     AGX_RECORD_CDM_INDIRECT_LAUNCH_36 | AGX_RECORD_CDM_STREAM_LINK |           \
     AGX_RECORD_CDM_LINK_PADDING | AGX_RECORD_CDM_BARRIER |                     \
-    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_IOTO_PROFILE_CONTROL)
+    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_CDM_STANDALONE_FLUSH |       \
+    AGX_RECORD_IOTO_PROFILE_CONTROL)
 
 /* What the M5 parts add to them. */
 #define AGX_RECORDS_M5                                                         \
@@ -962,6 +966,22 @@ static inline bool
 agx_chip_has_native_render_context(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_NATIVE_RENDER_CONTEXT;
+}
+
+/* Whether the chip takes the GEN1 native mesh path: the AGX3B mesh encodings
+ * (allocate_uvb and the FENCE_UVB_GEN1 export protocol), the HAL200 VDM
+ * mesh-state and mesh-dispatch records, and a software task stage. G17P is
+ * where the path was grounded and is qualified. G16G executes the same AGX3B
+ * encoding and writes the same HAL200 records (agx_chip_record_family), so
+ * G16G shares it. On G17P each mesh launch emits DRM_ASAHI_RENDER_MESH_OUTPUT
+ * when the kernel advertises DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap
+ * pressure does not lose mesh-workgroup vertex output; Borealis gates G16G
+ * mesh exposure on that kernel feature (hk_gen1_mesh_exposed()). This helper
+ * answers what the encoders and record packers accept. */
+static inline bool
+agx_chip_gen1_mesh(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
 }
 
 /* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B

@@ -381,8 +381,10 @@ agx_ppp_hal200_output_select_pack(enum agx_chip chip,
    return true;
 }
 
-/* The vertex state holds viewport_count - 1, and the HAL200 output bundle
- * consumes that word unchanged. */
+/* The vertex state word that was taken for viewport_count - 1. On G16 it
+ * makes the rasterizer repeat each primitive (value & 7) + 1 times, so the
+ * draw state packs it for one viewport and leaves the count to the viewport
+ * record (agx_hal200_draw_state_pack_bind_group()). */
 static inline bool
 agx_ppp_hal200_viewport_count_pack(enum agx_chip chip,
                                    unsigned viewport_count, uint32_t *out)

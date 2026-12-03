@@ -4,6 +4,7 @@
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx_nir_match_gemm.h"
 }
@@ -1771,11 +1772,735 @@ TEST(SharedByteOffsets, BitfieldSlicesOverBudgetPreservesValue)
    };
    const uint32_t expected = eval_u32_nir(st->src[0].ssa, vals);
 
-   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   agx_nir_opt_bitfield_slices(b.shader);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "bitfield-slices-over-budget-8 result");
 
    const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
    EXPECT_EQ(actual, expected);
+   ralloc_free(b.shader);
+}
+
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index, so a bound proven in the main shader must not answer for the
+ * def with the same index in the preamble: ushr(ishl(x, 12), 4) of an unbounded
+ * x would keep the bits that x << 12 drops. */
+TEST(SharedByteOffsets, BitfieldSlicesRangesStayInTheirImpl)
+{
+   for (bool imadshl : {false, true}) {
+      nir_builder b = workgroup_shader("bitfield-slices-two-impls");
+      nir_builder p = nir_builder_at(
+         nir_after_impl(nir_shader_get_preamble(b.shader)));
+
+      auto build = [&](nir_builder *c, uint32_t mask) {
+         nir_def *x = nir_load_push_constant(c, 1, 32, nir_imm_int(c, 0),
+                                             .range = 4);
+         nir_def *v = nir_iand_imm(c, x, mask);
+         nir_def *shl = imadshl ? nir_imadshl_agx(c, nir_imm_int(c, 0),
+                                                  nir_imm_int(c, 1), v,
+                                                  nir_imm_int(c, 4))
+                                : nir_ishl_imm(c, v, 12);
+         return nir_store_global(c, nir_ushr_imm(c, shl, imadshl ? 2 : 4),
+                                 nir_imm_int64(c, 0), .align_mul = 4);
+      };
+      nir_intrinsic_instr *main = build(&b, 0xffu);
+      nir_intrinsic_instr *preamble = build(&p, 0x7fffffffu);
+
+      const uint32_t x = 0xffffffffu;
+      const uint32_t main_before = eval_u32_nir(main->src[0].ssa, &x);
+      const uint32_t preamble_before = eval_u32_nir(preamble->src[0].ssa, &x);
+      ASSERT_EQ(main->src[0].ssa->index, preamble->src[0].ssa->index);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "bitfield-slices-two-impls result");
+
+      EXPECT_EQ(nir_def_as_alu(main->src[0].ssa)->op, nir_op_ishl);
+      EXPECT_EQ(nir_def_as_alu(preamble->src[0].ssa)->op, nir_op_ushr);
+      EXPECT_EQ(eval_u32_nir(main->src[0].ssa, &x), main_before);
+      EXPECT_EQ(eval_u32_nir(preamble->src[0].ssa, &x), preamble_before);
+      ralloc_free(b.shader);
+   }
+}
+
+/* imadshl_agx(a, 1, b, k) and iand(ushr(x, k), mask) merge into one extract. */
+TEST(SharedByteOffsets, BitfieldSlicesImadshlAndShiftedMask)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-imadshl");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+
+   nir_def *bit4 = nir_iand_imm(&b, nir_ushr_imm(&b, x, 4), 0x1);
+   nir_def *hi = nir_ushr_imm(&b, x, 5);
+   nir_def *comb =
+      nir_imadshl_agx(&b, bit4, nir_imm_int(&b, 1), hi, nir_imm_int(&b, 1));
+   nir_store_global(&b, comb, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-imadshl result");
+
+   unsigned imadshls = 0, iands = 0, ushrs = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_imadshl_agx)
+            imadshls++;
+         else if (alu->op == nir_op_iand)
+            iands++;
+         else if (alu->op == nir_op_ushr)
+            ushrs++;
+      }
+   }
+   EXPECT_EQ(imadshls, 0u);
+   EXPECT_EQ(iands, 0u);
+   EXPECT_EQ(ushrs, 1u);
+   ralloc_free(b.shader);
+}
+
+/* Pure epilogue-only defs sink past high-pressure compute loops. */
+TEST(SharedByteOffsets, SinkEpilogueDefsPastHighPressureLoop)
+{
+   nir_builder b = workgroup_shader("sink-past-high-loop");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *epilogue_off = nir_imul_imm(&b, nir_iadd_imm(&b, lid, 7), 12);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(idx_phi, preheader, zero);
+
+   nir_def *acc = &idx_phi->def;
+   for (unsigned i = 0; i < 52; i++)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+   nir_push_if(&b, nir_uge(&b, next, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                    &idx_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cursor_current_block(b.cursor);
+   nir_store_global(&b, nir_iadd(&b, acc, epilogue_off), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-past-high-loop result");
+
+   bool found_imul_after = false;
+   nir_foreach_instr(instr, after) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_imul)
+         found_imul_after = true;
+   }
+   EXPECT_TRUE(found_imul_after);
+   ralloc_free(b.shader);
+}
+
+/* Two sequential high-pressure loops: Pass B on the first loop rematerializes
+ * a pure tree into the between-loops block, allocating SSA IDs >= the initial
+ * est.ssa_alloc. Pass B on the second loop must skip those out-of-range IDs
+ * without reading past est.halves. */
+TEST(SharedByteOffsets, SinkEpilogueTwoSequentialLoopsRematBounds)
+{
+   nir_builder b = workgroup_shader("sink-two-high-loops");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *remat = nir_imul_imm(&b, nir_iadd_imm(&b, lid, 5), 3);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop1 = nir_push_loop(&b);
+   nir_block *pre1 = nir_loop_predecessor_block(loop1);
+   nir_phi_instr *phi1 = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi1, pre1, zero);
+   nir_def *acc1 = nir_iadd(&b, &phi1->def, remat);
+   for (unsigned i = 0; i < 52; i++)
+      acc1 = nir_iadd(&b, acc1, live[i]);
+   nir_def *next1 = nir_iadd_imm(&b, &phi1->def, 1);
+   nir_push_if(&b, nir_uge(&b, next1, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi1, nir_loop_last_block(loop1), next1);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop1)),
+                    &phi1->instr);
+   nir_pop_loop(&b, loop1);
+
+   nir_def *mid = nir_iadd(&b, acc1, remat);
+
+   nir_loop *loop2 = nir_push_loop(&b);
+   nir_block *pre2 = nir_loop_predecessor_block(loop2);
+   nir_phi_instr *phi2 = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi2, pre2, zero);
+   nir_def *acc2 = nir_iadd(&b, &phi2->def, mid);
+   for (unsigned i = 0; i < 52; i++)
+      acc2 = nir_iadd(&b, acc2, live[i]);
+   nir_def *next2 = nir_iadd_imm(&b, &phi2->def, 1);
+   nir_push_if(&b, nir_uge(&b, next2, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi2, nir_loop_last_block(loop2), next2);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop2)),
+                    &phi2->instr);
+   nir_pop_loop(&b, loop2);
+
+   nir_store_global(&b, nir_iadd(&b, acc2, remat), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   const unsigned orig_ssa_alloc = b.impl->ssa_alloc;
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops(b.shader));
+   EXPECT_GT(b.impl->ssa_alloc, orig_ssa_alloc);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-two-high-loops result");
+   ralloc_free(b.shader);
+}
+
+/* Pass B must validate intrinsic sources on zero-reg remat leaves: a
+ * load_push_constant whose offset comes from a non-rematerializable load_global
+ * must not be cloned past a high-pressure loop. */
+TEST(SharedByteOffsets, SinkEpilogueRejectsDynamicPushConstantOffset)
+{
+   nir_builder b = workgroup_shader("sink-dyn-push-const");
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *dyn_off =
+      nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   nir_def *pc = nir_load_push_constant(&b, 1, 32, dyn_off, .range = 64);
+   nir_def *remat = nir_imul_imm(&b, pc, 3);
+
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; i++)
+      live[i] = nir_iadd_imm(&b, n, i + 1);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_phi_instr *phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(phi, pre, zero);
+   nir_def *acc = nir_iadd(&b, &phi->def, remat);
+   for (unsigned i = 0; i < 52; i++)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, 1);
+   nir_push_if(&b, nir_uge(&b, next, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(phi, nir_loop_last_block(loop), next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_store_global(&b, nir_iadd(&b, acc, remat), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   agx_nir_opt_sink_past_loops(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "sink-dyn-push-const result");
+
+   unsigned global_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global)
+            global_loads++;
+      }
+   }
+   EXPECT_EQ(global_loads, 1u);
+
+   bool cloned_into_after = false;
+   nir_foreach_instr(instr, after) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_imul)
+         cloned_into_after = true;
+      if (instr->type == nir_instr_type_intrinsic &&
+          (nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_push_constant ||
+           nir_instr_as_intrinsic(instr)->intrinsic ==
+              nir_intrinsic_load_global))
+         cloned_into_after = true;
+   }
+   EXPECT_FALSE(cloned_into_after);
+   ralloc_free(b.shader);
+}
+
+/* Over-budget (> 12 terms) imadshl_agx tree with mergeable slices must never
+ * drop its shifted right operand when the collector fills its 12-term buffer. */
+TEST(SharedByteOffsets, BitfieldSlicesOverBudgetImadshlPreservesValue)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-over-budget");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *t[10];
+   for (unsigned i = 0; i < 10; i++)
+      t[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, (i + 1) * 4),
+                                    .range = 4);
+   nir_def *y =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 44), .range = 4);
+   nir_def *t10 =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 48), .range = 4);
+
+   /* Place s0 in l0 and s1 in l2 so no proper subtree contains both slices.
+    * left13 has 13 terms (t0..t10 + s0 + s1), exceeding the 12-term buffer
+    * before the root imadshl_agx adds (y << 5). */
+   nir_def *s0 = nir_iand_imm(&b, x, 0xfu);
+   nir_def *s1 = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 4);
+
+   nir_def *l0 = nir_iadd(&b, nir_iadd(&b, s0, t[0]), nir_iadd(&b, t[1], t[2]));
+   nir_def *l1 = nir_iadd(&b, nir_iadd(&b, t[3], t[4]), nir_iadd(&b, t[5], t[6]));
+   nir_def *l2 =
+      nir_iadd(&b, nir_iadd(&b, t[7], t[8]), nir_iadd(&b, t[9], nir_iadd(&b, t10, s1)));
+   nir_def *left13 = nir_iadd(&b, nir_iadd(&b, l0, l1), l2);
+
+   nir_def *root =
+      nir_imadshl_agx(&b, left13, nir_imm_int(&b, 1), y, nir_imm_int(&b, 5));
+   nir_intrinsic_instr *st =
+      nir_store_global(&b, root, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   uint32_t vals[13] = {
+      0x12345678u, /* x */
+      0x00010001u, 0x00020003u, 0x00040005u, 0x00060007u, 0x00080009u,
+      0x000a000bu, 0x000c000du, 0x000e000fu, 0x00100011u, 0x00120013u,
+      0x00000077u, /* y */
+      0x00140015u, /* t10 */
+   };
+   const uint32_t expected = eval_u32_nir(st->src[0].ssa, vals);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-over-budget result");
+
+   const uint32_t actual = eval_u32_nir(st->src[0].ssa, vals);
+   EXPECT_EQ(actual, expected);
+   ralloc_free(b.shader);
+}
+
+/* End-to-end compile gating: agx_nir_opt_sink_past_loops runs on AGX3B compute
+ * shaders and is disabled on AGX3C. */
+TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
+{
+   auto build_shader = []() {
+      nir_builder b = workgroup_shader("sink-past-loops-agx3b-only");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *lid3 = nir_load_local_invocation_id(&b);
+      nir_def *tid =
+         nir_iadd(&b, nir_channel(&b, lid3, 0),
+                  nir_ishl_imm(&b, nir_channel(&b, lid3, 1), 3));
+      nir_def *byte_off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+      nir_def *a =
+         nir_load_global(&b, 1, 32, nir_iadd(&b, base, byte_off), .align_mul = 4);
+      nir_def *c = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, base, byte_off), 256),
+         .align_mul = 4);
+      nir_def *ep_val = nir_imul(&b, a, c);
+
+      nir_def *live[52];
+      for (unsigned i = 0; i < 52; i++) {
+         nir_def *addr = nir_iadd_imm(
+            &b, nir_iadd(&b, base, byte_off), (i + 2) * 256);
+         live[i] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 52; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_ixor(&b, acc, ep_val),
+                       nir_iadd(&b, base, byte_off), .align_mul = 4);
+      return b.shader;
+   };
+
+   auto block_has_imul = [](nir_block *block) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_imul)
+            return true;
+      }
+      return false;
+   };
+
+   nir_shader *s_3b = build_shader();
+   agx_preprocess_nir_native(s_3b, AGX_CHIP_G16G);
+   struct agx_shader_key k_3b = {};
+   k_3b.dev.chip = AGX_CHIP_G16G;
+   k_3b.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   k_3b.reserved_preamble = 16;
+   k_3b.no_preamble = true;
+   struct agx_shader_part out_3b = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3b, &k_3b, &out_3b));
+   nir_function_impl *impl_3b = nir_shader_get_entrypoint(s_3b);
+   EXPECT_FALSE(block_has_imul(nir_start_block(impl_3b)));
+   EXPECT_TRUE(block_has_imul(nir_impl_last_block(impl_3b)));
+   free(out_3b.binary);
+   ralloc_free(s_3b);
+
+   nir_shader *s_3c = build_shader();
+   agx_preprocess_nir_m5_chip(s_3c, AGX_CHIP_G17C);
+   struct agx_shader_key k_3c = {};
+   k_3c.dev.chip = AGX_CHIP_G17C;
+   k_3c.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   k_3c.reserved_preamble = 16;
+   k_3c.no_preamble = true;
+   struct agx_shader_part out_3c = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_3c, &k_3c, &out_3c));
+   nir_function_impl *impl_3c = nir_shader_get_entrypoint(s_3c);
+   EXPECT_TRUE(block_has_imul(nir_start_block(impl_3c)));
+   EXPECT_FALSE(block_has_imul(nir_impl_last_block(impl_3c)));
+   free(out_3c.binary);
+   ralloc_free(s_3c);
+}
+
+static uint32_t
+eval_u32_def(nir_def *def, const uint32_t push[3])
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(instr)->value[0].u32;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      EXPECT_EQ(intr->intrinsic, nir_intrinsic_load_push_constant);
+      unsigned off = nir_src_as_uint(intr->src[0]) / 4;
+      EXPECT_LT(off, 3u);
+      return off < 3u ? push[off] : 0u;
+   }
+   EXPECT_EQ(instr->type, nir_instr_type_alu);
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   auto src = [&](unsigned i) { return eval_u32_def(alu->src[i].src.ssa, push); };
+   switch (alu->op) {
+   case nir_op_mov:
+      return src(0);
+   case nir_op_iand:
+      return src(0) & src(1);
+   case nir_op_ior:
+      return src(0) | src(1);
+   case nir_op_ishl:
+      return src(0) << (src(1) & 31u);
+   case nir_op_ushr:
+      return src(0) >> (src(1) & 31u);
+   case nir_op_iadd:
+      return src(0) + src(1);
+   case nir_op_imul:
+      return src(0) * src(1);
+   case nir_op_ult:
+      return src(0) < src(1) ? 1u : 0u;
+   case nir_op_bcsel:
+      return src(0) ? src(1) : src(2);
+   case nir_op_ubitfield_extract: {
+      uint32_t v = src(0), o = src(1), w = src(2);
+      EXPECT_LT(o, 32u);
+      if (w == 0 || o >= 32u)
+         return 0u;
+      uint32_t mask = w >= 32u ? ~0u : ((1u << w) - 1u);
+      return (v >> o) & mask;
+   }
+   case nir_op_imadshl_agx:
+      return (src(0) * src(1)) + (src(2) << (src(3) & 31u));
+   default:
+      ADD_FAILURE() << "Unexpected ALU op " << nir_op_infos[alu->op].name;
+      return 0u;
+   }
+}
+
+/* Disjoint ior(a, b << k) (1 <= k <= 4) and ior(a, (x >> s) & mask) with a
+ * proven non-wrapping shift fuse into imadshl_agx(a, 1, ..., k); overlapping
+ * bits or an unbounded shift that could wrap across 32 bits stay untouched. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorShlAndShiftedMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "disjoint-ior-shl-mask");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* Case 1: (x & 0x0f0f) | ((y & 0x0303) << 4) -> imadshl_agx */
+   nir_def *lo = nir_iand_imm(&b, x, 0x0f0fu);
+   nir_def *hi = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0303u), 4);
+   nir_def *r1 = nir_ior(&b, lo, hi);
+
+   /* Case 2: ubfx(x, 0, 4) | ((y >> s_safe) & 0x30) where s_safe <= 26 */
+   nir_def *s_base = nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, idx, 0, 2), 3);
+   nir_def *s_safe = nir_bcsel(&b, nir_ult_imm(&b, idx, 4), s_base,
+                               nir_iadd_imm(&b, s_base, 2));
+   nir_def *a2 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b2 = nir_iand_imm(&b, nir_ushr(&b, y, s_safe), 0x30u);
+   nir_def *r2 = nir_ior(&b, a2, b2);
+
+   /* Case 3 (negative): unbounded shift idx could be 28 -> must NOT fuse. */
+   nir_def *a3 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *b3 = nir_iand_imm(&b, nir_ushr(&b, y, idx), 0x30u);
+   nir_def *r3 = nir_ior(&b, a3, b3);
+
+   /* Case 4 (negative): overlapping bit positions (bit 4) -> must NOT fuse. */
+   nir_def *lo4 = nir_iand_imm(&b, x, 0x1fu);
+   nir_def *hi4 = nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0fu), 4);
+   nir_def *r4 = nir_ior(&b, lo4, hi4);
+
+   nir_intrinsic_instr *st[4] = {
+      nir_store_global(&b, r1, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, r2, nir_imm_int64(&b, 4), .align_mul = 4),
+      nir_store_global(&b, r3, nir_imm_int64(&b, 8), .align_mul = 4),
+      nir_store_global(&b, r4, nir_imm_int64(&b, 12), .align_mul = 4),
+   };
+
+   const uint32_t samples[][3] = {
+      {0x12345678u, 0x9abcdef0u, 0u},
+      {0xffffffffu, 0x5a5a5a5au, 3u},
+      {0x0f0f0f0fu, 0xf0e1d2c3u, 7u},
+      {0x87654321u, 0x01234567u, 28u},
+   };
+   uint32_t before[4][4];
+   for (unsigned s = 0; s < 4; s++)
+      for (unsigned k = 0; k < 4; k++)
+         before[s][k] = eval_u32_def(st[k]->src[0].ssa, samples[s]);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "disjoint-ior-shl-mask");
+
+   for (unsigned s = 0; s < 4; s++)
+      for (unsigned k = 0; k < 4; k++)
+         EXPECT_EQ(eval_u32_def(st[k]->src[0].ssa, samples[s]), before[s][k]);
+
+   unsigned iors = 0, imadshls = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_ior)
+            iors++;
+         else if (op == nir_op_imadshl_agx)
+            imadshls++;
+      }
+   }
+   /* Cases 1 and 2 fused to imadshl_agx; Cases 3 and 4 kept their ior. */
+   EXPECT_EQ(imadshls, 2u);
+   EXPECT_EQ(iors, 2u);
+   ralloc_free(b.shader);
+}
+
+/* Adjacent slice merging must run before disjoint ior -> imadshl_agx fusion so
+ * an inner ior never hides terms from collect_add_or_terms(), and carry-free
+ * imadshl_agx propagates known-zero bits so chained shifts still fuse. */
+TEST(SharedByteOffsets, BitfieldSlicesMergeBeforeDisjointIorFusion)
+{
+   struct {
+      const char *name;
+      unsigned kind;
+      unsigned expected_alus;
+      unsigned expected_imadshls;
+      unsigned expected_iors;
+   } cases[] = {
+      /* ((x & 3) | ((y & 3) << 4)) | (ubfe(x, 2, 2) << 2) -> (x & 15) + ((y & 3) << 4) */
+      {"merge-then-fuse-slice", 0, 3u, 1u, 0u},
+      /* ((x & 3) | ((y & 3) << 2)) | ((z & 3) << 4) -> two chained imadshl_agx */
+      {"chained-disjoint-ior", 1, 5u, 2u, 0u},
+      /* ((x & 15) | ((y & 15) << 4)) | (ubfe(x, 4, 4) << 8) -> inner fuses, outer keeps ior */
+      {"inner-fuse-outer-shl8", 2, 6u, 1u, 1u},
+      /* ((x & 3) | ((y & 0x0f0f) << 4)) | (ubfe(x, 2, 2) << 2) -> non-slice term still fuses */
+      {"merge-then-fuse-nonslice", 3, 3u, 1u, 0u},
+   };
+
+   const uint32_t samples[][3] = {
+      {0x12345678u, 0x9abcdef0u, 0x0fedcba9u},
+      {0xffffffffu, 0x55555555u, 0xaaaaaaaau},
+      {0x0000000du, 0x00000f0bu, 0x00000003u},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                     "%s", tc.name);
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+      nir_def *res = NULL;
+
+      if (tc.kind == 0) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 3u), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 2, 2), 2));
+      } else if (tc.kind == 1) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 3u), 2));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 4));
+      } else if (tc.kind == 2) {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 15u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 15u), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 4, 4), 8));
+      } else {
+         nir_def *inner = nir_ior(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_ishl_imm(&b, nir_iand_imm(&b, y, 0x0f0fu), 4));
+         res = nir_ior(&b, inner,
+                       nir_ishl_imm(&b, nir_ubitfield_extract_imm(&b, x, 2, 2), 2));
+      }
+
+      nir_intrinsic_instr *st =
+         nir_store_global(&b, res, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      uint32_t before[3];
+      for (unsigned s = 0; s < 3; s++)
+         before[s] = eval_u32_def(st->src[0].ssa, samples[s]);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader)) << tc.name;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, tc.name);
+
+      for (unsigned s = 0; s < 3; s++)
+         EXPECT_EQ(eval_u32_def(st->src[0].ssa, samples[s]), before[s]) << tc.name;
+
+      unsigned alus = 0, iors = 0, imadshls = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            alus++;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            if (op == nir_op_ior)
+               iors++;
+            else if (op == nir_op_imadshl_agx)
+               imadshls++;
+         }
+      }
+      EXPECT_EQ(alus, tc.expected_alus) << tc.name;
+      EXPECT_EQ(imadshls, tc.expected_imadshls) << tc.name;
+      EXPECT_EQ(iors, tc.expected_iors) << tc.name;
+      ralloc_free(b.shader);
+   }
+}
+
+/* Every implementation numbers its SSA defs from zero, so range bounds must not
+ * be carried from the main shader into the preamble (or back). Both bodies
+ * below are numbered alike and differ only in how tightly idx is bounded. */
+TEST(SharedByteOffsets, BitfieldSlicesRangesPerImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-per-impl");
+   nir_function *fn = nir_function_create(b.shader, "preamble");
+   fn->is_preamble = true;
+   nir_builder p = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+
+   struct body {
+      nir_intrinsic_instr *wrap, *mask;
+   };
+   auto build = [](nir_builder *pb, uint32_t wrap_mask, uint32_t shift_mask) {
+      nir_builder &b = *pb;
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_def *idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+      /* ushr(ishl(v, 12), 4) -> ishl(v, 8) only when v << 12 cannot wrap. */
+      nir_def *v = nir_iand_imm(&b, idx, wrap_mask);
+      nir_def *wrap = nir_ushr_imm(&b, nir_ishl_imm(&b, v, 12), 4);
+
+      /* The extract at s + 4 is only in range when s <= 26. */
+      nir_def *s = nir_iand_imm(&b, idx, shift_mask);
+      nir_def *mask = nir_ior(&b, nir_ubitfield_extract_imm(&b, x, 0, 4),
+                              nir_iand_imm(&b, nir_ushr(&b, y, s), 0x30u));
+      return body{
+         nir_store_global(&b, wrap, nir_imm_int64(&b, 0), .align_mul = 4),
+         nir_store_global(&b, mask, nir_imm_int64(&b, 4), .align_mul = 4),
+      };
+   };
+
+   const body main = build(&b, 0xffu, 7u);
+   const body preamble = build(&p, 0x0fffffffu, 31u);
+   nir_foreach_function_impl(impl, b.shader)
+      nir_index_ssa_defs(impl);
+
+   const uint32_t push[3] = {0x12345678u, 0xffffffffu, 0xffffffffu};
+   const uint32_t before[4] = {
+      eval_u32_def(main.wrap->src[0].ssa, push),
+      eval_u32_def(main.mask->src[0].ssa, push),
+      eval_u32_def(preamble.wrap->src[0].ssa, push),
+      eval_u32_def(preamble.mask->src[0].ssa, push),
+   };
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "bitfield-slices-per-impl");
+
+   /* eval_u32_def() also rejects an extract offset that reaches 32. */
+   EXPECT_EQ(eval_u32_def(main.wrap->src[0].ssa, push), before[0]);
+   EXPECT_EQ(eval_u32_def(main.mask->src[0].ssa, push), before[1]);
+   EXPECT_EQ(eval_u32_def(preamble.wrap->src[0].ssa, push), before[2]);
+   EXPECT_EQ(eval_u32_def(preamble.mask->src[0].ssa, push), before[3]);
+
+   /* The main body still fuses; the preamble keeps its shift and its ior. */
+   EXPECT_EQ(nir_def_as_alu(main.mask->src[0].ssa)->op, nir_op_imadshl_agx);
+   EXPECT_EQ(nir_def_as_alu(preamble.mask->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
+
+/* Overlaps that only show up through a carry or through a masked shift: both
+ * must keep their ior. */
+TEST(SharedByteOffsets, BitfieldSlicesDisjointIorOverlap)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bitfield-slices-overlap");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* 3 + (3 << 1) carries into bit 3, which neither part of the sum sets. */
+   nir_def *sum =
+      nir_imadshl_agx(&b, nir_iand_imm(&b, x, 3u), nir_imm_int(&b, 1),
+                      nir_iand_imm(&b, y, 3u), nir_imm_int(&b, 1));
+   nir_def *carry =
+      nir_ior(&b, sum, nir_ishl_imm(&b, nir_iand_imm(&b, z, 1u), 3));
+
+   /* The shift is bounded, but both operands can set bit 4. */
+   nir_def *shifted = nir_ushr(&b, y, nir_iand_imm(&b, z, 7u));
+   nir_def *masked =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x1fu), nir_iand_imm(&b, shifted, 0x30u));
+
+   nir_intrinsic_instr *st[2] = {
+      nir_store_global(&b, carry, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, masked, nir_imm_int64(&b, 4), .align_mul = 4),
+   };
+
+   const uint32_t push[3] = {0x13u, 0x23u, 1u};
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+
+   EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_validate_shader(b.shader, "bitfield-slices-overlap");
+
+   EXPECT_EQ(eval_u32_def(st[0]->src[0].ssa, push), 9u);
+   EXPECT_EQ(eval_u32_def(st[1]->src[0].ssa, push), 0x13u);
+   EXPECT_EQ(nir_def_as_alu(st[0]->src[0].ssa)->op, nir_op_ior);
+   EXPECT_EQ(nir_def_as_alu(st[1]->src[0].ssa)->op, nir_op_ior);
    ralloc_free(b.shader);
 }

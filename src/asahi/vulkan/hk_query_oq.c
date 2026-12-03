@@ -340,6 +340,90 @@ hk_oq_joins(struct hk_cmd_buffer *cmd, struct hk_cs *post, struct hk_cs *into)
  * (hk_oq_joins()), whether or not its own render could have carried the
  * stores: the movable stream is emitted anyway and waits on all of those
  * renders, so one compute command serves the whole command buffer. */
+static bool
+hk_oq_dep_covers(const struct hk_sync_dep *have, const struct hk_sync_dep *need)
+{
+   if (need->prior & ~have->prior)
+      return false;
+   if (!need->cut)
+      return true;
+   return have->cut && have->cut->sync.seq >= need->cut->sync.seq;
+}
+
+/* Fold a deferred post-graphics occlusion availability stream into a following
+ * non-query compute stream that already waits on everything post waits on
+ * (including its render), provided nothing between them reads queries, writes
+ * timestamps, or depends on post, and no later stream or tail requirement
+ * observes post without also observing the target compute stream. */
+static bool
+hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
+{
+   if (post->timestamp.start.handle || post->timestamp.end.handle ||
+       post->stats.cmds || post->stats.flushes)
+      return false;
+
+   struct hk_cs *target = NULL;
+   struct list_head *n = post->node.next;
+   while (n != &cmd->control_streams) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      n = n->next;
+
+      const bool waits_post =
+         hk_dep_reaches(&it->sync.dep[HK_SYNC_CDM], post) ||
+         hk_dep_reaches(&it->sync.dep_ta[HK_SYNC_CDM], post);
+      if (waits_post || it->query_access || it->query_access_untracked ||
+          it->timestamp.start.handle || it->timestamp.end.handle)
+         return false;
+
+      if (it->type == HK_CS_CDM && !it->oq_avail_deferred &&
+          !it->g18_dispatch_sealed && !it->as_build &&
+          !it->query_reset_pending && it->stats.cmds > 0 &&
+          it->imm_writes.size == 0 &&
+          hk_oq_dep_covers(&it->sync.dep[HK_SYNC_VDM],
+                           &post->sync.dep[HK_SYNC_VDM]) &&
+          hk_oq_dep_covers(&it->sync.dep[HK_SYNC_CDM],
+                           &post->sync.dep[HK_SYNC_CDM])) {
+         bool ok = true;
+         for (struct list_head *m = it->node.next;
+              m != &cmd->control_streams; m = m->next) {
+            struct hk_cs *after = list_entry(m, struct hk_cs, node);
+            if (hk_dep_reaches(&after->sync.dep[HK_SYNC_CDM], post) &&
+                !hk_dep_reaches(&after->sync.dep[HK_SYNC_CDM], it)) {
+               ok = false;
+               break;
+            }
+            if (hk_dep_reaches(&after->sync.dep_ta[HK_SYNC_CDM], post) &&
+                !hk_dep_reaches(&after->sync.dep_ta[HK_SYNC_CDM], it)) {
+               ok = false;
+               break;
+            }
+         }
+         for (unsigned k = 0; ok && k < HK_SYNC_NUM_KINDS; ++k) {
+            if (hk_dep_reaches(&cmd->sync.req[k][HK_SYNC_CDM], post) &&
+                !hk_dep_reaches(&cmd->sync.req[k][HK_SYNC_CDM], it))
+               ok = false;
+         }
+         if (ok) {
+            target = it;
+            break;
+         }
+      }
+
+   }
+
+   if (!target)
+      return false;
+
+   hk_move_oq_writes(target, post);
+   hk_drop_oq_stream(cmd, post);
+   target->sync.kind |= HK_SYNC_STAMP;
+   const unsigned stamp_k = util_logbase2(HK_SYNC_STAMP);
+   cmd->sync.last[stamp_k][HK_SYNC_CDM] =
+      hk_sync_later(cmd->sync.last[stamp_k][HK_SYNC_CDM], target);
+   hk_dispatch_imm_writes(cmd, target);
+   return true;
+}
+
 static void
 hk_resolve_oq_reverse(struct hk_cmd_buffer *cmd)
 {
@@ -368,17 +452,18 @@ hk_resolve_oq_reverse(struct hk_cmd_buffer *cmd)
             hk_drop_oq_stream(cmd, cs);
             break;
          }
-         if (movable)
+         if (movable && !hk_fold_oq_into_compute(cmd, movable))
             hk_dispatch_imm_writes(cmd, movable);
          movable = cs;
          break;
       case HK_OQ_KEEP:
-         hk_dispatch_imm_writes(cmd, cs);
+         if (!hk_fold_oq_into_compute(cmd, cs))
+            hk_dispatch_imm_writes(cmd, cs);
          break;
       }
    }
 
-   if (movable)
+   if (movable && !hk_fold_oq_into_compute(cmd, movable))
       hk_dispatch_imm_writes(cmd, movable);
 }
 

@@ -25,11 +25,12 @@ struct lin {
  * first two components of a buffer binding descriptor load
  * (ACCESS_BUFFER_BINDING_AGX, attached by hk_nir_lower_descriptors for storage
  * and uniform buffer descriptors: address low, high, size, ...). Such a
- * binding spans at most INT32_MAX bytes on M5 (maxStorageBufferRange), so a
- * 32-bit offset into it that wraps 2^32 is past its end. A physical storage
- * buffer pointer -- even one packed from a loaded uvec4 -- lacks that marker
- * and has no such bound: there an offset that wraps may reach another
- * allocation. */
+ * binding spans at most maxStorageBufferRange bytes (INT32_MAX on AGX3C/M5,
+ * UINT32_MAX on AGX3B), so an in-bounds array index cannot wrap the binding
+ * size, and a 32-bit offset into it that wraps 2^32 is past its end whenever
+ * the wrapped step exceeds that bound. A physical storage buffer pointer --
+ * even one packed from a loaded uvec4 -- lacks that marker and has no such
+ * bound: there an offset that wraps may reach another allocation. */
 static inline bool
 agx_lin_binding_base(nir_def *base)
 {
