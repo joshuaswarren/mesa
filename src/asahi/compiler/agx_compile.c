@@ -15140,13 +15140,15 @@ agx3_order_fragment_device_loads(agx_context *ctx)
 static bool
 agx3_m5_word_load(const agx_instr *I)
 {
-   /* Immediate indices are left to agx3_order_fragment_device_loads */
-   return I->op == AGX_OPCODE_DEVICE_LOAD && I->nr_dests == 1 &&
-          I->nr_srcs == 2 && I->src[1].type == AGX_INDEX_NORMAL &&
-          I->format == AGX_FORMAT_I32 && I->mask == 1 &&
-          !I->memory_is_packed && I->dest[0].type == AGX_INDEX_NORMAL &&
-          !I->dest[0].memory && I->dest[0].size == AGX_SIZE_32 &&
-          agx_channels(I->dest[0]) == 1;
+   /* Immediate indices are left to agx3_order_fragment_device_loads.
+    * Coherent also covers SPIR-V volatile loads, which may not be combined.
+    */
+   return I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+          I->nr_dests == 1 && I->nr_srcs == 2 &&
+          I->src[1].type == AGX_INDEX_NORMAL && I->format == AGX_FORMAT_I32 &&
+          I->mask == 1 && !I->memory_is_packed &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1;
 }
 
 static bool
@@ -15264,7 +15266,7 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
    return progress;
 }
 
-static bool
+bool
 agx3_merge_m5_word_loads(agx_context *ctx)
 {
    /* Vertex and compute shaders often run just below an occupancy step,
