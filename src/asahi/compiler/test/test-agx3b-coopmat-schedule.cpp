@@ -94,6 +94,7 @@ TEST_F(Agx3bCoopmatSchedule, NonCoopmatStaysInOccupancyStep)
 
    agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
    agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
    agx_block *exit = agx_test_block(ctx);
    agx_block_add_successor(entry, body);
    agx_block_add_successor(body, body);
@@ -154,6 +155,7 @@ TEST_F(Agx3bCoopmatSchedule, CoopmatWideWindowPreservesWorkgroupResidency)
 
    agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
    agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
    agx_block *exit = agx_test_block(ctx);
    agx_block_add_successor(entry, body);
    agx_block_add_successor(body, body);
@@ -223,6 +225,7 @@ TEST_F(Agx3bCoopmatSchedule, CoopmatNoStallPrefersReadyWorkOverStallingConsumer)
 
    agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
    agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
    agx_block *exit = agx_test_block(ctx);
    agx_block_add_successor(entry, body);
    agx_block_add_successor(body, body);
