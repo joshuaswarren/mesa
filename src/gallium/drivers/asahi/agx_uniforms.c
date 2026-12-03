@@ -287,9 +287,14 @@ agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    struct agx_stage *st = &batch->ctx->stage[stage];
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
 
+   const bool pre_frag =
+      stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE;
+
    u_foreach_bit(cb, st->cb_mask) {
       unif->ubo_base[cb] = agx_const_buffer_ptr(batch, stage, &st->cb[cb]);
       unif->ubo_size[cb] = st->cb[cb].buffer_size;
+      if (pre_frag && st->cb[cb].buffer)
+         agx_batch_note_vtx_read(batch, agx_resource(st->cb[cb].buffer));
    }
 }
 
@@ -302,6 +307,9 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    /* TODO: Optimize the sink with soft fault. */
    uint64_t sink = agx_batch_zero_sink(batch);
 
+   const bool pre_frag =
+      stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE;
+
    /* Consider all shader buffers, needed to avoid faults with
     * e.g. arb_shader_storage_buffer_object-array-ssbo-binding.
     */
@@ -312,15 +320,15 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
          struct agx_resource *rsrc = agx_resource(sb->buffer);
 
          if (st->ssbo_writable_mask & BITFIELD_BIT(cb)) {
-            if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
-               batch->vtx_needs_render_barrier = true;
             agx_batch_writes_storage_range(batch, rsrc, sb->buffer_offset,
                                            sb->buffer_size);
             batch->incoherent_writes = true;
+            if (pre_frag)
+               batch->vtx_needs_render_barrier = true;
          } else {
             agx_batch_reads_range(batch, rsrc, sb->buffer_offset,
                                   sb->buffer_size);
-            if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
+            if (pre_frag)
                agx_batch_note_vtx_read(batch, rsrc);
          }
 
