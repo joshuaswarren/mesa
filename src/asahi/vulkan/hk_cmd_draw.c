@@ -985,12 +985,14 @@ struct hk_g17p_bg_eot_dev_key {
 };
 
 struct hk_g17p_bg_eot_dev_entry {
-   struct hk_g17p_bg_eot_dev_key key;
    uint64_t hash;
-   struct hk_bg_eot program[4];
    uint16_t key_size;
    /* bits 0..3: valid_variants; bits 4..7: direct_color_resolve_variants */
    uint8_t variant_state;
+   struct hk_bg_eot program[4];
+   /* Last: only the first key_size bytes are used, so a lookup of a pass with
+    * few targets reads one contiguous run. */
+   struct hk_g17p_bg_eot_dev_key key;
 };
 
 struct hk_g17p_bg_eot_arena {
