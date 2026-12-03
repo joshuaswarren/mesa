@@ -29,6 +29,7 @@
 #include "hk_host_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
+#include "hk_m5_rt.h"
 #include "vk_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -286,6 +287,8 @@ struct hk_device {
       VkCommandPool pool;
    } host_as;
    bool m5_native_as;
+   /* Hardware intersector back end of ray queries (hk_m5_rt.c). */
+   struct hk_m5_rt m5_rt;
    simple_mtx_t m5_as_lock;
    struct util_dynarray m5_ases;
    /* Stable native AS-ID -> address table. VA is reserved once; backing

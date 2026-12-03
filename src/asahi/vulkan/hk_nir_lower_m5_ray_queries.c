@@ -36,13 +36,19 @@
 #include "hk_nir_ray_tracing.h"
 
 #include <float.h>
+#include <math.h>
 
+#include "hk_m5_rt.h"
+#include "hk_nir_m5_rt_packet.h"
 #include "compiler/spirv/spirv.h"
 #include "nir_builder.h"
+#include "util/format/u_formats.h"
 #include "util/hash_table.h"
 
 /* Image header (bvh/agx3_m5_legacy_envelope.comp). */
-#define M5_AS_READY_B 0xa0u
+#define M5_AS_BOUNDS_B 0x50u
+#define M5_AS_READY_B  0xa0u
+#define M5_AS_ID_B     0xb0u
 #define M5_ROOT_SLOT  0u
 #define M5_SLOT_B     64u
 
@@ -108,6 +114,12 @@ enum m5_hit_kind {
    M5_HIT_NONE,
    M5_HIT_TRIANGLE,
    M5_HIT_AABB,
+};
+
+enum m5_hw_state {
+   M5_HW_LAUNCH = 0,
+   M5_HW_DRAIN = 1,
+   M5_HW_SW = 2,
 };
 
 typedef struct {
@@ -191,6 +203,14 @@ struct m5_rq_vars {
    rq_variable *leaf_records;
    rq_variable *leaf_aabbs;
    rq_variable *stack;
+
+   /* Hardware intersector state (non-NULL only when hw != NULL). */
+   unsigned qid;
+   nir_variable *hw_owner;
+   rq_variable *hw_state;
+   rq_variable *hw_cand_idx;
+   rq_variable *hw_cand_count;
+   rq_variable *hw_suspended;
 };
 
 static void
@@ -213,7 +233,7 @@ init_hit_vars(void *ctx, nir_shader *shader, unsigned n, const char *base,
 }
 
 static struct m5_rq_vars *
-create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query)
+create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw)
 {
    struct m5_rq_vars *vars = rzalloc(ctx, struct m5_rq_vars);
    unsigned n = glsl_type_is_array(query->type) ? glsl_get_length(query->type) : 1;
@@ -252,6 +272,13 @@ create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query)
    vars->stack = rq_variable_create(ctx, shader, n,
                                     glsl_array_type(u64, M5_STACK_ENTRIES, 0),
                                     name, "_stack");
+   if (use_hw) {
+      vars->hw_state = rq_variable_create(ctx, shader, n, u32, name, "_hw_state");
+      vars->hw_cand_idx = rq_variable_create(ctx, shader, n, u32, name, "_hw_cand_idx");
+      vars->hw_cand_count = rq_variable_create(ctx, shader, n, u32, name, "_hw_cand_count");
+      vars->hw_suspended =
+         rq_variable_create(ctx, shader, n, glsl_bool_type(), name, "_hw_suspended");
+   }
    return vars;
 }
 
@@ -528,6 +555,27 @@ copy_hit(nir_builder *b, nir_def *index, struct m5_hit_vars *dst,
    rq_store(b, index, dst->instance, rq_load(b, index, src->instance));
 }
 
+static nir_def *
+m5_hw_qid(nir_builder *b, nir_def *index, const struct m5_rq_vars *vars)
+{
+   if (!index)
+      return nir_imm_int(b, vars->qid);
+   return nir_ior_imm(b, nir_ishl_imm(b, index, 16), vars->qid);
+}
+
+static void
+m5_hw_release_owner(nir_builder *b, nir_def *index,
+                    const struct m5_rq_vars *vars)
+{
+   if (!vars->hw_owner)
+      return;
+   nir_def *cur = nir_load_var(b, vars->hw_owner);
+   nir_def *mine = m5_hw_qid(b, index, vars);
+   nir_store_var(b, vars->hw_owner,
+                 nir_bcsel(b, nir_ieq(b, cur, mine), nir_imm_int(b, 0), cur),
+                 0x1);
+}
+
 static void
 terminate_on_first_hit(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
 {
@@ -535,6 +583,7 @@ terminate_on_first_hit(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
                                 SpvRayFlagsTerminateOnFirstHitKHRMask));
    {
       rq_store(b, index, vars->active, nir_imm_false(b));
+      m5_hw_release_owner(b, index, vars);
    }
    nir_pop_if(b, NULL);
 }
@@ -874,27 +923,440 @@ m5_enter_instance(nir_builder *b, struct m5_proceed *p, nir_def *slot)
 }
 
 static nir_def *
-lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
+m5_scs_load(nir_builder *b, unsigned n, nir_def *addr)
 {
-   struct m5_proceed p = {
-      .index = index,
-      .vars = vars,
-      .result = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_proceed"),
-      .stop = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_stop"),
-      .inv_dir = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3),
-                                           "rq_inv_dir"),
-   };
-   nir_store_var(b, p.result, nir_imm_false(b), 0x1);
-   nir_store_var(b, p.stop, nir_imm_false(b), 0x1);
+   return nir_load_scs_indexed_agx(b, n, 32, addr, nir_imm_int(b, 0),
+                                   .base = 0, .component = 4);
+}
 
-   nir_push_if(b, rq_load(b, index, vars->active));
+static void
+m5_scs_store(nir_builder *b, nir_def *val, nir_def *addr)
+{
+   nir_store_scs_indexed_agx(b, val, addr, nir_imm_int(b, 0),
+                             .base = 0, .component = 4);
+}
+
+static void
+m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
+{
+   nir_enter_query_agx(b, .base = 4);
+   nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+   nir_def *lid = nir_load_local_invocation_index(b);
+
+   /* Read per-device GPU addresses from fixed reserved uniform slots u24..u35
+    * so compiled compute shaders bake no device-specific addresses and remain
+    * safe across disk-cache hits and multiple devices. */
+   nir_def *zero_va =
+      nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_ZERO_VA);
+   nir_def *z_lo = nir_unpack_64_2x32_split_x(b, zero_va);
+   nir_def *z_hi = nir_unpack_64_2x32_split_y(b, zero_va);
+   nir_def *z0 = nir_imm_int(b, 0);
+
+   /* Unconditionally initialize the 128-byte per-USC traversal context at
+    * s2 +0x00..+0x7f. The kernel reuses compute pool pages across dispatches
+    * without re-zeroing them, so never test SCS memory to skip setup. */
+   nir_push_if(b, nir_ieq_imm(b, lid, 0));
    {
-      p.rf = m5_ray_flags(b, rq_load(b, index, vars->flags));
-      nir_store_var(b, p.inv_dir, m5_inv_dir(b, rq_load(b, index, vars->trav_direction)), 0x7);
+      nir_def *rec_end =
+         nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_RECORD_END);
+      nir_def *as_tbl =
+         nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_AS_TABLE);
+      nir_def *re_lo = nir_unpack_64_2x32_split_x(b, rec_end);
+      nir_def *re_hi = nir_unpack_64_2x32_split_y(b, rec_end);
+      nir_def *as_lo = nir_unpack_64_2x32_split_x(b, as_tbl);
+      nir_def *as_hi = nir_unpack_64_2x32_split_y(b, as_tbl);
+
+      m5_scs_store(b,
+                   nir_imm_ivec4(b, 0, 0, (uint32_t)hw->scs_layout,
+                                 (uint32_t)(hw->scs_layout >> 32)),
+                   nir_imm_int(b, 0x6000u));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6010u));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6020u));
+      m5_scs_store(b, nir_vec4(b, as_lo, as_hi, z_lo, z_hi),
+                   nir_imm_int(b, 0x6030u));
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
+                   nir_imm_int(b, 0x6040u));
+      m5_scs_store(b,
+                   nir_imm_ivec4(b, hw->stacks_end, 0,
+                                 hw->driver_end - hw->stacks_end,
+                                 (hw->levels + (hw->levels > 1)) * 8),
+                   nir_imm_int(b, 0x6050u));
+      m5_scs_store(b,
+                   nir_vec4(b, nir_imm_int(b, hw->user_start), z0, re_lo, re_hi),
+                   nir_imm_int(b, 0x6060u));
+      m5_scs_store(b, nir_vec4(b, z0, z0, z_lo, z_hi),
+                   nir_imm_int(b, 0x6070u));
+   }
+   nir_pop_if(b, NULL);
+
+   /* Unconditionally initialize this clique's 48-byte query descriptor at
+    * s2 +0x100. */
+   nir_push_if(b, nir_elect(b, 1));
+   {
+      nir_def *desc_at =
+         nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, lane, 5), 48), 0x6100u);
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0),
+                   nir_iadd_imm(b, desc_at, 16));
+      m5_scs_store(b, nir_vec4(b, z_lo, z_hi, z0, z0),
+                   nir_iadd_imm(b, desc_at, 32));
+      m5_scs_store(b, nir_imm_ivec4(b, 0, 1, (uint32_t)hw->scs_layout, 0),
+                   desc_at);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
+}
+
+static void
+m5_hw_launch(nir_builder *b, struct m5_proceed *p,
+             const struct hk_m5_rt_hw_config *hw)
+{
+   struct m5_rq_vars *vars = p->vars;
+   nir_def *index = p->index;
+
+   nir_def *as = rq_load(b, index, vars->root);
+   nir_def *origin = rq_load(b, index, vars->origin);
+   nir_def *dir = rq_load(b, index, vars->direction);
+   nir_def *tmin = rq_load(b, index, vars->tmin);
+   nir_def *tmax = rq_load(b, index, vars->closest.t);
+   nir_def *flags = rq_load(b, index, vars->flags);
+   nir_def *cull_mask = rq_load(b, index, vars->cull_mask);
+
+   nir_def *as_id = m5_load(b, as, M5_AS_ID_B, 1, 4);
+   nir_def *dx_a = nir_iand_imm(b, nir_channel(b, dir, 0), 0x7fffffff);
+   nir_def *dy_a = nir_iand_imm(b, nir_channel(b, dir, 1), 0x7fffffff);
+   nir_def *dz_a = nir_iand_imm(b, nir_channel(b, dir, 2), 0x7fffffff);
+   nir_def *ox_a = nir_iand_imm(b, nir_channel(b, origin, 0), 0x7fffffff);
+   nir_def *oy_a = nir_iand_imm(b, nir_channel(b, origin, 1), 0x7fffffff);
+   nir_def *oz_a = nir_iand_imm(b, nir_channel(b, origin, 2), 0x7fffffff);
+   nir_def *dir_max_a = nir_umax(b, dx_a, nir_umax(b, dy_a, dz_a));
+   nir_def *org_max_a = nir_umax(b, ox_a, nir_umax(b, oy_a, oz_a));
+   nir_def *tmin_a = nir_iand_imm(b, tmin, 0x7fffffff);
+   nir_def *tmax_a = nir_iand_imm(b, tmax, 0x7fffffff);
+   /* Require at least one normal finite direction component so the hardware
+    * shear-axis setup never divides by zero or a subnormal. */
+   nir_def *dir_ok = nir_iand(b, nir_uge_imm(b, dir_max_a, 0x00800000u),
+                              nir_ult_imm(b, dir_max_a, 0x7f800000u));
+   nir_def *org_ok = nir_ult_imm(b, org_max_a, 0x7f800000);
+   nir_def *t_ok = nir_iand(
+      b, nir_iand(b, nir_ult_imm(b, tmin_a, 0x7f800000),
+                  nir_uge(b, nir_imm_int(b, 0x7f800000), tmax_a)),
+      nir_iand(b, nir_fge(b, tmax, tmin), nir_fge_imm(b, tmax, 0.0f)));
+   nir_def *hw_ok = nir_iand(
+      b, nir_iand(b, nir_ine_imm(b, as_id, 0), t_ok),
+      nir_iand(b, dir_ok, org_ok));
+   if (vars->hw_owner) {
+      hw_ok = nir_iand(b, hw_ok,
+                       nir_ieq_imm(b, nir_load_var(b, vars->hw_owner), 0));
+   }
+
+   nir_push_if(b, hw_ok);
+   {
+      nir_def *b0 = m5_load(b, as, M5_AS_BOUNDS_B, 4, 16);
+      nir_def *b1 = m5_load(b, as, M5_AS_BOUNDS_B + 16, 2, 8);
+      struct hk_m5_rt_ray ray = {
+         .origin = origin,
+         .direction = dir,
+         .tmin = tmin,
+         .tmax = tmax,
+         .flags = flags,
+         .cull_mask = cull_mask,
+         .root_min = nir_vec3(b, nir_channel(b, b0, 0), nir_channel(b, b0, 1),
+                              nir_channel(b, b0, 2)),
+         .root_max = nir_vec3(b, nir_channel(b, b0, 3), nir_channel(b, b1, 0),
+                              nir_channel(b, b1, 1)),
+      };
+
+      nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+      nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
+      nir_def *s6_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 3), hw->driver_end);
+      nir_def *s10_base =
+         nir_iadd_imm(b, nir_imul_imm(b, lane, HK_M5_RT_S10_STRIDE_B),
+                      hw->stacks_end);
+
+      /* Clear s6 and initialize the per-ray s10 header (32 bytes). */
+      m5_scs_store(b, nir_imm_ivec2(b, 0, 0), s6_base);
+      m5_scs_store(b, nir_vec4(b, nir_imm_int(b, 0), nir_imm_int(b, 0), flags, tmin),
+                   s10_base);
+      m5_scs_store(b, nir_vec4(b, nir_imm_int(b, 0), tmax, nir_imm_int(b, 0),
+                               nir_imm_int(b, 0)),
+                   nir_iadd_imm(b, s10_base, 16));
+
+      /* Write the 64-byte s3 ray packet with Stage-B callback control. */
+      nir_def *w[HK_M5_RT_PACKET_WORDS];
+      w[0] = nir_channel(b, origin, 0);
+      w[1] = nir_channel(b, dir, 0);
+      w[2] = nir_channel(b, origin, 1);
+      w[3] = nir_channel(b, dir, 1);
+      w[4] = nir_channel(b, origin, 2);
+      w[5] = nir_channel(b, dir, 2);
+      w[6] = hk_m5_rt_admit_tmax(b, tmax);
+      w[7] = hk_m5_rt_callback_control(b, cull_mask, dir);
+      w[8] = hk_m5_rt_setup(b, &ray);
+      w[9] = nir_imm_int(b, 0);
+      w[10] = tmin;
+      for (unsigned i = 11; i < HK_M5_RT_PACKET_WORDS; ++i)
+         w[i] = nir_imm_int(b, 0);
+      for (unsigned q = 0; q < 4; ++q)
+         m5_scs_store(b, nir_vec(b, &w[4 * q], 4), nir_iadd_imm(b, s3_base, 16 * q));
+
+      /* Launch M5 hardware traversal and wait for completion/suspension. */
+      nir_intersect_ray_agx(b, nir_imm_int64(b, 0), nir_u2u64(b, as_id),
+                            nir_imm_int(b, HK_M5_RT_INTERSECT_CONFIG),
+                            nir_imm_int(b, 0), lane);
+      nir_def *wait_b = nir_load_scs_base_agx(b, 1, 16, nir_iadd_imm(b, s10_base, 7),
+                                              .base = 0,
+                                              .format = PIPE_FORMAT_R8_UINT,
+                                              .component = 4, .flags = 13);
+      nir_def *s10_done = nir_bcsel(b, nir_ieq_imm(b, nir_u2u32(b, wait_b), 0xdead),
+                                    nir_imm_int(b, 0), s10_base);
+
+      nir_def *status =
+         m5_scs_load(b, 1, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_STATUS_B));
+      nir_def *cand_cnt = nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
+      nir_def *overflow = nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
+      nir_def *suspended = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
+      nir_def *new_committed = nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
+      nir_def *term_first =
+         nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
+      nir_def *term_opaque = nir_iand(b, new_committed, term_first);
+      nir_def *need_sw = nir_iand(b, overflow, nir_inot(b, term_opaque));
+
+      nir_push_if(b, need_sw);
+      {
+         rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_push_if(b, new_committed);
+         {
+            nir_def *c0 = m5_scs_load(b, 4,
+                                      nir_iadd_imm(b, s10_done, HK_M5_RT_S10_COMMITTED_B));
+            nir_def *c1 = m5_scs_load(
+               b, 4, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_COMMITTED_B + 16));
+            struct m5_hit_vars *cl = &vars->closest;
+            rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+            rq_store(b, index, cl->t, nir_channel(b, c0, 0));
+            rq_store(b, index, cl->barycentrics,
+                     nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
+            rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
+            rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
+            rq_store(b, index, cl->frontface, nir_ine_imm(b, nir_channel(b, c1, 1), 0));
+            rq_store(b, index, cl->opaque, nir_imm_true(b));
+            rq_store(b, index, cl->instance,
+                     nir_pack_64_2x32_split(b, nir_channel(b, c1, 2),
+                                            nir_channel(b, c1, 3)));
+         }
+         nir_pop_if(b, NULL);
+
+         nir_def *done = nir_ior(
+            b, nir_iand(b, nir_ieq_imm(b, cand_cnt, 0), nir_inot(b, suspended)),
+            term_opaque);
+         nir_push_if(b, done);
+         {
+            rq_store(b, index, vars->active, nir_imm_false(b));
+         }
+         nir_push_else(b, NULL);
+         {
+            rq_store(b, index, vars->hw_cand_idx, nir_imm_int(b, 0));
+            rq_store(b, index, vars->hw_cand_count, cand_cnt);
+            rq_store(b, index, vars->hw_suspended, suspended);
+            rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_DRAIN));
+            if (vars->hw_owner)
+               nir_store_var(b, vars->hw_owner, m5_hw_qid(b, index, vars), 0x1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   {
+      rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+m5_hw_drain(nir_builder *b, struct m5_proceed *p,
+            const struct hk_m5_rt_hw_config *hw)
+{
+   struct m5_rq_vars *vars = p->vars;
+   nir_def *index = p->index;
+   nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+   nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
+   nir_def *s10_base =
+      nir_iadd_imm(b, nir_imul_imm(b, lane, HK_M5_RT_S10_STRIDE_B),
+                   hw->stacks_end);
+   nir_def *tmin = rq_load(b, index, vars->tmin);
+   nir_def *term_first =
+      nir_test_mask(b, rq_load(b, index, vars->flags),
+                    SpvRayFlagsTerminateOnFirstHitKHRMask);
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *idx = rq_load(b, index, vars->hw_cand_idx);
+      nir_def *cnt = rq_load(b, index, vars->hw_cand_count);
+      nir_push_if(b, nir_uge(b, idx, cnt));
+      {
+         nir_push_if(b, rq_load(b, index, vars->hw_suspended));
+         {
+            /* Resume suspended M5 hardware traversal: push updated tmax and
+             * reset per-batch candidate/status bits without touching s3[7],
+             * s5, or s6. */
+            nir_def *cur_t = rq_load(b, index, vars->closest.t);
+            nir_def *has_cl =
+               nir_ine_imm(b, rq_load(b, index, vars->closest.kind), M5_HIT_NONE);
+            nir_def *init_st =
+               nir_bcsel(b, has_cl, nir_imm_int(b, HK_M5_RT_S10_COMMITTED),
+                         nir_imm_int(b, 0));
+            m5_scs_store(b, hk_m5_rt_admit_tmax(b, cur_t),
+                         nir_iadd_imm(b, s3_base, 0x18));
+            m5_scs_store(b, nir_vec2(b, init_st, cur_t),
+                         nir_iadd_imm(b, s10_base, HK_M5_RT_S10_STATUS_B));
+            nir_continue_ray_agx(b, lane);
+            nir_def *wait_b =
+               nir_load_scs_base_agx(b, 1, 16, nir_iadd_imm(b, s10_base, 7),
+                                     .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                                     .component = 4, .flags = 13);
+            nir_def *s10_done =
+               nir_bcsel(b, nir_ieq_imm(b, nir_u2u32(b, wait_b), 0xdead),
+                         nir_imm_int(b, 0), s10_base);
+
+            nir_def *status =
+               m5_scs_load(b, 1, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_STATUS_B));
+            nir_def *new_cnt = nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
+            nir_def *new_ovf = nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
+            nir_def *new_susp = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
+            nir_def *new_committed =
+               nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
+
+            nir_push_if(b, new_committed);
+            {
+               nir_def *c0 = m5_scs_load(
+                  b, 4, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_COMMITTED_B));
+               nir_def *c1 = m5_scs_load(
+                  b, 4, nir_iadd_imm(b, s10_done, HK_M5_RT_S10_COMMITTED_B + 16));
+               struct m5_hit_vars *cl = &vars->closest;
+               rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+               rq_store(b, index, cl->t, nir_channel(b, c0, 0));
+               rq_store(b, index, cl->barycentrics,
+                        nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
+               rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
+               rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
+               rq_store(b, index, cl->frontface,
+                        nir_ine_imm(b, nir_channel(b, c1, 1), 0));
+               rq_store(b, index, cl->opaque, nir_imm_true(b));
+               rq_store(b, index, cl->instance,
+                        nir_pack_64_2x32_split(b, nir_channel(b, c1, 2),
+                                               nir_channel(b, c1, 3)));
+            }
+            nir_pop_if(b, NULL);
+
+            nir_push_if(b, nir_iand(b, new_committed, term_first));
+            {
+               rq_store(b, index, vars->active, nir_imm_false(b));
+               m5_hw_release_owner(b, index, vars);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            nir_push_if(b, new_ovf);
+            {
+               m5_hw_release_owner(b, index, vars);
+               rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
+               rq_store(b, index, vars->sp, nir_imm_int(b, 0));
+               rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
+               rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+               rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            rq_store(b, index, vars->hw_cand_idx, nir_imm_int(b, 0));
+            rq_store(b, index, vars->hw_cand_count, new_cnt);
+            rq_store(b, index, vars->hw_suspended, new_susp);
+         }
+         nir_push_else(b, NULL);
+         {
+            rq_store(b, index, vars->active, nir_imm_false(b));
+            m5_hw_release_owner(b, index, vars);
+            nir_jump(b, nir_jump_break);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_push_else(b, NULL);
+      {
+      rq_store(b, index, vars->hw_cand_idx, nir_iadd_imm(b, idx, 1));
+      nir_def *c_at = nir_iadd_imm(
+         b, nir_iadd(b, s10_base, nir_ishl_imm(b, idx, 5)),
+         HK_M5_RT_S10_CANDS_B);
+      nir_def *c0 = m5_scs_load(b, 4, c_at);
+      nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
+      nir_def *cflags = nir_channel(b, c1, 1);
+      nir_def *inst =
+         nir_pack_64_2x32_split(b, nir_channel(b, c1, 2), nir_channel(b, c1, 3));
+
+      nir_push_if(b, nir_test_mask(b, cflags, HK_M5_RT_CAND_IS_AABB));
+      {
+         nir_def *tn = nir_channel(b, c0, 0);
+         nir_push_if(b, nir_fge(b, rq_load(b, index, vars->closest.t), tn));
+         {
+            struct m5_hit_vars *c = &vars->candidate;
+            rq_store(b, index, c->kind, nir_imm_int(b, M5_HIT_AABB));
+            rq_store(b, index, c->primitive, nir_channel(b, c0, 3));
+            rq_store(b, index, c->geometry, nir_channel(b, c1, 0));
+            rq_store(b, index, c->opaque,
+                     nir_test_mask(b, cflags, HK_M5_RT_CAND_OPAQUE));
+            rq_store(b, index, c->frontface, nir_imm_false(b));
+            rq_store(b, index, c->instance, inst);
+            nir_store_var(b, p->result, nir_imm_true(b), 0x1);
+            nir_jump(b, nir_jump_break);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *t = nir_channel(b, c0, 0);
+         nir_def *in_iv =
+            nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
+         nir_push_if(b, in_iv);
+         {
+            struct m5_hit_vars *c = &vars->candidate;
+            rq_store(b, index, c->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+            rq_store(b, index, c->t, t);
+            rq_store(b, index, c->barycentrics,
+                     nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
+            rq_store(b, index, c->primitive, nir_channel(b, c0, 3));
+            rq_store(b, index, c->geometry, nir_channel(b, c1, 0));
+            rq_store(b, index, c->frontface,
+                     nir_test_mask(b, cflags, HK_M5_RT_CAND_FRONTFACE));
+            rq_store(b, index, c->opaque, nir_imm_false(b));
+            rq_store(b, index, c->instance, inst);
+            nir_store_var(b, p->result, nir_imm_true(b), 0x1);
+            nir_jump(b, nir_jump_break);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, loop);
+}
+
+static void
+m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
+{
+   nir_def *index = p->index;
+   struct m5_rq_vars *vars = p->vars;
+      p->rf = m5_ray_flags(b, rq_load(b, index, vars->flags));
+      nir_store_var(b, p->inv_dir, m5_inv_dir(b, rq_load(b, index, vars->trav_direction)), 0x7);
 
       nir_loop *loop = nir_push_loop(b);
       {
-         nir_break_if(b, nir_load_var(b, p.stop));
+         nir_break_if(b, nir_load_var(b, p->stop));
 
          /* One step per iteration, as an if/else chain: the records of the
           * current leaf, else a node to visit (a root), else the stack. */
@@ -907,11 +1369,11 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
                      nir_iand(b, leaf_mask, nir_iadd_imm(b, leaf_mask, -1)));
             nir_push_if(b, rq_load(b, index, vars->leaf_aabbs));
             {
-               m5_test_aabb(b, &p, bit);
+               m5_test_aabb(b, p, bit);
             }
             nir_push_else(b, NULL);
             {
-               m5_test_triangle(b, &p, bit);
+               m5_test_triangle(b, p, bit);
             }
             nir_pop_if(b, NULL);
          }
@@ -919,7 +1381,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
          nir_push_if(b, nir_ine_imm(b, pending, M5_NONE));
          {
             rq_store(b, index, vars->pending, nir_imm_int(b, M5_NONE));
-            m5_visit_node(b, &p, pending);
+            m5_visit_node(b, p, pending);
          }
          nir_push_else(b, NULL);
          {
@@ -931,7 +1393,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
                rq_store(b, index, vars->base, rq_load(b, index, vars->root));
                rq_store(b, index, vars->instance, nir_imm_int64(b, 0));
                rq_store(b, index, vars->instance_flags, nir_imm_int(b, 0));
-               m5_store_traversal_ray(b, &p, rq_load(b, index, vars->origin),
+               m5_store_traversal_ray(b, p, rq_load(b, index, vars->origin),
                                       rq_load(b, index, vars->direction));
             }
             nir_pop_if(b, NULL);
@@ -939,7 +1401,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
             nir_push_if(b, nir_ieq_imm(b, sp, 0));
             {
                rq_store(b, index, vars->active, nir_imm_false(b));
-               m5_leave(b, &p);
+               m5_leave(b, p);
             }
             nir_push_else(b, NULL);
             {
@@ -968,7 +1430,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
                nir_push_if(b, nir_test_mask(b, hi, M5_ENTRY_INSTANCES));
                {
                   m5_enter_instance(
-                     b, &p, nir_iadd(b, first, nir_imul_imm(b, bit, M5_INST_RECORD_SLOTS)));
+                     b, p, nir_iadd(b, first, nir_imul_imm(b, bit, M5_INST_RECORD_SLOTS)));
                }
                nir_push_else(b, NULL);
                {
@@ -982,6 +1444,51 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
          nir_pop_if(b, NULL);
       }
       nir_pop_loop(b, loop);
+}
+
+static nir_def *
+lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                 const struct hk_m5_rt_hw_config *hw)
+{
+   struct m5_proceed p = {
+      .index = index,
+      .vars = vars,
+      .result = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_proceed"),
+      .stop = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_stop"),
+      .inv_dir = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3),
+                                           "rq_inv_dir"),
+   };
+   nir_store_var(b, p.result, nir_imm_false(b), 0x1);
+   nir_store_var(b, p.stop, nir_imm_false(b), 0x1);
+
+   nir_push_if(b, rq_load(b, index, vars->active));
+   {
+      if (hw) {
+         nir_push_if(b, nir_ieq_imm(b, rq_load(b, index, vars->hw_state),
+                                    M5_HW_LAUNCH));
+         {
+            m5_hw_launch(b, &p, hw);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_push_if(b, nir_iand(b, rq_load(b, index, vars->active),
+                                 nir_ieq_imm(b, rq_load(b, index, vars->hw_state),
+                                             M5_HW_DRAIN)));
+         {
+            m5_hw_drain(b, &p, hw);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_push_if(b, nir_iand(b, rq_load(b, index, vars->active),
+                                 nir_ieq_imm(b, rq_load(b, index, vars->hw_state),
+                                             M5_HW_SW)));
+         {
+            m5_sw_proceed(b, &p);
+         }
+         nir_pop_if(b, NULL);
+      } else {
+         m5_sw_proceed(b, &p);
+      }
    }
    nir_pop_if(b, NULL);
 
@@ -990,7 +1497,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
 
 static void
 lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
-                    struct m5_rq_vars *vars)
+                    struct m5_rq_vars *vars, bool use_hw)
 {
    /* A descriptor holds the image address already; an address converted
     * from an integer is the structure's device address. */
@@ -1028,6 +1535,13 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    nir_pop_if(b, NULL);
    ready = nir_if_phi(b, ready, not_ready);
    rq_store(b, index, vars->active, nir_ine_imm(b, ready, 0));
+   if (use_hw) {
+      m5_hw_release_owner(b, index, vars);
+      rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_LAUNCH));
+      rq_store(b, index, vars->hw_cand_idx, nir_imm_int(b, 0));
+      rq_store(b, index, vars->hw_cand_count, nir_imm_int(b, 0));
+      rq_store(b, index, vars->hw_suspended, nir_imm_false(b));
+   }
 }
 
 static void
@@ -1129,33 +1643,77 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
 }
 
 static void
-add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht)
+add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
+          bool use_hw, unsigned *total_queries, unsigned *next_qid)
 {
-   _mesa_hash_table_insert(ht, var, create_rq_vars(ht, shader, var));
+   unsigned n = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
+   *total_queries += n;
+   struct m5_rq_vars *vars = create_rq_vars(ht, shader, var, use_hw);
+   vars->qid = ++(*next_qid);
+   _mesa_hash_table_insert(ht, var, vars);
 }
 
 bool
-hk_nir_lower_m5_ray_queries(nir_shader *shader)
+hk_nir_lower_m5_ray_queries(nir_shader *shader,
+                            const struct hk_m5_rt_hw_config *hw)
 {
    bool progress = false;
+   bool has_proceed = false;
+   if (hw) {
+      nir_foreach_function_impl(impl, shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_rq_proceed) {
+                  has_proceed = true;
+                  break;
+               }
+            }
+            if (has_proceed)
+               break;
+         }
+         if (has_proceed)
+            break;
+      }
+   }
+   const struct hk_m5_rt_hw_config *active_hw = has_proceed ? hw : NULL;
+   const bool use_hw = active_hw != NULL;
+   unsigned total_queries = 0;
+   unsigned next_qid = 0;
    struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
 
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query) {
-         add_query(shader, var, ht);
+         add_query(shader, var, ht, use_hw, &total_queries, &next_qid);
          progress = true;
       }
    }
 
    nir_foreach_function_impl(impl, shader) {
-      nir_builder b = nir_builder_create(impl);
-
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (var->data.ray_query) {
-            add_query(shader, var, ht);
+            add_query(shader, var, ht, use_hw, &total_queries, &next_qid);
             progress = true;
          }
       }
+   }
+
+   const bool single_query = total_queries == 1;
+   if (use_hw && !single_query) {
+      nir_variable *hw_owner = nir_variable_create(
+         shader, nir_var_shader_temp, glsl_uint_type(), "m5_hw_owner");
+      hash_table_foreach(ht, entry) {
+         struct m5_rq_vars *v = entry->data;
+         v->hw_owner = hw_owner;
+      }
+      nir_function_impl *entry_impl = nir_shader_get_entrypoint(shader);
+      nir_builder eb = nir_builder_at(nir_before_impl(entry_impl));
+      nir_store_var(&eb, hw_owner, nir_imm_int(&eb, 0), 0x1);
+   }
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
 
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
@@ -1180,13 +1738,14 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader)
             nir_def *def = NULL;
             switch (intr->intrinsic) {
             case nir_intrinsic_rq_initialize:
-               lower_rq_initialize(&b, index, intr, vars);
+               lower_rq_initialize(&b, index, intr, vars, use_hw);
                break;
             case nir_intrinsic_rq_proceed:
-               def = lower_rq_proceed(&b, index, vars);
+               def = lower_rq_proceed(&b, index, vars, active_hw);
                break;
             case nir_intrinsic_rq_terminate:
                rq_store(&b, index, vars->active, nir_imm_false(&b));
+               m5_hw_release_owner(&b, index, vars);
                break;
             case nir_intrinsic_rq_confirm_intersection:
                lower_rq_confirm_intersection(&b, index, vars);
@@ -1208,6 +1767,10 @@ hk_nir_lower_m5_ray_queries(nir_shader *shader)
          }
       }
 
+      if (use_hw && impl->function->is_entrypoint) {
+         b.cursor = nir_before_impl(impl);
+         m5_hw_emit_prologue(&b, active_hw);
+      }
       nir_progress(true, impl, nir_metadata_none);
    }
 
