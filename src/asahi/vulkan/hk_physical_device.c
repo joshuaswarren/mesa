@@ -29,6 +29,7 @@
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_m5_rt.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
 #include "hk_nir_lower_mesh.h"
@@ -1312,8 +1313,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-      .maxRayRecursionDepth = hk_gen1_rt_chip(dev) ?
-         HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
+      .maxRayRecursionDepth =
+         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+            HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
@@ -2402,14 +2404,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
-    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
-    * global loads in every stage, with no kernel feature. Ray pipelines stay
-    * off. */
+   /* M5 structures have a software query lowering in every shader stage.
+    * With the compute traversal resources, trace-rays kernels can also lower
+    * their scene traversal through the M5 query path. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
+      supported_extensions.KHR_ray_tracing_pipeline =
+         hk_m5_rt_supported(&pdev->dev);
+      supported_extensions.KHR_ray_tracing_maintenance1 =
+         supported_extensions.KHR_ray_tracing_pipeline;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */

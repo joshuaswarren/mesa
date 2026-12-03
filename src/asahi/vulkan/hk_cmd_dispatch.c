@@ -2420,6 +2420,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_m5_compute_resources(cs, desc.scratch_size, 0,
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
+      cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->stats.cmds++;
       return;
    }
