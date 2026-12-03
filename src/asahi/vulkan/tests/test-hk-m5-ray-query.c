@@ -196,6 +196,7 @@ check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
    struct agx_shader_key key = {
       .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
       .reserved_preamble = hw ? 40 : 0,
+      .agx3_native_cprog = true,
       .has_scratch = true,
       .max_scratch_B = 1u << 16,
    };
