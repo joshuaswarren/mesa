@@ -355,11 +355,18 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
             }
 
             if (same_idx < 0) {
+               /* A group always has an item, also when allocation fails. */
+               const unsigned cap = 4;
                struct licm_group g = {
-                  .first = order++,
+                  .first = order,
                   .count = 0,
                   .live_halves = agx_index_size_16(I->dest[0]),
+                  .items = malloc(cap * sizeof(*g.items)),
+                  .cap_items = cap,
                };
+               if (!g.items)
+                  continue;
+               order++;
                same_idx = (int)nr_groups;
                util_dynarray_append(&groups, g);
             }
@@ -367,7 +374,7 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
             struct licm_group *g =
                util_dynarray_element(&groups, struct licm_group, same_idx);
             if (g->nr_items == g->cap_items) {
-               unsigned next_cap = g->cap_items ? g->cap_items * 2 : 4;
+               unsigned next_cap = g->cap_items * 2;
                struct licm_cand *next =
                   realloc(g->items, next_cap * sizeof(*next));
                if (!next)
