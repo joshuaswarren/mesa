@@ -13051,6 +13051,84 @@ TEST_F(AGX3PackBinary, NativeBfeilExtractPreservesSourceLifetime)
    }
 }
 
+/* Apple's one-bit extract of a word by a half count, the witness of
+ * agx3_alu_bfeil_m5() in test-agx3-m5-instructions.c without its producer wait:
+ * f39 is the count's width and f57 the extract width. A plain right shift is
+ * the same instruction with f57 clear. */
+TEST_F(AGX3PackBinary, M5RightShiftReadsHalfCountLikeTheNativeExtract)
+{
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3C, &end));
+
+   for (bool extract : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index value = agx_register(0, AGX_SIZE_32);
+      agx_index count = agx_register(4, AGX_SIZE_16);
+      value.discard = count.discard = true;
+      agx_bfeil_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0), value,
+                   count, extract ? 1 : 0);
+      agx_stop(b);
+
+      const uint8_t native[] = {
+         0x27, 0x00, 0x00, 0x1a, 0x26, 0x00, 0xa1,
+         0x02, 0x08, 0x01, 0x20, 0x34, 0x00, (uint8_t)(extract ? 0x10 : 0x00),
+      };
+      std::vector<uint8_t> want(std::begin(native), std::end(native));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want) << (extract ? "extract" : "shift");
+   }
+}
+
+/* Every width of the value and the count is one f24/f39 choice of the same
+ * form, at any half register. G18G keeps the count's explicit widening
+ * (agx_optimizer_copyprop), so only its all-half shift reads a half count. */
+TEST_F(AGX3PackBinary, M5RightShiftTakesEitherCountWidth)
+{
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3C, &end));
+
+   for (bool g18g : {false, true}) {
+      key.dev.emit_agx3d = g18g;
+      for (unsigned widths = 0; widths < 8; ++widths) {
+         const bool half[] = {(widths & 1) != 0, (widths & 2) != 0};
+         const bool dest_half = (widths & 4) != 0;
+         /* A word value does not narrow into a half result. */
+         if (dest_half && !half[0])
+            continue;
+
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         const uint16_t src[] = {(uint16_t)(half[0] ? 3 : 2),
+                                 (uint16_t)(half[1] ? 7 : 6)};
+         agx_index value =
+            agx_register(src[0], half[0] ? AGX_SIZE_16 : AGX_SIZE_32);
+         agx_index count =
+            agx_register(src[1], half[1] ? AGX_SIZE_16 : AGX_SIZE_32);
+         count.discard = true;
+         agx_bfeil_to(b,
+                      agx_register(8, dest_half ? AGX_SIZE_16 : AGX_SIZE_32),
+                      agx_immediate(0), value, count, 0);
+         agx_stop(b);
+
+         const bool all_half = dest_half && half[0] && half[1];
+         if (g18g && half[1] && !all_half) {
+            EXPECT_TRUE(pack(b, false).empty()) << widths;
+            continue;
+         }
+
+         const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE,
+                                             AGX3_ALU_HINT_DISCARD};
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
+         ASSERT_TRUE(agx3_alu_srl_reg(AGX_ISA_ENCODING_AGX3C, 8, dest_half,
+                                      false, src, half, hints, 0, bytes,
+                                      &length));
+         std::vector<uint8_t> want;
+         append(want, bytes, length);
+         append(want, end.bytes, end.length);
+         EXPECT_EQ(pack(b), want) << widths << " g18g=" << g18g;
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, HalfBfeilRetainsCachedDynamicShift)
 {
    auto build = [this](bool cache_shift) {
