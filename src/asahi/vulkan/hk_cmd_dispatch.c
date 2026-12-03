@@ -714,18 +714,6 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
           (!memory_scope || cs->current == cs->memory_flush_end))
          return;
 
-      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
-       * (2 occurrences, both launch tails).  The flags=5 strong flush is
-       * grounded for G18G as a chained-launch tail (rel24b+), but a
-       * standalone barrier with no launch between them is not a shape
-       * Apple's CDM emitter produces. Every native launch already ends in
-       * that record, so there is nothing to strengthen and no grounded
-       * standalone strong record to append: leave the stream as is. This
-       * does not claim write visibility beyond what the weak tail gives;
-       * see the rel16 notes. */
-      if (dev->dev.chip == AGX_CHIP_G18G)
-         return;
-
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (!hk_cdm_pack_visibility_flush(dev, memory, packed)) {
          mesa_loge("no grounded AGX3 CDM cache flush for %s",
@@ -734,6 +722,19 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                                      VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
+
+      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
+       * (2 occurrences, both launch tails).  The flags=5 strong flush is
+       * grounded for G18G as a chained-launch tail (rel24b+), but a
+       * standalone barrier with no launch between them is not a shape
+       * Apple's CDM emitter produces. Every native launch already ends in
+       * that record, so there is nothing to strengthen and no grounded
+       * standalone strong record to append: leave the stream as is. This
+       * does not claim write visibility beyond what the weak tail gives;
+       * see the rel16 notes. hk_cdm_flush_orders_image_writes() tells the
+       * compiler so: shaders there end with their own texture fences. */
+      if (!hk_cdm_flush_recorded(dev))
+         return;
 
       /* Native AGX3 launches carry a weak ordering barrier in their tail.
        * When an API operation immediately needs a cache flush, strengthen

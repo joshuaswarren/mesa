@@ -1239,8 +1239,9 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
-/* Drop invocation-local mem/PBE-to-texture fences with no reachable consumer. */
-bool hk_nir_opt_dead_tex_fences(nir_shader *nir);
+/* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
+ * the command stream orders image writes between dispatches and passes. */
+bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);

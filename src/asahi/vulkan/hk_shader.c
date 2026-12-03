@@ -7675,10 +7675,17 @@ instr_tex_fence_consumers(const nir_instr *instr)
 }
 
 /* Drop invocation-local memory/PBE-to-texture fences that cannot reach any
- * subsequent texture-path read, conflicting image/global op, barrier, or call. */
+ * subsequent texture-path read, conflicting image/global op, barrier, or call.
+ *
+ * Those are the fences a shader ends with. Where the command stream is not
+ * known to make its image writes visible to the next dispatch or render pass,
+ * they are the only ordering those writes get, so every fence stays. */
 bool
-hk_nir_opt_dead_tex_fences(nir_shader *nir)
+hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
 {
+   if (!hk_cdm_flush_orders_image_writes(dev))
+      return false;
+
    const bool fs_interlock =
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       (nir->info.fs.pixel_interlock_ordered ||
@@ -7856,7 +7863,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
    NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
-   NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences);
+   NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences, dev);
 
    /* Mesh adds its native UVB shared arena after this frontend lowering.
     * Keep application shared accesses byte addressed until that arena exists;
