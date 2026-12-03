@@ -321,6 +321,488 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    return progress;
 }
 
+static bool
+is_dom_uniform_mov(const agx_instr *I, const BITSET_WORD *pinned)
+{
+   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_UNIFORM &&
+          !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+          !BITSET_TEST(pinned, I->dest[0].value);
+}
+
+static uint32_t
+dom_uniform_key(const agx_instr *I)
+{
+   return ((uint32_t)I->dest[0].size << 24) |
+          ((uint32_t)I->src[0].size << 16) |
+          (uint32_t)I->src[0].value;
+}
+
+static unsigned
+dom_intersect(const unsigned *idom, const unsigned *rpo_pos, unsigned a,
+              unsigned b)
+{
+   while (a != b) {
+      while (rpo_pos[a] > rpo_pos[b])
+         a = idom[a];
+      while (rpo_pos[b] > rpo_pos[a])
+         b = idom[b];
+   }
+   return a;
+}
+
+struct dom_cse_item {
+   agx_instr *I;
+   agx_block *block;
+};
+
+struct dom_cse_group {
+   agx_instr *dom;
+   unsigned live_halves;
+   unsigned order;
+   struct dom_cse_item *items;
+   unsigned nr_items;
+   unsigned cap_items;
+};
+
+static int
+cmp_dom_cse_group(const void *a, const void *b)
+{
+   const struct dom_cse_group *x = a, *y = b;
+   if (x->nr_items != y->nr_items)
+      return x->nr_items > y->nr_items ? -1 : 1;
+   if (x->live_halves != y->live_halves)
+      return x->live_halves < y->live_halves ? -1 : 1;
+   return x->order < y->order ? -1 : x->order > y->order ? 1 : 0;
+}
+
+struct dom_active_entry {
+   uint32_t key;
+   agx_instr *dom;
+   agx_block *block;
+   int group_idx;
+};
+
+struct dom_walk_frame {
+   unsigned bidx;
+   unsigned next_child;
+   unsigned saved_active;
+};
+
+static bool
+dom_crosses_loop(unsigned def_idx, unsigned use_idx,
+                 const struct licm_loop *loops, unsigned nr_loops)
+{
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      if (def_idx < loops[l].header && use_idx > loops[l].latch)
+         return true;
+   }
+   return false;
+}
+
+static void
+dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
+                agx_block *const *blocks, const unsigned *dom_first,
+                const unsigned *dom_next, const struct licm_loop *loops,
+                unsigned nr_loops, const BITSET_WORD *pinned,
+                struct util_dynarray *active, struct util_dynarray *groups)
+{
+   struct dom_walk_frame *stack = malloc(nr_blocks * sizeof(*stack));
+   if (!stack)
+      return;
+
+   unsigned sp = 0;
+   stack[sp++] = (struct dom_walk_frame){
+      .bidx = entry_idx,
+      .next_child = UINT32_MAX,
+      .saved_active = UINT32_MAX,
+   };
+
+   while (sp > 0) {
+      struct dom_walk_frame *f = &stack[sp - 1];
+      if (f->saved_active == UINT32_MAX) {
+         agx_block *B = blocks[f->bidx];
+         f->saved_active =
+            util_dynarray_num_elements(active, struct dom_active_entry);
+         f->next_child = dom_first[f->bidx];
+
+         agx_foreach_instr_in_block(B, I) {
+            if (!is_dom_uniform_mov(I, pinned))
+               continue;
+
+            const uint32_t key = dom_uniform_key(I);
+            int found = -1;
+            for (int idx = (int)util_dynarray_num_elements(
+                               active, struct dom_active_entry) -
+                           1;
+                 idx >= 0; --idx) {
+               struct dom_active_entry *e =
+                  util_dynarray_element(active, struct dom_active_entry, idx);
+               if (e->key == key) {
+                  found = idx;
+                  break;
+               }
+            }
+
+            if (found >= 0) {
+               struct dom_active_entry *e =
+                  util_dynarray_element(active, struct dom_active_entry, found);
+               if (e->block == B)
+                  continue;
+
+               /* Don't stretch a uniform copy across an intervening loop that
+                * does not contain B: it saves nothing inside the loop while
+                * keeping an extra register live across every iteration and
+                * potentially forcing extra register moves or control-flow
+                * drains. Let I start a fresh active entry for B's subtree. */
+               if (!dom_crosses_loop(e->block->index, B->index, loops,
+                                     nr_loops)) {
+                  if (e->group_idx < 0) {
+                     struct dom_cse_group g = {
+                        .dom = e->dom,
+                        .live_halves = agx_index_size_16(e->dom->dest[0]),
+                        .order = util_dynarray_num_elements(
+                           groups, struct dom_cse_group),
+                     };
+                     e->group_idx = (int)g.order;
+                     util_dynarray_append(groups, g);
+                  }
+                  struct dom_cse_group *g = util_dynarray_element(
+                     groups, struct dom_cse_group, e->group_idx);
+                  if (g->nr_items == g->cap_items) {
+                     unsigned next_cap = g->cap_items ? g->cap_items * 2 : 4;
+                     struct dom_cse_item *next =
+                        realloc(g->items, next_cap * sizeof(*next));
+                     if (next) {
+                        g->items = next;
+                        g->cap_items = next_cap;
+                     }
+                  }
+                  if (g->nr_items < g->cap_items) {
+                     g->items[g->nr_items++] = (struct dom_cse_item){
+                        .I = I,
+                        .block = B,
+                     };
+                  }
+                  continue;
+               }
+            }
+
+            struct dom_active_entry entry = {
+               .key = key,
+               .dom = I,
+               .block = B,
+               .group_idx = -1,
+            };
+            util_dynarray_append(active, entry);
+         }
+      }
+
+      if (f->next_child != UINT32_MAX) {
+         unsigned child = f->next_child;
+         f->next_child = dom_next[child];
+         stack[sp++] = (struct dom_walk_frame){
+            .bidx = child,
+            .next_child = UINT32_MAX,
+            .saved_active = UINT32_MAX,
+         };
+      } else {
+         active->size = f->saved_active * sizeof(struct dom_active_entry);
+         sp--;
+      }
+   }
+
+   free(stack);
+}
+
+static void
+apply_dom_cse_group(const struct dom_cse_group *g, agx_index *replace,
+                    struct util_dynarray *moves, struct util_dynarray *merged)
+{
+   for (unsigned i = 0; i < g->nr_items; ++i) {
+      agx_instr *I = g->items[i].I;
+      agx_block *blk = g->items[i].block;
+      struct licm_move m = {
+         .I = I,
+         .block = blk,
+         .prev = I->link.prev == &blk->instructions
+                    ? NULL
+                    : list_entry(I->link.prev, agx_instr, link),
+      };
+      util_dynarray_append(moves, m);
+      agx_remove_instruction(I);
+      replace[I->dest[0].value] = g->dom->dest[0];
+      util_dynarray_append(merged, I->dest[0].value);
+   }
+}
+
+static void
+apply_dom_rewrites(agx_context *ctx, const agx_index *replace,
+                   const struct util_dynarray *merged,
+                   struct util_dynarray *rewrites)
+{
+   if (!util_dynarray_num_elements(merged, unsigned))
+      return;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s) {
+         agx_index r = replace[I->src[s].value];
+         if (r.type != AGX_INDEX_NORMAL)
+            continue;
+
+         struct licm_rewrite rw = {I, s, I->src[s]};
+         util_dynarray_append(rewrites, rw);
+         agx_replace_src(I, s, r);
+      }
+   }
+}
+
+/*
+ * Post-scheduling, RA-budgeted cross-block CSE for read-only uniform copies
+ * (mov u*). Runs in agx_ra() right after agx_opt_licm() when the program fits
+ * without spilling, using the exact same plain_use() pinning and
+ * agx_calc_register_demand() cap so register demand stays within
+ * effective_demand and leaves register-file room for the widest value.
+ */
+bool
+agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
+                        unsigned file_regs)
+{
+   if (ctx->uniforms_written || !ctx->alloc)
+      return false;
+
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+   if (nr_blocks <= 1)
+      return false;
+
+   /* Bail if any instruction writes a uniform destination, and skip quickly if
+    * there are no uniform copies at all. */
+   bool has_uniform_mov = false;
+   unsigned max_width = 0;
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_dest(I, d) {
+         if (I->dest[d].type == AGX_INDEX_UNIFORM)
+            return false;
+         if (I->dest[d].type == AGX_INDEX_NORMAL) {
+            max_width = MAX2(max_width, util_next_power_of_two(
+                                           agx_index_size_16(I->dest[d])));
+         }
+      }
+      if (I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_UNIFORM &&
+          !I->src[0].memory && !I->src[0].abs && !I->src[0].neg)
+         has_uniform_mov = true;
+   }
+   if (!has_uniform_mov)
+      return false;
+
+   agx_block **blocks = calloc(nr_blocks, sizeof(*blocks));
+   struct licm_loop *loops = calloc(nr_blocks, sizeof(*loops));
+   BITSET_WORD *pinned = BITSET_CALLOC(MAX2(ctx->alloc, 1));
+   unsigned *rpo_order = malloc(nr_blocks * sizeof(*rpo_order));
+   unsigned *rpo_pos = malloc(nr_blocks * sizeof(*rpo_pos));
+   unsigned *idom = malloc(nr_blocks * sizeof(*idom));
+   unsigned *dom_first = malloc(nr_blocks * sizeof(*dom_first));
+   unsigned *dom_next = malloc(nr_blocks * sizeof(*dom_next));
+   unsigned *dfs_stack = malloc(nr_blocks * sizeof(*dfs_stack));
+   uint8_t *dfs_state = calloc(nr_blocks, sizeof(*dfs_state));
+   agx_index *replace = calloc(MAX2(ctx->alloc, 1), sizeof(*replace));
+
+   bool progress = false;
+   if (!blocks || !loops || !pinned || !rpo_order || !rpo_pos || !idom ||
+       !dom_first || !dom_next || !dfs_stack || !dfs_state || !replace)
+      goto out_alloc;
+
+   unsigned nr_loops = 0;
+   agx_foreach_block(ctx, block) {
+      blocks[block->index] = block;
+      agx_foreach_successor(block, succ) {
+         if (!succ->loop_header || succ->index > block->index)
+            continue;
+
+         unsigned i;
+         for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
+            ;
+         if (i == nr_loops)
+            loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
+         loops[i].latch = MAX2(loops[i].latch, block->index);
+      }
+   }
+
+   agx_foreach_instr_global(ctx, I) {
+      if (!plain_use(I)) {
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(pinned, I->src[s].value);
+      } else if (m5_unpacked_scalar_lod(ctx, I)) {
+         BITSET_SET(pinned, I->src[1].value);
+      }
+   }
+
+   for (unsigned i = 0; i < nr_blocks; ++i) {
+      rpo_pos[i] = UINT32_MAX;
+      idom[i] = UINT32_MAX;
+      dom_first[i] = UINT32_MAX;
+      dom_next[i] = UINT32_MAX;
+   }
+
+   /* Iterative DFS for reverse postorder from entry block. */
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   unsigned entry_idx = entry->index;
+   unsigned sp = 0, post_nr = 0;
+   dfs_stack[sp++] = entry_idx;
+   dfs_state[entry_idx] = 1;
+   while (sp > 0) {
+      unsigned u = dfs_stack[sp - 1];
+      if (dfs_state[u] == 1) {
+         dfs_state[u] = 2;
+         agx_block *B = blocks[u];
+         for (int si = 1; si >= 0; --si) {
+            if (B->successors[si]) {
+               unsigned v = B->successors[si]->index;
+               if (!dfs_state[v]) {
+                  dfs_state[v] = 1;
+                  dfs_stack[sp++] = v;
+               }
+            }
+         }
+      } else {
+         sp--;
+         rpo_order[post_nr++] = u;
+      }
+   }
+   for (unsigned i = 0; i < post_nr / 2; ++i) {
+      unsigned tmp = rpo_order[i];
+      rpo_order[i] = rpo_order[post_nr - 1 - i];
+      rpo_order[post_nr - 1 - i] = tmp;
+   }
+   for (unsigned i = 0; i < post_nr; ++i)
+      rpo_pos[rpo_order[i]] = i;
+
+   if (post_nr <= 1)
+      goto out_alloc;
+
+   /* Cooper-Harvey-Kennedy immediate dominators. */
+   idom[entry_idx] = entry_idx;
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (unsigned i = 1; i < post_nr; ++i) {
+         unsigned b = rpo_order[i];
+         unsigned new_idom = UINT32_MAX;
+         agx_foreach_predecessor(blocks[b], p) {
+            unsigned pidx = (*p)->index;
+            if (idom[pidx] == UINT32_MAX)
+               continue;
+            if (new_idom == UINT32_MAX)
+               new_idom = pidx;
+            else
+               new_idom = dom_intersect(idom, rpo_pos, pidx, new_idom);
+         }
+         if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+            idom[b] = new_idom;
+            changed = true;
+         }
+      }
+   }
+
+   /* Build dominator tree child lists (reverse RPO order preserves RPO order). */
+   for (int i = (int)post_nr - 1; i >= 1; --i) {
+      unsigned b = rpo_order[i];
+      unsigned parent = idom[b];
+      if (parent != UINT32_MAX && parent != b) {
+         dom_next[b] = dom_first[parent];
+         dom_first[parent] = b;
+      }
+   }
+
+   struct util_dynarray active, groups, moves, rewrites, merged;
+   util_dynarray_init(&active, NULL);
+   util_dynarray_init(&groups, NULL);
+   util_dynarray_init(&moves, NULL);
+   util_dynarray_init(&rewrites, NULL);
+   util_dynarray_init(&merged, NULL);
+
+   dom_cse_collect(entry_idx, nr_blocks, blocks, dom_first, dom_next, loops,
+                   nr_loops, pinned, &active, &groups);
+
+   unsigned nr_groups =
+      util_dynarray_num_elements(&groups, struct dom_cse_group);
+   if (nr_groups > 0 && file_regs >= max_width) {
+      const unsigned demand_cap = MIN2(max_demand, file_regs - max_width);
+
+      /* Fast path: try merging all dominator groups together. */
+      for (unsigned gi = 0; gi < nr_groups; ++gi) {
+         struct dom_cse_group *g =
+            util_dynarray_element(&groups, struct dom_cse_group, gi);
+         apply_dom_cse_group(g, replace, &moves, &merged);
+      }
+      apply_dom_rewrites(ctx, replace, &merged, &rewrites);
+
+      if (current_demand(ctx) <= demand_cap) {
+         progress = true;
+         util_dynarray_foreach(&merged, unsigned, v)
+            replace[*v] = agx_null();
+      } else {
+         revert(&moves, &rewrites);
+         util_dynarray_foreach(&merged, unsigned, v)
+            replace[*v] = agx_null();
+
+         /* Bounded greedy fallback by descending saved copies, ascending width. */
+         qsort(groups.data, nr_groups, sizeof(struct dom_cse_group),
+               cmp_dom_cse_group);
+
+         const unsigned max_trials = MIN2(nr_groups, 16u);
+         for (unsigned gi = 0; gi < max_trials; ++gi) {
+            struct dom_cse_group *g =
+               util_dynarray_element(&groups, struct dom_cse_group, gi);
+            util_dynarray_clear(&moves);
+            util_dynarray_clear(&rewrites);
+            util_dynarray_clear(&merged);
+
+            apply_dom_cse_group(g, replace, &moves, &merged);
+            apply_dom_rewrites(ctx, replace, &merged, &rewrites);
+
+            if (current_demand(ctx) <= demand_cap) {
+               progress = true;
+            } else {
+               revert(&moves, &rewrites);
+            }
+            util_dynarray_foreach(&merged, unsigned, v)
+               replace[*v] = agx_null();
+         }
+      }
+
+      /* Leave liveness describing the final program. */
+      agx_compute_liveness(ctx);
+   }
+
+   util_dynarray_foreach(&groups, struct dom_cse_group, g)
+      free(g->items);
+   util_dynarray_fini(&merged);
+   util_dynarray_fini(&rewrites);
+   util_dynarray_fini(&moves);
+   util_dynarray_fini(&groups);
+   util_dynarray_fini(&active);
+
+out_alloc:
+   free(replace);
+   free(dfs_state);
+   free(dfs_stack);
+   free(dom_next);
+   free(dom_first);
+   free(idom);
+   free(rpo_pos);
+   free(rpo_order);
+   free(pinned);
+   free(loops);
+   free(blocks);
+   return progress;
+}
+
 /*
  * Sink single-block-used MOV_IMM instructions closer to their sole consumer
  * block whenever doing so reduces cross-block live range without increasing

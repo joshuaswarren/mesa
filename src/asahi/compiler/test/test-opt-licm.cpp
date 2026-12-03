@@ -371,3 +371,176 @@ TEST(OptLicm, HoistsUniformUsedByBranchCompare)
       }
    }
 }
+
+TEST(OptCseUniformDom, MergesAcrossDiamondJoinWithinBudget)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_block *b0 = list_first_entry(&b->shader->blocks, agx_block, link);
+   agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index p0 = agx_mov_imm(b, 32, 1);
+   agx_index p1 = agx_mov_imm(b, 32, 2);
+   agx_index s0 = agx_iadd(b, u0, agx_iadd(b, p0, p1, 0), 0);
+
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block *b3 = agx_test_block(b->shader);
+   b0->successors[0] = b1;
+   b0->successors[1] = b2;
+   util_dynarray_append(&b1->predecessors, b0);
+   util_dynarray_append(&b2->predecessors, b0);
+   b1->successors[0] = b3;
+   b2->successors[0] = b3;
+   util_dynarray_append(&b3->predecessors, b1);
+   util_dynarray_append(&b3->predecessors, b2);
+
+   b->cursor = agx_after_block(b1);
+   agx_unit_test(b, agx_iadd(b, s0, agx_mov(b, agx_uniform(8, AGX_SIZE_32)), 0));
+   b->cursor = agx_after_block(b2);
+   agx_unit_test(b, agx_iadd(b, s0, agx_mov(b, agx_uniform(12, AGX_SIZE_32)), 0));
+   b->cursor = agx_after_block(b3);
+   agx_unit_test(b, agx_iadd(b, s0, agx_mov(b, agx_uniform(8, AGX_SIZE_32)), 0));
+
+   EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+   EXPECT_EQ(count(b0, AGX_OPCODE_MOV), 1u);
+   EXPECT_EQ(count(b1, AGX_OPCODE_MOV), 0u);
+   EXPECT_EQ(count(b3, AGX_OPCODE_MOV), 0u);
+   ralloc_free(mem);
+}
+
+TEST(OptCseUniformDom, RevertsWhenBudgetExceededAndSkipsPinnedAndWritten)
+{
+   /* 1. Uniforms written -> bail out. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->uniforms_written = true;
+      agx_block *b0 = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+      agx_block *b1 = agx_test_block(b->shader);
+      b0->successors[0] = b1;
+      util_dynarray_append(&b1->predecessors, b0);
+      b->cursor = agx_after_block(b1);
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(b1, AGX_OPCODE_MOV), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Pinned use (COLLECT) and distinct source size must stay unmerged. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_block *b0 = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_index u8 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+      agx_index ext = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, ext, agx_uniform(10, AGX_SIZE_16));
+      agx_unit_test(b, u8);
+      agx_unit_test(b, ext);
+
+      agx_block *b1 = agx_test_block(b->shader);
+      b0->successors[0] = b1;
+      util_dynarray_append(&b1->predecessors, b0);
+      b->cursor = agx_after_block(b1);
+      agx_index u8_pin = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, vec, 2);
+      col->src[0] = u8_pin;
+      col->src[1] = agx_mov_imm(b, 32, 0);
+      agx_unit_test(b, vec);
+      agx_unit_test(b, agx_mov(b, agx_uniform(10, AGX_SIZE_32)));
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(b1, AGX_OPCODE_MOV), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 3. Tight max_demand prevents raising demand past the cap. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_block *b0 = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      b0->successors[0] = b1;
+      util_dynarray_append(&b1->predecessors, b0);
+      b1->successors[0] = b2;
+      util_dynarray_append(&b2->predecessors, b1);
+
+      b->cursor = agx_after_block(b1);
+      agx_index q0 = agx_mov_imm(b, 32, 1);
+      agx_index q1 = agx_mov_imm(b, 32, 2);
+      agx_index q2 = agx_mov_imm(b, 32, 3);
+      agx_unit_test(b, agx_iadd(b, q0, agx_iadd(b, q1, q2, 0), 0));
+
+      b->cursor = agx_after_block(b2);
+      agx_unit_test(b, agx_mov(b, agx_uniform(8, AGX_SIZE_32)));
+
+      agx_compute_liveness(b->shader);
+      unsigned base = agx_calc_register_demand(b->shader, false);
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, base, 64));
+      EXPECT_EQ(count(b2, AGX_OPCODE_MOV), 1u);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), base);
+      ralloc_free(mem);
+   }
+}
+
+/* Don't merge a uniform copy across an intervening loop that does not contain
+ * the dominated copy: keeping the dominating copy live through the whole loop
+ * saves nothing inside it, while the post-loop copy can still dominate uses
+ * in the following loop. */
+TEST(OptCseUniformDom, SkipsMergeAcrossInterveningLoop)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_block *pre1 = list_first_entry(&b->shader->blocks, agx_block, link);
+   agx_block *loop1 = agx_test_block(b->shader);
+   agx_block *pre2 = agx_test_block(b->shader);
+   agx_block *loop2 = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+
+   loop1->loop_header = true;
+   loop2->loop_header = true;
+
+   pre1->successors[0] = loop1;
+   util_dynarray_append(&loop1->predecessors, pre1);
+   loop1->successors[0] = loop1;
+   loop1->successors[1] = pre2;
+   util_dynarray_append(&loop1->predecessors, loop1);
+   util_dynarray_append(&pre2->predecessors, loop1);
+   pre2->successors[0] = loop2;
+   util_dynarray_append(&loop2->predecessors, pre2);
+   loop2->successors[0] = loop2;
+   loop2->successors[1] = exit;
+   util_dynarray_append(&loop2->predecessors, loop2);
+   util_dynarray_append(&exit->predecessors, loop2);
+
+   b->cursor = agx_after_block(pre1);
+   agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_unit_test(b, u1);
+
+   b->cursor = agx_after_block(loop1);
+   agx_unit_test(b, agx_iadd(b, u1, agx_mov_imm(b, 32, 1), 0));
+
+   b->cursor = agx_after_block(pre2);
+   agx_index u2 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_unit_test(b, u2);
+
+   b->cursor = agx_after_block(loop2);
+   agx_index u3 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_unit_test(b, agx_iadd(b, u2, u3, 0));
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, agx_mov_imm(b, 32, 0));
+
+   EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+   /* pre2 must NOT merge into pre1 across loop1. */
+   EXPECT_EQ(count(pre1, AGX_OPCODE_MOV), 1u);
+   EXPECT_EQ(count(pre2, AGX_OPCODE_MOV), 1u);
+   /* loop2's copy DOES merge into pre2 (no intervening loop). */
+   EXPECT_EQ(count(loop2, AGX_OPCODE_MOV), 0u);
+   ralloc_free(mem);
+}
