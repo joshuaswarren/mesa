@@ -1644,6 +1644,15 @@ hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, src_kinds | HK_SYNC_XFER, cs, dep);
    hk_sync_stream_wait(cs, dep);
+   /* The marker is transfer work. A post-graphics stream opened for query
+    * availability did not take the recorded transfer requirements
+    * (oq_single_render_post_gfx), so the stream takes them now. */
+   req_for_kinds(cmd, HK_SYNC_XFER, dep);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (dep[sq].cut && dep[sq].cut->sync.seq >= cs->sync.seq)
+         dep[sq].cut = latest_before(cmd, sq, cs);
+   }
+   hk_sync_stream_wait(cs, dep);
    cs->sync.kind |= HK_SYNC_XFER | HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
 }

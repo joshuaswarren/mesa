@@ -1675,6 +1675,25 @@ test_oq_narrow_sync_and_compute_fold(void)
            post->sync.dep[HK_SYNC_CDM].cut == NULL && c0 != NULL);
    }
 
+   /* 1b. A buffer marker recorded into that stream is transfer work: the
+    *     stream then takes the recorded compute->transfer requirement too. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *c0 = add(cmd, true);
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_XFER);
+      struct hk_cs *r1 = add_inline_render(cmd, 1);
+      hk_flush_oq_pending(cmd);
+      struct hk_cs *post = last_cs(cmd);
+      T("marker setup: narrow post_gfx skips the transfer requirement",
+        post != r1 && post->sync.dep[HK_SYNC_CDM].cut == NULL);
+      hk_sync_note_marker_stream(cmd, post, 0);
+      T("marker in the post_gfx stream waits on the compute->transfer barrier",
+        post->sync.dep[HK_SYNC_CDM].cut == c0 &&
+           post->sync.dep[HK_SYNC_VDM].cut == r1 &&
+           (post->sync.kind & HK_SYNC_XFER));
+   }
+
    /* 2. Non-stampable (>3 OQs) post_gfx folds into a following non-query
     *    compute stream that already waits on the render (eliminating a
     *    standalone write_u32s CDM stream). */
