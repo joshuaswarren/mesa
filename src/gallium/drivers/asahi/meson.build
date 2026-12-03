@@ -613,6 +613,15 @@ if with_tests and with_tools.contains('drm-shim')
     endforeach
   endforeach
 
+  test(
+    'asahi-g18g-single-compute-acquire',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim,
+            asahi_submit_test, 'single-compute-acquire'],
+    env : ['ASAHI_SHIM_CHIP=g18g'],
+    suite : ['asahi'],
+  )
+
   asahi_threaded_context_test = executable(
     'asahi-threaded-context',
     files('tests/test-agx-threaded-context.c'),
