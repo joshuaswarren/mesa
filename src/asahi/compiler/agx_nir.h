@@ -23,8 +23,8 @@ struct nir_def;
 /* BASE bit7 marks a late AGX3B W8 load whose unsigned lanes are unpacked to
  * words. It does not change the memory transaction or address. */
 #define AGX_NIR_MEMORY_UNPACK_W8_WORD (1u << 7)
-/* BASE bits16..31 carry a signed byte offset that AGX3C adds to the address
- * after scaling the index (the lddev/stdev immediate offset). */
+/* BASE bits16..31 carry a signed byte offset that AGX3 (AGX3B and AGX3C) adds
+ * to the address after scaling the index (the lddev/stdev immediate offset). */
 #define AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT 16u
 #define AGX_NIR_MEMORY_BYTE_OFFSET_MASK (0xffffu << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)
 /* FLAGS bits of load_scs_indexed_agx and load_scs_base_agx (G17P). TOUCH makes
@@ -463,6 +463,8 @@ bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
 bool agx_nir_narrow_subgroup0_barriers(struct nir_shader *shader);
 bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
+bool agx_nir_fold_m5_offsets_ex(struct nir_shader *shader, bool soft_fault,
+                                bool full_u32_range);
 bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
                                   unsigned max_instrs, unsigned *widest);
 bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,

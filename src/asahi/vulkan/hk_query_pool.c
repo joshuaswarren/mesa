@@ -566,7 +566,10 @@ hk_cmd_end_query_stamped(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    hk_flush_oq_pending(cmd);
 
    const uint32_t render_seq = render->sync.seq;
+   const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
+   cmd->sync.oq_single_render_post_gfx = true;
    hk_queue_query_available_write(cmd, pool, query, 1, true);
+   cmd->sync.oq_single_render_post_gfx = saved_oq_single;
 
    struct hk_cs *cs = cmd->current_cs.post_gfx;
    if (!cs || vk_command_buffer_has_error(&cmd->vk))

@@ -2705,6 +2705,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.intersection_default_program=UINT64_C(0x10010020000);
                cmd.intersection_default_control=UINT64_C(0x16000000000);
             }
+            assert(!cs->m5_native_rq || dev->m5_rt.enabled);
+            if (cs->m5_native_rq && dev->m5_rt.enabled) {
+               header.size = sizeof(cmd);
+               hk_m5_rt_fill_compute(dev, &cmd);
+            }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];

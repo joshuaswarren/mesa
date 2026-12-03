@@ -181,6 +181,9 @@ enum agx_chip_record {
     * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
     * device. Hardware results on G17D. */
    AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
+   /* The strong CDM flush (flags 5) as a record of its own, not only as the
+    * tail of a launch (hk_cdm_flush_recorded()). */
+   AGX_RECORD_CDM_STANDALONE_FLUSH = 1 << 25,
 };
 
 /* AGX2 chips that use the genxml 8-byte non-returning VDM_STREAM_LINK. */
@@ -195,7 +198,8 @@ enum agx_chip_record {
     AGX_RECORD_CDM_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH |                   \
     AGX_RECORD_CDM_INDIRECT_LAUNCH_36 | AGX_RECORD_CDM_STREAM_LINK |           \
     AGX_RECORD_CDM_LINK_PADDING | AGX_RECORD_CDM_BARRIER |                     \
-    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_IOTO_PROFILE_CONTROL)
+    AGX_RECORD_CDM_SUBSTREAM_BARRIER | AGX_RECORD_CDM_STANDALONE_FLUSH |       \
+    AGX_RECORD_IOTO_PROFILE_CONTROL)
 
 /* What the M5 parts add to them. */
 #define AGX_RECORDS_M5                                                         \

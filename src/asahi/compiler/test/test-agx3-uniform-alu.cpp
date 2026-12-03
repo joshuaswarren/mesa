@@ -2594,7 +2594,7 @@ TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
    }
 
    /* 2. FCMPSEL general uniform, tied fmin/fmax in both orders, non-swap
-    *    guard for ±0.0f / subnormal / NaN, and retry-path preservation. */
+    *    guard for ±0.0f / subnormal / NaN, and first-pass legalization. */
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
@@ -2644,31 +2644,12 @@ TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
       EXPECT_TRUE(agx_is_equiv(max_sub->src[1], x));
       EXPECT_TRUE(agx_is_equiv(max_nan->src[0], cnan));
       EXPECT_TRUE(agx_is_equiv(max_nan->src[1], x));
-      ralloc_free(mem);
-
-      /* On the M5 retry path (agx3_reg_float_consts), do not swap tied
-       * GTN(C, x, C, x) so retry's LE rewrite still returns C for x = NaN. */
-      mem = ralloc_context(NULL);
-      b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->out = rzalloc(mem, struct agx_shader_info);
-      b->shader->out->push_count = 16;
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->agx3_reg_float_consts = true;
-
-      x = agx_temp(b->shader, AGX_SIZE_32);
-      c04 = agx_mov_imm(b, 32, fui(0.04f));
-      agx_instr *retry_max = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
-                                            c04, x, c04, x, AGX_FCOND_GTN);
-      agx_opt_promote_constants(b->shader);
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[0], c04));
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[1], x));
-      agx_lower_g17g_retry_float_operands(b->shader);
-      EXPECT_EQ(retry_max->fcond, AGX_FCOND_LE);
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[0], c04));
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[1], x));
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[2], x));
-      EXPECT_TRUE(agx_is_equiv(retry_max->src[3], c04));
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      EXPECT_EQ(max_l->fcond, AGX_FCOND_GTN);
+      EXPECT_TRUE(agx_is_equiv(max_l->src[0], x));
+      EXPECT_EQ(max_l->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_TRUE(agx_is_equiv(max_l->src[0], max_l->src[2]));
+      EXPECT_TRUE(agx_is_equiv(max_l->src[1], max_l->src[3]));
       ralloc_free(mem);
    }
 

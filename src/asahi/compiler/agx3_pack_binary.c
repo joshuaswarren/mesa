@@ -1131,6 +1131,8 @@ agx3_map_sr(enum agx_isa_encoding enc, enum agx_sr sr, uint8_t *apple,
       SR(AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z, 11, AGX3_SR_W16);
       SR(AGX_SR_THREAD_INDEX_IN_THREADGROUP, 13, AGX3_SR_W16);
       SR(AGX_SR_SCS_THREAD_INDEX, 59, AGX3_SR_W16);
+      SR(AGX_SR_SCS_BATCH_INDEX, 57, AGX3_SR_W16);
+      SR(AGX_SR_SCS_RAY_INDEX, 58, AGX3_SR_W16);
       SR(AGX_SR_THREAD_INDEX_IN_SUBGROUP, 7, AGX3_SR_W16);
       SR(AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP, 6, AGX3_SR_W16);
       SR(AGX_SR_THREAD_POSITION_IN_GRID_X, 23, AGX3_SR_W32);
@@ -7944,7 +7946,7 @@ agx3_emit_scoped_barrier(struct util_dynarray *emission,
 {
    if (I->op != AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
        I->nr_dests != 0 || I->nr_srcs != 0 ||
-       I->imm > AGX3_BARRIER_SCOPE_IMAGEBLOCK)
+       I->imm > AGX3_BARRIER_SCOPE_SCS_PUBLISH)
       return false;
 
    struct agx3_encoded_scoped_barrier encoded;
@@ -14219,6 +14221,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      (I->imm == AGX3_BARRIER_SCOPE_DEVICE ||
                       I->imm == AGX3_BARRIER_SCOPE_DEVICE_FENCE ||
                       I->imm == AGX3_BARRIER_SCOPE_THREADGROUP_FENCE ||
+                      I->imm == AGX3_BARRIER_SCOPE_SCS_PUBLISH ||
                       agx3_m5_rendezvous_barrier(ctx, enc, I->imm))) ||
                     I->op == AGX_OPCODE_RT_BARRIER_GEN1 ||
                     I->op == AGX_OPCODE_FENCE_UVB_GEN1;
@@ -18497,7 +18500,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                 I->imm == AGX3_BARRIER_SCOPE_DEVICE_FENCE;
             /* A memory-only fence also orders the invocation's reads still
              * in flight, as the device fence does. */
-            const bool fence = I->imm == AGX3_BARRIER_SCOPE_THREADGROUP_FENCE;
+            const bool fence = I->imm == AGX3_BARRIER_SCOPE_THREADGROUP_FENCE ||
+                               I->imm == AGX3_BARRIER_SCOPE_SCS_PUBLISH;
             /* An M5 workgroup barrier retires everything in flight, as the
              * planner's drain does for the operations it tracks. */
             const bool rendezvous =

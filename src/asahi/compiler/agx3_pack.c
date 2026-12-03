@@ -1436,6 +1436,15 @@ agx3_pack_scoped_barrier(enum agx_isa_encoding encoding,
       memset(out, 0, sizeof(*out));
       return true;
    }
+   if (scope == AGX3_BARRIER_SCOPE_SCS_PUBLISH) {
+      if (encoding != AGX_ISA_ENCODING_AGX3C || out == NULL)
+         return false;
+      static const uint8_t scs_pub[6] = {0x17, 0x09, 0x00, 0x06, 0x00, 0x00};
+      memset(out, 0, sizeof(*out));
+      memcpy(out->bytes, scs_pub, sizeof(scs_pub));
+      out->length = sizeof(scs_pub);
+      return true;
+   }
    /*
     * The barrier's fields mean the same on both encodings: the memory class
     * (f24 device, f26 threadgroup, f28 texture), f29 the threadgroup

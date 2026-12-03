@@ -846,6 +846,19 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       }
    }
 
+   agx_blit_render(pipe, info);
+}
+
+/* The GPU half of agx_blit(). A transfer map of a compressed level copies
+ * through a staging image with this, because the CPU copy above maps the
+ * level again and would never return. SNORM levels reach that copy: their
+ * staging view is SINT.
+ */
+void
+agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
+{
+   struct agx_context *ctx = agx_context(pipe);
+
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
