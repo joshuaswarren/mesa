@@ -333,6 +333,15 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
       }
 
+      /* Replacing an earlier access of the block also replaced its result,
+       * which may be what indexes this group: idx = a[i + 1]; b[idx] + b[idx + 3].
+       * The address still names the current value; read it again. */
+      ASSERTED bool still_matches =
+         split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
+                       &acc[i].offset) &&
+         (!acc[i].array || match_array(&acc[i]));
+      assert(still_matches);
+
       if (acc[i].array) {
          /* Array elements X + c of one array, as unrolled iterations read
           * them: one index X + cmin, sign-extended, and non-negative byte

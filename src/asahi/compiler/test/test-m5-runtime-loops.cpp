@@ -1024,6 +1024,8 @@ TEST(M5FoldOffsets, FullU32RangeBounds)
       nir_def *v1 = nir_load_global(&b, 1, 8, buffer_address(&b, off1), .align_mul = 1);
       nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
                        buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      /* One descriptor load, so that the two accesses share a base and group. */
+      NIR_PASS(_, b.shader, nir_opt_cse);
       EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
       EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
       EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
@@ -1042,6 +1044,49 @@ TEST(M5FoldOffsets, FullU32RangeBounds)
       NIR_PASS(_, b.shader, nir_opt_cse);
       EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
       EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      ralloc_free(b.shader);
+   }
+}
+
+/* idx = a[i + 1]; b[idx] + b[idx + 3]: folding a[i + 1] replaces the load that
+ * indexes the b group, which must take its index from the new load. */
+TEST(M5FoldOffsets, GroupIndexedByFoldedLoad)
+{
+   for (unsigned config = 0; config < 3; ++config) {
+      /* Word arrays with and without full_u32_range, and byte siblings. */
+      const bool full_u32_range = config == 1;
+      const bool bytes = config == 2;
+      nir_builder b = compute_shader("group-indexed-by-folded-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *idx = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 4)),
+         .align_mul = 4);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_def *index = nir_iadd_imm(&b, idx, 3 * k);
+         nir_def *v = nir_load_global(
+            &b, 1, bytes ? 8 : 32,
+            buffer_address(&b, bytes ? index : nir_amul_imm(&b, index, 4)),
+            .align_mul = bytes ? 1u : 4u);
+         sum = nir_iadd(&b, sum, bytes ? nir_u2u32(&b, v) : v);
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, full_u32_range));
+      nir_validate_shader(b.shader, "group indexed by a folded load");
+
+      nir_intrinsic_instr *a = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(a, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(a) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 4u);
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_intrinsic_instr *load =
+            first_intrinsic(b.shader, nir_intrinsic_load_agx, 1 + k);
+         ASSERT_NE(load, nullptr);
+         EXPECT_EQ(load->src[1].ssa, &a->def);
+         EXPECT_EQ(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT,
+                   k * (bytes ? 3u : 12u));
+      }
       ralloc_free(b.shader);
    }
 }
