@@ -2713,3 +2713,90 @@ TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
       ralloc_free(mem);
    }
 }
+
+TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
+{
+   struct env {
+      void *mem;
+      agx_shader_key key;
+      agx_builder *b;
+      agx_index x, t, f;
+
+      env(bool g18g, unsigned push_count)
+      {
+         mem = ralloc_context(NULL);
+         key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = g18g;
+         key.promote_constants = true;
+         b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->out = rzalloc(mem, struct agx_shader_info);
+         b->shader->out->push_count = push_count;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         x = agx_temp(b->shader, AGX_SIZE_32);
+         t = agx_temp(b->shader, AGX_SIZE_32);
+         f = agx_temp(b->shader, AGX_SIZE_32);
+      }
+      ~env() { ralloc_free(mem); }
+      agx_index dst() { return agx_temp(b->shader, AGX_SIZE_32); }
+   };
+
+   /* c op x becomes x op' c for every condition, signed ones included. */
+   const std::array<std::array<enum agx_icond, 2>, 6> conds = {{
+      {AGX_ICOND_UEQ, AGX_ICOND_UEQ}, {AGX_ICOND_SEQ, AGX_ICOND_SEQ},
+      {AGX_ICOND_ULT, AGX_ICOND_UGT}, {AGX_ICOND_UGT, AGX_ICOND_ULT},
+      {AGX_ICOND_SLT, AGX_ICOND_SGT}, {AGX_ICOND_SGT, AGX_ICOND_SLT},
+   }};
+   for (const auto &c : conds) {
+      env e(false, 16);
+      agx_instr *I = agx_icmpsel_to(e.b, e.dst(), agx_mov_imm(e.b, 32, 0x240u),
+                                    e.x, e.t, e.f, c[0]);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_TRUE(agx_is_equiv(I->src[0], e.x));
+      EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(I->icond, c[1]);
+   }
+
+   /* The comparand moves into the uniform file on M5 and stays in a register
+    * on G18G, which has its own compare-select forms. */
+   for (bool g18g : {false, true}) {
+      env e(g18g, 16);
+      agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
+                                    agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+                                    agx_zero(), e.f, AGX_FCOND_GE);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_EQ(I->src[0].type,
+                g18g ? AGX_INDEX_NORMAL : AGX_INDEX_UNIFORM);
+   }
+
+   /* Two constants of one value share a uniform, but (x LTN c) ? x : c' takes
+    * x when x is NaN and must not become the minimum of x and c. */
+   {
+      env e(false, 16);
+      agx_instr *I = agx_fcmpsel_to(
+         e.b, e.dst(), e.x, agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+         agx_mov_imm(e.b, 32, fui(0.3f)), AGX_FCOND_LTN);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_FALSE(agx_fcmpsel_is_tied_minmax(I));
+   }
+
+   /* The late round reuses a constant only when the whole word matches, and
+    * appends any other without moving the uploaded range. */
+   {
+      env e(false, 16);
+      agx_instr *first = agx_fmul_to(e.b, e.dst(), e.x,
+                                     agx_mov_imm(e.b, 32, 0x3fc01234u));
+      agx_opt_promote_constants(e.b->shader);
+      ASSERT_EQ(first->src[1].type, AGX_INDEX_UNIFORM);
+      ASSERT_EQ(first->src[1].value, 16u);
+      agx_instr *other = agx_fmul_to(e.b, e.dst(), e.x,
+                                     agx_mov_imm(e.b, 32, 0x40001234u));
+      agx_opt_promote_m5_float_constants(e.b->shader);
+      EXPECT_EQ(other->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(other->src[1].value, 18u);
+      EXPECT_EQ(e.b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(e.b->shader->out->rodata.size_16, 4u);
+   }
+}

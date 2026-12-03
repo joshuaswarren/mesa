@@ -700,24 +700,6 @@ agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I)
    return !ctx->key->dev.emit_agx3d && m5_native_isel_uniform(ctx, I);
 }
 
-bool
-agx3_m5_isel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                             unsigned s, unsigned uniform, enum agx_size size)
-{
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_ICMPSEL || s == 0 || s >= 4 || I->nr_srcs != 4 ||
-       size != AGX_SIZE_32 || (uniform & 1) || uniform >= 512)
-      return false;
-
-   agx_instr candidate = *I;
-   agx_index sources[4];
-   memcpy(sources, I->src, sizeof(sources));
-   candidate.src = sources;
-   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
-   return m5_native_isel_uniform(ctx, &candidate);
-}
-
 /* On AGX3C, native uniform ISEL takes a uniform right comparand (cmp1_uniform)
  * beside a 32-bit register left comparand. Canonicalize `u op r` to `r op' u`
  * when that yields a native form. */

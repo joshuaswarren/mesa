@@ -155,24 +155,6 @@ build_loop_depth_map(agx_context *ctx, void *memctx, unsigned *nr_blocks_out)
 }
 
 static bool
-m5_fcmpsel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                           unsigned s, unsigned uniform, enum agx_size size)
-{
-   if (ctx->is_preamble || I->op != AGX_OPCODE_FCMPSEL || s != 0 ||
-       I->nr_srcs != 4 || uniform >= 256)
-      return false;
-
-   agx_instr candidate = *I;
-   agx_index sources[4];
-   memcpy(sources, I->src, sizeof(sources));
-   candidate.src = sources;
-   sources[0] = agx_replace_index(sources[0], agx_uniform(uniform, size));
-   unsigned cond;
-   bool swap;
-   return agx3_m5_fcmpsel_uniform_cmp0(&candidate, &cond, &swap);
-}
-
-static bool
 m5_isel_reverse_icond(enum agx_icond in, enum agx_icond *rev)
 {
    switch (in) {
@@ -264,15 +246,6 @@ m5_isel_best_mask(const agx_context *ctx, const agx_instr *I, unsigned avail,
 }
 
 static bool
-m5_fcmpsel_tied_minmax(const agx_instr *I)
-{
-   return !I->invert_cond &&
-          (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-          agx_is_equiv(I->src[0], I->src[2]) &&
-          agx_is_equiv(I->src[1], I->src[3]);
-}
-
-static bool
 m5_fcmpsel_normal_f32(uint64_t val)
 {
    uint32_t exp = (uint32_t)val & 0x7f800000u;
@@ -298,10 +271,11 @@ m5_fcmpsel_mask_encodes(const agx_context *ctx, const agx_instr *I,
             sources[s], agx_uniform(uniforms[s], I->src[s].size));
       }
    }
-   if (agx3_m5_fcmpsel_native_uniform(ctx, &candidate))
-      return true;
-   return mask == 1u &&
-          m5_fcmpsel_accepts_uniform(ctx, I, 0, uniforms[0], I->src[0].size);
+   /* Two constants of one value share a uniform. That must not turn an
+    * unordered select into a tied min/max, which treats NaN differently. */
+   return agx_fcmpsel_is_tied_minmax(&candidate) ==
+             agx_fcmpsel_is_tied_minmax(I) &&
+          agx3_m5_fcmpsel_native_uniform(ctx, &candidate);
 }
 
 static unsigned
@@ -373,18 +347,6 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
     * the native uniform-operand encoder admits it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size))
-      return true;
-
-   /* M5 32-bit integer compare-select reads an aligned 32-bit uniform in its
-    * right comparand and/or either selected operand natively. */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       agx3_m5_isel_accepts_uniform(ctx, I, s, uniform, size))
-      return true;
-
-   /* M5 32-bit float compare-select reads an aligned low 32-bit uniform as its
-    * first comparand when selecting between zero and a register. */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       m5_fcmpsel_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
    if (I->nr_srcs > 3 ||
@@ -541,7 +503,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                 !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
                 I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
                 probe_uniform < 512) {
-               if (m5_fcmpsel_tied_minmax(I)) {
+               if (agx_fcmpsel_is_tied_minmax(I)) {
                   const bool imm0 = I->src[0].type == AGX_INDEX_NORMAL &&
                                     BITSET_TEST(is_immediate, I->src[0].value);
                   const bool imm1 = I->src[1].type == AGX_INDEX_NORMAL &&
@@ -858,7 +820,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
              !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
              I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4) {
-            if (m5_fcmpsel_tied_minmax(I)) {
+            if (agx_fcmpsel_is_tied_minmax(I)) {
                const bool imm0 = I->src[0].type == AGX_INDEX_NORMAL &&
                                  BITSET_TEST(is_immediate, I->src[0].value);
                const bool imm1 = I->src[1].type == AGX_INDEX_NORMAL &&
