@@ -597,18 +597,13 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
 
    CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
    nir_validate_shader(b.shader, "after loop liveness lowering");
-   unsigned launches = 0, stacks = 0, guarded_launches = 0;
+   unsigned launches = 0, stacks = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(instr)->intrinsic ==
-                nir_intrinsic_intersect_ray_agx) {
+                nir_intrinsic_intersect_ray_agx)
             ++launches;
-            nir_cf_node *parent = block->cf_node.parent;
-            if (parent && parent->type == nir_cf_node_if &&
-                def_depends_on_owner_phi(nir_cf_node_as_if(parent)->condition.ssa, 0))
-               ++guarded_launches;
-         }
       }
    }
    nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(b.shader))
