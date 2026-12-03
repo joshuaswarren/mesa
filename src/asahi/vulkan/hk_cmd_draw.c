@@ -509,14 +509,33 @@ hk_bg_load_texture_desc(const struct hk_image_view *view, bool layered,
  * tile offset. Reloads are numbered before clears: a reload reads its texture
  * and sampler pointers from uniform halves 0..7, which the clear value of a
  * target zero would otherwise overlap at halves 4..11. */
+struct hk_g17p_bg_eot_dev_cache;
+
+static uint64_t
+hk_g17p_bg_eot_upload(struct hk_cmd_buffer *cmd,
+                      struct hk_g17p_bg_eot_dev_cache *dc, const void *data,
+                      uint32_t size, uint32_t alignment);
+static bool
+hk_g17p_bg_eot_reserve(struct hk_cmd_buffer *cmd,
+                       struct hk_g17p_bg_eot_dev_cache *dc, size_t capacity,
+                       const char *label, struct hk_ioto_reservation *r);
+static uint64_t
+hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
+                       struct hk_g17p_bg_eot_dev_cache *dc,
+                       const struct hk_ioto_reservation *r, size_t length);
+
 static struct hk_bg_eot
 hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                            const struct agx_bg_eot_key *framebuffer_key,
                            const VkRenderingInfo *info, bool store,
-                           bool partial_render, bool incomplete_render_area)
+                           bool partial_render, bool incomplete_render_area,
+                           struct hk_g17p_bg_eot_dev_cache *dc,
+                           bool *in_device)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (in_device)
+      *in_device = false;
    struct agx_bg_eot_key key = *framebuffer_key;
    memset(key.tib.logical_format, 0, sizeof(key.tib.logical_format));
    memset(key.tib.spilled, 0, sizeof(key.tib.spilled));
@@ -674,9 +693,9 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
          ? AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE
          : AGX_IOTO_G17P_RT0_RELOAD_PROGRAM_MAX_SIZE;
    struct hk_ioto_reservation reservation;
-   if (!hk_cmd_reserve_ioto_program(cmd, program_capacity,
-                                    "G17P mixed MRT Ioto program",
-                                    &reservation))
+   if (!hk_g17p_bg_eot_reserve(cmd, dc, program_capacity,
+                               "G17P mixed MRT Ioto program",
+                               &reservation))
       return (struct hk_bg_eot){0};
 
    const struct agx_ioto_g17p_imageblock imageblock = {
@@ -738,8 +757,9 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                                              : target->planes[0].eot;
       }
 
-      const uint64_t pbe_argument_va = hk_pool_upload(
-         cmd, pbe_arguments, count * AGX_IOTO_G17P_RT0_PBE_ARGUMENT_SIZE, 32);
+      const uint64_t pbe_argument_va = hk_g17p_bg_eot_upload(
+         cmd, dc, pbe_arguments, count * AGX_IOTO_G17P_RT0_PBE_ARGUMENT_SIZE,
+         32);
       if (!pbe_argument_va)
          return (struct hk_bg_eot){0};
 
@@ -798,8 +818,8 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                                            &atts[rt]->clearValue.color)
                   : atts[rt]->clearValue.color;
          }
-         desc.clear_value_va = hk_pool_upload(
-            cmd, clear_values, 16 * (count - reloads), 16);
+         desc.clear_value_va = hk_g17p_bg_eot_upload(
+            cmd, dc, clear_values, 16 * (count - reloads), 16);
          if (!desc.clear_value_va)
             return (struct hk_bg_eot){0};
       }
@@ -815,8 +835,8 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
             textures[2 * rt] = *hk_bg_load_texture_desc(
                views[rt], key.tib.layered,
                (key.raw32_load_mask & BITFIELD_BIT(rt)) != 0);
-         const uint64_t texture_va = hk_pool_upload(
-            cmd, textures, (2 * reloads - 1) * AGX_TEXTURE_GEN9_LENGTH,
+         const uint64_t texture_va = hk_g17p_bg_eot_upload(
+            cmd, dc, textures, (2 * reloads - 1) * AGX_TEXTURE_GEN9_LENGTH,
             AGX_TEXTURE_GEN9_LENGTH);
          const uint64_t sampler_va =
             dev->rodata.bo && dev->rodata.bo->va ? dev->rodata.bo->va->addr : 0;
@@ -824,7 +844,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
             return (struct hk_bg_eot){0};
          const uint64_t pointers[2] = {texture_va, sampler_va};
          const uint64_t table =
-            hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+            hk_g17p_bg_eot_upload(cmd, dc, pointers, sizeof(pointers), 8);
          if (!table)
             return (struct hk_bg_eot){0};
          desc.texture_pointer_va = table;
@@ -844,12 +864,14 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
 
    memcpy(reservation.map, program_bytes, program_length);
    const uint64_t published =
-      hk_cmd_publish_ioto_program(cmd, &reservation, program_length);
+      hk_g17p_bg_eot_publish(cmd, dc, &reservation, program_length);
    if (!published)
       return (struct hk_bg_eot){0};
 
    if (direct_resolve)
       render->g17p_direct_color_resolve = true;
+   if (in_device)
+      *in_device = dc != NULL;
 
    return (struct hk_bg_eot){
       .usc = published,
@@ -900,33 +922,55 @@ hk_g17p_bg_eot_ops_uniform(const struct agx_bg_eot_key *key)
  * programs and their argument blocks once into device-lifetime memory and
  * reuse them from any command buffer. Entries are immutable and never freed
  * before the device; the cache stops growing at a fixed bound. */
-#define HK_G17P_BG_EOT_DEV_ENTRIES       256
+#define HK_G17P_BG_EOT_DEV_ENTRIES       512
 #define HK_G17P_BG_EOT_DEV_CHUNK         (64 * 1024)
-#define HK_G17P_BG_EOT_DEV_MAX_CHUNKS    8
-#define HK_G17P_BG_EOT_DEV_PROGRAM_MAX   256
-#define HK_G17P_BG_EOT_DEV_DATA_MAX      512
+#define HK_G17P_BG_EOT_DEV_MAX_CHUNKS    16
+#define HK_G17P_BG_EOT_DEV_PROGRAM_MAX   1024
+#define HK_G17P_BG_EOT_DEV_DATA_MAX      768
 
-struct hk_g17p_bg_eot_dev_key {
-   struct agx_tilebuffer_layout tib;
-   uint32_t layers;
-   uint32_t color_attachment_count;
-   uint32_t incomplete_render_area;
-   uint32_t view;
+#define HK_DEV_ATT_PRESENT               (1u << 0)
+#define HK_DEV_ATT_EOT_PBE_VALID         (1u << 1)
+#define HK_DEV_ATT_RAW32                 (1u << 2)
+#define HK_DEV_ATT_HAS_RESOLVE           (1u << 3)
+#define HK_DEV_ATT_RESOLVE_PBE_VALID     (1u << 4)
+#define HK_DEV_ATT_RESOLVE_SKIP_TRANSFER (1u << 5)
+
+#define HK_DEV_PASS_LAYERED              (1u << 0)
+#define HK_DEV_PASS_INCOMPLETE_AREA      (1u << 1)
+#define HK_DEV_PASS_SUSPEND_RESUME       (1u << 2)
+#define HK_DEV_PASS_SPARSE_VIEW_MASK     (1u << 3)
+#define HK_DEV_PASS_WHOLE_ATTACHMENTS    (1u << 4)
+
+struct hk_g17p_bg_eot_dev_att {
    uint32_t samples;
    uint32_t format;
    uint32_t load_op;
    uint32_t store_op;
+   uint32_t resolve_mode;
+   uint32_t resolve_samples;
+   uint32_t resolve_format;
+   uint32_t flags;
    VkClearColorValue clear;
-   struct hk_native_pbe_descriptor eot, layered_eot;
-   struct hk_native_texture_descriptor background, layered_background;
-   uint32_t pbe_valid;
+   struct hk_native_pbe_descriptor eot;
+   struct hk_native_texture_descriptor background;
+   struct hk_native_pbe_descriptor resolve_eot;
+};
+
+struct hk_g17p_bg_eot_dev_key {
+   _Alignas(8) struct agx_tilebuffer_layout tib;
+   uint32_t color_attachment_count;
+   uint32_t pass_flags;
+   uint32_t pad;
+   _Alignas(8) struct hk_g17p_bg_eot_dev_att att[HK_MAX_RTS];
 };
 
 struct hk_g17p_bg_eot_dev_entry {
    struct hk_g17p_bg_eot_dev_key key;
    uint64_t hash;
    struct hk_bg_eot program[4];
-   uint8_t valid_variants;
+   uint16_t key_size;
+   /* bits 0..3: valid_variants; bits 4..7: direct_color_resolve_variants */
+   uint8_t variant_state;
 };
 
 struct hk_g17p_bg_eot_arena {
@@ -1061,67 +1105,137 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
    return r->va;
 }
 
-/* Fill the value key of a render pass whose BG/EOT programs the RT0 builder
- * produces from the key, the single attachment's ops and clear value, and its
- * image view's descriptors alone; return false for anything else (MRT,
- * spills, mixed layouts, resolves), which keeps the per-recording path. */
+/* Fill the value key of a render pass whose BG/EOT programs depend only on
+ * the pass layout, attachment ops/clear values, and view descriptors. On G17P
+ * this covers single-RT, MRT > 1, mixed-MRT, spilled-MRT, and full-area MSAA
+ * resolve passes; M5 retains its single-RT non-resolving gate. */
 static bool
 hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
                             const VkRenderingInfo *info,
                             bool incomplete_render_area,
-                            struct hk_g17p_bg_eot_dev_key *dk)
+                            struct hk_g17p_bg_eot_dev_key *dk,
+                            uint16_t *key_size_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
-   if (!dev->g17p_bg_eot_dev_cache || info->colorAttachmentCount > 1 ||
-       agx_tilebuffer_spills(&render->tilebuffer) ||
-       agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
-       (agx_chip_g17_m5(dev->dev.chip) &&
-        render->tilebuffer.nr_samples > 1 &&
-        render->tilebuffer.sample_size_B > 8))
+   if (!dev->g17p_bg_eot_dev_cache || info->colorAttachmentCount > HK_MAX_RTS)
       return false;
 
-   memset(dk, 0, sizeof(*dk));
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   if (m5 && (info->colorAttachmentCount > 1 ||
+              agx_tilebuffer_spills(&render->tilebuffer) ||
+              agx_g17p_classify_mrt(&render->tilebuffer) == AGX_G17P_MRT_MIXED ||
+              (render->tilebuffer.nr_samples > 1 &&
+               render->tilebuffer.sample_size_B > 8)))
+      return false;
+
+   const bool layered = render->cr.layers > 1;
+   const bool suspend_resume =
+      hk_render_forbids_direct_resolve(render->flags, render->resumed_in_cb);
+   const bool sparse_view_mask =
+      incomplete_render_area && render->view_mask &&
+      render->view_mask != BITFIELD64_MASK(render->cr.layers);
+   const bool partial_area = incomplete_render_area &&
+      (render->area.offset.x || render->area.offset.y ||
+       render->area.extent.width < render->cr.width ||
+       render->area.extent.height < render->cr.height);
+
+   const uint16_t key_size = (uint16_t)(
+      offsetof(struct hk_g17p_bg_eot_dev_key, att) +
+      info->colorAttachmentCount * sizeof(dk->att[0]));
+   static_assert(offsetof(struct hk_g17p_bg_eot_dev_key, att) % sizeof(uint64_t) == 0,
+                 "word-addressable BG/EOT device key header");
+   static_assert(sizeof(struct hk_g17p_bg_eot_dev_att) % sizeof(uint64_t) == 0,
+                 "word-addressable BG/EOT device key attachment");
+
+   memset(dk, 0, key_size);
    memcpy(&dk->tib, &render->tilebuffer, sizeof(dk->tib));
-   dk->layers = render->cr.layers;
-   dk->color_attachment_count = info->colorAttachmentCount;
-   dk->incomplete_render_area = incomplete_render_area;
-   if (info->colorAttachmentCount == 1 &&
-       info->pColorAttachments[0].imageView != VK_NULL_HANDLE) {
-      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[0];
-      const struct hk_image_view *iview = render->color_att[0].iview;
-      if (!iview || att->resolveMode != VK_RESOLVE_MODE_NONE ||
-          att->resolveImageView != VK_NULL_HANDLE)
-         return false;
-      dk->view = 1;
-      dk->samples = iview->vk.image->samples;
-      dk->format = iview->vk.format;
-      dk->load_op = att->loadOp;
-      dk->store_op = att->storeOp;
-      if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-         dk->clear = att->clearValue.color;
-      const bool raw32 = iview->planes[0].background_raw32 &&
-                         iview->vk.image->samples == 1 &&
-                         (agx_tilebuffer_offset_B(&dk->tib, 0) & 3) == 0;
-      dk->eot = iview->planes[0].eot;
-      dk->layered_eot = iview->planes[0].layered_eot;
-      dk->background = *hk_bg_load_texture_desc(iview, false, raw32);
-      dk->layered_background = *hk_bg_load_texture_desc(iview, true, raw32);
-      dk->pbe_valid = (iview->planes[0].eot_pbe_valid ? 1 : 0) |
-                      (iview->planes[0].layered_eot_pbe_valid ? 2 : 0) |
-                      (raw32 ? 4 : 0);
+   dk->tib.layered = layered;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(dk->tib._offset_B); ++rt) {
+      if (dk->tib.spilled[rt])
+         dk->tib._offset_B[rt] = 0;
    }
+   dk->color_attachment_count = info->colorAttachmentCount;
+   dk->pass_flags =
+      (layered ? HK_DEV_PASS_LAYERED : 0u) |
+      (incomplete_render_area ? HK_DEV_PASS_INCOMPLETE_AREA : 0u) |
+      (suspend_resume ? HK_DEV_PASS_SUSPEND_RESUME : 0u) |
+      (sparse_view_mask ? HK_DEV_PASS_SPARSE_VIEW_MASK : 0u) |
+      (render->cr.whole_attachments ? HK_DEV_PASS_WHOLE_ATTACHMENTS : 0u);
+
+   for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      if (att->imageView == VK_NULL_HANDLE)
+         continue;
+      const struct hk_image_view *iview = render->color_att[i].iview;
+      if (!iview)
+         return false;
+
+      const bool has_resolve =
+         att->resolveMode != VK_RESOLVE_MODE_NONE &&
+         att->resolveImageView != VK_NULL_HANDLE;
+      if (has_resolve && (m5 || partial_area))
+         return false;
+      if (m5 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
+                 att->resolveImageView != VK_NULL_HANDLE))
+         return false;
+
+      const struct hk_image_view *resolve =
+         has_resolve ? render->color_att[i].resolve_iview : NULL;
+      if (has_resolve && !resolve)
+         return false;
+
+      struct hk_g17p_bg_eot_dev_att *da = &dk->att[i];
+      da->samples = iview->vk.image->samples;
+      da->format = iview->vk.format;
+      da->load_op = att->loadOp;
+      da->store_op = att->storeOp;
+      da->resolve_mode = att->resolveMode;
+      if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         da->clear = att->clearValue.color;
+
+      const bool raw32 = iview->planes[0].background_raw32 &&
+                         !dk->tib.spilled[i] &&
+                         dk->tib.nr_samples <= 1 &&
+                         iview->vk.image->samples == 1 &&
+                         (agx_tilebuffer_offset_B(&dk->tib, i) & 3) == 0;
+      const bool eot_valid = layered ? iview->planes[0].layered_eot_pbe_valid
+                                     : iview->planes[0].eot_pbe_valid;
+      da->eot = layered ? iview->planes[0].layered_eot : iview->planes[0].eot;
+      da->background = *hk_bg_load_texture_desc(iview, layered, raw32);
+
+      uint32_t aflags = HK_DEV_ATT_PRESENT |
+                        (eot_valid ? HK_DEV_ATT_EOT_PBE_VALID : 0u) |
+                        (raw32 ? HK_DEV_ATT_RAW32 : 0u);
+      if (has_resolve) {
+         const bool res_valid = layered
+            ? resolve->planes[0].layered_eot_pbe_valid
+            : resolve->planes[0].eot_pbe_valid;
+         da->resolve_samples = resolve->vk.image->samples;
+         da->resolve_format = resolve->vk.format;
+         da->resolve_eot =
+            layered ? resolve->planes[0].layered_eot : resolve->planes[0].eot;
+         aflags |= HK_DEV_ATT_HAS_RESOLVE |
+                   (res_valid ? HK_DEV_ATT_RESOLVE_PBE_VALID : 0u);
+         if (render->color_att[i].flags &
+             VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR)
+            aflags |= HK_DEV_ATT_RESOLVE_SKIP_TRANSFER;
+      }
+      da->flags = aflags;
+   }
+
+   *key_size_out = key_size;
    return true;
 }
 
 static uint64_t
-hk_g17p_bg_eot_dev_hash(const struct hk_g17p_bg_eot_dev_key *dk)
+hk_g17p_bg_eot_dev_hash(const struct hk_g17p_bg_eot_dev_key *dk,
+                        uint16_t key_size)
 {
-   static_assert(sizeof(*dk) % sizeof(uint64_t) == 0,
-                 "word-addressable BG/EOT device key");
+   assert(key_size % sizeof(uint64_t) == 0);
    const uint8_t *bytes = (const uint8_t *)dk;
    uint64_t hash = UINT64_C(0x9e3779b97f4a7c15);
-   for (unsigned i = 0; i < sizeof(*dk) / sizeof(uint64_t); ++i) {
+   for (unsigned i = 0; i < key_size / sizeof(uint64_t); ++i) {
       uint64_t word;
       memcpy(&word, bytes + i * sizeof(word), sizeof(word));
       hash ^= word + UINT64_C(0x9e3779b97f4a7c15) + (hash << 6) +
@@ -1133,7 +1247,7 @@ hk_g17p_bg_eot_dev_hash(const struct hk_g17p_bg_eot_dev_key *dk)
 static struct hk_g17p_bg_eot_dev_entry *
 hk_g17p_bg_eot_dev_find(struct hk_g17p_bg_eot_dev_cache *dc,
                         const struct hk_g17p_bg_eot_dev_key *dk,
-                        uint64_t hash)
+                        uint16_t key_size, uint64_t hash)
 {
    const unsigned mask = ARRAY_SIZE(dc->index) - 1;
    static_assert((ARRAY_SIZE(((struct hk_g17p_bg_eot_dev_cache *)0)->index) &
@@ -1145,7 +1259,8 @@ hk_g17p_bg_eot_dev_find(struct hk_g17p_bg_eot_dev_cache *dc,
       if (!slot)
          return NULL;
       struct hk_g17p_bg_eot_dev_entry *e = &dc->entries[slot - 1];
-      if (e->hash == hash && !memcmp(&e->key, dk, sizeof(*dk)))
+      if (e->hash == hash && e->key_size == key_size &&
+          !memcmp(&e->key, dk, key_size))
          return e;
    }
 }
@@ -1154,7 +1269,7 @@ hk_g17p_bg_eot_dev_find(struct hk_g17p_bg_eot_dev_cache *dc,
 static struct hk_g17p_bg_eot_dev_entry *
 hk_g17p_bg_eot_dev_insert(struct hk_g17p_bg_eot_dev_cache *dc,
                           const struct hk_g17p_bg_eot_dev_key *dk,
-                          uint64_t hash)
+                          uint16_t key_size, uint64_t hash)
 {
    if (dc->count >= HK_G17P_BG_EOT_DEV_ENTRIES)
       return NULL;
@@ -1163,9 +1278,10 @@ hk_g17p_bg_eot_dev_insert(struct hk_g17p_bg_eot_dev_cache *dc,
    while (dc->index[i])
       i = (i + 1) & mask;
    struct hk_g17p_bg_eot_dev_entry *e = &dc->entries[dc->count];
-   memcpy(&e->key, dk, sizeof(*dk));
+   memcpy(&e->key, dk, key_size);
+   e->key_size = key_size;
    e->hash = hash;
-   e->valid_variants = 0;
+   e->variant_state = 0;
    memset(e->program, 0, sizeof(e->program));
    __atomic_store_n(&dc->index[i], (uint16_t)(++dc->count), __ATOMIC_RELEASE);
    return e;
@@ -1188,12 +1304,8 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
    if (agx_tilebuffer_spills(&key->tib) ||
        mrt == AGX_G17P_MRT_MIXED ||
        !hk_g17p_bg_eot_ops_uniform(key)) {
-      /* hk_g17p_bg_eot_dev_key_init() admits none of these layouts. */
-      assert(!dc);
-      if (dc)
-         return (struct hk_bg_eot){0};
       return hk_build_g17p_mixed_bg_eot(cmd, key, info, store, partial_render,
-                                        incomplete_render_area);
+                                        incomplete_render_area, dc, in_device);
    }
 
    /* Vulkan keeps unused colour attachments as holes in the logical array.
@@ -1969,32 +2081,41 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
     * lock to insert a fresh device entry that hk_build_bg_eot() fills. */
    struct hk_g17p_bg_eot_dev_cache *dc = dev->g17p_bg_eot_dev_cache;
    struct hk_g17p_bg_eot_dev_key dkey;
+   uint16_t dkey_size = 0;
    if (dc && hk_g17p_bg_eot_dev_key_init(cmd, info, incomplete_render_area,
-                                         &dkey)) {
-      const uint64_t dhash = hk_g17p_bg_eot_dev_hash(&dkey);
+                                         &dkey, &dkey_size)) {
+      const uint64_t dhash = hk_g17p_bg_eot_dev_hash(&dkey, dkey_size);
       struct hk_g17p_bg_eot_dev_entry *de =
-         hk_g17p_bg_eot_dev_find(dc, &dkey, dhash);
+         hk_g17p_bg_eot_dev_find(dc, &dkey, dkey_size, dhash);
       if (likely(de != NULL)) {
-         const uint8_t valid =
-            __atomic_load_n(&de->valid_variants, __ATOMIC_ACQUIRE);
+         const uint8_t state =
+            __atomic_load_n(&de->variant_state, __ATOMIC_ACQUIRE);
+         const uint8_t valid = state & 0xfu;
+         const uint8_t resolve_mask = (state >> 4) & 0xfu;
          for (unsigned v = 0; v < ARRAY_SIZE(de->program); ++v) {
             if (valid & BITFIELD_BIT(v))
                cached->program[v] = de->program[v];
          }
          cached->valid_variants = valid;
+         cached->direct_color_resolve_variants = resolve_mask;
+         gfx->render.g17p_direct_color_resolve |= resolve_mask != 0;
          cached->dev_entry = de;
       } else {
          simple_mtx_lock(&dc->lock);
-         de = hk_g17p_bg_eot_dev_find(dc, &dkey, dhash);
+         de = hk_g17p_bg_eot_dev_find(dc, &dkey, dkey_size, dhash);
          if (!de && !dc->full)
-            de = hk_g17p_bg_eot_dev_insert(dc, &dkey, dhash);
+            de = hk_g17p_bg_eot_dev_insert(dc, &dkey, dkey_size, dhash);
          if (de) {
-            const uint8_t valid = de->valid_variants;
+            const uint8_t state = de->variant_state;
+            const uint8_t valid = state & 0xfu;
+            const uint8_t resolve_mask = (state >> 4) & 0xfu;
             for (unsigned v = 0; v < ARRAY_SIZE(de->program); ++v) {
                if (valid & BITFIELD_BIT(v))
                   cached->program[v] = de->program[v];
             }
             cached->valid_variants = valid;
+            cached->direct_color_resolve_variants = resolve_mask;
+            gfx->render.g17p_direct_color_resolve |= resolve_mask != 0;
          }
          cached->dev_entry = de;
          simple_mtx_unlock(&dc->lock);
@@ -3082,8 +3203,11 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       bool built = false;
       if (dc && de) {
          simple_mtx_lock(&dc->lock);
-         if (de->valid_variants & BITFIELD_BIT(variant)) {
+         const uint8_t state = de->variant_state;
+         if (state & BITFIELD_BIT(variant)) {
             program = de->program[variant];
+            render->g17p_direct_color_resolve |=
+               (state & BITFIELD_BIT(4 + variant)) != 0;
             built = true;
          } else if (hk_g17p_bg_eot_arena_room(
                        dev, dc, &dc->program, true,
@@ -3092,20 +3216,31 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                     hk_g17p_bg_eot_arena_room(
                        dev, dc, &dc->data, false,
                        HK_G17P_BG_EOT_DEV_DATA_MAX, 32)) {
+            const uint32_t saved_prog_cursor = dc->program.cursor;
+            const uint32_t saved_data_cursor = dc->data.cursor;
+            const bool prev_direct_resolve = render->g17p_direct_color_resolve;
+            render->g17p_direct_color_resolve = false;
             bool in_device = false;
             program = m5
                ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                     dc, &in_device)
                : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
                                       incomplete_render_area, dc, &in_device);
+            const bool built_direct_resolve = render->g17p_direct_color_resolve;
+            render->g17p_direct_color_resolve =
+               prev_direct_resolve || built_direct_resolve;
             built = true;
             if (program.usc && in_device &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
                de->program[variant] = program;
-               __atomic_store_n(
-                  &de->valid_variants,
-                  (uint8_t)(de->valid_variants | BITFIELD_BIT(variant)),
-                  __ATOMIC_RELEASE);
+               uint8_t next_state = state | BITFIELD_BIT(variant);
+               if (store && !partial_render && built_direct_resolve)
+                  next_state |= BITFIELD_BIT(4 + variant);
+               __atomic_store_n(&de->variant_state, next_state,
+                                __ATOMIC_RELEASE);
+            } else if (!program.usc || !in_device) {
+               dc->program.cursor = saved_prog_cursor;
+               dc->data.cursor = saved_data_cursor;
             }
          } else {
             dc->full = true;
