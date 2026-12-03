@@ -229,25 +229,8 @@ hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
    }
 }
 
-void
-hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
-                               const void *from_end, uint8_t *to, size_t skip)
-{
-   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
-      const uint8_t *word = (const uint8_t *)site->word;
-      if (word < (const uint8_t *)from || word >= (const uint8_t *)from_end)
-         continue;
-
-      /* A site in the folded leading record moves to the trailing record
-       * that absorbed it. */
-      const size_t offset = word - (const uint8_t *)from;
-      site->word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
-                                              : to + offset - skip);
-   }
-}
-
 /* At vkEndCommandBuffer, once nothing moves the streams any more: a command
- * buffer that uses events gets memory scope throughout
+ * buffer that waits for a host-set event gets memory scope throughout
  * (hk_cmd_alias_scope()), one recorded while a resource may alias by now is
  * written at once, and any other waits in host_alias.cmd_buffers for
  * hk_device_patch_alias_sites(), besides the check at submission. */
@@ -257,7 +240,7 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
    if (!cmd->alias_sites.size)
       return;
 
-   if (cmd->state.uses_events) {
+   if (cmd->state.alias_host_wait) {
       hk_cmd_buffer_patch_alias_sites(cmd);
       return;
    }
@@ -425,6 +408,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sparse_sites);
    hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
+   hk_cmd_release_heap_slots(cmd);
 
    /* The cached span is only valid while this recording owns its leases. */
    cmd->g17p_vdm_last_allocation = NULL;
@@ -1318,8 +1302,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
        * with ENOTSUPP ("G18 compute admission rejected ... stream_bytes=52").
        */
       if (cs->type == HK_CS_CDM && !cs->g18_dispatch_sealed) {
-         /* With host_alias.dynamic, every stream holding work ends with the
-          * memory-scoped strong flush, also where its last record is an
+         /* M5 with host_alias.dynamic: every stream holding work ends with
+          * the memory-scoped strong flush, also where its last record is an
           * application barrier recorded without memory scope. Each command
           * then writes back what it wrote by its end, as the memory scope of
           * each barrier did under the per-device rule, so a later command
@@ -1329,8 +1313,11 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * another device's, process's or API's mapping of the same pages,
           * which Vulkan orders after this work only at a submission
           * boundary. Submit packing keeps the scope only at a packet's end
-          * while no resource may alias. */
-         if (dev->host_alias.dynamic &&
+          * while no resource may alias. The end of a G17P command already
+          * publishes its writes to every address (bt xsub with the second
+          * address created while the writer runs reads exact), so G17P
+          * streams end with their own records. */
+         if (dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip) &&
              hk_cdm_visibility_flush_needed(dev, cs, true)) {
             if (cs->current != cs->weak_barrier_end &&
                 cs->current != cs->strong_flush_end)
@@ -1362,6 +1349,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_alias_sites(cmd);
 
    hk_render_pack_end_cmd(cmd);
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_sync_assign_submit_slots(cmd);
 
    hk_cmd_print_upload_stats(cmd);
    VkResult res = vk_command_buffer_end(&cmd->vk);
@@ -1764,7 +1753,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
-      (agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_WAR_WEAK_BARRIER) &&
+      (agx_chip_is_agx3_single_die(dev->dev.chip) &&
        !hk_dependency_needs_cache_flush(pDependencyInfo));
    if (cs && weak_only && !alias_scope &&
        src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
@@ -2674,7 +2663,11 @@ hk_reserve_scratch_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    unsigned preamble_size = (s->b.info.preamble_scratch_size > 0) ? 1 : 0;
 
    /* Note: this uses the hardware stage, not the software stage */
-   hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size);
+   if (!hk_device_alloc_scratch(dev, s->b.info.stage, max_scratch_size)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    perf_debug(cmd, "Reserving %u (%u) bytes of scratch for stage %s",
               s->b.info.scratch_size, s->b.info.preamble_scratch_size,
               _mesa_shader_stage_to_abbrev(s->b.info.stage));
@@ -4641,7 +4634,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!linked ||
-       (dev->dev.chip == AGX_CHIP_G17P
+       (agx_chip_gen1_mesh(dev->dev.chip)
           ? !linked->b.g17p_compiler_d_valid
           : (!agx_chip_g17_m5(dev->dev.chip) ||
              !(dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2))))
@@ -4668,7 +4661,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       /* Promoted constants, as for the other graphics programs
        * (hk_g17p_graphics_uniform_ranges()). */
       const struct agx_rodata *rodata = &s->b.info.rodata;
-      if (dev->dev.chip == AGX_CHIP_G17P && rodata->size_16 != 0 &&
+      if (agx_chip_gen1_mesh(dev->dev.chip) && rodata->size_16 != 0 &&
           (!s->bo || !s->bo->va ||
            !hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
                                       hk_shader_code_va(s), rodata->offset,
@@ -4686,7 +4679,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       .shader_binary_size = linked->b.size,
       /* The thread-private frame also holds returned atomic words
        * (agx3_spectpr_scratch_size), as for the vertex and fragment programs. */
-      .scratch_size = dev->dev.chip == AGX_CHIP_G17P
+      .scratch_size = agx_chip_gen1_mesh(dev->dev.chip)
                          ? MAX3(linked->b.scratch_size, s->b.info.scratch_size,
                                 linked->b.agx3_spectpr_scratch_size)
                          : MAX2(linked->b.scratch_size,
@@ -4694,11 +4687,11 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       .nr_gprs = linked->b.nr_gprs,
       .compiler_d_valid = linked->b.g17p_compiler_d_valid,
       .compiler_d = linked->b.g17p_compiler_d,
-      .threadgroup_memory_size_B = dev->dev.chip == AGX_CHIP_G17P && object
+      .threadgroup_memory_size_B = agx_chip_gen1_mesh(dev->dev.chip) && object
                                     ? 0 : s->b.info.local_size,
    };
    size_t bound;
-   if (!(dev->dev.chip == AGX_CHIP_G17P
+   if (!(agx_chip_gen1_mesh(dev->dev.chip)
           ? agx3_g17p_graphics_program_bound(dev->dev.chip, ranges, count, &bound)
           : agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound)))
       goto refused;
@@ -4707,7 +4700,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return 0;
    d.program_va = allocation.gpu;
    struct agx3_g17p_graphics_program program;
-   if (!(dev->dev.chip == AGX_CHIP_G17P
+   if (!(agx_chip_gen1_mesh(dev->dev.chip)
           ? agx3_g17p_graphics_program_generate(dev->dev.chip, &d, &program)
           : agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program)))
       goto refused;
@@ -4939,8 +4932,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->vs_push_read_dwords = 0;
 
    s = hk_linked_shader_source(s, linked);
-   if ((!agx_chip_native_hal200(dev->dev.chip) &&
-        !agx_chip_g17_m5(dev->dev.chip)) ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
@@ -5628,8 +5620,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    struct hk_g17p_graphics_ioto_cache_entry *cached = &agfx->g17p_ioto[stage];
    const uint64_t root =
       stage && !s->info.agx3_gen1_fragment_rq &&
-            (agx_chip_g17_m5(dev->dev.chip) ||
-             agx_chip_native_hal200(dev->dev.chip))
+            agx_chip_native_or_m5(dev->dev.chip)
          ? hk_agx3_fragment_root(cmd, s)
          : agfx->root;
    const struct hk_shader *hw_vs =
@@ -5675,8 +5666,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_descriptor_state *desc = &gfx->descriptors;
 
    s = hk_linked_shader_source(s, linked);
-   if ((!agx_chip_native_hal200(dev->dev.chip) &&
-        !agx_chip_g17_m5(dev->dev.chip)) ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va ||
        !hk_root_bypass_dirty(desc))
@@ -6721,7 +6711,7 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * incremental FS PPP updates or tail elision in the new chunk. */
    if (vdm && agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->restart_index_set = false;
-   if (vdm && agx_chip_native_hal200(hk_cmd_buffer_device(cmd)->dev.chip))
+   if (vdm && agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_bind_tail.valid = false;
 }
 

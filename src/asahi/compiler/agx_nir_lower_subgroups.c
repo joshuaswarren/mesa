@@ -24,7 +24,171 @@ struct agx_subgroup_lower_options {
    bool g17p_clustered_float;
    bool native_shuffle_xor;
    bool m5_float_minmax;
+   bool emulates_ufind_msb;
 };
+
+static nir_intrinsic_instr *
+ballot_true_low_word(nir_scalar s)
+{
+   if (s.comp != 0 || nir_def_instr(s.def)->type != nir_instr_type_intrinsic)
+      return NULL;
+
+   nir_intrinsic_instr *ballot = nir_instr_as_intrinsic(nir_def_instr(s.def));
+   if (ballot->intrinsic != nir_intrinsic_ballot ||
+       !nir_src_is_const(ballot->src[0]) || !nir_src_as_bool(ballot->src[0]))
+      return NULL;
+
+   return ballot;
+}
+
+static nir_def *
+active_rank_at_ballot(nir_builder *b, nir_intrinsic_instr *ballot)
+{
+   /* Reuse a rank already inserted immediately before this ballot. These
+    * adjacent instructions observe the same execution mask as the ballot.
+    */
+   nir_instr *prev = nir_instr_prev(&ballot->instr);
+   if (prev && prev->type == nir_instr_type_alu) {
+      nir_alu_instr *convert = nir_instr_as_alu(prev);
+      if (convert->op == nir_op_u2u32) {
+         nir_instr *rank = nir_def_instr(convert->src[0].src.ssa);
+         if (rank == nir_instr_prev(prev) &&
+             rank->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(rank)->intrinsic ==
+                nir_intrinsic_load_active_subgroup_invocation_agx)
+            return &convert->def;
+      }
+   }
+
+   /* A consumer in divergent control flow may have a narrower active mask. */
+   b->cursor = nir_before_instr(&ballot->instr);
+   return nir_u2u32(b, nir_load_active_subgroup_invocation_agx(b, 16));
+}
+
+static bool
+is_subgroup_invocation_mod32(nir_scalar s)
+{
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(b) && (nir_scalar_as_uint(b) & 31) == 31)
+         s = a;
+      else if (nir_scalar_is_const(a) && (nir_scalar_as_uint(a) & 31) == 31)
+         s = b;
+   }
+   nir_instr *instr = nir_def_instr(s.def);
+   return s.comp == 0 && instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_subgroup_invocation;
+}
+
+static bool
+is_subgroup_lt_mask(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   /* Pattern 1 (nir_lower_subgroups): inot(ishl(-1, lane & 31)) */
+   if (nir_scalar_alu_op(s) == nir_op_inot) {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 0);
+      if (nir_scalar_is_alu(sh) && nir_scalar_alu_op(sh) == nir_op_ishl) {
+         nir_scalar base = nir_scalar_chase_alu_src(sh, 0);
+         nir_scalar cnt = nir_scalar_chase_alu_src(sh, 1);
+         if (nir_scalar_is_const(base) &&
+             nir_scalar_as_uint(base) == UINT32_MAX &&
+             is_subgroup_invocation_mod32(cnt))
+            return true;
+      }
+   }
+
+   /* Pattern 2 (nir_opt_algebraic): iadd(ishl(1, lane & 31), -1) */
+   if (nir_scalar_alu_op(s) == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(s, i);
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1 - i);
+         if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) == UINT32_MAX &&
+             nir_scalar_is_alu(sh) && nir_scalar_alu_op(sh) == nir_op_ishl) {
+            nir_scalar base = nir_scalar_chase_alu_src(sh, 0);
+            nir_scalar cnt = nir_scalar_chase_alu_src(sh, 1);
+            if (nir_scalar_is_const(base) && nir_scalar_as_uint(base) == 1 &&
+                is_subgroup_invocation_mod32(cnt))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+opt_compute_ballot_lt_mask_count(nir_builder *b, nir_instr *instr,
+                                 UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_bit_count || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1)
+      return false;
+
+   nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand ||
+       s.def->bit_size != 32)
+      return false;
+
+   nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar b_s = nir_scalar_chase_alu_src(s, 1);
+   nir_intrinsic_instr *ballot = ballot_true_low_word(a);
+   if (!ballot || !is_subgroup_lt_mask(b_s)) {
+      ballot = ballot_true_low_word(b_s);
+      if (!ballot || !is_subgroup_lt_mask(a))
+         return false;
+   }
+
+   nir_def *active_id = active_rank_at_ballot(b, ballot);
+   nir_def_rewrite_uses(&alu->def, active_id);
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool
+opt_compute_ballot_bit_count(nir_builder *b, nir_intrinsic_instr *intr,
+                             UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_ballot_bit_count_exclusive &&
+       intr->intrinsic != nir_intrinsic_ballot_bit_count_inclusive)
+      return false;
+
+   if (intr->def.bit_size != 32)
+      return false;
+
+   nir_def *mask = intr->src[0].ssa;
+   nir_intrinsic_instr *ballot =
+      ballot_true_low_word(nir_scalar_resolved(mask, 0));
+   if (!ballot)
+      return false;
+
+   for (unsigned i = 1; i < mask->num_components; ++i) {
+      nir_scalar c = nir_scalar_resolved(mask, i);
+      if (c.def == &ballot->def && c.comp != 0)
+         continue;
+      if (!nir_scalar_is_const(c) || nir_scalar_as_uint(c) != 0)
+         return false;
+   }
+
+   nir_def *active_id = active_rank_at_ballot(b, ballot);
+   if (intr->intrinsic == nir_intrinsic_ballot_bit_count_inclusive) {
+      /* active_rank_at_ballot() moves the cursor only when it inserts a new
+       * rank, so put the +1 in front of the count it replaces.
+       */
+      b->cursor = nir_before_instr(&intr->instr);
+      active_id = nir_iadd_imm(b, active_id, 1);
+   }
+
+   nir_def_rewrite_uses(&intr->def, active_id);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
 
 /* AGX3B (G17P) and AGX3C (M5) shuffle a 32-bit value across the subgroup by a
  * constant lane XOR or up/down shift in one instruction (simd_shuffle_{xor,up,down}
@@ -37,10 +201,13 @@ struct agx_subgroup_lower_options {
 static bool
 is_native_relative_shuffle(const nir_intrinsic_instr *intr)
 {
-   return (intr->intrinsic == nir_intrinsic_shuffle_xor ||
-           intr->intrinsic == nir_intrinsic_shuffle_up ||
+   if (intr->def.num_components != 1)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_shuffle_xor)
+      return intr->def.bit_size == 32 || intr->def.bit_size == 16;
+   return (intr->intrinsic == nir_intrinsic_shuffle_up ||
            intr->intrinsic == nir_intrinsic_shuffle_down) &&
-          intr->def.num_components == 1 && intr->def.bit_size == 32;
+          intr->def.bit_size == 32;
 }
 
 static bool
@@ -96,7 +263,13 @@ lower_custom_subgroup_intrinsic(
       nir_def *active_id = nir_load_active_subgroup_invocation_agx(b, 16);
       nir_def *is_first = nir_ieq_imm(b, active_id, 0);
       nir_def *first_bit = nir_ballot(b, 1, 32, is_first);
-      nir_def_rewrite_uses(&intr->def, nir_ufind_msb(b, first_bit));
+      /* first_bit is guaranteed to be a single bit (1u << k) because the
+       * calling lane is active, so popcount(first_bit - 1) == k in 2 ops
+       * without emulating ufind_msb on AGX3B. */
+      nir_def *lane = agx_options->emulates_ufind_msb
+                         ? nir_bit_count(b, nir_iadd_imm(b, first_bit, -1))
+                         : nir_ufind_msb(b, first_bit);
+      nir_def_rewrite_uses(&intr->def, lane);
       return true;
    }
 
@@ -125,8 +298,16 @@ lower_custom_subgroup_intrinsic(
        *
        *    ballot(x != broadcast(x, ffs(ballot(true)))) == 0
        */
-      nir_def *active_mask = nir_ballot(b, 1, 32, nir_imm_true(b));
-      nir_def *active_bit = nir_ufind_msb(b, active_mask);
+      nir_def *active_bit;
+      if (agx_options->emulates_ufind_msb) {
+         nir_def *active_id = nir_load_active_subgroup_invocation_agx(b, 16);
+         nir_def *first_bit =
+            nir_ballot(b, 1, 32, nir_ieq_imm(b, active_id, 0));
+         active_bit = nir_bit_count(b, nir_iadd_imm(b, first_bit, -1));
+      } else {
+         nir_def *active_mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+         active_bit = nir_ufind_msb(b, active_mask);
+      }
       nir_def *other = nir_read_invocation(b, intr->src[0].ssa, active_bit);
       nir_def *is_ne;
 
@@ -159,8 +340,33 @@ lower_custom_subgroup_intrinsic(
    case nir_intrinsic_shuffle: {
       if (!b)
          return true;
-      nir_def *data = intr->src[0].ssa;
+      nir_def *val = intr->src[0].ssa;
       nir_def *target = intr->src[1].ssa;
+
+      if (agx_options->native_shuffle_xor && val->num_components == 1 &&
+          (val->bit_size == 32 || val->bit_size == 16)) {
+         nir_scalar s = nir_scalar_resolved(target, 0);
+         if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_scalar k = nir_scalar_chase_alu_src(s, c);
+               nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
+               if (nir_scalar_is_const(k)) {
+                  const uint64_t mask = nir_scalar_as_uint(k);
+                  if (mask >= 1 && mask <= 31 &&
+                      nir_def_instr(lane.def)->type ==
+                         nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(nir_def_instr(lane.def))
+                            ->intrinsic ==
+                         nir_intrinsic_load_subgroup_invocation) {
+                     nir_def_rewrite_uses(
+                        &intr->def,
+                        nir_shuffle_xor(b, val, nir_imm_int(b, (uint32_t)mask)));
+                     return true;
+                  }
+               }
+            }
+         }
+      }
 
       /* The hardware shuffle instruction chooses a single index within the
        * target quad to shuffle each source quad with. Consequently, the low
@@ -172,7 +378,7 @@ lower_custom_subgroup_intrinsic(
 
       for (unsigned i = 0; i < 4; ++i) {
          nir_def *target_i = nir_iadd_imm(b, quad_start, i);
-         nir_def *shuf = nir_read_invocation(b, data, target_i);
+         nir_def *shuf = nir_read_invocation(b, val, target_i);
 
          if (result)
             result = nir_bcsel(b, nir_ieq(b, target, target_i), shuf, result);
@@ -380,6 +586,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
       return (struct agx_subgroup_lower_options){
          .optimize_ballot_count = false,
          .g17p_clustered_float = true,
+         .emulates_ufind_msb = true,
          .native_shuffle_xor = compute,
          .m5_float_minmax = compute && !denorm32_exact,
       };
@@ -423,7 +630,23 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
 
    bool progress = agx_nir_flush_subgroup_minmax(s);
 
+   /* In compute shaders (no helper invocations), the exclusive/inclusive bit
+    * count of ballot(true) is the hardware active-lane index (+1 for
+    * inclusive). Lower before nir_lower_subgroups expands it to a ballot +
+    * shift + mask + popcount sequence. */
+   if (mesa_shader_stage_is_compute(s->info.stage)) {
+      progress |= nir_shader_intrinsics_pass(
+         s, opt_compute_ballot_bit_count, nir_metadata_control_flow, NULL);
+   }
+
    progress |= nir_lower_subgroups(s, &opts);
+
+   /* Also catch ballot(true) & lt_mask -> popcount after nir_lower_subgroups
+    * (which also covers shaders that construct gl_SubgroupLtMask manually). */
+   if (mesa_shader_stage_is_compute(s->info.stage)) {
+      progress |= nir_shader_instructions_pass(
+         s, opt_compute_ballot_lt_mask_count, nir_metadata_control_flow, NULL);
+   }
 
    /* Then do AGX-only lowerings on top */
    progress |= nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow,

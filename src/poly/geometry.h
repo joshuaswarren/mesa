@@ -111,28 +111,85 @@ poly_gs_index_size(enum poly_gs_shape shape)
 /* Heap to allocate from. */
 struct poly_heap {
    DEVICE(uchar) base;
-   uint32_t bottom, size;
+   uint32_t bottom; /* in POLY_HEAP_UNIT_B units */
+   uint32_t size;   /* in bytes */
+   uint32_t large_demand;
+   uint32_t pad[3];
 } PACKED;
-static_assert(sizeof(struct poly_heap) == 4 * 4,
-              "struct poly_heap must be 4 words");
+static_assert(sizeof(struct poly_heap) == 8 * 4,
+              "struct poly_heap must be 8 words");
 
 #ifdef __OPENCL_VERSION__
+/* A lane between the admission check and its add is still resident. AGX
+ * supports up to 128 core IDs and 1024 resident threads per core. Budget
+ * another 50% for outstanding adds.
+ *
+ * With C = the maximum capacity in units and Q = the large quantum:
+ *
+ * - Closing large admission takes a rounded-down demand of more than C/Q.
+ *   Before the closing request, large reservations total at most 2*C.
+ *   Including that request, at most 3*C can reach the cursor in the pass.
+ * - Once the cursor passes C, no new small reservation can enter. At most
+ *   Q-1 units per in-flight lane can still be added.
+ * - Large demand itself can grow past C/Q by at most C/Q per in-flight
+ *   lane after admission closes.
+ */
+#define POLY_HEAP_MAX_IN_FLIGHT (128u * 1024u * 3u / 2u)
+#define POLY_HEAP_MAX_UNITS (UINT32_MAX / POLY_HEAP_UNIT_B)
+static_assert(4ull * POLY_HEAP_MAX_UNITS + 1 +
+                 (uint64_t)POLY_HEAP_MAX_IN_FLIGHT *
+                    (POLY_HEAP_LARGE_QUANTUM - 1) <= UINT32_MAX,
+              "heap cursor must not wrap");
+static_assert((1ull + POLY_HEAP_MAX_IN_FLIGHT) *
+                 (POLY_HEAP_MAX_UNITS / POLY_HEAP_LARGE_QUANTUM) <= UINT32_MAX,
+              "heap admission counter must not wrap");
+
+static inline bool
+poly_heap_large_admission_open(global struct poly_heap *heap)
+{
+   volatile global atomic_uint *demand =
+      (volatile global atomic_uint *)&heap->large_demand;
+   return atomic_load(demand) <=
+          heap->size / POLY_HEAP_UNIT_B / POLY_HEAP_LARGE_QUANTUM;
+}
+
 static inline bool
 poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
                          uint *offs_out)
 {
-   volatile global atomic_uint *cursor = (volatile global atomic_uint *)&heap->bottom;
-   uint old = atomic_load(cursor);
-   while (old != POLY_HEAP_EXHAUSTED) {
-      uint next = poly_heap_next_bottom(old, size_B, heap->size);
-      if (atomic_compare_exchange_weak(cursor, &old, next)) {
-         if (next == POLY_HEAP_EXHAUSTED)
-            break;
-         *offs_out = old;
-         return true;
-      }
+   volatile global atomic_uint *cursor =
+      (volatile global atomic_uint *)&heap->bottom;
+   const uint capacity = heap->size / POLY_HEAP_UNIT_B;
+
+   if (atomic_load(cursor) > capacity || !poly_heap_large_admission_open(heap))
+      return false;
+
+   uint units;
+   if (!poly_heap_size_units(size_B, capacity, &units)) {
+      atomic_fetch_max(cursor, capacity + 1);
+      return false;
    }
-   return false;
+
+   if (units >= POLY_HEAP_LARGE_QUANTUM) {
+      volatile global atomic_uint *demand =
+         (volatile global atomic_uint *)&heap->large_demand;
+      uint request = units / POLY_HEAP_LARGE_QUANTUM;
+      /* The request that closes admission still adds to the cursor. The
+       * admitted requests together exceed capacity, so at least one will
+       * latch an overflow before the heap is reset. New callers cannot pass
+       * admission while those requests are in flight.
+       */
+      if (atomic_fetch_add(demand, request) >
+          capacity / POLY_HEAP_LARGE_QUANTUM)
+         return false;
+   }
+
+   uint old = atomic_fetch_add(cursor, units);
+   if (!poly_heap_allocation_fits(old, units, capacity))
+      return false;
+
+   *offs_out = old * POLY_HEAP_UNIT_B;
+   return true;
 }
 
 static inline uint

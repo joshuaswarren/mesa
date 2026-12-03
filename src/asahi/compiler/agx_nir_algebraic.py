@@ -509,6 +509,8 @@ lower_lea = [
 fold_pixel_coord = [
     (('f2u32', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
     (('f2i32', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
+    (('f2u32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
+    (('f2i32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
 ]
 
 # AGX_G17P_EXTRACT16_BFE: nir_opt_algebraic turns `x >> 16` into
@@ -908,12 +910,27 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       reassoc_const_offsets).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_aligned_masks",
                                       fold_aligned_masks).render())
+    # nir_opt_idiv_const lowers signed idiv(a, 2^k) to
+    # imul(imin(imax(a, -1), 1), ushr(iabs(a), k)), which takes 9 AGX ops.
+    # Fold to the exact 3- or 4-op sign-bias shift (bit-exact for all int32_t,
+    # including INT32_MIN).
+    fold_signed_pow2_idiv = []
+    for k in range(1, 31):
+        bias = ('ushr', 'a', 31) if k == 1 else ('ushr', ('ishr', 'a', 31), 32 - k)
+        repl = ('ishr', ('iadd', 'a', bias), k)
+        for sign in (('imin', ('imax', 'a@32', -1), 1),
+                     ('imax', ('imin', 'a@32', 1), -1)):
+            fold_signed_pow2_idiv += [
+                (('imul@32', sign, ('ushr', ('iabs', 'a@32'), k)), repl),
+            ]
+
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
                                       fuse_extr + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +
-                                      opt_flrp_contract).render())
+                                      opt_flrp_contract +
+                                      fold_signed_pow2_idiv).render())
 
 
 if __name__ == '__main__':

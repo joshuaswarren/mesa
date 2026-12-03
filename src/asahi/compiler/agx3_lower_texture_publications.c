@@ -61,6 +61,161 @@ preserves_publications(const agx_instr *I)
    }
 }
 
+/* The M5 packer can retain an ordinary XY publication without allocating a
+ * separate publication slot or extending any GPR live range. Only match
+ * samples that stage just XY, or XY and the same packed explicit level.
+ * Immediate LOD and offsets are encoded in SMP itself. */
+static bool
+m5_xy_sample(const agx_instr *I)
+{
+   const bool split = I->agx3_split_coords;
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
+          I->nr_srcs == (split ? 8 : 6) && !agx_texture_resource(I) &&
+          !I->agx3_tex_coords_staged && !I->shadow && !I->sparse &&
+          !I->query_lod && (!I->offset || I->offset_xyz) &&
+          I->src[0].type == AGX_INDEX_REGISTER &&
+          I->src[0].size == AGX_SIZE_32 &&
+          agx_channels(I->src[0]) == (split ? 1 : 2) &&
+          (!split || (I->src[6].type == AGX_INDEX_REGISTER &&
+                      I->src[6].size == AGX_SIZE_32 &&
+                      agx_channels(I->src[6]) == 1)) &&
+          (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+           (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
+             (I->memory_is_packed && I->src[1].type == AGX_INDEX_REGISTER))));
+}
+
+static bool
+m5_plain_fetch(const agx_instr *I)
+{
+   const bool split = I->agx3_split_coords;
+   if (I->op != AGX_OPCODE_TEXTURE_LOAD || I->dim != AGX_DIM_2D ||
+       I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
+       I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
+       I->query_lod || I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
+       I->src[1].type != AGX_INDEX_IMMEDIATE)
+      return false;
+
+   if (split) {
+      if (!agx_is_null(I->src[7]))
+         return false;
+      for (unsigned c = 0; c < 2; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
+             coord.neg || coord.size != AGX_SIZE_32 ||
+             agx_channels(coord) != 1 || (coord.value & 1) ||
+             coord.value + 2 > 256)
+            return false;
+      }
+      return true;
+   }
+
+   const agx_index coord = I->src[0];
+   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
+          !coord.neg && coord.size == AGX_SIZE_32 &&
+          agx_channels(coord) == 2 && !(coord.value & 1) &&
+          coord.value + 4 <= 128;
+}
+
+const agx_instr *
+agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
+                      bool allow_samples)
+{
+   if (!m5_plain_fetch(fetch))
+      return NULL;
+
+   const agx_index x = agx3_tex_coord(fetch, 0);
+   const agx_index y = agx3_tex_coord(fetch, 1);
+   unsigned intervening_tex = 0;
+   const agx_instr *I = fetch;
+   for (;;) {
+      agx_foreach_dest(I, d) {
+         if (overlaps_register(I->dest[d], x) ||
+             overlaps_register(I->dest[d], y))
+            return NULL;
+      }
+
+      if (I->link.next == &block->instructions)
+         return NULL;
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (!m5_plain_fetch(I))
+            return NULL;
+         if (I->src[1].value == fetch->src[1].value &&
+             same_register_value(agx3_tex_coord(I, 0), x) &&
+             same_register_value(agx3_tex_coord(I, 1), y))
+            return I;
+         /* Bound live bank hold distance so cached banks never starve the
+          * 8-bank fetch file and trigger extra retirement wait carriers. */
+         if (++intervening_tex >= 4)
+            return NULL;
+         continue;
+      }
+      if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (m5_xy_sample(I) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (!preserves_publications(I))
+         return NULL;
+   }
+}
+
+const agx_instr *
+agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
+                       bool allow_interleaved)
+{
+   if (!m5_xy_sample(sample))
+      return NULL;
+
+   const agx_index x = agx3_tex_coord(sample, 0);
+   const agx_index y = agx3_tex_coord(sample, 1);
+   const bool packed_level = sample->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                             sample->src[1].type == AGX_INDEX_REGISTER;
+   unsigned intervening_tex = 0;
+   const agx_instr *I = sample;
+   for (;;) {
+      /* Include the sample's own result and partial register writes. The
+       * physical sources can have identical addresses after a redefinition. */
+      agx_foreach_dest(I, d) {
+         if (overlaps_register(I->dest[d], x) ||
+             overlaps_register(I->dest[d], y) ||
+             (packed_level && overlaps_register(I->dest[d], sample->src[1])))
+            return NULL;
+      }
+
+      if (I->link.next == &block->instructions)
+         return NULL;
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (!m5_xy_sample(I))
+            return NULL;
+         if (I->lod_mode == sample->lod_mode && I->offset == sample->offset &&
+             I->offset_xyz == sample->offset_xyz &&
+             same_register_value(agx3_tex_coord(I, 0), x) &&
+             same_register_value(agx3_tex_coord(I, 1), y) &&
+             (I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
+              (packed_level
+                  ? same_register_value(I->src[1], sample->src[1])
+                  : I->src[1].type == AGX_INDEX_IMMEDIATE)))
+            return I;
+         if (allow_interleaved && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (allow_interleaved && I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (m5_plain_fetch(I) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      /* Skip register-only instructions within the block. Any other
+       * publication, memory access, or coverage change ends the group. */
+      if (!preserves_publications(I))
+         return NULL;
+   }
+}
 /* This is the relocatable coordinate ABI, independent of shader identity or
  * instruction neighbourhood. Other native operand ABIs still have compound
  * lowering. Arithmetic-to-staging retains its helper-lane provenance.

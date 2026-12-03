@@ -1005,8 +1005,9 @@ check_case(const char *name, unsigned iterations)
    const unsigned packed = trace_sync() - before;
    const bool must = must_pack(name);
    rendered |= has_render(&T) && !needs_feature(&T);
-   const char *mode = getenv("HK_PACK_CDM_SUBMIT");
-   const bool on = mode && mode[0] == '1', off = mode && mode[0] == '0';
+   const char *dbg = getenv("ASAHI_MESA_DEBUG");
+   const bool off = dbg && strstr(dbg, "nomerge") != NULL;
+   const bool on = !off;
    if (!tr.on) {
       /* Nothing to count: a must-pack check cannot pass. */
       const bool fail = on && must;

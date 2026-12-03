@@ -142,6 +142,9 @@ struct sched_dag_state {
    struct sched_node **last_write;
    unsigned start;
    unsigned end;
+
+   /* Allocations of the last ilp_schedule_block() call */
+   void *scratch;
 };
 
 enum sched_mem_space {
@@ -974,6 +977,8 @@ ilp_block_ra_demand(agx_context *ctx, agx_block *block,
       sched_liveness_update_dense(live, I);
       max_demand = MAX2(max_demand, live_after);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return max_demand;
 }
 
@@ -1478,6 +1483,13 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
                    bool strict_ra_cap, bool vertex_sfu_ilp,
                    struct sched_dag_state *dag_state)
 {
+   /* Nothing allocated here is used after the next call: keep one call's worth
+    * alive, since several of the arrays below have an entry for every value in
+    * the shader. */
+   ralloc_free(dag_state->scratch);
+   dag_state->scratch = ralloc_context(memctx);
+   memctx = dag_state->scratch;
+
    struct util_dynarray all;
    util_dynarray_init(&all, memctx);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
@@ -1780,6 +1792,12 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
             const bool hoist_b = first_sample[best] < window;
             if (hoist_i != hoist_b)
                better = hoist_i;
+            else if (hoist_i && in_flight && !chained_loads &&
+                     first_sample[i] != first_sample[best])
+               /* Within a flat in-flight load window, prefer issuing the
+                * earlier load ordinal ahead of downstream consumers whose
+                * memory-ordering edges also place them inside the window. */
+               better = first_sample[i] < first_sample[best];
             else if (interleave_in_flight && t != best_t &&
                      ((in_flight && chained_loads && hoist_i) ||
                       (!hoist_i && first_sample[i] == ~0u &&
@@ -2053,6 +2071,21 @@ ilp_block_samples(const agx_context *ctx, const agx_block *block)
    agx_foreach_instr_in_block(block, I)
       samples += ilp_is_sample(ctx, I);
    return samples;
+}
+
+static bool
+ilp_agx2_shadow_block(const agx_context *ctx, const agx_block *block)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
+      return false;
+
+   unsigned compares = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+          ++compares >= AGX_ILP_FS_MIN_SAMPLES)
+         return true;
+   }
+   return false;
 }
 
 static unsigned
@@ -2453,6 +2486,8 @@ ilp_block_peak(agx_context *ctx, agx_block *block, const uint8_t *size16,
       peak = MAX2(peak, pressure);
       sched_liveness_update_dense(live, I);
    }
+   if (live != live_stack)
+      ralloc_free(live);
    return out + peak;
 }
 
@@ -2585,7 +2620,11 @@ agx_ilp_agx3b_fragment_cap(agx_context *ctx, uint8_t **size16_out, void *memctx,
    if (program_peak_out)
       *program_peak_out = program_peak;
 
-   const int max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+   /* AGX2 fragments may issue independent samples together while the
+    * enlarged live range still fits the full-occupancy register budget. */
+   const int max_halves = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2
+                             ? agx_max_registers_for_occupancy(1024)
+                             : agx_ilp_agx3b_fragment_max_halves(ctx);
    if (program_peak < 0 ||
        program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
       return 0;
@@ -3168,7 +3207,7 @@ agx_ilp_schedule(agx_context *ctx)
          if (m5_fragment) {
             peak = ilp_block_peak(ctx, block, size16, memctx);
             slack = MAX2(slack, occupancy_cap - peak);
-         } else if (agx3b_fragment) {
+         } else if (agx3b_fragment || ilp_agx2_shadow_block(ctx, block)) {
             if (!agx3b_frag_cap_ready) {
                agx3b_frag_cap = agx_ilp_agx3b_fragment_cap(
                   ctx, &size16, memctx, &agx3b_frag_program_peak);

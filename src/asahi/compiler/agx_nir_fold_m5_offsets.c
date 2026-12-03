@@ -4,23 +4,29 @@
  */
 
 /*
- * M5 loads and stores add a signed 16-bit byte offset to base + index. Move
- * constant parts of buffer offsets there, in two cases agx_nir_lower_address
- * cannot see once agx_nir_fuse_lea has turned the offset into a LEA:
+ * AGX3 (AGX3B and AGX3C/M5) loads and stores add a signed 16-bit byte offset
+ * to base + index. Move constant parts of buffer offsets there, in two cases
+ * agx_nir_lower_address cannot see once agx_nir_fuse_lea has turned the offset
+ * into a LEA:
  *
  * 1. An array element base + u2u64(amul(i + c, s)), as nir_lower_explicit_io
- *    emits for buf[i + c]. A valid access has 0 <= i + c < 2^31 / s (buffers
- *    are limited to INT32_MAX bytes on M5), so sext(i) * s + c * s is the
- *    same address and needs no add: the unrolled iterations of a loop over
- *    buf[i], buf[i + 1], ... all index with i.
+ *    emits for buf[i + c]. On M5 (INT32_MAX bindings) a valid access has
+ *    0 <= i + c < 2^31 / s; on AGX3B (full_u32_range = true, UINT32_MAX
+ *    bindings) 0 <= i + c < 2^32 / s, which still keeps sext(i) * s + c * s
+ *    exact for s >= 4 (any sign) and for s == 2 with non-negative byte offsets
+ *    (including all sibling groups anchored at cmin). The unrolled iterations
+ *    of a loop over buf[i], buf[i + 1], ... all index with i.
  *
- * 2. Byte buffers addressed as base + u2u64(X + c) by the shader itself.
- *    zext(X + c) = zext(X + c0) + (c - c0) unless X + c wraps between them;
- *    then one of the two offsets is past 2^32 - 2^16, outside every M5
- *    buffer. When accesses at X + c0 and X + c run together (one block,
- *    nothing between them that ends the invocation), a shader that executes
- *    them on such offsets has undefined behaviour, so all of them may share
- *    the index X + c0 with byte offsets c - c0.
+ * 2. Other offsets X + c (M5 only; skipped when full_u32_range is true), such
+ *    as byte buffers addressed by the shader itself or array elements whose
+ *    stride is not a power of two (the 18-byte blocks of a quantized matrix,
+ *    read 16 bits at a time), indexed in bytes. zext(X + c) = zext(X + c0) +
+ *    (c - c0) unless X + c wraps between them; then one of the two offsets is
+ *    past 2^32 - 2^16, outside every M5 buffer. When accesses at X + c0 and
+ *    X + c run together (one block, nothing between them that ends the
+ *    invocation), a shader that executes them on such offsets has undefined
+ *    behaviour, so all of them may share the index X + c0 with byte offsets
+ *    c - c0.
  */
 
 #include "agx_nir.h"
@@ -158,9 +164,18 @@ match_array(struct access *a)
    return false;
 }
 
-/* Case 1: base + u2u64(amul(iadd(i, #c), #s)). */
+/* Case 1: base + u2u64(amul(iadd(i, #c), #s)).
+ *
+ * When full_u32_range is true (AGX3B 4 GiB bindings), valid indices satisfy
+ * 0 <= i + c < 2^32 / s:
+ * - For s >= 4 (log_s >= 2), 0 <= i + c < 2^30 and |c| <= 8192, so i stays
+ *   strictly within signed int32_t and sext(i) * s + c * s is exact for both
+ *   positive and negative c.
+ * - For s == 2 (log_s == 1), 0 <= i + c < 2^31, so sext(i) is exact whenever
+ *   c >= 0 (i <= 2^31 - 1 and i >= -16384); negative c could wrap i to 2^31.
+ * - For s == 1 (log_s == 0), valid i + c can reach 2^32 - 1, so skip. */
 static bool
-fold_array_element(nir_builder *b, struct access *a)
+fold_array_element(nir_builder *b, struct access *a, bool full_u32_range)
 {
    nir_scalar off = nir_scalar_chase_movs(nir_get_scalar(a->offset, 0));
    if (!agx_lin_is_op(off, nir_op_amul))
@@ -181,6 +196,8 @@ fold_array_element(nir_builder *b, struct access *a)
       const unsigned log_s = util_logbase2_64(s);
       if (log_s < format_shift || log_s > format_shift + 2)
          return false;
+      if (full_u32_range && log_s == 0)
+         return false;
 
       for (unsigned j = 0; j < 2; ++j) {
          nir_scalar k = nir_scalar_chase_alu_src(index, j);
@@ -189,6 +206,8 @@ fold_array_element(nir_builder *b, struct access *a)
             continue;
          const int64_t byte_offset = nir_scalar_as_int(k) * (int64_t)s;
          if (byte_offset < INT16_MIN || byte_offset > INT16_MAX)
+            return false;
+         if (full_u32_range && log_s == 1 && byte_offset < 0)
             return false;
          b->cursor = nir_before_instr(&a->intr->instr);
          emit_native(b, a->intr, a->base, nir_channel(b, rest.def, rest.comp),
@@ -220,7 +239,7 @@ ends_invocation(nir_instr *instr)
 
 static bool
 fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
-           bool soft_fault)
+           bool soft_fault, bool full_u32_range)
 {
    bool progress = false;
    util_dynarray_clear(list);
@@ -248,10 +267,11 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
        * program accesses. With soft faults (and unchecked offsets),
        * set_speculate() marks every access ACCESS_CAN_SPECULATE; folding
        * stays sound when byte-sibling groups sign-extend their shared index
-       * (valid M5 buffer offsets lie in [0, 2^31), so
-       * sext(X + cmin) + (c - cmin) == zext(X + c) for every executed lane
-       * even if an earlier sibling was hoisted from a guard, while soft
-       * faults absorb out-of-bounds reads on discarded lanes). */
+       * (valid M5 buffer offsets lie in [0, 2^31), while full_u32_range skips
+       * byte siblings entirely, so sext(X + cmin) + (c - cmin) == zext(X + c)
+       * for every executed lane even if an earlier sibling was hoisted from a
+       * guard, while soft faults absorb out-of-bounds reads on discarded
+       * lanes). */
       if (!soft_fault && (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
          continue;
 
@@ -262,10 +282,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       a.lin = (struct lin){.valid = true};
       if (match_array(&a)) {
          lin_parse(&a.lin, a.index, 1, 8);
-      } else if (access_bit_size(intr) == 8) {
-         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       } else {
-         continue;
+         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       }
       if (!a.lin.valid || a.lin.n == 0)
          continue;
@@ -284,7 +302,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
 
       /* The group of i: same base and terms; array elements of one stride,
-       * or bytes in one segment. */
+       * or byte-indexed offsets in one segment. */
       unsigned members[64], m = 0;
       uint32_t cmin = acc[i].lin.constant;
       for (unsigned j = i; j < n && m < ARRAY_SIZE(members); ++j) {
@@ -310,17 +328,30 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          distinct |= acc[members[k]].lin.constant != acc[members[0]].lin.constant;
       if (m < 2 || !distinct) {
          /* A lone array element still folds its own constant addend. */
-         if (acc[i].array && fold_array_element(b, &acc[i]))
+         if (acc[i].array && fold_array_element(b, &acc[i], full_u32_range))
             progress = true;
          continue;
       }
 
+      /* Replacing an earlier access of the block also replaced its result,
+       * which may be what indexes this group: idx = a[i + 1]; b[idx] + b[idx + 3].
+       * The address still names the current value; read it again. */
+      ASSERTED bool still_matches =
+         split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
+                       &acc[i].offset) &&
+         (!acc[i].array || match_array(&acc[i]));
+      assert(still_matches);
+
       if (acc[i].array) {
          /* Array elements X + c of one array, as unrolled iterations read
-          * them: one index X + cmin, sign-extended (valid indices are
-          * nonnegative and below 2^31 / stride, so X + cmin, at most
-          * c - cmin below a valid index, does not overflow), and byte
-          * offsets (c - cmin) * stride. */
+          * them: one index X + cmin, sign-extended, and non-negative byte
+          * offsets (c - cmin) * stride. On full_u32_range (4 GiB bindings),
+          * valid indices have 0 <= X + c < 2^32 / stride <= 2^31 whenever
+          * log_stride >= 1, and X + cmin <= X + c keeps X + cmin in int32_t;
+          * skip byte arrays (log_stride == 0) whose valid index can reach
+          * 2^32 - 1. */
+         if (full_u32_range && acc[i].log_stride == 0)
+            continue;
          b->cursor = nir_before_instr(&acc[i].intr->instr);
          nir_def *index =
             nir_iadd_imm(b, nir_channel(b, acc[i].index.def, acc[i].index.comp),
@@ -339,6 +370,12 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
       }
 
+      /* Byte-indexed siblings rely on offsets staying below 2^31 (when
+       * sign-extended) or 2^32 - 2^16 (when zero-extended), which holds on M5's
+       * 2 GiB binding limit but not on full 4 GiB AGX3B bindings. */
+      if (full_u32_range)
+         continue;
+
       /* The shared index X + cmin, computed at the first access (i): its
        * offset value dominates every later one in the block. Sign-extend the
        * shared index when any member is speculatable so a hoisted earlier
@@ -353,7 +390,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                                     (uint32_t)(cmin - acc[i].lin.constant));
       for (unsigned k = 0; k < m; ++k) {
          struct access *a = &acc[members[k]];
-         emit_native(b, a->intr, a->base, index, 0,
+         emit_native(b, a->intr, a->base, index,
+                     access_bit_size(a->intr) == 8 ? 0
+                                                   : AGX_NIR_MEMORY_INDEX_BYTES,
                      (int32_t)(a->lin.constant - cmin), any_speculative);
       }
       progress = true;
@@ -365,7 +404,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
 }
 
 bool
-agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
+agx_nir_fold_m5_offsets_ex(nir_shader *shader, bool soft_fault,
+                           bool full_u32_range)
 {
    bool any = false;
    struct util_dynarray list;
@@ -376,10 +416,16 @@ agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
       nir_builder b = nir_builder_create(impl);
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= fold_block(&b, block, &list, soft_fault);
+         progress |= fold_block(&b, block, &list, soft_fault, full_u32_range);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
    util_dynarray_fini(&list);
    return any;
+}
+
+bool
+agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
+{
+   return agx_nir_fold_m5_offsets_ex(shader, soft_fault, false);
 }

@@ -489,4 +489,214 @@ TEST(LowerAddressCheckedOffsets, ZeroExtendedByteOffsetGuardProof)
    EXPECT_EQ(run_s32_loop(0, 32, 16u), 0);
 }
 
+TEST(LowerAddressCheckedOffsets, UnsupportedExitConditionGivesNoProof)
+{
+   /* The loop exit proves `iv + 224` cannot wrap only when it is a recognized
+    * comparison. An exit on an unsupported unary op (fisfinite) proves
+    * nothing, so the constant byte offset must not fold. */
+   for (bool unary : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "unary-exit");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *limit = nir_bcsel(&b, nir_uge(&b, n, nir_imm_int(&b, 224)),
+                                 nir_iadd_imm(&b, n, -224), nir_imm_int(&b, 0));
+
+      nir_variable *iv_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *sum_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+      nir_store_var(&b, iv_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, sum_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *iv = nir_load_var(&b, iv_var);
+      nir_break_if(&b, unary ? nir_fisfinite(&b, nir_ixor(&b, iv, n))
+                             : nir_uge(&b, iv, limit));
+      nir_def *idx = nir_iadd_imm(&b, iv, 224);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, idx), 3));
+      nir_def *v = nir_load_global(&b, 2, 32, addr, .align_mul = 8);
+      nir_store_var(&b, sum_var,
+                    nir_iadd(&b, nir_load_var(&b, sum_var), nir_channel(&b, v, 0)),
+                    1);
+      nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 256), 1);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_load_var(&b, sum_var), out, .align_mul = 4);
+      nir_lower_vars_to_ssa(b.shader);
+      agx_nir_lower_address(b.shader, true, true, false);
+      nir_validate_shader(b.shader, "unary-exit");
+
+      int16_t folded = 0;
+      bool found = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_load_agx)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            folded = (int16_t)(nir_intrinsic_base(ld) >>
+                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+            found = true;
+         }
+      }
+      EXPECT_TRUE(found) << "unary=" << unary;
+      EXPECT_EQ(folded, unary ? 0 : 1792) << "unary=" << unary;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerAddressCheckedOffsets, Agx3bByteScaleFoldKeepsZeroExtendPast2GiB)
+{
+   /* On AGX3B, storage bindings reach UINT32_MAX (4 GiB). Folding a constant
+    * element addend into a byte-scale (scale == 0) access must keep the index
+    * zero-extended so offsets >= 2 GiB (e.g. x = 63161284, stride 34, member 5
+    * -> byte 2,147,483,729) do not wrap 4 GiB low, and must only fold when the
+    * element addend provably does not wrap 32-bit unsigned. */
+   for (bool shifted : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b-byte-zext");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *idx = shifted ? nir_ushr_imm(&b, y, 5) : y;
+      nir_def *off =
+         nir_iadd_imm(&b, nir_amul(&b, nir_iadd_imm(&b, idx, 2), nir_imm_int(&b, 34)), 5);
+      nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, off));
+      nir_def *v = nir_load_global(&b, 1, 8, addr, .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), out, .align_mul = 4);
+
+      agx_nir_lower_address_ex(b.shader, true, true, false, true);
+      nir_validate_shader(b.shader, "agx3b-byte-zext");
+
+      bool found = false;
+      int16_t folded = 0;
+      bool sext = true;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_load_agx)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            folded = (int16_t)(nir_intrinsic_base(ld) >>
+                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+            sext = nir_intrinsic_sign_extend(ld);
+            found = true;
+         }
+      }
+      EXPECT_TRUE(found) << "shifted=" << shifted;
+      EXPECT_FALSE(sext) << "shifted=" << shifted;
+      EXPECT_EQ(folded, shifted ? 73 : 5) << "shifted=" << shifted;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerAddressCheckedOffsets, Agx3bScale1NegativeAddendPast2GiB)
+{
+   /* On AGX3B (4 GiB bindings), a 16-bit load at element scale (scale == 1)
+    * using zero-extended amul(i - 1, 3) has valid element indices up to
+    * 2^31 - 1 (e.g. i = 715827883 -> (i - 1) * 3 = 2147483646 -> byte
+    * 4294967292). Folding c = -1 with sign_extend = true would turn i * 3 =
+    * 0x80000001 negative and address 8 GiB too low, so c < 0 must not fold
+    * at scale == 1 under full_u32_range, while c > 0 stays exact. */
+   const uint64_t p = 0x0000123400000000ull;
+   for (int32_t k : {-1, 1}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b-scale1");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *i = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *elem = nir_amul(&b, nir_iadd_imm(&b, i, k), nir_imm_int(&b, 3));
+      nir_def *addr = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, elem), 1));
+      nir_def *v = nir_load_global(&b, 1, 16, addr, .align_mul = 2);
+      nir_store_global(&b, nir_u2u32(&b, v), out, .align_mul = 4);
+
+      agx_nir_lower_address_ex(b.shader, true, true, false, true);
+      nir_validate_shader(b.shader, "agx3b-scale1");
+
+      nir_intrinsic_instr *ld = nullptr;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_agx)
+               ld = nir_instr_as_intrinsic(instr);
+         }
+      }
+      ASSERT_NE(ld, nullptr) << "k=" << k;
+      int16_t folded =
+         (int16_t)(nir_intrinsic_base(ld) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      bool sext = nir_intrinsic_sign_extend(ld);
+      if (k < 0) {
+         EXPECT_EQ(folded, 0);
+         EXPECT_FALSE(sext);
+      } else {
+         EXPECT_EQ(folded, 6);
+         EXPECT_TRUE(sext);
+      }
+      const uint32_t x = k < 0 ? 715827883u : 715827881u;
+      b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+      nir_def_rewrite_uses(base, nir_imm_int64(&b, p));
+      nir_def_rewrite_uses(i, nir_imm_int(&b, x));
+      nir_opt_constant_folding(b.shader);
+      ASSERT_TRUE(nir_src_is_const(ld->src[0]) && nir_src_is_const(ld->src[1]))
+         << "k=" << k;
+      const struct access acc = {16, 1, LOAD};
+      EXPECT_EQ(lowered_address(ld, 0, acc), p + 4294967292ull) << "k=" << k;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerAddressCheckedOffsets, ShiftedIndexBindingRangeBound)
+{
+   /* Stride 18 at shift 5 spans 2^27 * 18 = 2.25 GiB across a wrap: safe under
+    * M5's 2^31 binding limit, unsafe under AGX3B's 2^32 limit. Stride 34 at
+    * shift 5 spans 4.25 GiB: safe under both. */
+   struct {
+      uint32_t stride;
+      uint64_t range;
+      bool expect;
+   } cases[] = {
+      {18, UINT64_C(1) << 31, true},
+      {18, UINT64_C(1) << 32, false},
+      {34, UINT64_C(1) << 32, true},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-range");
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+         .align_mul = 16);
+      nir_def *base =
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1));
+      nir_def *s0 = nir_ushr_imm(&b, y, 5);
+      nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 64), 5);
+      nir_def *a0 = nir_iadd(
+         &b, base,
+         nir_u2u64(&b, nir_iadd_imm(&b, nir_amul(&b, s0, nir_imm_int(&b, tc.stride)), 5)));
+      nir_def *a1 = nir_iadd(
+         &b, base,
+         nir_u2u64(&b, nir_iadd_imm(&b, nir_amul(&b, s1, nir_imm_int(&b, tc.stride)), 5)));
+      nir_def *v0 = nir_load_global(&b, 1, 8, a0, .align_mul = 1);
+      nir_def *v1 = nir_load_global(&b, 1, 8, a1, .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       out, .align_mul = 4);
+
+      bool progress = agx_nir_opt_shifted_index(b.shader, tc.range);
+      nir_validate_shader(b.shader, "shifted-range");
+      EXPECT_EQ(progress, tc.expect)
+         << "stride=" << tc.stride << " range=" << tc.range;
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

@@ -20,15 +20,8 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return (uint8_t *)current + AGX_CDM_STREAM_LINK_LENGTH;
 }
 
-/* The streams here record no alias sites (hk_cs::alias_sites stays zero), so
- * the merge never moves any. */
-void
-hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
-                               const void *from_end, uint8_t *to, size_t skip)
-{
-   assert(!"no alias sites are recorded");
-}
-
+/* The streams here record no sparse sites (hk_cs::sparse_sites stays zero),
+ * so the merge never moves any. */
 void
 hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
                                 const void *from_end, uint8_t *to, size_t skip)
@@ -119,6 +112,52 @@ init_opener(struct hk_cs *cs, uint8_t *bytes, size_t size, bool memory,
    }
 }
 
+/* Patch sites and the pin move with the words an inline merge copies; a site
+ * on b's folded opening barrier moves to a's trailing record, and a pin on
+ * a's tail stays where b adds nothing after it. */
+static void
+check_merge_alias_sites(void)
+{
+   static struct hk_cmd_buffer cmd;
+   uint8_t a_bytes[HK_CS_SPACE_PADDING + 256], b_bytes[64];
+   struct hk_cs a, b;
+   uint8_t *a_tail = a_bytes + LAUNCH_BYTES;
+
+   init_tail(&a, a_bytes, sizeof(a_bytes), false);
+   init_opener(&b, b_bytes, sizeof(b_bytes), false, true);
+   agx3_cmdstream_store_le32(b_bytes + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES,
+                             plain_flush);
+   b.current = b_bytes + 2 * AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES;
+   b.strong_flush_end = b.alias_pin = b.current;
+   a.cmd = b.cmd = &cmd;
+   b.alias_sites = 2;
+   cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   const struct hk_alias_site opener = {(uint32_t *)b_bytes, memory_flush};
+   const struct hk_alias_site flush = {
+      (uint32_t *)(b_bytes + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES),
+      memory_flush};
+   util_dynarray_append(&cmd.alias_sites, opener);
+   util_dynarray_append(&cmd.alias_sites, flush);
+   hk_cs_merge_cdm(&a, &b);
+
+   const struct hk_alias_site *sites = cmd.alias_sites.data;
+   assert((uint8_t *)sites[0].word == a_tail);
+   assert((uint8_t *)sites[1].word ==
+          a_tail + AGX3_CDM_BARRIER_SIZE + LAUNCH_BYTES);
+   assert(word_at(sites[1].word) == plain_flush);
+   assert((uint8_t *)a.alias_pin ==
+          (uint8_t *)sites[1].word + AGX3_CDM_BARRIER_SIZE);
+   assert(a.alias_sites == 2);
+   util_dynarray_fini(&cmd.alias_sites);
+
+   init_tail(&a, a_bytes, sizeof(a_bytes), false);
+   init_opener(&b, b_bytes, sizeof(b_bytes), false, false);
+   a.cmd = b.cmd = &cmd;
+   a.alias_pin = a.current;
+   hk_cs_merge_cdm(&a, &b);
+   assert(a.alias_pin == a.current);
+}
+
 static void
 check_merge_memory_scope(void)
 {
@@ -206,7 +245,7 @@ check_as_contracts(void)
             ((bits & 1) ? DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS : 0) |
             ((bits & 2) ? DRM_ASAHI_FEATURE_RENDER_RAY_QUERY : 0) |
             ((bits & 4) ? DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD : 0);
-         assert(hk_g16s_as_enabled(&dev) == ((bits & 5) == 5));
+         assert(hk_gen1_as_only_enabled(&dev) == ((bits & 5) == 5));
          assert(hk_g17p_rt_enabled(&dev) == ((bits & 3) == 3));
          assert(hk_gen1_as_enabled(&dev) ==
                 (((bits & 5) == 5) || ((bits & 3) == 3)));
@@ -217,15 +256,15 @@ check_as_contracts(void)
    };
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
       dev.chip = chip;
-      if (chip != AGX_CHIP_G17P && chip != AGX_CHIP_G16G)
-         assert(!hk_g16s_as_enabled(&dev) && !hk_g17p_rt_enabled(&dev));
+      if (!agx_chip_native_agx3(chip))
+         assert(!hk_gen1_as_only_enabled(&dev) && !hk_g17p_rt_enabled(&dev));
    }
 }
 
-/* G16G takes the GEN1 contracts directly from the kernel feature bits:
- * EXACT_PRIOR_BARRIERS | RENDER_RAY_QUERY selects traversal, and
- * EXACT_PRIOR_BARRIERS | BOUNDED_AS_BUILD selects AS-only. RENDER_MESH_OUTPUT
- * changes neither. */
+/* Native AGX3B chips (G15*, G16G, G17P) take the GEN1 contracts directly from
+ * the kernel feature bits: EXACT_PRIOR_BARRIERS | RENDER_RAY_QUERY selects
+ * traversal, and EXACT_PRIOR_BARRIERS | BOUNDED_AS_BUILD selects AS-only.
+ * RENDER_MESH_OUTPUT changes neither. */
 static void
 check_g16g_as_contracts(void)
 {
@@ -241,25 +280,23 @@ check_g16g_as_contracts(void)
          ((bits & 8) ? DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT : 0);
       const bool rt = (bits & 3) == 3;
       const bool as_only = (bits & 5) == 5;
-      assert(!hk_g16s_as_enabled(&dev));
-      assert(hk_g16g_as_enabled(&dev) == as_only);
+      assert(hk_gen1_as_only_enabled(&dev) == as_only);
       assert(hk_g17p_rt_enabled(&dev) == rt);
       assert(hk_gen1_as_enabled(&dev) == (rt || as_only));
       assert(hk_gen1_rt_chip(&dev) == (rt || as_only));
    }
-   /* Other chips do not take the G16G/G17P GEN1 paths even with every bit. */
+   /* Non-native-AGX3 chips do not take the GEN1 paths even with every bit. */
    dev.params.features = UINT64_MAX;
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
       dev.chip = chip;
-      if (chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P)
+      if (agx_chip_native_agx3(chip))
          continue;
       assert(!hk_g17p_rt_enabled(&dev) && !hk_gen1_as_enabled(&dev) &&
              !hk_gen1_rt_chip(&dev));
    }
-   /* The GEN1 runtime's chips are G17P and G16G. */
+   /* The GEN1 runtime covers all native AGX3B chips (uAPI-gated). */
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip)
-      assert(agx_chip_gen1_rt(chip) ==
-             (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G));
+      assert(agx_chip_gen1_rt(chip) == agx_chip_native_agx3(chip));
    /* G17P keeps RT enabled as before. */
    dev.chip = AGX_CHIP_G17P;
    assert(hk_g17p_rt_enabled(&dev) && hk_gen1_rt_chip(&dev));
@@ -273,7 +310,7 @@ int main(void)
       assert(hk_shader_binary_version(chip) ==
              (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G17G ||
               chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
-              chip == AGX_CHIP_G17D ? 57 :
+              chip == AGX_CHIP_G17D ? 58 :
               chip <= AGX_CHIP_G15P ? 41 : 44));
    assert(hk_as_build_flags(AGX_CHIP_G17P, 0, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_RENDER_RAY_QUERY, true) == 0);
@@ -293,12 +330,13 @@ int main(void)
    /* Even a future kernel advertising every bit keeps zero flags on the
     * chips without the GEN1 builder. */
    for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_G17A; ++chip)
-      if (chip != AGX_CHIP_G17P && chip != AGX_CHIP_G16G)
+      if (!agx_chip_native_agx3(chip))
          assert(hk_as_build_flags(chip, UINT64_MAX, true) == 0);
    for (unsigned a = 0; a < 2; ++a)
       for (unsigned b = 0; b < 2; ++b)
          for (unsigned link = 0; link < 2; ++link)
             check_merge(a, b, link);
    check_merge_memory_scope();
+   check_merge_alias_sites();
    return 0;
 }

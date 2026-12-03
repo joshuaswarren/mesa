@@ -112,6 +112,10 @@ struct vk_command_buffer {
 
    /** State of the command buffer */
    enum mesa_vk_command_buffer_state state;
+   /* Common state stays pending until reset or re-recording. Successful
+    * admissions must never touch the command buffer after driver_submit. */
+   enum mesa_vk_command_buffer_state state_before_pending;
+   uint64_t pending_submits;
 
    /** Command buffer recording error state. */
    VkResult record_result;

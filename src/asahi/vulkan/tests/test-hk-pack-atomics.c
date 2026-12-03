@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hk_compute_kick.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -36,6 +37,12 @@ init_queue(struct hk_device *dev, struct hk_queue *queue, uint32_t family,
 int
 main(void)
 {
+   unsigned pending = 0;
+   CHECK(hk_compute_kick_take_due(&pending, 1, true) == 0);
+   CHECK(hk_compute_kick_take_due(&pending, 2, true) == 0);
+   CHECK(hk_compute_kick_take_due(&pending, 0, false) == 3);
+   CHECK(hk_compute_kick_take_due(&pending, 0, false) == 0);
+
    unsetenv("HK_PACK_ATOMICS");
    unsetenv("ASAHI_M5_PACK_ATOMICS");
 
@@ -47,7 +54,7 @@ main(void)
    dev->vk.physical = &pdev->vk;
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NATIVE;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = AGX_CHIP_G17P;
    dev->dev.fd = -1;
 
@@ -79,12 +86,38 @@ main(void)
    dev->host_as.queue = NULL;
    vk_queue_finish(&host_as.vk);
 
-   /* A watched compute-kick queue runs an extra kernel queue outside
-    * dev->vk.queues and must disable packed atomics. */
+   /* A watched compute-kick queue without an initialized dormant kicker or
+    * with an activated kick queue must disable packed atomics. While the
+    * kicker is dormant (compute_kick != NULL, compute_kick_queues == 0),
+    * single-queue packed atomics stay allowed (guarded against activation by
+    * hk_compute_kick_pack_atomics_{begin,end}()). */
    q0.kick.watched = true;
    CHECK(!hk_pack_atomics_allowed(dev, &q0));
+   dev->compute_kick = (struct hk_compute_kick *)(uintptr_t)0x1;
+   dev->compute_kick_queues = 0;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   dev->compute_kick_queues = 1;
+   CHECK(!hk_pack_atomics_allowed(dev, &q0));
+   dev->compute_kick_queues = 0;
+   dev->compute_kick = NULL;
    q0.kick.watched = false;
    CHECK(hk_pack_atomics_allowed(dev, &q0));
+
+   /* M5 (G17C) shares the same single-kernel-queue invariant as G17P:
+    * default-on with one queue and dormant kicker, disabled with a second
+    * non-emulated queue or active kick queue. */
+   dev->dev.chip = AGX_CHIP_G17C;
+   dev->compute_kick = (struct hk_compute_kick *)(uintptr_t)0x1;
+   q0.kick.watched = true;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   init_queue(dev, &q1, 1, UINT32_MAX);
+   CHECK(!hk_pack_atomics_allowed(dev, &q0));
+   vk_queue_finish(&q1.vk);
+   dev->compute_kick_queues = 1;
+   CHECK(!hk_pack_atomics_allowed(dev, &q0));
+   dev->compute_kick_queues = 0;
+   dev->compute_kick = NULL;
+   q0.kick.watched = false;
 
    /* G16G serializes all compute commands of a VM on one firmware queue, so a
     * second VkQueue does not block packed atomics there. */
@@ -94,6 +127,7 @@ main(void)
    vk_queue_finish(&q1.vk);
 
    vk_queue_finish(&q0.vk);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(pdev);
    free(dev);

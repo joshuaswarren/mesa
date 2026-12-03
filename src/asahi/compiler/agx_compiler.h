@@ -565,6 +565,24 @@ agx_is_vertex_store(const agx_instr *I)
           I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
 }
 
+static inline bool
+agx_is_shuffle(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
 {
@@ -638,12 +656,6 @@ typedef struct {
    mesa_shader_stage stage;
    struct util_dynarray collect_split_hints;
    bool is_preamble;
-
-   /* G17G second attempt after a packer refusal: keep float constants in
-    * registers instead of inlining them as minifloat immediates. The
-    * register forms of the float ALU, compare-select and compare-branch are
-    * grounded; many immediate shapes are not. */
-   bool agx3_reg_float_consts;
    bool uniforms_written;
    /* The spiller reloaded a value by repeating its device load */
    bool spilled_by_load;
@@ -826,12 +838,15 @@ typedef struct {
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
    bool ra_mem_exhausted;
-   /* Disable the optional sampled-compute occupancy cap on a retry after a
-    * capped allocation failed (including on RA_MEM exhaustion). */
-   bool disable_sampled_cap;
-   /* Set by agx_ra_impl() when agx_sampled_compute_register_cap() actually
-    * lowered max_possible_regs on this attempt. */
+   /* Which optional sampled-compute occupancy cap this attempt may apply:
+    * AGX_SAMPLED_CAP_TIGHT first, AGX_SAMPLED_CAP_LOOSE on a retry after the
+    * tight cap failed or spilled too much, AGX_SAMPLED_CAP_OFF (the whole
+    * file) after the loose one did (including on RA_MEM exhaustion). */
+   unsigned sampled_cap_level;
+   /* Set by agx_ra_impl() when a sampled-compute cap actually lowered
+    * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
+   unsigned sampled_cap_applied_level;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;
@@ -1317,20 +1332,39 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
    UNREACHABLE("Invalid cursor option");
 }
 
+/* Coordinate word c of a texel fetch or sample: that word of its coordinate
+ * vector, or its own scalar source when it takes split coordinates. */
+static inline agx_index
+agx3_tex_coord(const agx_instr *I, unsigned c)
+{
+   if (I->agx3_split_coords)
+      return c ? I->src[c + 5] : I->src[0];
+   agx_index coord = I->src[0];
+   coord.value += 2 * c;
+   coord.channels_m1 = 0;
+   return coord;
+}
+
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
+/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
+ * (agx3_uniform_float_encode). */
+bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
 
-/* Whether replacing source s of an M5 main-program 32-bit ICMPSEL with
- * `uniform` gives a native uniform-operand form (agx3_isel_encode). */
-bool agx3_m5_isel_accepts_uniform(const agx_context *ctx, const agx_instr *I,
-                                  unsigned s, unsigned uniform,
-                                  enum agx_size size);
+/* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
+ * (agx3_isel_encode). */
+bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
+
+/* Whether an M5 main-program 32-bit FCMPSEL is a native uniform-operand form
+ * (agx3_alu_fcmp_select32_gpu1). */
+bool agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
                                enum agx_opcode op, unsigned src_index,
@@ -1355,6 +1389,12 @@ bool agx_compile_shader_nir_without_select_shifted_half(
 void agx_lower_spill(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
+const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
+                                       const agx_instr *fetch,
+                                       bool allow_samples);
+const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
+                                        const agx_instr *sample,
+                                        bool allow_interleaved);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
@@ -1722,7 +1762,8 @@ void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
-bool agx_lower_g17g_retry_float_operands(agx_context *ctx);
+bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
+bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */

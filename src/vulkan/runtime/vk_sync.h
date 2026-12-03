@@ -23,10 +23,12 @@
 #ifndef VK_SYNC_H
 #define VK_SYNC_H
 
+#include <stdalign.h>
 #include <stdbool.h>
 #include <vulkan/vulkan_core.h>
 
 #include "util/macros.h"
+#include "util/u_atomic.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -346,8 +348,41 @@ struct vk_sync {
     * advances the generation both before and after it touches the payload,
     * so a signal that overlaps one of them never marks the sync pending.
     */
-   uint64_t pending_value;
+   alignas(8) uint64_t pending_value;
+
+   /** Highest timeline value signaled purely from the CPU (including
+    * initial_value) on a non-shareable, non-shared timeline sync.
+    */
+   alignas(8) uint64_t cpu_signaled_value;
+
+   /** Set before any GPU submission or payload copy installs a fence on this
+    * sync, or when its payload is cleared/imported.  Once set, waits must not
+    * be elided via cpu_signaled_value because an earlier GPU fence in the
+    * timeline chain may still be unsignaled.
+    */
+   uint32_t has_gpu_signal;
 };
+
+/* Sharing flags can change while the sync is in use by another thread. */
+static inline enum vk_sync_flags
+vk_sync_get_flags(const struct vk_sync *sync)
+{
+   return (enum vk_sync_flags)p_atomic_read(&sync->flags);
+}
+
+static inline void
+vk_sync_add_flags(struct vk_sync *sync, enum vk_sync_flags flags)
+{
+   enum vk_sync_flags old = vk_sync_get_flags(sync);
+   while ((old & flags) != flags) {
+      const enum vk_sync_flags next = (enum vk_sync_flags)(old | flags);
+      const enum vk_sync_flags seen =
+         (enum vk_sync_flags)p_atomic_cmpxchg(&sync->flags, old, next);
+      if (seen == old)
+         break;
+      old = seen;
+   }
+}
 
 /* See VkSemaphoreSubmitInfo */
 struct vk_sync_wait {
@@ -412,6 +447,29 @@ VkResult MUST_CHECK vk_sync_wait_many(struct vk_device *device,
                                       enum vk_sync_wait_flags wait_flags,
                                       uint64_t abs_timeout_ns);
 
+/* Like vk_sync_wait_many(), but returns VK_ERROR_DEVICE_LOST once another
+ * thread records device loss. It polls for that loss only while a submission
+ * is parked inline on the device; otherwise it is a single wait.
+ */
+VkResult MUST_CHECK
+vk_sync_wait_many_loss_aware(struct vk_device *device,
+                            uint32_t wait_count,
+                            const struct vk_sync_wait *waits,
+                            enum vk_sync_wait_flags wait_flags,
+                            uint64_t abs_timeout_ns);
+
+/* For submit workers: always polls for device loss and driver status. */
+VkResult MUST_CHECK
+vk_sync_wait_many_loss_polled(struct vk_device *device,
+                              uint32_t wait_count,
+                              const struct vk_sync_wait *waits,
+                              enum vk_sync_wait_flags wait_flags,
+                              uint64_t abs_timeout_ns);
+
+VkResult MUST_CHECK
+vk_sync_wait_pending_from_host(struct vk_device *device, uint32_t count,
+                               const struct vk_sync_wait *waits);
+
 VkResult MUST_CHECK vk_sync_import_opaque_fd(struct vk_device *device,
                                              struct vk_sync *sync,
                                              int fd);
@@ -458,6 +516,10 @@ void vk_sync_pending_end(struct vk_sync *sync, bool note, uint64_t value,
                          uint64_t token);
 
 void vk_sync_clear_pending(struct vk_sync *sync);
+
+void vk_sync_note_gpu_signal(struct vk_sync *sync);
+
+bool vk_sync_is_private(const struct vk_sync *sync);
 
 bool vk_sync_wait_is_known_pending(struct vk_sync *sync,
                                    uint64_t wait_value);

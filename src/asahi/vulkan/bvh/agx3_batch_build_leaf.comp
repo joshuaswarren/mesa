@@ -5,8 +5,10 @@
 #define VK_BATCH_LEAVES 1
 /* An M5 image starts at the reference rounded up to its 1 KiB alignment
  * (hk_as_native_va()): the reference itself is the structure's buffer
- * address, which may be 256-byte aligned. */
-#define VK_BVH_AS_ADDRESS(reference) (((reference) + 1023ul) & ~1023ul)
+ * address, which may be 256-byte aligned. The IR keeps the reference for
+ * serialization, and the encoder resolves it to the image. */
+#include "../../libagx/m5_as_metadata.h"
+#define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
 uvec3 batch_global_id;
 #define gl_GlobalInvocationID batch_global_id
 #define main build_leaf_body

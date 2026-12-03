@@ -73,3 +73,15 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         VkDeviceAddress envelope_status);
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
+void
+hk_m5_native_build_config(VkDevice device,
+                          struct vk_acceleration_structure_build_state *state);
+VkDeviceSize
+hk_m5_get_as_size(VkDevice _device,
+                  const struct vk_acceleration_structure_build_state *state);
+VkDeviceSize
+hk_m5_encode_scratch_size(VkDevice _device,
+                          const struct vk_acceleration_structure_build_state *state);
+VkDeviceSize
+hk_m5_update_scratch_size(VkDevice device,
+                          const struct vk_acceleration_structure_build_state *state);
