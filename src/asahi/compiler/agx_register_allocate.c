@@ -1326,6 +1326,9 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * so where a value goes no longer changes the register count. Put values
  * without a bank constraint above the low bank there, within the registers
  * already used, unless they feed a low-bank collect.
+ *
+ * G15 and G16G keep lowest first: on G16G this makes the loops of
+ * GPUBench compute.uber 16-26% larger.
  */
 #define G17P_LOW_BANK_HALVES 128
 
@@ -2281,7 +2284,7 @@ static bool
 pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -2318,7 +2321,7 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                    unsigned count, unsigned align, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[d]);

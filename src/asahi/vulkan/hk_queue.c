@@ -390,7 +390,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                                                 cs->m5_shader_writes_memory);
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
-       dev->dev.chip != AGX_CHIP_G17P) {
+       !agx_chip_native_hal200(dev->dev.chip)) {
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
    }
 

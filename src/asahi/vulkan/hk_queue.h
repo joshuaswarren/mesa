@@ -275,7 +275,7 @@ hk_queue_note_signalled(struct hk_queue *queue, uint64_t point)
 static inline bool
 hk_queue_uses_cumulative_signals(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL ||
           (dev->params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) != 0;
 }
 
