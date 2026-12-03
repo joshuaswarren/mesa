@@ -291,18 +291,24 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
           (dev->params.features & DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) != 0;
 }
 
+/* gpu_waits_token is what hk_gpu_waits_begin_submit() returned before the
+ * submit ioctl on the direct path; with forward it is unused. */
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   VkResult result, bool binary_eligible, uint64_t queue_point,
+   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
 {
    /* With fallback transfers, this is where the payload becomes visible.
-    * The direct path already holds the lock from before the submit ioctl. */
+    * The direct path began before the submit ioctl. */
    if (forward) {
-      hk_gpu_waits_begin_submit(dev, submit->signal_count);
-      if (result != VK_SUCCESS)
+      gpu_waits_token = 0;
+      if (result == VK_SUCCESS)
+         gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                     submit->signals);
+      else
          hk_gpu_waits_forget_submit_signals(dev, submit->signal_count,
                                            submit->signals);
       const VkResult signal_result = forward(dev, queue, submit);
@@ -310,8 +316,9 @@ hk_queue_finish_submit_signals(
          result = signal_result;
    }
 
-   hk_gpu_waits_end_submit(dev, queue, submit->signal_count, submit->signals,
-                           result, binary_eligible, queue_point);
+   hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
+                           submit->signals, result, binary_eligible,
+                           queue_point);
    return result;
 }
 
