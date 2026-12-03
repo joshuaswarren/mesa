@@ -14243,6 +14243,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       spec_progress || any_flattened || addr_progress || sub_progress ||
       pre_alg_progress || progress;
 
+   /* Fold constant byte offsets and redundant shifts exposed by post-address
+    * algebraic/subgroup cleanup on AGX3 loads and stores. */
+   if (byte_indices || m5) {
+      bool late_off = false;
+      NIR_PASS(late_off, nir, agx_nir_fold_agx_byte_offsets, checked_offsets);
+      if (late_off) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
    /* Merge nested early-exit branches sharing an identical fallback arm and
     * fold redundant range-bound disjunctions before reassociation and preamble
     * formation so combined bounds hoist cleanly. */

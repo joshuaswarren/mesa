@@ -699,4 +699,172 @@ TEST(LowerAddressCheckedOffsets, ShiftedIndexBindingRangeBound)
    }
 }
 
+TEST(LowerAddressCheckedOffsets, TrailingZeroAndUshrElisionUnderCheckedOffsets)
+{
+   auto run_case = [&](unsigned shift, uint32_t addend, bool use_ushr,
+                       bool use_ior) -> std::pair<uint32_t, int16_t> {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "checked-tz");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *aligned = nir_ishl_imm(&b, idx, shift);
+      nir_def *off = use_ior ? nir_ior_imm(&b, aligned, addend)
+                             : nir_iadd_imm(&b, aligned, addend);
+      nir_def *addr;
+      if (use_ushr) {
+         nir_def *words = nir_ushr_imm(&b, off, 2);
+         addr = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, words), 2));
+      } else {
+         addr = nir_iadd(&b, base, nir_u2u64(&b, off));
+      }
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_store_global(&b, v, out, .align_mul = 4);
+
+      agx_nir_lower_address(b.shader, true, true, true);
+      nir_validate_shader(b.shader, "checked-tz");
+
+      uint32_t flags = 0;
+      int16_t boff = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_load_agx)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            EXPECT_FALSE(nir_intrinsic_sign_extend(ld));
+            uint32_t mb = nir_intrinsic_base(ld);
+            flags = mb & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+            boff = (int16_t)(mb >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         }
+      }
+      ralloc_free(b.shader);
+      return {flags, boff};
+   };
+
+   /* Positive: 6 trailing zeros guarantee +16, |24, and ushr(+40, 2) cannot wrap. */
+   auto r_iadd = run_case(6, 16, false, false);
+   EXPECT_EQ(r_iadd.first, AGX_NIR_MEMORY_INDEX_BYTES);
+   EXPECT_EQ(r_iadd.second, 16);
+
+   auto r_ior = run_case(6, 24, false, true);
+   EXPECT_EQ(r_ior.first, AGX_NIR_MEMORY_INDEX_BYTES);
+   EXPECT_EQ(r_ior.second, 24);
+
+   auto r_ushr = run_case(6, 40, true, false);
+   EXPECT_EQ(r_ushr.first, AGX_NIR_MEMORY_INDEX_BYTES);
+   EXPECT_EQ(r_ushr.second, 40);
+
+   /* Negative control: only 2 trailing zeros, so +4 can wrap 0xfffffffc -> 0. */
+   auto r_wrap = run_case(2, 4, false, false);
+   EXPECT_EQ(r_wrap.first, AGX_NIR_MEMORY_INDEX_BYTES);
+   EXPECT_EQ(r_wrap.second, 0);
+}
+
+TEST(LowerAddressCheckedOffsets, ShareNearbyMaskAndLateByteOffsetFold)
+{
+   /* 1. Nearby mask sharing: ushr(iadd(raw, 16), 2) shares `raw & ~3` with a
+    * subsequent bounds check in the same block. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nearby-mask");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *raw = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *words = nir_ushr_imm(&b, nir_iadd_imm(&b, raw, 16), 2);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, words), 2));
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *masked = nir_iand_imm(&b, raw, ~3u);
+      nir_def *res = nir_iadd(&b, v, masked);
+      nir_store_global(&b, res, out, .align_mul = 4);
+
+      agx_nir_lower_address(b.shader, true, true, true);
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "nearby-mask");
+
+      bool saw_ushr = false;
+      bool saw_byte_load = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_ushr)
+               saw_ushr = true;
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_agx) {
+               uint32_t mb = nir_intrinsic_base(nir_instr_as_intrinsic(instr));
+               saw_byte_load = (mb & AGX_NIR_MEMORY_INDEX_BYTES) != 0;
+            }
+         }
+      }
+      EXPECT_FALSE(saw_ushr);
+      EXPECT_TRUE(saw_byte_load);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Late byte-offset fold on already-lowered load_agx: folds (x << 6) + 40
+    * under checked_offsets, refuses (x << 2) + 4. */
+   for (unsigned shift : {6u, 2u}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "late-fold");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      uint32_t addend = shift == 6u ? 40u : 4u;
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, shift), addend);
+      nir_def *v = nir_load_agx(&b, 1, 32, base, off,
+                                .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                                .format = PIPE_FORMAT_R32_UINT);
+      nir_store_global(&b, v, out, .align_mul = 4);
+
+      bool changed = agx_nir_fold_agx_byte_offsets(b.shader, true);
+      nir_validate_shader(b.shader, "late-fold");
+      EXPECT_EQ(changed, shift == 6u);
+      nir_intrinsic_instr *ld = nir_def_as_intrinsic(v);
+      int16_t boff = (int16_t)(nir_intrinsic_base(ld) >>
+                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      EXPECT_EQ(boff, shift == 6u ? 40 : 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Sign-extended masked add at the 32-bit sign boundary (x = 0x1fffffff):
+    * ((x << 2) + 4) & ~3u wraps to 0x80000000 (-2^31 when sign-extended), so
+    * +4 must NOT be folded outside i2i64 under either checked or unchecked. */
+   for (bool checked : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sext-sign-boundary");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *sum = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), 4);
+      nir_def *masked = nir_iand_imm(&b, sum, ~3u);
+      nir_def *addr = nir_iadd(&b, base, nir_i2i64(&b, masked));
+      nir_def *v = nir_load_global(&b, 1, 8, addr, .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), out, .align_mul = 4);
+
+      agx_nir_lower_address(b.shader, true, true, checked);
+      nir_validate_shader(b.shader, "sext-sign-boundary");
+
+      bool saw_load = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_agx)
+               continue;
+            saw_load = true;
+            int16_t boff = (int16_t)(nir_intrinsic_base(intr) >>
+                                     AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+            EXPECT_EQ(boff, 0) << "checked=" << checked;
+         }
+      }
+      EXPECT_TRUE(saw_load);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
