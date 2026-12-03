@@ -5282,12 +5282,21 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
     * NIR passes can leave such an imadshl_agx, e.g. imadshl_agx(0, 192, c, 0)
     * once the bitfield slices fold a ushr to 0. Emitted as is, that is an
     * imad of two immediates, which AGX3 cannot encode.
+    *
+    * imsubshl_agx negates c, and AGX3 subtracts a shifted register only from
+    * another register, so keep the zero of -(c << shift) in one.
     */
    if ((nir_src_is_const(alu->src[0].src) &&
         nir_alu_src_as_uint(alu->src[0]) == 0) ||
        (nir_src_is_const(alu->src[1].src) &&
-        nir_alu_src_as_uint(alu->src[1]) == 0))
-      return agx_iadd_to(b, dst, agx_immediate(0), s2, shift);
+        nir_alu_src_as_uint(alu->src[1]) == 0)) {
+      agx_index zero = agx_immediate(0);
+
+      if (s2.neg && agx_isa_is_agx3(b->shader->key->dev.encoding))
+         zero = agx_mov_imm(b, alu->def.bit_size, 0);
+
+      return agx_iadd_to(b, dst, zero, s2, shift);
+   }
 
    /* Emit iadd if possible, else imad */
    if (nir_src_is_const(alu->src[1].src) &&
