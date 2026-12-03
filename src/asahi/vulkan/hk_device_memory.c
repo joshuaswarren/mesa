@@ -35,15 +35,26 @@
  * max(1 GiB, 2% of RAM) available. Applications that allocate per tensor
  * (tens of MiB per call) are covered. Smaller allocations always pass:
  * below the reserve every vkAllocateMemory would fail, including ones the
- * compositor needs.
+ * compositor needs. heapBudget leaves out the same reserve.
  */
 #define HK_MEMORY_RESERVE_MIN   (1ull << 30)
 #define HK_MEMORY_CHECK_MIN     (1ull << 20)
 
+uint64_t
+hk_memory_reserve(void)
+{
+   uint64_t total;
+   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
+   if (os_get_total_physical_memory(&total))
+      reserve = MAX2(reserve, total / 50);
+
+   return reserve;
+}
+
 static bool
 hk_system_memory_fits(uint64_t size)
 {
-   uint64_t available, total;
+   uint64_t available;
 
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
@@ -52,11 +63,7 @@ hk_system_memory_fits(uint64_t size)
    if (!os_get_available_system_memory(&available))
       return true;
 
-   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
-   if (os_get_total_physical_memory(&total))
-      reserve = MAX2(reserve, total / 50);
-
-   return available >= size + reserve;
+   return available >= size + hk_memory_reserve();
 }
 
 static bool
