@@ -2849,3 +2849,89 @@ TEST(AGX3UniformAlu, M5ModifiedFmaKeepsNativeMinifloatsInline)
 
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
+{
+   /* Exact-f16 constants compacted by agx_opt_compact_constants() and modified
+    * f32 constants promote directly to aligned f32 uniforms on M5 FADD/FMUL
+    * and FFMA addends without leaving speculative mov_imms when the uniform
+    * file is full. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+      /* 100.0h = 0x5640, exact in f16; -3.25f negated */
+      agx_index h100 = agx_mov_imm(b, 16, 0x5640u);
+      agx_index c325 = agx_mov_imm(b, 32, fui(3.25f));
+
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, h100);
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, h100);
+      agx_instr *fma = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), x, y, h100);
+      agx_instr *neg_mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, agx_neg(c325));
+
+      agx_opt_promote_constants(b->shader);
+
+      ASSERT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(mul->src[1].size, AGX_SIZE_32);
+      ASSERT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].size, AGX_SIZE_32);
+      ASSERT_EQ(fma->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fma->src[2].size, AGX_SIZE_32);
+      EXPECT_EQ(mul->src[1].value, add->src[1].value);
+      EXPECT_EQ(mul->src[1].value, fma->src[2].value);
+
+      ASSERT_EQ(neg_mul->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(neg_mul->src[1].size, AGX_SIZE_32);
+      EXPECT_FALSE(neg_mul->src[1].neg);
+      EXPECT_FALSE(neg_mul->src[1].abs);
+
+      uint32_t bits100 = 0, bits_neg = 0;
+      memcpy(&bits100,
+             &b->shader->rodata[mul->src[1].value -
+                                b->shader->out->rodata.base_uniform],
+             sizeof(bits100));
+      memcpy(&bits_neg,
+             &b->shader->rodata[neg_mul->src[1].value -
+                                b->shader->out->rodata.base_uniform],
+             sizeof(bits_neg));
+      EXPECT_EQ(bits100, fui(100.0f));
+      EXPECT_EQ(bits_neg, fui(-3.25f));
+      ralloc_free(mem);
+   }
+
+   /* When the uniform file is full, compacted f16 mov_imms stay untouched. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 512;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index h100 = agx_mov_imm(b, 16, 0x5640u);
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, h100);
+
+      agx_opt_promote_constants(b->shader);
+
+      EXPECT_EQ(mul->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(mul->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(mul->src[1].value, h100.value);
+      ralloc_free(mem);
+   }
+}
