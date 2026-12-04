@@ -593,3 +593,78 @@ TEST_F(SpillRepeatPair, LoopExitPenaltyProtectsHotLoopValues)
    EXPECT_EQ(loop_fills, 0u);
    EXPECT_GE(exit_fills, 1u);
 }
+
+
+TEST_F(SpillRepeatPair, RepeatsBfiAndIcmpOnAgx3)
+{
+   /* AGX3 repeats BFI, ICMP, and ROUNDEVEN instead of spilling to scratch. */
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index bfi_v = agx_bfi(b, s, c, agx_immediate(8), 0);
+   agx_index icmp_v = agx_icmp(b, s, agx_immediate(7), AGX_ICOND_ULT, false);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* s(2) + c(2) + q[4](8) + bfi_v(2) + icmp_v(1) + peak[2](4) = 19h > 16h;
+    * evicting bfi_v + icmp_v leaves 16h so nothing non-repeatable spills. */
+   agx_index peak[2] = { leaf(30), leaf(31) };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   agx_unit_test(b, bfi_v);
+   agx_unit_test(b, icmp_v);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsCollectFromLiveScalarsOnAgx3)
+{
+   /* When a multi-component COLLECT is evicted under pressure but its scalar
+    * components remain in registers, AGX3 reloads it by repeating the COLLECT
+    * rather than spilling and filling a vector scratch slot. */
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, vec, 2);
+   col->src[0] = s;
+   col->src[1] = c;
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* s(2) + c(2) + q[4](8) + vec(4) + peak[2](4) = 20h > 16h; evicting vec(4)
+    * leaves 16h, then local_store consumes vec and reloads it by repeating COLLECT. */
+   agx_index peak[2] = { leaf(30), leaf(31) };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   agx_local_store(b, vec, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}

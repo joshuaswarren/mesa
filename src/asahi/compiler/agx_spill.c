@@ -509,14 +509,26 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_HADD:
    case AGX_OPCODE_HMUL:
    case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_ICMP:
    case AGX_OPCODE_FCMPSEL:
    case AGX_OPCODE_ICMPSEL:
    case AGX_OPCODE_IADD:
    case AGX_OPCODE_IMAD:
    case AGX_OPCODE_ASR:
    case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BFI:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
    case AGX_OPCODE_CONVERT:
    case AGX_OPCODE_FLTNORM_AGX3:
    case AGX_OPCODE_NORMFLT_AGX3:
@@ -543,6 +555,34 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
             return false;
       } else if (src.type != AGX_INDEX_IMMEDIATE &&
                  src.type != AGX_INDEX_NULL) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+can_repeat_collect(const agx_context *ctx, const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_COLLECT || !ctx->key ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
+       I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index src = I->src[s];
+      if (src.type == AGX_INDEX_UNIFORM) {
+         if (ctx->uniforms_written)
+            return false;
+      } else if (src.type == AGX_INDEX_NORMAL) {
+         if (src.memory)
+            return false;
+      } else if (src.type != AGX_INDEX_IMMEDIATE &&
+                 src.type != AGX_INDEX_NULL &&
+                 src.type != AGX_INDEX_UNDEF) {
          return false;
       }
    }
@@ -589,7 +629,7 @@ struct repeat_plan {
 static bool
 repeat_alu_source(const agx_instr *I, const BITSET_WORD *regs, unsigned *missing)
 {
-   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD)
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
       return false;
 
    agx_foreach_ssa_src(I, s) {
@@ -646,7 +686,7 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
        * loop when a spill lets us carry the loaded value across iterations.
        * Direct load recipes and uniform address operands still repeat.
        */
-      if (repeated_alu || !J ||
+      if (L->op == AGX_OPCODE_COLLECT || repeated_alu || !J ||
           (load && (in_loop ||
                     (J->op != AGX_OPCODE_IADD && J->op != AGX_OPCODE_IMAD))))
          return false;
@@ -2339,7 +2379,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.
        */
-      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I)) {
+      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
          repeat[I->dest[0].value] = I;
       } else if (I->op == AGX_OPCODE_SPLIT &&
                  I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
