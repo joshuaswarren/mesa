@@ -4,6 +4,7 @@
  */
 
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/libagx/query.h"
 #include "libagx.h"
 #include "libagx_shaders.h"
 
@@ -11,11 +12,9 @@
 #include <assert.h>
 #include <stdio.h>
 
-int
-main(void)
+static void
+check_query_program(const struct agx_precompiled_kernel_info *info)
 {
-   const struct agx_precompiled_kernel_info *info =
-      (const void *)libagx_g17p[LIBAGX_COPY_QUERY_G17P];
    assert(info);
    assert(info->main_size && info->nr_gprs);
    assert(info->main_offset <= info->binary_size);
@@ -25,10 +24,23 @@ main(void)
    assert(info->workgroup_size[0] == 32);
    assert(info->workgroup_size[1] == 1 && info->workgroup_size[2] == 1);
    assert(info->printf_uniform == 0);
-   assert(libagx_g13g[LIBAGX_COPY_QUERY_G17P] == NULL);
-   assert(libagx_g13x[LIBAGX_COPY_QUERY_G17P] == NULL);
-   assert(libagx_g13g[LIBAGX_COPY_QUERY] != NULL);
-   assert(libagx_g13x[LIBAGX_COPY_QUERY] != NULL);
-   puts("query range program: native launch metadata and G13 exclusion passed");
+}
+
+int
+main(void)
+{
+   for (unsigned layout = LIBAGX_QUERY_LAYOUT_GENERAL;
+        layout <= LIBAGX_QUERY_LAYOUT_INDEXED_STAMP; ++layout) {
+      unsigned poll = LIBAGX_COPY_QUERY_G17P(layout);
+      unsigned copy = LIBAGX_COPY_QUERY(layout);
+      check_query_program((const void *)libagx_g15g[poll]);
+      check_query_program((const void *)libagx_g15s[poll]);
+      check_query_program((const void *)libagx_g16g[poll]);
+      check_query_program((const void *)libagx_g17p[poll]);
+      check_query_program((const void *)libagx_g17g[copy]);
+      assert(libagx_g13g[poll] == NULL && libagx_g13g[copy] != NULL);
+      assert(libagx_g13x[poll] == NULL && libagx_g13x[copy] != NULL);
+   }
+   puts("query range programs: native launch metadata and G13 exclusion passed");
    return 0;
 }

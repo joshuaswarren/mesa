@@ -533,6 +533,18 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 /*
+ * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM: before populating new user backing past
+ * the device's held-memory threshold, the kernel attempts to reclaim idle GPU
+ * VM backing. The threshold itself never refuses an allocation; a per-client
+ * or device allocation limit set by the administrator, the limits on memory
+ * that idle reclaim never releases (such as GEM_USERPTR and shareable
+ * objects), or the caller's memory cgroup, still can. Reclaim is best effort
+ * and may release no pages. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
+
+/*
  * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: the kernel itself runs the
  * independent compute commands of one queue on several firmware compute
  * queues of its context, so that they overlap. Userspace needs no further

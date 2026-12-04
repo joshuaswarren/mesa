@@ -748,10 +748,6 @@ void
 hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                 uint8_t dst_kinds)
 {
-   if (unlikely(cmd->state.oq_pending_render))
-      hk_flush_oq_pending(cmd);
-   cmd->sync.epoch++;
-
    /* The dependencies an acceleration-structure build records between its
     * own commands order only its compute and transfer work: nothing else is
     * recorded until the build returns, and later work is ordered after the
@@ -763,6 +759,10 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
 
    if (!src_kinds || !dst_kinds)
       return;
+
+   if (unlikely(cmd->state.oq_pending_render))
+      hk_flush_oq_pending(cmd);
+   cmd->sync.epoch++;
 
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */

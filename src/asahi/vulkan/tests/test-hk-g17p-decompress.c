@@ -106,9 +106,45 @@ check_r11_packed_subtiles(void)
           AGX3_R11_SUBTILE_NO_RAW);
 }
 
+static void
+check_dense_metadata(void)
+{
+   assert(!hk_compression_metadata_is_dense(0, 16));
+   assert(!hk_compression_metadata_is_dense(8, 0));
+   assert(hk_compression_metadata_is_dense(12, 4));
+   assert(hk_compression_metadata_is_dense(4, 12));
+   assert(!hk_compression_metadata_is_dense(3, 2));
+   assert(hk_compression_metadata_is_dense(256, 1024));
+   assert(!hk_compression_metadata_is_dense(256, 1023));
+
+   for (unsigned h = 1; h <= 31; ++h) {
+      for (unsigned w = 1; w <= 31; ++w) {
+         const unsigned minor = MIN2(w, h);
+         const unsigned side = util_next_power_of_two(minor);
+         bool dense = true;
+
+         for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+               unsigned major_coord = w > h ? x : y;
+               unsigned morton =
+                  (major_coord / side) * side * side +
+                  (ail_space_bits(y % side) << 1) +
+                  ail_space_bits(x % side);
+               dense &= morton < w * h;
+            }
+         }
+         /* Complete squares suffice for the linear variant. Some partial
+          * squares also cover a contiguous span and can use Morton order. */
+         if (hk_compression_metadata_is_dense(w, h))
+            assert(dense);
+      }
+   }
+}
+
 int
 main(void)
 {
+   check_dense_metadata();
    check_r11_packed_subtiles();
 
    /* The library of an M5 chip (g17g, Gen10 private compression) carries the
@@ -116,21 +152,18 @@ main(void)
    assert(agx_chip_g17_m5(AGX_CHIP_G17G));
    assert(!agx_chip_g17_m5(AGX_CHIP_G18G));
 
-   /* Verify libagx_reset_compression_metadata on native AGX3B (G15G, G15S,
-    * G16G, G17P), Gen10 (g17g) and AGX2, and its absence from g18g. */
-   check_kernel(libagx_g15g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g15g)");
-   check_kernel(libagx_g15s[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g15s)");
-   check_kernel(libagx_g17p[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g17p)");
-   check_kernel(libagx_g16g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g16g)");
-   check_kernel(libagx_g17g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g17g)");
-   assert(libagx_g18g[LIBAGX_RESET_COMPRESSION_METADATA] == NULL);
-   assert(libagx_g13g[LIBAGX_RESET_COMPRESSION_METADATA] != NULL);
-   assert(libagx_g13x[LIBAGX_RESET_COMPRESSION_METADATA] != NULL);
+   /* Both indexers must be present on every compression-reset target. */
+   for (unsigned dense = 0; dense < 2; ++dense) {
+      unsigned program = LIBAGX_RESET_COMPRESSION_METADATA(dense);
+      check_kernel(libagx_g15g[program], "libagx_reset_compression_metadata (g15g)");
+      check_kernel(libagx_g15s[program], "libagx_reset_compression_metadata (g15s)");
+      check_kernel(libagx_g17p[program], "libagx_reset_compression_metadata (g17p)");
+      check_kernel(libagx_g16g[program], "libagx_reset_compression_metadata (g16g)");
+      check_kernel(libagx_g17g[program], "libagx_reset_compression_metadata (g17g)");
+      assert(libagx_g18g[program] == NULL);
+      assert(libagx_g13g[program] != NULL);
+      assert(libagx_g13x[program] != NULL);
+   }
 
    /* Verify all 6 variants of libagx_agx3_decompress (1x/2x/4x x 2D/array)
     * on native AGX3B (G15G, G15S, G16G, G17P) and g17g, and exclusion from

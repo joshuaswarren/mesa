@@ -8857,6 +8857,55 @@ build_load_then_alu_loop(agx_builder *b)
    agx_stop(&lb);
 }
 
+TEST_F(AGX3PackBinary, LoopHeaderAluRetiresUnconsumedEntryGeneration)
+{
+   for (const auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+
+      const agx_index base = agx_uniform(0, AGX_SIZE_64);
+      const agx_index initial = agx_register(4, AGX_SIZE_32);
+      const agx_index independent = agx_register(10, AGX_SIZE_32);
+      agx_device_load_to(b, independent, base, agx_immediate(8),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_local_load_to(b, initial, agx_immediate(0),
+                        agx_register(0, AGX_SIZE_16), AGX_FORMAT_I32, 1);
+      agx_push_exec(b, 1);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+      agx_fadd_to(&lb, agx_register(8, AGX_SIZE_32), initial, initial);
+      agx_device_store(&lb, agx_register(8, AGX_SIZE_32), base, agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32),
+                     agx_register(2, AGX_SIZE_32), 1, AGX_ICOND_ULT, false,
+                     NULL);
+      agx_jmp_exec_any(&lb, body);
+      agx_pop_exec(&lb, 1);
+      agx_device_store(&lb, independent, base, agx_immediate(4),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(&lb);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.cf_drains, 0u) << "enc=" << enc;
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+
+      const struct agx3_falu_mods mods = {};
+      struct agx3_falu_runtime runtime = {};
+      runtime.wait_mask = 3;
+      uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len;
+      ASSERT_TRUE(agx3_falu_add_mod_runtime(enc, 8, 4, 4, &mods, &runtime,
+                                           bytes, &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
+                code.end()) << "enc=" << enc;
+   }
+}
+
 /* Keeping results in flight into a loop never makes the loop's code larger
  * than draining at its entry: when the body's consumer of a load from
  * before the loop can only wait through a carrier, which would run on every
@@ -21546,5 +21595,180 @@ TEST_F(AGX3PackBinary, ControlFlowCompareCarriesWaitWithoutDrainOrCarrier)
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
       EXPECT_EQ(agx3_native_stats.cf_drains, 0u) << "enc=" << enc;
+   }
+}
+
+
+TEST_F(AGX3PackBinary, Bindless2DSplitSampleStagingKeepsRunInFlight)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      const unsigned n = enc == AGX_ISA_ENCODING_AGX3C ? 10u : 8u;
+      for (unsigned i = 0; i < n; ++i) {
+         agx_index dst = agx_register(40 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coords = agx_register(4, AGX_SIZE_32);
+         coords.channels_m1 = 1;
+         agx_texture_sample_to(
+            b, dst, coords, agx_immediate(0), agx_immediate(0),
+            agx_register(12, AGX_SIZE_64), agx_register(16, AGX_SIZE_64),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false, false,
+            false, AGX_GATHER_NONE, false);
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, VertexSampleAvoidsStVaryStagingBanks)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_VERTEX;
+      agx_index dst = agx_register(20, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coords = agx_register(4, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_texture_sample_to(
+         b, dst, coords, agx_immediate(0), agx_immediate(0),
+         agx_uniform(16, AGX_SIZE_64), agx_uniform(20, AGX_SIZE_64),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+         false, AGX_GATHER_NONE, false);
+      agx_st_vary(b, agx_immediate(0), agx_register(12, AGX_SIZE_32));
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+   }
+}
+
+
+TEST_F(AGX3PackBinary, WaitedLiveSourceFmaAvoidsLoopEntryDrain)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b1);
+      agx_block_add_successor(b1, b2);
+
+      /* Load initial CAS value before loop entry; loop body consumes it as a
+       * live (cached, non-discarded) operand in FFMA before reading it again. */
+      agx_local_load_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                        agx_register(0, AGX_SIZE_16), AGX_FORMAT_I32, 1);
+      agx_begin_cf(b);
+      agx_if_fcmp(b, agx_immediate(0), agx_immediate(0), 1, AGX_FCOND_EQ,
+                  false, NULL);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index live_r4 = agx_register(4, AGX_SIZE_32);
+      live_r4.cache = true;
+      agx_ffma_to(&lb, agx_register(8, AGX_SIZE_32),
+                  agx_register(6, AGX_SIZE_32), agx_register(6, AGX_SIZE_32),
+                  live_r4);
+      agx_bitop_to(&lb, agx_register(10, AGX_SIZE_32),
+                   agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                   AGX3_SEL_TT_MOV);
+      agx_break_if_icmp(&lb, agx_register(8, AGX_SIZE_32),
+                        agx_register(10, AGX_SIZE_32), 1, false,
+                        AGX_ICOND_UEQ, b2);
+      agx_jmp_exec_any(&lb, b1);
+      agx_pop_exec(&lb, 1);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(b2));
+      agx_stop(&eb);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+      EXPECT_EQ(agx3_native_stats.loop_cf_drains, 0u) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, StagedSampleUsesOneCarrierForRegisterAndBankWaits)
+{
+   for (const auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index grad = agx_register(8, AGX_SIZE_32);
+      grad.channels_m1 = 3;
+      agx_index coord = agx_register(20, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_texture_sample_to(b, dst, coord, grad, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 15, false, false,
+                            false, AGX_GATHER_NONE, false);
+
+      /* A different slot loads the second sample's coordinates. The first
+       * sample still owns the fixed gradient bank when the second uses it. */
+      agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 3, 0, false);
+      coord.value = 24;
+      dst.value = 40;
+      agx_texture_sample_to(b, dst, coord, grad, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 15, false, false,
+                            false, AGX_GATHER_NONE, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+
+      uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, dst.value, 3, bytes, &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
+                code.end()) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      /* Async load produces r4:r5 (coordinates), followed by an unrelated
+       * synchronous uniform-float ALU before the staged texture_sample.
+       * Keep the ALU able to run while the load is still in flight. */
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 3, 0, false);
+      agx_fadd_to(b, agx_register(12, AGX_SIZE_32),
+                  agx_register(10, AGX_SIZE_32),
+                  agx_uniform(8, AGX_SIZE_32));
+      agx_index dst = agx_register(20, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coords = agx_register(4, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_texture_sample_to(
+         b, dst, coords, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
    }
 }

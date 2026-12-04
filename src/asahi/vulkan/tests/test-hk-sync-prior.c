@@ -8,6 +8,7 @@
 #include "util/ralloc.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
 #include "agx_chip_caps.h"
@@ -3367,6 +3368,38 @@ test_retired_history(void)
      q->sync.retired_count == 0);
 }
 
+static void
+test_m5_as_update_barrier(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+   struct hk_cs *deform = add(cmd, true);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *grid = add(cmd, true);
+
+   const VkDependencyInfo *dep = hk_m5_update_barrier_info();
+   uint8_t src, dst;
+   hk_sync_dependency_kinds(dep, false, &src, &dst);
+   T("M5 refit grid publication is a compute-only memory dependency",
+     src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE &&
+        dep->pMemoryBarriers[0].srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+        (dep->pMemoryBarriers[0].dstAccessMask & VK_ACCESS_2_SHADER_READ_BIT));
+   hk_sync_barrier(cmd, src, dst);
+   struct hk_cs *refit = add(cmd, true);
+   T("M5 indirect refit waits for its grid",
+     refit->sync.dep[HK_SYNC_CDM].cut == grid);
+
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX_FRAG);
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *gfx = add(cmd, false);
+   hk_sync_end_rendering(cmd, false);
+   T("M5 refit leaves tiling waiting only for deformation",
+     gfx->sync.dep_ta[HK_SYNC_CDM].cut == deform &&
+        gfx->sync.dep[HK_SYNC_CDM].cut == refit);
+   T("M5 refit preserves the resolved tiling split",
+     submit(new_queue(true), cmd) && gfx->sync.resolved.ta_split);
+}
+
+
 int
 main(void)
 {
@@ -3380,6 +3413,7 @@ main(void)
    test_direct_single_footprints();
    test_xfer_write_order();
    test_draw_indirect_scope();
+   test_m5_as_update_barrier();
    test_barrier_chains_without_work();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();

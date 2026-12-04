@@ -207,10 +207,17 @@ struct hk_device {
     * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
     * hk_sparse_texel_word_at()). */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
       struct list_head list;
       /* Entries in list, read without the lock */
       uint32_t count;
+      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
+       * covering all such entries so vkGetDescriptorEXT skips locking for
+       * non-sparse or binding-only buffers. */
+      uint32_t map_count;
+      bool map_bounds_valid;
+      uint64_t map_min_va;
+      uint64_t map_max_end;
    } sparse_buffers;
    /* The zeroed page every unbound sparse page maps, read-write (the
     * read-only shadow maps the zero page). It is no write sink of the

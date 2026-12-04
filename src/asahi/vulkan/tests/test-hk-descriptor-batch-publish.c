@@ -1326,6 +1326,182 @@ test_update_seq_after_publish(void)
    destroy_env(e);
 }
 
+static void
+test_get_descriptor_ext_parity_and_tail_zeroing(enum agx_chip chip,
+                                                bool m5_native_as)
+{
+   struct test_env *e = create_env(chip, m5_native_as);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   /* Precompute border_swizzle_word on views[0] and leave views[1] unset to
+    * exercise both the precomputed and lazy-fallback paths. */
+   e->views_1p[0].border_swizzle_word =
+      hk_compute_border_swizzle_word(&e->views_1p[0].vk.swizzle);
+   e->views_1p[1].border_swizzle_word = 0;
+
+   /* Reference one-binding layouts for each type so we verify hk_GetDescriptorEXT
+    * is byte-identical to ref_8e288e5db_* with every padding byte zeroed even
+    * when pDescriptor starts filled with 0xAA poison. */
+   const VkDescriptorType types[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+
+   for (unsigned ti = 0; ti < ARRAY_SIZE(types); ++ti) {
+      const VkDescriptorType type = types[ti];
+      const uint32_t data_size = hk_descriptor_buffer_size(&e->dev.dev, type);
+      assert(data_size > 0 && data_size <= 256);
+
+      uint8_t got[256];
+      uint8_t ref[256];
+      memset(got, 0xaa, sizeof(got));
+      memset(ref, 0, sizeof(ref));
+
+      VkDescriptorSetLayoutBinding b = {
+         .binding = 0,
+         .descriptorType = type,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      };
+      struct hk_descriptor_set_layout *layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, &b, 1,
+         NULL);
+
+      VkSampler samp_h = hk_sampler_to_handle(&e->samplers_1p[0]);
+      VkDescriptorImageInfo img0 = {
+         .sampler = samp_h,
+         .imageView = hk_image_view_to_handle(&e->views_1p[0]),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      VkDescriptorImageInfo img_null = {
+         .sampler = samp_h,
+         .imageView = VK_NULL_HANDLE,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      VkDescriptorAddressInfoEXT addr_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = 0x40000000ull + ti * 0x1000ull,
+         .range = 4096,
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+      };
+      VkDescriptorAddressInfoEXT null_addr = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = 0,
+         .range = 0,
+         .format = VK_FORMAT_UNDEFINED,
+      };
+
+      VkDescriptorGetInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = type,
+      };
+
+      if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+         info.data.pSampler = &samp_h;
+         hk_GetDescriptorEXT(dev, &info, data_size, got);
+         VkDescriptorImageInfo si = {.sampler = samp_h};
+         ref_8e288e5db_write_sampled_one(layout, 0, 0, &si, type, ref,
+                                         data_size);
+         assert(memcmp(got, ref, data_size) == 0);
+      } else if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                 type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                 type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+         for (unsigned v = 0; v < 3; ++v) {
+            const VkDescriptorImageInfo *cur =
+               v == 0 ? &img0
+               : v == 1
+                  ? &(VkDescriptorImageInfo){
+                       .sampler = samp_h,
+                       .imageView = hk_image_view_to_handle(&e->views_1p[1]),
+                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    }
+                  : &img_null;
+            if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+               info.data.pCombinedImageSampler = cur;
+            else if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+               info.data.pSampledImage = cur;
+            else
+               info.data.pInputAttachmentImage = cur;
+
+            memset(got, 0xaa, sizeof(got));
+            memset(ref, 0, sizeof(ref));
+            hk_GetDescriptorEXT(dev, &info, data_size, got);
+            ref_8e288e5db_write_sampled_one(layout, 0, 0, cur, type, ref,
+                                            data_size);
+            assert(memcmp(got, ref, data_size) == 0);
+         }
+      } else if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+         for (unsigned v = 0; v < 2; ++v) {
+            info.data.pStorageImage = v == 0 ? &img0 : &img_null;
+            memset(got, 0xaa, sizeof(got));
+            memset(ref, 0, sizeof(ref));
+            hk_GetDescriptorEXT(dev, &info, data_size, got);
+            ref_8e288e5db_write_storage_one(layout, 0, info.data.pStorageImage,
+                                            ref, data_size);
+            assert(memcmp(got, ref, data_size) == 0);
+         }
+      } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                 type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+         for (unsigned v = 0; v < 2; ++v) {
+            const VkDescriptorAddressInfoEXT *cur = v == 0 ? &addr_info : &null_addr;
+            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+               info.data.pUniformBuffer = cur;
+            else
+               info.data.pStorageBuffer = cur;
+            memset(got, 0xaa, sizeof(got));
+            memset(ref, 0, sizeof(ref));
+            hk_GetDescriptorEXT(dev, &info, data_size, got);
+            struct hk_buffer_address ba = {
+               .base_addr = v == 0 ? cur->address : AGX_ZERO_PAGE_ADDRESS,
+               .size = v == 0 ? cur->range : 0,
+               .sparse_map_page = 0,
+            };
+            memcpy(ref, &ba, sizeof(ba));
+            assert(memcmp(got, ref, data_size) == 0);
+         }
+      } else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+         const uint64_t raw = 0x123456780ull + 0x180ull;
+         info.data.accelerationStructure = raw;
+         memset(got, 0xaa, sizeof(got));
+         memset(ref, 0, sizeof(ref));
+         hk_GetDescriptorEXT(dev, &info, data_size, got);
+         uint64_t expected = m5_native_as ? ALIGN_POT(raw, UINT64_C(1024)) : raw;
+         memcpy(ref, &expected, sizeof(expected));
+         assert(memcmp(got, ref, data_size) == 0);
+      } else {
+         /* Null texel buffer must zero both metadata bytes and trailing padding
+          * even when pDescriptor starts filled with 0xAA poison. */
+         if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+            info.data.pUniformTexelBuffer = &null_addr;
+         else
+            info.data.pStorageTexelBuffer = &null_addr;
+         memset(got, 0xaa, sizeof(got));
+         memset(ref, 0, sizeof(ref));
+         hk_GetDescriptorEXT(dev, &info, data_size, got);
+         hk_texel_buffer_descriptor(&e->dev, &null_addr,
+                                    type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                    ref);
+         assert(memcmp(got, ref, data_size) == 0);
+      }
+
+      /* Guard bytes past data_size must stay untouched. */
+      for (unsigned k = data_size; k < sizeof(got); ++k)
+         assert(got[k] == 0xaa);
+
+      vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   }
+
+   destroy_env(e);
+}
+
 int
 main(void)
 {
@@ -1334,14 +1510,27 @@ main(void)
    test_copy_strided_buffer_array(AGX_CHIP_G17P, false);
    test_copy_strided_buffer_array(AGX_CHIP_G17S, true);
    test_contiguous_array_types(AGX_CHIP_G13G, false);
+   test_contiguous_array_types(AGX_CHIP_G15G, false);
+   test_contiguous_array_types(AGX_CHIP_G16G, false);
    test_contiguous_array_types(AGX_CHIP_G17P, false);
+   test_contiguous_array_types(AGX_CHIP_G17S, true);
    test_contiguous_array_types(AGX_CHIP_G17C, true);
    test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G13G, false);
+   test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G15G, false);
+   test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G16G, false);
    test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G17P, false);
+   test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G17S, true);
    test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G17C, true);
+   test_base_encoder_parity_vs_8e288e5db(AGX_CHIP_G18G, false);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G13G, false);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G15G, false);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G16G, false);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G17P, false);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G17S, true);
+   test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G18G, false);
    test_mutable_and_ycbcr_gap_safety();
    test_allocate_immutable_samplers_single_flush();
    test_update_seq_after_publish();
-   printf("PASS: batched descriptor array publication and 8e288e5db encoder parity across AGX2, Gen9, and Gen10\n");
+   printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

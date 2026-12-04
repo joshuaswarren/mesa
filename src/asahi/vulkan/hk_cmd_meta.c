@@ -5845,6 +5845,18 @@ hk_g17p_copy_uncompressed_buffer_to_image_supported(
 }
 
 static void
+hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
+                           struct libagx_copy_image_args args)
+{
+   unsigned variant = hk_copy_image_width_variant(
+      args.blocksize_B, args.src, args.src_tiled ? 0 : args.src_pitch_B,
+      args.dest, args.dest_tiled ? 0 : args.dest_pitch_B);
+
+   libagx_copy_image_struct(cmd, agx_2d(args.width_el, args.height_el),
+                           AGX_BARRIER_NONE, args, variant);
+}
+
+static void
 hk_g17p_copy_uncompressed_buffer_to_image(
    struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
    struct hk_image *image, const VkCopyBufferToImageInfo2 *info)
@@ -5937,9 +5949,7 @@ hk_g17p_copy_uncompressed_buffer_to_image(
          /* Upload regions and layers are independent.  The consumer's
           * transfer barrier supplies ordering before mip generation or
           * sampling, so do not serialize the upload batch itself. */
-         libagx_copy_image_struct(
-            cmd, agx_2d(plan.width_el, plan.height_el), AGX_BARRIER_NONE,
-            args);
+         hk_dispatch_raw_image_copy(cmd, args);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
       }
@@ -6538,9 +6548,7 @@ hk_g17p_copy_compressed_buffer_to_image(
           * rebuilding and uploading the same Ioto program during STK texture
           * loading. Keep the same weak inter-dispatch barrier as that path;
           * slices are independent. */
-         libagx_copy_image_struct(
-            cmd, agx_2d(plan.blocks_x, plan.blocks_y), AGX_BARRIER_NONE,
-            args);
+         hk_dispatch_raw_image_copy(cmd, args);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -6624,9 +6632,7 @@ hk_g17p_copy_compressed_image_to_buffer(
          args.dest = base_dst + slice * plan.buffer_slice_stride_B;
          args.src = base_src + ail_get_layer_level_B(layout, src_slice, level);
 
-         libagx_copy_image_struct(
-            cmd, agx_2d(plan.blocks_x, plan.blocks_y), AGX_BARRIER_NONE,
-            args);
+         hk_dispatch_raw_image_copy(cmd, args);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -6912,9 +6918,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                .src_tiled = src_tiled,
             };
 
-            libagx_copy_image_struct(
-               cmd, agx_2d(plan.width_el, plan.height_el), AGX_BARRIER_NONE,
-               args);
+            hk_dispatch_raw_image_copy(cmd, args);
             if (vk_command_buffer_has_error(&cmd->vk))
                return;
          }

@@ -361,13 +361,14 @@ radv_bvh_build_set_args(VkCommandBuffer commandBuffer, const void *args, uint32_
    radv_CmdPushConstants2(commandBuffer, &pc_info);
 }
 
-static void
+static bool
 radv_init_update_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_structure_build_state *states,
                          uint32_t build_count)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   bool initialized = false;
 
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
@@ -382,6 +383,7 @@ radv_init_update_scratch(VkCommandBuffer commandBuffer, const struct vk_accelera
       /* Prepare ready counts for internal nodes */
       radv_fill_memory(cmd_buffer, scratch + layout.internal_ready_count_offset,
                        layout.size - layout.internal_ready_count_offset, 0x0, VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR);
+      initialized = true;
    }
 
    for (uint32_t i = 0; i < build_count; i++) {
@@ -400,7 +402,7 @@ radv_init_update_scratch(VkCommandBuffer commandBuffer, const struct vk_accelera
          struct vk_bvh_geometry_data *data = malloc(data_size);
          if (!data) {
             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-            return;
+            return initialized;
          }
 
          uint32_t first_id = 0;
@@ -421,6 +423,7 @@ radv_init_update_scratch(VkCommandBuffer commandBuffer, const struct vk_accelera
          free(data);
       }
    }
+   return initialized;
 }
 
 static VkResult

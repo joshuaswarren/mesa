@@ -1392,8 +1392,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
    simple_mtx_init(&dev->heap_lock, mtx_plain);
-   simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
+   u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
+   dev->sparse_buffers.map_min_va = UINT64_MAX;
+   dev->sparse_buffers.map_max_end = 0;
    u_rwlock_init(&dev->shader_binary_cache.lock);
    dev->shader_binary_cache.count = 0;
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
@@ -1534,7 +1536,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
-   simple_mtx_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->sparse_buffers.lock);
 
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);

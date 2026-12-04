@@ -627,6 +627,16 @@ hk_note_query_access(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 }
 
 static void
+hk_dispatch_query_reset(struct hk_cmd_buffer *cmd, uint32_t num_queries,
+                        unsigned barrier, struct libagx_reset_query_args args)
+{
+   const unsigned variant = libagx_query_layout_variant(
+      args.reports_per_query, args.availability != 0, args.oq_index != 0,
+      args.availability_shift);
+   libagx_reset_query_struct(cmd, agx_1d(num_queries), barrier, args, variant);
+}
+
+static void
 emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                        uint32_t first_index, uint32_t num_queries,
                        bool set_available)
@@ -686,9 +696,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       hk_cdm_cache_flush(dev, cs);
    }
 
-   libagx_reset_query_struct(cmd, agx_1d(num_queries),
-                             set_available ? AGX_BARRIER_ALL : AGX_BARRIER_NONE,
-                             info);
+   hk_dispatch_query_reset(cmd, num_queries,
+                           set_available ? AGX_BARRIER_ALL : AGX_BARRIER_NONE,
+                           info);
    hk_note_query_access(cmd, pool, first_index, num_queries);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -755,7 +765,7 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       .availability_shift = pool->avail_shift,
    };
 
-   libagx_reset_query_struct(cmd, agx_1d(num_queries), AGX_BARRIER_ALL, info);
+   hk_dispatch_query_reset(cmd, num_queries, AGX_BARRIER_ALL, info);
    hk_note_query_access(cmd, pool, first_index, num_queries);
    if (!set_available && !vk_command_buffer_has_error(&cmd->vk) &&
        cmd->current_cs.cs) {
@@ -2241,8 +2251,11 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       struct hk_cs *cs = cmd->current_cs.cs;
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       hk_cdm_cache_flush(dev, cs);
+      const unsigned variant = libagx_query_layout_variant(
+         reports, info.availability != 0, info.oq_index != 0,
+         info.availability_shift);
       libagx_copy_query_g17p_struct(cmd, agx_1d(queryCount), AGX_BARRIER_NONE,
-                                   info);
+                                   info, variant);
       hk_note_query_access(cmd, pool, firstQuery, queryCount);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
@@ -2270,7 +2283,11 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       .availability_shift = pool->avail_shift,
    };
 
-   libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info);
+   const unsigned variant = libagx_query_layout_variant(
+      info.reports_per_query, info.availability != 0, info.oq_index != 0,
+      info.availability_shift);
+   libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info,
+                            variant);
    hk_note_query_access(cmd, pool, firstQuery, queryCount);
 }
 

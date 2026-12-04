@@ -6,9 +6,21 @@
 
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/libagx/compression.h"
+#include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include <stdbool.h>
 #include <stdint.h>
+
+/* Metadata Morton order groups tiles into squares along the major axis.
+ * Whole, power-of-two squares cover a contiguous span, even when the
+ * allocation pads the major dimension past the last of those squares. */
+static inline bool
+hk_compression_metadata_is_dense(uint32_t width_tl, uint32_t height_tl)
+{
+   const uint32_t minor = MIN2(width_tl, height_tl);
+   const uint32_t major = MAX2(width_tl, height_tl);
+   return util_is_power_of_two_nonzero(minor) && (major & (minor - 1)) == 0;
+}
 
 static inline bool
 hk_g17p_decompress_image_type_supported(VkImageType image_type)

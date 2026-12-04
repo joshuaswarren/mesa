@@ -97,6 +97,25 @@ hk_sparse_buffer_at_locked(struct hk_device *dev, uint64_t address)
    return NULL;
 }
 
+static inline bool
+hk_sparse_map_may_contain(const struct hk_device *dev, uint64_t address)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   if (!__atomic_load_n(&dev->sparse_buffers.map_bounds_valid, __ATOMIC_ACQUIRE))
+      return true;
+
+   if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
+      return false;
+
+   const uint64_t lo =
+      __atomic_load_n(&dev->sparse_buffers.map_min_va, __ATOMIC_ACQUIRE);
+   const uint64_t hi =
+      __atomic_load_n(&dev->sparse_buffers.map_max_end, __ATOMIC_ACQUIRE);
+   return address >= lo && address < hi;
+}
+
 uint32_t
 hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
                         unsigned blocksize_B)
@@ -104,13 +123,13 @@ hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
    /* A buffer joins the list before vkCreateBuffer() returns it and leaves
     * it in vkDestroyBuffer(), so a buffer an application can name an address
     * of is already counted. */
-   if (!p_atomic_read(&dev->sparse_buffers.count))
+   if (!hk_sparse_map_may_contain(dev, address))
       return 0;
 
-   simple_mtx_lock(&dev->sparse_buffers.lock);
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
    const uint32_t word = hk_buffer_sparse_texel_word(
       hk_sparse_buffer_at_locked(dev, address), blocksize_B);
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return word;
 }
 
@@ -120,11 +139,11 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    /* Only M5 lowers storage loads through this word (get_buffer_address()).
     * Elsewhere it is the address format's byte offset and must stay zero. */
    if (!agx_chip_g17_m5(dev->dev.chip) ||
-       !p_atomic_read(&dev->sparse_buffers.count))
+       !hk_sparse_map_may_contain(dev, address))
       return 0;
 
    uint32_t page = 0;
-   simple_mtx_lock(&dev->sparse_buffers.lock);
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
    const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
    if (buffer && buffer->sparse_map) {
       const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
@@ -132,31 +151,31 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
       assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
       page = map_addr / AIL_PAGESIZE;
    }
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return page;
 }
 
 const struct hk_buffer *
 hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
 {
-   if (!p_atomic_read(&dev->sparse_buffers.count))
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
       return NULL;
 
-   simple_mtx_lock(&dev->sparse_buffers.lock);
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
    const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return buffer;
 }
 
 bool
 hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
 {
-   if (!p_atomic_read(&dev->sparse_buffers.count))
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
       return false;
 
-   simple_mtx_lock(&dev->sparse_buffers.lock);
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
    const bool sparse = hk_sparse_buffer_at_locked(dev, address) != NULL;
-   simple_mtx_unlock(&dev->sparse_buffers.lock);
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
    return sparse;
 }
 
@@ -571,10 +590,23 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                                      : HK_ALIAS_CAUSE_CAPTURE_REPLAY);
 
    if (hk_buffer_in_sparse_list(buffer)) {
-      simple_mtx_lock(&dev->sparse_buffers.lock);
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_addtail(&buffer->sparse_link, &dev->sparse_buffers.list);
-      p_atomic_inc(&dev->sparse_buffers.count);
-      simple_mtx_unlock(&dev->sparse_buffers.lock);
+      if (buffer->sparse_map) {
+         const uint64_t lo = buffer->va->addr;
+         const uint64_t hi = lo + buffer->vk.size;
+         if (!dev->sparse_buffers.map_count || lo < dev->sparse_buffers.map_min_va)
+            __atomic_store_n(&dev->sparse_buffers.map_min_va, lo,
+                             __ATOMIC_RELEASE);
+         if (!dev->sparse_buffers.map_count || hi > dev->sparse_buffers.map_max_end)
+            __atomic_store_n(&dev->sparse_buffers.map_max_end, hi,
+                             __ATOMIC_RELEASE);
+         __atomic_fetch_add(&dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+      }
+      __atomic_store_n(&dev->sparse_buffers.map_bounds_valid, true,
+                       __ATOMIC_RELEASE);
+      __atomic_fetch_add(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
    if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -603,10 +635,20 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    hk_device_quiesce_lost_submissions(dev);
 
    if (hk_buffer_in_sparse_list(buffer)) {
-      simple_mtx_lock(&dev->sparse_buffers.lock);
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_del(&buffer->sparse_link);
-      p_atomic_dec(&dev->sparse_buffers.count);
-      simple_mtx_unlock(&dev->sparse_buffers.lock);
+      if (buffer->sparse_map) {
+         const uint32_t left = __atomic_sub_fetch(
+            &dev->sparse_buffers.map_count, 1, __ATOMIC_RELEASE);
+         if (left == 0) {
+            __atomic_store_n(&dev->sparse_buffers.map_min_va, UINT64_MAX,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&dev->sparse_buffers.map_max_end, 0,
+                             __ATOMIC_RELEASE);
+         }
+      }
+      __atomic_fetch_sub(&dev->sparse_buffers.count, 1, __ATOMIC_RELEASE);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
    if (hk_buffer_in_physical_sparse_map(dev, buffer))

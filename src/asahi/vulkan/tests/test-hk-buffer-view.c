@@ -62,7 +62,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint32_t heap_entries)
    f->dev.dev.main_heap_size = UINT64_C(0x10000000);
    f->dev.dev.sparse_ro_offset = UINT64_C(1) << 39;
 
-   simple_mtx_init(&f->dev.sparse_buffers.lock, mtx_plain);
+   u_rwlock_init(&f->dev.sparse_buffers.lock);
    list_inithead(&f->dev.sparse_buffers.list);
 
    if (heap_entries) {
@@ -93,7 +93,7 @@ fixture_finish(struct test_fixture *f)
       simple_mtx_destroy(&f->dev.sampled_images.mutex);
       free(f->heap);
    }
-   simple_mtx_destroy(&f->dev.sparse_buffers.lock);
+   u_rwlock_destroy(&f->dev.sparse_buffers.lock);
 }
 
 static void
@@ -504,12 +504,79 @@ check_agx3_g17p_unchanged(void)
    fixture_finish(&f);
 }
 
+static void
+check_sparse_buffers_bounds_and_rwlock(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 64);
+
+   /* Binding-only sparse buffer (no sparse_map): map_count == 0 must let
+    * hk_sparse_map_page_at() and hk_sparse_texel_word_at() bypass locking. */
+   struct agx_va binding_va = {.addr = 0x200000000ull, .size_B = 0x100000};
+   struct hk_buffer binding_buf = {
+      .vk.size = 0x100000,
+      .vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+      .va = &binding_va,
+      .sparse_map = NULL,
+   };
+   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
+   list_addtail(&binding_buf.sparse_link, &f.dev.sparse_buffers.list);
+   f.dev.sparse_buffers.map_bounds_valid = true;
+   f.dev.sparse_buffers.map_count = 0;
+   f.dev.sparse_buffers.map_min_va = UINT64_MAX;
+   f.dev.sparse_buffers.map_max_end = 0;
+   f.dev.sparse_buffers.count = 1;
+   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+
+   assert(hk_sparse_address_is_sparse(&f.dev, binding_va.addr + 64));
+   assert(hk_sparse_map_page_at(&f.dev, binding_va.addr + 64) == 0);
+   assert(hk_sparse_texel_word_at(&f.dev, binding_va.addr + 64, 16) == 0);
+
+   /* Residency sparse buffer with a sparse_map: out-of-range addresses stay
+    * lock-free; in-range addresses resolve the exact page and texel word. */
+   struct agx_va map_va = {.addr = 0x400000000ull, .size_B = 0x4000};
+   struct agx_bo map_bo = {.va = &map_va};
+   struct agx_va res_va = {.addr = 0x300000000ull, .size_B = 0x200000};
+   struct hk_buffer res_buf = {
+      .vk.size = 0x200000,
+      .vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                         VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      .va = &res_va,
+      .sparse_map = &map_bo,
+   };
+   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
+   list_addtail(&res_buf.sparse_link, &f.dev.sparse_buffers.list);
+   f.dev.sparse_buffers.map_min_va = res_va.addr;
+   f.dev.sparse_buffers.map_max_end = res_va.addr + res_buf.vk.size;
+   f.dev.sparse_buffers.map_count = 1;
+   f.dev.sparse_buffers.count = 2;
+   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+
+   assert(hk_sparse_map_page_at(&f.dev, res_va.addr - 16) == 0);
+   assert(hk_sparse_map_page_at(&f.dev, res_va.addr + res_buf.vk.size) == 0);
+   assert(hk_sparse_map_page_at(&f.dev, res_va.addr + 0x1000) ==
+          map_va.addr / AIL_PAGESIZE);
+   assert(hk_sparse_texel_word_at(&f.dev, res_va.addr - 16, 16) == 0);
+   assert(hk_sparse_texel_word_at(&f.dev, res_va.addr + 0x1000, 16) ==
+          hk_buffer_sparse_texel_word(&res_buf, 16));
+
+   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
+   list_del(&res_buf.sparse_link);
+   list_del(&binding_buf.sparse_link);
+   f.dev.sparse_buffers.map_count = 0;
+   f.dev.sparse_buffers.count = 0;
+   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
    check_agx2_chip(AGX_CHIP_G13G);
    check_agx2_chip(AGX_CHIP_G14G);
    check_agx3_g17p_unchanged();
+   check_sparse_buffers_bounds_and_rwlock();
    puts("honeykrisp buffer view descriptors: passed");
    return 0;
 }

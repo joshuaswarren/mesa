@@ -346,11 +346,40 @@ test_address_validation(void)
           "out-of-bounds src accepted");
 }
 
+static void
+test_width_variants(void)
+{
+   for (unsigned variant = 1; variant <= 5; ++variant) {
+      const uint32_t block_B = 1u << (variant - 1);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 48, 80) == variant,
+             "aligned %u-byte elements did not select variant %u", block_B,
+             variant);
+      if (block_B == 1)
+         continue;
+
+      EXPECT(hk_copy_image_width_variant(block_B, 33, 0, 48, 80) == 0,
+             "misaligned source accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 49, 80) == 0,
+             "misaligned destination accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 81, 48, 0) == 0,
+             "misaligned source pitch accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 48, 81) == 0,
+             "misaligned destination pitch accepted for %u-byte elements",
+             block_B);
+   }
+
+   EXPECT(hk_copy_image_width_variant(12, 0, 0, 0, 0) == 0,
+          "12-byte elements must use the general kernel");
+   EXPECT(hk_copy_image_width_variant(32, 0, 0, 0, 0) == 0,
+          "32-byte elements must use the general kernel");
+}
+
 int
 main(void)
 {
    test_cross_format_and_pot_morton();
    test_rejections();
    test_address_validation();
+   test_width_variants();
    return failures ? 1 : 0;
 }
