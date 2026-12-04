@@ -2780,6 +2780,13 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
    struct pipe_resource *dst = &dst_rsrc->base.b;
    const struct ail_layout *layout = &dst_rsrc->layout;
 
+   /* The classic compute path on A18 Pro can leave a compressed tile
+    * unchanged after an imageblock upload. Keep compression and use the
+    * staging blit to write these textures.
+    */
+   if (dev->params.chip_id == AGX_CHIP_ID_A18_PRO)
+      return false;
+
    if (!hk_g17p_block_mip_supported(dev->chip) || dst->nr_samples > 1 ||
        dst_rsrc->separate_stencil || layout->tiling != AIL_TILING_GPU ||
        !layout->compressed || level >= layout->levels ||
