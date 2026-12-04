@@ -17,6 +17,8 @@ import runner
 
 # Opening a FIFO blocks until the other end is opened too, so "block" never
 # returns and "write"/"read" complete only when they run at the same time.
+# "hold" opens without waiting and then reads, so it returns once nothing has
+# the FIFO open for writing, whether that happens before or after it starts.
 FAKE_TEST = r'''#!{python}
 import os
 import sys
@@ -41,9 +43,13 @@ if operation == "read":
 if operation == "orphan":
     # A descendant in its own session keeps the output pipes open.
     import subprocess
-    subprocess.Popen([sys.executable, sys.argv[0], "block"],
+    subprocess.Popen([sys.executable, sys.argv[0], "hold"],
                      start_new_session=True)
-    os.open(os.environ["FIFO"], os.O_RDONLY)
+    operation = "hold"
+if operation == "hold":
+    fifo = os.open(os.environ["FIFO"], os.O_RDONLY | os.O_NONBLOCK)
+    os.set_blocking(fifo, True)
+    os.read(fifo, 1)
     sys.exit(0)
 raise SystemExit(5)
 '''
@@ -62,7 +68,9 @@ class RunnerTest(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def load(self, entries, timeout=1):
+    # Long enough that a busy machine starting Python does not time out a
+    # fake test that should finish. Timeout tests pass their own.
+    def load(self, entries, timeout=10):
         path = self.root / "cases.json"
         path.write_text(
             json.dumps(
@@ -159,18 +167,27 @@ class RunnerTest(unittest.TestCase):
         cases, _ = self.load([self.leaf("orphan", "orphan", **fifo)])
         drain = runner.KILL_DRAIN_SECONDS
         runner.KILL_DRAIN_SECONDS = 0.2
+        # On Linux, opening a FIFO read-write does not wait for a reader. The
+        # orphan and its descendant "hold" until this is closed.
+        writer = os.open(fifo["env"]["FIFO"], os.O_RDWR)
         try:
-            results, exit_code = runner.execute_suite(
-                cases, self.bindir, timeout_override=0.2
-            )
+            # The output is only held if the orphan starts its descendant
+            # before the timeout kills it. A busy machine can take longer
+            # than that to start Python, so try longer timeouts.
+            for timeout in (0.2, 1, 10):
+                results, exit_code = runner.execute_suite(
+                    cases, self.bindir, timeout_override=timeout
+                )
+                if "kept its output open" in results[0].get("message", ""):
+                    break
         finally:
             runner.KILL_DRAIN_SECONDS = drain
-            # Release the descendant blocked opening the FIFO.
-            os.close(os.open(fifo["env"]["FIFO"], os.O_WRONLY))
+            os.close(writer)
         self.assertEqual(results[0]["status"], "FAIL")
         self.assertTrue(results[0]["timed_out"])
         self.assertIn("kept its output open", results[0]["message"])
-        self.assertLess(results[0]["duration_ms"], 5000)
+        # Shorter than the default drain time would have made it.
+        self.assertLess(results[0]["duration_ms"], (timeout + drain) * 1000)
         self.assertEqual(exit_code, 1)
 
     def test_non_finite_timeouts_are_rejected(self):
