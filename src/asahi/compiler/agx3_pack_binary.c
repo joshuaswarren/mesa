@@ -15373,9 +15373,33 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   (g17p_mrt.valid && g17p_mrt.local_read_combined &&
                    g17p_mrt.entry_at_block0_cf && !g17p_mrt_acquired) ||
                   (fragment_ray_query && !ray_query_acquired);
-               if (!cf_has_pixel_prelude &&
-                   agx3_cf_compare_can_wait(enc, I, retire,
-                                            agx_is_g18g(&ctx->key->dev))) {
+               /* An unconditional loop push preserves the active lanes.
+                * The header's first ALU can retire the same generations
+                * before anything else runs in the body. The draining
+                * backedge makes the entry's extra wait bits inert on later
+                * iterations. Use the emission ledger here: staged operations
+                * can retire more slots than the assignment ledger tracks. */
+               const unsigned first = instr_index + 1;
+               agx_block *header = agx_num_successors(block) == 1
+                                          ? block->successors[0] : NULL;
+               if (!cf_has_pixel_prelude && !ctx->key->dev.emit_agx3d &&
+                   ctx->stage == MESA_SHADER_COMPUTE && !cf_wait &&
+                   agx3_is_loop_entry_push(I) && sl[instr_index].cf_push &&
+                   first < count && agx_last_instr(block) == I &&
+                   header && header->loop_header &&
+                   agx_first_instr(header) == ordered[first] &&
+                   sl[first].cf == AGX3_SLOT_CF_NONE && !res[first].slot &&
+                   !ordered[first]->agx3_tex_coord_start &&
+                   !ordered[first]->agx3_tex_coord_stage &&
+                   !ordered[first]->agx3_tex_coords_staged &&
+                   agx3_try_float_modifier(NULL, enc, ordered[first],
+                                          retire | res[first].wait_mask,
+                                          false) > 0) {
+                  res[first].wait_mask |= retire;
+                  cf_outstanding = 0;
+               } else if (!cf_has_pixel_prelude &&
+                          agx3_cf_compare_can_wait(enc, I, retire,
+                                                   agx_is_g18g(&ctx->key->dev))) {
                   cf_compare_drains = true;
                   cf_wait = retire;
                   cf_outstanding = 0;
