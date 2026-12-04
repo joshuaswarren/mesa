@@ -14169,13 +14169,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
    const bool batch_device_loads =
-      !ctx->is_preamble && ctx->nir && !ctx->nir->info.internal &&
+      ctx->nir && !ctx->nir->info.internal &&
       ((enc == AGX_ISA_ENCODING_AGX3C &&
         (ctx->stage == MESA_SHADER_COMPUTE ||
          ctx->stage == MESA_SHADER_FRAGMENT ||
          (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
        (enc == AGX_ISA_ENCODING_AGX3B &&
         (ctx->stage == MESA_SHADER_FRAGMENT ||
+         (ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE) ||
          (ctx->stage == MESA_SHADER_VERTEX && !g17p_position_protocol))));
    agx_foreach_block(ctx, slot_block) {
       agx_foreach_instr_in_block(slot_block, I) {
@@ -14217,6 +14218,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              !I->coherent && !I->agx3_tex_coord_start) {
             e->join_class = 1;
             e->join_limit = 8;
+            /* Preambles issue runs of independent UBO/descriptor loads that
+             * feed UNIFORM_STORE (which carries no wait bits and must emit a
+             * wait carrier per distinct slot). Grouping up to 8 loads onto
+             * one scoreboard slot collapses up to 8 wait carriers into 1. */
+            if (ctx->is_preamble)
+               e->prefer_join = true;
          }
          /* Native query-once +0x5fc reads the traversal completion byte on
           * slot8, waiting for the intersect/continue engine on that slot. */
@@ -14547,8 +14554,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          sl[i + 1].preferred_slot = 2;
          sl[i + 2].preferred_slot = 3;
          sl[i + 3].preferred_slot = 1;
-         for (unsigned j = 0; j < 4; ++j)
+         for (unsigned j = 0; j < 4; ++j) {
             sl[i + j].join_class = sl[i + j].join_limit = 0;
+            sl[i + j].prefer_join = false;
+         }
       }
    }
 
@@ -14579,7 +14588,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                sl[i].preferred_slot = 2;
                sl[i + 1].preferred_slot = 1;
                sl[i].join_class = sl[i].join_limit = 0;
+               sl[i].prefer_join = false;
                sl[i + 1].join_class = sl[i + 1].join_limit = 0;
+               sl[i + 1].prefer_join = false;
             }
          }
       }

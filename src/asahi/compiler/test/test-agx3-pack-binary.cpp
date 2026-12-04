@@ -21386,3 +21386,34 @@ TEST_F(AGX3PackBinary, WaitingReg32MoveUsesNativeBitOrWithoutWaitCarrier)
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    }
 }
+
+TEST_F(AGX3PackBinary, PreambleDeviceLoadsBatchOntoSharedSlotForUniformStores)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->is_preamble = true;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      /* Eight independent 32-bit preamble loads feeding uniform stores should
+       * group onto a single scoreboard slot so only 1 wait carrier is emitted
+       * instead of 8. */
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_device_load_to(b, agx_register(4 + 2 * i, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_uniform_store(b, agx_register(4 + 2 * i, AGX_SIZE_32),
+                           agx_immediate(32 + 2 * i), 1);
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+   }
+}
