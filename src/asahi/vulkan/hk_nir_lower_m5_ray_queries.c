@@ -981,7 +981,11 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 
    /* Unconditionally initialize the 128-byte per-USC traversal context at
     * s2 +0x00..+0x7f. The kernel reuses compute pool pages across dispatches
-    * without re-zeroing them, so never test SCS memory to skip setup. */
+    * without re-zeroing them, so never test SCS memory to skip setup. Every
+    * value written here is the device's (hk_m5_rt): consecutive ray-query
+    * dispatches run side by side (hk_dispatch_m5_native()), and a workgroup
+    * of one rewrites this context while the other's rays are in flight. A
+    * per-shader layout would need their barrier back. */
    nir_push_if(b, nir_ieq_imm(b, lid, 0));
    {
       nir_def *rec_end =
