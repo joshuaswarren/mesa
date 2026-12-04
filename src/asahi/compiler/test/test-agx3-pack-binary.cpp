@@ -21331,3 +21331,58 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsJoinedDeviceLoadsAcrossControlFlow)
       EXPECT_TRUE(shared);
    }
 }
+
+TEST_F(AGX3PackBinary, WaitingReg32MoveUsesNativeBitOrWithoutWaitCarrier)
+{
+   /* AGX3B: 32-bit reg-to-reg MOV with high destination (>= 128) or multi-slot
+    * wait cannot use compact COPY. Emit a single native `bit_or d, s, #0`
+    * carrying the full wait mask instead of emitting wait carriers plus iadd. */
+   for (bool multi_slot : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      if (multi_slot) {
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         /* Make the MOV wait on both slots (WAW on dest + RAW on src). */
+         agx_bitop_to(b, agx_register(6, AGX_SIZE_32),
+                      agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                      AGX3_SEL_TT_MOV);
+      } else {
+         agx_bitop_to(b, agx_register(132, AGX_SIZE_32),
+                      agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                      AGX3_SEL_TT_MOV);
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
+         << "multi_slot=" << multi_slot;
+      EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+   }
+
+   /* AGX3C (non-agx3d): reg-to-reg MOV with a pending wait also uses native
+    * `bit_or d, s, #0` with zero wait carriers. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->key->dev.emit_agx3d = false;
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_bitop_to(b, agx_register(140, AGX_SIZE_32),
+                   agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                   AGX3_SEL_TT_MOV);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+   }
+}

@@ -21551,13 +21551,28 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
-            uint8_t bytes[AGX3_COPY_MAX_LENGTH];
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH];
             uint8_t len = 0;
-            if (agx3_copy_encode_reg32(enc, I->dest[0].value, I->src[0].value,
-                                       I->dest[0].cache, I->src[0].cache,
-                                       I->src[0].discard, wait, bytes, &len)) {
+            bool encoded = agx3_copy_encode_reg32(
+               enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
+               I->src[0].cache, I->src[0].discard, wait, bytes, &len);
+            /* When a 32-bit register move carries a scoreboard wait and the
+             * compact COPY cannot encode it (all AGX3C moves, or AGX3B moves
+             * with dest >= 128 or multi-slot waits), emit a single native
+             * `bit_or d, s, #0` carrying the full wait mask instead of falling
+             * back to agx3_emit_alu() wait carriers plus a no-wait move. */
+            if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev) &&
+                !I->src[0].kill && !(I->src[0].cache && I->src[0].discard) &&
+                (enc == AGX_ISA_ENCODING_AGX3C ||
+                 (I->dest[0].value < 192 && I->src[0].value < 192))) {
+               encoded = agx3_alu_bit_imm(
+                  enc, AGX3_ALU_BOR, false, I->dest[0].value, I->src[0].value,
+                  0, agx3_post_ra_hint(I->src[0]), wait, bytes, &len);
+            }
+            if (encoded) {
                if (!agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~wait;
                continue;
             }
          }
