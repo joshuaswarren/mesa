@@ -361,3 +361,42 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeSampledCapBoundsLoadGrowth)
    const int after = block_peak_halves(ctx, body);
    EXPECT_LE(after, 144);
 }
+
+
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleReordersIndepLoadsWhenSpilling)
+{
+   /* A block with many wide independent non-coherent local loads followed by
+    * consumers exceeds the register budget when loads stay serialized, forcing
+    * spills. Allowing independent load reordering when peak demand exceeds the
+    * budget lets agx_pressure_schedule sink loads next to their consumers. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C,
+                                        AGX_CHIP_G17S, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   const unsigned N = 36;
+   agx_index loads[N];
+   for (unsigned i = 0; i < N; ++i) {
+      loads[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_local_load_to(b, loads[i], agx_immediate(i * 16), agx_immediate(0),
+                        AGX_FORMAT_I32, 0xf);
+   }
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < N; ++i) {
+      agx_instr *sp = agx_split(b, 4, loads[i]);
+      acc = agx_iadd(b, acc, sp->dest[0], 0);
+      acc = agx_iadd(b, acc, sp->dest[1], 0);
+      acc = agx_iadd(b, acc, sp->dest[2], 0);
+      acc = agx_iadd(b, acc, sp->dest[3], 0);
+   }
+   agx_local_store(b, acc, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 1);
+
+   const int before_peak = block_peak_halves(ctx, blk);
+   agx_pressure_schedule(ctx);
+   const int after_peak = block_peak_halves(ctx, blk);
+
+   EXPECT_GT(before_peak, 240);
+   EXPECT_LT(after_peak, 64);
+}

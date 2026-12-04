@@ -476,26 +476,38 @@ choose_instr(struct sched_ctx *s)
    return best;
 }
 
+static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
+
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
-                        struct util_dynarray *all_nodes)
+                        struct util_dynarray *all_nodes, signed spill_budget,
+                        signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
-   if (nr_dag <= 1)
+   if (nr_dag <= 1) {
+      if (out_peak)
+         *out_peak = 0;
       return;
+   }
 
    /* off by a constant, that's ok */
    signed pressure = 0;
    signed orig_max_pressure = 0;
+   int64_t orig_excess = 0;
+   signed live_out_halves = 0;
 
    memset(s->live, 0, BITSET_BYTES(ctx->alloc));
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
       BITSET_SET(s->live, v);
+      live_out_halves += s->def_size[v];
+   }
 
    agx_foreach_instr_in_block_rev(block, I) {
       pressure += calculate_pressure_delta_dense(I, s->live);
       orig_max_pressure = MAX2(pressure, orig_max_pressure);
+      if (live_out_halves + pressure > spill_budget)
+         orig_excess += (int64_t)(live_out_halves + pressure - spill_budget);
       sched_liveness_update_dense(s->live, I);
    }
 
@@ -562,6 +574,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
    /* off by a constant, that's ok */
    signed max_pressure = 0;
+   int64_t sched_excess = 0;
    pressure = 0;
 
    struct sched_node **schedule = malloc(nr_dag * sizeof(struct sched_node *));
@@ -572,14 +585,24 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
+      if (live_out_halves + pressure > spill_budget)
+         sched_excess += (int64_t)(live_out_halves + pressure - spill_budget);
       dag_prune_head(s->dag, &node->dag);
 
       schedule[nr_ins++] = node;
       sched_apply_instr(s, node->instr);
    }
 
-   /* Bail if it looks like it's worse */
-   if (max_pressure >= orig_max_pressure) {
+   if (out_peak)
+      *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
+
+   /* Bail if it looks like it's worse. Break equal-peak ties by lower
+    * integrated spill-budget excess so multi-barrier blocks that still hit
+    * the same single peak still benefit from lower pressure in other ranges. */
+   const bool improved =
+      max_pressure < orig_max_pressure ||
+      (max_pressure == orig_max_pressure && sched_excess < orig_excess);
+   if (!improved) {
       free(schedule);
       return;
    }
@@ -610,7 +633,11 @@ agx_pressure_schedule(agx_context *ctx)
    BITSET_WORD *live =
       ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
    struct sched_node **def_node = calloc(ctx->alloc, sizeof(*def_node));
-   uint8_t *def_size = malloc(ctx->alloc * sizeof(*def_size));
+   uint8_t *def_size = calloc(ctx->alloc, sizeof(*def_size));
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         def_size[I->dest[d].value] = agx_index_size_16(I->dest[d]);
+   }
    int32_t *use_head = malloc(ctx->alloc * sizeof(*use_head));
    memset(use_head, -1, ctx->alloc * sizeof(*use_head));
    struct util_dynarray use_pool = UTIL_DYNARRAY_INIT;
@@ -626,20 +653,46 @@ agx_pressure_schedule(agx_context *ctx)
       .touched_end = 0,
    };
 
+   const signed spill_budget =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding)
+         ? (signed)agx_ilp_effective_register_budget(ctx)
+         : 256;
+
    agx_foreach_block(ctx, block) {
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
          continue;
 
+      bool has_matmad = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+             I->op == AGX_OPCODE_MATMAD8_AGX3) {
+            has_matmad = true;
+            break;
+         }
+      }
+
       util_dynarray_clear(&all_nodes);
       sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
-                            &dag_state, false, false);
+                            &dag_state, false, has_matmad);
       /* Preserve the original order if a complete dependency graph cannot be
        * built (invalid range or workspace allocation failure). */
       if (!sctx.dag)
          continue;
 
-      pressure_schedule_block(ctx, block, &sctx, &all_nodes);
+      signed block_peak = 0;
+      pressure_schedule_block(ctx, block, &sctx, &all_nodes, spill_budget, &block_peak);
+
+      /* If a non-matmad block still exceeds the active register budget and
+       * would spill, retry with independent non-coherent load reordering so
+       * pressure scheduling can shrink live load ranges before RA. */
+      if (!has_matmad && block_peak > spill_budget) {
+         util_dynarray_clear(&all_nodes);
+         sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                               &dag_state, false, true);
+         if (sctx.dag)
+            pressure_schedule_block(ctx, block, &sctx, &all_nodes, spill_budget, &block_peak);
+      }
    }
 
    /* Clean up after liveness analysis */
