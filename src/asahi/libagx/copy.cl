@@ -271,6 +271,14 @@ libagx_mipmap_unorm8x4(global uint8_t *dest, global uint8_t *src,
       libagx_average4_unorm8x4(p00, p10, p01, p11);
 }
 
+static uint
+libagx_average2_unorm8x4(uint p0, uint p1)
+{
+   uint rb = ((p0 & 0x00ff00ffu) + (p1 & 0x00ff00ffu) + 0x00010001u) >> 1;
+   uint ga = (((p0 >> 8) & 0x00ff00ffu) + ((p1 >> 8) & 0x00ff00ffu) + 0x00010001u) >> 1;
+   return (rb & 0x00ff00ffu) | ((ga & 0x00ff00ffu) << 8);
+}
+
 /*
  * Fused two-level exact 2x+2x downsample for GPU-tiled UNORM8x4 images:
  * each invocation reads one 4x4 Morton-contiguous block (4 x uint4) from src,
@@ -433,23 +441,45 @@ libagx_resolve_unorm8x4(global uint8_t *dest, global uint8_t *src,
       dest_x_px + x, dest_y_px + y, dest_pitch_B, dest_stride_el,
       dest_tile_width_el, dest_tile_height_el, 4, dest_tiled);
 
-   for (uint b = 0; b < 4; ++b) {
-      uint sum = 0;
-      uint extrema = resolve_mode == 1 ? 255 : 0;
-      for (uint s = 0; s < sample_count; ++s) {
-         uint src_offset_B = libagx_copy_image_offset(
-            src_x_px + x, src_y_px + y, 0, src_stride_el,
-            src_tile_width_el, src_tile_height_el,
-            4 * sample_count, src_tiled);
-         uint value = src[src_offset_B + s * 4 + b];
-         sum += value;
-         extrema = resolve_mode == 1 ? min(extrema, value)
-                                      : max(extrema, value);
-      }
+   uint src_offset_B = libagx_copy_image_offset(
+      src_x_px + x, src_y_px + y, 0, src_stride_el,
+      src_tile_width_el, src_tile_height_el,
+      4 * sample_count, src_tiled);
 
-      dest[dest_offset_B + b] = resolve_mode
-                                   ? extrema
-                                   : (sum + sample_count / 2) / sample_count;
+   if (resolve_mode == 0 && sample_count == 4) {
+      uint p0 = *(global uint32_t *)(src + src_offset_B);
+      uint p1 = *(global uint32_t *)(src + src_offset_B + 4);
+      uint p2 = *(global uint32_t *)(src + src_offset_B + 8);
+      uint p3 = *(global uint32_t *)(src + src_offset_B + 12);
+      uint rb = (p0 & 0x00ff00ffu) + (p1 & 0x00ff00ffu) +
+                (p2 & 0x00ff00ffu) + (p3 & 0x00ff00ffu);
+      uint ga = ((p0 >> 8) & 0x00ff00ffu) + ((p1 >> 8) & 0x00ff00ffu) +
+                ((p2 >> 8) & 0x00ff00ffu) + ((p3 >> 8) & 0x00ff00ffu);
+      rb = ((rb + 0x00020002u) >> 2) & 0x00ff00ffu;
+      ga = ((ga + 0x00020002u) >> 2) & 0x00ff00ffu;
+      *(global uint32_t *)(dest + dest_offset_B) = rb | (ga << 8);
+   } else if (resolve_mode == 0 && sample_count == 2) {
+      uint p0 = *(global uint32_t *)(src + src_offset_B);
+      uint p1 = *(global uint32_t *)(src + src_offset_B + 4);
+      *(global uint32_t *)(dest + dest_offset_B) =
+         libagx_average2_unorm8x4(p0, p1);
+   } else {
+      uint packed = 0;
+      for (uint b = 0; b < 4; ++b) {
+         uint sum = 0;
+         uint extrema = resolve_mode == 1 ? 255 : 0;
+         for (uint s = 0; s < sample_count; ++s) {
+            uint value = src[src_offset_B + s * 4 + b];
+            sum += value;
+            extrema = resolve_mode == 1 ? min(extrema, value)
+                                         : max(extrema, value);
+         }
+         packed |= ((resolve_mode
+                        ? extrema
+                        : (sum + sample_count / 2) / sample_count) & 0xffu)
+                   << (b * 8);
+      }
+      *(global uint32_t *)(dest + dest_offset_B) = packed;
    }
 }
 

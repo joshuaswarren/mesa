@@ -49,10 +49,14 @@ increment_ia_restart(global uint32_t *ia_vertices,
          partial++;
    }
 
-   /* Accumulate the partials across the workgroup */
+   /* Reduce within each subgroup first, then accumulate across subgroups
+    * with a single atomic per subgroup instead of one per thread. */
+   uint sg_partial = sub_group_scan_exclusive_add(partial) + partial;
+   sg_partial = sub_group_broadcast(sg_partial, get_sub_group_size() - 1u);
    *scratch = 0;
    barrier(CLK_LOCAL_MEM_FENCE);
-   atomic_add(scratch, partial);
+   if (get_sub_group_local_id() == 0)
+      atomic_add(scratch, sg_partial);
    barrier(CLK_LOCAL_MEM_FENCE);
 
    /* Elect a single thread from the workgroup to increment the counters */
