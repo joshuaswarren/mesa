@@ -1365,20 +1365,27 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    return res;
 }
 
+static bool
+brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
+                                const VkImageMemoryBarrier2 *bar,
+                                bool *acquire);
+
 /* Whether any barrier in the dependency requests write availability (source
  * write accesses) or read/host visibility (destination read or host write
  * accesses), or performs a memory operation of its own. A barrier with none
  * is execution-only or WAR and requires execution ordering rather than a
  * cache flush/invalidation.
  *
- * Image layout transitions and queue family ownership transfers are such
- * operations whatever the access masks say: a buffer or image barrier whose
- * srcQueueFamilyIndex and dstQueueFamilyIndex differ is a release or an
- * acquire, and Vulkan defines it through the queue family indices even when
- * the other half's synchronization scope does not apply. Both stay
- * conservative here, as in hk_barrier_classify_ex(). */
+ * Queue family ownership transfers always stay conservative (a release or
+ * acquire is defined by differing queue family indices even when the other
+ * half's scope does not apply). Image layout transitions perform no memory
+ * conversion in Borealis except compressed storage metadata initialization
+ * from UNDEFINED on non-HAL300 chips (brl_barrier_needs_metadata_init()), so
+ * layout-only/WAR transitions without availability or visibility accesses do
+ * not require a strong cache flush. */
 static bool
-hk_dependency_needs_cache_flush(const VkDependencyInfo *info)
+hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
+                                const VkDependencyInfo *info)
 {
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
@@ -1402,9 +1409,9 @@ hk_dependency_needs_cache_flush(const VkDependencyInfo *info)
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      /* Equal layouts, including UNDEFINED, are not transitions (sync2). */
-      if (b->oldLayout != b->newLayout ||
-          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+      bool acquire = false;
+      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          brl_barrier_needs_metadata_init(cmd, b, &acquire))
          return true;
       if (vk_filter_src_access_flags2(
              vk_expand_src_stage_flags2(b->srcStageMask), b->srcAccessMask) ||
@@ -1493,7 +1500,7 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
       return false;
 
    VK_FROM_HANDLE(hk_image, image, bar->image);
-   if (!(image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+   if (!image || !(image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
        !image->planes[0].layout.compressed)
       return false;
 
@@ -1610,10 +1617,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
    }
 
-   cmd->suspended_pass.valid = false;
-
-   perf_debug(cmd, "Pipeline barrier");
-
    if (unlikely(dev->frame_anatomy)) {
       const VkDependencyInfo *dep = pDependencyInfo;
       for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
@@ -1639,6 +1642,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->anatomy_bar.img += dep->imageMemoryBarrierCount;
       cmd->anatomy_bar.count++;
    }
+
+   if (pDependencyInfo->memoryBarrierCount == 0 &&
+       pDependencyInfo->bufferMemoryBarrierCount == 0 &&
+       pDependencyInfo->imageMemoryBarrierCount == 0)
+      return;
+
+   cmd->suspended_pass.valid = false;
+
+   perf_debug(cmd, "Pipeline barrier");
 
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_native_or_m5(dev->dev.chip)) {
@@ -1760,11 +1772,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) ||
       (agx_chip_is_agx3_single_die(dev->dev.chip) &&
-       !hk_dependency_needs_cache_flush(pDependencyInfo));
-   if (cs && weak_only && !alias_scope &&
-       src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-       dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-       !hk_sync_xfer_pending(&cmd->sync) &&
+       !hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   const bool xfer_forgets_to_gfx =
+      (src_kinds & HK_SYNC_XFER) &&
+      (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
+      hk_sync_xfer_pending(&cmd->sync);
+   const bool weak_scope_ok =
+      !HK_PERF(dev, WEAKBARRIER)
+         ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) && dst_kinds &&
+            !xfer_forgets_to_gfx)
+         : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+            dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+            !hk_sync_xfer_pending(&cmd->sync));
+   if (cs && weak_only && !alias_scope && weak_scope_ok &&
        !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
         !hk_cdm_visibility_flush_needed(dev, cs, alias_scope))) {
