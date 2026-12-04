@@ -682,6 +682,9 @@ hk_cmd_pool_clean_vdm(const struct hk_vdm_allocation *allocation)
    hk_cmd_pool_clean_vdm_range(allocation, allocation->size);
 }
 
+#define HK_CMD_PENDING_INLINE_BOS 4u
+#define HK_CMD_PENDING_FREE_MAX   16u
+
 /* Driver-owned buffers are pinned independently by each submission. */
 struct hk_cmd_pending {
    struct list_head link;
@@ -701,7 +704,14 @@ struct hk_cmd_pending {
    uint64_t point;
 
    unsigned count;
-   struct agx_bo *bos[];
+   /* True when this fixed-size struct uses only inline storage and may be
+    * returned to dev->cmd_pending_free after release. */
+   bool pooled;
+   uint32_t inline_signal;
+   uint32_t inline_unknown;
+   bool inline_succeeded;
+   struct agx_bo **bos;
+   struct agx_bo *inline_bos[HK_CMD_PENDING_INLINE_BOS];
 };
 
 void
@@ -710,6 +720,8 @@ hk_cmd_pending_init(struct hk_device *dev)
    simple_mtx_init(&dev->cmd_pending_lock, mtx_plain);
    list_inithead(&dev->cmd_pending_queues);
    list_inithead(&dev->cmd_pending_failed);
+   list_inithead(&dev->cmd_pending_free);
+   dev->cmd_pending_free_count = 0;
    list_inithead(&dev->cmd_lost_bos);
    list_inithead(&dev->cmd_lost_spans);
    list_inithead(&dev->cmd_lost_large_bos);
@@ -734,7 +746,17 @@ hk_cmd_pending_release(struct hk_device *dev, struct hk_cmd_pending *p,
    for (unsigned i = 0; i < p->chunks; ++i)
       drmSyncobjDestroy(dev->dev.fd, p->signals[i]);
 
-   vk_free(&dev->vk.alloc, p->signals);
+   if (p->pooled && !teardown && dev->cmd_pending_ready) {
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      if (dev->cmd_pending_free_count < HK_CMD_PENDING_FREE_MAX) {
+         list_add(&p->link, &dev->cmd_pending_free);
+         dev->cmd_pending_free_count++;
+         simple_mtx_unlock(&dev->cmd_pending_lock);
+         return;
+      }
+      simple_mtx_unlock(&dev->cmd_pending_lock);
+   }
+
    vk_free(&dev->vk.alloc, p);
 }
 
@@ -952,32 +974,78 @@ hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
    if (!already_reaped)
       hk_cmd_pending_reap_cached(dev, reap_queue, reap_done_valid, reap_done);
 
-   size_t count = extra_bo_count;
-   if (count > (SIZE_MAX - sizeof(struct hk_cmd_pending)) /
-                  sizeof(struct agx_bo *))
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   const bool can_pool =
+      chunks == 1 && extra_bo_count <= HK_CMD_PENDING_INLINE_BOS;
+   struct hk_cmd_pending *p = NULL;
 
-   struct hk_cmd_pending *p =
-      vk_zalloc(&dev->vk.alloc, sizeof(*p) + count * sizeof(p->bos[0]), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!p)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   /* The polling scratch and success flags share the handle allocation. */
-   p->signals = vk_zalloc(&dev->vk.alloc,
-                          (size_t)chunks * (2 * sizeof(uint32_t) + sizeof(bool)),
-                          8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!p->signals) {
-      vk_free(&dev->vk.alloc, p);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (can_pool) {
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      if (!list_is_empty(&dev->cmd_pending_free)) {
+         p = list_first_entry(&dev->cmd_pending_free, struct hk_cmd_pending,
+                              link);
+         list_del(&p->link);
+         dev->cmd_pending_free_count--;
+      }
+      if (p) {
+         p->chunks = 0;
+         p->attempted = 0;
+         p->point = 0;
+         p->count = 0;
+         p->pooled = true;
+         p->inline_signal = 0;
+         p->inline_unknown = 0;
+         p->inline_succeeded = false;
+         p->signals = &p->inline_signal;
+         p->unknown = &p->inline_unknown;
+         p->succeeded = &p->inline_succeeded;
+         p->bos = p->inline_bos;
+         if (dev->cmd_syncobj_count)
+            p->signals[p->chunks++] =
+               dev->cmd_syncobjs[--dev->cmd_syncobj_count];
+      }
+      simple_mtx_unlock(&dev->cmd_pending_lock);
    }
-   p->unknown = p->signals + chunks;
-   p->succeeded = (bool *)(p->unknown + chunks);
 
-   simple_mtx_lock(&dev->cmd_pending_lock);
-   while (p->chunks < chunks && dev->cmd_syncobj_count)
-      p->signals[p->chunks++] = dev->cmd_syncobjs[--dev->cmd_syncobj_count];
-   simple_mtx_unlock(&dev->cmd_pending_lock);
+   if (!p) {
+      const size_t bos_bytes =
+         extra_bo_count > HK_CMD_PENDING_INLINE_BOS
+            ? (size_t)extra_bo_count * sizeof(struct agx_bo *)
+            : 0;
+      const size_t per_chunk = 2 * sizeof(uint32_t) + sizeof(bool);
+      if (extra_bo_count > (SIZE_MAX - sizeof(*p)) / sizeof(struct agx_bo *) ||
+          (chunks > 1 &&
+           (size_t)chunks > (SIZE_MAX - sizeof(*p) - bos_bytes) / per_chunk))
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      const size_t sync_bytes = chunks > 1 ? (size_t)chunks * per_chunk : 0;
+      p = vk_zalloc(&dev->vk.alloc, sizeof(*p) + bos_bytes + sync_bytes, 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!p)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      uint8_t *tail = (uint8_t *)(p + 1);
+      if (bos_bytes) {
+         p->bos = (struct agx_bo **)tail;
+         tail += bos_bytes;
+      } else {
+         p->bos = p->inline_bos;
+      }
+      if (chunks > 1) {
+         p->signals = (uint32_t *)tail;
+         p->unknown = p->signals + chunks;
+         p->succeeded = (bool *)(p->unknown + chunks);
+      } else {
+         p->signals = &p->inline_signal;
+         p->unknown = &p->inline_unknown;
+         p->succeeded = &p->inline_succeeded;
+      }
+      p->pooled = can_pool;
+
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      while (p->chunks < chunks && dev->cmd_syncobj_count)
+         p->signals[p->chunks++] = dev->cmd_syncobjs[--dev->cmd_syncobj_count];
+      simple_mtx_unlock(&dev->cmd_pending_lock);
+   }
 
    for (; p->chunks < chunks; ++p->chunks) {
       if (drmSyncobjCreate(dev->dev.fd, 0, &p->signals[p->chunks])) {
@@ -1130,6 +1198,13 @@ hk_cmd_pending_finish(struct hk_device *dev)
       list_del(&p->link);
       hk_cmd_pending_release(dev, p, true);
    }
+
+   list_for_each_entry_safe(struct hk_cmd_pending, p,
+                            &dev->cmd_pending_free, link) {
+      list_del(&p->link);
+      vk_free(&dev->vk.alloc, p);
+   }
+   dev->cmd_pending_free_count = 0;
 
    list_for_each_entry_safe(struct hk_cmd_bo, bo, &dev->cmd_lost_bos, link) {
       list_del(&bo->link);
