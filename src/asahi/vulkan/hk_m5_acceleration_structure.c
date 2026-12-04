@@ -973,12 +973,14 @@ hk_m5_native_build_config(VkDevice device,
    if (state->build_info->mode ==
        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* World-scale top-level structures benefit from 21-bit/axis 64-bit Morton
-    * keys for spatial sorting while small/medium TLASes keep 32-bit keys and
-    * the fused leaf+Morton path. */
+   /* Top-level builds sort instances by 64-bit Morton keys (21 bits per axis
+    * instead of 8), as RADV and ANV do for every top-level structure:
+    * instances placed across a world-sized box share cells at 8 bits per
+    * axis, and the sort leaves those in arbitrary order. Updates do not sort.
+    * Every M5 build generates its leaves in hk_build_leaves_batched(), so no
+    * build here takes the fused leaf+Morton path that 64-bit keys rule out. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
-       state->leaf_node_count > 512)
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
       state->config.u64_keys = true;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
