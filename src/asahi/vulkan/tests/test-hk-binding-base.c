@@ -289,11 +289,69 @@ check_ssbo_addr_format_matches_descriptor_gen(void)
    CHECK(nir_address_format_num_components(g18_fmt) == 5);
 }
 
+
+/* Verify that Gen10 (M5) static and dynamic buffer descriptors are tagged with
+ * ACCESS_BUFFER_DESCRIPTOR_AGX when not partially bound, matching Gen9 so
+ * speculative preamble buffer hoisting can optimize Vulkan buffer reads on M5. */
+static void
+check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
+                                     bool partially_bound)
+{
+   struct hk_descriptor_set_layout *layout = make_layout(type);
+   if (partially_bound)
+      layout->binding[0].flags |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hk-gen10-desc-access");
+   nir_def *desc = make_binding_desc(&b, is_ssbo, false);
+   nir_deref_instr *root = nir_build_deref_cast_with_alignment(
+      &b, desc, is_ssbo ? nir_var_mem_ssbo : nir_var_mem_ubo, glsl_uint_type(),
+      4, 4, 0);
+   nir_def *v = nir_load_deref_with_access(
+      &b, root, ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_store_global(&b, v, nir_imm_int64(&b, 0x100000), .align_mul = 4);
+
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1, layouts,
+                                  false, false, 0, false, false, false, false,
+                                  false, false, false));
+
+   unsigned tagged = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_global_constant_offset ||
+                 intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX)) {
+               tagged++;
+            }
+         }
+      }
+   }
+
+   if (partially_bound)
+      CHECK(tagged == 0);
+   else
+      CHECK(tagged > 0);
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_ssbo_addr_format_matches_descriptor_gen();
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, false);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, false);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, false, false);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, false);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, true);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, true);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, false);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, false);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, false);

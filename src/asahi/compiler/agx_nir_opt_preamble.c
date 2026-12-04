@@ -1115,8 +1115,11 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
    }
    bool speculative = false;
    struct set *promoted_speculative = NULL;
-   if (!agx3c &&
-       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+   /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
+    * AGX3C (G17S/M5), so bounds-guarded speculative buffer-descriptor reads
+    * in fragment and compute shaders can be hoisted into the preamble across
+    * all generations. */
+   if ((nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE) &&
        has_speculative_load_candidate(nir)) {
       promoted_speculative = _mesa_pointer_set_create(NULL);

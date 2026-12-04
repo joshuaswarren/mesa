@@ -6674,8 +6674,12 @@ agx3_alu_m5_ldimm(uint16_t dest, bool half, bool dest_cache, uint32_t bits,
    for (unsigned slot = 0; slot < 8; ++slot)
       fields[3 + slot] = (struct agx3_field_kv){17 + slot,
                                                !!(wait_mask & (1u << slot))};
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_ldimm, 2, base, 4,
-                            fields, 11, out, len);
+   for (unsigned ep = 2; ep <= 3; ++ep) {
+      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_ldimm, ep, base, 4,
+                            fields, 11, out, len))
+         return true;
+   }
+   return false;
 }
 
 bool
