@@ -4358,17 +4358,20 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
                                mesa_shader_stage stage, const agx_instr *I)
 {
    const bool stage_ok =
-      enc == AGX_ISA_ENCODING_AGX3B
-         ? stage == MESA_SHADER_FRAGMENT
-         : (enc == AGX_ISA_ENCODING_AGX3C && !emit_agx3d &&
-            (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX ||
-             stage == MESA_SHADER_COMPUTE));
+      (enc == AGX_ISA_ENCODING_AGX3B ||
+       (enc == AGX_ISA_ENCODING_AGX3C && !emit_agx3d)) &&
+      (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX ||
+       stage == MESA_SHADER_COMPUTE);
+   const bool register_operands =
+      I->nr_srcs >= 5 &&
+      (I->src[3].type == AGX_INDEX_REGISTER ||
+       I->src[4].type == AGX_INDEX_REGISTER);
    return stage_ok &&
           I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->query_lod &&
+          !agx_texture_resource(I) &&
           I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
           !I->agx3_tex_coords_staged && I->nr_srcs >= 5 &&
-          I->src[3].type != AGX_INDEX_REGISTER &&
-          I->src[4].type != AGX_INDEX_REGISTER;
+          !(register_operands && I->dim == AGX_DIM_2D_ARRAY);
 }
 #define AGX3_SAMPLE_RESULTS_PER_SLOT 2
 /* Allocator join class shared only by these samples. */
@@ -14196,9 +14199,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    const uint8_t sample_staging_slot = agx3_sample_staging_slot(enc);
    unsigned own_slot_samples = 0;
    bool has_slot8_preferred = false;
+   bool has_vertex_stores = false;
    agx_foreach_instr_global(ctx, sample_scan) {
       if (enc == AGX_ISA_ENCODING_AGX3C && sample_scan->scs_rt_completion)
          has_slot8_preferred = true;
+      if (ctx->stage == MESA_SHADER_VERTEX && agx_is_vertex_store(sample_scan))
+         has_vertex_stores = true;
       own_slot_samples += agx3_sample_stages_on_own_slot(
          enc, ctx->key->dev.emit_agx3d, ctx->stage, sample_scan);
    }
@@ -15136,6 +15142,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                         : AGX3_TEX_GRADIENT_BANK_DDY_Y) + 2);
             }
          }
+      }
+      /* Vertex output stores (st_vary) stage into halves 0 .. 2*nslots - 1
+       * (or 0 .. 2*AGX3_G17P_STAGING_OUTPUTS - 1 under the G17P output
+       * protocol). Keep relocatable VS texture samples above that range so
+       * live samples never force st_vary staging-conflict wait carriers. */
+      if (ctx->stage == MESA_SHADER_VERTEX && has_vertex_stores &&
+          !g18g_output_staging_base) {
+         const unsigned uvsw_end = g17p_user_output_protocol
+            ? 2u * AGX3_G17P_STAGING_OUTPUTS
+            : 2u * nslots;
+         fixed_gradient_staging = MAX2(fixed_gradient_staging,
+                                       ALIGN_POT(uvsw_end, 4));
       }
       agx_foreach_instr_in_block(block, I) {
          block->last_offset = emission->size;
