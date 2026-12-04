@@ -22254,11 +22254,19 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       const bool place_load_bases_low =
          is_agx3b ||
          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d);
+      /* Branch flags compare in place from the low file on both AGX3
+       * encodings (M5 in compute programs only, agx_lower_uniform_sources);
+       * select flags on the AGX3B encoding. */
+      const bool place_branch_flags_low =
+         is_agx3b ||
+         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          nir->info.stage == MESA_SHADER_COMPUTE);
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,
                key->reserved_preamble,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
-               &push_count, place_load_bases_low);
+               &push_count, place_load_bases_low, place_branch_flags_low,
+               is_agx3b);
       info->push_count = push_count;
    } else if (!is_agx3 &&
               agx_should_place_preamble_bases_low(nir, key, form_preamble,

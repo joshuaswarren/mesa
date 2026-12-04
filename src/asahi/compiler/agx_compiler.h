@@ -1746,7 +1746,8 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                        bool load_bases);
+                                         bool load_bases, bool branch_flags,
+                                         bool select_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
