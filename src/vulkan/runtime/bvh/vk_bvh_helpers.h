@@ -178,6 +178,11 @@ load_vertices(VOID_REF vertices, triangle_indices indices, uint32_t vertex_forma
 {
    triangle_vertices result;
 
+#ifdef VK_BATCH_LEAVES
+   /* Share one wide format decoder across the three vertices. Unrolling
+    * increases register pressure and code size in the batched leaf shader. */
+   [[dont_unroll]]
+#endif
    for (uint32_t i = 0; i < 3; i++) {
       VOID_REF vertex_ptr = OFFSET(vertices, indices.index[i] * stride);
       vec4 vertex = vec4(0.0, 0.0, 0.0, 1.0);
