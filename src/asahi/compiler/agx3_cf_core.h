@@ -54,9 +54,42 @@ struct agx3_cf_source_hints {
 };
 
 bool agx3_cf_icmp_width_m5(enum agx3_cf_icond cond, unsigned slot,
-                            const uint16_t src[2], const bool half[2],
-                            const struct agx3_cf_source_hints hints[2],
-                            uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+                           const uint16_t src[2], const bool half[2],
+                           const struct agx3_cf_source_hints hints[2],
+                           uint16_t wait_mask,
+                           uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+bool agx3_cf_icmp_reg_wait(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
+                           unsigned slot, uint16_t src0, uint16_t src1,
+                           uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                           uint8_t *len);
+bool agx3_cf_icmp_imm_wait(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
+                           unsigned slot, uint16_t src0, uint8_t imm,
+                           uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                           uint8_t *len);
+bool agx3_cf_icmp_reg_uniform32_wait(enum agx_isa_encoding enc,
+                                     enum agx3_cf_icond cond, unsigned slot,
+                                     uint16_t src0, uint16_t uniform,
+                                     struct agx3_cf_source_hints hint,
+                                     uint16_t wait_mask,
+                                     uint8_t out[AGX3_CF_MAX_LENGTH],
+                                     uint8_t *len);
+bool agx3_cf_icmp_uniform_imm_wait(enum agx_isa_encoding enc,
+                                   enum agx3_cf_icond cond, unsigned slot,
+                                   uint16_t uniform, uint8_t imm,
+                                   uint16_t wait_mask,
+                                   uint8_t out[AGX3_CF_MAX_LENGTH],
+                                   uint8_t *len);
+bool agx3_cf_fcmp_reg_wait(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
+                           bool or_nan, unsigned slot, uint16_t src0,
+                           uint16_t src1, uint16_t wait_mask,
+                           uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+bool agx3_cf_fcmp_reg_neg_wait(enum agx_isa_encoding enc,
+                               enum agx3_cf_fcond cond, bool or_nan,
+                               unsigned slot, const uint16_t src[2],
+                               const bool neg[2],
+                               const struct agx3_cf_source_hints hints[2],
+                               uint16_t wait_mask,
+                               uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
 
 bool agx3_cf_icmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
                         unsigned slot, const uint16_t src[2],

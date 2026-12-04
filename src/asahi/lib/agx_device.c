@@ -1059,6 +1059,7 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
    if (initialized & AGX_INIT_HEAPS) {
       util_vma_heap_finish(&dev->usc_heap);
       util_vma_heap_finish(&dev->main_heap);
+      simple_mtx_destroy(&dev->usc_vma_lock);
       simple_mtx_destroy(&dev->vma_lock);
    }
    if (initialized & AGX_INIT_BO_MAP) {
@@ -1503,6 +1504,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    dev->main_heap_size = user_size;
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
    util_vma_heap_init(&dev->main_heap, user_start, user_size);
    util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
    initialized |= AGX_INIT_HEAPS;
@@ -1683,10 +1685,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    if (agx_chip_agx3_path(dev->chip)) {
       const size_t usc_base_size = AIL_PAGESIZE;
 
-      simple_mtx_lock(&dev->vma_lock);
+      simple_mtx_lock(&dev->usc_vma_lock);
       bool reserved = util_vma_heap_alloc_addr(&dev->usc_heap, dev->shader_base,
                                                usc_base_size + dev->guard_size);
-      simple_mtx_unlock(&dev->vma_lock);
+      simple_mtx_unlock(&dev->usc_vma_lock);
 
       if (!reserved) {
          fprintf(stderr, "Failed to reserve the USC window base page\n");

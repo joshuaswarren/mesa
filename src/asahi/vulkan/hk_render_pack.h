@@ -330,5 +330,19 @@ bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cs *item, bool first, bool last,
                         uint8_t *preceding_kinds);
 
+/* The exact CDM cut for a hoisted pre stream, including carried tail cuts.
+ * A cut on a post stream prevents hoisting. */
+struct hk_cs *hk_render_pack_pre_cdm_cut(
+   const struct hk_cmd_buffer *packet, const struct hk_cs *pre,
+   struct hk_cs *const last[HK_SYNC_NUM_KINDS]);
+
+/* Map this member's CDM tail cuts using the packed streams' relative order
+ * and the latest packed CDM stream of each kind from earlier members. */
+void hk_render_pack_add_cdm_tail(
+   struct hk_cmd_buffer *packet, const struct hk_cmd_buffer *source,
+   const struct hk_cs *pre, const struct hk_cs *post,
+   struct hk_cs *packed_pre, struct hk_cs *packed_post,
+   struct hk_cs *last[HK_SYNC_NUM_KINDS]);
+
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);

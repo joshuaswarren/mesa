@@ -78,12 +78,13 @@ hk_cmd_buffer_retain_bo(struct hk_cmd_buffer *cmd, struct agx_bo *bo)
 void
 hk_cmd_buffer_release_bos(struct hk_cmd_buffer *cmd, struct agx_device *dev)
 {
-   util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo)
-      agx_bo_unreference(dev, *bo);
-
-   util_dynarray_clear(&cmd->large_bos);
-   memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));
+   if (cmd->large_bos.size) {
+      util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo)
+         agx_bo_unreference(dev, *bo);
+      util_dynarray_clear(&cmd->large_bos);
+   }
    if (cmd->retained_set_count) {
+      memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));
       memset(cmd->retained_set, 0,
              cmd->retained_set_capacity * sizeof(*cmd->retained_set));
       cmd->retained_set_count = 0;

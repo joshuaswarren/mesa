@@ -30,6 +30,7 @@ struct mock_state {
    struct drm_asahi_gem_bind_op last_bind;
    bool bind_fail;
    bool expect_bo_map_locked;
+   bool expect_willneed_unlocked;
    bool madvise_retain;
    unsigned dontneed_calls;
    unsigned willneed_calls;
@@ -152,6 +153,10 @@ mock_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
       mock.last_dontneed_handle = handle;
       *retained = true;
    } else {
+      if (mock.expect_willneed_unlocked) {
+         simple_mtx_lock(&dev->bo_cache.lock);
+         simple_mtx_unlock(&dev->bo_cache.lock);
+      }
       mock.willneed_calls++;
       mock.last_willneed_handle = handle;
       *retained = mock.madvise_retain;
@@ -171,6 +176,7 @@ init_mock_device(struct agx_device *dev)
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
 
    list_inithead(&dev->bo_cache.lru);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
@@ -203,6 +209,7 @@ finish_mock_device(struct agx_device *dev)
    simple_mtx_destroy(&dev->bo_cache.lock);
    simple_mtx_destroy(&dev->bo_map_lock);
    simple_mtx_destroy(&dev->bo_mmap_lock);
+   simple_mtx_destroy(&dev->usc_vma_lock);
    simple_mtx_destroy(&dev->vma_lock);
 }
 
@@ -822,6 +829,69 @@ test_scratch_map_failure(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_willneed_runs_outside_bo_cache_lock(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.expect_willneed_unlocked = true;
+
+   struct agx_bo *first = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "a");
+   struct agx_bo *second = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "b");
+   assert(first && second);
+
+   agx_bo_unreference(&dev, first);
+   agx_bo_unreference(&dev, second);
+
+   /* Mark both cached entries purgeable so fetch must issue WILLNEED. */
+   first->purgeable = true;
+   second->purgeable = true;
+
+   /* Case 1: retained BO reclaimed outside bo_cache.lock. */
+   mock.madvise_retain = true;
+   struct agx_bo *reused = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "c");
+   assert(reused == second);
+   assert(mock.willneed_calls == 1);
+
+   /* Case 2: purged BO discarded outside bo_cache.lock, falling back to alloc. */
+   mock.madvise_retain = false;
+   mock.expect_bo_map_locked = true;
+   struct agx_bo *fresh = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "d");
+   assert(fresh && fresh != first && fresh != second);
+   assert(mock.willneed_calls == 2);
+   mock.expect_bo_map_locked = false;
+
+   agx_bo_unreference(&dev, reused);
+   agx_bo_unreference(&dev, fresh);
+   finish_mock_device(&dev);
+}
+
+static void
+test_usc_vma_lock_independent_of_main_vma_lock(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x100000000), UINT64_C(0x10000000));
+
+   /* Holding main vma_lock must not block AGX_VA_USC allocation or free. */
+   simple_mtx_lock(&dev.vma_lock);
+   struct agx_va *usc_va = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_USC, 0);
+   assert(usc_va && usc_va->addr >= UINT64_C(0x100000000));
+   agx_va_free(&dev, usc_va, false);
+   simple_mtx_unlock(&dev.vma_lock);
+
+   /* Holding usc_vma_lock must not block main_heap allocation or free. */
+   simple_mtx_lock(&dev.usc_vma_lock);
+   struct agx_va *main_va = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(main_va && main_va->addr >= UINT64_C(0x2000000000));
+   agx_va_free(&dev, main_va, false);
+   simple_mtx_unlock(&dev.usc_vma_lock);
+
+   util_vma_heap_finish(&dev.usc_heap);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -837,6 +907,8 @@ main(void)
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
    test_scratch_map_failure();
+   test_willneed_runs_outside_bo_cache_lock();
+   test_usc_vma_lock_independent_of_main_vma_lock();
 
    printf("agx bo cache: ok\n");
    return 0;

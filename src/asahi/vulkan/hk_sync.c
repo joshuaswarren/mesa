@@ -46,8 +46,7 @@ full_kinds(uint8_t kinds)
 static inline uint8_t
 stream_carry(const struct hk_cs *cs)
 {
-   return cs->sync.brl_transition ? cs->sync.brl_carry
-                                  : full_kinds(cs->sync.kind);
+   return hk_sync_stream_carry(&cs->sync, cs->sync.kind);
 }
 
 /* The requirement on the next stream of the given kinds: the union over the
@@ -749,10 +748,6 @@ void
 hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                 uint8_t dst_kinds)
 {
-   if (unlikely(cmd->state.oq_pending_render))
-      hk_flush_oq_pending(cmd);
-   cmd->sync.epoch++;
-
    /* The dependencies an acceleration-structure build records between its
     * own commands order only its compute and transfer work: nothing else is
     * recorded until the build returns, and later work is ordered after the
@@ -764,6 +759,10 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
 
    if (!src_kinds || !dst_kinds)
       return;
+
+   if (unlikely(cmd->state.oq_pending_render))
+      hk_flush_oq_pending(cmd);
+   cmd->sync.epoch++;
 
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */
@@ -1156,7 +1155,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * A spilling render pass's pre-graphics decompression accesses the
        * spilled colour attachments themselves, so it must still honour
        * image barriers. */
-      uint8_t classes = full_kinds(cs->sync.kind);
+      cs->sync.depth_only_pre_gfx =
+         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
+         !cmd->state.gfx.render.color_att_count &&
+         (cmd->state.gfx.render.depth_att.iview ||
+          cmd->state.gfx.render.stencil_att.iview);
+      /* A depth-only pass has no color attachment work in pre_gfx.
+       * Keep fragment-only dependencies on the render itself so draw
+       * preparation can run while the preceding fragment work finishes. */
+      uint8_t classes = stream_carry(cs);
       if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
           !cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] &&
           !cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] &&
@@ -2040,6 +2047,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
              into->sync.heap_slot == from->sync.heap_slot);
@@ -4127,8 +4135,7 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
             /* The whole render waits on the carried requirements of all its
              * destination classes, its vertex half on those of its kinds. A
              * layout transition waits on those of its first scope alone. */
-            const uint8_t carry =
-               cs->sync.brl_transition ? cs->sync.brl_carry : full_kinds(kind);
+            const uint8_t carry = hk_sync_stream_carry(&cs->sync, kind);
             const bool exact_vdm_bloom =
                sq == HK_SYNC_VDM && queue->sync.exact_prior &&
                !cs->sync.brl_transition && cs->sync.vtx_images &&

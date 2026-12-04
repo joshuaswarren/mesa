@@ -1,0 +1,635 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_chip_caps.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_device.h"
+#include "hk_entrypoints.h"
+#include "hk_g17p_compression.h"
+#include "hk_image.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+#include "hk_queue.h"
+#include "util/u_atomic.h"
+
+/* Wrapped libdrm syncobj entrypoints for unit-testing hk_cmd_pending pooling. */
+static uint32_t next_fake_syncobj = 100;
+static unsigned fake_syncobj_creates = 0;
+static unsigned fake_syncobj_destroys = 0;
+
+int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
+int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
+
+int
+__wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   (void)fd;
+   (void)flags;
+   fake_syncobj_creates++;
+   *handle = next_fake_syncobj++;
+   return 0;
+}
+
+int
+__wrap_drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   (void)fd;
+   (void)handle;
+   fake_syncobj_destroys++;
+   return 0;
+}
+
+static unsigned alloc_count;
+static unsigned free_count;
+
+static void *VKAPI_CALL
+test_alloc(void *user_data, size_t size, size_t alignment,
+           VkSystemAllocationScope scope)
+{
+   (void)user_data;
+   (void)alignment;
+   (void)scope;
+   alloc_count++;
+   return malloc(size);
+}
+
+static void *VKAPI_CALL
+test_realloc(void *user_data, void *original, size_t size, size_t alignment,
+             VkSystemAllocationScope scope)
+{
+   (void)user_data;
+   (void)alignment;
+   (void)scope;
+   alloc_count++;
+   return realloc(original, size);
+}
+
+static void VKAPI_CALL
+test_free(void *user_data, void *memory)
+{
+   (void)user_data;
+   if (memory)
+      free_count++;
+   free(memory);
+}
+
+static const VkAllocationCallbacks test_allocator = {
+   .pfnAllocation = test_alloc,
+   .pfnReallocation = test_realloc,
+   .pfnFree = test_free,
+};
+
+static void
+init_mock_device(struct hk_instance *inst, struct hk_physical_device *pdev,
+                 struct hk_device *dev, enum agx_chip chip, bool is_virtio)
+{
+   memset(inst, 0, sizeof(*inst));
+   memset(pdev, 0, sizeof(*pdev));
+   memset(dev, 0, sizeof(*dev));
+
+   vk_object_base_init(NULL, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
+   inst->vk.alloc = test_allocator;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &inst->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.is_virtio = is_virtio;
+   pdev->dev.fd = -1;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.framebufferColorSampleCounts =
+      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+   pdev->vk.properties.framebufferDepthSampleCounts =
+      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+   pdev->vk.properties.framebufferStencilSampleCounts =
+      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = test_allocator;
+   dev->dev.chip = chip;
+   dev->dev.is_virtio = is_virtio;
+   dev->dev.fd = -1;
+   simple_mtx_init(&dev->dev.bo_map_lock, mtx_plain);
+   hk_cmd_pending_init(dev);
+}
+
+static void
+finish_mock_device(struct hk_device *dev)
+{
+   hk_cmd_pending_finish(dev);
+   simple_mtx_destroy(&dev->cmd_pending_lock);
+   simple_mtx_destroy(&dev->dev.bo_map_lock);
+}
+
+static void
+init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
+{
+   memset(pool, 0, sizeof(*pool));
+   pool->vk.base.device = &dev->vk;
+   pool->vk.alloc = test_allocator;
+   for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
+      list_inithead(&pool->free_bos[t]);
+      for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
+         list_inithead(&pool->free_spans[t][b]);
+   }
+   list_inithead(&pool->free_ioto_spans);
+   list_inithead(&pool->free_vdm_spans);
+   list_inithead(&pool->free_cs);
+}
+
+static void
+test_cmd_pool_lifo_and_caps(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G14G, AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      init_mock_device(&inst, &pdev, &dev, chips[c], false);
+      assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+             HK_CMD_POOL_BO_MAX);
+      finish_mock_device(&dev);
+
+      init_mock_device(&inst, &pdev, &dev, chips[c], true);
+      assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+             HK_CMD_POOL_BO_MAX);
+      assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+             HK_CMD_POOL_BO_MAX);
+      finish_mock_device(&dev);
+   }
+
+   /* Verify LIFO order in hk_cmd_pool_free_bo_list() / hk_cmd_pool_alloc_bo(). */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+
+   struct agx_bo backing_a = { .refcnt = 2 };
+   struct agx_bo backing_b = { .refcnt = 2 };
+   struct hk_cmd_bo *bo_a = calloc(1, sizeof(*bo_a));
+   struct hk_cmd_bo *bo_b = calloc(1, sizeof(*bo_b));
+   assert(bo_a && bo_b);
+   bo_a->bo = &backing_a;
+   bo_b->bo = &backing_b;
+
+   struct list_head bos;
+   list_inithead(&bos);
+   list_addtail(&bo_a->link, &bos);
+   list_addtail(&bo_b->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool, HK_CMD_BO_ROOT, &bos);
+   assert(list_is_empty(&bos));
+   assert(pool.num_free_bos[HK_CMD_BO_ROOT] == 2);
+
+   struct hk_cmd_bo *first = NULL, *second = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool, HK_CMD_BO_ROOT, &first) == VK_SUCCESS);
+   assert(hk_cmd_pool_alloc_bo(&pool, HK_CMD_BO_ROOT, &second) == VK_SUCCESS);
+   /* bo_b was freed last, so LIFO hands bo_b back first. */
+   assert(first == bo_b);
+   assert(second == bo_a);
+   assert(pool.num_free_bos[HK_CMD_BO_ROOT] == 0);
+
+   free(bo_a);
+   free(bo_b);
+   finish_mock_device(&dev);
+}
+
+static void
+test_hk_cs_warm_dynarrays(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+
+   struct hk_cmd_buffer cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.pool = &pool.vk;
+
+   uint8_t root_buf[4096];
+   struct agx_ptr root = { .gpu = 0x100000, .cpu = root_buf };
+   struct hk_cs *cs = hk_cs_create_at(&cmd, false, root);
+   assert(cs != NULL);
+
+   /* Populate all 8 dynarrays with small payloads. */
+   uint32_t dummy = 0xdeadbeef;
+   util_dynarray_append(&cs->compute_resources, dummy);
+   util_dynarray_append(&cs->render_resources, dummy);
+   util_dynarray_append(&cs->imm_writes, dummy);
+   util_dynarray_append(&cs->imm_write_query_ranges, dummy);
+   util_dynarray_append(&cs->oq_stamps, dummy);
+   util_dynarray_append(&cs->query_access_ranges, dummy);
+   util_dynarray_append(&cs->scissor, dummy);
+   util_dynarray_append(&cs->depth_bias, dummy);
+
+   void *p_cr = cs->compute_resources.data;
+   void *p_rr = cs->render_resources.data;
+   void *p_iw = cs->imm_writes.data;
+   void *p_iq = cs->imm_write_query_ranges.data;
+   void *p_oq = cs->oq_stamps.data;
+   void *p_qa = cs->query_access_ranges.data;
+   void *p_sc = cs->scissor.data;
+   void *p_db = cs->depth_bias.data;
+   assert(p_cr && p_rr && p_iw && p_iq && p_oq && p_qa && p_sc && p_db);
+
+   hk_cs_recycle(&pool, cs);
+   assert(pool.num_free_cs == 1);
+
+   struct hk_cs *cs2 = hk_cs_create_at(&cmd, true, root);
+   assert(cs2 == cs);
+   assert(pool.num_free_cs == 0);
+   assert(cs2->compute_resources.size == 0 && cs2->compute_resources.data == p_cr);
+   assert(cs2->render_resources.size == 0 && cs2->render_resources.data == p_rr);
+   assert(cs2->imm_writes.size == 0 && cs2->imm_writes.data == p_iw);
+   assert(cs2->imm_write_query_ranges.size == 0 &&
+          cs2->imm_write_query_ranges.data == p_iq);
+   assert(cs2->oq_stamps.size == 0 && cs2->oq_stamps.data == p_oq);
+   assert(cs2->query_access_ranges.size == 0 &&
+          cs2->query_access_ranges.data == p_qa);
+   assert(cs2->scissor.size == 0 && cs2->scissor.data == p_sc);
+   assert(cs2->depth_bias.size == 0 && cs2->depth_bias.data == p_db);
+
+   /* Oversized (> 64 KiB) dynarray must be freed on recycle so huge one-shot
+    * passes do not pin memory in the pool cache. */
+   assert(util_dynarray_ensure_cap(&cs2->render_resources,
+                                   HK_CS_DYNARRAY_MAX_RETAIN + 4096));
+   hk_cs_recycle(&pool, cs2);
+   struct hk_cs *cs3 = hk_cs_create_at(&cmd, false, root);
+   assert(cs3 == cs2);
+   assert(cs3->render_resources.data == NULL &&
+          cs3->render_resources.capacity == 0);
+   assert(cs3->compute_resources.data == p_cr);
+
+   hk_cs_destroy(cs3);
+   finish_mock_device(&dev);
+}
+
+static void
+test_cmd_buffer_pristine_and_release_bos(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_cmd = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+   /* Freshly created command buffer must already be marked pristine. */
+   assert(cmd->g17p_pristine);
+
+   /* Idle release_bos must not touch recent_retained_bos when no BOs retained. */
+   struct agx_bo sentinel = {0};
+   cmd->recent_retained_bos[0] = &sentinel;
+   hk_cmd_buffer_release_bos(cmd, &dev.dev);
+   assert(cmd->recent_retained_bos[0] == &sentinel);
+   cmd->recent_retained_bos[0] = NULL;
+
+   /* Active retain + release clears both retained_set and recent_retained_bos. */
+   struct agx_bo retained = { .refcnt = 2 };
+   hk_cmd_buffer_retain_bo(cmd, &retained);
+   assert(cmd->retained_set_count == 1);
+   assert(p_atomic_read(&retained.refcnt) == 3);
+   hk_cmd_buffer_release_bos(cmd, &dev.dev);
+   assert(cmd->retained_set_count == 0);
+   assert(p_atomic_read(&retained.refcnt) == 2);
+   for (unsigned i = 0; i < ARRAY_SIZE(cmd->recent_retained_bos); ++i)
+      assert(cmd->recent_retained_bos[i] == NULL);
+
+   /* Push descriptor set pool recycling & dirty_size tracking: seed a push
+    * set on the cmdbuf, reset it (which recycles into pool.free_push_sets),
+    * then verify hk_TrimCommandPool frees cached push sets cleanly. */
+   struct hk_push_descriptor_set *push =
+      vk_zalloc(&pool.vk.alloc, sizeof(*push), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   assert(push != NULL);
+   push->size = 128;
+   push->dirty_size = 256;
+   memset(push->data, 0xab, 256);
+   cmd->state.gfx.descriptors.push[0] = push;
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(cmd->state.gfx.descriptors.push[0] == NULL);
+   assert(pool.num_free_push_sets == 1);
+   assert(pool.free_push_sets[0] == push);
+   assert(cmd->g17p_pristine);
+
+   hk_TrimCommandPool(hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool), 0);
+   assert(pool.num_free_push_sets == 0);
+
+   hk_cmd_buffer_ops.destroy(vk_cmd);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static void
+test_cmd_pending_pooling(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+
+   struct hk_queue queue;
+   memset(&queue, 0, sizeof(queue));
+   list_inithead(&queue.cmd_pending);
+
+   struct agx_bo bo1 = { .refcnt = 2 };
+   struct agx_bo bo2 = { .refcnt = 2 };
+   struct agx_bo *extras[2] = { &bo1, &bo2 };
+
+   /* First single-chunk pending record allocates ONCE (single allocation, not
+    * two), creates 1 syncobj, and returns both record + syncobj to pools when
+    * ended with attempted == 0. */
+   alloc_count = 0;
+   free_count = 0;
+   fake_syncobj_creates = 0;
+   fake_syncobj_destroys = 0;
+
+   struct hk_cmd_pending *p1 = NULL;
+   assert(hk_cmd_pending_begin(&dev, 1, extras, 2, &queue, NULL, NULL, true,
+                               &p1) == VK_SUCCESS);
+   assert(p1 != NULL);
+   assert(alloc_count == 1);
+   assert(fake_syncobj_creates == 1);
+   assert(p_atomic_read(&bo1.refcnt) == 3);
+   assert(p_atomic_read(&bo2.refcnt) == 3);
+
+   hk_cmd_pending_end(&dev, p1, &queue, VK_SUCCESS);
+   assert(p_atomic_read(&bo1.refcnt) == 2);
+   assert(p_atomic_read(&bo2.refcnt) == 2);
+   assert(dev.cmd_pending_free_count == 1);
+   assert(dev.cmd_syncobj_count == 1);
+   assert(free_count == 0);
+
+   /* Second single-chunk pending record reuses BOTH the pooled record AND the
+    * recycled syncobj -> ZERO heap allocations and ZERO drmSyncobjCreate calls. */
+   struct hk_cmd_pending *p2 = NULL;
+   assert(hk_cmd_pending_begin(&dev, 1, extras, 2, &queue, NULL, NULL, true,
+                               &p2) == VK_SUCCESS);
+   assert(p2 == p1);
+   assert(alloc_count == 1);
+   assert(fake_syncobj_creates == 1);
+   assert(dev.cmd_pending_free_count == 0);
+   assert(dev.cmd_syncobj_count == 0);
+   hk_cmd_pending_end(&dev, p2, &queue, VK_SUCCESS);
+   assert(dev.cmd_pending_free_count == 1);
+   assert(dev.cmd_syncobj_count == 1);
+
+   /* Multi-chunk / >4 BO record allocates ONCE (single combined slab) and
+    * frees directly on release without polluting cmd_pending_free. */
+   struct agx_bo *many[6] = { &bo1, &bo2, &bo1, &bo2, &bo1, &bo2 };
+   unsigned allocs_before = alloc_count;
+   unsigned frees_before = free_count;
+   struct hk_cmd_pending *p3 = NULL;
+   assert(hk_cmd_pending_begin(&dev, 3, many, 6, &queue, NULL, NULL, true,
+                               &p3) == VK_SUCCESS);
+   assert(p3 != NULL);
+   assert(alloc_count == allocs_before + 1);
+   hk_cmd_pending_end(&dev, p3, &queue, VK_SUCCESS);
+   assert(free_count == frees_before + 1);
+   assert(dev.cmd_pending_free_count == 1);
+
+   /* Teardown frees the pooled record and all cached syncobjs cleanly. */
+   finish_mock_device(&dev);
+   assert(dev.cmd_pending_free_count == 0);
+   assert(dev.cmd_syncobj_count == 0);
+   assert(free_count == alloc_count);
+   assert(fake_syncobj_destroys == fake_syncobj_creates);
+}
+
+static bool
+image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, chip, false);
+
+   VkImage handle = VK_NULL_HANDLE;
+   VkResult res = hk_CreateImage(hk_device_to_handle(&dev), info, NULL, &handle);
+   assert(res == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_image, img, handle);
+   const bool compressed = img->planes[0].layout.compressed;
+   hk_DestroyImage(hk_device_to_handle(&dev), handle, NULL);
+   finish_mock_device(&dev);
+   return compressed;
+}
+
+static void
+test_compression_admission(void)
+{
+   /* 1. Format-class-exhaustive mutable helper. */
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R8_UNORM));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R8_SNORM));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R8_UINT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R8_SINT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R32G32B32A32_SFLOAT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R32G32B32A32_UINT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_R32G32B32A32_SINT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_D16_UNORM));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_D32_SFLOAT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_D32_SFLOAT_S8_UINT));
+   assert(hk_format_mutable_class_always_compatible(VK_FORMAT_S8_UINT));
+
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R8G8B8A8_UNORM));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_B8G8R8A8_UNORM));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R16G16_UNORM));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R32_SFLOAT));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R16G16B16A16_SFLOAT));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R8G8_UNORM));
+   assert(!hk_format_mutable_class_always_compatible(VK_FORMAT_R16_UNORM));
+
+   /* 2. Mutable images without a format list compress across ALL generations
+    * when their entire Vulkan compatibility class shares one AIL layout. */
+   static const enum agx_chip all_gens[] = {
+      AGX_CHIP_G14G, AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   for (unsigned g = 0; g < ARRAY_SIZE(all_gens); ++g) {
+      VkImageCreateInfo r8 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8_UNORM,
+         .extent = { 256, 256, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      assert(image_compresses(all_gens[g], &r8));
+
+      VkImageCreateInfo rgba32 = r8;
+      rgba32.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      assert(image_compresses(all_gens[g], &rgba32));
+
+      VkImageCreateInfo depth = r8;
+      depth.format = VK_FORMAT_D32_SFLOAT;
+      depth.usage =
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      assert(image_compresses(all_gens[g], &depth));
+
+      /* Multi-layout 32-bit class without format list stays plain. */
+      VkImageCreateInfo rgba8 = r8;
+      rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
+      assert(!image_compresses(all_gens[g], &rgba8));
+   }
+
+   /* 3. M5 storage compression admits newly enabled 4-byte non-atomic formats,
+    * TRANSIENT_ATTACHMENT_BIT, and mutable class-exhaustive formats without a
+    * format list, while keeping storage-only R8 uncompressed. */
+   static const VkFormat m5_storage_fmts[] = {
+      VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_B8G8R8A8_SRGB,
+      VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+      VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+      VK_FORMAT_A8B8G8R8_UINT_PACK32,
+      VK_FORMAT_A8B8G8R8_SINT_PACK32,
+      VK_FORMAT_A8B8G8R8_SRGB_PACK32,
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_A2B10G10R10_UINT_PACK32,
+      VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(m5_storage_fmts); ++f) {
+      VkImageCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = m5_storage_fmts[f],
+         .extent = { 1280, 720, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      assert(image_compresses(AGX_CHIP_G17S, &info));
+      /* Native HAL200 (G15/G16/G17P) keeps storage images plain. */
+      assert(!image_compresses(AGX_CHIP_G17P, &info));
+   }
+
+   /* M5 mutable R8 (RT+storage) and RGBA32F (storage) without format list. */
+   VkImageCreateInfo m5_r8_rt_uav = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8_UNORM,
+      .extent = { 512, 512, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   assert(image_compresses(AGX_CHIP_G17S, &m5_r8_rt_uav));
+
+   /* Storage-only R8 remains uncompressed on M5. */
+   VkImageCreateInfo m5_r8_uav_only = m5_r8_rt_uav;
+   m5_r8_uav_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   assert(!image_compresses(AGX_CHIP_G17S, &m5_r8_uav_only));
+
+   /* 4. M5 MSAA compression accepts zero-handle external memory info in pNext
+    * (matching host-image-copy queries) while still rejecting real exports. */
+   VkExternalMemoryImageCreateInfo ext0 = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = 0,
+   };
+   VkImageCreateInfo msaa = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &ext0,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 1920, 1080, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_4_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   assert(hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &msaa));
+   ext0.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   assert(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, &msaa));
+
+   /* 5. Interchange format list ignores VK_FORMAT_UNDEFINED entries. */
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   const VkFormat ix_views[] = {
+      VK_FORMAT_UNDEFINED,
+      VK_FORMAT_B8G8R8A8_SRGB,
+      VK_FORMAT_B8G8R8A8_UNORM,
+   };
+   VkImageFormatListCreateInfo ix_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = ARRAY_SIZE(ix_views),
+      .pViewFormats = ix_views,
+   };
+   VkPhysicalDeviceImageDrmFormatModifierInfoEXT ix_mod = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+      .pNext = &ix_list,
+      .drmFormatModifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkPhysicalDeviceImageFormatInfo2 ix_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &ix_mod,
+      .format = VK_FORMAT_B8G8R8A8_UNORM,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+   };
+   VkImageFormatProperties2 ix_props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+   };
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(
+             hk_physical_device_to_handle(&pdev), &ix_info, &ix_props) ==
+          VK_SUCCESS);
+   finish_mock_device(&dev);
+}
+
+int
+main(void)
+{
+   test_cmd_pool_lifo_and_caps();
+   test_hk_cs_warm_dynarrays();
+   test_cmd_buffer_pristine_and_release_bos();
+   test_cmd_pending_pooling();
+   test_compression_admission();
+   printf("hk_cmdpool_submit_comp: all tests passed\n");
+   return 0;
+}

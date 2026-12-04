@@ -400,6 +400,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
    uint8_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
    bool unbounded_loops = false;
    bool run_query_reset = false;
+   bool run_intersector = false;
+   uint32_t run_max_workgroup = 0;
    uint64_t obs_ns = 0;
 
    *packed_members = 0;
@@ -430,7 +432,11 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          m->bytes <= UINT32_MAX - limits->overhead - run.bytes &&
          cs->compute_resources.size <= UINT16_MAX - resources &&
          cs->compute_attachments.count <=
-            limits->max_attachments - attachments;
+            limits->max_attachments - attachments &&
+         hk_m5_rt_window_holds(limits->m5_window_threads,
+                               run_intersector || cs->m5_native_rq,
+                               MAX2(run_max_workgroup,
+                                    cs->m5_max_workgroup_threads));
       if (fits) {
          run.count++;
          run.bytes += m->bytes;
@@ -443,6 +449,9 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
             tails[k] |= m->render_tail[k];
          unbounded_loops |= m_unbounded;
+         run_intersector |= cs->m5_native_rq;
+         run_max_workgroup =
+            MAX2(run_max_workgroup, cs->m5_max_workgroup_threads);
          obs_ns += m_obs;
          continue;
       }
@@ -461,6 +470,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       attachments = 0;
       unbounded_loops = false;
       run_query_reset = false;
+      run_intersector = false;
+      run_max_workgroup = 0;
       obs_ns = 0;
 
       /* Start a new run with this member when it is within the bounds. */
@@ -476,6 +487,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          memcpy(tails, m->render_tail, sizeof(tails));
          unbounded_loops = m_unbounded;
          run_query_reset = m->query_reset;
+         run_intersector = cs->m5_native_rq;
+         run_max_workgroup = cs->m5_max_workgroup_threads;
          obs_ns = m_obs;
       }
    }

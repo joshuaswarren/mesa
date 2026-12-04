@@ -512,9 +512,8 @@ void
 hk_gpu_waits_forget_waits(struct hk_device *dev, uint32_t wait_count,
                           const struct vk_sync_wait *waits)
 {
-   uint64_t unused[HK_SYNC_NUM_SQ] = {0};
    for (uint32_t i = 0; i < wait_count; ++i)
-      hk_gpu_waits_take(dev, NULL, waits[i].sync, unused);
+      hk_gpu_waits_take(dev, NULL, waits[i].sync, NULL);
 }
 
 void
@@ -562,7 +561,8 @@ hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                   const struct vk_sync *sync, uint64_t floor[HK_SYNC_NUM_SQ])
 {
    struct hk_gpu_waits *gw = &dev->gpu_waits;
-   if (!gw->enabled || sync->type->signal != gw_signal ||
+   if ((!gw->enabled && !gw->done_enabled) ||
+       sync->type->signal != gw_signal ||
        (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
       return false;
 
@@ -571,9 +571,22 @@ hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
    /* The wait consumes the payload before its signalling submission ends:
     * that end publishes nothing. */
    gw_unreserve_locked(gw, sync);
-   struct hk_gpu_wait_tag *tag = gw_find(gw, sync);
+   const bool private = gw_eligible_sync(sync);
+   struct hk_sync_done_tag *done = gw_done_find(gw, sync);
+   if (done) {
+      /* This payload was installed from the same cumulative queue prefix
+       * that signalled_value describes. Only use observed completion:
+       * a producer on another queue may still be running. */
+      taken = !dev->dev.is_virtio && private && !done->is_timeline &&
+              done->queue && done->binary_point &&
+              p_atomic_read(&done->queue->drm.signalled_value) >=
+                 done->binary_point;
+      done->sync = NULL;
+   }
+
+   struct hk_gpu_wait_tag *tag = gw->enabled ? gw_find(gw, sync) : NULL;
    if (tag) {
-      if (gw_eligible_sync(sync) && queue && tag->queue == queue &&
+      if (!taken && private && queue && tag->queue == queue &&
           tag->generation == queue->gpu_wait_generation) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             floor[sq] = MAX2(floor[sq], tag->submitted[sq]);

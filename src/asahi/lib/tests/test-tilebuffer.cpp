@@ -1348,3 +1348,132 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
    EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_tib), 0x3u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_tib), 0x3u);
 }
+
+static void
+verify_tilebuffer_invariants(const struct agx_tilebuffer_layout *tib,
+                             unsigned nr_cbufs)
+{
+   BITSET_DECLARE(occupied, AGX_G17P_MAX_BYTES_PER_SAMPLE) = {0};
+   for (unsigned rt = 0; rt < nr_cbufs; ++rt) {
+      if (tib->logical_format[rt] == PIPE_FORMAT_NONE || tib->spilled[rt])
+         continue;
+      const enum pipe_format phys = agx_tilebuffer_physical_format(tib, rt);
+      const unsigned align_B = MAX2(util_format_get_blocksize(phys), 1u);
+      const unsigned size_B = agx_tilebuffer_format_size_B(tib->logical_format[rt]);
+      const unsigned off_B = agx_tilebuffer_offset_B(tib, rt);
+      EXPECT_EQ(off_B % align_B, 0u) << "rt " << rt;
+      EXPECT_LE(off_B + size_B, tib->sample_size_B) << "rt " << rt;
+      EXPECT_FALSE(BITSET_TEST_RANGE(occupied, off_B, off_B + size_B - 1))
+         << "overlap at rt " << rt;
+      BITSET_SET_RANGE(occupied, off_B, off_B + size_B - 1);
+   }
+}
+
+TEST(Tilebuffer, SpilledTargetDoesNotLeakAlignmentPadding)
+{
+   /* Pin RT0 (R8_UNORM, 1B) with first_mask under an 8-byte sample budget.
+    * RT1 (RGBA32F, align=4, size=16) spills and must not advance offset_B from
+    * 1 to 4; otherwise RT2 (RGBA8, 4B) would be pushed to [4, 8) and RT3
+    * (R8G8_UNORM, 2B) would needlessly spill. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8_UNORM,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_with_limits(
+      formats, 4, 2, false, 8, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib, BITFIELD_BIT(0));
+
+   verify_tilebuffer_invariants(&tib, 4);
+   EXPECT_FALSE(tib.spilled[0]);
+   EXPECT_TRUE(tib.spilled[1]);
+   EXPECT_FALSE(tib.spilled[2]);
+   EXPECT_FALSE(tib.spilled[3]);
+   EXPECT_EQ(tib.sample_size_B, 8u);
+}
+
+TEST(Tilebuffer, FirstMaskBackfillsAlignmentHole)
+{
+   /* RT0 (R16_FLOAT, 2B) pinned first at [0, 2); RT1 (R11G11B10_FLOAT, align=4)
+    * jumps to [4, 8) opening a 2-byte hole [2, 4). Backfilling RT2 (R16_FLOAT,
+    * 2B) into [2, 4) lets RT3 (RGBA16F, 8B) sit at [8, 16) -> sample_size_B=16
+    * instead of 24, doubling the 4x MSAA tile size from 16x16 to 32x16 on 32 KiB. */
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R11G11B10_FLOAT,
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_with_limits(
+      formats, 4, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib, BITFIELD_BIT(0));
+
+   verify_tilebuffer_invariants(&tib, 4);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib));
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 0), 0u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 2), 2u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 1), 4u);
+   EXPECT_EQ(agx_tilebuffer_offset_B(&tib, 3), 8u);
+   EXPECT_EQ(tib.sample_size_B, 16u);
+   EXPECT_EQ(tib.tile_size, 32u * 16u);
+
+   /* 3-byte hole [1, 4) split into align-2 [2, 4) and align-1 [1, 2). */
+   enum pipe_format split_hole[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8_UNORM,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib2 = agx_build_tilebuffer_layout_with_limits(
+      split_hole, 4, 1, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_apply_first_mask(&tib2, BITFIELD_BIT(0));
+   verify_tilebuffer_invariants(&tib2, 4);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib2));
+   EXPECT_EQ(tib2.sample_size_B, 8u);
+}
+
+TEST(Tilebuffer, SpillingMRTMaximizesResidentBytes)
+{
+   /* 4x MSAA on 32 KiB (G15/G16/G17P) or 8x MSAA on 64 KiB (M5): 32 B/sample cap.
+    * Greedy descending alignment places 16+8+4 = 28 B and spills RGBA16F (8 B).
+    * Optimal resident-set packing places 16+8+8 = 32 B and spills only R11G11B10F
+    * (4 B), cutting DRAM spill traffic by 50%. */
+   enum pipe_format gbuf32[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32_FLOAT,
+      PIPE_FORMAT_R11G11B10_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   const auto tib32 = agx_build_tilebuffer_layout_with_limits(
+      gbuf32, 4, 4, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   verify_tilebuffer_invariants(&tib32, 4);
+   EXPECT_FALSE(tib32.spilled[0]);
+   EXPECT_FALSE(tib32.spilled[1]);
+   EXPECT_TRUE(tib32.spilled[2]);
+   EXPECT_FALSE(tib32.spilled[3]);
+   EXPECT_EQ(tib32.sample_size_B, 32u);
+
+   /* 4x MSAA on 64 KiB (M5 / G17S): 64 B/sample cap.
+    * Greedy descending alignment places 16+16+16+8+4 = 60 B and spills RGBA16F
+    * (8 B). Optimal packing keeps 16+16+16+8+8 = 64 B resident and spills only
+    * R32F (4 B). */
+   enum pipe_format gbuf64[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32_FLOAT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   const auto tib64 = agx_build_tilebuffer_layout_resident(
+      gbuf64, 6, 4, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   verify_tilebuffer_invariants(&tib64, 6);
+   EXPECT_FALSE(tib64.spilled[0]);
+   EXPECT_FALSE(tib64.spilled[1]);
+   EXPECT_FALSE(tib64.spilled[2]);
+   EXPECT_FALSE(tib64.spilled[3]);
+   EXPECT_TRUE(tib64.spilled[4]);
+   EXPECT_FALSE(tib64.spilled[5]);
+   EXPECT_EQ(tib64.sample_size_B, 64u);
+}

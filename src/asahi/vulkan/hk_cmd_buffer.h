@@ -724,36 +724,31 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.bypass_launched = false;
 }
 
-/* Root changed in its push constants at [offset, offset + size). An earlier
- * change of any other kind since the last upload stays recorded in dirty_mask. */
+/* Keep the changed push dwords alongside changes from earlier pushes. */
+static inline void
+hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
+{
+   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
+   desc->root_change.push_dirty_dwords |= mask;
+   desc->root_change.bypass_launched = false;
+}
+
+/* Root changed in its push constants at [offset, offset + size). */
 static inline void
 hk_root_mark_push_dirty_range(struct hk_descriptor_state *desc, uint32_t offset,
                               uint32_t size)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   if (size > 0) {
-      const uint32_t first_dw = offset >> 2;
-      const uint32_t last_dw = (offset + size - 1) >> 2;
-      if (first_dw < 64) {
-         const uint32_t clamped_last = MIN2(last_dw, 63u);
-         const uint32_t count = clamped_last - first_dw + 1;
-         const uint64_t mask =
-            count == 64 ? UINT64_MAX : ((UINT64_C(1) << count) - 1) << first_dw;
-         desc->root_change.push_dirty_dwords |= mask;
-      }
-   } else {
-      desc->root_change.push_dirty_dwords = UINT64_MAX;
-   }
-   desc->root_change.bypass_launched = false;
+   const uint32_t first_dw = MIN2(offset >> 2, 64);
+   const uint32_t end_dw = MIN2(DIV_ROUND_UP(offset + size, 4), 64);
+   hk_root_mark_push_dirty_mask(
+      desc, size > 0 ? BITFIELD64_RANGE(first_dw, end_dw - first_dw) : UINT64_MAX);
 }
 
 /* Root changed in its push constants (unknown range). */
 static inline void
 hk_root_mark_push_dirty(struct hk_descriptor_state *desc)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   desc->root_change.push_dirty_dwords = UINT64_MAX;
-   desc->root_change.bypass_launched = false;
+   hk_root_mark_push_dirty_mask(desc, UINT64_MAX);
 }
 
 /* Root changed only in the dynamic_buffers[] slots named by slot_mask. */
@@ -1419,14 +1414,6 @@ struct hk_graphics_state {
       bool valid;
    } g17p_vdm_update_memo;
 
-   /* The last M5 HAL300 graphics core agx_ppp_hal300_graphics_core_pack()
-    * packed, a pure function of its fields (zero-initialised, so they compare
-    * bytewise); see hk_flush_ppp_state(). */
-   struct {
-      struct agx_ppp_hal300_graphics_fields fields;
-      struct agx_ppp_hal300_graphics_core state;
-      bool valid;
-   } m5_ppp_pack_memo;
 
    uint32_t shaders_dirty;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
@@ -1887,6 +1874,10 @@ struct hk_cs {
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
    bool m5_native_rq;
    bool m5_matrix_ops;
+   /* Threads of the largest workgroup an M5 launch of this stream runs
+    * (hk_m5_compute_resources()). With m5_native_rq it stays within the SCS
+    * window (hk_m5_rt_window_holds()). */
+   uint32_t m5_max_workgroup_threads;
 
    /* Threads of the application's direct dispatches in this stream, and
     * whether it holds an indirect one (hk_queue::sib only takes streams with
@@ -2033,6 +2024,17 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
    bool m5_ppp_emitted_valid;
+
+   /* Last VDM vertex-state record emitted into this VDM stream
+    * (hk_agx3_publish_vertex_state() on AGX3/M5, hk_agx2_publish_vertex_state()
+    * on AGX2). Hardware retains the latched vertex state across draws until
+    * another vertex/mesh state update, stream link, or stream end, so
+    * byte-identical consecutive updates are elided. */
+   uint8_t agx3_vdm_vs_emitted[AGX_VDM_STATE_UPDATE_LENGTH];
+   uint8_t agx3_vdm_vs_emitted_len;
+   bool agx3_vdm_vs_emitted_valid;
+   uint32_t agx2_vdm_vs_emitted[6];
+   bool agx2_vdm_vs_emitted_valid;
 
    struct util_dynarray render_resources;
    /* The render_resources entry the last draw matched or appended, see
@@ -2485,6 +2487,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->uses_sampler_heap |= b->uses_sampler_heap;
    a->gen1_native_rq |= b->gen1_native_rq;
    a->m5_native_rq |= b->m5_native_rq;
+   a->m5_max_workgroup_threads =
+      MAX2(a->m5_max_workgroup_threads, b->m5_max_workgroup_threads);
    a->as_build |= b->as_build;
    a->uses_global_atomics |= b->uses_global_atomics;
    a->pack_loops |= b->pack_loops;
@@ -2731,6 +2735,45 @@ struct hk_cmd_buffer {
       uint64_t addr;
    } group_count_cache[16];
    bool used_group_count_cache;
+
+   /* Per-recording draw-parameter and draw-ID upload caches, placed outside
+    * `state` like group_count_cache so unused recordings skip zeroing them. */
+   struct hk_draw_params_cache_entry {
+      uint32_t first, first_instance, valid;
+      uint64_t addr;
+   } draw_params_cache[16];
+   bool used_draw_params_cache;
+
+   struct hk_draw_id_cache_entry {
+      uint32_t draw_id, valid;
+      uint64_t addr;
+   } draw_id_cache[16];
+   bool used_draw_id_cache;
+
+   /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
+    * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
+    * immutable command-pool VDM memory for the command buffer's lifetime, so
+    * exact byte matches reuse the uploaded GPU address without pool allocs. */
+#define HK_PPP_RECORD_CACHE_SIZE 32u
+#define HK_PPP_RECORD_MAX_BYTES  32u
+   struct hk_ppp_record_cache_entry {
+      uint64_t gpu_addr;
+      uint8_t length;
+      uint8_t valid;
+      uint8_t bytes[HK_PPP_RECORD_MAX_BYTES];
+   } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
+   bool used_ppp_record_cache;
+
+   /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
+    * zero-initialized fields struct (a pure function of its inputs). Lives
+    * outside `state` so resets clear only the 4-bit validity mask. */
+#define HK_M5_PPP_PACK_MEMO_SIZE 4u
+   struct hk_m5_ppp_pack_memo_entry {
+      struct agx_ppp_hal300_graphics_fields fields;
+      struct agx_ppp_hal300_graphics_core state;
+   } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
+   uint8_t m5_ppp_pack_memo_valid;
+   uint8_t m5_ppp_pack_memo_next;
 
    /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
    bool g17p_pristine;
@@ -3496,15 +3539,27 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    struct hk_cmd_pool *pool = cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
    size_t initial_size = hk_cs_root_size(dev->dev.chip, compute);
 
-   /* Recycle a pool-owned hk_cs (keeping scissor/depth_bias storage warm)
-    * when available to avoid per-pass heap traffic on steady-state recordings. */
+   /* Recycle a pool-owned hk_cs (keeping warm dynarray storage across resets)
+    * when available to avoid per-stream heap traffic on steady-state recordings. */
    struct hk_cs *cs;
+   struct util_dynarray compute_resources = UTIL_DYNARRAY_INIT;
+   struct util_dynarray render_resources = UTIL_DYNARRAY_INIT;
+   struct util_dynarray imm_writes = UTIL_DYNARRAY_INIT;
+   struct util_dynarray imm_write_query_ranges = UTIL_DYNARRAY_INIT;
+   struct util_dynarray oq_stamps = UTIL_DYNARRAY_INIT;
+   struct util_dynarray query_access_ranges = UTIL_DYNARRAY_INIT;
    struct util_dynarray scissor = UTIL_DYNARRAY_INIT;
    struct util_dynarray depth_bias = UTIL_DYNARRAY_INIT;
    if (pool && !list_is_empty(&pool->free_cs)) {
       cs = list_first_entry(&pool->free_cs, struct hk_cs, node);
       list_del(&cs->node);
       pool->num_free_cs--;
+      compute_resources = cs->compute_resources;
+      render_resources = cs->render_resources;
+      imm_writes = cs->imm_writes;
+      imm_write_query_ranges = cs->imm_write_query_ranges;
+      oq_stamps = cs->oq_stamps;
+      query_access_ranges = cs->query_access_ranges;
       scissor = cs->scissor;
       depth_bias = cs->depth_bias;
    } else {
@@ -3524,12 +3579,15 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       .chunk = root,
       .current = root.cpu,
       .end = root.cpu + initial_size,
+      .compute_resources = compute_resources,
+      .render_resources = render_resources,
+      .imm_writes = imm_writes,
+      .imm_write_query_ranges = imm_write_query_ranges,
+      .oq_stamps = oq_stamps,
+      .query_access_ranges = query_access_ranges,
       .scissor = scissor,
       .depth_bias = depth_bias,
    };
-
-   util_dynarray_init(&cs->compute_resources, NULL);
-   util_dynarray_init(&cs->render_resources, NULL);
    list_inithead(&cs->node);
    hk_drm_attachment_set_init(&cs->compute_attachments);
    /* Only known meta destinations are collected so far. */
@@ -3744,6 +3802,120 @@ hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
    gfx->direct_draw_fast.valid = false;
 }
 
+static inline uint32_t
+hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
+{
+   const uint8_t *p = bytes;
+   uint32_t h = 2166136261u ^ length;
+   uint8_t i = 0;
+   for (; i + 4u <= length; i += 4u) {
+      uint32_t w;
+      memcpy(&w, p + i, sizeof(w));
+      h = (h ^ w) * 16777619u;
+   }
+   for (; i < length; ++i)
+      h = (h ^ p[i]) * 16777619u;
+   return (h ^ (h >> 16)) & (HK_PPP_RECORD_CACHE_SIZE - 1u);
+}
+
+static inline bool
+hk_ppp_record_cache_lookup(const struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t *gpu_out)
+{
+   if (!cmd->used_ppp_record_cache || !length ||
+       length > HK_PPP_RECORD_MAX_BYTES)
+      return false;
+
+   const struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   if (e->valid && e->length == length && memcmp(e->bytes, bytes, length) == 0) {
+      *gpu_out = e->gpu_addr;
+      return true;
+   }
+   return false;
+}
+
+static inline void
+hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t gpu_addr)
+{
+   if (!gpu_addr || !length || length > HK_PPP_RECORD_MAX_BYTES)
+      return;
+
+   struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   e->gpu_addr = gpu_addr;
+   e->length = length;
+   e->valid = 1;
+   memcpy(e->bytes, bytes, length);
+   cmd->used_ppp_record_cache = true;
+}
+
+static inline const struct agx_ppp_hal300_graphics_core *
+hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   u_foreach_bit(i, cmd->m5_ppp_pack_memo_valid) {
+      if (memcmp(&cmd->m5_ppp_pack_memo[i].fields, fields, sizeof(*fields)) == 0)
+         return &cmd->m5_ppp_pack_memo[i].state;
+   }
+   return NULL;
+}
+
+static inline void
+hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields,
+                           const struct agx_ppp_hal300_graphics_core *state)
+{
+   const unsigned slot =
+      cmd->m5_ppp_pack_memo_next++ & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
+   cmd->m5_ppp_pack_memo[slot].fields = *fields;
+   cmd->m5_ppp_pack_memo[slot].state = *state;
+   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
+}
+
+static inline void
+hk_cs_invalidate_vdm_vertex_state(struct hk_cs *cs)
+{
+   if (cs) {
+      cs->agx3_vdm_vs_emitted_valid = false;
+      cs->agx2_vdm_vs_emitted_valid = false;
+   }
+}
+
+/* Record an AGX3 VDM Vertex State Update on `cs`. Returns true when it
+ * differs from the stream's latched update (caller must emit it) and false
+ * when the stream already latched the exact same bytes. */
+static inline bool
+hk_cs_should_emit_agx3_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              uint8_t length)
+{
+   assert(length <= sizeof(cs->agx3_vdm_vs_emitted));
+   if (cs->agx3_vdm_vs_emitted_valid &&
+       cs->agx3_vdm_vs_emitted_len == length &&
+       memcmp(cs->agx3_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx3_vdm_vs_emitted, bytes, length);
+   cs->agx3_vdm_vs_emitted_len = length;
+   cs->agx3_vdm_vs_emitted_valid = true;
+   return true;
+}
+
+static inline bool
+hk_cs_should_emit_agx2_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              size_t length)
+{
+   assert(length == sizeof(cs->agx2_vdm_vs_emitted));
+   if (cs->agx2_vdm_vs_emitted_valid &&
+       memcmp(cs->agx2_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx2_vdm_vs_emitted, bytes, length);
+   cs->agx2_vdm_vs_emitted_valid = true;
+   return true;
+}
+
 static void
 hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
 {
@@ -3761,8 +3933,10 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    gfx->direct_draw_fast.valid = false;
    gfx->direct_draw_fast.unsupported_linked_vs = NULL;
-   if (cmd->current_cs.gfx)
+   if (cmd->current_cs.gfx) {
       cmd->current_cs.gfx->g17p_bind_tail.valid = false;
+      hk_cs_invalidate_vdm_vertex_state(cmd->current_cs.gfx);
+   }
 }
 
 static inline struct hk_api_shader *
@@ -3943,6 +4117,16 @@ hk_cs_destroy(struct hk_cs *cs)
 }
 
 #define HK_CMD_POOL_CS_CACHE_MAX 4u
+#define HK_CS_DYNARRAY_MAX_RETAIN (64u * 1024u)
+
+static inline void
+hk_cs_recycle_dynarray(struct util_dynarray *buf)
+{
+   if (buf->capacity > HK_CS_DYNARRAY_MAX_RETAIN)
+      util_dynarray_fini(buf);
+   else
+      util_dynarray_clear(buf);
+}
 
 static inline void
 hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
@@ -3953,16 +4137,16 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    }
 
    hk_cs_invalidate_compute_pair(cs);
-   util_dynarray_fini(&cs->compute_resources);
-   util_dynarray_fini(&cs->render_resources);
-   util_dynarray_fini(&cs->imm_writes);
+   hk_cs_recycle_dynarray(&cs->compute_resources);
+   hk_cs_recycle_dynarray(&cs->render_resources);
+   hk_cs_recycle_dynarray(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
-   util_dynarray_fini(&cs->imm_write_query_ranges);
-   util_dynarray_fini(&cs->oq_stamps);
-   util_dynarray_fini(&cs->query_access_ranges);
-   util_dynarray_clear(&cs->scissor);
-   util_dynarray_clear(&cs->depth_bias);
+   hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
+   hk_cs_recycle_dynarray(&cs->oq_stamps);
+   hk_cs_recycle_dynarray(&cs->query_access_ranges);
+   hk_cs_recycle_dynarray(&cs->scissor);
+   hk_cs_recycle_dynarray(&cs->depth_bias);
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
@@ -4083,6 +4267,35 @@ static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
+}
+
+/* The stream for an M5 launch that does or does not drive the intersector
+ * and runs workgroups of `threads`, given the open stream `cs` at *ptr. When
+ * the launch would take that stream's command out of its SCS window
+ * (hk_m5_rt_window_holds()), the stream ends as every compute stream does
+ * and the launch opens the next one. That one waits on the ended stream:
+ * what the launch recorded before the split, such as its conditional
+ * rendering grid, stays there, and the kernel may otherwise run the two
+ * commands at once (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL). */
+static inline struct hk_cs *
+hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                           struct hk_cs *cs, bool drives_intersector,
+                           uint32_t threads)
+{
+   const uint32_t window =
+      hk_m5_rt_window_threads(&hk_cmd_buffer_device(cmd)->m5_rt);
+   if (hk_m5_rt_window_holds(window, cs->m5_native_rq || drives_intersector,
+                             MAX2(cs->m5_max_workgroup_threads, threads)))
+      return cs;
+
+   hk_cmd_buffer_end_compute_internal(cmd, ptr);
+   struct hk_cs *next = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (next) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(cs)].cut = cs;
+      hk_sync_apply_dep(cmd, next, dep);
+   }
+   return next;
 }
 
 /* Return true when the VDM was replaced/removed, false when it needs normal
@@ -4684,6 +4897,12 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image,
+                                    unsigned plane, unsigned level,
+                                    unsigned layer, uint32_t layer_count,
+                                    bool reset_only, unsigned barrier);
 
 /* VK_KHR_device_address_commands: the buffer and offset that the buffer
  * commands use for the address range. A range that may lie in a sparse

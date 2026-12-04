@@ -43,8 +43,9 @@ diamond(void *mem, agx_shader_key *key, enum agx_size size, unsigned live)
    b->cursor = agx_after_block(entry);
    agx_index values[96];
    assert(live <= ARRAY_SIZE(values));
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
    for (unsigned i = 0; i < live; ++i)
-      values[i] = agx_mov_imm(b, 32, 0x1000 + i);
+      values[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
 
    b->cursor = agx_after_block(els);
    agx_index scratch[4];
