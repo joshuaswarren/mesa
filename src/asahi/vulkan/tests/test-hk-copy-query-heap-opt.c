@@ -57,6 +57,25 @@ test_copy_update_opt(void)
    assert(!hk_copy_buffer_can_coalesce(&a, &zero));
    assert(!hk_copy_buffer_can_coalesce(&a, &huge));
 
+   /* Both operands are VkDeviceSize, but the merged byte count is 32-bit. */
+   huge.size = UINT32_MAX - a.size;
+   assert(hk_copy_buffer_can_coalesce(&a, &huge));
+   huge.size = (uint64_t)UINT32_MAX + 1;
+   assert(!hk_copy_buffer_can_coalesce(&a, &huge));
+
+   a.size = (uint64_t)UINT32_MAX + 1;
+   b.srcOffset = a.srcOffset + a.size;
+   b.dstOffset = a.dstOffset + a.size;
+   assert(!hk_copy_buffer_can_coalesce(&a, &b));
+
+   /* Reject offset wrap even when a wrapped next region appears contiguous. */
+   a = (VkBufferCopy2){.srcOffset = UINT64_MAX, .dstOffset = 0, .size = 1};
+   b = (VkBufferCopy2){.srcOffset = 0, .dstOffset = 1, .size = 1};
+   assert(!hk_copy_buffer_can_coalesce(&a, &b));
+   a = (VkBufferCopy2){.srcOffset = 0, .dstOffset = UINT64_MAX, .size = 1};
+   b = (VkBufferCopy2){.srcOffset = 1, .dstOffset = 0, .size = 1};
+   assert(!hk_copy_buffer_can_coalesce(&a, &b));
+
    /* Compressed 2D upload barrier planner: distinct mip levels never conflict. */
    struct hk_agx3_compressed_buf2img_rect batch[64];
    uint32_t batch_count = 0;

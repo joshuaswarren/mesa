@@ -47,7 +47,7 @@ hk_copy_buffer_can_coalesce(const VkBufferCopy2 *cur, const VkBufferCopy2 *next)
 {
    if (!cur->size || !next->size)
       return false;
-   if (cur->size > UINT32_MAX - next->size)
+   if (next->size > UINT32_MAX || cur->size > UINT32_MAX - next->size)
       return false;
    if (cur->srcOffset > UINT64_MAX - cur->size ||
        cur->dstOffset > UINT64_MAX - cur->size)
