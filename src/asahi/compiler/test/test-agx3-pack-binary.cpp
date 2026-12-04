@@ -7357,25 +7357,21 @@ TEST_F(AGX3PackBinary, M5SampleXYWrapsResultSlotsWithoutRestaging)
    ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
    const auto samples = decode_m5_samples(code.data(), code.size());
    ASSERT_EQ(samples.size(), 11u);
+   /* With AGX3C split sample staging (slot 8 staging, slots 1..7 results with
+    * up to 2 results per slot), all 11 samples stay in flight with zero wait
+    * carriers while still reusing the staged XY bank across slot wraps. */
    for (unsigned i = 0; i < samples.size(); ++i) {
-      const unsigned slot = i % 8;
+      const unsigned slot = i % 7;
       EXPECT_EQ(samples[i].slot, slot + 1);
       EXPECT_EQ(samples[i].coord, i == 10 ? 4u : 0u);
-      EXPECT_EQ(samples[i].wait, i > 0 && i < 10 ? 0u : 1u << slot);
+      EXPECT_EQ(samples[i].wait, i > 0 && i < 10 ? 0u : 1u << 7);
       EXPECT_EQ(samples[i].kill, i >= 9);
       if (i < 10) {
          EXPECT_EQ(samples[i].texture, 16 + 4 * i);
          EXPECT_EQ(samples[i].sampler, 64 + 4 * i);
       }
-      if (i >= 8) {
-         uint8_t wait[AGX3_ALU_MAX_LENGTH], len;
-         ASSERT_TRUE(agx3_alu_band_identity_wait(
-            AGX_ISA_ENCODING_AGX3C, 32 + 8 * i, 1u << slot, wait, &len));
-         ASSERT_LE(samples[i - 1].end + len, code.size());
-         EXPECT_EQ(memcmp(code.data() + samples[i - 1].end, wait, len), 0);
-      }
    }
-   EXPECT_EQ(agx3_native_stats.wait_carriers, 3u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    EXPECT_EQ(agx3_native_stats.staging_copies, 4u);
    EXPECT_EQ(b->shader->agx3_staging_halfs, 8u);
 }
@@ -21483,4 +21479,30 @@ TEST_F(AGX3PackBinary, WaitingUniformMove32UsesIselNotCarrier)
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
    }
+}
+
+TEST_F(AGX3PackBinary, Agx3cSplitSampleStagingKeepsRunInFlight)
+{
+   /* A 10-sample burst on AGX3C (fragment) stages on dedicated slot 8 and
+    * returns on slots 1..7 (2 results per slot), keeping the entire burst in
+    * flight with zero wait carriers instead of wrapping slots 1..8 after 8. */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   for (unsigned i = 0; i < 10; ++i) {
+      agx_index dst = agx_register(40 + 8 * i, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coords = agx_register(4, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_texture_sample_to(
+         b, dst, coords, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+   }
+   agx_stop(b);
+
+   agx3_native_stats = {};
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 }

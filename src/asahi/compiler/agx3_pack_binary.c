@@ -4345,19 +4345,31 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
  * the run, and the whole run stays in flight. A part with fewer samples keeps
  * the single-slot form: it never runs out of slots.
  */
-static bool
-agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool fragment,
-                               const agx_instr *I)
+#define AGX3_SAMPLE_STAGING_SLOT 6
+
+static inline uint8_t
+agx3_sample_staging_slot(enum agx_isa_encoding enc)
 {
-   return enc == AGX_ISA_ENCODING_AGX3B && fragment &&
+   return enc == AGX_ISA_ENCODING_AGX3C ? 8 : AGX3_SAMPLE_STAGING_SLOT;
+}
+
+static bool
+agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
+                               mesa_shader_stage stage, const agx_instr *I)
+{
+   const bool stage_ok =
+      enc == AGX_ISA_ENCODING_AGX3B
+         ? stage == MESA_SHADER_FRAGMENT
+         : (enc == AGX_ISA_ENCODING_AGX3C && !emit_agx3d &&
+            (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX ||
+             stage == MESA_SHADER_COMPUTE));
+   return stage_ok &&
           I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->query_lod &&
           I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
           !I->agx3_tex_coords_staged && I->nr_srcs >= 5 &&
           I->src[3].type != AGX_INDEX_REGISTER &&
           I->src[4].type != AGX_INDEX_REGISTER;
 }
-
-#define AGX3_SAMPLE_STAGING_SLOT 6
 #define AGX3_SAMPLE_RESULTS_PER_SLOT 2
 /* Allocator join class shared only by these samples. */
 #define AGX3_SAMPLE_JOIN_CLASS 2
@@ -4732,12 +4744,13 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    const bool native_staged_coords = native_coord_slot != 0;
    /* The slot allocator kept this sample's result off the staging slot
     * (agx3_sample_stages_on_own_slot()). */
-   if (own_staging_slot && slot >= AGX3_SAMPLE_STAGING_SLOT)
+   const uint8_t own_stage_slot = agx3_sample_staging_slot(enc);
+   if (own_staging_slot && slot >= own_stage_slot)
       return agx3_tex_decline(I, __LINE__);
    const uint8_t stage_slot =
       native_staged_coords ? native_coord_slot
       : (array || cube) && register_operands ? 6
-      : own_staging_slot ? AGX3_SAMPLE_STAGING_SLOT
+      : own_staging_slot ? own_stage_slot
                          : slot;
    /* Coordinates occupy a sampler-private range, independently of the
     * source GPRs. Apple's linked pipelines use four-half groups at 4/8/12/16
@@ -14157,14 +14170,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    }
 
    /* agx3_sample_stages_on_own_slot(): split staging only when the part has
-    * more such samples than result slots. */
+    * more such samples than result slots (and on AGX3C, slot 8 is not pinned
+    * by ray-traversal completion). */
+   const uint8_t sample_staging_slot = agx3_sample_staging_slot(enc);
    unsigned own_slot_samples = 0;
+   bool has_slot8_preferred = false;
    agx_foreach_instr_global(ctx, sample_scan) {
+      if (enc == AGX_ISA_ENCODING_AGX3C && sample_scan->scs_rt_completion)
+         has_slot8_preferred = true;
       own_slot_samples += agx3_sample_stages_on_own_slot(
-         enc, ctx->stage == MESA_SHADER_FRAGMENT, sample_scan);
+         enc, ctx->key->dev.emit_agx3d, ctx->stage, sample_scan);
    }
    const bool split_sample_staging =
-      own_slot_samples > AGX3_SAMPLE_STAGING_SLOT - 1;
+      !has_slot8_preferred && own_slot_samples > sample_staging_slot - 1;
 
    unsigned k = 0;
    unsigned vertex_loads_scheduled = 0;
@@ -14309,9 +14327,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             e->preferred_slot = 1;
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
-                enc, ctx->stage == MESA_SHADER_FRAGMENT, I)) {
-            e->transient_slots = 1u << (AGX3_SAMPLE_STAGING_SLOT - 1);
-            e->max_slot = AGX3_SAMPLE_STAGING_SLOT - 1;
+                enc, ctx->key->dev.emit_agx3d, ctx->stage, I)) {
+            e->transient_slots = 1u << (sample_staging_slot - 1);
+            e->max_slot = sample_staging_slot - 1;
             e->join_class = AGX3_SAMPLE_JOIN_CLASS;
             e->join_limit = AGX3_SAMPLE_RESULTS_PER_SLOT;
          }
@@ -16803,10 +16821,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                           ctx->key->g17p_texture_uniform_base,
                                           split_sample_staging &&
                                              agx3_sample_stages_on_own_slot(
-                                                enc,
-                                                ctx->stage ==
-                                                   MESA_SHADER_FRAGMENT,
-                                                I),
+                                                enc, ctx->key->dev.emit_agx3d,
+                                                ctx->stage, I),
                                           reuse_xy, keep_sample_xy))
                AGX3_REFUSE(I);
             /* Keep this fixed sampler block owned until its consumer has
