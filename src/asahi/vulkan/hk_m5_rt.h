@@ -172,11 +172,16 @@ struct hk_m5_rt {
 /* Threads in one clique of the SCS layout. */
 #define HK_M5_RT_CLIQUE_THREADS 32u
 
-/* Threads of the largest workgroup a compute command that drives the
- * intersector can make resident: the kernel opens the SCS window of the
- * layout's cliques once for the whole command (one register per command, not
- * per launch), and no larger workgroup of that command starts, whether it
- * takes a ray query or not. Zero without the intersector back end. */
+/* Threads the SCS window of a compute command that drives the intersector
+ * holds: the layout's cliques, which the kernel opens once for the whole
+ * command (one register per command, not per launch), so it also covers the
+ * command's launches that take no ray query. A larger workgroup is outside
+ * what the layout provides. On J714s the 1024-thread workgroup that
+ * hk_nir_lower_m5_ray_queries() gives software traversal never finished in
+ * such a command, while plain compute workgroups of 769 and 1024 threads did.
+ * Which per-USC resource the window takes is not known, so every workgroup
+ * past the window goes to a command of its own (hk_m5_rt_window_holds()).
+ * Zero without the intersector back end. */
 static inline uint32_t
 hk_m5_rt_window_threads(const struct hk_m5_rt *rt)
 {
