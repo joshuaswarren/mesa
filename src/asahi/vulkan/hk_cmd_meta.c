@@ -8331,14 +8331,16 @@ hk_ail_layouts_identical_gpu(const struct ail_layout *a,
                              const struct ail_layout *b)
 {
    if (a->tiling != AIL_TILING_GPU || b->tiling != AIL_TILING_GPU ||
-       a->compressed != b->compressed || a->format != b->format ||
+       a->compressed != b->compressed ||
+       util_format_linear(a->format) != util_format_linear(b->format) ||
        a->width_px != b->width_px || a->height_px != b->height_px ||
        a->depth_px != b->depth_px || a->sample_count_sa != b->sample_count_sa ||
        a->levels != b->levels || a->size_B == 0 || a->size_B != b->size_B ||
        a->layer_stride_B != b->layer_stride_B ||
        a->metadata_offset_B != b->metadata_offset_B ||
        a->compression_layer_stride_B != b->compression_layer_stride_B ||
-       a->page_aligned_layers != b->page_aligned_layers)
+       a->page_aligned_layers != b->page_aligned_layers ||
+       a->level_offsets_B[a->levels] != b->level_offsets_B[b->levels])
       return false;
 
    for (unsigned l = 0; l < a->levels; ++l) {
@@ -8347,8 +8349,24 @@ hk_ail_layouts_identical_gpu(const struct ail_layout *a,
           a->tilesize_el[l].width_el != b->tilesize_el[l].width_el ||
           a->tilesize_el[l].height_el != b->tilesize_el[l].height_el)
          return false;
+      if (a->compressed && ail_is_level_allocated_compressed(a, l) &&
+          a->level_offsets_compressed_B[l] != b->level_offsets_compressed_B[l])
+         return false;
    }
    return true;
+}
+
+static uint64_t
+hk_ail_level_metadata_size_B(const struct ail_layout *layout, unsigned level)
+{
+   assert(ail_is_level_allocated_compressed(layout, level));
+   const uint64_t start = layout->level_offsets_compressed_B[level];
+   const uint64_t end =
+      (level + 1 < layout->levels &&
+       ail_is_level_allocated_compressed(layout, level + 1))
+         ? layout->level_offsets_compressed_B[level + 1]
+         : layout->compression_layer_stride_B;
+   return end > start ? end - start : 0;
 }
 
 /*
@@ -8368,7 +8386,6 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!agx_chip_native_or_m5(dev->dev.chip) || info->regionCount == 0 ||
-       src->vk.format != dst->vk.format ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||
@@ -8382,6 +8399,21 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
       return false;
+
+   /* Allow exact format matches as well as sRGB <-> linear pairs (e.g.
+    * RGBA8_UNORM <-> RGBA8_SRGB, BGRA8_UNORM <-> BGRA8_SRGB), which share
+    * byte-identical GPU-tiled payloads and compression metadata. */
+   if (src->vk.format != dst->vk.format) {
+      if (src->plane_count != 1 ||
+          vk_format_is_depth_or_stencil(src->vk.format) ||
+          vk_format_is_depth_or_stencil(dst->vk.format))
+         return false;
+      const enum pipe_format sp = hk_format_to_pipe_format(src->vk.format);
+      const enum pipe_format dp = hk_format_to_pipe_format(dst->vk.format);
+      if (sp == PIPE_FORMAT_NONE ||
+          util_format_linear(sp) != util_format_linear(dp))
+         return false;
+   }
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
@@ -8403,7 +8435,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       uint64_t size;
       uint8_t plane;
    };
-   struct raw_span spans[32];
+   struct raw_span spans[64];
    unsigned span_count = 0;
 
    if (src->vk.mip_levels == 1) {
@@ -8517,6 +8549,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       if (src->vk.mip_levels > 31)
          return false;
       uint32_t mip_mask[3] = {0};
+      bool all_full_layers = true;
       for (uint32_t r = 0; r < info->regionCount; ++r) {
          const VkImageCopy2 *region = &info->pRegions[r];
          const uint32_t level = region->srcSubresource.mipLevel;
@@ -8524,8 +8557,6 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                 region->dstSubresource.aspectMask ||
              level != region->dstSubresource.mipLevel ||
              level >= src->vk.mip_levels ||
-             region->srcSubresource.baseArrayLayer != 0 ||
-             region->dstSubresource.baseArrayLayer != 0 ||
              region->srcOffset.x != 0 || region->srcOffset.y != 0 ||
              region->srcOffset.z != 0 || region->dstOffset.x != 0 ||
              region->dstOffset.y != 0 || region->dstOffset.z != 0)
@@ -8541,9 +8572,17 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             &src->vk, &region->srcSubresource);
          const uint32_t dst_layers = vk_image_subresource_layer_count(
             &dst->vk, &region->dstSubresource);
-         if (src_layers != src->vk.array_layers ||
-             dst_layers != dst->vk.array_layers)
+         if (src_layers == 0 || src_layers != dst_layers ||
+             region->srcSubresource.baseArrayLayer + src_layers >
+                src->vk.array_layers ||
+             region->dstSubresource.baseArrayLayer + dst_layers >
+                dst->vk.array_layers)
             return false;
+
+         if (region->srcSubresource.baseArrayLayer != 0 ||
+             region->dstSubresource.baseArrayLayer != 0 ||
+             src_layers != src->vk.array_layers)
+            all_full_layers = false;
 
          struct hk_g17p_copy_aspect_plan aspects;
          if (!hk_g17p_copy_aspect_plan(region->srcSubresource.aspectMask,
@@ -8561,36 +8600,127 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       }
 
       const uint32_t full_mask = BITFIELD_MASK(src->vk.mip_levels);
-      for (unsigned p = 0; p < src->plane_count; ++p) {
-         if (!mip_mask[p])
-            continue;
-         if (mip_mask[p] != full_mask)
+      bool all_full_mips = all_full_layers;
+      for (unsigned p = 0; p < src->plane_count && all_full_mips; ++p) {
+         if (mip_mask[p] && mip_mask[p] != full_mask)
+            all_full_mips = false;
+      }
+
+      if (all_full_mips) {
+         for (unsigned p = 0; p < src->plane_count; ++p) {
+            if (!mip_mask[p])
+               continue;
+            const struct ail_layout *sl = &src->planes[p].layout;
+            const struct ail_layout *dl = &dst->planes[p].layout;
+            if (!hk_ail_layouts_identical_gpu(sl, dl))
+               return false;
+            if (sl->compressed && disallow_compressed)
+               return false;
+            const uint64_t src_base = hk_image_base_address(src, p);
+            const uint64_t dst_base = hk_image_base_address(dst, p);
+            if (!src_base || !dst_base || span_count >= ARRAY_SIZE(spans))
+               return false;
+            spans[span_count++] = (struct raw_span){
+               .src_addr = src_base,
+               .dst_addr = dst_base,
+               .size = sl->size_B,
+               .plane = p,
+            };
+         }
+      } else {
+         /* Partial mip or layer subset copy on identical mipmapped 2D images:
+          * copy each whole mip level body span and (when allocated) its
+          * cacheline-aligned compression metadata span directly. */
+         if (src->vk.image_type != VK_IMAGE_TYPE_2D)
             return false;
-         const struct ail_layout *sl = &src->planes[p].layout;
-         const struct ail_layout *dl = &dst->planes[p].layout;
-         if (!hk_ail_layouts_identical_gpu(sl, dl))
-            return false;
-         if (sl->compressed && disallow_compressed)
-            return false;
-         const uint64_t src_base = hk_image_base_address(src, p);
-         const uint64_t dst_base = hk_image_base_address(dst, p);
-         if (!src_base || !dst_base || span_count >= ARRAY_SIZE(spans))
-            return false;
-         spans[span_count++] = (struct raw_span){
-            .src_addr = src_base,
-            .dst_addr = dst_base,
-            .size = sl->size_B,
-            .plane = p,
-         };
+
+         for (uint32_t r = 0; r < info->regionCount; ++r) {
+            const VkImageCopy2 *region = &info->pRegions[r];
+            const uint32_t level = region->srcSubresource.mipLevel;
+            const uint32_t src_layers = vk_image_subresource_layer_count(
+               &src->vk, &region->srcSubresource);
+            struct hk_g17p_copy_aspect_plan aspects;
+            ASSERTED const bool ok = hk_g17p_copy_aspect_plan(
+               region->srcSubresource.aspectMask,
+               region->dstSubresource.aspectMask, &aspects);
+            assert(ok);
+
+            for (unsigned a = 0; a < aspects.count; ++a) {
+               const uint8_t p = hk_image_aspects_to_plane(src, aspects.src[a]);
+               const struct ail_layout *sl = &src->planes[p].layout;
+               const struct ail_layout *dl = &dst->planes[p].layout;
+               if (!hk_ail_layouts_identical_gpu(sl, dl))
+                  return false;
+               if (sl->compressed && disallow_compressed)
+                  return false;
+               if (src->vk.array_layers > 1 && !sl->layer_stride_B)
+                  return false;
+
+               const uint64_t src_base = hk_image_base_address(src, p);
+               const uint64_t dst_base = hk_image_base_address(dst, p);
+               const uint64_t body_size = ail_get_level_size_B(sl, level);
+               if (!src_base || !dst_base || !body_size)
+                  return false;
+
+               const bool level_compressed =
+                  ail_is_level_allocated_compressed(sl, level);
+               const uint64_t meta_size =
+                  level_compressed ? hk_ail_level_metadata_size_B(sl, level)
+                                   : 0;
+               if (level_compressed &&
+                   (!meta_size ||
+                    (src->vk.array_layers > 1 &&
+                     !sl->compression_layer_stride_B)))
+                  return false;
+
+               const unsigned per_layer = level_compressed ? 2u : 1u;
+               if ((uint64_t)src_layers * per_layer >
+                   ARRAY_SIZE(spans) - span_count)
+                  return false;
+
+               for (uint32_t k = 0; k < src_layers; ++k) {
+                  const uint32_t sl_idx =
+                     region->srcSubresource.baseArrayLayer + k;
+                  const uint32_t dl_idx =
+                     region->dstSubresource.baseArrayLayer + k;
+                  spans[span_count++] = (struct raw_span){
+                     .src_addr = src_base + ail_get_layer_level_B(sl, sl_idx, level),
+                     .dst_addr = dst_base + ail_get_layer_level_B(dl, dl_idx, level),
+                     .size = body_size,
+                     .plane = p,
+                  };
+                  if (level_compressed) {
+                     spans[span_count++] = (struct raw_span){
+                        .src_addr =
+                           src_base + sl->metadata_offset_B +
+                           (uint64_t)sl_idx * sl->compression_layer_stride_B +
+                           sl->level_offsets_compressed_B[level],
+                        .dst_addr =
+                           dst_base + dl->metadata_offset_B +
+                           (uint64_t)dl_idx * dl->compression_layer_stride_B +
+                           dl->level_offsets_compressed_B[level],
+                        .size = meta_size,
+                        .plane = p,
+                     };
+                  }
+               }
+            }
+         }
       }
    }
 
    if (span_count == 0)
       return false;
 
-   /* Reject any partial VA overlap between sources and destinations. */
+   /* Reject any partial VA overlap between sources and destinations, as well as
+    * overlapping destinations across distinct spans (which may execute
+    * concurrently in hk_copy_batch). */
    for (unsigned i = 0; i < span_count; ++i) {
       for (unsigned j = 0; j < span_count; ++j) {
+         if (i != j &&
+             spans[i].dst_addr < spans[j].dst_addr + spans[j].size &&
+             spans[j].dst_addr < spans[i].dst_addr + spans[i].size)
+            return false;
          if (spans[i].src_addr == spans[j].dst_addr &&
              spans[i].size == spans[j].size && i == j)
             continue;
