@@ -6249,7 +6249,7 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
       libagx_reset_compression_metadata(
          cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,
          tile_uncompressed, layout->compression_layer_stride_B / 8, width_tl,
-         height_tl);
+         height_tl, hk_compression_metadata_is_dense(width_tl, height_tl));
       return true;
    }
 
@@ -7093,7 +7093,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                         AGX_BARRIER_ALL | AGX_PREGFX, metadata,
                         ail_tile_mode_uncompressed(layout->format),
                         layout->compression_layer_stride_B / 8, width_tl,
-                        height_tl);
+                        height_tl,
+                        hk_compression_metadata_is_dense(width_tl, height_tl));
                   } else {
                      struct libagx_decompress_images imgs;
                      memcpy(&imgs.compressed, &view->planes[plane].emrt_texture,
