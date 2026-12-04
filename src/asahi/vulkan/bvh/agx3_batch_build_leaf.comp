@@ -29,9 +29,11 @@ layout(push_constant) uniform BATCH_CONSTS {
 };
 void main()
 {
-   hk_leaf_task task = DEREF(INDEX(hk_leaf_task, tasks, gl_WorkGroupID.x));
-   args = task.leaf;
-   batch_global_id = uvec3(task.first + gl_LocalInvocationID.x, 0, 0);
-   if (gl_LocalInvocationID.x < task.count)
-      build_leaf_body();
+   REF(hk_leaf_task) task = INDEX(hk_leaf_task, tasks, gl_WorkGroupID.x);
+   if (gl_LocalInvocationID.x >= DEREF(task).count)
+      return;
+
+   args = DEREF(task).leaf;
+   batch_global_id = uvec3(DEREF(task).first + gl_LocalInvocationID.x, 0, 0);
+   build_leaf_body();
 }

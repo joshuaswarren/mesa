@@ -13,6 +13,7 @@
 #include "agx3_vary_core.h"
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
+#include "asahi/isa/disasm.h"
 }
 extern "C" {
 #include "agx_nir.h"
@@ -1315,6 +1316,84 @@ TEST(NativeForms, VertexImageLoadRegisterLod)
    agx_shader_part part = {};
    EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
    EXPECT_GT(part.info.main_size, 0u);
+   free(part.binary);
+}
+
+TEST(NativeForms, VertexImageLoad3DConstZeroLodUsesImmediateFetch)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options,
+      "vertex 3D image load constant zero LOD");
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *coord0 = nir_vec4(&b, id, id, id, nir_imm_int(&b, 0));
+   nir_def *coord1 = nir_vec4(&b, nir_iadd_imm(&b, id, 1), id, id,
+                              nir_imm_int(&b, 0));
+   nir_def *v0 = nir_image_load(
+      &b, 4, 32, nir_imm_intN_t(&b, 3, 16), coord0, nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0));
+   nir_intrinsic_instr *load0 = nir_def_as_intrinsic(v0);
+   nir_intrinsic_set_image_dim(load0, GLSL_SAMPLER_DIM_3D);
+   nir_intrinsic_set_format(load0, PIPE_FORMAT_R32_FLOAT);
+   nir_intrinsic_set_dest_type(load0, nir_type_float32);
+
+   nir_def *v1 = nir_image_load(
+      &b, 4, 32, nir_imm_intN_t(&b, 3, 16), coord1, nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0));
+   nir_intrinsic_instr *load1 = nir_def_as_intrinsic(v1);
+   nir_intrinsic_set_image_dim(load1, GLSL_SAMPLER_DIM_3D);
+   nir_intrinsic_set_format(load1, PIPE_FORMAT_R32_FLOAT);
+   nir_intrinsic_set_dest_type(load1, nir_type_float32);
+
+   nir_def *sum = nir_fadd(&b, v0, v1);
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_store_uvs_agx(&b, nir_imm_float(&b, c == 3 ? 1.0f : 0.0f),
+                       nir_imm_intN_t(&b, c, 16));
+      nir_store_uvs_agx(&b, nir_channel(&b, sum, c),
+                       nir_imm_intN_t(&b, 4 + c, 16));
+   }
+   b.shader->info.outputs_written = VARYING_BIT_POS |
+                                   BITFIELD64_BIT(VARYING_SLOT_VAR0);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.no_preamble = true;
+   key.reserved_preamble = 64;
+   agx_preprocess_nir(b.shader);
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_GT(part.info.main_size, 0u);
+
+   const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+   unsigned off = 0;
+   unsigned smp_count = 0;
+   unsigned pack_smpir_count = 0;
+   uint16_t coord_banks[4] = {};
+   while (off < part.info.main_size) {
+      const int len = agx3b_instr_length(code + off, part.info.main_size - off,
+                                         NULL);
+      ASSERT_GT(len, 0) << "failed to step AGX3B instruction at " << off;
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(&agx3b_table, code + off, (unsigned)len,
+                      AGX3_MN_pack_smpir, f) >= 0) {
+         ++pack_smpir_count;
+      } else if (agx3_decode(&agx3b_table, code + off, (unsigned)len,
+                             AGX3_MN_smp, f) >= 0) {
+         struct agx3_tex_fetch_desc d = {};
+         ASSERT_TRUE(agx3_tex_decode_fetch(AGX_ISA_ENCODING_AGX3B, code + off,
+                                           (unsigned)len, &d));
+         EXPECT_TRUE(d.three_d);
+         EXPECT_FALSE(d.register_lod);
+         EXPECT_EQ(d.lod_x64, 0u);
+         if (smp_count < ARRAY_SIZE(coord_banks))
+            coord_banks[smp_count] = d.coord;
+         ++smp_count;
+      }
+      off += (unsigned)len;
+   }
+   EXPECT_EQ(pack_smpir_count, 0u);
+   EXPECT_EQ(smp_count, 2u);
+   EXPECT_NE(coord_banks[0], coord_banks[1]);
+
    free(part.binary);
 }
 

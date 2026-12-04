@@ -1007,6 +1007,91 @@ wait_of(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
 }
 
 static void
+test_cdm_tail_cuts(void)
+{
+   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   const unsigned xfer = util_logbase2(HK_SYNC_XFER);
+   const unsigned gfx = util_logbase2(HK_SYNC_GFX);
+   const unsigned gfx_frag = util_logbase2(HK_SYNC_GFX_FRAG);
+   const unsigned gfx_img = util_logbase2(HK_SYNC_GFX_IMG);
+   struct hk_cmd_buffer *a = split(2), *b = split(3);
+   struct hk_cs *a_render = first_cs(a), *b_render = first_cs(b);
+   struct hk_cs *a_pre = add_stream(a, true), *a_post = add_stream(a, true);
+   struct hk_cs *b_pre = add_stream(b, true), *b_post = add_stream(b, true);
+   list_del(&a_pre->node);
+   list_del(&b_pre->node);
+   list_add(&a_pre->node, &a->control_streams);
+   list_add(&b_pre->node, &b->control_streams);
+
+   a->sync.req[compute][HK_SYNC_CDM].cut = a_pre;
+   a->sync.req[xfer][HK_SYNC_CDM].cut = a_post;
+   b->sync.req[gfx_frag][HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   b->sync.req[gfx][HK_SYNC_CDM].prior = HK_SYNC_GFX;
+   b->sync.req[xfer][HK_SYNC_CDM].cut = b_pre;
+   b->sync.req[gfx_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+
+   struct hk_cmd_buffer *members[] = {a, b};
+   struct hk_cmd_buffer *packet = new_cmd();
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   util_dynarray_init(&render->render_resources, NULL);
+   hk_render_pack_init(packet, render, members, ARRAY_SIZE(members));
+   uint8_t preceding = 0;
+   T("fold both members with their CDM tails",
+     hk_render_pack_add(packet, render, a, a_render, true, false, &preceding) &&
+     hk_render_pack_add(packet, render, b, b_render, false, true, &preceding));
+   hk_render_pack_finish(packet, render);
+
+   struct hk_cs *pre0 = add_stream(packet, true), *pre1 = add_stream(packet, true);
+   struct hk_cs *post0 = add_stream(packet, true), *post1 = add_stream(packet, true);
+   list_del(&pre0->node);
+   list_del(&pre1->node);
+   list_add(&pre1->node, &packet->control_streams);
+   list_add(&pre0->node, &packet->control_streams);
+   pre0->sync.kind = HK_SYNC_COMPUTE;
+   pre1->sync.kind = post0->sync.kind = post1->sync.kind = HK_SYNC_GFX;
+   pre0->sync.seq = 1;
+   pre1->sync.seq = 2;
+   render->sync.seq = 3;
+   post0->sync.seq = 4;
+   post1->sync.seq = 5;
+
+   struct hk_cs *last[HK_SYNC_NUM_KINDS] = {0};
+   hk_render_pack_add_cdm_tail(packet, a, a_pre, a_post, pre0, post0, last);
+   hk_render_pack_add_cdm_tail(packet, b, b_pre, b_post, pre1, post1, last);
+
+   T("explicit and prior-only pre cuts stop before unrelated CDM work",
+     packet->sync.req[compute][HK_SYNC_CDM].cut == pre0 &&
+     packet->sync.req[gfx_frag][HK_SYNC_CDM].cut == pre0);
+   T("an earlier post cut dominates a later hoisted pre cut",
+     packet->sync.req[xfer][HK_SYNC_CDM].cut == post0);
+   T("a prior kind names the earlier matching post without including the current post",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == post0);
+   T("a prior kind with no packed producer is left for the submit resolver",
+     !packet->sync.req[gfx_img][HK_SYNC_CDM].cut &&
+     packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+
+   struct hk_cs *later_pre = test_alloc(sizeof(*later_pre));
+   later_pre->sync.kind = HK_SYNC_COMPUTE;
+   T("a hoisted pre stream inherits the earlier pre cut, skipping unrelated CDM",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == pre0);
+   later_pre->sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   T("a direct compute dependency also names the exact pre stream",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == pre0);
+   later_pre->sync.dep[HK_SYNC_CDM].prior = 0;
+   later_pre->sync.kind = HK_SYNC_XFER;
+   T("a pre stream ordered after a post exposes the cut that prevents hoisting",
+     hk_render_pack_pre_cdm_cut(packet, later_pre, last) == post0);
+
+   struct hk_cmd_buffer *consumer = new_cmd();
+   struct hk_cs *dispatch = add_stream(consumer, true);
+   struct hk_cmd_buffer *submit[] = {packet, consumer};
+   T("the exact resolver carries the packed pre cut to the next command buffer",
+     hk_sync_resolve_submit(new_queue(true), submit, 2, false, false, 0, NULL) &&
+     dispatch->sync.resolved.barrier[HK_SYNC_CDM] ==
+        pre0->sync.resolved.index);
+}
+
+static void
 test_fold(bool exact)
 {
 #define N(s) (exact ? s " (exact)" : s " (legacy)")
@@ -1521,6 +1606,7 @@ main(void)
       test_boundary();
       test_run_hazard();
       test_tails();
+      test_cdm_tail_cuts();
       test_fold(false);
       test_fold(true);
       test_pregfx_and_union_elision();

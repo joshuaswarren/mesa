@@ -18,6 +18,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_m5_acceleration_structure.h"
 
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
@@ -745,10 +746,35 @@ test_agx3_war_and_layout_barrier_flushes(void)
    }
 }
 
+static void
+test_m5_indirect_refit_visibility(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17C, 17, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 4;
+   f.cs.stats.cmds = 1;
+   f.cs.current = f.stream + AGX3_CDM_BARRIER_SIZE;
+   f.cs.weak_barrier_end = f.cs.current;
+
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                          hk_m5_update_barrier_info());
+
+   uint8_t flush[AGX3_CDM_BARRIER_SIZE];
+   assert(hk_cdm_pack_visibility_flush(&f.dev, false, flush));
+   assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.current == f.stream + sizeof(flush));
+   assert(memcmp(f.stream, flush, sizeof(flush)) == 0);
+   fixture_fini(&f);
+}
+
+
 int
 main(void)
 {
    test_flush_capability_matches_stream();
+   test_m5_indirect_refit_visibility();
    test_pure_ssbo_narrows_between_launches(AGX_CHIP_G14X, 14);
    test_pure_ssbo_narrows_before_chunk_switch();
    test_conservative_cases_keep_default_word();

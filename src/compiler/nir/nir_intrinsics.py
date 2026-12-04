@@ -2528,6 +2528,8 @@ system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
+# A direct refit versions its reads on the execution-time sparse page count.
+system_value("physical_sparse_nonempty_agx", 1, bit_sizes=[1])
 
 # Load a bindless sampler handle mapping a binding table sampler.
 intrinsic("load_sampler_handle_agx", [1], 1, [],

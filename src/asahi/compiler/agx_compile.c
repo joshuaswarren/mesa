@@ -3353,8 +3353,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    } else if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
               (dim == GLSL_SAMPLER_DIM_2D ||
-               (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                dim == GLSL_SAMPLER_DIM_3D)) &&
+               dim == GLSL_SAMPLER_DIM_3D) &&
               !is_array && !sparse &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
@@ -8157,6 +8156,24 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          if (I->src[2].neg)
             value = -value;
          I->src[2] = agx_mov_imm(&b, 32, fui(value));
+      }
+
+      /* AGX3B's immediate-operand FMUL forms carry no saturate bit. Materialize
+       * any immediate operand that reaches a saturated FMUL so the register or
+       * uniform saturate forms encode it cleanly. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FMUL && I->saturate && I->nr_dests == 1 &&
+          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            float value = agx_minifloat_decode(I->src[s].value);
+            if (I->src[s].abs)
+               value = fabsf(value);
+            if (I->src[s].neg)
+               value = -value;
+            I->src[s] = agx_mov_imm(&b, 32, fui(value));
+         }
       }
 
       /* AGX3's integer compare-select names an immediate comparand in eight
@@ -15543,14 +15560,18 @@ agx3_sink_vertex_outputs(agx_context *ctx)
 }
 
 static bool
-agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
+agx3_vertex_alu_operand(agx_index x, bool allow_uniform, bool allow_immediate)
 {
-   if (x.size != AGX_SIZE_32 || agx_channels(x) != 1 || x.abs || x.neg ||
-       x.memory)
+   if (agx_channels(x) != 1 || x.abs || x.neg || x.memory)
       return false;
-   /* The staged FFMA names its uniform with an 8-bit half index. */
+   if (allow_immediate && x.type == AGX_INDEX_IMMEDIATE)
+      return x.size == AGX_SIZE_16 && x.value < 256;
+   if (x.size != AGX_SIZE_32)
+      return false;
+   /* The staged FFMA names its aligned 32-bit uniform with an 8-bit half index. */
    return x.type == AGX_INDEX_NORMAL ||
-          (allow_uniform && x.type == AGX_INDEX_UNIFORM && x.value < 256);
+          (allow_uniform && x.type == AGX_INDEX_UNIFORM &&
+           !(x.value & 1) && x.value < 256);
 }
 
 /* Write a vertex output's FMUL or FFMA straight into the staging file and
@@ -15600,27 +15621,36 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
           value.memory || uses[value.value] != 1)
          continue;
 
+      const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       agx_instr *P = defs[value.value];
-      if (!P || (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA) ||
+      if (!P ||
+          (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA &&
+           (!is_agx3b || P->op != AGX_OPCODE_FADD)) ||
           P->nr_dests != 1 || P->saturate ||
           P->dest[0].size != AGX_SIZE_32 || agx_channels(P->dest[0]) != 1)
          continue;
 
-      const bool fma = P->op == AGX_OPCODE_FFMA;
-      agx_index a = P->src[0], b = P->src[1];
-      if (fma && b.type == AGX_INDEX_UNIFORM && a.type != AGX_INDEX_UNIFORM) {
+      const bool add = P->op == AGX_OPCODE_FADD;
+      const bool fma = P->op == AGX_OPCODE_FFMA || add;
+      agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
+      agx_index b = add ? P->src[0] : P->src[1];
+      agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
+      if (P->op == AGX_OPCODE_FFMA &&
+          (b.type == AGX_INDEX_UNIFORM ||
+           (is_agx3b && b.type == AGX_INDEX_IMMEDIATE)) &&
+          a.type == AGX_INDEX_NORMAL) {
          agx_index t = a;
          a = b;
          b = t;
       }
-      if (!agx3_vertex_alu_operand(a, fma) ||
-          !agx3_vertex_alu_operand(b, false) ||
-          (fma && !agx3_vertex_alu_operand(P->src[2], false)))
+      if (!agx3_vertex_alu_operand(a, fma, is_agx3b && fma) ||
+          !agx3_vertex_alu_operand(b, false, false) ||
+          (fma && !agx3_vertex_alu_operand(c, false, false)))
          continue;
 
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
       if (fma)
-         agx_st_vary_fma_agx3(&bld, I->src[0], a, b, P->src[2]);
+         agx_st_vary_fma_agx3(&bld, I->src[0], a, b, c);
       else
          agx_st_vary_mul_agx3(&bld, I->src[0], a, b);
 

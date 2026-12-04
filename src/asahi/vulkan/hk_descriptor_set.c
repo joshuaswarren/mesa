@@ -1281,7 +1281,11 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
-      if (dst->storage_backings && copy->descriptorCount > 1) {
+      /* Only singleton bindings have storage backing metadata. An array
+       * copy contained within one binding cannot touch any of it. */
+      if (dst->storage_backings && copy->descriptorCount > 1 &&
+          (uint64_t)copy->dstArrayElement + copy->descriptorCount >
+             dst_binding_layout->array_size) {
          memset(dst->storage_backings, 0,
                 dst->layout->binding_count * sizeof(*dst->storage_backings));
       } else if (copy->descriptorCount == 1 &&
@@ -1326,19 +1330,28 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const uint8_t *src_map = desc_ubo_data(
             src, copy->srcBinding, copy->srcArrayElement, &src_max_size);
 
-         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
-            if (copy_size > dst_max_size || copy_size > src_max_size)
-               break;
+         if (copy->descriptorCount > 0 &&
+             copy_size <= dst_max_size && copy_size <= src_max_size) {
+            /* The last record only needs copy_size bytes, even when the
+             * source or destination stride includes padding. */
+            uint32_t count = copy->descriptorCount;
+            if ((uint64_t)(count - 1) * dst_stride > dst_max_size - copy_size)
+               count = 1 + (dst_max_size - copy_size) / dst_stride;
+            if ((uint64_t)(count - 1) * src_stride > src_max_size - copy_size)
+               count = 1 + (src_max_size - copy_size) / src_stride;
 
-            memcpy(dst_map, src_map, copy_size);
-            hk_desc_publish_batch_add(&batch, dst, dst_map, copy_size);
+            const bool packed_dst = dst_stride == copy_size;
+            const bool publish_each = dst->cpu_cached && !packed_dst;
 
-            dst_map += dst_stride;
-            src_map += src_stride;
-            dst_max_size =
-               dst_max_size >= dst_stride ? dst_max_size - dst_stride : 0;
-            src_max_size =
-               src_max_size >= src_stride ? src_max_size - src_stride : 0;
+            for (uint32_t j = 0; j < count; j++) {
+               uint8_t *record = dst_map + (size_t)j * dst_stride;
+               memcpy(record, src_map + (size_t)j * src_stride, copy_size);
+               if (publish_each)
+                  hk_desc_publish_batch_add(&batch, dst, record, copy_size);
+            }
+            if (packed_dst)
+               hk_desc_publish_batch_add(&batch, dst, dst_map,
+                                         (size_t)count * copy_size);
             updated = true;
          }
       }
@@ -1500,14 +1513,20 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
                              struct hk_descriptor_set *set)
 {
-   if (memcmp(push_set->layout_hash, layout->vk.blake3,
-              sizeof(push_set->layout_hash)) != 0) {
+   const bool hash_changed =
+      memcmp(push_set->layout_hash, layout->vk.blake3,
+             sizeof(push_set->layout_hash)) != 0;
+   if (hash_changed) {
       push_set->vs_img_bloom = 0;
       push_set->vs_img_unsafe = false;
+      memcpy(push_set->layout_hash, layout->vk.blake3,
+             sizeof(push_set->layout_hash));
+      push_set->data_dirty = true;
    }
-   memcpy(push_set->layout_hash, layout->vk.blake3,
-          sizeof(push_set->layout_hash));
-   push_set->layout_flags = layout->vk.flags;
+   if (push_set->layout_flags != layout->vk.flags) {
+      push_set->layout_flags = layout->vk.flags;
+      push_set->data_dirty = true;
+   }
    if (layout->non_variable_descriptor_buffer_size > sizeof(push_set->data)) {
       mesa_loge("push descriptor layout of %u bytes refused: the push set "
                 "holds %zu",
@@ -1518,7 +1537,10 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       return false;
    }
 
-   push_set->size = layout->non_variable_descriptor_buffer_size;
+   if (push_set->size != layout->non_variable_descriptor_buffer_size) {
+      push_set->size = layout->non_variable_descriptor_buffer_size;
+      push_set->data_dirty = true;
+   }
    *set = (struct hk_descriptor_set){
       .layout = layout,
       .size = sizeof(push_set->data),
@@ -1526,6 +1548,31 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .vs_img_bloom = push_set->vs_img_bloom,
       .vs_img_unsafe = push_set->vs_img_unsafe,
    };
+   return true;
+}
+
+static inline bool
+hk_push_write_span(const struct hk_descriptor_set_layout *layout,
+                   uint32_t binding_idx, uint32_t elem, uint32_t count,
+                   VkDescriptorType type, uint32_t *off_out, uint32_t *len_out)
+{
+   if (binding_idx >= layout->binding_count)
+      return false;
+   const struct hk_descriptor_set_binding_layout *bl =
+      &layout->binding[binding_idx];
+   uint64_t off, len;
+   if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      off = (uint64_t)bl->offset + elem;
+      len = count;
+   } else {
+      off = (uint64_t)bl->offset + (uint64_t)elem * bl->stride;
+      len = (uint64_t)count * bl->stride;
+   }
+   if (off > HK_PUSH_DESCRIPTOR_SET_SIZE ||
+       len > HK_PUSH_DESCRIPTOR_SET_SIZE - off)
+      return false;
+   *off_out = (uint32_t)off;
+   *len_out = (uint32_t)len;
    return true;
 }
 
@@ -1541,6 +1588,18 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
+      uint32_t span_off = 0, span_len = 0;
+      uint8_t prev[256];
+      const bool track_span =
+         !push_set->data_dirty &&
+         hk_push_write_span(layout, write->dstBinding, write->dstArrayElement,
+                            write->descriptorCount, write->descriptorType,
+                            &span_off, &span_len) &&
+         span_len <= sizeof(prev);
+      if (track_span)
+         memcpy(prev, push_set->data + span_off, span_len);
+      else
+         push_set->data_dirty = true;
 
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -1600,6 +1659,10 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
       default:
          break;
       }
+
+      if (track_span &&
+          memcmp(prev, push_set->data + span_off, span_len) != 0)
+         push_set->data_dirty = true;
    }
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
@@ -2090,7 +2153,17 @@ hk_push_descriptor_set_update_template(
    if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set))
       return false;
 
+   uint8_t prev[512];
+   const bool track_whole =
+      !push_set->data_dirty && push_set->size <= sizeof(prev);
+   if (track_whole)
+      memcpy(prev, push_set->data, push_set->size);
+   else
+      push_set->data_dirty = true;
+
    hk_descriptor_set_write_template(&tmp_set, template, data);
+   if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
+      push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
    return true;
