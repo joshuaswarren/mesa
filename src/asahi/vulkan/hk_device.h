@@ -413,6 +413,8 @@ struct hk_device {
    struct {
       bool ready;
       bool oom;
+      /* Atomic mirror of pending element count for lock-free empty checks. */
+      uint32_t pending_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
