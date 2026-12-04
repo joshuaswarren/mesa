@@ -19,6 +19,22 @@ hk_g17p_build_mip_axis(uint32_t src_extent, uint32_t dst_extent,
    return agx_build_mip_axis(src_extent, dst_extent, entries);
 }
 
+unsigned
+hk_copy_image_width_variant(uint32_t block_B,
+                            uint64_t src, uint32_t src_pitch_B,
+                            uint64_t dst, uint32_t dst_pitch_B)
+{
+   if (block_B == 0 || block_B > 16 || !util_is_power_of_two_nonzero(block_B))
+      return 0;
+
+   /* The element X and tiled offsets are multiples of block_B. For linear
+    * copies, the row pitches must preserve alignment at every Y as well. */
+   if ((src | dst | src_pitch_B | dst_pitch_B) & (block_B - 1))
+      return 0;
+
+   return util_logbase2(block_B) + 1;
+}
+
 bool
 hk_g17p_tile_address_config_init(
    uint32_t stride_el, uint32_t tile_width_el, uint32_t tile_height_el,
