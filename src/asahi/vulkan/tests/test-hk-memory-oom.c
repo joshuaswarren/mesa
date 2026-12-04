@@ -856,6 +856,47 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
+   /* The same low MemAvailable is admitted by a reclaim-capable kernel. */
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
+   fake_available = 0;
+   meminfo_reads = 0;
+   /* Only the kernel refuses memory (limit - host = 1664 MiB here). When it
+    * refuses while idle BOs sit in the BO cache, the allocation evicts the
+    * cache and tries once more. The mock kernel counts cached BOs as
+    * pinned. */
+   passing = 1024;
+   limited = true;
+   assert(alloc(dev, 256 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(dev->dev.bo_cache.size == 256 * MIB);
+   before = bo_calls;
+   kernel_oom_attempts = 0;
+   assert(alloc(dev, 1536 * MIB, &memory) == VK_SUCCESS);
+   assert(bo_calls == before + 2 && kernel_oom_attempts == 1);
+   assert(!dev->dev.bo_cache.size && pinned == 1536 * MIB);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(!dev->dev.bo_cache.size && !pinned);
+   /* With nothing to evict, a kernel refusal fails the allocation. */
+   assert(alloc(dev, 2048 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(!pinned);
+   /* Capture/replay memory is left to the kernel as well, and a refusal
+    * evicts the BO cache and tries once more. */
+   assert(alloc(dev, 256 * MIB, &memory) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(dev->dev.bo_cache.size == 256 * MIB);
+   before = bo_calls;
+   kernel_oom_attempts = 0;
+   assert(alloc_capture_replay(dev, 1536 * MIB, &memory) == VK_SUCCESS);
+   assert(bo_calls == before + 2 && kernel_oom_attempts == 1);
+   assert(!dev->dev.bo_cache.size && pinned == 1536 * MIB);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(!pinned);
+   kernel_oom_attempts = 0;
+   limited = false;
+
+   assert(!meminfo_reads);
+   dev->dev.params.features &= ~DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
+   fake_available = 64 * 1024 * MIB;
    /* Capture/replay memory never comes from the cache and never goes back
     * to it, but a refusal still evicts the cache and asks once more. */
    fake_available = 64 * 1024 * MIB;
