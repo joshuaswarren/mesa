@@ -1619,10 +1619,67 @@ sample_handle_depth(const nir_def *def, bool load_bases)
    return depth;
 }
 
+/* How much a value the main program reads from a uniform would gain from
+ * being in the low uniform file as a flag: as a branch condition the
+ * uniform/immediate compare reads it in place there (with `branches`), and
+ * as a select condition the uniform compare-select does (with `selects`).
+ * Either form compares against a small constant, so a compare of the value
+ * against one folds into it too. Uses in a loop count for every iteration
+ * they stand for.
+ */
+static unsigned
+flag_use_weight(const nir_def *def, bool branches, bool selects,
+                bool through_compare)
+{
+   unsigned weight = 0;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use)) {
+         if (branches) {
+            nir_if *nif = nir_src_use_if(use);
+            weight += in_loop(nir_cf_node_as_block(
+                         nir_cf_node_prev(&nif->cf_node))) ? 8 : 1;
+         }
+         continue;
+      }
+
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op == nir_op_bcsel) {
+         if (selects && use == &alu->src[0].src)
+            weight += in_loop(parent->block) ? 8 : 1;
+         continue;
+      }
+      if (!through_compare || nir_op_infos[alu->op].num_inputs != 2 ||
+          alu->def.bit_size != 1)
+         continue;
+
+      const unsigned other = use == &alu->src[0].src ? 1 : 0;
+      if (!nir_src_is_const(alu->src[other].src))
+         continue;
+      const nir_alu_type type = nir_alu_type_get_base_type(
+         nir_op_infos[alu->op].input_types[other]);
+      const uint64_t bits = nir_src_comp_as_uint(
+         alu->src[other].src, alu->src[other].swizzle[0]);
+      const bool small =
+         type == nir_type_float ? (bits << 1) == 0
+                                : (type == nir_type_int ||
+                                   type == nir_type_uint) && bits <= 255;
+      if (small)
+         weight += flag_use_weight(&alu->def, branches, selects, false);
+   }
+   return weight;
+}
+
+/* Highest uniform half a flag may occupy for the forms above. */
+#define AGX3_FLAG_LOW_FILE_END 256
+
 struct preamble_slot {
    uint16_t base, size, align, pad_size;
    bool handle;
    unsigned depth; /* least if-depth of a sample using it as a handle */
+   unsigned flag;  /* flag_use_weight() of its reads */
    uint16_t new_base;
 };
 
@@ -1651,7 +1708,8 @@ find_slot(struct preamble_slot *slots, unsigned n, unsigned half)
 bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                                    unsigned exports_end,
-                                   unsigned *allocated_inout, bool load_bases)
+                                   unsigned *allocated_inout, bool load_bases,
+                                   bool branch_flags, bool select_flags)
 {
    const unsigned allocated = *allocated_inout;
    if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
@@ -1661,7 +1719,7 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
 
    struct preamble_slot slots[512];
    unsigned n = 0;
-   bool any_high_handle = false;
+   bool any_high_handle = false, any_high_flag = false;
 
    /* Every general export is one slot, sized and aligned like its value. */
    nir_function_impl *preamble = nir_shader_get_preamble(nir);
@@ -1707,13 +1765,17 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             unsigned base, size;
-            unsigned depth = UINT_MAX;
+            unsigned depth = UINT_MAX, flag = 0;
             if (intr->intrinsic == nir_intrinsic_load_preamble &&
                 nir_intrinsic_preamble_class(intr) ==
                    nir_preamble_class_general) {
                base = nir_intrinsic_base(intr);
                size = MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
                depth = sample_handle_depth(&intr->def, load_bases);
+               if (intr->def.num_components == 1 && intr->def.bit_size <= 32 &&
+                   (branch_flags || select_flags))
+                  flag = flag_use_weight(&intr->def, branch_flags,
+                                         select_flags, true);
             } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
                        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
                base = nir_intrinsic_desc_set(intr);
@@ -1735,29 +1797,57 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                slots[s].depth = MIN2(slots[s].depth, depth);
                any_high_handle |= base > AGX3_SMP_HANDLE_MAX_HALF;
             }
+            if (flag) {
+               slots[s].flag += flag;
+               any_high_flag |= slots[s].base + slots[s].pad_size >
+                                AGX3_FLAG_LOW_FILE_END;
+            }
          }
       }
    }
 
-   if (!any_high_handle)
+   if (!any_high_handle && !any_high_flag)
       return false;
 
    /* Handles first, those of the least conditional samples first, then
-    * everything else in its current order. */
+    * flags, the most used first, then everything else in its current
+    * order. */
    unsigned max_depth = 0;
    for (unsigned i = 0; i < n; ++i) {
       if (slots[i].handle)
          max_depth = MAX2(max_depth, slots[i].depth);
    }
-   unsigned next = reserved;
-   for (unsigned depth = 0; depth <= max_depth + 1; ++depth) {
+   uint16_t order[512];
+   unsigned placed = 0;
+   for (unsigned depth = 0; depth <= max_depth; ++depth) {
       for (unsigned i = 0; i < n; ++i) {
-         if (slots[i].handle ? slots[i].depth != depth : depth <= max_depth)
-            continue;
-         next = ALIGN_POT(next, slots[i].align);
-         slots[i].new_base = next;
-         next += slots[i].pad_size;
+         if (slots[i].handle && slots[i].depth == depth)
+            order[placed++] = i;
       }
+   }
+   const unsigned first_flag = placed;
+   for (unsigned i = 0; i < n; ++i) {
+      if (slots[i].handle || !slots[i].flag)
+         continue;
+      unsigned at = placed++;
+      while (at > first_flag && slots[order[at - 1]].flag < slots[i].flag) {
+         order[at] = order[at - 1];
+         --at;
+      }
+      order[at] = i;
+   }
+   for (unsigned i = 0; i < n; ++i) {
+      if (!slots[i].handle && !slots[i].flag)
+         order[placed++] = i;
+   }
+   assert(placed == n);
+
+   unsigned next = reserved;
+   for (unsigned k = 0; k < n; ++k) {
+      struct preamble_slot *slot = &slots[order[k]];
+      next = ALIGN_POT(next, slot->align);
+      slot->new_base = next;
+      next += slot->pad_size;
    }
    /* Alignment can grow the layout by a few halves; stay below the launch's
     * copies and in the hardware's uniform file. */
