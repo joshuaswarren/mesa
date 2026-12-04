@@ -49,6 +49,10 @@ static const uint32_t morton64_spv[] = {
 #include "bvh/morton_sort_64.spv.h"
 };
 
+static const uint32_t morton_packed64_spv[] = {
+#include "bvh/morton_sort_packed64.spv.h"
+};
+
 static const uint32_t morton32_spv[] = {
 #include "bvh/morton_sort_32.spv.h"
 };
@@ -257,12 +261,20 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       state->config.build_flags |= VK_BUILD_FLAG_ALWAYS_ACTIVE;
    if (args->propagate_cull_flags)
       state->config.build_flags |= VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS;
+   assert(!(state->config.packed_u64_keys && state->config.u64_keys));
+   assert(!(state->config.packed_u64_keys && state->config.late_pair_compression));
+   assert(!state->config.packed_u64_keys || leaf_count <= VK_PACKED64_MAX_LEAVES);
+
    if (state->config.u64_keys)
       state->config.build_flags |= VK_BUILD_FLAG_64BIT_KEYS;
+   if (state->config.packed_u64_keys)
+      state->config.build_flags |= VK_BUILD_FLAG_PACKED_64BIT_KEYS;
    if (state->config.late_pair_compression)
       state->config.build_flags |= VK_BUILD_FLAG_HAS_QUADS;
 
-   uint32_t keyval_size = state->config.u64_keys ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
+   uint32_t keyval_size = state->config.u64_keys ? sizeof(struct key64_id_pair) :
+                          state->config.packed_u64_keys ? sizeof(struct key_packed64_pair) :
+                          sizeof(struct key32_id_pair);
    uint32_t morton_keyvals_per_workgroup = args->morton_sort_workgroup_size * args->morton_sort_kvs_per_thread;
    state->morton_sort_dispatch_size = DIV_ROUND_UP(leaf_count, morton_keyvals_per_workgroup);
    state->morton_sort_passes = util_logbase2_ceil(state->morton_sort_dispatch_size) + 1;
@@ -765,7 +777,7 @@ vk_build_uses_fused_leaf_morton(struct vk_device *device,
 {
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
       return false;
-   if (state->config.build_flags & VK_BUILD_FLAG_64BIT_KEYS)
+   if (state->config.build_flags & (VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_KEYS))
       return false;
    if (state->indirect_addr != 0)
       return false;
@@ -877,7 +889,13 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
    VkPipelineLayout layout;
 
    VkResult result;
-   if (build_flags & VK_BUILD_FLAG_64BIT_KEYS) {
+   if (build_flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS) {
+      result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_MORTON,
+                                             morton_packed64_spv, sizeof(morton_packed64_spv),
+                                             sizeof(struct morton_sort_args), args,
+                                             build_flags, &pipeline,
+                                             false /* unaligned_dispatch */);
+   } else if (build_flags & VK_BUILD_FLAG_64BIT_KEYS) {
       result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_MORTON,
                                              morton64_spv, sizeof(morton64_spv),
                                              sizeof(struct morton_sort_args), args,
@@ -1133,6 +1151,21 @@ id_prefix_sum(VkCommandBuffer commandBuffer, struct vk_device *device,
    return VK_SUCCESS;
 }
 
+static uint32_t
+vk_ir_node_type(VkGeometryTypeKHR geometry_type)
+{
+   switch (geometry_type) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+      return vk_ir_node_triangle;
+   case VK_GEOMETRY_TYPE_AABBS_KHR:
+      return vk_ir_node_aabb;
+   case VK_GEOMETRY_TYPE_INSTANCES_KHR:
+      return vk_ir_node_instance;
+   default:
+      UNREACHABLE("Unknown geometryType");
+   }
+}
+
 static VkResult
 lbvh_main(VkCommandBuffer commandBuffer, struct vk_device *device,
                     struct vk_meta_device *meta,
@@ -1174,6 +1207,7 @@ lbvh_main(VkCommandBuffer commandBuffer, struct vk_device *device,
 
       uint32_t src_scratch_offset = states[i].scratch_offset;
 
+      VkGeometryTypeKHR geom_type = vk_get_as_geometry_type(states[i].build_info);
       uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
       const struct lbvh_main_args consts = {
          .bvh = scratch_addr + states[i].scratch.ir_offset,
@@ -1181,6 +1215,8 @@ lbvh_main(VkCommandBuffer commandBuffer, struct vk_device *device,
          .node_info = scratch_addr + states[i].scratch.lbvh_node_offset,
          .header = scratch_addr + states[i].scratch.header_offset,
          .internal_node_base = states[i].scratch.internal_node_offset - states[i].scratch.ir_offset,
+         .ir_leaf_stride = vk_ir_node_size(geom_type, states[i].config.build_flags),
+         .ir_leaf_type = vk_ir_node_type(geom_type),
       };
 
       disp->CmdPushConstants(commandBuffer, layout,
@@ -1302,6 +1338,7 @@ ploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
                                        ? states[i].scratch.sort_buffer_offset[1]
                                        : states[i].scratch.sort_buffer_offset[0];
 
+      VkGeometryTypeKHR geom_type = vk_get_as_geometry_type(states[i].build_info);
       uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
       const struct ploc_args consts = {
          .bvh = scratch_addr + states[i].scratch.ir_offset,
@@ -1310,6 +1347,8 @@ ploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
          .ids_1 = scratch_addr + dst_scratch_offset,
          .prefix_scan_partitions = scratch_addr + states[i].scratch.prefix_sum_partition_offset,
          .internal_node_offset = states[i].scratch.internal_node_offset - states[i].scratch.ir_offset,
+         .ir_leaf_stride = vk_ir_node_size(geom_type, states[i].config.build_flags),
+         .ir_leaf_type = vk_ir_node_type(geom_type),
       };
 
       disp->CmdPushConstants(commandBuffer, layout,
@@ -1393,13 +1432,21 @@ hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
          bound = want;
       }
 
+      VkGeometryTypeKHR geom_type = vk_get_as_geometry_type(states[i].build_info);
+      uint32_t other_scratch_offset =
+         (states[i].scratch_offset == states[i].scratch.sort_buffer_offset[0])
+            ? states[i].scratch.sort_buffer_offset[1]
+            : states[i].scratch.sort_buffer_offset[0];
       uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
       const struct hploc_args consts = {
          .header = scratch_addr + states[i].scratch.header_offset,
          .bvh = scratch_addr + states[i].scratch.ir_offset,
          .ranges = scratch_addr + states[i].scratch.hploc_ranges_offset,
          .ids = scratch_addr + states[i].scratch_offset,
+         .cluster_ids = scratch_addr + other_scratch_offset,
          .internal_node_base = states[i].scratch.internal_node_offset - states[i].scratch.ir_offset,
+         .ir_leaf_stride = vk_ir_node_size(geom_type, states[i].config.build_flags),
+         .ir_leaf_type = vk_ir_node_type(geom_type),
       };
 
       disp->CmdPushConstants(commandBuffer, layout,

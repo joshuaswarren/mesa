@@ -202,6 +202,14 @@ struct key64_id_pair {
    uint32_t key_hi;
 };
 
+#define VK_PACKED64_INVALID_LEAF 0xFFFFu
+#define VK_PACKED64_MAX_LEAVES   0xFFFEu
+
+struct key_packed64_pair {
+   uint32_t lo;
+   uint32_t hi;
+};
+
 struct vk_prefix_scan_partition {
    uint32_t aggregate;
    uint32_t inclusive_sum;
@@ -398,6 +406,7 @@ TYPE(vk_aabb, 4);
 
 TYPE(key32_id_pair, 4);
 TYPE(key64_id_pair, 4);
+TYPE(key_packed64_pair, 4);
 TYPE(morton_ready_count, 4);
 
 TYPE(vk_accel_struct_serialization_header, 8);
@@ -449,7 +458,8 @@ TYPE(vk_prefix_scan_partition, 4);
 /* Leaf generation for a refit of retained topology: no Morton codes follow,
  * so the header scene bounds are not accumulated. */
 #define VK_BUILD_FLAG_NO_HEADER_BOUNDS (1 << 4)
-#define VK_BUILD_FLAG_COUNT 5
+#define VK_BUILD_FLAG_PACKED_64BIT_KEYS (1 << 5)
+#define VK_BUILD_FLAG_COUNT 6
 
 #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
                              VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS)
@@ -478,7 +488,7 @@ struct leaf_morton_args {
    uint32_t leaf_count;
 };
 
-#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS)
+#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_KEYS)
 
 struct morton_sort_args {
    VOID_REF bvh;
@@ -503,7 +513,7 @@ struct lbvh_node_info {
    uint32_t parent;
 };
 
-#define VK_LBVH_MAIN_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS)
+#define VK_LBVH_MAIN_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_KEYS)
 
 struct lbvh_main_args {
    VOID_REF bvh;
@@ -511,6 +521,8 @@ struct lbvh_main_args {
    VOID_REF node_info;
    REF(vk_ir_header) header;
    uint32_t internal_node_base;
+   uint32_t ir_leaf_stride;
+   uint32_t ir_leaf_type;
 };
 
 #define VK_LBVH_GENERATE_IR_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
@@ -524,7 +536,7 @@ struct lbvh_generate_ir_args {
 
 #define PLOC_WORKGROUP_SIZE 1024
 
-#define VK_PLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
+#define VK_PLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_KEYS)
 
 struct ploc_args {
    VOID_REF bvh;
@@ -533,16 +545,21 @@ struct ploc_args {
    VOID_REF ids_0;
    VOID_REF ids_1;
    uint32_t internal_node_offset;
+   uint32_t ir_leaf_stride;
+   uint32_t ir_leaf_type;
 };
 
-#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS)
+#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_KEYS)
 
 struct hploc_args {
    REF(vk_ir_header) header;
    VOID_REF bvh;
    REF(key32_id_pair) ids;
    VOID_REF ranges;
+   VOID_REF cluster_ids;
    uint32_t internal_node_base;
+   uint32_t ir_leaf_stride;
+   uint32_t ir_leaf_type;
 };
 
 #define PAIR_TRIANGLES_WORKGROUP_SIZE 256
