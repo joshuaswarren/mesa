@@ -1053,8 +1053,9 @@ check_workgroup_clique_fallback(const struct hk_m5_rt_hw_config *hw)
 {
    const uint16_t max_threads = (uint16_t)(hw->cliques * 32u);
    return check_workgroup_clique_fallback_case(hw, max_threads, 1, 1, false, true) &&
-          check_workgroup_clique_fallback_case(hw, 28, 32, 1, false, true) &&
+          check_workgroup_clique_fallback_case(hw, hw->cliques, 32, 1, false, true) &&
           check_workgroup_clique_fallback_case(hw, max_threads + 1, 1, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, 28, 32, 1, false, false) &&
           check_workgroup_clique_fallback_case(hw, 1024, 1, 1, false, false) &&
           check_workgroup_clique_fallback_case(hw, 32, 32, 1, false, false) &&
           check_workgroup_clique_fallback_case(hw, 32, 1, 1, true, false) &&
