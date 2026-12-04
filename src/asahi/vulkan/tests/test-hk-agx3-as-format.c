@@ -114,6 +114,21 @@ probe_m5_as_size(VkDevice _device,
                  const struct vk_acceleration_structure_build_state *state)
 {
    m5_build_config_probe = state->config;
+   if (state->leaf_node_count == 65536 &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+      /* A legacy 64-workgroup sort writes its seventh pass to the odd
+       * buffer. Neither key format may truncate the leaf count or shrink
+       * either scratch buffer at the 16-bit boundary. */
+      assert(!state->config.packed_u64_keys);
+      assert(state->morton_sort_dispatch_size == 64);
+      assert(state->morton_sort_passes == 7);
+      const unsigned key_size = state->config.u64_keys
+         ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
+      assert(state->scratch.sort_buffer_offset[1] -
+             state->scratch.sort_buffer_offset[0] == 65536 * key_size);
+      assert(state->scratch.sort_internal_offset -
+             state->scratch.sort_buffer_offset[1] == 65536 * key_size);
+   }
    return hk_m5_get_as_size(_device, state);
 }
 
@@ -266,18 +281,29 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
-      /* Top-level builds sort by 64-bit Morton keys; updates and
-       * bottom-level builds keep 32-bit keys. */
+      /* Top-level builds use packed 64-bit Morton keys up to
+       * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
+       * above that; updates and bottom-level builds keep 32-bit keys. */
+      const bool expect_tlas_build =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+      assert(m5_build_config_probe.packed_u64_keys ==
+             (expect_tlas_build && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
       assert(m5_build_config_probe.u64_keys ==
-             (cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-              cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR));
+             (expect_tlas_build && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
    }
 
-   /* The key width does not depend on the leaf count. A size query ignores
-    * mode, so a top-level query that names UPDATE must still cover the 64-bit
-    * key build, and one that names BUILD must cover a later update. */
-   static const uint32_t tlas_leaves[] = { 2, 5, 64, 512, 513, 1600, 8192 };
+   /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
+    * LBVH and H-PLOC) and fall back cleanly to 12-byte u64 keys for > 65534.
+    * A size query ignores mode, so a top-level query that names UPDATE must
+    * still cover the build, and one that names BUILD must cover a later
+    * update. */
+   static const uint32_t tlas_leaves[] = {
+      0, 1, 2, 4, 5, 16, 64, 300, 512, 513, 1024, 1600, 6000, 8191, 8192, 8193,
+      65534, 65535, 65536, 100000
+   };
    for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
+      const bool expect_packed = tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
       for (unsigned u = 0; u < 2; ++u) {
          const VkBuildAccelerationStructureFlagsKHR f = u ? upd : 0;
          const VkAccelerationStructureBuildSizesInfoKHR build =
@@ -285,13 +311,27 @@ check_m5_updateable_hploc_config(void)
                                       VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                                       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                                       f, tlas_leaves[i]);
-         assert(m5_build_config_probe.u64_keys);
+         assert(m5_build_config_probe.packed_u64_keys == expect_packed);
+         assert(m5_build_config_probe.u64_keys == !expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0) == expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == !expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0) ==
+                (tlas_leaves[i] <= 8192));
+         assert(m5_build_config_probe.internal_type ==
+                (tlas_leaves[i] <= 4 ? VK_INTERNAL_BUILD_TYPE_LBVH
+                                     : VK_INTERNAL_BUILD_TYPE_HPLOC));
          const VkAccelerationStructureBuildSizesInfoKHR as_update =
             run_m5_build_config_probe(&dev,
                                       VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                                       VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
                                       f, tlas_leaves[i]);
+         assert(!m5_build_config_probe.packed_u64_keys);
          assert(!m5_build_config_probe.u64_keys);
+         assert(!(m5_build_config_probe.build_flags &
+                  (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)));
          assert(build.accelerationStructureSize ==
                 as_update.accelerationStructureSize);
          assert(as_update.buildScratchSize >= build.buildScratchSize);
@@ -302,6 +342,7 @@ check_m5_updateable_hploc_config(void)
                                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
                                 VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                                 0, tlas_leaves[i]);
+      assert(!m5_build_config_probe.packed_u64_keys);
       assert(!m5_build_config_probe.u64_keys);
    }
 

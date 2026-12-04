@@ -104,6 +104,7 @@ struct vk_build_config {
    enum vk_internal_build_type internal_type;
    bool updateable;
    bool u64_keys;
+   bool packed_u64_keys;
    bool late_pair_compression;
    uint32_t build_flags;
 };

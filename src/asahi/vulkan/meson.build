@@ -1327,6 +1327,10 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+  test('hk_m5_packed64_tlas', executable('hk_m5_packed64_tlas_test',
+    files('tests/test-hk-m5-packed64-tlas.c'),
+    include_directories : [inc_include, inc_src]),
+    suite : ['asahi'])
   test('hk_as_registry', executable('hk_as_registry_test',
     files('tests/test-hk-as-registry.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
