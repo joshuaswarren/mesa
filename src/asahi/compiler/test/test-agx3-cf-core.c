@@ -94,7 +94,7 @@ test_half_comparisons(void)
       if(bad==1)src[1]=256;
       if(bad==2)hints[0].cache=hints[0].discard=true;
       if(bad==3)slot=7;
-      if(bad==4)wait=3;
+      if(bad==4)wait=0x40;
       if(bad==5)cond=3;
       REJECT(agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3B,cond,slot,src,hints,wait,out,&len));
       ++checks;
@@ -286,6 +286,33 @@ test_half_immediate_compare(void)
                                       AGX3_CF_ICOND_ULT, 0, 4, 0, hints[0], 32,
                                       bytes, &length))
          failures++;
+      /* Full 6-bit scoreboard waits compose via 14-byte ep 2 on AGX3B. */
+      {
+         uint16_t reg_src[2] = {18, 1};
+         struct agx3_cf_source_hints reg_h[2] = {{false, false}, {false, false}};
+         checks++;
+         if (!agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0,
+                                 reg_src, reg_h, 0x15, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_CF_ICOND_EQ, 0, 4, 0, hints[0],
+                                         0x15, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_CF_ICOND_ULT, 0, 4, 4, hints[0],
+                                         0x05, bytes, &length) ||
+             length != 14)
+            failures++;
+         checks++;
+         if (agx3_cf_icmp_imm16_runtime(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_CF_ICOND_EQ, 0, 4, 0, hints[0],
+                                        0x40, bytes, &length))
+            failures++;
+      }
    }
 }
 

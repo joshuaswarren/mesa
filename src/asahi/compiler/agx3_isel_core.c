@@ -292,8 +292,11 @@ encode_explicit(const struct agx3_isel_desc *d,
       ov[n++] = (struct agx3_field_kv)KV(98 + i, (d->wait_mask >> i) & 1);
 
    const unsigned ep = d->dest_16 ? 25 + (d->dest & 1) : 27;
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep,
-                           base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
+   if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep,
+                         base, sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      return true;
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep + 8,
+                            base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
 }
 
 /* GPU1 separates integer and floating-point selects. These field locations
