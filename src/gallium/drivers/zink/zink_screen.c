@@ -148,6 +148,7 @@ struct zink_device {
    VkDevice dev;
    struct zink_device_info *info;
    simple_mtx_t queue_lock;
+   VkQueueGlobalPriorityKHR global_priority;
 };
 
 static simple_mtx_t device_lock = SIMPLE_MTX_INITIALIZER;
@@ -866,6 +867,14 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.have_KHR_external_semaphore_fd;
    caps->resource_from_user_memory = screen->info.have_EXT_external_memory_host;
 
+   /* All contexts share the screen's queue and its global priority. Only
+    * advertise context priorities when that queue got HIGH: a context that
+    * asks for HIGH or MEDIUM then gets at least what it asked for.
+    */
+   if (screen->queue_global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR)
+      caps->context_priority_mask = PIPE_CONTEXT_PRIORITY_MEDIUM |
+                                    PIPE_CONTEXT_PRIORITY_HIGH;
+
    caps->surface_reinterpret_blocks =
       screen->info.have_vulkan11 || screen->info.have_KHR_maintenance2;
    caps->compressed_surface_reinterpret_blocks_layered = caps->surface_reinterpret_blocks &&
@@ -908,7 +917,18 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->draw_vertex_state = screen->info.have_EXT_vertex_input_dynamic_state;
 
-   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0);
+   /* Without VK_EXT_multisampled_render_to_single_sampled, MSRTT is emulated by
+    * replicating the single-sampled image into a transient with the blitter while the
+    * renderpass begins. A queued scissored clear on that attachment is flushed by the
+    * blitter's framebuffer bind, which begins the same renderpass again until the stack
+    * overflows. Leave EXT_multisampled_render_to_texture off on Borealis until it has
+    * the extension; applications fall back to multisampled renderbuffers.
+    */
+   bool emulated_msrtt_broken = zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+                                zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS;
+   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0) &&
+                                (!emulated_msrtt_broken ||
+                                 screen->info.have_EXT_multisampled_render_to_single_sampled);
 
    caps->shader_group_vote =
       (screen->info.have_vulkan11 &&
@@ -1255,6 +1275,20 @@ zink_init_screen_caps(struct zink_screen *screen)
       assert(screen->info.feats.features.tessellationShader == VK_FALSE);
       caps->max_varyings = 16;
    }
+
+   /* Borealis reports 116 or 128 output components (29 or 32 locations),
+    * depending on the GPU, after its own clip/cull and viewport reservations.
+    * Halving 116 for streamout gives 14 varyings, below the 15 that GLES 3.0
+    * and WebGL 2 require, and WebGL content written for the ~30 varyings of
+    * other platforms fails to link. Keep 4 locations as headroom for position
+    * and outputs that only streamout captures, and expose the rest: 25 or 28
+    * varyings. Captured varyings reuse their existing output locations.
+    */
+   if ((zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP ||
+        zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS) &&
+       screen->info.props.limits.maxVertexOutputComponents >= 116)
+      caps->max_varyings =
+         MIN2(screen->info.props.limits.maxVertexOutputComponents / 4 - 4, MAX_VARYING);
 
    caps->dmabuf =
 #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
@@ -2963,7 +2997,29 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
       return zdev;
    }
 
+   bool high_requested = false;
+   for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
+      high_requested |= dci->pQueueCreateInfos[i].pNext != NULL;
+   /* every context runs on the graphics queue, pQueueCreateInfos[0] */
+   VkQueueGlobalPriorityKHR global_priority =
+      dci->pQueueCreateInfos[0].pNext ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR :
+                                        VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
    VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+   if (result != VK_SUCCESS && high_requested) {
+      /* The driver refused the HIGH global priority. NOT_PERMITTED is the
+       * expected answer for a caller without the privilege for it, so only
+       * report other errors. Retry with the default priority.
+       */
+      if (result != VK_ERROR_NOT_PERMITTED_KHR)
+         mesa_logw("ZINK: vkCreateDevice failed with the HIGH global queue "
+                   "priority (%s), retrying with the default",
+                   vk_Result_to_str(result));
+      VkDeviceQueueCreateInfo *qci = (VkDeviceQueueCreateInfo *)dci->pQueueCreateInfos;
+      for (unsigned i = 0; i < dci->queueCreateInfoCount; i++)
+         qci[i].pNext = NULL;
+      global_priority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+      result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+   }
    if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
       /* do not cache the failure: a later screen may still succeed */
@@ -2975,10 +3031,45 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    zdev->refcount = 1;
    zdev->pdev = screen->pdev;
    zdev->dev = dev;
+   zdev->global_priority = global_priority;
    simple_mtx_init(&zdev->queue_lock, mtx_plain);
    _mesa_set_add(&device_table, zdev);
    simple_mtx_unlock(&device_lock);
    return zdev;
+}
+
+/* Whether the queue family offers the HIGH global priority. */
+static bool
+queue_family_has_high_global_priority(struct zink_screen *screen, uint32_t family)
+{
+   if ((!screen->info.have_vulkan14 && !screen->info.have_KHR_global_priority) ||
+       !VKSCR(GetPhysicalDeviceQueueFamilyProperties2))
+      return false;
+
+   uint32_t num_families = 0;
+   VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_families, NULL);
+   if (family >= num_families)
+      return false;
+
+   VkQueueFamilyProperties2 *props = calloc(num_families, sizeof(*props));
+   VkQueueFamilyGlobalPriorityPropertiesKHR *prios = calloc(num_families, sizeof(*prios));
+   bool high = false;
+   if (props && prios) {
+      for (uint32_t i = 0; i < num_families; i++) {
+         props[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+         props[i].pNext = &prios[i];
+         prios[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+      }
+      VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_families, props);
+
+      const VkQueueFamilyGlobalPriorityPropertiesKHR *prio = &prios[family];
+      for (uint32_t j = 0; j < MIN2(prio->priorityCount, VK_MAX_GLOBAL_PRIORITY_SIZE_KHR); j++)
+         high |= prio->priorities[j] == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+   }
+
+   free(props);
+   free(prios);
+   return high;
 }
 
 static struct zink_device*
@@ -2995,16 +3086,39 @@ zink_create_logical_device(struct zink_screen *screen)
     * relative priority instead; it is only a hint within the class.
     */
    float queue_priority = 1.0f;
-   for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
-      qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-      qci[i].queueFamilyIndex = queues[i];
-      qci[i].queueCount = 1;
-      qci[i].pQueuePriorities = &queue_priority;
-   }
 
    unsigned num_queues = 1;
    if (screen->sparse_queue != screen->gfx_queue)
       num_queues++;
+
+   /* zink has one queue for all contexts of a screen, so a compositor and
+    * its clients only get scheduled apart through the global priority
+    * class. Vulkan has no capability bit for whether the kernel restricts
+    * HIGH to privileged callers, and where any client may get it, asking
+    * for it on every screen puts ordinary clients in the compositor's
+    * class. Borealis passes the request to the kernel, which grants HIGH
+    * only to a caller with CAP_SYS_NICE, the DRM master, or the active KMS
+    * master on a split display card, and returns
+    * VK_ERROR_NOT_PERMITTED_KHR to everyone else; get_device() then
+    * retries with the default priority. So ask for HIGH only on Borealis,
+    * and only in the queue families that offer it.
+    */
+   VkDeviceQueueGlobalPriorityCreateInfoKHR gprio = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+   };
+   bool kernel_gates_high = zink_driverid(screen) == VK_DRIVER_ID_AURORA_BOREALIS ||
+                            zink_driverid(screen) == VK_DRIVER_ID_MESA_HONEYKRISP;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(qci); i++) {
+      qci[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+      if (kernel_gates_high && i < num_queues &&
+          queue_family_has_high_global_priority(screen, queues[i]))
+         qci[i].pNext = &gprio;
+      qci[i].queueFamilyIndex = queues[i];
+      qci[i].queueCount = 1;
+      qci[i].pQueuePriorities = &queue_priority;
+   }
 
    VkDeviceCreateInfo dci = {0};
    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -3829,6 +3943,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;
+   /* a device reused from device_table keeps the priority it was made with */
+   screen->queue_global_priority = zdev->global_priority;
 
    vk_device_uncompacted_dispatch_table_load(&screen->vk.device,
                                              screen->vk_GetDeviceProcAddr,

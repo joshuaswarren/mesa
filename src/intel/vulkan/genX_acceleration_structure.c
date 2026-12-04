@@ -733,7 +733,7 @@ anv_get_update_scratch_size(VkDevice _device,
    return scratch.size;
 }
 
-static void
+static bool
 anv_init_update_scratch(VkCommandBuffer commandBuffer,
                         const struct vk_acceleration_structure_build_state *states,
                         uint32_t build_count)
@@ -741,6 +741,7 @@ anv_init_update_scratch(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
    struct anv_device *device = cmd_buffer->device;
 
+   bool initialized = false;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
@@ -756,7 +757,9 @@ anv_init_update_scratch(VkCommandBuffer commandBuffer,
        */
       anv_cmd_fill_buffer_addr(commandBuffer, scratch, layout.aabb_offset,
                                0x0);
+      initialized = true;
    }
+   return initialized;
 }
 
 static VkResult

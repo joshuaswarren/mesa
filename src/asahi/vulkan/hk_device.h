@@ -29,6 +29,7 @@
 #include "hk_host_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
+#include "hk_m5_rt.h"
 #include "vk_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -39,7 +40,7 @@ struct hk_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define HK_SHADER_BINARY_CACHE_MAX 16
+#define HK_SHADER_BINARY_CACHE_MAX 64
 #define HK_CMD_SYNCOBJ_POOL 64
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -206,10 +207,17 @@ struct hk_device {
     * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
     * hk_sparse_texel_word_at()). */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
       struct list_head list;
       /* Entries in list, read without the lock */
       uint32_t count;
+      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
+       * covering all such entries so vkGetDescriptorEXT skips locking for
+       * non-sparse or binding-only buffers. */
+      uint32_t map_count;
+      bool map_bounds_valid;
+      uint64_t map_min_va;
+      uint64_t map_max_end;
    } sparse_buffers;
    /* The zeroed page every unbound sparse page maps, read-write (the
     * read-only shadow maps the zero page). It is no write sink of the
@@ -286,6 +294,8 @@ struct hk_device {
       VkCommandPool pool;
    } host_as;
    bool m5_native_as;
+   /* Hardware intersector back end of ray queries (hk_m5_rt.c). */
+   struct hk_m5_rt m5_rt;
    simple_mtx_t m5_as_lock;
    struct util_dynarray m5_ases;
    /* Stable native AS-ID -> address table. VA is reserved once; backing
@@ -370,7 +380,8 @@ struct hk_device {
     * Every API create still gets a distinct vk_shader wrapper and distinct
     * mutable link caches. */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
+      uint32_t count;
       struct hk_shader_binary_cache_entry
          *entries[HK_SHADER_BINARY_CACHE_MAX];
    } shader_binary_cache;
@@ -395,6 +406,9 @@ struct hk_device {
    struct list_head cmd_pending_queues;
    /* Submissions that completed with an error: kept until destruction. */
    struct list_head cmd_pending_failed;
+   /* Recycled single-chunk hk_cmd_pending records (protected by cmd_pending_lock). */
+   struct list_head cmd_pending_free;
+   unsigned cmd_pending_free_count;
    /* Recording memory quarantined after device loss. */
    struct list_head cmd_lost_bos;
    struct list_head cmd_lost_spans;
@@ -410,6 +424,8 @@ struct hk_device {
    struct {
       bool ready;
       bool oom;
+      /* Atomic mirror of pending element count for lock-free empty checks. */
+      uint32_t pending_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -573,6 +589,35 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+}
+
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
+ * grounded standalone strong flush, so its stream is left as it is. */
+static inline bool
+hk_cdm_flush_recorded(const struct hk_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2 ||
+          agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_STANDALONE_FLUSH);
+}
+
+/* Whether that flush is known to make a dispatch's image writes visible to
+ * texture reads in the next dispatch or render pass, so that a shader need
+ * not end with a fence of its own (hk_nir_opt_dead_tex_fences()).
+ *
+ * It is not where no flush is recorded, nor on AGX2 with more than one
+ * cluster: on G13S the flush after the last dispatch did not order its PBE
+ * stores before the next render pass (libagx_decompress()), and no other
+ * multi-cluster AGX2 result says that it does. */
+static inline bool
+hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
+{
+   if (!hk_cdm_flush_recorded(dev))
+      return false;
+
+   return agx_chip_command_stream_generation(dev->dev.chip) !=
+             AGX_CS_GENERATION_AGX2 ||
+          dev->dev.params.num_clusters_total == 1;
 }
 
 /* Whether a compute command whose stream ends with the strong memory-scoped

@@ -960,10 +960,10 @@ static inline uint32_t
 agx_robust_index_available(uint32_t first, uint64_t range_B,
                            enum agx_index_size index_size)
 {
-   const uint64_t start_B = (uint64_t)first << index_size;
-   if (start_B >= range_B)
+   const uint64_t range_el = range_B >> index_size;
+   if (range_el <= first)
       return 0;
-   const uint64_t avail = (range_B - start_B) >> index_size;
+   const uint64_t avail = range_el - first;
    return avail > 0xffffffffu ? 0xffffffffu : (uint32_t)avail;
 }
 
@@ -1125,7 +1125,12 @@ static inline bool
 libagx_robust_index_cmd_is_empty(uint64_t command)
 {
    CONST uint32_t *words = (CONST uint32_t *)(uintptr_t)command;
+#ifdef __OPENCL_VERSION__
+   const uint2 counts = vload2(0, words);
+   return counts.x == 0u || counts.y == 0u;
+#else
    return words[0] == 0u || words[1] == 0u;
+#endif
 }
 
 /* On AGX3 (G15/G16/G17P) and HAL300 (M5/G18G) hardware,
@@ -1144,13 +1149,12 @@ libagx_robust_index_cmd_is_empty(uint64_t command)
 static inline uint64_t
 libagx_robust_index_coalesce_empty_jump(
    CONST struct libagx_robust_index_draw *draws, uint32_t g,
-   uint32_t batch_count, enum agx_chip chip)
+   uint32_t batch_count, enum agx_chip chip, bool empty)
 {
    uint64_t empty_draw_jump = draws[g].empty_draw_jump;
    if (!(agx_chip_native_hal200(chip) ||
          agx_vdm_index_list_direct_is_hal300_inline(chip)) ||
-       batch_count <= 1u || g >= batch_count ||
-       !libagx_robust_index_cmd_is_empty(draws[g].command))
+       batch_count <= 1u || g >= batch_count || !empty)
       return empty_draw_jump;
 
    const uint32_t block = LIBAGX_ROBUST_INDEX_COALESCE_BLOCK;

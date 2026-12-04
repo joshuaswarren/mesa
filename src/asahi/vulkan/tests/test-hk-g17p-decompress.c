@@ -13,8 +13,10 @@
  */
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/layout/layout.h"
+#include "asahi/lib/agx_bg_eot_key.h"
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
+#include "asahi/libagx/compression_subtile.h"
 #include "asahi/vulkan/hk_g17p_compression.h"
 #include "asahi/vulkan/hk_g17p_decompress.h"
 #include "asahi/vulkan/hk_native_descriptor_pack.h"
@@ -60,29 +62,108 @@ check_kernel(const uint32_t *bin, const char *name)
    assert(info->scratch_size == 0);
 }
 
+static void
+check_r11_packed_subtiles(void)
+{
+   /* Expected metadata byte indices by 8x4 subtile row and column. */
+   static const unsigned morton[4][2] = {
+      {0, 2}, {1, 3}, {4, 6}, {5, 7},
+   };
+   static const struct {
+      uint64_t metadata;
+      uint32_t offsets_B[8];
+   } cases[] = {
+      {0x7f7f7f7f7f7f7f7full, {0, 128, 256, 384, 512, 640, 768, 896}},
+      {0x7f7f7f7f7f7f7f03ull,
+       {AGX3_R11_SUBTILE_NO_RAW, 4, 132, 260, 388, 516, 644, 772}},
+      {0x7f7f7f7f7f7f7f27ull,
+       {AGX3_R11_SUBTILE_NO_RAW, 40, 168, 296, 424, 552, 680, 808}},
+      {0x7f7f27037f7f0300ull,
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 5, 133,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 305, 433}},
+   };
+
+   for (unsigned y = 0; y < 16; ++y) {
+      for (unsigned x = 0; x < 16; ++x) {
+         const unsigned subtile = morton[y / 4][x / 8];
+         assert(agx3_r11_subtile_index(x, y) == subtile);
+         for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+            assert(agx3_r11_raw_subtile_offset_B(cases[c].metadata, x, y) ==
+                   cases[c].offsets_B[subtile]);
+            assert(agx3_r11_raw_subtile_offset_B(cases[c].metadata, x + 32,
+                                               y + 16) ==
+                   cases[c].offsets_B[subtile]);
+         }
+      }
+   }
+
+   /* Unknown encodings cannot contribute to the packed offsets, even when
+    * the selected byte is raw and the unknown byte comes after it.
+    */
+   assert(agx3_r11_raw_subtile_offset_B(0x7f7f7f7f7f7f7ffeull, 0, 4) ==
+          AGX3_R11_SUBTILE_NO_RAW);
+   assert(agx3_r11_raw_subtile_offset_B(0xff7f7f7f7f7f7f7full, 0, 0) ==
+          AGX3_R11_SUBTILE_NO_RAW);
+}
+
+static void
+check_dense_metadata(void)
+{
+   assert(!hk_compression_metadata_is_dense(0, 16));
+   assert(!hk_compression_metadata_is_dense(8, 0));
+   assert(hk_compression_metadata_is_dense(12, 4));
+   assert(hk_compression_metadata_is_dense(4, 12));
+   assert(!hk_compression_metadata_is_dense(3, 2));
+   assert(hk_compression_metadata_is_dense(256, 1024));
+   assert(!hk_compression_metadata_is_dense(256, 1023));
+
+   for (unsigned h = 1; h <= 31; ++h) {
+      for (unsigned w = 1; w <= 31; ++w) {
+         const unsigned minor = MIN2(w, h);
+         const unsigned side = util_next_power_of_two(minor);
+         bool dense = true;
+
+         for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+               unsigned major_coord = w > h ? x : y;
+               unsigned morton =
+                  (major_coord / side) * side * side +
+                  (ail_space_bits(y % side) << 1) +
+                  ail_space_bits(x % side);
+               dense &= morton < w * h;
+            }
+         }
+         /* Complete squares suffice for the linear variant. Some partial
+          * squares also cover a contiguous span and can use Morton order. */
+         if (hk_compression_metadata_is_dense(w, h))
+            assert(dense);
+      }
+   }
+}
+
 int
 main(void)
 {
+   check_dense_metadata();
+   check_r11_packed_subtiles();
+
    /* The library of an M5 chip (g17g, Gen10 private compression) carries the
     * spill programs; g18g compiles as G17G without it. */
    assert(agx_chip_g17_m5(AGX_CHIP_G17G));
    assert(!agx_chip_g17_m5(AGX_CHIP_G18G));
 
-   /* Verify libagx_reset_compression_metadata on native AGX3B (G15G, G15S,
-    * G16G, G17P), Gen10 (g17g) and AGX2, and its absence from g18g. */
-   check_kernel(libagx_g15g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g15g)");
-   check_kernel(libagx_g15s[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g15s)");
-   check_kernel(libagx_g17p[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g17p)");
-   check_kernel(libagx_g16g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g16g)");
-   check_kernel(libagx_g17g[LIBAGX_RESET_COMPRESSION_METADATA],
-                "libagx_reset_compression_metadata (g17g)");
-   assert(libagx_g18g[LIBAGX_RESET_COMPRESSION_METADATA] == NULL);
-   assert(libagx_g13g[LIBAGX_RESET_COMPRESSION_METADATA] != NULL);
-   assert(libagx_g13x[LIBAGX_RESET_COMPRESSION_METADATA] != NULL);
+   /* Both indexers must be present on every compression-reset target. */
+   for (unsigned dense = 0; dense < 2; ++dense) {
+      unsigned program = LIBAGX_RESET_COMPRESSION_METADATA(dense);
+      check_kernel(libagx_g15g[program], "libagx_reset_compression_metadata (g15g)");
+      check_kernel(libagx_g15s[program], "libagx_reset_compression_metadata (g15s)");
+      check_kernel(libagx_g17p[program], "libagx_reset_compression_metadata (g17p)");
+      check_kernel(libagx_g16g[program], "libagx_reset_compression_metadata (g16g)");
+      check_kernel(libagx_g17g[program], "libagx_reset_compression_metadata (g17g)");
+      assert(libagx_g18g[program] == NULL);
+      assert(libagx_g13g[program] != NULL);
+      assert(libagx_g13x[program] != NULL);
+   }
 
    /* Verify all 6 variants of libagx_agx3_decompress (1x/2x/4x x 2D/array)
     * on native AGX3B (G15G, G15S, G16G, G17P) and g17g, and exclusion from
@@ -211,13 +292,89 @@ main(void)
 
             struct hk_native_texture_descriptor packed;
             assert(hk_pack_native_texture(9, &packed, &cfg));
+
+            /* Verify hk_agx3_decompress_texture_format() preserves exact prior
+             * HAL200 (Gen9) descriptors for every admitted format, including
+             * 1-/2-channel and RGB565 swizzles. */
+            struct AGX_TEXTURE cfg_gen9 = cfg;
+            cfg_gen9.type = AGX_TEXTURE_TYPE_FLOAT;
+            cfg_gen9.swizzle_r = AGX_CHANNEL_0;
+            cfg_gen9.swizzle_g = AGX_CHANNEL_0;
+            cfg_gen9.swizzle_b = AGX_CHANNEL_0;
+            cfg_gen9.swizzle_a = AGX_CHANNEL_0;
+            hk_agx3_decompress_texture_format(9, channels, &cfg_gen9);
+            assert(cfg_gen9.type == type);
+            assert(cfg_gen9.swizzle_r == AGX_CHANNEL_R);
+            assert(cfg_gen9.swizzle_g == AGX_CHANNEL_G);
+            assert(cfg_gen9.swizzle_b == AGX_CHANNEL_B);
+            assert(cfg_gen9.swizzle_a == AGX_CHANNEL_A);
+            struct hk_native_texture_descriptor packed_gen9;
+            assert(hk_pack_native_texture(9, &packed_gen9, &cfg_gen9));
+            assert(memcmp(&packed_gen9, &packed, sizeof(packed)) == 0);
          }
       }
    }
    assert(format_count == 49);
    assert(pack_mode_mask == ((1u << (LIBAGX_AGX3_DECOMPRESS_R32G32B32A32 + 1)) - 1u));
+   uint32_t r11_mode = UINT32_MAX;
+   assert(hk_g17p_decompress_pack_mode(AGX_CHANNELS_R11G11B10, &r11_mode));
+   assert(r11_mode == LIBAGX_AGX3_DECOMPRESS_R11G11B10);
+
+   /* G17S keeps the R11G11B10 class on stores. A raw R32 view would use
+    * a different compression class even though its texels have the same size.
+    */
+   const struct ail_layout r11_layout = {
+      .format = PIPE_FORMAT_R11G11B10_FLOAT,
+      .compressed = true,
+   };
+   const enum pipe_format g17s_pbe =
+      agx_rt0_pbe_format(AGX_CHIP_G17S, r11_layout.format);
+   assert(g17s_pbe == r11_layout.format);
+   assert(ail_is_view_compatible(&r11_layout, g17s_pbe));
+   assert(!ail_is_view_compatible(&r11_layout, PIPE_FORMAT_R32_UINT));
+
+   /* Verify Gen10 (M5) channel-matched swizzles and R11G11B10 float type. */
+   static const struct {
+      enum agx_channels channels;
+      enum agx_texture_type type;
+      enum agx_channel swizzle[4];
+   } gen10_cases[] = {
+      {AGX_CHANNELS_R8, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_0, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R32, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_0, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R16G16, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R5G6B5, AGX_TEXTURE_TYPE_UNORM,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R11G11B10, AGX_TEXTURE_TYPE_FLOAT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R8G8B8A8, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_A}},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gen10_cases); ++i) {
+      struct AGX_TEXTURE cfg = texture_header();
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+      cfg.layout = AGX_LAYOUT_GPU;
+      cfg.channels = gen10_cases[i].channels;
+      hk_agx3_decompress_texture_format(10, gen10_cases[i].channels, &cfg);
+      assert(cfg.type == gen10_cases[i].type);
+      assert(cfg.swizzle_r == gen10_cases[i].swizzle[0]);
+      assert(cfg.swizzle_g == gen10_cases[i].swizzle[1]);
+      assert(cfg.swizzle_b == gen10_cases[i].swizzle[2]);
+      assert(cfg.swizzle_a == gen10_cases[i].swizzle[3]);
+      cfg.address = 0x100000;
+      cfg.width = 256;
+      cfg.height = 128;
+      cfg.compressed = true;
+      cfg.extended = true;
+      cfg.acceleration_buffer = 0x200000;
+      cfg.depth = 1;
+      struct hk_native_texture_descriptor packed;
+      assert(hk_pack_native_texture(10, &packed, &cfg));
+   }
    uint32_t bad_mode = 0;
-   assert(!hk_g17p_decompress_pack_mode(AGX_CHANNELS_R11G11B10, &bad_mode));
+   assert(!hk_g17p_decompress_pack_mode(AGX_CHANNELS_R9G9B9E5, &bad_mode));
    assert(hk_g17p_decompress_image_type_supported(VK_IMAGE_TYPE_2D));
    assert(!hk_g17p_decompress_image_type_supported(VK_IMAGE_TYPE_3D));
 

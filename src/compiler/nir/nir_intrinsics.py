@@ -2528,6 +2528,8 @@ system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
+# A direct refit versions its reads on the execution-time sparse page count.
+system_value("physical_sparse_nonempty_agx", 1, bit_sizes=[1])
 
 # Load a bindless sampler handle mapping a binding table sampler.
 intrinsic("load_sampler_handle_agx", [1], 1, [],
@@ -3455,6 +3457,9 @@ system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
 
 system_value("scs_thread_index_agx", 1, bit_sizes=[32])
+system_value("scs_batch_index_agx", 1, bit_sizes=[32])
+system_value("scs_ray_index_agx", 1, bit_sizes=[32])
+intrinsic("rt_scs_barrier_agx", src_comp=[], flags=[])
 
 # Deferred guarded global read. Source0 is the64-bit base, source1 the32-bit
 # byte offset, and source2 the exact frontend bounds predicate. False returns

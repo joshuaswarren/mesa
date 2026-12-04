@@ -50,6 +50,16 @@ reset(struct fixture *f)
          f->cmd.group_count_cache[i].valid = 0;
       f->cmd.used_group_count_cache = false;
    }
+   if (f->cmd.used_draw_params_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.draw_params_cache); ++i)
+         f->cmd.draw_params_cache[i].valid = 0;
+      f->cmd.used_draw_params_cache = false;
+   }
+   if (f->cmd.used_draw_id_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.draw_id_cache); ++i)
+         f->cmd.draw_id_cache[i].valid = 0;
+      f->cmd.used_draw_id_cache = false;
+   }
    f->cmd.uploader.main.offset = f->cmd.uploader.root.offset = 0;
    f->cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = f->vs_api;
    f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = f->fs_api;
@@ -204,6 +214,65 @@ correctness(struct fixture *f)
    CHECK(cmd->vk.record_result == VK_SUCCESS);
    reset(f);
    push_descriptor_and_msaa_correctness(f);
+}
+
+static void
+descriptor_rebind_invalidation(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+   reset(f);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+
+   hk_root_mark_clean(desc);
+   desc->sets_dirty = 0;
+   const uint64_t generation = desc->generation;
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation);
+   CHECK(!hk_root_dirty(desc) && !desc->sets_dirty);
+
+   p_atomic_inc(&f->set->update_seq);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation + 1);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->sets_dirty == BITFIELD_BIT(0));
+
+   /* A new fragment program using CPU-decoded samplers requires the
+    * conservative path for update-after-bind even on an identical bind. */
+   struct hk_api_shader *fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, false));
+   CHECK(fs);
+   fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs->variants[0].compiled = true;
+   fs->variants[0].info.agx3_combined_sampler_valid = true;
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs);
+   f->set_layout.has_update_after_bind = true;
+   hk_root_mark_clean(desc);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation + 2);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   f->set_layout.has_update_after_bind = false;
+
+   /* Replaying even an empty secondary invalidates previously bound state. */
+   struct hk_cmd_buffer *secondary = calloc(1, sizeof(*secondary));
+   CHECK(secondary);
+   secondary->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   secondary->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   vk_cmd_queue_init(&secondary->vk.cmd_queue);
+   const VkCommandBuffer secondary_cb = hk_cmd_buffer_to_handle(secondary);
+   hk_CmdExecuteCommands(cb, 1, &secondary_cb);
+   CHECK(desc->sets[0] == NULL && !cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->sets[0] == f->set && desc->sets_dirty == BITFIELD_BIT(0));
+   CHECK(desc->root.dynamic_buffers[0].base_addr == 0x400010);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   vk_free_queue(&secondary->vk.cmd_queue);
+   free(secondary);
+   free(fs);
+   reset(f);
 }
 
 static void
@@ -2298,6 +2367,44 @@ direct_draw_fast_path_correctness(struct fixture *f)
    CHECK(cmd->state.cs.descriptors.generation == 1);
    CHECK(cmd->state.cs.descriptors.identity_copy4_push_mask == 0xffffu);
 
+   /* A 16-byte write overlapping both prior ranges changes dwords 5 and 8
+    * but preserves the two between them. A fragment program reading only
+    * those two can keep its uploaded root until a write reaches them. */
+   const uint32_t overlap[] = {0x11, v16[2], v16[3], 0x22};
+   const VkPushConstantsInfoKHR update = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .layout = layout, .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .offset = 20, .size = sizeof(overlap), .pValues = overlap,
+   };
+   hk_CmdPushConstants2KHR(cb, &update);
+   const uint64_t changed = BITFIELD64_BIT(5) | BITFIELD64_BIT(8);
+   const uint64_t fs_reads = BITFIELD64_RANGE(6, 2);
+   CHECK(desc->root_change.push_dirty_dwords == changed);
+   CHECK(hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, fs_reads, desc));
+   CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, 0, desc));
+   CHECK(cmd->state.cs.descriptors.generation == 1);
+
+   hk_root_mark_push_launched(desc);
+   const uint64_t generation = desc->generation;
+   hk_CmdPushConstants2KHR(cb, &update);
+   CHECK(desc->generation == generation && desc->root_change.bypass_launched);
+   CHECK(desc->root_change.push_dirty_dwords == changed);
+
+   const uint32_t pair[] = {overlap[0], 0x33};
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 20, 8, pair);
+   CHECK(desc->root_change.push_dirty_dwords == (changed | BITFIELD64_BIT(6)));
+   CHECK(!desc->root_change.bypass_launched);
+   CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, fs_reads, desc));
+
+   hk_root_mark_clean(desc);
+   const uint32_t last_pair[] = {0, 0x44};
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS,
+                       HK_MAX_PUSH_SIZE - sizeof(last_pair),
+                       sizeof(last_pair), last_pair);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(63));
+   CHECK((desc->push_written_dwords & BITFIELD64_RANGE(62, 2)) ==
+         BITFIELD64_RANGE(62, 2));
+
    /* 2. Pre-baked push-bypass Ioto template matches hk_agx3_try_push_only_vs_program()
     * byte-for-byte on both G17P (HAL200) and G17S (M5 HAL300), and armed
     * hk_CmdDraw() emits identical VDM + Ioto + push bytes and updates state. */
@@ -3433,6 +3540,7 @@ main(int argc, char **argv)
    CHECK(batches && batches <= 1000000);
    struct fixture *f = fixture();
    correctness(f);
+   descriptor_rebind_invalidation(f);
    reuse_correctness(f);
    graphics_launch_replay_correctness(f);
    vertex_input_elision_correctness(f);

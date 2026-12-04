@@ -2087,7 +2087,7 @@ hk_update_scratch_size(VkDevice device,
    return (VkDeviceSize)state->scratch.size + (uint64_t)layout.node_bound * 16;
 }
 
-static void
+static bool
 hk_init_update_scratch(VkCommandBuffer commandBuffer,
                        const struct vk_acceleration_structure_build_state *states,
                        uint32_t count)
@@ -2103,13 +2103,18 @@ hk_init_update_scratch(VkCommandBuffer commandBuffer,
       .dispatch_size_y = 1,
       .dispatch_size_z = 1,
    };
-   for (unsigned i = 0; i < count; ++i)
+   bool initialized = false;
+   for (unsigned i = 0; i < count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE &&
-          !hk_agx3_refit_skips_leaves(dev, &states[i]))
+          !hk_agx3_refit_skips_leaves(dev, &states[i])) {
          device->write_buffer_cp(commandBuffer,
                                  states[i].build_info->scratchData.deviceAddress +
                                     states[i].scratch.header_offset,
                                  &header, sizeof(header));
+         initialized = true;
+      }
+   }
+   return initialized;
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops = {
@@ -2642,6 +2647,11 @@ hk_cmd_build_acceleration_structures(
    }
 
 
+   /* Flush pending deferred image clears before the split and before
+    * cmd->sync.as_build masks graphics barriers, so later graphics passes
+    * still wait on the clear while overlapping the acceleration-structure
+    * build. */
+   hk_flush_deferred_clears(cmd);
    hk_sync_end_cs_if_gfx_waits(cmd);
    const bool was_sync_as_build = cmd->sync.as_build;
    cmd->sync.as_build = true;
@@ -2697,6 +2707,7 @@ hk_cmd_build_acceleration_structures(
    cmd->sync.as_build = was_sync_as_build;
    if (cmd->current_cs.cs)
       cmd->current_cs.cs->app_dispatch_end = NULL;
+   hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
    free(nonempty_indirect);

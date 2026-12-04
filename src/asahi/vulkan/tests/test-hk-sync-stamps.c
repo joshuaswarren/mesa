@@ -67,12 +67,19 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 /* Streams live on CPU memory: the root of a control stream, and pool memory
- * for the native AGX3 carrier's scratch store. */
+ * for the native AGX3 carrier's scratch store. Optional fail-after counter
+ * lets tests verify allocation-failure handling mid-batch. */
+static unsigned cs_alloc_fail_after;
+static unsigned cs_alloc_calls;
+
 struct agx_ptr
 hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 {
    (void)cmd;
    (void)alignment;
+   cs_alloc_calls++;
+   if (cs_alloc_fail_after && cs_alloc_calls > cs_alloc_fail_after)
+      return (struct agx_ptr){0};
    void *p = test_alloc(size);
    return (struct agx_ptr){.cpu = p, .gpu = (uintptr_t)p};
 }
@@ -96,15 +103,24 @@ hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
    memset(set, 0, sizeof(*set));
 }
 
-/* The native AGX3 carrier's executable store is a launch in the target. */
+/* The native AGX3 carrier's executable store is a launch in the target.
+ * Reacquire through hk_cmd_buffer_get_cs_general() just like the real meta
+ * dispatch so any reclassification or stream replacement is caught. */
 void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
 {
-   (void)cmd;
    (void)address;
    (void)size;
    (void)value;
+   if (target == &cmd->current_cs.cs) {
+      if (cmd->sync.kind_override != HK_SYNC_STAMP || !cmd->sync.pin_cs)
+         abort();
+      struct hk_cs *before = *target;
+      struct hk_cs *got = hk_cmd_buffer_get_cs(cmd, true);
+      if (got != before)
+         abort();
+   }
    (*target)->stats.cmds++;
 }
 
@@ -684,6 +700,205 @@ test_host_published_stamps_get_carriers(void)
    }
 }
 
+static uint16_t vertex_barrier(const struct hk_cs *r, unsigned sq);
+
+/* Where stamps are host-published, copies that would otherwise launch get
+ * timestamp-only carriers of their own when flushed: a launch reads stamps
+ * whose writers may not have retired, and the kernel would hold it, and the
+ * whole compute queue behind it, until they are published. The carriers read
+ * no query word, follow the commands the copies would have read, and stay in
+ * recording order. */
+static void
+test_host_published_copies_get_carriers(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         /* Two stamps and nothing else, flushed as vkEndCommandBuffer does:
+          * the leading stamp's carrier, then a carrier for the second. */
+         record_count = 0;
+         struct hk_cmd_buffer *q2 = new_host_published_cmd(chips[c], exact);
+         hk_sync_barrier(q2, HK_SYNC_XFER, HK_SYNC_XFER);
+         stamp_all(q2, 10);
+         stamp_all(q2, 11);
+         T("host-published: second leading stamp is still a pending copy",
+           list_is_empty(&q2->control_streams) && q2->sync.lead_ts.handle &&
+           q2->sync.stamp_copy_count == 1);
+         hk_sync_flush_stamp_copies(q2);
+         hk_sync_flush_pending_timestamp(q2);
+         struct hk_cs *k0 = list_first_entry(&q2->control_streams,
+                                             struct hk_cs, node);
+         struct hk_cs *k1 = last_cs(q2);
+         T("host-published leading stamps: two carriers, no launch",
+           list_length(&q2->control_streams) == 2 && !record_count &&
+           !q2->sync.stamp_copy_count && is_end(k0, 10) && is_end(k1, 11) &&
+           k0->type == HK_CS_CDM && k1->type == HK_CS_CDM &&
+           (k0->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           (k1->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP);
+         T("host-published leading stamps: the second carrier follows the first",
+           k1->sync.dep[HK_SYNC_CDM].cut == k0);
+         T("host-published leading stamps: carriers touch no query word",
+           no_query_access(k0) && no_query_access(k1));
+         T("host-published leading stamps resolve",
+           submit(new_queue(exact), &q2, 1));
+         T("host-published leading stamps: resolved in order",
+           k0->sync.resolved.index < k1->sync.resolved.index &&
+           (exact ? k1->sync.resolved.prior[HK_SYNC_CDM] >= k0->sync.resolved.index ||
+                       k1->sync.resolved.barrier[HK_SYNC_CDM] == k0->sync.resolved.index
+                  : k1->sync.resolved.barrier[HK_SYNC_CDM] == k0->sync.resolved.index));
+
+         /* With a render: pending leading copies flush into carriers before the
+          * render opens so both begin stamps stay ahead of the render, leaving
+          * the render free to take an end stamp. */
+         record_count = 0;
+         struct hk_cmd_buffer *p = new_cmd(chips[c], exact);
+         struct hk_cs *pd = dispatch(p);
+         struct hk_cmd_buffer *two = new_host_published_cmd(chips[c], exact);
+         hk_sync_barrier(two, HK_SYNC_XFER, HK_SYNC_XFER);
+         stamp(two, VK_PIPELINE_STAGE_2_NONE, 8);
+         stamp_all(two, 9);
+         struct hk_cs *rp = render(two);
+         stamp_all(two, 10);
+         hk_sync_flush_stamp_copies(two);
+         struct hk_cs *rk0 = list_first_entry(&two->control_streams,
+                                              struct hk_cs, node);
+         struct hk_cs *rk1 = list_entry(rk0->node.next, struct hk_cs, node);
+         T("host-published render: leading stamps get carriers before the render",
+           rk0->type == HK_CS_CDM && rk1->type == HK_CS_CDM &&
+           is_end(rk0, 8) && is_end(rk1, 9) && is_end(rp, 10) &&
+           !rp->timestamp.vtx_end.handle && !record_count &&
+           list_length(&two->control_streams) == 3 &&
+           rk0->sync.seq < rk1->sync.seq && rk1->sync.seq < rp->sync.seq &&
+           rk1->sync.dep[HK_SYNC_CDM].cut == rk0 &&
+           no_query_access(rk0) && no_query_access(rk1));
+         struct hk_cmd_buffer *ptwo[] = {p, two};
+         T("host-published render resolves", submit(new_queue(exact), ptwo, 2));
+         T("host-published render: leading carriers follow earlier work and precede render end",
+           rk0->sync.resolved.barrier[HK_SYNC_CDM] == pd->sync.resolved.index &&
+           rp->sync.resolved.barrier[HK_SYNC_CDM] == rk1->sync.resolved.index);
+
+         /* Leading copies before a dispatch flush into carriers before the
+          * dispatch opens so the begin stamp precedes the dispatch and the
+          * end stamp rides on the dispatch itself (Q0 <= Q1 <= work <= Q2 <= Q3). */
+         record_count = 0;
+         struct hk_cmd_buffer *w = new_host_published_cmd(chips[c], exact);
+         hk_sync_barrier(w, HK_SYNC_XFER, HK_SYNC_XFER);
+         stamp_all(w, 0);
+         stamp_all(w, 1);
+         struct hk_cs *wd = dispatch(w);
+         stamp_all(w, 2);
+         stamp_all(w, 3);
+         struct hk_cs *w0 = list_first_entry(&w->control_streams,
+                                             struct hk_cs, node);
+         struct hk_cs *w1 = list_entry(w0->node.next, struct hk_cs, node);
+         struct hk_cs *w3 = last_cs(w);
+         bool none = true;
+         list_for_each_entry(struct hk_cs, cs, &w->control_streams, node) {
+            if (cs != wd)
+               none &= no_query_access(cs);
+         }
+         T("host-published: pending copy gets a carrier before dispatch",
+           list_length(&w->control_streams) == 4 && is_end(w0, 0) &&
+           is_end(w1, 1) && is_end(wd, 2) && is_end(w3, 3) &&
+           !record_count && !w->sync.stamp_copy_count && none &&
+           w0->sync.seq < w1->sync.seq && w1->sync.seq < wd->sync.seq &&
+           wd->sync.seq < w3->sync.seq);
+         T("host-published: carriers stay ordered before and after dispatch",
+           w1->sync.dep[HK_SYNC_CDM].cut == w0 &&
+           w3->sync.dep[HK_SYNC_CDM].cut == wd);
+         T("host-published: later stamp resolves", submit(new_queue(exact), &w, 1));
+
+         /* Leading Q0 and Q1 before a render, then Q2 inside the render:
+          * Q0 and Q1 become carriers before the render, and Q2 rides on the
+          * render's fragment end ordered after Q1 (Q0 <= Q1 <= Q2). */
+         record_count = 0;
+         struct hk_cmd_buffer *ip = new_host_published_cmd(chips[c], exact);
+         stamp_all(ip, 20);
+         stamp_all(ip, 21);
+         struct hk_cs *ipr = begin_render(ip);
+         stamp_all(ip, 22);
+         end_render(ip);
+         hk_sync_flush_stamp_copies(ip);
+         struct hk_cs *ip0 = list_first_entry(&ip->control_streams,
+                                              struct hk_cs, node);
+         struct hk_cs *ip1 = list_entry(ip0->node.next, struct hk_cs, node);
+         T("host-published in-pass Q2: leading copies become carriers before render",
+           !ipr->timestamp.vtx_end.handle && is_end(ip0, 20) &&
+           is_end(ip1, 21) && is_end(ipr, 22) && !record_count &&
+           list_length(&ip->control_streams) == 3 &&
+           ip0->sync.seq < ip1->sync.seq && ip1->sync.seq < ipr->sync.seq &&
+           ipr->sync.dep[HK_SYNC_CDM].cut == ip1);
+         T("host-published in-pass Q2 resolves",
+           submit(new_queue(exact), &ip, 1));
+
+         /* Same with an open pass-merge candidate: leading Q0/Q1 flush before
+          * the render, render ends as a candidate, post-pass Q2 rides on
+          * render end and pass-merge candidacy still holds. */
+         record_count = 0;
+         struct hk_cmd_buffer *pm = new_host_published_cmd(chips[c], exact);
+         stamp_all(pm, 30);
+         stamp_all(pm, 31);
+         struct hk_cs *pmr = render(pm);
+         pm->pass_merge.valid = true;
+         pm->pass_merge.cs = pmr;
+         pm->pass_merge.next_seq = pm->sync.next_seq;
+         pm->pass_merge.sync_epoch = pm->sync.epoch;
+         stamp_all(pm, 32);
+         T("host-published pass-merge Q2: candidacy holds",
+           pm->pass_merge.valid && pm->pass_merge.sync_epoch == pm->sync.epoch &&
+           !pmr->timestamp.vtx_end.handle && is_end(pmr, 32));
+         pm->pass_merge.valid = false;
+         hk_sync_flush_stamp_copies(pm);
+         T("host-published pass-merge Q2: no copy launch needed",
+           !record_count && list_length(&pm->control_streams) == 3);
+         T("host-published pass-merge Q2 resolves",
+           submit(new_queue(exact), &pm, 1));
+
+         /* Over-limit leading copies (> HK_SYNC_STAMP_CARRIER_RUN) before a
+          * render with in-pass Q2 keep Q0 on vertex end and stay a value copy
+          * launch so Q0 == Q1..Qn <= Q2 without converting late. */
+         record_count = 0;
+         struct hk_cmd_buffer *ov = new_host_published_cmd(chips[c], exact);
+         const unsigned ov_copies = HK_SYNC_STAMP_CARRIER_RUN + 1;
+         stamp_all(ov, 40);
+         for (unsigned i = 0; i < ov_copies; ++i)
+            stamp_all(ov, 41 + i);
+         struct hk_cs *ovr = begin_render(ov);
+         stamp_all(ov, 60);
+         end_render(ov);
+         hk_sync_flush_stamp_copies(ov);
+         T("host-published over-limit leading copies before render stay value copies",
+           same_req(ovr->timestamp.vtx_end, query(40)) && is_end(ovr, 60) &&
+           record_count == 1 && records[0].count == ov_copies &&
+           copy_is(&records[0].copies[0], 41, query(40)) &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == ovr);
+         T("host-published over-limit leading copies resolve",
+           submit(new_queue(exact), &ov, 1));
+
+         /* Conversion batch limit: exactly HK_SYNC_STAMP_CARRIER_RUN pending
+          * copies convert to carriers; one more stays a single copy launch. */
+         for (unsigned over = 0; over < 2; ++over) {
+            record_count = 0;
+            struct hk_cmd_buffer *bc = new_host_published_cmd(chips[c], exact);
+            const unsigned ncopies = HK_SYNC_STAMP_CARRIER_RUN + over;
+            stamp_all(bc, 100);
+            for (unsigned i = 0; i < ncopies; ++i)
+               stamp_all(bc, 101 + i);
+            hk_sync_flush_stamp_copies(bc);
+            if (!over) {
+               T("host-published batch at limit: all copies become carriers",
+                 !record_count &&
+                 list_length(&bc->control_streams) == 1 + ncopies);
+            } else {
+               T("host-published batch over limit: keeps one copy launch",
+                 record_count == 1 && records[0].count == ncopies &&
+                 list_length(&bc->control_streams) == 2);
+            }
+            T("host-published batch resolves", submit(new_queue(exact), &bc, 1));
+         }
+      }
+   }
+}
+
 /* After the open pass-merge candidate a carrier would be a later stream and
  * end the candidacy, so there the later stamp still copies the render's,
  * with host-published stamps too, and the candidacy holds. */
@@ -714,9 +929,15 @@ test_host_published_stamps_keep_pass_merge(void)
            cmd->pass_merge.next_seq == cmd->sync.next_seq &&
            cmd->pass_merge.sync_epoch == cmd->sync.epoch);
          hk_sync_flush_stamp_copies(cmd);
-         T("candidate: the copy launches after the render",
-           record_count == 1 && records[0].count == 1 &&
-           records[0].cs->sync.dep[HK_SYNC_VDM].cut == r);
+         /* Flushed, the copy is a carrier of its own after the render, not
+          * a launch that reads the render's stamp before it is published. */
+         struct hk_cs *mk = last_cs(cmd);
+         T("candidate: the flushed copy is a carrier after the render",
+           !record_count && !cmd->sync.stamp_copy_count &&
+           list_length(&cmd->control_streams) == 2 && mk != r &&
+           mk->type == HK_CS_CDM && is_end(mk, 1) &&
+           (mk->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           mk->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(mk));
 
          /* Once the candidacy has ended, the carrier is back. */
          record_count = 0;
@@ -730,6 +951,328 @@ test_host_published_stamps_keep_pass_merge(void)
          T("no candidate: the later stamp has a carrier",
            list_length(&ended->control_streams) == 2 &&
            is_end(last_cs(ended), 1) && !ended->sync.stamp_copy_count);
+      }
+   }
+}
+
+/* Pending stamp copies must never slide past later work and collapse GPU
+ * profiler zones toward zero. Covers all six zone patterns (A-F) across
+ * host-published chips and exact/legacy priors, plus the stamp_copies_current()
+ * fallback when work intervenes before a carrier can be emitted. */
+static void
+test_host_published_zone_placement(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         /* Case A: Q0, Q1 (begin), dispatch, Q2 (end). */
+         record_count = 0;
+         struct hk_cmd_buffer *a = new_host_published_cmd(chips[c], exact);
+         stamp_all(a, 0);
+         stamp_all(a, 1);
+         struct hk_cs *ad = dispatch(a);
+         stamp_all(a, 2);
+         hk_sync_flush_stamp_copies(a);
+         struct hk_cs *a0 = list_first_entry(&a->control_streams,
+                                             struct hk_cs, node);
+         struct hk_cs *a1 = list_entry(a0->node.next, struct hk_cs, node);
+         T("zone A (Q0, Q1, dispatch, Q2): Q1 before dispatch, Q2 at dispatch end",
+           list_length(&a->control_streams) == 3 && !record_count &&
+           is_end(a0, 0) && is_end(a1, 1) && is_end(ad, 2) &&
+           a0->sync.seq < a1->sync.seq && a1->sync.seq < ad->sync.seq &&
+           no_query_access(a0) && no_query_access(a1) &&
+           submit(new_queue(exact), &a, 1) &&
+           a0->sync.resolved.index < a1->sync.resolved.index &&
+           a1->sync.resolved.index < ad->sync.resolved.index);
+
+         /* Case B: Q0, Q1 (begin), render, Q2 (end). */
+         record_count = 0;
+         struct hk_cmd_buffer *b = new_host_published_cmd(chips[c], exact);
+         stamp_all(b, 0);
+         stamp_all(b, 1);
+         struct hk_cs *br = render(b);
+         stamp_all(b, 2);
+         hk_sync_flush_stamp_copies(b);
+         struct hk_cs *b0 = list_first_entry(&b->control_streams,
+                                             struct hk_cs, node);
+         struct hk_cs *b1 = list_entry(b0->node.next, struct hk_cs, node);
+         T("zone B (Q0, Q1, render, Q2): Q1 before render, Q2 at render end",
+           list_length(&b->control_streams) == 3 && !record_count &&
+           is_end(b0, 0) && is_end(b1, 1) && is_end(br, 2) &&
+           b0->sync.seq < b1->sync.seq && b1->sync.seq < br->sync.seq &&
+           no_query_access(b0) && no_query_access(b1) &&
+           submit(new_queue(exact), &b, 1) &&
+           b1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           br->sync.resolved.barrier[HK_SYNC_CDM] == b1->sync.resolved.index);
+
+         /* Case C: render (pass-merge candidate), Q0 (end), Q1 TOP_OF_PIPE
+          * (begin), dispatch, Q2 (end). */
+         record_count = 0;
+         struct hk_cmd_buffer *cc = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *cr = render(cc);
+         cc->pass_merge.valid = true;
+         cc->pass_merge.cs = cr;
+         cc->pass_merge.next_seq = cc->sync.next_seq;
+         cc->pass_merge.sync_epoch = cc->sync.epoch;
+         stamp_all(cc, 0);
+         stamp(cc, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 1);
+         T("zone C: pass-merge candidacy holds until dispatch opens",
+           cc->pass_merge.valid && cc->sync.stamp_copy_count == 1 &&
+           list_length(&cc->control_streams) == 1);
+         struct hk_cs *cd = dispatch(cc);
+         stamp_all(cc, 2);
+         hk_sync_flush_stamp_copies(cc);
+         struct hk_cs *ck = list_entry(cr->node.next, struct hk_cs, node);
+         T("zone C (candidate render, Q0, Q1 TOP_OF_PIPE, dispatch, Q2): Q1 before dispatch",
+           list_length(&cc->control_streams) == 3 && !record_count &&
+           is_end(cr, 0) && ck != cd && ck->type == HK_CS_CDM &&
+           is_end(ck, 1) && is_end(cd, 2) &&
+           cr->sync.seq < ck->sync.seq && ck->sync.seq < cd->sync.seq &&
+           no_query_access(ck) && submit(new_queue(exact), &cc, 1) &&
+           ck->sync.resolved.barrier[HK_SYNC_VDM] == cr->sync.resolved.index &&
+           ck->sync.resolved.index < cd->sync.resolved.index);
+
+         /* Case D: Case C with ALL_COMMANDS and a render->compute barrier. */
+         record_count = 0;
+         struct hk_cmd_buffer *dd = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *dr = render(dd);
+         dd->pass_merge.valid = true;
+         dd->pass_merge.cs = dr;
+         dd->pass_merge.next_seq = dd->sync.next_seq;
+         dd->pass_merge.sync_epoch = dd->sync.epoch;
+         stamp_all(dd, 0);
+         stamp_all(dd, 1);
+         hk_sync_barrier(dd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         struct hk_cs *dc = dispatch(dd);
+         stamp_all(dd, 2);
+         hk_sync_flush_stamp_copies(dd);
+         struct hk_cs *dk = list_entry(dr->node.next, struct hk_cs, node);
+         T("zone D (candidate render, Q0, Q1 ALL, barrier, dispatch, Q2): Q1 before dispatch",
+           list_length(&dd->control_streams) == 3 && !record_count &&
+           is_end(dr, 0) && dk != dc && dk->type == HK_CS_CDM &&
+           is_end(dk, 1) && is_end(dc, 2) &&
+           dr->sync.seq < dk->sync.seq && dk->sync.seq < dc->sync.seq &&
+           no_query_access(dk) && submit(new_queue(exact), &dd, 1) &&
+           dk->sync.resolved.barrier[HK_SYNC_VDM] == dr->sync.resolved.index &&
+           dc->sync.resolved.barrier[HK_SYNC_VDM] == dr->sync.resolved.index &&
+           dk->sync.resolved.index < dc->sync.resolved.index);
+
+         /* Case E: >8 stamps in a row, dispatch, end. Overflow copy keeps the
+          * copy launch reading the 9th carrier (before work), never converting
+          * into a late carrier after work. */
+         record_count = 0;
+         struct hk_cmd_buffer *ee = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *ed0 = dispatch(ee);
+         for (unsigned i = 0; i <= HK_SYNC_STAMP_CARRIER_RUN + 1; ++i)
+            stamp_all(ee, i);
+         struct hk_cs *ec8 = last_cs(ee);
+         struct hk_cs *ed1 = dispatch(ee);
+         stamp_all(ee, HK_SYNC_STAMP_CARRIER_RUN + 2);
+         hk_sync_flush_stamp_copies(ee);
+         T("zone E (>8 stamps in a row, dispatch, end): overflow stays value copy of carrier 9",
+           is_end(ed0, 0) && is_end(ec8, HK_SYNC_STAMP_CARRIER_RUN) &&
+           is_end(ed1, HK_SYNC_STAMP_CARRIER_RUN + 2) &&
+           ec8->sync.seq < ed1->sync.seq && record_count == 1 &&
+           records[0].count == 1 &&
+           copy_is(&records[0].copies[0], HK_SYNC_STAMP_CARRIER_RUN + 1,
+                   query(HK_SYNC_STAMP_CARRIER_RUN)) &&
+           records[0].cs->sync.dep[HK_SYNC_CDM].cut == ec8 &&
+           submit(new_queue(exact), &ee, 1) &&
+           ec8->sync.resolved.index < ed1->sync.resolved.index);
+
+         /* Case F: two stamps inside one render, dispatch, end. */
+         record_count = 0;
+         struct hk_cmd_buffer *ff = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *fr = begin_render(ff);
+         stamp_all(ff, 0);
+         stamp_all(ff, 1);
+         end_render(ff);
+         struct hk_cs *fd = dispatch(ff);
+         stamp_all(ff, 2);
+         hk_sync_flush_stamp_copies(ff);
+         struct hk_cs *fk = list_entry(fr->node.next, struct hk_cs, node);
+         T("zone F (two stamps inside render, dispatch, end): Q1 before dispatch",
+           list_length(&ff->control_streams) == 3 && !record_count &&
+           is_end(fr, 0) && fk != fd && fk->type == HK_CS_CDM &&
+           is_end(fk, 1) && is_end(fd, 2) &&
+           fr->sync.seq < fk->sync.seq && fk->sync.seq < fd->sync.seq &&
+           no_query_access(fk) && submit(new_queue(exact), &ff, 1) &&
+           fk->sync.resolved.barrier[HK_SYNC_VDM] == fr->sync.resolved.index &&
+           fk->sync.resolved.index < fd->sync.resolved.index);
+
+         /* Mid-pass render split after an in-pass copy: stamp_copies_current()
+          * refuses late carrier conversion after the second render stream so
+          * Q1 stays a value copy of the first render stream's end stamp. */
+         record_count = 0;
+         struct hk_cmd_buffer *sp = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *sr1 = begin_render(sp);
+         stamp_all(sp, 0);
+         stamp_all(sp, 1);
+         sp->current_cs.gfx = NULL;
+         struct hk_cs *sr2 = test_alloc(sizeof(*sr2));
+         sr2->type = HK_CS_VDM;
+         list_addtail(&sr2->node, &sp->control_streams);
+         sp->current_cs.gfx = sr2;
+         hk_sync_stream_created(sp, sr2, &sp->current_cs.gfx, false);
+         sr2->stats.cmds++;
+         end_render(sp);
+         struct hk_cs *sd = dispatch(sp);
+         stamp_all(sp, 2);
+         hk_sync_flush_stamp_copies(sp);
+         T("mid-pass split: Q1 stays value copy of first render stream",
+           is_end(sr1, 0) && !sr2->timestamp.end.handle && is_end(sd, 2) &&
+           record_count == 1 && records[0].count == 1 &&
+           copy_is(&records[0].copies[0], 1, query(0)) &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == sr1 &&
+           submit(new_queue(exact), &sp, 1));
+
+         /* Open independent compute stream staying open across a render with
+          * in-pass copies, accepting a second dispatch, and then closing on a
+          * barrier + third dispatch: the append to the open stream locks the
+          * pending batch to a value copy so closing the stream later cannot
+          * convert Q1 into a post-barrier carrier waiting on D1. */
+         record_count = 0;
+         struct hk_cmd_buffer *oc = new_host_published_cmd(chips[c], exact);
+         struct hk_cs *od0 = dispatch(oc);
+         struct hk_cs *or0 = begin_render(oc);
+         stamp(oc, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0);
+         stamp(oc, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 1);
+         end_render(oc);
+         struct hk_cs *od1 = dispatch(oc);
+         T("open compute across render: reuses stream and locks copy",
+           od1 == od0 && oc->sync.stamp_copy_count == 1 &&
+           oc->sync.stamp_copy_must_copy && !record_count);
+         hk_sync_barrier(oc, HK_SYNC_ALL, HK_SYNC_COMPUTE);
+         struct hk_cs *od2 = dispatch(oc);
+         T("open compute closed by barrier: Q1 still pending, not a post-barrier carrier",
+           od2 != od0 && oc->sync.stamp_copy_count == 1 && !record_count &&
+           !od2->timestamp.end.handle);
+         stamp_all(oc, 2);
+         hk_sync_flush_stamp_copies(oc);
+         T("open compute across render: flushes as value copy of render end",
+           is_end(od2, 2) && record_count == 1 && records[0].count == 1 &&
+           copy_is(&records[0].copies[0], 1, query(0)) &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == or0 &&
+           submit(new_queue(exact), &oc, 1));
+      }
+   }
+
+   /* G16G (start-stamps-ordered + host-published): Cases D and F place Q1
+    * ahead of the dispatch with zero copy launches. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      record_count = 0;
+      struct hk_cmd_buffer *g16d = new_host_published_cmd(AGX_CHIP_G16G, exact);
+      struct hk_cs *r = render(g16d);
+      g16d->pass_merge.valid = true;
+      g16d->pass_merge.cs = r;
+      g16d->pass_merge.next_seq = g16d->sync.next_seq;
+      g16d->pass_merge.sync_epoch = g16d->sync.epoch;
+      stamp_all(g16d, 0);
+      stamp_all(g16d, 1);
+      hk_sync_barrier(g16d, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *d = dispatch(g16d);
+      stamp_all(g16d, 2);
+      hk_sync_flush_stamp_copies(g16d);
+      struct hk_cs *k = list_entry(r->node.next, struct hk_cs, node);
+      T("zone D on G16G: Q1 before dispatch, no copy launch",
+        list_length(&g16d->control_streams) == 3 && !record_count &&
+        is_end(r, 0) && is_end(k, 1) && is_end(d, 2) &&
+        r->sync.seq < k->sync.seq && k->sync.seq < d->sync.seq &&
+        no_query_access(k) && submit(new_queue(exact), &g16d, 1));
+
+      record_count = 0;
+      struct hk_cmd_buffer *g16f = new_host_published_cmd(AGX_CHIP_G16G, exact);
+      struct hk_cs *fr = begin_render(g16f);
+      stamp_all(g16f, 0);
+      stamp_all(g16f, 1);
+      end_render(g16f);
+      struct hk_cs *fd = dispatch(g16f);
+      stamp_all(g16f, 2);
+      hk_sync_flush_stamp_copies(g16f);
+      struct hk_cs *fk = list_entry(fr->node.next, struct hk_cs, node);
+      T("zone F on G16G: Q1 before dispatch, no copy launch",
+        list_length(&g16f->control_streams) == 3 && !record_count &&
+        is_end(fr, 0) && is_end(fk, 1) && is_end(fd, 2) &&
+        fr->sync.seq < fk->sync.seq && fk->sync.seq < fd->sync.seq &&
+        no_query_access(fk) && submit(new_queue(exact), &g16f, 1));
+   }
+
+   /* Allocation failure partway through stamp_copies_carry() records an
+    * out-of-host-memory error on the command buffer rather than silently
+    * dropping remaining timestamps. */
+   record_count = 0;
+   struct hk_cmd_buffer *oom = new_host_published_cmd(AGX_CHIP_G17C, true);
+   stamp_all(oom, 0);
+   stamp_all(oom, 1);
+   stamp_all(oom, 2);
+   cs_alloc_calls = 0;
+   cs_alloc_fail_after = 2; /* lead carrier + first copy carrier succeed; second fails */
+   hk_sync_flush_stamp_copies(oom);
+   cs_alloc_fail_after = 0;
+   T("carrier allocation failure mid-batch records command-buffer error",
+     vk_command_buffer_has_error(&oom->vk) &&
+     vk_command_buffer_get_record_result(&oom->vk) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+/* Renders that follow one another in one command buffer, each with an end
+ * stamp and the next zone's begin stamp: no carrier goes between two renders.
+ * The begin stamps stay value copies of the render before them and share one
+ * launch at the end. Stamps after a pass-merge candidate that the next render
+ * does not continue, and stamps inside the render pass instance. A single
+ * such render at the end of the command buffer still gets a carrier. */
+static void
+test_host_published_render_zones_share_a_launch(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips) + 1; ++c) {
+      const enum agx_chip chip =
+         c < ARRAY_SIZE(chips) ? chips[c] : AGX_CHIP_G16G;
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         for (unsigned in_pass = 0; in_pass < 2; ++in_pass) {
+            for (unsigned n = 1; n <= 4; ++n) {
+               record_count = 0;
+               struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+               struct hk_cs *r[4];
+               for (unsigned i = 0; i < n; ++i) {
+                  r[i] = begin_render(cmd);
+                  if (in_pass) {
+                     stamp_all(cmd, 2 * i);
+                     stamp_all(cmd, 2 * i + 1);
+                     end_render(cmd);
+                  } else {
+                     end_render(cmd);
+                     cmd->pass_merge.valid = true;
+                     cmd->pass_merge.cs = r[i];
+                     cmd->pass_merge.next_seq = cmd->sync.next_seq;
+                     cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+                     stamp_all(cmd, 2 * i);
+                     stamp_all(cmd, 2 * i + 1);
+                  }
+               }
+               cmd->pass_merge.valid = false;
+               hk_sync_flush_stamp_copies(cmd);
+
+               bool ends = true, copies = true;
+               for (unsigned i = 0; i < n; ++i)
+                  ends &= is_end(r[i], 2 * i);
+               if (n == 1) {
+                  T("render zones: a lone copy is a carrier",
+                    ends && !record_count && is_end(last_cs(cmd), 1) &&
+                    list_length(&cmd->control_streams) == 2);
+               } else {
+                  for (unsigned i = 0; i < n; ++i) {
+                     copies &= record_count == 1 && records[0].count == n &&
+                               copy_is(&records[0].copies[i], 2 * i + 1,
+                                       query(2 * i));
+                  }
+                  T("render zones: no carrier between renders, one copy launch",
+                    ends && copies &&
+                    list_length(&cmd->control_streams) == n + 1 &&
+                    records[0].cs == last_cs(cmd) &&
+                    records[0].cs->sync.dep[HK_SYNC_VDM].cut == r[n - 1]);
+               }
+               T("render zones resolve", submit(new_queue(exact), &cmd, 1));
+            }
+         }
       }
    }
 }
@@ -1498,6 +2041,9 @@ main(void)
    test_consecutive_stamps_coalesce();
    test_host_published_stamps_get_carriers();
    test_host_published_stamps_keep_pass_merge();
+   test_host_published_copies_get_carriers();
+   test_host_published_zone_placement();
+   test_host_published_render_zones_share_a_launch();
    test_stamps_with_work_stay_distinct();
    test_batched_copies();
    test_in_pass_copies();

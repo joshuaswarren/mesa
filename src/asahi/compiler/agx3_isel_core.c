@@ -208,14 +208,18 @@ encode_explicit(const struct agx3_isel_desc *d,
    const bool fi = d->false_kind == AGX3_ISEL_IMMEDIATE;
    const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
 
-   /* Admitted G17P uniform isel shapes (32-bit result): one uniform comparand
-    * (cmp0 f36/f42=3 or cmp1 f51/f57=3) beside a 32-bit register, or uniform
-    * selects (true f66/f72=3, false f83/f89=3) beside register/imm comparands. */
+   /* Admitted G17P uniform isel shapes:
+    * - One aligned 32-bit uniform comparand (cmp0 f36/f42=3 or cmp1 f51/f57=3)
+    *   beside a 32-bit register, with 32-bit or 16-bit result and register or
+    *   8-bit immediate select arms.
+    * - Uniform 32-bit selects (true f66/f72=3, false f83/f89=3) beside
+    *   register/imm 32-bit comparands with a 32-bit result. */
    if (any_uniform) {
-      if (d->dest_16 || d->cmp_16 ||
+      if (d->cmp_16 ||
+          ((tu || fu) && d->dest_16) ||
           (d->cmp0_uniform && d->cmp1_uniform) ||
           ((d->cmp0_uniform || d->cmp1_uniform) &&
-           (d->cmp1_immediate || tu || fu || ti || fi)) ||
+           (d->cmp1_immediate || tu || fu)) ||
           (d->cmp0_uniform && !uniform32_ok(d->cmp0)) ||
           (d->cmp1_uniform && !uniform32_ok(d->cmp1)) ||
           (tu && !uniform32_ok(d->sel_true)) ||
@@ -224,8 +228,8 @@ encode_explicit(const struct agx3_isel_desc *d,
           (d->cmp1_uniform && (d->cache[1] || d->discard[1])) ||
           (tu && (d->cache[2] || d->discard[2])) ||
           (fu && (d->cache[3] || d->discard[3])) ||
-          (!tu && !operand_ok(d->true_kind, d->sel_true, false)) ||
-          (!fu && !operand_ok(d->false_kind, d->sel_false, false)))
+          (!tu && !operand_ok(d->true_kind, d->sel_true, d->dest_16)) ||
+          (!fu && !operand_ok(d->false_kind, d->sel_false, d->dest_16)))
          return false;
    }
 
@@ -288,8 +292,11 @@ encode_explicit(const struct agx3_isel_desc *d,
       ov[n++] = (struct agx3_field_kv)KV(98 + i, (d->wait_mask >> i) & 1);
 
    const unsigned ep = d->dest_16 ? 25 + (d->dest & 1) : 27;
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep,
-                           base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
+   if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep,
+                         base, sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      return true;
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep + 8,
+                            base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
 }
 
 /* GPU1 separates integer and floating-point selects. These field locations

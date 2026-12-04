@@ -533,6 +533,18 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 /*
+ * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM: before populating new user backing past
+ * the device's held-memory threshold, the kernel attempts to reclaim idle GPU
+ * VM backing. The threshold itself never refuses an allocation; a per-client
+ * or device allocation limit set by the administrator, the limits on memory
+ * that idle reclaim never releases (such as GEM_USERPTR and shareable
+ * objects), or the caller's memory cgroup, still can. Reclaim is best effort
+ * and may release no pages. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
+
+/*
  * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: the kernel itself runs the
  * independent compute commands of one queue on several firmware compute
  * queues of its context, so that they overlap. Userspace needs no further
@@ -540,6 +552,17 @@ enum drm_asahi_feature {
  * drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 42)
+
+/*
+ * DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS: a render command that sets
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS still waits for the earlier renders its
+ * barriers name: the fragment half waits for them to finish before it
+ * starts. Kernels that report DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS without
+ * this bit may drop that wait, so userspace that uses the flag to order a
+ * render after earlier ones must check for this bit. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS ((1ULL) << 44)
 
 /*
  * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS: every fragment pass of a render

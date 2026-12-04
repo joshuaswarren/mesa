@@ -846,6 +846,19 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       }
    }
 
+   agx_blit_render(pipe, info);
+}
+
+/* The GPU half of agx_blit(). A transfer map of a compressed level copies
+ * through a staging image with this, because the CPU copy above maps the
+ * level again and would never return. SNORM levels reach that copy: their
+ * staging view is SINT.
+ */
+void
+agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
+{
+   struct agx_context *ctx = agx_context(pipe);
+
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
@@ -2766,6 +2779,13 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
    struct agx_device *dev = agx_device(pctx->screen);
    struct pipe_resource *dst = &dst_rsrc->base.b;
    const struct ail_layout *layout = &dst_rsrc->layout;
+
+   /* The classic compute path on A18 Pro can leave a compressed tile
+    * unchanged after an imageblock upload. Keep compression and use the
+    * staging blit to write these textures.
+    */
+   if (dev->params.chip_id == AGX_CHIP_ID_A18_PRO)
+      return false;
 
    if (!hk_g17p_block_mip_supported(dev->chip) || dst->nr_samples > 1 ||
        dst_rsrc->separate_stencil || layout->tiling != AIL_TILING_GPU ||

@@ -3168,7 +3168,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled,
                &key.reserved_preamble, uniform_base,
                agx_chip_agx3_path(dev->chip));
-      if (agx_chip_native_agx3(dev->chip))
+      if (agx_chip_native_or_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_g17p_storage_records,
                   texture_descriptor_size);
    }
@@ -4741,6 +4741,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   &(nir_lower_tex_options){.lower_txf_offset = true,
                                            .lower_txd = true});
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
+      if (agx_chip_g17_m5(dev->chip))
+         NIR_PASS(_, nir, agx_nir_lower_rectangle_lod);
    }
 
    /* Keep API image bindings alive after atomics/stores become global memory
@@ -7418,13 +7420,14 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct pipe_image_view *view = &ctx->stage[stage].images[i];
+      agx_batch_track_image(batch, view);
       if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
-         if (view->shader_access & PIPE_IMAGE_ACCESS_WRITE)
+         if (((view->shader_access | view->access) & PIPE_IMAGE_ACCESS_WRITE) ||
+             (cs->so->info.image_pbe_mask & BITFIELD64_BIT(i)))
             batch->vtx_needs_render_barrier = true;
          else
             agx_batch_note_vtx_read(batch, agx_resource(view->resource));
       }
-      agx_batch_track_image(batch, view);
       if (agx_chip_native_or_g18g(dev->chip) &&
           view->resource->target == PIPE_BUFFER)
          batch->stage_uniforms[stage].image_buffer_size[i] =
@@ -9427,10 +9430,9 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
    const mesa_shader_stage stage = cs->stage;
-   /* A tessellation evaluation shader run as the vertex shader takes the
-    * pair like the vertex shader. */
-   const bool vertex_stage =
-      stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL;
+   /* A tessellation evaluation shader and a geometry shader's copy program
+    * run as the vertex shader and take the pair like it. */
+   const bool vertex_stage = stage != MESA_SHADER_FRAGMENT;
    const bool resource_pair =
       batch->texture_count[stage] != 0 &&
       (stage == MESA_SHADER_FRAGMENT ||
@@ -9445,7 +9447,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
     * m5-texture-abi-witness-20260913.txt). The resource pair below is that
     * prefix. */
 
-   if (batch->texture_count[stage] && !resource_pair)
+   /* The table is bound for the whole geometry shader, whose copy program
+    * may read none of it. */
+   if (batch->texture_count[stage] && !resource_pair &&
+       stage != MESA_SHADER_GEOMETRY)
       AGX3_PROGRAM_REFUSE("textures without the resource prefix");
    if (resource_pair) {
       if (!batch->stage_uniforms[stage].texture_base ||
@@ -17295,11 +17300,12 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* Face culling state needs to be specialized for tess */
    ctx->dirty |= AGX_DIRTY_RS;
 
-   /* M5 refuses a draw with rasterization discarded (agx_draw_vbo()): the
-    * prepass above has already counted, and with no geometry shader there
-    * is nothing else to do. */
+   /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
+    * prepass above has already counted, and with no geometry shader and no
+    * memory write in the evaluation shader there is nothing else to do. */
    if (m5 && ctx->rast->base.rasterizer_discard &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].shader) {
+       !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader->info.writes_memory) {
       if (unbind_tcs_when_done)
          ctx->base.bind_tcs_state(&ctx->base, NULL);
       return;
@@ -18060,6 +18066,28 @@ agx_multidraw_can_skip_common(struct agx_context *ctx,
    return !agx_needs_passthrough_gs(ctx, info, NULL, &xfb_passthrough, false);
 }
 
+static inline void
+agx_batch_note_draw_prims(struct agx_batch *batch,
+                          const struct pipe_draw_info *info,
+                          const struct pipe_draw_start_count_bias *draw)
+{
+   if (batch->prims_unknown)
+      return;
+
+   if (info->primitive_restart || info->instance_count > 4) {
+      batch->prims_unknown = true;
+      return;
+   }
+
+   uint64_t p = (uint64_t)u_decomposed_prims_for_vertices(info->mode,
+                                                          draw->count) *
+                info->instance_count;
+   if (p > 4 || batch->known_prims + p > 4)
+      batch->known_prims = 5;
+   else
+      batch->known_prims += p;
+}
+
 static bool
 agx_multidraw_can_skip(struct agx_context *ctx,
                        const struct pipe_draw_info *info)
@@ -18074,6 +18102,8 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
                         uint64_t ib, size_t ib_extent)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
+
+   agx_batch_note_draw_prims(batch, info, d);
 
    if (ctx->time_elapsed)
       agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
@@ -19513,11 +19543,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       xfb_on_cpu = true;
    }
 
-   /* With rasterization discarded a G17G draw has nothing left for the GPU
-    * (the draw profile refuses it, and a render of refused draws is dropped
-    * with its clears). Only the primitives-generated count remains. */
+   /* With rasterization discarded, a G17G draw whose vertex shader writes no
+    * memory has nothing left for the GPU. Only the primitives-generated count
+    * remains. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->rast->base.rasterizer_discard && !indirect &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory &&
        !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        (xfb_on_cpu || !ctx->streamout.num_targets ||
@@ -19589,6 +19620,22 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                               batch->repeat.vdm_end == batch->vdm.current;
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
+
+   if (indirect || ctx->cond_query ||
+       ctx->stage[MESA_SHADER_GEOMETRY].shader ||
+       ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
+       ctx->streamout.num_targets ||
+       (ctx->stage[MESA_SHADER_VERTEX].shader &&
+        ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory))
+      batch->vtx_needs_render_barrier = true;
+
+   if (indirect || info->mode == MESA_PRIM_PATCHES ||
+       ctx->stage[MESA_SHADER_GEOMETRY].shader ||
+       ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
+       ctx->streamout.num_targets)
+      batch->prims_unknown = true;
+   else
+      agx_batch_note_draw_prims(batch, info, draws);
    uint64_t ib = 0;
    size_t ib_extent = 0;
 
@@ -19694,6 +19741,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs) {
+      batch->vtx_needs_render_barrier = true;
+      batch->prims_unknown = true;
       batch->uniforms.geometry_params =
          agx_batch_geometry_params(batch, ib, ib_extent, info, draws, indirect);
 
@@ -20101,6 +20150,7 @@ agx_texture_barrier(struct pipe_context *pipe, unsigned flags)
       return;
 
    agx_flush_all(ctx, "Texture barrier");
+   ctx->batches.barrier_seqnum = ctx->batches.seqnum;
 }
 
 void

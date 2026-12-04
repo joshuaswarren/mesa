@@ -8,6 +8,7 @@
 #include "util/ralloc.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
 #include "agx_chip_caps.h"
@@ -1733,6 +1734,48 @@ test_image_barrier_vertex_class(void)
 }
 
 static void
+test_depth_only_pre_graphics(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      for (unsigned separate = 0; separate < 2; separate++) {
+         for (unsigned color = 0; color < 2; color++) {
+            struct hk_cmd_buffer *a = timestamp_cmd(chips[i], true);
+            struct hk_cmd_buffer *b = separate ? timestamp_cmd(chips[i], true) : a;
+            struct hk_cs *producer = add(a, false);
+            hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+            hk_sync_begin_rendering(b, false);
+            b->state.gfx.render.color_att_count = color;
+            b->state.gfx.render.depth_att.iview =
+               (struct hk_image_view *)(uintptr_t)1;
+            struct hk_cs *render = add_slot(b, &b->current_cs.gfx, false);
+            struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
+            if (!separate) {
+               T("the local fragment wait stays off depth-only pre-graphics",
+                 pre->sync.dep[HK_SYNC_VDM].cut == (color ? producer : NULL));
+            }
+            hk_sync_end_rendering(b, false);
+
+            struct hk_queue *queue = new_queue(true);
+            struct hk_cmd_buffer *pair[] = {a, b};
+            T("depth-only pre-graphics submit resolves",
+              hk_sync_resolve_submit(queue, pair, separate ? 2 : 1,
+                                     false, false, 0, NULL));
+            T("fragment-only dependency does not reach depth-only CDM",
+              waits_on_nothing(pre, HK_SYNC_VDM) == !color);
+            T("the render keeps the fragment wait and its draw-data producer",
+              render->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+              render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+         }
+      }
+   }
+}
+
+static void
 test_vertex_image_bloom(void)
 {
    /* Find three distinct keys with pairwise-disjoint 64-bit bloom bits. */
@@ -2341,6 +2384,36 @@ test_discard_transition_carry(void)
    T("merged pre-graphics stream preserves heap_slot and last_heap_slot",
      api_cs->sync.heap_slot == 3 &&
         hc->sync.last_heap_slot[2][HK_SYNC_CDM] == api_cs);
+}
+
+static void
+test_timestamp_carrier_with_lowered_wait(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add(cmd, false);
+   struct hk_cmd_buffer *cmds[] = {cmd};
+   q->sync.submitted[HK_SYNC_VDM] = 14;
+   q->sync.submitted[HK_SYNC_CDM] = 17;
+   q->sync.wait_floor[HK_SYNC_VDM] = 10;
+   q->sync.wait_floor[HK_SYNC_CDM] = 12;
+
+   T("timestamp carrier permits lowering on the original exact queue",
+     hk_queue_submit_can_lower_gpu_waits(true, true, false, false));
+   T("legacy queues, segmented submits, queue replacement and SSTT flushes "
+     "retain their kernel waits",
+     !hk_queue_submit_can_lower_gpu_waits(false, true, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, false, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, true, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, false, true));
+   T("timestamp carrier resolves without a kernel input wait",
+     hk_sync_resolve_submit(q, cmds, 1, true, false, 0, NULL));
+   T("both halves of the render follow the carrier",
+     render->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+     render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   T("both halves retain the lowered render floor",
+     render->sync.resolved.prior[HK_SYNC_VDM] == 10 &&
+     render->sync.resolved.prior_ta[HK_SYNC_VDM] == 10);
 }
 
 static void
@@ -3295,6 +3368,38 @@ test_retired_history(void)
      q->sync.retired_count == 0);
 }
 
+static void
+test_m5_as_update_barrier(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+   struct hk_cs *deform = add(cmd, true);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *grid = add(cmd, true);
+
+   const VkDependencyInfo *dep = hk_m5_update_barrier_info();
+   uint8_t src, dst;
+   hk_sync_dependency_kinds(dep, false, &src, &dst);
+   T("M5 refit grid publication is a compute-only memory dependency",
+     src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE &&
+        dep->pMemoryBarriers[0].srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+        (dep->pMemoryBarriers[0].dstAccessMask & VK_ACCESS_2_SHADER_READ_BIT));
+   hk_sync_barrier(cmd, src, dst);
+   struct hk_cs *refit = add(cmd, true);
+   T("M5 indirect refit waits for its grid",
+     refit->sync.dep[HK_SYNC_CDM].cut == grid);
+
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX_FRAG);
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *gfx = add(cmd, false);
+   hk_sync_end_rendering(cmd, false);
+   T("M5 refit leaves tiling waiting only for deformation",
+     gfx->sync.dep_ta[HK_SYNC_CDM].cut == deform &&
+        gfx->sync.dep[HK_SYNC_CDM].cut == refit);
+   T("M5 refit preserves the resolved tiling split",
+     submit(new_queue(true), cmd) && gfx->sync.resolved.ta_split);
+}
+
+
 int
 main(void)
 {
@@ -3308,6 +3413,7 @@ main(void)
    test_direct_single_footprints();
    test_xfer_write_order();
    test_draw_indirect_scope();
+   test_m5_as_update_barrier();
    test_barrier_chains_without_work();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();
@@ -3323,6 +3429,7 @@ main(void)
    test_g17p_tiling_order();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
+   test_timestamp_carrier_with_lowered_wait();
    test_repeated_recording();
    test_simultaneous_recording();
    test_rt_kernel_gate();
@@ -3554,6 +3661,137 @@ main(void)
       T("merge allowed when later render does not wait on earlier compute",
         !hk_sync_merge_delays(m, deform, as_build));
    }
+   /* Full M5 deform -> AS build -> G-buffer -> RT sequence:
+    * hk_sync_end_cs_if_gfx_waits() splits the deform stream before the build
+    * and cmd->sync.as_build keeps internal DRAW_INDIRECT build barriers from
+    * ordering the G-buffer render pass behind the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *deform = add(m, true);
+      m->current_cs.cs = deform;
+      deform->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                           VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("M5 AS build splits compute stream waited on by graphics",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("G-buffer render waits on deform only, overlapping M5 AS build",
+        render->sync.dep[HK_SYNC_CDM].cut == deform &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == deform);
+      T("merge keeps deform separate from M5 AS build",
+        hk_sync_merge_delays(m, deform, as_build));
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      struct hk_cs *rt = add(m, true);
+      T("post-render RT dispatch waits on both render and M5 AS build",
+        rt->sync.dep[HK_SYNC_VDM].cut == render &&
+           rt->sync.dep[HK_SYNC_CDM].cut == as_build);
+   }
+   /* Deferred clear flushed before an M5 AS build: flushing before
+    * hk_sync_end_cs_if_gfx_waits() and cmd->sync.as_build keeps the clear's
+    * graphics barrier intact so a later render pass waits on the clear stream
+    * while still overlapping the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      /* Flush a deferred clear before the split: emits a compute fill and a
+       * graphics-visible barrier while cmd->sync.as_build is still false. */
+      hk_sync_xfer_begin(m);
+      struct hk_cs *clear = add(m, true);
+      m->current_cs.cs = clear;
+      clear->stats.cmds = 1;
+      hk_sync_xfer_end(m);
+      hk_sync_barrier(m, HK_SYNC_XFER, HK_SYNC_ALL);
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("deferred clear before AS build splits into its own stream",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("render after deferred clear + AS build waits on clear only",
+        render->sync.dep[HK_SYNC_CDM].cut == clear &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == clear);
+      T("merge keeps deferred clear separate from AS build",
+        hk_sync_merge_delays(m, clear, as_build));
+   }
+   /* A run of acceleration-structure builds with an application barrier into
+    * every stage after each, as for one build per bottom-level structure:
+    * the stream that ends with the previous build stays open, so the run
+    * shares one stream. Other compute work after a build still splits. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *builds = add(m, true);
+      m->current_cs.cs = builds;
+      builds->stats.cmds = 3;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build right after a build keeps the build stream open",
+        m->current_cs.cs == builds);
+
+      builds->stats.cmds = 6;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      /* An application dispatch after the build. */
+      builds->stats.cmds = 7;
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build after other compute work splits the stream",
+        m->current_cs.cs == NULL);
+   }
    /* hk_sync_resolve_submit_ex() tail_raised_out and barrier-free empty CBs. */
    {
       struct hk_queue *eq = new_queue(true);
@@ -3596,27 +3834,94 @@ main(void)
            eq->sync.submitted[HK_SYNC_VDM] == 1 &&
            eq->sync.submitted[HK_SYNC_CDM] == 0);
 
-      /* Barrier-only CB after render raises tail once, not on repeat. */
-      tail_raised = false;
-      T("barrier-only CB after render raises tail",
+      /* A barrier into compute shaders alone orders later dispatches, not a
+       * later leading top-of-pipe timestamp: the queue tail rises, the
+       * stamp's part of it does not. */
+      tail_raised = true;
+      T("compute-destination barrier after render does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           !tail_raised &&
+           memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0);
+
+      /* A TOP_OF_PIPE destination holds the stamp: raised once, not on
+       * repeat. */
+      struct hk_cmd_buffer *top = new_cmd();
+      hk_sync_barrier(top, HK_SYNC_GFX,
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT));
+      tail_raised = false;
+      T("top-of-pipe-destination barrier-only CB after render raises tail",
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            tail_raised);
       tail_raised = true;
       T("repeated barrier-only CB with no new work does not raise tail again",
-        hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            !tail_raised);
 
-      /* Non-empty CB with a trailing barrier raises tail. */
+      /* Back-to-back verified dispatches (GPUBench query kind=timestamp
+       * --verify): every command buffer makes its dispatch wait for the
+       * earlier one, ALL_COMMANDS into COMPUTE_SHADER. The compute tail
+       * rises with each submission; the stamp's does not. */
+      for (unsigned i = 0; i < 3; ++i) {
+         struct hk_cmd_buffer *disp = new_cmd();
+         hk_sync_barrier(disp,
+                         hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+         add(disp, true);
+         memcpy(tail_before, eq->sync.tail, sizeof(tail_before));
+         tail_raised = true;
+         T("dispatch after a compute-only barrier does not raise the stamp tail",
+           hk_sync_resolve_submit_ex(eq, &disp, 1, false, false, 0, NULL,
+                                     &tail_raised) &&
+              !tail_raised &&
+              (i == 0 ||
+               memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0));
+      }
+
+      /* The same dispatches behind an ALL_COMMANDS destination raise it. */
+      struct hk_cmd_buffer *all = new_cmd();
+      hk_sync_barrier(all, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      add(all, true);
+      tail_raised = false;
+      T("dispatch after an all-commands barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &all, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* So does a TOP_OF_PIPE image barrier, whose graphics class becomes the
+       * fragment and image-reading classes (brl_sync_image_barrier_kinds()). */
+      const VkImageMemoryBarrier2 image_top = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      };
+      uint8_t image_src = 0, image_dst = 0;
+      brl_sync_image_barrier_kinds(&image_top, true, &image_src, &image_dst);
+      T("top-of-pipe image barrier keeps compute and transfer classes",
+        !(image_dst & HK_SYNC_GFX) &&
+           (image_dst & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) ==
+              (HK_SYNC_COMPUTE | HK_SYNC_XFER));
+      struct hk_cmd_buffer *img = new_cmd();
+      add(img, true);
+      hk_sync_barrier(img, image_src, image_dst);
+      tail_raised = false;
+      T("compute with a trailing top-of-pipe image barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &img, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* A barrier into graphics stages alone does not. */
       struct hk_cmd_buffer *src2 = new_cmd();
       add(src2, true);
       hk_sync_barrier(src2, HK_SYNC_COMPUTE, HK_SYNC_GFX);
-      tail_raised = false;
-      T("compute with trailing barrier raises tail",
+      tail_raised = true;
+      T("compute with a trailing graphics-only barrier does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &src2, 1, false, false, 0, NULL,
                                   &tail_raised) &&
-           tail_raised);
+           !tail_raised);
 
       /* Legacy queue (exact_prior == false) never sets tail_raised. */
       struct hk_queue *lq = new_queue(false);
@@ -3734,6 +4039,7 @@ main(void)
         n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
         n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
    }
+   test_depth_only_pre_graphics();
    test_vertex_image_bloom();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an

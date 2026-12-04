@@ -318,3 +318,69 @@ TEST(PreambleSpeculativeBuffer, PreservesPreexistingMainSpeculateFlag)
    EXPECT_TRUE(main_speculatable);
    ralloc_free(b.shader);
 }
+
+TEST(PreambleSpeculativeBuffer, MovesInFragmentAndComputeOnAgx3c)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+      SCOPED_TRACE(stage);
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options, "speculative agx3c read");
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, agx_test_load_preamble(&b, 1, 64, 0), zero,
+         .access = VALID_DESCRIPTOR, .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+
+      nir_def *cond_src = stage == MESA_SHADER_FRAGMENT
+                             ? nir_load_sample_id(&b)
+                             : nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *elsewhere = nir_imm_vec4(&b, 0, 0, 0, 0);
+      nir_push_if(&b, nir_ine_imm(&b, cond_src, 0));
+      nir_def *read = nir_load_constant_agx(
+         &b, 4, 32, addr, nir_imm_int(&b, 2), .access = BUFFER_READ,
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      nir_def *val = nir_if_phi(&b, read, elsewhere);
+      if (stage == MESA_SHADER_FRAGMENT) {
+         agx_test_store_output(&b, val, zero, nir_type_float32, FRAG_RESULT_DATA0);
+      } else {
+         nir_store_global(&b, val, nir_imm_int64(&b, UINT64_C(0x2000000000)),
+                          .align_mul = 16);
+      }
+
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned sizes[] = {4, 0, 0};
+      agx_nir_opt_preamble(b.shader, sizes, true, true, NULL);
+      nir_validate_shader(b.shader, "after agx3c preamble");
+
+      unsigned main_loads = 0, preamble_loads = 0, guarded = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+               if (I->intrinsic != nir_intrinsic_load_constant_agx ||
+                   !(nir_intrinsic_access(I) & ACCESS_CAN_REORDER))
+                  continue;
+               if (impl->function->is_preamble) {
+                  nir_alu_instr *base = nir_src_as_alu(I->src[0]);
+                  preamble_loads++;
+                  guarded += base && base->op == nir_op_bcsel &&
+                             nir_alu_src_as_uint(base->src[2]) ==
+                                AGX_ZERO_PAGE_ADDRESS;
+               } else {
+                  main_loads++;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(main_loads, 0u);
+      EXPECT_EQ(preamble_loads, 1u);
+      EXPECT_EQ(guarded, 1u);
+      ralloc_free(b.shader);
+   }
+}

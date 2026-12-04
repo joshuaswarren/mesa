@@ -89,11 +89,13 @@ struct hk_queue {
        * start stamp would latch. */
       uint64_t last_query_reset_point;
 
-      /* Latest timeline point covered by a queue barrier tail
-       * (queue->sync.tail), cleared to 0 once observed complete. Because
-       * queue->sync.tail holds monotonic ordinals that never reset to 0,
-       * tracking its timeline point lets leading TOP_OF_PIPE timestamps
-       * re-engage the fast path once the barrier's source work has finished. */
+      /* Latest timeline point of a submission that raised the part of the
+       * queue barrier tail (queue->sync.tail) a leading TOP_OF_PIPE
+       * timestamp is ordered after (stamp_tail() in hk_sync.c), cleared to 0
+       * once observed complete. Because queue->sync.tail holds monotonic
+       * ordinals that never reset to 0, tracking its timeline point lets
+       * leading TOP_OF_PIPE timestamps re-engage the fast path once the
+       * barrier's source work has finished. */
       uint64_t last_tail_point;
    } drm;
 
@@ -219,6 +221,15 @@ struct hk_queue {
    } sib;
 };
 
+/* A timestamp carrier already waits for the entire prior command prefix.
+ * Only an SSTT flush prepends a command that does not name that prefix. */
+static inline bool
+hk_queue_submit_can_lower_gpu_waits(bool exact_ordinals, bool allow_gpu_waits,
+                                    bool replaced, bool flush_sstt)
+{
+   return exact_ordinals && allow_gpu_waits && !replaced && !flush_sstt;
+}
+
 static inline struct hk_device *
 hk_queue_device(struct hk_queue *queue)
 {
@@ -275,7 +286,7 @@ hk_queue_note_signalled(struct hk_queue *queue, uint64_t point)
 static inline bool
 hk_queue_uses_cumulative_signals(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL ||
           (dev->params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) != 0;
 }
 
@@ -291,18 +302,24 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
           (dev->params.features & DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS) != 0;
 }
 
+/* gpu_waits_token is what hk_gpu_waits_begin_submit() returned before the
+ * submit ioctl on the direct path; with forward it is unused. */
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   VkResult result, bool binary_eligible, uint64_t queue_point,
+   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
 {
    /* With fallback transfers, this is where the payload becomes visible.
-    * The direct path already holds the lock from before the submit ioctl. */
+    * The direct path began before the submit ioctl. */
    if (forward) {
-      hk_gpu_waits_begin_submit(dev, submit->signal_count);
-      if (result != VK_SUCCESS)
+      gpu_waits_token = 0;
+      if (result == VK_SUCCESS)
+         gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                     submit->signals);
+      else
          hk_gpu_waits_forget_submit_signals(dev, submit->signal_count,
                                            submit->signals);
       const VkResult signal_result = forward(dev, queue, submit);
@@ -310,8 +327,9 @@ hk_queue_finish_submit_signals(
          result = signal_result;
    }
 
-   hk_gpu_waits_end_submit(dev, queue, submit->signal_count, submit->signals,
-                           result, binary_eligible, queue_point);
+   hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
+                           submit->signals, result, binary_eligible,
+                           queue_point);
    return result;
 }
 

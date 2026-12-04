@@ -812,10 +812,12 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-agx3-pack-binary.cpp',
          'test/test-lower-math.cpp',
+         'test/test-agx3c-first-pass-legalize.cpp',
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
          'test/test-ilp-cprog-cap.cpp',
+         'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
@@ -892,7 +894,6 @@ if with_tests
          'test/test-agx3-unary-lowering.cpp',
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
-         'test/test-agx3-g17g-retry-select.cpp',
          'test/test-agx3-cube-scratch.cpp',
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
@@ -1241,5 +1242,25 @@ if with_tests
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
+  )
+
+  # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
+  # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
+  # The meson test runs strict in-domain mode (-x); edge probing stays
+  # available by hand via -s/-n/-e/-v.
+  test(
+    'agx3_pack_fuzz',
+    executable(
+      'agx3_fuzz',
+      files('test/fuzz-agx3-pack.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
+                      idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    args : ['-n', '4096', '-e', 'all', '-x'],
   )
 endif

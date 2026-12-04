@@ -22,6 +22,7 @@
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_device_memory.h"
 #include "hk_image_view.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
@@ -29,6 +30,7 @@
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_m5_rt.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
 #include "hk_nir_lower_mesh.h"
@@ -1312,8 +1314,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-      .maxRayRecursionDepth = hk_gen1_rt_chip(dev) ?
-         HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
+      .maxRayRecursionDepth =
+         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+            HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
@@ -2402,14 +2405,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
-    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
-    * global loads in every stage, with no kernel feature. Ray pipelines stay
-    * off. */
+   /* M5 structures have a software query lowering in every shader stage.
+    * With the compute traversal resources, trace-rays kernels can also lower
+    * their scene traversal through the M5 query path. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
+      supported_extensions.KHR_ray_tracing_pipeline =
+         hk_m5_rt_supported(&pdev->dev);
+      supported_extensions.KHR_ray_tracing_maintenance1 =
+         supported_extensions.KHR_ray_tracing_pipeline;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
@@ -2764,7 +2770,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
             uint64_t allocated = p_atomic_read(heap->used);
-            uint64_t used = allocated + p_atomic_read(&heap->cached->value);
+            uint64_t cached = p_atomic_read(&heap->cached->value);
+            uint64_t used = allocated + cached;
 
             /* From the Vulkan 1.3.278 spec:
              *
@@ -2792,15 +2799,26 @@ hk_GetPhysicalDeviceMemoryProperties2(
                /* Scale the budget the same way the heap was scaled. */
                percent *= pdev->sysmem_heap_percent;
 
-               budget = vk_physical_device_heap_budget_from_system(
-                  &pdev->vk, percent, heap->size, used);
+               /* vkAllocateMemory refuses what would leave less than
+                * hk_memory_reserve() free, after freeing the idle cached
+                * BOs. Count only free memory above the reserve, and the
+                * cached BOs once they make up any shortfall below it. */
+               uint64_t available;
+               budget = 0;
+               if (os_get_available_system_memory(&available)) {
+                  uint64_t reserve = hk_memory_reserve();
+                  uint64_t shortfall = reserve - MIN2(reserve, available);
+                  budget = vk_physical_device_heap_budget(
+                     available - MIN2(available, reserve), percent,
+                     heap->size, used - MIN2(cached, shortfall));
+               }
             }
 
-            /* On a failed query or a sub-MiB estimate, report only what the
-             * application already holds. Every advertised heap needs a
-             * positive budget, even when it is empty. */
-            if (budget == 0)
-               budget = allocated;
+            /* The budget includes what the application already holds, also
+             * on a failed query and when rounding down to MiB would drop
+             * below it. Every advertised heap needs a positive budget, even
+             * when it is empty. */
+            budget = MAX2(budget, allocated);
             p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 

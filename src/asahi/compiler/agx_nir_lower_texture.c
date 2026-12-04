@@ -2066,13 +2066,13 @@ lower_g17p_projected_3d_runtime_offset(nir_builder *b, nir_instr *instr,
 }
 
 /* nir_lower_tex intentionally leaves rectangle samples implicit because
- * they have no mip chain. G17P still requires an explicit level outside a
+ * they have no mip chain. AGX3 still requires an explicit level outside a
  * derivative-capable stage. The sampler retains unnormalized coordinates;
  * this changes only the LOD operand, just like ordinary non-fragment tex.
  * Run after sampler-bias lowering, whose bias is ignored in these stages.
  */
 static bool
-lower_g17p_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+lower_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
    if (nir_shader_supports_implicit_lod(b->shader) ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_RECT ||
@@ -2084,6 +2084,13 @@ lower_g17p_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    tex->op = nir_texop_txl;
    nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0));
    return true;
+}
+
+bool
+agx_nir_lower_rectangle_lod(nir_shader *s)
+{
+   return nir_shader_tex_pass(s, lower_rectangle_lod,
+                              nir_metadata_control_flow, NULL);
 }
 
 bool
@@ -2113,8 +2120,7 @@ agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
     * it like any other bias. */
    progress |= lower_texture_early(s, support_lod_bias, false,
                                    sampler_has_lod_bias);
-   NIR_PASS(progress, s, nir_shader_tex_pass, lower_g17p_rectangle_lod,
-            nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, s, agx_nir_lower_rectangle_lod);
 
    /* No qualified runtime-offset ABI can place 3D Z beside the gradient
     * banks, and the inferred bank-8 continuation fails filtered samples on

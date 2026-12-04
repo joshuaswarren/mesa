@@ -260,7 +260,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        * (or null with size == 0) on every path, matching static buffers below.
        */
       const bool always_valid =
-         ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+          ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
          nir_def_is_const(index) &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
@@ -329,7 +330,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        * branches that guard them, see agx_nir_opt_preamble.
        */
       const bool always_valid =
-         ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+          ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
          nir_def_is_const(index) &&
          (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&

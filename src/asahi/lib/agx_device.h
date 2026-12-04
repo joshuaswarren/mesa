@@ -207,8 +207,10 @@ struct agx_device {
    uint32_t queue_flags;
    enum drm_asahi_priority queue_priority;
 
-   /* VMA heaps */
+   /* VMA heaps: usc_heap uses its own lock so concurrent shader code uploads
+    * do not contend with main buffer/image/command-pool VA allocations. */
    simple_mtx_t vma_lock;
+   simple_mtx_t usc_vma_lock;
    uint64_t shader_base;
 
    /* G17P only: the resident page bound at shader_base, so USC_EXEC_BASE_CP

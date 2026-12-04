@@ -28,6 +28,8 @@ working as before.
 
    asahi-barriers
    asahi-capability-gates
+   borealis-kernel-render-ordering
+   borealis-tile-pass-ordering
 
 Wrap (macOS only)
 -----------------

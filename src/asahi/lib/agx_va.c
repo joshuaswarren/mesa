@@ -7,10 +7,14 @@
 #include "agx_device.h"
 
 static struct util_vma_heap *
-agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags)
+agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags,
+             simple_mtx_t **lock_out)
 {
-   if (flags & AGX_VA_USC)
+   if (flags & AGX_VA_USC) {
+      *lock_out = &dev->usc_vma_lock;
       return &dev->usc_heap;
+   }
+   *lock_out = &dev->vma_lock;
    if (flags & AGX_VA_CAPTURE_REPLAY) {
       assert(dev->replay_heap_initialized);
       return &dev->replay_heap;
@@ -40,8 +44,9 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
    uint64_t addr = 0;
 
    {
-      struct util_vma_heap *heap = agx_vma_heap(dev, flags);
-      simple_mtx_lock(&dev->vma_lock);
+      simple_mtx_t *lock;
+      struct util_vma_heap *heap = agx_vma_heap(dev, flags, &lock);
+      simple_mtx_lock(lock);
       if (flags & AGX_VA_FIXED) {
          if (util_vma_heap_alloc_addr(heap, fixed_va, size_B))
             addr = fixed_va;
@@ -52,7 +57,7 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
          addr = util_vma_heap_alloc(heap, size_B, align_B);
          heap->alloc_high = high;
       }
-      simple_mtx_unlock(&dev->vma_lock);
+      simple_mtx_unlock(lock);
    }
 
    if (addr == 0) {
@@ -100,10 +105,11 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
    }
 
    {
-      struct util_vma_heap *heap = agx_vma_heap(dev, va->flags);
-      simple_mtx_lock(&dev->vma_lock);
+      simple_mtx_t *lock;
+      struct util_vma_heap *heap = agx_vma_heap(dev, va->flags, &lock);
+      simple_mtx_lock(lock);
       util_vma_heap_free(heap, va->addr, va->size_B);
-      simple_mtx_unlock(&dev->vma_lock);
+      simple_mtx_unlock(lock);
    }
    free(va);
 }

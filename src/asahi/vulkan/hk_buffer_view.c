@@ -757,8 +757,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
 
    uint32_t index = 0, offset_el = 0;
    uint64_t base = 0, elements = 0;
+   unsigned blocksize_B = 0;
    if (format != PIPE_FORMAT_NONE && dev->texel_windows) {
-      elements = info->range / util_format_get_blocksize(format);
+      blocksize_B = util_format_get_blocksize(format);
+      elements = info->range / blocksize_B;
       if (!hk_texel_window_get(dev, format, info->address, elements, &index,
                                &base, &offset_el, &tex))
          index = 0;
@@ -766,11 +768,19 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
 
    if (!index) {
       /* The null texel buffer of write_buffer_view_desc(): zero, which the
-       * heap resolves to the null texture, with a null PBE. */
+       * heap resolves to the null texture, with a null PBE. Write all 96 bytes
+       * of the AGX3 record so callers need not pre-zero bytes [0..96). */
       memset(&tex, 0, sizeof(tex));
       hk_set_null_native_pbe(generation, &pbe);
       memcpy(packed + native.texture, &tex, sizeof(tex));
       memcpy(packed + native.pbe, &pbe, sizeof(pbe));
+      static_assert(AGX_G17P_STORAGE_HEAP_INDEX_OFFSET == 64 &&
+                       AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET == 68 &&
+                       AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE == 96,
+                    "AGX3 texel buffer tail layout");
+      memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0,
+             AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE -
+                AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
       return;
    }
 
@@ -791,8 +801,7 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .address = info->address,
       .rgb32 = hk_texel_rgb32(format),
       /* The buffer behind the address, as hk_CreateBufferView() knows it */
-      .sparse = hk_sparse_texel_word_at(dev, info->address,
-                                        util_format_get_blocksize(format)),
+      .sparse = hk_sparse_texel_word_at(dev, info->address, blocksize_B),
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");
    memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, &metadata,

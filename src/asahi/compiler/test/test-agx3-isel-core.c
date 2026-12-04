@@ -310,14 +310,21 @@ main(void)
       u.true_kind = AGX3_ISEL_UNIFORM; /* uniform comparand and select */
       u.sel_true = 10;
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
-      u.true_kind = AGX3_ISEL_IMMEDIATE; /* uniform comparand and immediate select */
+      u.true_kind = AGX3_ISEL_IMMEDIATE; /* uniform comparand + immediate select */
       u.sel_true = 1;
-      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.true_kind = AGX3_ISEL_REGISTER;
       u.sel_true = 2;
       u.false_kind = AGX3_ISEL_IMMEDIATE;
       u.sel_false = 0;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_true = 255;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.sel_true = 256; /* > 8-bit immediate select */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_REGISTER;
+      u.sel_true = 2;
       u.false_kind = AGX3_ISEL_REGISTER;
       u.sel_false = 4;
       u.cmp0 = 9; /* misaligned uniform word */
@@ -325,7 +332,21 @@ main(void)
       u.cmp0 = 256; /* high uniform file */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.cmp0 = 8;
-      u.dest_16 = true; /* no 16-bit uniform witness */
+      u.dest_16 = true; /* 16-bit result (even & odd half) with uniform comparand */
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.dest = 1;
+      u.sel_true = 3;
+      u.sel_false = 5;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_true = 1;
+      u.false_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_false = 0;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0_uniform = false; /* 16-bit result with uniform select stays refused */
+      u.cmp0 = 2;
+      u.true_kind = AGX3_ISEL_UNIFORM;
+      u.sel_true = 10;
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
    }
 
@@ -366,10 +387,13 @@ main(void)
    CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, nowait, &ln));
    d.wait_mask = 0;
 
-   /* The compact native wait selector has single slots and paired slots1+2.
-    * Other combinations require separate native retirement by the caller. */
+   /* Arbitrary 6-bit wait masks fall back from the 10-byte compact wait
+    * selector to the 14-byte ep 33/34/35 form carrying f98..f103. */
    d.explicit_hints = true;
    d.wait_mask = 63;
+   CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
+   CHECK(len == 14);
+   d.wait_mask = 64;
    CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
    d.wait_mask = 3;
    CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
@@ -689,6 +713,25 @@ main(void)
    bit = bit_vectors[0].d;
    bit.src[0] = 128;
    CHECK(!agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, &bit, out, &len));
+   /* AGX3B multi-slot scoreboard waits compose via 14-byte ep 33/34/35. */
+   {
+      struct agx3_isel_desc u32_multi = {
+         .dest = 4, .cmp0 = 4, .cmp1 = 0, .cond = AGX3_ISEL_ICOND_EQ,
+         .cmp1_immediate = true, .explicit_hints = true,
+         .true_kind = AGX3_ISEL_UNIFORM, .false_kind = AGX3_ISEL_UNIFORM,
+         .sel_true = 10, .sel_false = 10, .wait_mask = 0x15,
+      };
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u32_multi, out, &len));
+      CHECK(len == 14);
+      struct agx3_isel_desc h16_multi = {
+         .dest = 5, .cmp0 = 2, .cmp1 = 0, .cond = AGX3_ISEL_ICOND_EQ,
+         .dest_16 = true, .cmp1_immediate = true, .explicit_hints = true,
+         .true_kind = AGX3_ISEL_IMMEDIATE, .false_kind = AGX3_ISEL_IMMEDIATE,
+         .sel_true = 1, .sel_false = 0, .wait_mask = 0x05,
+      };
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &h16_multi, out, &len));
+      CHECK(len == 14);
+   }
    printf("%u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
 }
