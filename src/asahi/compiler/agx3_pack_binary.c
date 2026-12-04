@@ -23710,9 +23710,39 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                const enum agx3_alu_op op = I->op == AGX_OPCODE_FADD
                   ? AGX3_ALU_FADD : I->op == AGX_OPCODE_FMUL
                   ? AGX3_ALU_FMUL : AGX3_ALU_FMA;
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-               if (!agx3_alu_float_reg(enc, op, I->dest[0].value, src, hints,
-                                        wait, bytes, &len)) {
+               uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len = 0;
+               bool encoded = agx3_alu_float_reg(enc, op, I->dest[0].value, src,
+                                                 hints, wait, bytes, &len);
+               if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev)) {
+                  /* When the compact float composer cannot carry this wait mask
+                   * or lifetime combination, try the full runtime float encoder
+                   * (which supports full 256-half registers, exact per-source
+                   * cache/discard hints, and full wait masks) before falling
+                   * back to a separate wait-carrier instruction. */
+                  const struct agx3_falu_mods m = {0};
+                  struct agx3_falu_runtime runtime = {
+                     .dest_cache = I->dest[0].cache,
+                     .wait_mask = wait,
+                  };
+                  for (unsigned s = 0; s < I->nr_srcs; ++s) {
+                     runtime.cache[s] = I->src[s].cache;
+                     runtime.discard[s] = I->src[s].discard;
+                  }
+                  if (op == AGX3_ALU_FADD) {
+                     encoded = agx3_falu_add_mod_runtime(
+                        enc, I->dest[0].value, src[0], src[1], &m, &runtime,
+                        bytes, &len);
+                  } else if (op == AGX3_ALU_FMUL) {
+                     encoded = agx3_falu_mul_mod_runtime(
+                        enc, I->dest[0].value, src[0], src[1], &m, &runtime,
+                        bytes, &len);
+                  } else {
+                     encoded = agx3_falu_fma_mod_runtime(
+                        enc, I->dest[0].value, src[0], src[1], src[2], &m,
+                        &runtime, bytes, &len);
+                  }
+               }
+               if (!encoded) {
                   /* Carry exactly this operation's dependencies on its
                    * destination, then retry the unchanged operands/hints.
                    * Independent outstanding work remains in flight. */
@@ -23724,6 +23754,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                }
                if (!agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
+               outstanding &= (uint16_t)~wait;
                continue;
             }
          }

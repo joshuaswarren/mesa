@@ -9463,14 +9463,22 @@ TEST_F(AGX3PackBinary, FloatRegisterLivenessRetiresUnsupportedCompactWaits)
    retained.cache = true;
    agx_fmul_to(b, agx_register(8, AGX_SIZE_32), x, retained);
    agx_stop(b);
+   agx3_native_stats = {};
    const auto bytes = pack(b);
-   ASSERT_GE(bytes.size(), 8u);
-   /* Last multiply keeps its second source: f27=cache, f29=0. Its trailer
-    * is END, so this also checks that the fallback emitted the operation. */
-   const unsigned at = bytes.size() - 8;
-   EXPECT_EQ(bytes[at] & 0xf, 9);
-   EXPECT_EQ((bytes[at + 1] >> 7) & 1, 1);
-   EXPECT_EQ((bytes[at + 2] >> 3) & 1, 0);
+   ASSERT_FALSE(bytes.empty()) << agx3_last_pack_refusal();
+   /* Wait + cache hint now encode directly via agx3_falu_mul_mod_runtime()
+    * with zero wait carriers, matching the expected native encoding verbatim. */
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+   const struct agx3_falu_mods m = {0};
+   struct agx3_falu_runtime rt = {0};
+   rt.cache[1] = true;
+   rt.wait_mask = 0x5; /* slots 1 (x) and 3 (y) */
+   uint8_t expected[AGX3_FALU_MOD_MAX_LENGTH], expected_len = 0;
+   ASSERT_TRUE(agx3_falu_mul_mod_runtime(AGX_ISA_ENCODING_AGX3B, 8, 2, 6, &m,
+                                         &rt, expected, &expected_len));
+   EXPECT_NE(std::search(bytes.begin(), bytes.end(), expected,
+                         expected + expected_len),
+             bytes.end());
 }
 
 TEST_F(AGX3PackBinary, FloatRegisterLivenessRefusesContradictoryHints)
@@ -21415,5 +21423,41 @@ TEST_F(AGX3PackBinary, PreambleDeviceLoadsBatchOntoSharedSlotForUniformStores)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, WaitingPlainFloatFallsBackToRuntimeEncoderNotCarrier)
+{
+   /* When agx3_alu_float_reg() cannot encode a waiting plain FADD/FMUL/FFMA
+    * (e.g. AGX3B with high registers >= 128 or multi-slot waits with live
+    * sources), fall back to the runtime float encoder instead of emitting a
+    * wait-carrier instruction. */
+   for (enum agx_opcode op :
+        {AGX_OPCODE_FADD, AGX_OPCODE_FMUL, AGX_OPCODE_FFMA}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_index s0 = agx_register(4, AGX_SIZE_32);
+      agx_index s1 = agx_register(6, AGX_SIZE_32);
+      s0.cache = true;
+      if (op == AGX_OPCODE_FADD) {
+         agx_fadd_to(b, agx_register(132, AGX_SIZE_32), s0, s1);
+      } else if (op == AGX_OPCODE_FMUL) {
+         agx_fmul_to(b, agx_register(132, AGX_SIZE_32), s0, s1);
+      } else {
+         agx_ffma_to(b, agx_register(132, AGX_SIZE_32), s0, s1,
+                     agx_register(134, AGX_SIZE_32));
+      }
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "op=" << op;
    }
 }
