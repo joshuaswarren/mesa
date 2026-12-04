@@ -2884,6 +2884,7 @@ TEST(SharedByteOffsets, BitfieldSlicesPreservesNormfltBytePair)
    acc = nir_ffma(&b, f3, nir_channel(&b, w, 3), acc);
    nir_store_global(&b, acc, nir_iadd(&b, out_base, off), .align_mul = 4);
 
+   agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17C);
    struct agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G17C;
    key.dev.encoding = agx_chip_isa_encoding(AGX_CHIP_G17C);
