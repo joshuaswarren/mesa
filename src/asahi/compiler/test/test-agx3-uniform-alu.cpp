@@ -3120,6 +3120,33 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
    ralloc_free(mem);
 }
 
+TEST(AGX3UniformALU, M5UniformDifferenceKeepsUnsignedAddInput)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+
+   agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index u = agx_uniform(4, AGX_SIZE_32);
+   agx_index d = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *add = agx_fadd_to(b, d, u, agx_neg(x));
+   add->no_signed_zero = true;
+
+   /* The .abs modifier selects unsigned arithmetic for IADD.sat. */
+   agx_instr *use = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                               agx_abs(d), agx_abs(agx_immediate(1)), 0);
+   use->saturate = true;
+   agx_lower_uniform_sources(b->shader);
+
+   EXPECT_TRUE(agx_is_equiv(add->src[1], x));
+   EXPECT_TRUE(add->src[1].neg);
+   EXPECT_TRUE(agx_is_equiv(use->src[0], d));
+   EXPECT_TRUE(use->src[0].abs);
+   ralloc_free(mem);
+}
+
 TEST(AGX3UniformALU, AGX3BMultiBlockTexturePublicationFusion)
 {
    void *mem = ralloc_context(NULL);

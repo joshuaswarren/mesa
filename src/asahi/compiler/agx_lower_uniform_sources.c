@@ -720,6 +720,9 @@ agx3_m5_negate_uniform_difference(agx_context *ctx, agx_instr *I)
          if (J->src[s].value != value)
             continue;
          if (J->src[s].abs) {
+            /* Integer instructions also use .abs for unsigned operands. */
+            if (!agx_is_float_src(J, s))
+               return false;
             any_abs = true;
             continue;
          }
