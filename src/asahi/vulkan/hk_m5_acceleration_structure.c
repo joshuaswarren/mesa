@@ -1633,9 +1633,6 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (task_count > UINT32_MAX / sizeof(struct hk_leaf_task))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct hk_leaf_task *tasks = malloc(task_count * sizeof(*tasks));
-   if (!tasks)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
@@ -1645,16 +1642,19 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       VK_META_OBJECT_KEY_LEAF, agx3_batch_build_leaf_spv,
       sizeof(agx3_batch_build_leaf_spv), sizeof(uint64_t), args, build_flags,
       &pipeline, false);
-   if (result != VK_SUCCESS) {
-      free(tasks);
+   if (result != VK_SUCCESS)
       return result;
-   }
    result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(uint64_t), &layout);
-   if (result != VK_SUCCESS) {
-      free(tasks);
+   if (result != VK_SUCCESS)
       return result;
-   }
 
+   /* Fill the mapped command-pool allocation directly. An AS build can
+    * generate thousands of these tasks before a single dispatch. */
+   struct agx_ptr upload =
+      hk_pool_alloc(cmd, task_count * sizeof(struct hk_leaf_task), 8);
+   if (!upload.cpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   struct hk_leaf_task *tasks = upload.cpu;
    uint64_t next = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
@@ -1684,16 +1684,12 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       }
    }
    assert(next == task_count);
-   uint64_t gpu = hk_pool_upload(cmd, tasks, task_count * sizeof(*tasks), 8);
-   free(tasks);
-   if (!gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    device->dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
                          UINT32_MAX / 32);
    for (uint64_t first = 0; first < task_count;) {
       uint32_t count = MIN2(task_count - first, limit);
-      uint64_t address = gpu + first * sizeof(struct hk_leaf_task);
+      uint64_t address = upload.gpu + first * sizeof(struct hk_leaf_task);
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address), &address);
       device->cmd_dispatch_unaligned(commandBuffer, count * 32, 1, 1);
