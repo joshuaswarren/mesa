@@ -4228,6 +4228,38 @@ main(void)
       T("recent-fast non-monotonic detects conflict",
         pnm->sync.resolved.prior[HK_SYNC_VDM] > 0);
    }
+   {
+      /* Serialized AGX2 queue with stage_overlap: fragment-only end-of-render
+       * and fragment-only pipeline barriers keep the next render's tiling half
+       * free of render-subqueue dependencies (so DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+       * fires), while a vertex-destination barrier still blocks tiling. */
+      struct hk_queue *sq = new_queue(false);
+      sq->sync.serialize = true;
+      sq->sync.stage_overlap = true;
+
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *r0 = add(cmd, false);
+      (void)r0;
+      /* End-of-render implicit fragment ordering (hk_cmd_draw.c). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      /* Fragment-only application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      struct hk_cs *r1 = add(cmd, false);
+      /* Vertex-reading application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> VERTEX_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *r2 = add(cmd, false);
+
+      T("agx2 stage_overlap resolve",
+        hk_sync_resolve_submit(sq, &cmd, 1, false, false, 0, NULL));
+      T("agx2 stage_overlap r1 keeps fragment dep on r0",
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("agx2 stage_overlap r1 tiling stays clear for fragment barriers",
+        r1->sync.resolved.ta_split &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+      T("agx2 stage_overlap r2 vertex barrier blocks tiling",
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
+   }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

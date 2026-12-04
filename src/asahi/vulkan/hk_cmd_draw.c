@@ -7622,12 +7622,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * particular, coherent advanced blending in a later render pass must
     * load the earlier pass's stored colour without an application barrier.
     * The native dependency tracker otherwise permits full-tile passes to
-    * overlap. Retain upstream ordering on AGX2, including across command
-    * buffers/submissions through the tracker's prior requirements. M5 and
-    * G18G schedule their render passes like native AGX3. */
+    * overlap. Retain fragment/attachment pass ordering on AGX2 (including
+    * across command buffers/submissions through the tracker's prior
+    * requirements) while leaving pre-rasterization (tiling) free to overlap
+    * under queue->sync.stage_overlap when no explicit vertex dependency
+    * exists. M5 and G18G schedule their render passes like native AGX3. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if (!agx_chip_native_or_m5(chip) && chip != AGX_CHIP_G18G)
-      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
    if (suspend_resumable && cs->end == end_before &&
        !vk_command_buffer_has_error(&cmd->vk)) {
