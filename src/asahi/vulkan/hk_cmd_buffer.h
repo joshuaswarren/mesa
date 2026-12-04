@@ -2038,6 +2038,17 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
    bool m5_ppp_emitted_valid;
 
+   /* Last VDM vertex-state record emitted into this VDM stream
+    * (hk_agx3_publish_vertex_state() on AGX3/M5, hk_agx2_publish_vertex_state()
+    * on AGX2). Hardware retains the latched vertex state across draws until
+    * another vertex/mesh state update, stream link, or stream end, so
+    * byte-identical consecutive updates are elided. */
+   uint8_t agx3_vdm_vs_emitted[AGX_VDM_STATE_UPDATE_LENGTH];
+   uint8_t agx3_vdm_vs_emitted_len;
+   bool agx3_vdm_vs_emitted_valid;
+   uint32_t agx2_vdm_vs_emitted[6];
+   bool agx2_vdm_vs_emitted_valid;
+
    struct util_dynarray render_resources;
    /* The render_resources entry the last draw matched or appended, see
     * hk_m5_note_render_resources(). */
@@ -3750,6 +3761,48 @@ hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
    gfx->direct_draw_fast.valid = false;
 }
 
+static inline void
+hk_cs_invalidate_vdm_vertex_state(struct hk_cs *cs)
+{
+   if (cs) {
+      cs->agx3_vdm_vs_emitted_valid = false;
+      cs->agx2_vdm_vs_emitted_valid = false;
+   }
+}
+
+/* Record an AGX3 VDM Vertex State Update on `cs`. Returns true when it
+ * differs from the stream's latched update (caller must emit it) and false
+ * when the stream already latched the exact same bytes. */
+static inline bool
+hk_cs_should_emit_agx3_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              uint8_t length)
+{
+   assert(length <= sizeof(cs->agx3_vdm_vs_emitted));
+   if (cs->agx3_vdm_vs_emitted_valid &&
+       cs->agx3_vdm_vs_emitted_len == length &&
+       memcmp(cs->agx3_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx3_vdm_vs_emitted, bytes, length);
+   cs->agx3_vdm_vs_emitted_len = length;
+   cs->agx3_vdm_vs_emitted_valid = true;
+   return true;
+}
+
+static inline bool
+hk_cs_should_emit_agx2_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              size_t length)
+{
+   assert(length == sizeof(cs->agx2_vdm_vs_emitted));
+   if (cs->agx2_vdm_vs_emitted_valid &&
+       memcmp(cs->agx2_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx2_vdm_vs_emitted, bytes, length);
+   cs->agx2_vdm_vs_emitted_valid = true;
+   return true;
+}
+
 static void
 hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
 {
@@ -3767,8 +3820,10 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    gfx->direct_draw_fast.valid = false;
    gfx->direct_draw_fast.unsupported_linked_vs = NULL;
-   if (cmd->current_cs.gfx)
+   if (cmd->current_cs.gfx) {
       cmd->current_cs.gfx->g17p_bind_tail.valid = false;
+      hk_cs_invalidate_vdm_vertex_state(cmd->current_cs.gfx);
+   }
 }
 
 static inline struct hk_api_shader *

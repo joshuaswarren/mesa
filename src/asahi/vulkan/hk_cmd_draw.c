@@ -15365,6 +15365,7 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .hoisted_preamble = hoisted_preamble,
    };
    struct agx_vdm_state_update encoded;
+   bool vdm_emitted = false;
    struct agx_vdm_state_vertex_pipeline_pair pair;
    const struct hk_g17p_vdm_update_key *memo = &gfx->g17p_vdm_update_memo.key;
    if (pipeline_va_valid && gfx->g17p_vdm_update_memo.valid &&
@@ -15381,9 +15382,14 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           program->template_info.raw_state_load_count_18 << 3, &pair)) {
       static_assert(sizeof(pair.bytes) == 8, "pipeline pair is two words");
       const uint16_t vdm_len = gfx->g17p_vdm_update_memo.encoded.length;
-      memcpy(out, gfx->g17p_vdm_update_memo.encoded.bytes, vdm_len);
-      memcpy(out + 8, pair.bytes, sizeof(pair.bytes));
-      out += vdm_len;
+      uint8_t vdm_bytes[AGX_VDM_STATE_UPDATE_LENGTH];
+      memcpy(vdm_bytes, gfx->g17p_vdm_update_memo.encoded.bytes, vdm_len);
+      memcpy(vdm_bytes + 8, pair.bytes, sizeof(pair.bytes));
+      if (hk_cs_should_emit_agx3_vdm_vs(cs, vdm_bytes, vdm_len)) {
+         memcpy(out, vdm_bytes, vdm_len);
+         out += vdm_len;
+         vdm_emitted = true;
+      }
       goto tail;
    }
 
@@ -15458,15 +15464,18 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * word redirects Honeykrisp to an unrelated shader container.
     */
 
-   memcpy(out, encoded.bytes, encoded.length);
-   out += encoded.length;
+   if (hk_cs_should_emit_agx3_vdm_vs(cs, encoded.bytes, encoded.length)) {
+      memcpy(out, encoded.bytes, encoded.length);
+      out += encoded.length;
+      vdm_emitted = true;
+   }
    gfx->g17p_vdm_update_memo.key = key;
    gfx->g17p_vdm_update_memo.encoded = encoded;
    gfx->g17p_vdm_update_memo.pipeline_program = pipeline_program;
    gfx->g17p_vdm_update_memo.valid = true;
 
 tail:
-   if (unlikely(dev->frame_anatomy)) {
+   if (unlikely(dev->frame_anatomy) && vdm_emitted) {
       cs->anatomy_vdm++;
       if (pipeline_program != cs->anatomy_last_program)
          cs->anatomy_vdm_new++;
@@ -15667,7 +15676,8 @@ hk_agx2_pack_vertex_state(struct hk_cmd_buffer *cmd, const struct hk_shader *vs)
 }
 
 static bool
-hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, uint8_t **out,
+hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint8_t **out,
                              struct hk_agx2_vertex_state *state,
                              uint64_t program)
 {
@@ -15678,8 +15688,10 @@ hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, uint8_t **out,
    agx_pack(&state->shader, VDM_STATE_VERTEX_SHADER_WORD_1, cfg)
       cfg.pipeline = program;
 
-   memcpy(*out, state, sizeof(*state));
-   *out += sizeof(*state);
+   if (hk_cs_should_emit_agx2_vdm_vs(cs, state, sizeof(*state))) {
+      memcpy(*out, state, sizeof(*state));
+      *out += sizeof(*state);
+   }
    return true;
 }
 
@@ -16292,6 +16304,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
          }
          out += AGX_VDM_MESH_STATE_LENGTH;
+         hk_cs_invalidate_vdm_vertex_state(cs);
          if (agx_chip_gen1_mesh(dev->dev.chip)) {
             bool mesh_tail_emitted = false;
             if (!hk_g17p_emit_native_bind_tail(cmd, cs, &out, false, false,
@@ -16307,7 +16320,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       } else switch (agx_chip_command_stream_generation(dev->dev.chip)) {
       case AGX_CS_GENERATION_AGX2: {
          struct hk_agx2_vertex_state state = hk_agx2_pack_vertex_state(cmd, hw_vs);
-         if (!hk_agx2_publish_vertex_state(cmd, &out, &state, pipeline_program)) {
+         if (!hk_agx2_publish_vertex_state(cmd, cs, &out, &state, pipeline_program)) {
             cs->current = out;
             return;
          }
@@ -16777,7 +16790,7 @@ hk_agx2_flush_root(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    uint8_t *out = cs->current;
    struct hk_agx2_vertex_state state = hk_agx2_pack_vertex_state(cmd, vs);
-   if (!hk_agx2_publish_vertex_state(cmd, &out, &state, program))
+   if (!hk_agx2_publish_vertex_state(cmd, cs, &out, &state, program))
       return true;
    hk_flush_ppp_state(cmd, cs, &out);
    cs->current = out;
@@ -18769,6 +18782,9 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          vdm[3] = util_cpu_to_le32((uint32_t)(ioto_va >> 6));
          memcpy(out, vdm, sizeof(vdm));
          out += AGX_VDM_STATE_UPDATE_LENGTH;
+         memcpy(cs->agx3_vdm_vs_emitted, vdm, sizeof(vdm));
+         cs->agx3_vdm_vs_emitted_len = AGX_VDM_STATE_UPDATE_LENGTH;
+         cs->agx3_vdm_vs_emitted_valid = true;
          if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
             memcpy(out, prepared->tail.bytes, prepared->tail.length);
             out += prepared->tail.length;
@@ -20740,6 +20756,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                                            last_pipeline_program,
                                            last_draw_params, last_draw_id_ptr);
          }
+         hk_cs_invalidate_vdm_vertex_state(cs);
       }
 
       if (batch) {
@@ -21343,6 +21360,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->current += jump_link.length;
    cs->stream_linked = true;
    cs->restart_index_set = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
    cs->g17p_primitive_bound = UINT64_MAX;
 
    if (unlikely(!cmd->state.gfx.render.first_draw_seen))
@@ -21747,7 +21765,7 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_flush_draw_params_and_id(cmd, vs, linked, first + i, draw);
          const uint64_t program = hk_upload_usc_words(cmd, vs, linked);
          if (vk_command_buffer_has_error(&cmd->vk) ||
-             !hk_agx2_publish_vertex_state(cmd, &out, vertex, program))
+             !hk_agx2_publish_vertex_state(cmd, cs, &out, vertex, program))
             return false;
       }
 
@@ -22154,6 +22172,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->restart_index_set = false;
    cs->g17p_bind_tail.valid = false;
    cs->m5_ppp_emitted_valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
 
 out:
    if (spans != stack_spans)
