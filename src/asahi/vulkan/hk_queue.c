@@ -617,33 +617,8 @@ max_commands_per_submit(struct hk_device *dev)
 
 static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
-                    unsigned ring_idx, struct hk_cmd_pending *pending)
+                    unsigned ring_idx)
 {
-   /* Give each ioctl an independent binary completion fence. API signals
-    * may be signalled on the CPU during error unwinding; timeline lookup
-    * can prune a completed error fence. Neither is a safe retirement token. */
-   struct drm_asahi_submit pinned = *submit;
-   struct drm_asahi_sync stack_syncs[32];
-   struct drm_asahi_sync *heap_syncs = NULL;
-   if (pending) {
-      const unsigned count = submit->in_sync_count + submit->out_sync_count;
-      struct drm_asahi_sync *syncs = stack_syncs;
-      if (count + 1 > ARRAY_SIZE(stack_syncs)) {
-         heap_syncs = malloc((size_t)(count + 1) * sizeof(*syncs));
-         if (!heap_syncs)
-            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         syncs = heap_syncs;
-      }
-      if (count)
-         memcpy(syncs, (void *)(uintptr_t)submit->syncs, count * sizeof(*syncs));
-      syncs[count] = (struct drm_asahi_sync) {
-         .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
-         .handle = hk_cmd_pending_signal(pending),
-      };
-      pinned.syncs = (uintptr_t)syncs;
-      pinned.out_sync_count++;
-      submit = &pinned;
-   }
    struct agx_submit_virt virt = {.ring_idx = ring_idx};
 
    /* Complete the cache cleans of CPU-cached descriptor writes
@@ -663,8 +638,6 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
-   free(heap_syncs);
-
    if (ret) {
       /* ASAHI_MESA_DEBUG=trace decodes every command stream before it is
        * submitted, including one the kernel rejects. */
@@ -683,9 +656,10 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
  */
 static VkResult
 queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
-                    struct drm_asahi_submit *submit, unsigned command_count,
-                    unsigned ring_idx, const uint64_t prior_base[2],
-                    bool chunk_timelines, uint64_t first_chunk_point,
+                    struct drm_asahi_submit *submit, size_t sync_cap,
+                    unsigned command_count, unsigned ring_idx,
+                    const uint64_t prior_base[2], bool chunk_timelines,
+                    uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending)
 {
@@ -696,8 +670,13 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
    unsigned chunk_index = 0;
    uint64_t last_attempted_point = first_chunk_point - 1;
 
+   struct drm_asahi_sync *base_syncs =
+      (struct drm_asahi_sync *)(uintptr_t)submit->syncs;
    uint64_t out_syncs =
       submit->syncs + sizeof(struct drm_asahi_sync) * submit->in_sync_count;
+   assert((size_t)submit->in_sync_count + submit->out_sync_count +
+             (pending ? 1u : 0u) <=
+          sync_cap);
 
    struct drm_asahi_sync *chunk_signal = (void *)(uintptr_t)out_syncs;
    if (chunk_timelines)
@@ -804,9 +783,43 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          .out_sync_count = has_out_syncs ? submit->out_sync_count : 0,
       };
 
+      /* Give each ioctl an independent binary completion fence. API signals
+       * may be signalled on the CPU during error unwinding; timeline lookup
+       * can prune a completed error fence. Neither is a safe retirement token.
+       * Reuse the caller's pre-reserved sync storage so a later chunk cannot
+       * fail while allocating the pinned sync list. */
+      struct drm_asahi_sync saved_sync;
+      struct drm_asahi_sync *restore_slot = NULL;
+      if (pending) {
+         const struct drm_asahi_sync pending_sync = {
+            .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+            .handle = hk_cmd_pending_signal(pending),
+         };
+         struct drm_asahi_sync *append_slot;
+         if (!has_in_syncs && !has_out_syncs) {
+            append_slot =
+               base_syncs + submit->in_sync_count + submit->out_sync_count;
+            submit_ioctl.syncs = (uint64_t)(uintptr_t)append_slot;
+         } else {
+            struct drm_asahi_sync *chunk_syncs =
+               (struct drm_asahi_sync *)(uintptr_t)submit_ioctl.syncs;
+            append_slot =
+               &chunk_syncs[submit_ioctl.in_sync_count +
+                            submit_ioctl.out_sync_count];
+            if (has_in_syncs && !has_out_syncs && submit->out_sync_count) {
+               saved_sync = *append_slot;
+               restore_slot = append_slot;
+            }
+         }
+         *append_slot = pending_sync;
+         submit_ioctl.out_sync_count++;
+      }
+
       if (chunk_timelines)
          last_attempted_point = chunk_signal->timeline_value;
-      VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx, pending);
+      VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx);
+      if (restore_slot)
+         *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
@@ -2223,45 +2236,6 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* Driver-owned buffers used by packed submissions have no application handle to
-    * keep them alive: the BO cache would hand them out again without waiting
-    * for the GPU. Application recordings follow Vulkan lifetime rules while
-    * the device is healthy and are retained during device-loss unwinding in
-    * hk_free_resettable_cmd_buffer(). Pin before anything below changes queue
-    * or synchronization state, so a failed allocation leaves nothing to roll
-    * back. */
-   struct hk_cmd_pending *pending = NULL;
-   if (extra_bo_count && !dev->dev.is_virtio) {
-      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
-      VkResult pin_result = hk_cmd_pending_begin(
-         dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
-         &done_cache->point, done_cache->reaped, &pending);
-      done_cache->reaped = true;
-      if (pin_result != VK_SUCCESS) {
-         hk_queue_reset_submit_payload(queue);
-         *untouched = !bound;
-         return vk_error(queue, pin_result);
-      }
-   }
-
-   bool replaced;
-   VkResult queue_result =
-      hk_queue_ensure_drm_for_submit(dev, queue, render_rq, &replaced);
-   if (queue_result != VK_SUCCESS) {
-      hk_queue_reset_submit_payload(queue);
-      hk_cmd_pending_end(dev, pending, queue, queue_result);
-      return queue_result;
-   }
-
-   /* The new kernel queue starts after all work of the one it replaces. */
-   const uint64_t replaced_point = queue->drm.timeline_value;
-   if (replaced)
-      hk_queue_restart_sync(queue);
-
-   const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
-      queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
-   };
-
    /* Independent engines and physical render queues may finish
     * out of order. Publish API signals from the cumulative queue point,
     * preserving independent execution while covering earlier work: in the
@@ -2279,34 +2253,80 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
    const unsigned kernel_signal_count =
       cumulative_signals && !kernel_cumulative ? 0 : submit->signal_count;
-   const uint64_t point_count = chunk_timelines
-      ? 1 + (command_count - 1) / max_commands_per_submit(dev) : 1;
-   if (queue->drm.timeline_value > UINT64_MAX - point_count) {
-      hk_queue_reset_submit_payload(queue);
-      hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-      return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
-   }
-   const uint64_t first_chunk_point = queue->drm.timeline_value + 1;
-   queue->drm.timeline_value += point_count;
-   unsigned wait_count = 0;
+
    /* Reserve +4 slots: optional own-timeline wait, queue timeline signal,
-    * optional in-place pending binary completion signal (single-ioctl fast
-    * path), and slack for own-wait insertion. Use a stack buffer for the
-    * common <= 32-sync case to avoid VLA/alloca overhead and stack risk. */
+    * optional in-place pending binary completion signal (single-ioctl and
+    * split-submission paths), and slack for own-wait insertion. Use a stack
+    * buffer for the common <= 32-sync case to avoid VLA/alloca overhead and
+    * stack risk, and allocate any heap fallback before queue replacement or
+    * synchronization state changes so host OOM stays retryable. */
    const size_t sync_cap = (size_t)submit->wait_count + kernel_signal_count + 4;
    struct drm_asahi_sync syncs_stack[32];
    struct drm_asahi_sync *syncs_heap = NULL;
    struct drm_asahi_sync *syncs = syncs_stack;
    if (unlikely(sync_cap > ARRAY_SIZE(syncs_stack))) {
-      syncs_heap = malloc(sync_cap * sizeof(*syncs));
+      if (sync_cap <= SIZE_MAX / sizeof(*syncs))
+         syncs_heap = malloc(sync_cap * sizeof(*syncs));
       if (!syncs_heap) {
-         queue->drm.timeline_value = first_chunk_point - 1;
          hk_queue_reset_submit_payload(queue);
-         hk_cmd_pending_end(dev, pending, queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+         *untouched = !bound;
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       syncs = syncs_heap;
    }
+
+   /* Driver-owned buffers used by packed submissions have no application handle to
+    * keep them alive: the BO cache would hand them out again without waiting
+    * for the GPU. Application recordings follow Vulkan lifetime rules while
+    * the device is healthy and are retained during device-loss unwinding in
+    * hk_free_resettable_cmd_buffer(). Pin before anything below changes queue
+    * or synchronization state, so a failed allocation leaves nothing to roll
+    * back. */
+   struct hk_cmd_pending *pending = NULL;
+   if (extra_bo_count && !dev->dev.is_virtio) {
+      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
+      VkResult pin_result = hk_cmd_pending_begin(
+         dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
+         &done_cache->point, done_cache->reaped, &pending);
+      done_cache->reaped = true;
+      if (pin_result != VK_SUCCESS) {
+         hk_queue_reset_submit_payload(queue);
+         free(syncs_heap);
+         *untouched = !bound;
+         return vk_error(queue, pin_result);
+      }
+   }
+
+   bool replaced;
+   VkResult queue_result =
+      hk_queue_ensure_drm_for_submit(dev, queue, render_rq, &replaced);
+   if (queue_result != VK_SUCCESS) {
+      hk_queue_reset_submit_payload(queue);
+      hk_cmd_pending_end(dev, pending, queue, queue_result);
+      free(syncs_heap);
+      return queue_result;
+   }
+
+   /* The new kernel queue starts after all work of the one it replaces. */
+   const uint64_t replaced_point = queue->drm.timeline_value;
+   if (replaced)
+      hk_queue_restart_sync(queue);
+
+   const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+      queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
+   };
+
+   const uint64_t point_count = chunk_timelines
+      ? 1 + (command_count - 1) / max_commands_per_submit(dev) : 1;
+   if (queue->drm.timeline_value > UINT64_MAX - point_count) {
+      hk_queue_reset_submit_payload(queue);
+      hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+      free(syncs_heap);
+      return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
+   }
+   const uint64_t first_chunk_point = queue->drm.timeline_value + 1;
+   queue->drm.timeline_value += point_count;
+   unsigned wait_count = 0;
 
    /* Same-queue binary waits become prior floors (hk_gpu_waits.h). Only while
     * every earlier submission stayed on the primary kernel queue with exact
@@ -3183,6 +3203,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
+      assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
+                (pending ? 1u : 0u) <=
+             sync_cap);
       if (pending) {
          syncs[submit_ioctl.in_sync_count + submit_ioctl.out_sync_count] =
             (struct drm_asahi_sync){
@@ -3191,13 +3214,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             };
          submit_ioctl.out_sync_count++;
       }
-      result =
-         queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx, NULL);
+      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx);
    } else {
-      result = queue_submit_looped(dev, queue, &submit_ioctl, command_count,
-                                   queue->drm.virt_ring_idx, kq_base,
-                                   chunk_timelines, first_chunk_point, anatomy,
-                                   pending);
+      result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
+                                   command_count, queue->drm.virt_ring_idx,
+                                   kq_base, chunk_timelines, first_chunk_point,
+                                   anatomy, pending);
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(

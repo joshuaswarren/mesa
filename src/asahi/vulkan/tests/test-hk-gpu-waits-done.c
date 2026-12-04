@@ -1001,9 +1001,15 @@ test_concurrent_submits_and_observers(void)
       thread_gate_finish(&submit.resume);
       thread_gate_finish(&submit.reserved);
 
+      const struct hk_gpu_wait_tag *tag =
+         find_wait_tag(&f->dev.gpu_waits, &binary);
+      const struct hk_sync_done_tag *done =
+         find_done_tag(&f->dev.gpu_waits, &binary);
       T("late publication cannot replace the sibling's binary payload",
-        hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
-           floor[HK_SYNC_VDM] == 9 && !count_reservations(&f->dev.gpu_waits));
+        tag && tag->queue == &f->q2 && tag->submitted[HK_SYNC_VDM] == 9 &&
+           done && done->queue == &f->q2 && done->binary_point == point &&
+           hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+           floor[HK_SYNC_VDM] == 0 && !count_reservations(&f->dev.gpu_waits));
    }
    mock_get_value = 0;
    free_fixture(f);
