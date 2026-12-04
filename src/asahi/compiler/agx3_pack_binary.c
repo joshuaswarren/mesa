@@ -755,7 +755,8 @@ agx3_try_uniform_float(struct util_dynarray *emission,
                                   I->saturate, I->dest[0].cache, wait, bytes, &length);
    if (!ok)
       return -1;
-   memcpy(util_dynarray_grow_bytes(emission, 1, length), bytes, length);
+   if (emission)
+      memcpy(util_dynarray_grow_bytes(emission, 1, length), bytes, length);
    return 1;
 }
 
@@ -795,8 +796,13 @@ agx3_try_float_modifier(struct util_dynarray *emission,
    /* All-zero runtime hints are meaningful too: the legacy specimen encoder
     * contains discard flags that would kill live loop invariants. Preserve
     * the actual source lifetimes and waits for every plain scalar register
-    * operation on G18G, including operations with no modifiers. */
-   if (!has_mod && !(g18g && scalar_regs))
+    * operation on G18G, and whenever a plain AGX3B/AGX3C operation carries a
+    * scoreboard wait (avoiding agx3_emit_alu() prelude wait carriers on live
+    * sources). */
+   const bool plain_wait_runtime =
+      !has_mod && !g18g && wait != 0 && scalar_regs &&
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C);
+   if (!has_mod && !(g18g && scalar_regs) && !plain_wait_runtime)
       return 0; /* the compact no-modifier packer handles it */
 
    const unsigned want = is_fma ? 3 : 2;
@@ -808,7 +814,7 @@ agx3_try_float_modifier(struct util_dynarray *emission,
        (!narrow && (I->dest[0].size != AGX_SIZE_32 ||
                         (I->dest[0].value & 1) != 0)) ||
        I->dest[0].value >= 256 || I->nr_srcs != want)
-      return -1;
+      return plain_wait_runtime ? 0 : -1;
    /* G17G: a modified 32-bit register plus a minifloat constant is Apple's
     * immediate-operand f32add; Mesa's fabs arrives as `fadd abs(x), -0.0`.
     * Carried for G18G. */
@@ -841,7 +847,7 @@ agx3_try_float_modifier(struct util_dynarray *emission,
 
    for (unsigned s = 0; s < want; ++s)
       if (!agx3_mod_src_any_width(I->src[s]))
-         return -1;
+         return plain_wait_runtime ? 0 : -1;
 
    struct agx3_falu_mods m = {
       .src0_abs = I->src[0].abs,
@@ -869,7 +875,7 @@ agx3_try_float_modifier(struct util_dynarray *emission,
       };
       for (unsigned i = 0; i < 2; ++i) {
          if (I->src[i].kill)
-            return -1;
+            return plain_wait_runtime ? 0 : -1;
          runtime.cache[i] = I->src[i].cache;
          runtime.discard[i] = I->src[i].discard;
       }
@@ -894,7 +900,7 @@ agx3_try_float_modifier(struct util_dynarray *emission,
          };
          for (unsigned i = 0; i < 3; ++i) {
             if (I->src[i].kill)
-               return -1;
+               return plain_wait_runtime ? 0 : -1;
             runtime.cache[i] = I->src[i].cache;
             runtime.discard[i] = I->src[i].discard;
          }
@@ -910,9 +916,10 @@ agx3_try_float_modifier(struct util_dynarray *emission,
    }
    if (!ok || (wait && enc != AGX_ISA_ENCODING_AGX3B && !is_add &&
                !((is_fma || is_mul) && enc == AGX_ISA_ENCODING_AGX3C)))
-      return -1;
+      return plain_wait_runtime ? 0 : -1;
 
-   memcpy(util_dynarray_grow_bytes(emission, 1, len), bytes, len);
+   if (emission)
+      memcpy(util_dynarray_grow_bytes(emission, 1, len), bytes, len);
    return 1;
 }
 
@@ -14824,9 +14831,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             !res[i].wait_mask ||
             agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
                                      cf_g18g);
+         const uint16_t live_after_break =
+            live_before[i] & (uint16_t)~res[i].wait_mask;
          if (sl[i].cf == AGX3_SLOT_CF_NONE && sl[i].cf_break &&
-             break_can_wait &&
-             !agx3_break_keeps_state(sl, res, count, i, live_before[i])) {
+             break_can_wait && live_after_break &&
+             !agx3_break_keeps_state(sl, res, count, i, live_after_break)) {
             sl[i].cf = AGX3_SLOT_CF_DRAIN;
             ctx->agx3_refused_breaks++;
             upgraded = true;

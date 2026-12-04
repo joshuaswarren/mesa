@@ -21601,3 +21601,51 @@ TEST_F(AGX3PackBinary, VertexSampleAvoidsStVaryStagingBanks)
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
    }
 }
+
+
+TEST_F(AGX3PackBinary, WaitedLiveSourceFmaAvoidsLoopEntryDrain)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b1);
+      agx_block_add_successor(b1, b2);
+
+      /* Load initial CAS value before loop entry; loop body consumes it as a
+       * live (cached, non-discarded) operand in FFMA before reading it again. */
+      agx_local_load_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                        agx_register(0, AGX_SIZE_16), AGX_FORMAT_I32, 1);
+      agx_begin_cf(b);
+      agx_if_fcmp(b, agx_immediate(0), agx_immediate(0), 1, AGX_FCOND_EQ,
+                  false, NULL);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index live_r4 = agx_register(4, AGX_SIZE_32);
+      live_r4.cache = true;
+      agx_ffma_to(&lb, agx_register(8, AGX_SIZE_32),
+                  agx_register(6, AGX_SIZE_32), agx_register(6, AGX_SIZE_32),
+                  live_r4);
+      agx_bitop_to(&lb, agx_register(10, AGX_SIZE_32),
+                   agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                   AGX3_SEL_TT_MOV);
+      agx_break_if_icmp(&lb, agx_register(8, AGX_SIZE_32),
+                        agx_register(10, AGX_SIZE_32), 1, false,
+                        AGX_ICOND_UEQ, b2);
+      agx_jmp_exec_any(&lb, b1);
+      agx_pop_exec(&lb, 1);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(b2));
+      agx_stop(&eb);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+      EXPECT_EQ(agx3_native_stats.loop_cf_drains, 0u) << "enc=" << enc;
+   }
+}
