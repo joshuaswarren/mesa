@@ -630,6 +630,16 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
          cmd->group_count_cache[i].valid = 0;
       cmd->used_group_count_cache = false;
    }
+   if (cmd->used_draw_params_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->draw_params_cache); ++i)
+         cmd->draw_params_cache[i].valid = 0;
+      cmd->used_draw_params_cache = false;
+   }
+   if (cmd->used_draw_id_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->draw_id_cache); ++i)
+         cmd->draw_id_cache[i].valid = 0;
+      cmd->used_draw_id_cache = false;
+   }
    if (cmd->used_ppp_record_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
          cmd->ppp_record_cache[i].valid = 0;
@@ -2362,16 +2372,30 @@ hk_cmd_push_descriptors(struct hk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return NULL;
       }
+      desc->push[set]->data_dirty = true;
    }
+
+   return desc->push[set];
+}
+
+static inline void
+hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
+                               const struct hk_push_descriptor_set *push_set)
+{
+   const uint32_t bit = BITFIELD_BIT(set);
+   const uint32_t size = MAX2(push_set->size, HK_MIN_UBO_ALIGNMENT);
+   if (!push_set->data_dirty && (desc->push_active & bit) &&
+       !(desc->push_dirty & bit) && push_set->last_gpu_addr != 0 &&
+       desc->root.sets[set] == push_set->last_gpu_addr &&
+       desc->set_sizes[set] == size)
+      return;
 
    /* Pushing descriptors replaces whatever sets are bound */
    desc->sets[set] = NULL;
    desc->set_update_seq[set] = 0;
-   desc->buffer_active &= ~BITFIELD_BIT(set);
-   desc->push_dirty |= BITFIELD_BIT(set);
-   desc->push_active |= BITFIELD_BIT(set);
-
-   return desc->push[set];
+   desc->buffer_active &= ~bit;
+   desc->push_dirty |= bit;
+   desc->push_active |= bit;
 }
 
 /* Whether a descriptor of this type names an image view. */
@@ -2451,8 +2475,11 @@ hk_push_descriptor_set(struct hk_cmd_buffer *cmd,
 
    if (!hk_push_descriptor_set_update(push_set, set_layout,
                                       info->descriptorWriteCount,
-                                      info->pDescriptorWrites))
+                                      info->pDescriptorWrites)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   hk_cmd_finish_push_descriptors(desc, info->set, push_set);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2496,11 +2523,15 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
 
       /* last_cpu_ptr is only populated when the backing command-pool allocation
        * is mapped CPU write-back (AGX_BO_WRITEBACK); write-combined allocations
-       * leave it NULL so this path never reads back WC pages or keeps a
-       * duplicate 10 KiB shadow copy. */
-      if (push_set->last_gpu_addr && push_set->last_cpu_ptr &&
-          push_set->last_size == size &&
-          memcmp(push_set->last_cpu_ptr, push_set->data, size) == 0) {
+       * leave it NULL so this path never reads back WC pages. When data_dirty
+       * is false, push_set->data was proven unchanged on write and
+       * last_gpu_addr can be reused directly on both WB and WC pools without a
+       * full memcmp. */
+      if (push_set->last_gpu_addr && push_set->last_size == size &&
+          (!push_set->data_dirty ||
+           (push_set->last_cpu_ptr &&
+            memcmp(push_set->last_cpu_ptr, push_set->data, size) == 0))) {
+         push_set->data_dirty = false;
          push_set_addr = push_set->last_gpu_addr;
       } else {
          bool cpu_cached = false;
@@ -2512,6 +2543,7 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                push_set->last_gpu_addr = uploaded.gpu;
                push_set->last_cpu_ptr = uploaded.cpu;
                push_set->last_size = size;
+               push_set->data_dirty = false;
             } else {
                hk_push_descriptor_set_reset_upload(push_set);
             }
@@ -2566,8 +2598,12 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
 
    if (!hk_push_descriptor_set_update_template(
           push_set, set_layout, template,
-          pPushDescriptorSetWithTemplateInfo->pData))
+          pPushDescriptorSetWithTemplateInfo->pData)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   hk_cmd_finish_push_descriptors(
+      desc, pPushDescriptorSetWithTemplateInfo->set, push_set);
 }
 
 static uint64_t

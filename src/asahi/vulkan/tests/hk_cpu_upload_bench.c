@@ -50,6 +50,16 @@ reset(struct fixture *f)
          f->cmd.group_count_cache[i].valid = 0;
       f->cmd.used_group_count_cache = false;
    }
+   if (f->cmd.used_draw_params_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.draw_params_cache); ++i)
+         f->cmd.draw_params_cache[i].valid = 0;
+      f->cmd.used_draw_params_cache = false;
+   }
+   if (f->cmd.used_draw_id_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(f->cmd.draw_id_cache); ++i)
+         f->cmd.draw_id_cache[i].valid = 0;
+      f->cmd.used_draw_id_cache = false;
+   }
    f->cmd.uploader.main.offset = f->cmd.uploader.root.offset = 0;
    f->cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = f->vs_api;
    f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = f->fs_api;

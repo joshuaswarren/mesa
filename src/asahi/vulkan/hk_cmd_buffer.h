@@ -2741,6 +2741,20 @@ struct hk_cmd_buffer {
    } group_count_cache[16];
    bool used_group_count_cache;
 
+   /* Per-recording draw-parameter and draw-ID upload caches, placed outside
+    * `state` like group_count_cache so unused recordings skip zeroing them. */
+   struct hk_draw_params_cache_entry {
+      uint32_t first, first_instance, valid;
+      uint64_t addr;
+   } draw_params_cache[16];
+   bool used_draw_params_cache;
+
+   struct hk_draw_id_cache_entry {
+      uint32_t draw_id, valid;
+      uint64_t addr;
+   } draw_id_cache[16];
+   bool used_draw_id_cache;
+
    /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
     * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
     * immutable command-pool VDM memory for the command buffer's lifetime, so
