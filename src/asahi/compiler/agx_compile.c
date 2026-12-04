@@ -15699,6 +15699,77 @@ agx3_hoist_tile_load_sources(agx_context *ctx, agx_instr **loads, unsigned count
    return valid;
 }
 
+/* Native multisample fragments load each unrolled sample's partitions
+ * highest first, like they store them. `loads` holds `samples` equal groups
+ * in program order; give each group that order, in place, hoisting the
+ * coverage reads the later loads need above the group's first load. */
+static bool
+agx3_order_sample_tile_loads(agx_context *ctx, agx_instr **loads,
+                             unsigned load_count, unsigned samples)
+{
+   if (!samples || load_count % samples)
+      return false;
+
+   const unsigned group_size = load_count / samples;
+   for (unsigned group = 0; group < samples; ++group) {
+      agx_instr **group_loads = &loads[group * group_size];
+      bool ordered = true;
+      for (unsigned i = 1; i < group_size; ++i)
+         ordered &= group_loads[i - 1]->pixel_offset >
+                    group_loads[i]->pixel_offset;
+
+      /* A tile load may have its own ordered coverage read immediately
+       * before it. Keep an already ordered group in place instead of
+       * hoisting the later loads above their mask definitions. */
+      if (ordered) {
+         for (unsigned i = 0; group > 0 && i < group_size; ++i) {
+            if (group_loads[i]->pixel_offset != loads[i]->pixel_offset)
+               return false;
+         }
+         continue;
+      }
+      /* Sorting moves later loads up to the first; none may pass a store to
+       * its own partition. */
+      unsigned next = 1;
+      for (struct list_head *n = group_loads[0]->link.next;
+           next < group_size; n = n->next) {
+         const agx_instr *I = list_entry(n, agx_instr, link);
+         if (I == group_loads[next])
+            next++;
+         for (unsigned i = next; i < group_size && I->op == AGX_OPCODE_ST_TILE;
+              ++i) {
+            if (I->pixel_offset == group_loads[i]->pixel_offset)
+               return false;
+         }
+      }
+      if (!agx3_hoist_tile_load_sources(ctx, group_loads, group_size))
+         return false;
+      struct list_head *anchor = group_loads[0]->link.prev;
+
+      for (unsigned i = 0; i < group_size; ++i) {
+         for (unsigned j = i + 1; j < group_size; ++j) {
+            if (group_loads[j]->pixel_offset >
+                group_loads[i]->pixel_offset) {
+               agx_instr *tmp = group_loads[i];
+               group_loads[i] = group_loads[j];
+               group_loads[j] = tmp;
+            }
+         }
+
+         if (group > 0 &&
+             group_loads[i]->pixel_offset != loads[i]->pixel_offset)
+            return false;
+      }
+
+      for (unsigned i = 0; i < group_size; ++i) {
+         list_del(&group_loads[i]->link);
+         list_add(&group_loads[i]->link, anchor);
+         anchor = &group_loads[i]->link;
+      }
+   }
+   return true;
+}
+
 /* Apple's G17P multi-RT fragments finish colour partitions in descending
  * order and make partition zero the final release.  This holds for both the
  * opaque two-RGBA8 witness (offsets 4, 0) and the mixed RGBA16F+R8 witnesses
@@ -15934,6 +16005,42 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
                   list_addtail(&group[i]->link, anchor);
                }
             }
+         }
+
+         /* Loads of resident targets (blended or preserved) take the same
+          * descending order per sample. A sample's loads may straddle the
+          * conditional image accesses; those are left as they are and must
+          * already be ordered. */
+         agx_instr *loads[AGX_MAX_RTS * 8];
+         agx_block *load_blocks[ARRAY_SIZE(loads)];
+         unsigned load_count = 0, samples = 0;
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op != AGX_OPCODE_LD_TILE)
+                  continue;
+               if (load_count == ARRAY_SIZE(loads))
+                  return false;
+               load_blocks[load_count] = block;
+               loads[load_count++] = I;
+            }
+         }
+         for (unsigned i = 0; i < load_count; ++i)
+            samples += loads[i]->pixel_offset == loads[0]->pixel_offset;
+         if (load_count) {
+            if (load_count % samples)
+               return false;
+            const unsigned size = load_count / samples;
+            for (unsigned g = 0; g < samples; ++g) {
+               bool ordered = true, one_block = true;
+               for (unsigned i = g * size + 1; i < (g + 1) * size; ++i) {
+                  ordered &= loads[i - 1]->pixel_offset > loads[i]->pixel_offset;
+                  one_block &= load_blocks[i] == load_blocks[g * size];
+               }
+               if (!ordered && !one_block)
+                  return false;
+            }
+            if (!agx3_order_sample_tile_loads(ctx, loads, load_count, samples))
+               return false;
          }
       }
 
@@ -16188,54 +16295,10 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
          list_add(&loads[i]->link, &load_anchor->link);
          load_anchor = loads[i];
       }
-   } else if (load_count) {
-      const unsigned samples = sample_groups;
-      if (load_count % samples)
-         return false;
-
-      const unsigned group_size = load_count / samples;
-      for (unsigned group = 0; group < samples; ++group) {
-         agx_instr **group_loads = &loads[group * group_size];
-         bool ordered = true;
-         for (unsigned i = 1; i < group_size; ++i)
-            ordered &= group_loads[i - 1]->pixel_offset >
-                       group_loads[i]->pixel_offset;
-
-         /* A tile load may have its own ordered coverage read immediately
-          * before it. Keep an already ordered group in place instead of
-          * hoisting the later loads above their mask definitions. */
-         if (ordered) {
-            for (unsigned i = 0; group > 0 && i < group_size; ++i) {
-               if (group_loads[i]->pixel_offset != loads[i]->pixel_offset)
-                  return false;
-            }
-            continue;
-         }
-         if (!agx3_hoist_tile_load_sources(ctx, group_loads, group_size))
-            return false;
-         struct list_head *anchor = group_loads[0]->link.prev;
-
-         for (unsigned i = 0; i < group_size; ++i) {
-            for (unsigned j = i + 1; j < group_size; ++j) {
-               if (group_loads[j]->pixel_offset >
-                   group_loads[i]->pixel_offset) {
-                  agx_instr *tmp = group_loads[i];
-                  group_loads[i] = group_loads[j];
-                  group_loads[j] = tmp;
-               }
-            }
-
-            if (group > 0 &&
-                group_loads[i]->pixel_offset != loads[i]->pixel_offset)
-               return false;
-         }
-
-         for (unsigned i = 0; i < group_size; ++i) {
-            list_del(&group_loads[i]->link);
-            list_add(&group_loads[i]->link, anchor);
-            anchor = &group_loads[i]->link;
-         }
-      }
+   } else if (load_count &&
+              !agx3_order_sample_tile_loads(ctx, loads, load_count,
+                                            sample_groups)) {
+      return false;
    }
 
    /* Sort physical tile partitions by byte offset, highest first. A G17P
