@@ -246,6 +246,131 @@ init_set(struct hk_descriptor_set *set, struct hk_descriptor_set_layout *layout,
 }
 
 static void
+test_copy_strided_buffer_array(enum agx_chip chip, bool m5_native_as)
+{
+   struct test_env *e = create_env(chip, m5_native_as);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+   const VkDescriptorSetLayoutBinding buffer_bindings[] = {
+      {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .descriptorCount = 3, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+      {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+   };
+   const VkDescriptorSetLayoutBinding mutable_binding = {
+      .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+      .descriptorCount = 3, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorType types[] = {
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   };
+   const VkMutableDescriptorTypeListEXT list = {
+      .descriptorTypeCount = ARRAY_SIZE(types), .pDescriptorTypes = types,
+   };
+   const VkMutableDescriptorTypeCreateInfoEXT mutable_info = {
+      .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+      .mutableDescriptorTypeListCount = 1, .pMutableDescriptorTypeLists = &list,
+   };
+   struct hk_descriptor_set_layout *packed_layout =
+      create_layout(e, 0, buffer_bindings, ARRAY_SIZE(buffer_bindings), NULL);
+   struct hk_descriptor_set_layout *strided_layout =
+      create_layout(e, 0, &mutable_binding, 1, &mutable_info);
+   const uint32_t packed_stride = packed_layout->binding[0].stride;
+   const uint32_t strided_stride = strided_layout->binding[0].stride;
+   assert(packed_stride == sizeof(struct hk_buffer_address));
+   assert(strided_stride > packed_stride);
+
+   uint8_t packed[4 * sizeof(struct hk_buffer_address)];
+   uint8_t strided[3 * HK_MAX_DESCRIPTOR_SIZE];
+   assert(packed_layout->binding[1].offset == 3 * packed_stride);
+   assert(strided_layout->binding[0].offset == 0);
+
+   struct hk_descriptor_set dense, strided_set;
+   init_set(&dense, packed_layout, packed, sizeof(packed), true);
+   init_set(&strided_set, strided_layout, strided,
+            (2 * strided_stride) + packed_stride, true);
+
+   e->buffers[0].storage_backing_handle = 42;
+   e->buffers[0].storage_backing_offset = 4096;
+   const VkDescriptorBufferInfo buffers[] = {
+      {.buffer = hk_buffer_to_handle(&e->buffers[0]), .offset = 64, .range = 256},
+      {.buffer = hk_buffer_to_handle(&e->buffers[1]), .offset = 128, .range = 512},
+      {.buffer = hk_buffer_to_handle(&e->buffers[2]), .offset = 192, .range = 768},
+   };
+
+   struct hk_storage_backing backings[ARRAY_SIZE(buffer_bindings)] = {0};
+   dense.storage_backings = backings;
+   VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&dense),
+      .dstBinding = 1, .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = buffers,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &write, 0, NULL);
+   struct hk_storage_backing backing;
+   assert(hk_descriptor_set_storage_backing(&dense, 1, &backing));
+   assert(backing.handle == 42 && backing.offset == 4096 + 64);
+
+   /* The last source slot is only as long as the buffer descriptor. */
+   write.dstSet = hk_descriptor_set_to_handle(&strided_set);
+   write.dstBinding = 0;
+   write.descriptorCount = ARRAY_SIZE(buffers);
+   hk_UpdateDescriptorSets(dev, 1, &write, 0, NULL);
+
+   memset(packed, 0x6a, 3 * packed_stride);
+   VkCopyDescriptorSet copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = write.dstSet, .srcArrayElement = 1,
+      .dstSet = hk_descriptor_set_to_handle(&dense), .dstArrayElement = 1,
+      .descriptorCount = 2,
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+   assert(flush_count == 1 && flushes[0].start == packed + packed_stride &&
+          flushes[0].size == 2 * packed_stride);
+   assert(packed[0] == 0x6a);
+   for (unsigned i = 1; i < 3; i++)
+      assert(!memcmp(packed + i * packed_stride, strided + i * strided_stride,
+                     packed_stride));
+   assert(hk_descriptor_set_storage_backing(&dense, 1, &backing));
+   assert(backing.handle == 42);
+
+   /* The same count starting one slot later overwrites the singleton. */
+   copy.dstArrayElement++;
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+   assert(!hk_descriptor_set_storage_backing(&dense, 1, &backing));
+   assert(!memcmp(packed + 3 * packed_stride, strided + 2 * strided_stride,
+                  packed_stride));
+
+   /* The reverse copy touches the descriptor bytes and preserves the gaps. */
+   memset(strided, 0xc5, sizeof(strided));
+   copy.srcSet = hk_descriptor_set_to_handle(&dense);
+   copy.dstSet = hk_descriptor_set_to_handle(&strided_set);
+   copy.dstArrayElement = 1;
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+   assert(flush_count > 0 && flush_count <= 2);
+   for (unsigned i = 1; i < 3; i++) {
+      uint8_t *record = strided + i * strided_stride;
+      bool published = false;
+      for (unsigned j = 0; j < flush_count; j++) {
+         uint8_t *start = flushes[j].start;
+         published |= start <= record &&
+                      start + flushes[j].size >= record + packed_stride;
+      }
+      assert(published);
+      assert(!memcmp(packed + i * packed_stride, record, packed_stride));
+      for (unsigned j = packed_stride; j < strided_stride; j++)
+         assert(strided[i * strided_stride + j] == 0xc5);
+   }
+
+   vk_object_base_finish(&strided_set.base);
+   vk_object_base_finish(&dense.base);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &strided_layout->vk);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &packed_layout->vk);
+   destroy_env(e);
+}
+
+static void
 test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
 {
    struct test_env *e = create_env(chip, m5_native_as);
@@ -1204,6 +1329,10 @@ test_update_seq_after_publish(void)
 int
 main(void)
 {
+   test_copy_strided_buffer_array(AGX_CHIP_G15G, false);
+   test_copy_strided_buffer_array(AGX_CHIP_G16G, false);
+   test_copy_strided_buffer_array(AGX_CHIP_G17P, false);
+   test_copy_strided_buffer_array(AGX_CHIP_G17S, true);
    test_contiguous_array_types(AGX_CHIP_G13G, false);
    test_contiguous_array_types(AGX_CHIP_G17P, false);
    test_contiguous_array_types(AGX_CHIP_G17C, true);
