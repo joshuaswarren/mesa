@@ -10,11 +10,14 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_device.h"
 #include "hk_m5_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -66,6 +69,108 @@ check_leaf_slots(unsigned records_first)
          used |= 1u << slot;
       }
       assert(used == (1u << (count + blocks)) - 1);
+   }
+}
+
+static void
+check_m5_qtb_layout(void)
+{
+   for (unsigned count = 1; count <= 8; ++count) {
+      const unsigned capacity = MIN2(count, 4);
+      const unsigned blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+      assert(blocks == DIV_ROUND_UP(count, capacity));
+      for (unsigned lane = 0; lane < count; ++lane) {
+         assert(HK_AGX3_M5_QTB_BLOCK(lane) == lane / capacity);
+         assert(HK_AGX3_M5_QTB_LANE(lane) == lane % capacity);
+      }
+      for (unsigned block = 0; block < blocks; ++block) {
+         unsigned present = MIN2(4, count - 4 * block);
+         assert(present == MIN2(capacity, count - capacity * block));
+         assert(16 + present * 12 <= 64);
+      }
+   }
+
+   const uint32_t v[4][3] = {
+      {0xff, 0x00, 0x97}, {0x05, 0x83, 0x49},
+      {0x14, 0xff, 0x01}, {0x82, 0x00, 0x2b},
+   };
+   for (unsigned paired = 0; paired <= 1; ++paired) {
+      const uint32_t *v3 = v[paired ? 3 : 2];
+      const uint32_t words[] = {
+         HK_AGX3_M5_QTB_WORD0(v3, v[2]),
+         HK_AGX3_M5_QTB_WORD1(v[2], v[1]),
+         HK_AGX3_M5_QTB_WORD2(v[1], v[0]),
+      };
+      for (unsigned i = 0; i < 12; ++i) {
+         unsigned vertex = 3 - i / 3;
+         unsigned axis = 2 - i % 3;
+         const uint32_t *coords = vertex == 3 ? v3 : v[vertex];
+         assert(((words[i / 4] >> (8 * (i % 4))) & 0xff) == coords[axis]);
+      }
+   }
+}
+
+static void
+check_m5_root_bounds_words(void)
+{
+   /* Vary each coordinate through its full range, including the Y maximum
+    * that crosses the word boundary. Dense values exercise overlapping bits. */
+   for (unsigned axis = 0; axis < 6; ++axis) {
+      for (unsigned value = 0; value < 128; ++value) {
+         uint32_t lo[] = {0x7f, 0x11, 0x19}, hi[] = {0x6b, 0x7d, 0x4d};
+         if (axis < 3)
+            lo[axis] = value;
+         else
+            hi[axis - 3] = value;
+
+         const uint64_t old = ((uint64_t)lo[0] << 57) |
+                              ((uint64_t)lo[1] << 50) |
+                              ((uint64_t)lo[2] << 43) |
+                              ((uint64_t)hi[0] << 36) |
+                              ((uint64_t)hi[1] << 29) |
+                              ((uint64_t)hi[2] << 22);
+         const uint64_t words =
+            ((uint64_t)HK_AGX3_M5_ROOT_BOUNDS_HI(lo, hi) << 32) |
+            HK_AGX3_M5_ROOT_BOUNDS_LO(hi);
+         assert(words == old);
+      }
+   }
+}
+
+static void
+check_m5_quantization_scale(void)
+{
+   for (unsigned e = 0; e <= 254; ++e) {
+      const unsigned qtb_exp = HK_AGX3_M5_QTB_EXPONENT(e);
+      const float inv_step = uif(HK_AGX3_M5_QTB_INV_STEP_BITS(qtb_exp));
+      assert(isnormal(inv_step));
+
+      /* Include subnormal deltas, exact grid lines and the adjacent
+       * representable floats. Exercise underflow and overflow as well. */
+      const float step = uif(qtb_exp << 23);
+      const float deltas[] = {
+         0.0f, FLT_TRUE_MIN, FLT_MIN, FLT_MAX,
+         nextafterf(step, 0.0f), step, nextafterf(step, INFINITY),
+         127.0f * step, 255.0f * step,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(deltas); ++i) {
+         const float delta = deltas[i];
+         assert(fui(delta * inv_step) == fui(ldexpf(delta, 127 - (int)qtb_exp)));
+      }
+
+      if (e == 0)
+         continue;
+      const float root_step = uif(e << 23);
+      const float limit = 127.0f * root_step;
+      const float extents[] = {
+         0.0f, FLT_TRUE_MIN, nextafterf(limit, 0.0f), limit,
+         nextafterf(limit, INFINITY), FLT_MAX,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(extents); ++i) {
+         const float extent = extents[i];
+         if (isfinite(extent))
+            assert((extent > limit) == (ceilf(extent / root_step) > 127.0f));
+      }
    }
 }
 
@@ -382,9 +487,127 @@ check_m5_updateable_hploc_config(void)
    }
 }
 
+static void
+check_m5_retained_arrivals(void)
+{
+   const uint32_t leaves[] = {1, 2, 3, 1024, 1025, 65536};
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
+      struct hk_agx3_as_layout layout;
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      const uint32_t nodes = layout.node_bound;
+      const uint32_t counters = nodes - leaves[i];
+      const uint32_t arrivals = HK_M5_PLAN_ARRIVALS(nodes);
+      const uint32_t bytes = HK_M5_PLAN_BYTES(nodes, leaves[i]);
+
+      assert(arrivals == HK_M5_PLAN_JOBS(nodes) +
+                         nodes * sizeof(struct hk_agx3_leaf_job));
+      assert(bytes == ALIGN_POT(arrivals + counters * sizeof(uint32_t), 8));
+      /* SAVE_PLAN uses one invocation per node, including the padding word. */
+      assert((bytes - arrivals) / sizeof(uint32_t) <= nodes);
+   }
+}
+
+static void
+check_m5_direct_refit_batches(void)
+{
+   static const struct {
+      VkFormat format;
+      uint32_t stride;
+      uint32_t vertex_offset;
+      uint32_t primitive_offset;
+      bool transform;
+   } cases[] = {
+      {VK_FORMAT_R32G32B32_SFLOAT,       12, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    20, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,    10, 2, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    17, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     9, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     8, 0, 1, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, true},
+      {VK_FORMAT_R16G16B16A16_SNORM,      8, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, false},
+      {VK_FORMAT_UNDEFINED,              0, 0, 0, false},
+   };
+   enum { N = ARRAY_SIZE(cases) };
+   VkAccelerationStructureGeometryKHR geoms[N];
+   VkAccelerationStructureBuildGeometryInfoKHR infos[N];
+   VkAccelerationStructureBuildRangeInfoKHR ranges[N];
+   struct vk_acceleration_structure_build_state states[N];
+   uint32_t order[N];
+   uint32_t grouped[HK_M5_DIRECT_REFIT_MODE_COUNT][N];
+   struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT] = {0};
+   struct vk_acceleration_structure handles[N + 1] = {0};
+
+   for (unsigned i = 0; i < N; ++i) {
+      handles[i].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+      VkAccelerationStructureKHR handle = vk_acceleration_structure_to_handle(&handles[i]);
+      geoms[i] = (VkAccelerationStructureGeometryKHR){
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .vertexFormat = cases[i].format,
+            .vertexStride = cases[i].stride,
+            .vertexData.deviceAddress = 0x1000 + cases[i].vertex_offset,
+            .indexType = VK_INDEX_TYPE_NONE_KHR,
+            .transformData.deviceAddress = cases[i].transform ? 0x2000 : 0,
+         },
+      };
+      ranges[i] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = 1,
+         .primitiveOffset = cases[i].primitive_offset,
+         .firstVertex = 3,
+      };
+      infos[i] = (VkAccelerationStructureBuildGeometryInfoKHR){
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+         .flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+         .srcAccelerationStructure = handle,
+         .dstAccelerationStructure = handle,
+         .geometryCount = 1,
+         .pGeometries = &geoms[i],
+      };
+      states[i] = (struct vk_acceleration_structure_build_state){
+         .build_info = &infos[i],
+         .build_range_infos = &ranges[i],
+         .leaf_node_count = 1,
+         .config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE,
+         .config.updateable = true,
+      };
+      order[i] = i;
+   }
+   handles[N].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+   infos[8].dstAccelerationStructure = vk_acceleration_structure_to_handle(&handles[N]);
+   infos[9].type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   geoms[9].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+
+   /* Empty geometries must not downgrade a pointer-array build. */
+   const VkAccelerationStructureGeometryKHR *f16_geoms[] = {&geoms[7], &geoms[2]};
+   const VkAccelerationStructureBuildRangeInfoKHR f16_ranges[] = {{0}, ranges[2]};
+   infos[2].geometryCount = ARRAY_SIZE(f16_geoms);
+   infos[2].pGeometries = NULL;
+   infos[2].ppGeometries = f16_geoms;
+   states[2].build_range_infos = f16_ranges;
+
+   for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
+      direct[mode].order = grouped[mode];
+
+   uint32_t bottom = N - 1;
+   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 2);
+   assert(bottom == 1 && order[0] == 8 && order[1] == 9);
+   assert(direct[HK_M5_DIRECT_REFIT_F32].count == 2);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][0] == 0);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][1] == 1);
+   assert(direct[HK_M5_DIRECT_REFIT_F16].count == 1);
+   assert(grouped[HK_M5_DIRECT_REFIT_F16][0] == 2);
+   assert(direct[HK_M5_DIRECT_REFIT_GENERIC].count == 5);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(grouped[HK_M5_DIRECT_REFIT_GENERIC][i] == i + 3);
+}
+
 int
 main(void)
 {
+   check_m5_retained_arrivals();
+   check_m5_direct_refit_batches();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);
@@ -516,6 +739,9 @@ main(void)
     * every encoder that places leaf records has a records-first build. */
    check_leaf_slots(0);
    check_leaf_slots(1);
+   check_m5_qtb_layout();
+   check_m5_root_bounds_words();
+   check_m5_quantization_scale();
    for (uint32_t generation = 10; generation < 20; ++generation)
       assert(hk_agx3_gen1_records_first(generation) == (generation == 15));
    const struct hk_gen1_leaf_programs *blocks_first = hk_gen1_leaf_programs(false);
