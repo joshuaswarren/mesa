@@ -648,6 +648,33 @@ struct hk_agx3_plan_args {
  * for the host. */
 #define HK_AGX3_M5_AABB_RECORD_B 48u
 
+/* An M5 QTB always covers a quad of lanes. For a partial quad only its
+ * present children use the QTB, while the root records its actual capacity. */
+#define HK_AGX3_M5_QTB_BLOCK_COUNT(children) (((children) + 3u) >> 2)
+#define HK_AGX3_M5_QTB_BLOCK(child) ((child) >> 2)
+#define HK_AGX3_M5_QTB_LANE(child) ((child) & 3u)
+
+/* Finite extents have binary32 exponents in [0, 254]. QTB exponents range
+ * from 1 to 247, so the step and its reciprocal are both normal. */
+#define HK_AGX3_M5_QTB_EXPONENT(extent_exp) \
+   ((extent_exp) > 8u ? (extent_exp) - 7u : 1u)
+#define HK_AGX3_M5_QTB_INV_STEP_BITS(exponent) ((254u - (exponent)) << 23)
+
+/* Six 7-bit coordinates above the low 22 header and index bits. The
+ * high Y bound straddles the two dwords. */
+#define HK_AGX3_M5_ROOT_BOUNDS_LO(hi) (((hi)[1] << 29) | ((hi)[2] << 22))
+#define HK_AGX3_M5_ROOT_BOUNDS_HI(lo, hi) \
+   (((lo)[0] << 25) | ((lo)[1] << 18) | ((lo)[2] << 11) | \
+    ((hi)[0] << 4) | ((hi)[1] >> 3))
+
+/* QTB coordinates run from vertex 3 to vertex 0, Z/Y/X within each. */
+#define HK_AGX3_M5_QTB_WORD0(v3, v2) \
+   ((v3)[2] | ((v3)[1] << 8) | ((v3)[0] << 16) | ((v2)[2] << 24))
+#define HK_AGX3_M5_QTB_WORD1(v2, v1) \
+   ((v2)[1] | ((v2)[0] << 8) | ((v1)[2] << 16) | ((v1)[1] << 24))
+#define HK_AGX3_M5_QTB_WORD2(v1, v0) \
+   ((v1)[0] | ((v0)[2] << 8) | ((v0)[1] << 16) | ((v0)[0] << 24))
+
 #define HK_AGX3_PLAN_ENCODE_DISPATCH 32u /* bytes after hk_agx3_plan_state */
 /* Single-workgroup fused planner limits (bvh/agx3_plan.comp).
  * 768 nodes (9 KiB shared scratch) keeps small TLAS/BLAS builds (<= 384 leaves)

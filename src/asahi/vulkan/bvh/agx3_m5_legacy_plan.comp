@@ -83,10 +83,11 @@ source_index(uint ir_id)
    if (ir_id == VK_BVH_INVALID_NODE)
       return 0xffffffffu;
    uint offset = ir_id_to_offset(ir_id), kind = ir_id_to_type(ir_id);
-   if (kind == leaf_kind() && offset < args.root_offset &&
-       offset % leaf_size() == 0) {
-      uint i = offset / leaf_size();
-      if (i < args.leaf_bound)
+   if (kind == leaf_kind() && offset < args.root_offset) {
+      uint size = leaf_size();
+      uint i = offset / size;
+      /* Check exact divisibility using the quotient we already computed. */
+      if (i < args.leaf_bound && i * size == offset)
          return i;
    }
    if (kind == vk_ir_node_internal && offset >= args.root_offset &&
@@ -435,7 +436,7 @@ emit(uint id)
                            ? 2u * count
                            : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
                                 ? (count * HK_AGX3_M5_AABB_RECORD_B + 63u) / 64u
-                                : count + (count + 3u) / 4u) : count;
+                                : count + HK_AGX3_M5_QTB_BLOCK_COUNT(count)) : count;
    uint first = atomicAdd(DEREF(args.state).next_slot, slots);
    if (slots > args.slot_bound || first > args.slot_bound - slots) {
       fail(HK_AGX3_PLAN_ALLOCATION);
@@ -755,7 +756,7 @@ emit_fused(uint id)
                            ? 2u * count
                            : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
                                 ? (count * HK_AGX3_M5_AABB_RECORD_B + 63u) / 64u
-                                : count + (count + 3u) / 4u) : count;
+                                : count + HK_AGX3_M5_QTB_BLOCK_COUNT(count)) : count;
    uint first = atomicAdd(s_next_slot, slots);
    if (slots > args.slot_bound || first > args.slot_bound - slots) {
       fail(HK_AGX3_PLAN_ALLOCATION);
