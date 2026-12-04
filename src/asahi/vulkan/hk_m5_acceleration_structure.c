@@ -979,11 +979,10 @@ hk_m5_native_build_config(VkDevice device,
     * sort. Every M5 build generates its leaves in hk_build_leaves_batched(),
     * so no build here takes the fused leaf+Morton path that 64-bit keys rule
     * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
-    * 0xFFFF for VK_BVH_INVALID_NODE), pack a 48-bit Morton code (16 bits per
-    * axis) and the 16-bit leaf index into a single 8-byte uint64_t so the
-    * workgroup merge sort stays within 8 KiB shared memory for full occupancy
-    * on G17S and cuts sort/consumer DRAM traffic by 33%. Larger TLAS builds
-    * fall back to the 12-byte 21-bit/axis key64_id_pair path. */
+    * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
+    * into 8 bytes. This keeps workgroup sort storage at 8 KiB. The runtime
+    * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
+    * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
        state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
       if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)

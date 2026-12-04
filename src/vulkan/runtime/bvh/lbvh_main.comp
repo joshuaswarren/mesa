@@ -44,7 +44,7 @@ longest_common_prefix(int32_t i, uint32_t key_i_lo, uint32_t key_i_hi, int32_t j
 
    if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
       key_packed64_pair packed_j = DEREF(INDEX(key_packed64_pair, args.src_ids, j));
-      /* Active packed64 keys carry a unique 16-bit leaf index in lo[15:0], so
+      /* Active packed64 keys carry a unique leaf index, so
        * distinct leaves i != j always have non-zero XOR difference. */
       uint32_t diff_hi = key_i_hi ^ packed_j.hi;
       uint32_t diff_lo = key_i_lo ^ packed_j.lo;

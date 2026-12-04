@@ -517,11 +517,20 @@ vk_prefix_scan(uvec4 ballot, REF(vk_prefix_scan_partition) partitions, uint32_t 
 #define VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS false
 #endif
 
+#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0)
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ((BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0)
+#else
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 false
+#endif
+
+#define VK_PACKED64_LEAF_MASK (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? \
+                               VK_PACKED64_MORTON17_LEAF_MASK : VK_PACKED64_INVALID_LEAF)
+
 uint32_t
 unpack_packed64_id(key_packed64_pair packed, uint32_t ir_leaf_stride, uint32_t ir_leaf_type)
 {
-   uint32_t leaf_index = packed.lo & 0xFFFFu;
-   if (leaf_index == VK_PACKED64_INVALID_LEAF)
+   uint32_t leaf_index = packed.lo & VK_PACKED64_LEAF_MASK;
+   if (leaf_index == VK_PACKED64_LEAF_MASK)
       return VK_BVH_INVALID_NODE;
    return pack_ir_node_id(leaf_index * ir_leaf_stride, ir_leaf_type);
 }

@@ -156,17 +156,25 @@ get_key_packed64(REF(vk_ir_header) header, VOID_REF bvh, uint32_t id, uint32_t l
    vec3 normalized_center = calculate_normalized_center(header, bvh, id);
    normalized_center = mix(clamp(normalized_center, vec3(0.0), vec3(1.0)),
                            vec3(0.0), isnan(normalized_center));
-   uint32_t qx = uint32_t(normalized_center.x * 65535.0);
-   uint32_t qy = uint32_t(normalized_center.y * 65535.0);
-   uint32_t qz = uint32_t(normalized_center.z * 65535.0);
+   float scale = VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 131071.0 : 65535.0;
+   uint32_t qx = uint32_t(normalized_center.x * scale);
+   uint32_t qy = uint32_t(normalized_center.y * scale);
+   uint32_t qz = uint32_t(normalized_center.z * scale);
+   uint32_t extra = 0;
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17) {
+      /* A 13-bit index leaves one more bit per Morton axis. */
+      extra = ((qx & 1u) << 15) | ((qy & 1u) << 14) | ((qz & 1u) << 13);
+      qx >>= 1;
+      qy >>= 1;
+      qz >>= 1;
+   }
    uint32_t m_hi = (morton_component8(qx >> 8) << 2) | (morton_component8(qy >> 8) << 1) |
                    morton_component8(qz >> 8);
    uint32_t m_lo = (morton_component8(qx & 0xFFu) << 2) | (morton_component8(qy & 0xFFu) << 1) |
                    morton_component8(qz & 0xFFu);
-   uint32_t lo = (m_lo << 16) | (leaf_index & 0xFFFFu);
+   uint32_t lo = (m_lo << 16) | extra | leaf_index;
    uint32_t hi = (m_hi << 8) | (m_lo >> 16);
-   /* INVALID_NODE ids must have INVALID_KEY (low 16 bits = VK_PACKED64_INVALID_LEAF)
-    * so all inactive leaves sort strictly after every active leaf. */
+   /* All inactive leaves sort strictly after every active leaf. */
    if (id == VK_BVH_INVALID_NODE) {
       lo = 0xFFFFFFFFu;
       hi = 0xFFFFFFFFu;
@@ -441,7 +449,7 @@ subgroup_bitonic_merge_step(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], u
 
          bool comparator;
 #ifdef MORTON_SORT_PACKED64
-         /* Packed 64-bit keys embed the unique 16-bit leaf index, so two
+         /* Packed 64-bit keys embed the unique leaf index, so two
           * elements are equal iff both are INVALID_KEY (identical bits).
           * A single unsigned < plus XOR with flip_comparator halves the
           * 64-bit comparison ALU in the unrolled bitonic merge network. */

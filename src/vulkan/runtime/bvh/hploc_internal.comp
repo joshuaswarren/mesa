@@ -48,8 +48,7 @@ delta(uint32_t index)
    if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
       key_packed64_pair left = DEREF(INDEX(key_packed64_pair, args.ids, left_index));
       key_packed64_pair right = DEREF(INDEX(key_packed64_pair, args.ids, right_index));
-      /* Active packed64 keys carry a unique 16-bit leaf index in lo[15:0], so
-       * left and right are strictly distinct for every pair of active leaves. */
+      /* The leaf index makes every active packed key distinct. */
       uint32_t diff_hi = left.hi ^ right.hi;
       uint32_t diff_lo = left.lo ^ right.lo;
       return diff_hi != 0u ? (64u + uint32_t(findMSB(diff_hi)))

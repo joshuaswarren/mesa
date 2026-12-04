@@ -810,15 +810,23 @@ ref_morton_component8(uint32_t x)
 }
 
 static uint64_t
-ref_pack_key64_u32(uint32_t qx, uint32_t qy, uint32_t qz, uint32_t leaf_index)
+ref_pack_key64_u32(uint32_t qx, uint32_t qy, uint32_t qz, uint32_t leaf_index,
+                   bool morton17)
 {
+   uint32_t extra = 0;
+   if (morton17) {
+      extra = ((qx & 1u) << 15) | ((qy & 1u) << 14) | ((qz & 1u) << 13);
+      qx >>= 1;
+      qy >>= 1;
+      qz >>= 1;
+   }
    uint32_t m_hi = (ref_morton_component8(qx >> 8) << 2) |
                    (ref_morton_component8(qy >> 8) << 1) |
                    ref_morton_component8(qz >> 8);
    uint32_t m_lo = (ref_morton_component8(qx & 0xFFu) << 2) |
                    (ref_morton_component8(qy & 0xFFu) << 1) |
                    ref_morton_component8(qz & 0xFFu);
-   uint32_t lo = (m_lo << 16) | (leaf_index & 0xFFFFu);
+   uint32_t lo = (m_lo << 16) | extra | leaf_index;
    uint32_t hi = (m_hi << 8) | (m_lo >> 16);
    return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
@@ -1137,7 +1145,7 @@ sim_morton_sort_packed64(const uint64_t *in_keys, uint64_t *out_keys, uint32_t k
 }
 
 static void
-verify_morton_sort_packed64_sim(uint32_t n, uint32_t mode)
+verify_morton_sort_packed64_sim(uint32_t n, uint32_t mode, bool morton17)
 {
    uint64_t *in_keys = n ? calloc(n, sizeof(uint64_t)) : NULL;
    uint64_t *got = n ? calloc(n, sizeof(uint64_t)) : NULL;
@@ -1148,17 +1156,17 @@ verify_morton_sort_packed64_sim(uint32_t n, uint32_t mode)
       if (mode == 0u) {
          /* Random active keys. */
          rng = rng * 1664525u + 1013904223u;
-         uint32_t qx = rng >> 16;
+         uint32_t qx = rng >> (morton17 ? 15 : 16);
          rng = rng * 1664525u + 1013904223u;
-         uint32_t qy = rng >> 16;
+         uint32_t qy = rng >> (morton17 ? 15 : 16);
          rng = rng * 1664525u + 1013904223u;
-         uint32_t qz = rng >> 16;
-         in_keys[i] = ref_pack_key64_u32(qx, qy, qz, i);
+         uint32_t qz = rng >> (morton17 ? 15 : 16);
+         in_keys[i] = ref_pack_key64_u32(qx, qy, qz, i, morton17);
       } else if (mode == 1u) {
          /* All-identical Morton codes + mixed inactive leaves. */
          rng = rng * 1664525u + 1013904223u;
          in_keys[i] = ((rng & 3u) == 0u) ? UINT64_MAX
-                                         : ref_pack_key64_u32(0x8000u, 0x8000u, 0x8000u, i);
+                                         : ref_pack_key64_u32(0x8000u, 0x8000u, 0x8000u, i, morton17);
       } else {
          /* c1601_probe geometry: half tight cluster (spacing 3), half spread (spacing 2e4). */
          uint32_t half = n / 2u;
@@ -1176,10 +1184,11 @@ verify_morton_sort_packed64_sim(uint32_t n, uint32_t mode)
          float max_x = (n - half > 1u) ? (float)(n - half - 1u) * 20000.0f + 50.0f : 100.0f;
          float max_y = 31.0f * 20000.0f + 50.0f;
          float max_z = 31.0f * 20000.0f + 50.0f;
-         uint32_t qx = (uint32_t)(ref_clamp_norm(cx / max_x) * 65535.0f);
-         uint32_t qy = (uint32_t)(ref_clamp_norm(cy / max_y) * 65535.0f);
-         uint32_t qz = (uint32_t)(ref_clamp_norm(cz / max_z) * 65535.0f);
-         in_keys[i] = ref_pack_key64_u32(qx, qy, qz, i);
+         float scale = morton17 ? 131071.0f : 65535.0f;
+         uint32_t qx = (uint32_t)(ref_clamp_norm(cx / max_x) * scale);
+         uint32_t qy = (uint32_t)(ref_clamp_norm(cy / max_y) * scale);
+         uint32_t qz = (uint32_t)(ref_clamp_norm(cz / max_z) * scale);
+         in_keys[i] = ref_pack_key64_u32(qx, qy, qz, i, morton17);
       }
    }
 
@@ -1287,13 +1296,13 @@ check_m5_packed64_tlas(void)
     *    64-bit expand_bits16 across all 65536 values on each axis. */
    for (uint32_t v = 0; v <= 0xFFFFu; ++v) {
       uint32_t leaf = v == 0xFFFFu ? 0xFFFDu : v;
-      assert(ref_pack_key64_u32(v, 0u, 0u, leaf) ==
+      assert(ref_pack_key64_u32(v, 0u, 0u, leaf, false) ==
              ((ref_morton_code48(v, 0u, 0u) << 16) | leaf));
-      assert(ref_pack_key64_u32(0u, v, 0u, leaf) ==
+      assert(ref_pack_key64_u32(0u, v, 0u, leaf, false) ==
              ((ref_morton_code48(0u, v, 0u) << 16) | leaf));
-      assert(ref_pack_key64_u32(0u, 0u, v, leaf) ==
+      assert(ref_pack_key64_u32(0u, 0u, v, leaf, false) ==
              ((ref_morton_code48(0u, 0u, v) << 16) | leaf));
-      assert(ref_pack_key64_u32(v, v ^ 0x5A5Au, 0xFFFFu - v, leaf) ==
+      assert(ref_pack_key64_u32(v, v ^ 0x5A5Au, 0xFFFFu - v, leaf, false) ==
              ((ref_morton_code48(v, v ^ 0x5A5Au, 0xFFFFu - v) << 16) | leaf));
    }
 
@@ -1308,7 +1317,26 @@ check_m5_packed64_tlas(void)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sort_sizes); ++i) {
       for (uint32_t mode = 0; mode < 3u; ++mode)
-         verify_morton_sort_packed64_sim(sort_sizes[i], mode);
+         verify_morton_sort_packed64_sim(sort_sizes[i], mode, false);
+   }
+
+   /* A 17-bit coordinate uses one more bit on each axis while the highest
+    * legal 13-bit leaf index stays below the all-ones sentinel. */
+   uint32_t max_leaf17 = VK_PACKED64_MORTON17_LEAF_MASK - 1u;
+   assert(ref_pack_key64_u32(0x1FFFFu, 0x1FFFFu, 0x1FFFFu, max_leaf17, true) ==
+          UINT64_MAX - 1u);
+   for (uint32_t v = 0; v <= 0x1FFFFu; ++v) {
+      uint64_t spread = (ref_expand_bits16(v >> 1) << 3) | (v & 1u);
+      assert(ref_pack_key64_u32(v, 0, 0, max_leaf17, true) ==
+             ((spread << 15) | max_leaf17));
+      assert(ref_pack_key64_u32(0, v, 0, max_leaf17, true) ==
+             ((spread << 14) | max_leaf17));
+      assert(ref_pack_key64_u32(0, 0, v, max_leaf17, true) ==
+             ((spread << 13) | max_leaf17));
+   }
+   for (uint32_t mode = 0; mode < 3u; ++mode) {
+      verify_morton_sort_packed64_sim(513, mode, true);
+      verify_morton_sort_packed64_sim(VK_PACKED64_MORTON17_LEAF_MASK, mode, true);
    }
 }
 
