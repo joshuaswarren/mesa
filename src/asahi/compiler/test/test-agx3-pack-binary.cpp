@@ -21739,3 +21739,36 @@ TEST_F(AGX3PackBinary, StagedSampleUsesOneCarrierForRegisterAndBankWaits)
                 code.end()) << "enc=" << enc;
    }
 }
+
+TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      /* Async load produces r4:r5 (coordinates), followed by an unrelated
+       * synchronous uniform-float ALU before the staged texture_sample.
+       * Keep the ALU able to run while the load is still in flight. */
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 3, 0, false);
+      agx_fadd_to(b, agx_register(12, AGX_SIZE_32),
+                  agx_register(10, AGX_SIZE_32),
+                  agx_uniform(8, AGX_SIZE_32));
+      agx_index dst = agx_register(20, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coords = agx_register(4, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_texture_sample_to(
+         b, dst, coords, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+   }
+}
