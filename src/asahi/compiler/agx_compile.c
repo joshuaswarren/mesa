@@ -8159,6 +8159,24 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[2] = agx_mov_imm(&b, 32, fui(value));
       }
 
+      /* AGX3B's immediate-operand FMUL forms carry no saturate bit. Materialize
+       * any immediate operand that reaches a saturated FMUL so the register or
+       * uniform saturate forms encode it cleanly. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FMUL && I->saturate && I->nr_dests == 1 &&
+          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            float value = agx_minifloat_decode(I->src[s].value);
+            if (I->src[s].abs)
+               value = fabsf(value);
+            if (I->src[s].neg)
+               value = -value;
+            I->src[s] = agx_mov_imm(&b, 32, fui(value));
+         }
+      }
+
       /* AGX3's integer compare-select names an immediate comparand in eight
        * bits (agx3_pack_binary.c). A wider constant goes through a register
        * of the other comparand's width. */
