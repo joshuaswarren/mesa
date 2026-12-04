@@ -723,7 +723,8 @@ hk_m5_get_as_size(VkDevice _device,
       /* A valid layout bounds node_bound well below 2^26, so the plan's
        * 32-bit size cannot wrap. */
       if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
-         return hk_m5_plan_offset(state) + HK_M5_PLAN_BYTES(layout.node_bound);
+         return hk_m5_plan_offset(state) +
+                HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count);
       return layout.as_bytes +
          (vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR
              ? (uint64_t)state->leaf_node_count * 80 : 0);
@@ -898,13 +899,8 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
    case HK_M5_REFIT_PREPARE:
       if (src == dst) {
          out->plan_copy = 0;
-         if (hk_m5_direct_triangle_update(state)) {
-            out->retained = 0;
-            *threads = layout.node_bound - state->leaf_node_count;
-         } else {
-            *threads = MAX2(layout.node_bound - state->leaf_node_count,
-                            sizeof(struct vk_ir_header) / 4);
-         }
+         *threads = MAX2(layout.node_bound - state->leaf_node_count,
+                         sizeof(struct vk_ir_header) / 4);
          break;
       }
       FALLTHROUGH;
@@ -913,7 +909,7 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
                state->internal_node_count * sizeof(struct vk_ir_box_node)) / 4);
       break;
    case HK_M5_REFIT_COPY_PLAN:
-      *threads = HK_M5_PLAN_BYTES(layout.node_bound) / 4;
+      *threads = HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count) / 4;
       break;
    default:
       /* Saving and refitting: a thread per IR node, which covers every
@@ -1250,17 +1246,18 @@ hk_m5_update_direct_triangles(VkCommandBuffer commandBuffer,
       }
       const uint64_t retained_offset = hk_agx3_retained_offset(state);
       const uint64_t plan_offset = hk_m5_plan_offset(state);
+      const uint64_t plan = vk_acceleration_structure_get_va(dst) + plan_offset;
       tasks[u] = (struct hk_m5_direct_refit_task){
-         .plan = vk_acceleration_structure_get_va(dst) + plan_offset,
+         .plan = plan,
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .output_bvh = hk_as_native_va(dst),
-         .arrivals = scratch + state->scratch.size,
+         .arrivals = plan + HK_M5_PLAN_ARRIVALS(layout.node_bound),
          .node_status = encode + layout.node_status,
          .envelope_status = encode + layout.envelope_status,
          .geometries = geom_table.gpu,
          .retained_offset = retained_offset,
          .retained_bytes = plan_offset - retained_offset +
-                           HK_M5_PLAN_BYTES(layout.node_bound),
+                           HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count),
          .root_offset = state->leaf_node_count * sizeof(struct vk_ir_triangle_node),
          .leaf_bound = state->leaf_node_count,
          .node_bound = layout.node_bound,
@@ -1570,7 +1567,8 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
             struct hk_m5_build_item *item = &items[item_count - 1];
             item->retained_offset = hk_agx3_retained_offset(state);
             item->retained_bytes = hk_m5_plan_offset(state) -
-               item->retained_offset + HK_M5_PLAN_BYTES(layout.node_bound);
+               item->retained_offset +
+               HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count);
          }
       }
       if (item_count) {

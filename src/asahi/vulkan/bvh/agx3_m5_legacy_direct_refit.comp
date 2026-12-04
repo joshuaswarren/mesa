@@ -539,6 +539,10 @@ main()
             }
          }
 
+         /* Every reader must acquire the final arrival before lane zero
+          * clears the counter for the next synchronized update. */
+         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, 0, 0);
+
          uint iqbad = subgroupClusteredOr(ibad, 4u);
          uint iloaded_bad = iqbad | subgroupShuffleXor(iqbad, 4u);
          vec3 iblo = subgroupClusteredMin(ilo, 4u);
@@ -573,6 +577,11 @@ main()
                   DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, climb)) = HK_AGX3_LEAF_SUCCESS;
             }
             if (lane == 0u) {
+               uint counter = (uint(DEREF(ijob_ref).intermediate_bvh) -
+                               DEREF(task_ref).root_offset) / SIZEOF(vk_ir_box_node);
+               atomicStore(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 0u,
+                           gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                           gl_SemanticsRelease | gl_SemanticsMakeAvailable);
                uint iparent = uint(DEREF(ijob_ref).output_bvh >> 1);
                if (iparent == ~0u) {
                   write_envelope(DEREF(task_ref), in_lo, in_hi, false);

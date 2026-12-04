@@ -51,7 +51,7 @@ void refit(uint id)
       /* The M5 retained copy covers the whole internal node capacity. */
       uint words = header_words + internal_bound * (SIZEOF(vk_ir_box_node) / 4);
       if (args.phase == HK_M5_REFIT_PREPARE && args.plan_copy == 0ul)
-         words = retained_base == 0ul ? 0u : header_words;
+         words = header_words;
       if (id < words) {
          uint64_t addr = id < header_words ? uint64_t(args.header) + uint64_t(id)*4ul
             : args.intermediate_bvh + uint64_t(args.root_offset) + uint64_t(id-header_words)*4ul;
@@ -71,6 +71,10 @@ void refit(uint id)
    }
 
    if (args.phase == HK_M5_REFIT_SAVE_PLAN) {
+      if (id < HK_M5_PLAN_ARRIVAL_WORDS(args.node_bound, args.leaf_bound)) {
+         uint64_t arrivals = args.plan + uint64_t(HK_M5_PLAN_ARRIVALS(args.node_bound));
+         DEREF(INDEX(uint32_t, arrivals, id)) = 0;
+      }
       /* Planning set every node's parent; inactive leaves and the root keep
        * the ~0 it started from. */
       hk_agx3_plan_state state = DEREF(REF(hk_agx3_plan_state)(args.plan_state));
@@ -109,7 +113,7 @@ void refit(uint id)
    }
 
    if (args.phase == HK_M5_REFIT_COPY_PLAN) {
-      if (id < HK_M5_PLAN_BYTES(args.node_bound) / 4u)
+      if (id < HK_M5_PLAN_BYTES(args.node_bound, args.leaf_bound) / 4u)
          DEREF(INDEX(uint32_t, args.plan_copy, id)) = DEREF(INDEX(uint32_t, args.plan, id));
       return;
    }

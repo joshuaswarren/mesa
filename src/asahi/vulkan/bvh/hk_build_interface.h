@@ -291,14 +291,21 @@ struct hk_agx3_refit_args {
 /* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
  * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
  * node (~0 for the root and for leaves in no node), then node_bound
- * hk_agx3_leaf_jobs (their IR and image addresses are stale). */
+ * hk_agx3_leaf_jobs (their IR and image addresses are stale), then one
+ * self-resetting arrival word per possible internal IR node. The tail is
+ * padded to eight bytes for the AS copy and serialization kernels. */
 #define HK_M5_PLAN_STATE    0u
 #define HK_M5_PLAN_ENVELOPE 32u
 #define HK_M5_PLAN_PARENTS  80u
 #define HK_M5_PLAN_JOBS(node_bound)                                            \
    ((HK_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
-#define HK_M5_PLAN_BYTES(node_bound)                                           \
+#define HK_M5_PLAN_ARRIVALS(node_bound)                                        \
    (HK_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+#define HK_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound)                        \
+   (((node_bound) - (leaf_bound) + 1u) & ~1u)
+#define HK_M5_PLAN_BYTES(node_bound, leaf_bound)                                \
+   (HK_M5_PLAN_ARRIVALS(node_bound) +                                           \
+    4u * HK_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound))
 
 struct hk_m5_refit_args {
    /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
