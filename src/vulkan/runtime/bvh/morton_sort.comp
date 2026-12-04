@@ -174,6 +174,11 @@ get_key_packed64(REF(vk_ir_header) header, VOID_REF bvh, uint32_t id, uint32_t l
                    morton_component8(qz & 0xFFu);
    uint32_t lo = (m_lo << 16) | extra | leaf_index;
    uint32_t hi = (m_hi << 8) | (m_lo >> 16);
+   /* Reserve the all-ones key for inactive leaves and padding. Move the
+    * single colliding active key down by one Morton step, preserving its ID. */
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 && (hi & lo) == 0xFFFFFFFFu)
+      lo ^= VK_PACKED64_MORTON17_MAX_LEAVES;
+
    /* All inactive leaves sort strictly after every active leaf. */
    if (id == VK_BVH_INVALID_NODE) {
       lo = 0xFFFFFFFFu;

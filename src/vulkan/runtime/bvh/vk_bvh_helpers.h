@@ -530,7 +530,9 @@ uint32_t
 unpack_packed64_id(key_packed64_pair packed, uint32_t ir_leaf_stride, uint32_t ir_leaf_type)
 {
    uint32_t leaf_index = packed.lo & VK_PACKED64_LEAF_MASK;
-   if (leaf_index == VK_PACKED64_LEAF_MASK)
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17
+          ? (packed.lo & packed.hi) == 0xFFFFFFFFu
+          : leaf_index == VK_PACKED64_INVALID_LEAF)
       return VK_BVH_INVALID_NODE;
    return pack_ir_node_id(leaf_index * ir_leaf_stride, ir_leaf_type);
 }

@@ -269,8 +269,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       state->config.build_flags |= VK_BUILD_FLAG_64BIT_KEYS;
    if (state->config.packed_u64_keys) {
       state->config.build_flags |= VK_BUILD_FLAG_PACKED_64BIT_KEYS;
-      /* The all-ones index is reserved for inactive leaves. */
-      if (leaf_count <= VK_PACKED64_MORTON17_LEAF_MASK)
+      if (leaf_count <= VK_PACKED64_MORTON17_MAX_LEAVES)
          state->config.build_flags |= VK_BUILD_FLAG_PACKED_64BIT_MORTON17;
    }
    if (state->config.late_pair_compression)
