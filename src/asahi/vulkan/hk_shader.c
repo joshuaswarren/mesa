@@ -5700,6 +5700,26 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
    if (!leaf || leaf->modes != nir_var_mem_global)
       return false;
 
+   /* The direct-refit importer versions its decoder and sibling-bounds
+    * reader before inlining. The empty arm keeps native loads. */
+   bool known_nonempty = false;
+   for (nir_cf_node *node = &intr->instr.block->cf_node;
+        b->shader->info.internal && node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *branch = nir_cf_node_as_if(node->parent);
+      nir_instr *condition = nir_def_instr(branch->condition.ssa);
+      if (condition->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(condition)->intrinsic !=
+             nir_intrinsic_load_physical_sparse_nonempty_agx)
+         continue;
+      foreach_list_typed(nir_cf_node, child, node, &branch->then_list)
+         known_nonempty |= child == node;
+      if (!known_nonempty)
+         return false;
+      break;
+   }
+
    nir_deref_path path;
    nir_deref_path_init(&path, leaf, NULL);
    nir_deref_instr *root = path.path[0];
@@ -5738,8 +5758,11 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
    }
    nir_def *components[NIR_MAX_VEC_COMPONENTS];
    nir_def *direct[NIR_MAX_VEC_COMPONENTS];
-   nir_def *count = nir_load_global_constant(b, 1, 32, map, .align_mul = 4);
-   nir_if *sparse_if = nir_push_if(b, nir_ine_imm(b, count, 0));
+   nir_if *sparse_if = NULL;
+   if (!known_nonempty) {
+      nir_def *count = nir_load_global_constant(b, 1, 32, map, .align_mul = 4);
+      sparse_if = nir_push_if(b, nir_ine_imm(b, count, 0));
+   }
    for (unsigned c = 0; c < intr->def.num_components; c++) {
       nir_def *parts[2];
       for (unsigned u = 0; u < units; u++) {
@@ -5751,9 +5774,12 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *page = nir_ushr_imm(b, relative, 14);
          nir_def *word = nir_bcsel(b, valid, nir_ushr_imm(b, page, 5),
                                    nir_imm_int64(b, 0));
-         nir_def *entry = nir_load_global_constant(
-            b, 1, 32, nir_iadd_imm(b, nir_iadd(b, map, nir_ishl_imm(b, word, 2)), 16),
-            .align_mul = 4);
+         nir_def *entry_addr =
+            nir_iadd_imm(b, nir_iadd(b, map, nir_ishl_imm(b, word, 2)), 16);
+         /* Keep bitmap reads inside the versioned sparse arm. */
+         nir_def *entry = known_nonempty
+            ? nir_load_global(b, 1, 32, entry_addr, .align_mul = 4)
+            : nir_load_global_constant(b, 1, 32, entry_addr, .align_mul = 4);
          nir_def *mask = nir_ishl(b, nir_imm_int(b, 1),
             nir_iand_imm(b, nir_u2u32(b, page), 31));
          nir_def *nonresident = nir_iand(b, valid,
@@ -5769,20 +5795,22 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
          ? nir_pack_64_2x32(b, nir_vec2(b, parts[0], parts[1]))
          : bits == 1 ? nir_ine_imm(b, parts[0], 0) : parts[0];
    }
-   nir_push_else(b, sparse_if);
-   for (unsigned c = 0; c < intr->def.num_components; c++) {
-      const unsigned byte = c * (stride ? stride : memory_bits / 8);
-      direct[c] = nir_load_global(b, 1, memory_bits,
-         nir_iadd_imm(b, address, byte),
-         .align_mul = align_mul,
-         .align_offset = (align_offset + byte) % align_mul,
-         .access = nir_intrinsic_access(intr));
-      if (bits == 1)
-         direct[c] = nir_ine_imm(b, direct[c], 0);
+   if (sparse_if) {
+      nir_push_else(b, sparse_if);
+      for (unsigned c = 0; c < intr->def.num_components; c++) {
+         const unsigned byte = c * (stride ? stride : memory_bits / 8);
+         direct[c] = nir_load_global(b, 1, memory_bits,
+            nir_iadd_imm(b, address, byte),
+            .align_mul = align_mul,
+            .align_offset = (align_offset + byte) % align_mul,
+            .access = nir_intrinsic_access(intr));
+         if (bits == 1)
+            direct[c] = nir_ine_imm(b, direct[c], 0);
+      }
+      nir_pop_if(b, sparse_if);
+      for (unsigned c = 0; c < intr->def.num_components; c++)
+         components[c] = nir_if_phi(b, components[c], direct[c]);
    }
-   nir_pop_if(b, sparse_if);
-   for (unsigned c = 0; c < intr->def.num_components; c++)
-      components[c] = nir_if_phi(b, components[c], direct[c]);
    nir_def_rewrite_uses(&intr->def,
                         nir_vec(b, components, intr->def.num_components));
    nir_instr_remove(&intr->instr);
@@ -5790,6 +5818,23 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+
+static bool
+lower_sparse_refit_condition(nir_builder *b, nir_intrinsic_instr *intr,
+                             UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_physical_sparse_nonempty_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *slot = nir_iadd_imm(b, nir_load_root_agx(b),
+                              hk_root_descriptor_offset(physical_sparse_map));
+   nir_def *map = nir_load_global_constant(b, 1, 64, slot, .align_mul = 8);
+   /* The physical sparse map starts with its nonresident page count. */
+   nir_def *count = nir_load_global_constant(b, 1, 32, map, .align_mul = 4);
+   nir_def_replace(&intr->def, nir_ine_imm(b, count, 0));
+   return true;
+}
 
 /*
  * Sparse residency for a texel buffer on G13 and G14.
@@ -8309,6 +8354,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       if (!defer_sparse_bda) {
          NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
                   lower_physical_sparse_load, nir_metadata_none, NULL);
+         if (nir->info.internal) {
+            NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+                     lower_sparse_refit_condition, nir_metadata_none, NULL);
+         }
       }
    }
 

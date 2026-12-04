@@ -59,6 +59,13 @@ layout(buffer_reference, buffer_reference_align = 4, scalar) buffer refit_bounds
    nonprivate vk_aabb value;
 };
 
+/* This read follows the final arrival's acquire. */
+vk_aabb
+read_refit_child_bounds(uint64_t address)
+{
+   return refit_bounds(address).value;
+}
+
 bool
 finite(float x)
 {
@@ -333,22 +340,11 @@ load_vertex_direct(uint64_t addr)
 }
 #endif
 
+/* The driver versions this read region before inlining. */
 void
-load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
-                     out vec3 v0, out vec3 v1, out vec3 v2,
-                     out uint geometry_id, out uint primitive_id,
-                     out uint tri_type)
+decode_refit_triangle(vk_bvh_geometry_data geom, uint primitive_id,
+                      out vec3 v0, out vec3 v1, out vec3 v2)
 {
-   uint lo = 0u, hi = task.geometry_count;
-   while (hi - lo > 1u) {
-      uint mid = lo + (hi - lo) / 2u;
-      if (DEREF(INDEX(vk_bvh_geometry_data, task.geometries, mid)).first_id <= tri_id)
-         lo = mid;
-      else
-         hi = mid;
-   }
-   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, lo));
-   primitive_id = tri_id - geom.first_id;
 #if defined(HK_M5_DIRECT_REFIT_FAST_F32) || defined(HK_M5_DIRECT_REFIT_FAST_F16)
    uvec3 indices = primitive_id * 3u + uvec3(0u, 1u, 2u);
    if (geom.index_format == VK_INDEX_TYPE_UINT16) {
@@ -391,6 +387,25 @@ load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
       v1 = vec3(0.0);
       v2 = vec3(0.0);
    }
+}
+
+void
+load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
+                     out vec3 v0, out vec3 v1, out vec3 v2,
+                     out uint geometry_id, out uint primitive_id,
+                     out uint tri_type)
+{
+   uint lo = 0u, hi = task.geometry_count;
+   while (hi - lo > 1u) {
+      uint mid = lo + (hi - lo) / 2u;
+      if (DEREF(INDEX(vk_bvh_geometry_data, task.geometries, mid)).first_id <= tri_id)
+         lo = mid;
+      else
+         hi = mid;
+   }
+   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, lo));
+   primitive_id = tri_id - geom.first_id;
+   decode_refit_triangle(geom, primitive_id, v0, v1, v2);
    geometry_id = geom.geometry_id & ~VK_GEOMETRY_OPAQUE;
    tri_type = (geom.geometry_id & VK_GEOMETRY_OPAQUE) != 0u ? 8u : 16u;
 }
@@ -609,8 +624,9 @@ main()
                                  gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                  gl_SemanticsAcquire | gl_SemanticsMakeVisible) != icount) {
                }
-               vk_aabb cb = refit_bounds(DEREF(task_ref).intermediate_bvh +
-                  uint64_t(DEREF(ijob_ref).triangle_offsets[lane])).value;
+               vk_aabb cb = read_refit_child_bounds(
+                  DEREF(task_ref).intermediate_bvh +
+                  uint64_t(DEREF(ijob_ref).triangle_offsets[lane]));
                ilo = cb.min;
                ihi = cb.max;
                for (uint a = 0u; a < 3u; ++a) {

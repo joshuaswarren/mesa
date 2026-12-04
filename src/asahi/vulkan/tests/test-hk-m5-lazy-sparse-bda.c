@@ -29,6 +29,7 @@
 #include "asahi/vulkan/hk_descriptor_set_layout.h"
 #include "asahi/vulkan/hk_device.h"
 #include "asahi/vulkan/hk_instance.h"
+#include "asahi/vulkan/hk_m5_acceleration_structure.h"
 #include "asahi/vulkan/hk_physical_device.h"
 #include "asahi/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
@@ -396,6 +397,56 @@ compile_compute(struct hk_device *dev, nir_shader *nir)
 }
 
 static void
+check_direct_refit(struct hk_device *dev)
+{
+   static const uint32_t generic[] = {
+#include "bvh/hk_agx3_m5_legacy_direct_refit.spv.h"
+   };
+   static const uint32_t f32[] = {
+#include "bvh/hk_agx3_m5_legacy_direct_refit_f32.spv.h"
+   };
+   static const uint32_t f16[] = {
+#include "bvh/hk_agx3_m5_legacy_direct_refit_f16.spv.h"
+   };
+   const VkShaderModuleCreateInfo modules[] = {
+      {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(generic), generic},
+      {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(f32), f32},
+      {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(f16), f16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(modules); i++) {
+      const VkPipelineShaderStageCreateInfo stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &modules[i],
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      };
+      nir_shader *nir;
+      CHECK(hk_m5_direct_refit_stage_to_nir(&dev->vk, &stage, &nir) == VK_SUCCESS);
+
+      unsigned versioned_reads = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_physical_sparse_nonempty_agx) {
+               nir_foreach_if_use(use, &intr->def)
+                  versioned_reads++;
+            }
+         }
+      }
+      CHECK(versioned_reads == 2);
+
+      dev->vk.shader_ops->preprocess_nir(dev->vk.physical, nir,
+                                          &vk_robustness_disabled);
+      struct hk_api_shader *shader = compile_compute(dev, nir);
+      CHECK(instrs(shader) > 0 && shader->sparse_bda_source == NULL);
+      hk_api_shader_destroy(&dev->vk, &shader->vk, &dev->vk.alloc);
+   }
+}
+
+static void
 check_chip(enum agx_chip chip)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
@@ -404,6 +455,11 @@ check_chip(enum agx_chip chip)
    CHECK(instance && pdev && dev);
 
    instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
    pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
    pdev->vk.instance = &instance->vk;
    pdev->dev.chip = chip;
@@ -416,6 +472,8 @@ check_chip(enum agx_chip chip)
    pdev->vk.properties.maxSubgroupSize = 32;
    pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
    pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
    memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
    memset(&pdev->vk.supported_extensions, 1, sizeof(pdev->vk.supported_extensions));
 
@@ -441,6 +499,8 @@ check_chip(enum agx_chip chip)
    CHECK(memcmp(hash_unguarded, hash_guarded, sizeof(blake3_hash)) != 0);
 
    p_atomic_set(&pdev->sparse_bda_residency, 0);
+
+   check_direct_refit(dev);
 
    /* 2. Unguarded fast path for BDA shader; non-BDA shader keeps no source. */
    struct hk_api_shader *non_bda = compile_compute(dev, build_non_bda_compute_shader());

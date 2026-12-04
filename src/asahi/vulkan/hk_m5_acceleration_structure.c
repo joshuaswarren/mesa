@@ -18,6 +18,7 @@
 #include "hk_m5_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
 #include "util/u_debug.h"
+#include "compiler/nir/nir_builder.h"
 #include "util/cache_ops.h"
 #include "util/u_atomic.h"
 
@@ -26,12 +27,14 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_shader.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
 #include "vk_acceleration_structure.h"
 #include "vk_common_entrypoints.h"
 #include "vk_meta.h"
+#include "vk_pipeline.h"
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_format.h"
@@ -404,6 +407,61 @@ static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
               "the traversal prefetches a whole box node before it knows the "
               "node type, so no node may be larger than one");
 
+static bool
+version_refit_read(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_call)
+      return false;
+
+   const char *name = nir_instr_as_call(instr)->callee->name;
+   const char decode[] = "decode_refit_triangle(";
+   const char bounds[] = "read_refit_child_bounds(";
+   if (!name || (strncmp(name, decode, sizeof(decode) - 1) &&
+                 strncmp(name, bounds, sizeof(bounds) - 1)))
+      return false;
+
+   /* These two helpers only read memory and write their return values.
+    * Inlining and SSA conversion merge those values after the branch.
+    */
+   b->cursor = nir_before_instr(instr);
+   nir_if *branch = nir_push_if(b, nir_load_physical_sparse_nonempty_agx(b));
+   branch->control = nir_selection_control_dont_flatten;
+   nir_builder_instr_insert(b, nir_instr_clone(b->shader, instr));
+   nir_push_else(b, branch);
+   nir_instr_move(b->cursor, instr);
+   nir_pop_if(b, branch);
+   return true;
+}
+
+static bool
+version_refit_reads(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, version_refit_read,
+                                       nir_metadata_none, NULL);
+}
+
+VkResult
+hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
+                                const VkPipelineShaderStageCreateInfo *stage,
+                                nir_shader **nir)
+{
+   struct vk_pipeline_robustness_state rs;
+   vk_pipeline_robustness_state_fill(&device->robustness_state, &rs, NULL, NULL);
+   struct spirv_to_nir_options spirv =
+      hk_get_spirv_options(device->physical, MESA_SHADER_COMPUTE, &rs);
+   spirv.nir_pre_inline = version_refit_reads;
+   const struct nir_shader_compiler_options *options =
+      device->shader_ops->get_nir_options(device->physical, MESA_SHADER_COMPUTE,
+                                          &rs);
+   VkResult result = vk_pipeline_shader_stage_to_nir(device, 0, stage, &spirv,
+                                                      options, NULL, nir);
+   /* Refit selects its sparse path at execution time. Avoid the
+    * application shader's deferred sparse twin for this meta pipeline. */
+   if (result == VK_SUCCESS)
+      (*nir)->info.internal = true;
+   return result;
+}
+
 static VkResult
 get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
                  uint32_t spv_size, unsigned push_constant_size,
@@ -433,7 +491,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
       .codeSize = spv_size,
       .pCode = spv,
    };
-   const VkComputePipelineCreateInfo pipeline_info = {
+   VkComputePipelineCreateInfo pipeline_info = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage =
          {
@@ -445,8 +503,24 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
       .layout = *layout,
    };
 
-   return vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &pipeline_info,
-                                          name, key_size, pipeline);
+   VkPipelineShaderStageNirCreateInfoMESA builtin = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+   };
+   const bool direct_refit = spv == agx3_direct_refit_spv ||
+      spv == agx3_direct_refit_f32_spv || spv == agx3_direct_refit_f16_spv;
+   if (direct_refit && dev->vk.enabled_features.sparseResidencyBuffer &&
+       agx_chip_g17_m5(dev->dev.chip)) {
+      result = hk_m5_direct_refit_stage_to_nir(&dev->vk, &pipeline_info.stage,
+                                               &builtin.nir);
+      if (result != VK_SUCCESS)
+         return result;
+      pipeline_info.stage.pNext = &builtin;
+   }
+
+   result = vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &pipeline_info,
+                                            name, key_size, pipeline);
+   ralloc_free(builtin.nir);
+   return result;
 }
 
 struct hk_m5_build_item {

@@ -124,3 +124,9 @@ hk_m5_encode_scratch_size(VkDevice _device,
 VkDeviceSize
 hk_m5_update_scratch_size(VkDevice device,
                           const struct vk_acceleration_structure_build_state *state);
+
+struct nir_shader;
+VkResult
+hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
+                                const VkPipelineShaderStageCreateInfo *stage,
+                                struct nir_shader **nir);
