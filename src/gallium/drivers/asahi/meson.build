@@ -838,7 +838,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g17p']
+  foreach chip : ['g13g', 'g16g', 'g17p']
     test(
       'asahi-' + chip + '-image-copy-buffer',
       prog_python,
