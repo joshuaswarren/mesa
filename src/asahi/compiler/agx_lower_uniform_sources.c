@@ -784,41 +784,144 @@ agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I)
    return !ctx->key->dev.emit_agx3d && m5_native_isel_uniform(ctx, I);
 }
 
+static bool
+agx3_reverse_icond(enum agx_icond in, enum agx_icond *rev)
+{
+   switch (in) {
+   case AGX_ICOND_UEQ:
+   case AGX_ICOND_SEQ:
+      *rev = in;
+      return true;
+   case AGX_ICOND_ULT: *rev = AGX_ICOND_UGT; return true;
+   case AGX_ICOND_UGT: *rev = AGX_ICOND_ULT; return true;
+   case AGX_ICOND_SLT: *rev = AGX_ICOND_SGT; return true;
+   case AGX_ICOND_SGT: *rev = AGX_ICOND_SLT; return true;
+   default:
+      return false;
+   }
+}
+
+/* Whether an M5 integer select encodes with the uniform operands in `keep`
+ * read in place and the others copied to plain GPRs of the same width. */
+static bool
+m5_native_isel_uniforms(const agx_context *ctx, const agx_instr *I,
+                        const bool keep[4])
+{
+   agx_instr candidate = *I;
+   agx_index sources[4];
+   memcpy(sources, I->src, sizeof(sources));
+   candidate.src = sources;
+   for (unsigned i = 0; i < 4; ++i) {
+      if (sources[i].type == AGX_INDEX_UNIFORM && !keep[i]) {
+         agx_index copy = agx_get_index(ctx->alloc + sources[i].value,
+                                        sources[i].size);
+         sources[i] = agx_replace_index(sources[i], copy);
+      }
+   }
+   return m5_native_isel_uniform(ctx, &candidate);
+}
+
+static unsigned
+m5_isel_best_keep(const agx_context *ctx, const agx_instr *I, bool keep[4])
+{
+   memset(keep, 0, 4 * sizeof(*keep));
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
+       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4)
+      return 0;
+
+   unsigned avail = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      if (I->src[i].type == AGX_INDEX_UNIFORM)
+         avail |= 1u << i;
+   }
+   if (!avail)
+      return 0;
+
+   unsigned best_mask = 0;
+   unsigned best_cnt = 0;
+   for (unsigned sub = avail; sub; sub = (sub - 1) & avail) {
+      unsigned cnt = util_bitcount(sub);
+      if (cnt <= best_cnt)
+         continue;
+      bool cand[4] = {
+         (sub & 1u) != 0,
+         (sub & 2u) != 0,
+         (sub & 4u) != 0,
+         (sub & 8u) != 0,
+      };
+      if (m5_native_isel_uniforms(ctx, I, cand)) {
+         best_mask = sub;
+         best_cnt = cnt;
+      }
+   }
+   for (unsigned i = 0; i < 4; ++i)
+      keep[i] = (best_mask & (1u << i)) != 0;
+   return best_cnt;
+}
+
 /* On AGX3C, native uniform ISEL takes a uniform right comparand (cmp1_uniform)
- * beside a 32-bit register left comparand. Canonicalize `u op r` to `r op' u`
- * when that yields a native form. */
+ * beside a 32-bit register left comparand and requires !invert_cond.
+ * Eliminate invert_cond by swapping select arms, and canonicalize `u op x` to
+ * `x op' u` whenever doing so keeps strictly more uniform operands in place. */
 static void
 m5_canonicalize_isel_uniform_cmp(const agx_context *ctx, agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4 || I->saturate ||
-       I->invert_cond || I->src[0].type != AGX_INDEX_UNIFORM ||
-       I->src[1].type != AGX_INDEX_NORMAL)
+       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4 || I->saturate)
+      return;
+
+   bool any_uniform = false;
+   for (unsigned i = 0; i < 4; ++i)
+      any_uniform |= I->src[i].type == AGX_INDEX_UNIFORM;
+   if (!any_uniform)
+      return;
+
+   if (I->invert_cond) {
+      agx_instr candidate = *I;
+      agx_index sources[4] = {I->src[0], I->src[1], I->src[3], I->src[2]};
+      candidate.src = sources;
+      candidate.invert_cond = false;
+      bool keep[4];
+      unsigned kept = m5_isel_best_keep(ctx, &candidate, keep);
+      if (!kept && candidate.src[0].type == AGX_INDEX_UNIFORM &&
+          candidate.src[1].type != AGX_INDEX_IMMEDIATE) {
+         enum agx_icond rev;
+         if (agx3_reverse_icond(candidate.icond, &rev)) {
+            agx_index sw[4] = {sources[1], sources[0], sources[2], sources[3]};
+            agx_instr swapped = candidate;
+            swapped.src = sw;
+            swapped.icond = rev;
+            kept = m5_isel_best_keep(ctx, &swapped, keep);
+         }
+      }
+      if (kept) {
+         I->src[2] = sources[2];
+         I->src[3] = sources[3];
+         I->invert_cond = false;
+      } else {
+         return;
+      }
+   }
+
+   if (I->src[0].type != AGX_INDEX_UNIFORM ||
+       I->src[1].type == AGX_INDEX_IMMEDIATE)
       return;
 
    enum agx_icond rev;
-   switch (I->icond) {
-   case AGX_ICOND_UEQ:
-   case AGX_ICOND_SEQ:
-      rev = I->icond;
-      break;
-   case AGX_ICOND_ULT: rev = AGX_ICOND_UGT; break;
-   case AGX_ICOND_UGT: rev = AGX_ICOND_ULT; break;
-   case AGX_ICOND_SLT: rev = AGX_ICOND_SGT; break;
-   case AGX_ICOND_SGT: rev = AGX_ICOND_SLT; break;
-   default:
+   if (!agx3_reverse_icond(I->icond, &rev))
       return;
-   }
+
+   bool keep_cur[4], keep_sw[4];
+   unsigned cur_cnt = m5_isel_best_keep(ctx, I, keep_cur);
 
    agx_instr candidate = *I;
-   agx_index sources[4];
-   memcpy(sources, I->src, sizeof(sources));
-   sources[0] = I->src[1];
-   sources[1] = I->src[0];
+   agx_index sources[4] = {I->src[1], I->src[0], I->src[2], I->src[3]};
    candidate.src = sources;
    candidate.icond = rev;
-   if (!m5_native_isel_uniform(ctx, &candidate))
+   unsigned sw_cnt = m5_isel_best_keep(ctx, &candidate, keep_sw);
+   if (sw_cnt <= cur_cnt)
       return;
 
    I->src[0] = sources[0];
@@ -834,16 +937,16 @@ m5_canonicalize_isel_uniform_cmp(const agx_context *ctx, agx_instr *I)
  * f83/f89 = 3) with a 32-bit result (agx3_isel_core.c); M5's forms are queried
  * from its encoder. Prefer the selects when both kinds are present on a 32-bit
  * result, since uniform comparands and uniform selects cannot combine in one
- * instruction.
+ * instruction. Unkept uniform operands are materialized into plain GPRs of the
+ * same width by the lowering loop, so they satisfy register operand slots.
  */
 static void
 agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
                         bool keep[4])
 {
    memset(keep, 0, 4 * sizeof(*keep));
-   if (m5_native_isel_uniform(ctx, I)) {
-      for (unsigned i = 0; i < 4; ++i)
-         keep[i] = I->src[i].type == AGX_INDEX_UNIFORM;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+      m5_isel_best_keep(ctx, I, keep);
       return;
    }
 
@@ -853,39 +956,59 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
        ctx->is_preamble || (!is_icmp && !is_icmpsel) ||
        I->nr_dests != 1 || I->saturate ||
        (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
-       agx_channels(I->dest[0]) != 1 || I->src[0].size != AGX_SIZE_32)
+       agx_channels(I->dest[0]) != 1)
       return;
 
    const bool dest32 = I->dest[0].size == AGX_SIZE_32;
+   const bool imm0_ok =
+      I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value <= UINT8_MAX &&
+      !I->src[0].abs && !I->src[0].neg && !I->src[0].memory;
    const bool imm1_ok =
       I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= UINT8_MAX &&
       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
-   if (!imm1_ok && I->src[1].size != AGX_SIZE_32)
+   if ((imm0_ok && imm1_ok) ||
+       (!imm0_ok && I->src[0].size != AGX_SIZE_32) ||
+       (!imm1_ok && I->src[1].size != AGX_SIZE_32))
       return;
 
-   bool uniform_ok[4] = {false}, reg32[4] = {false}, sel_ok[4] = {false};
+   bool uniform_ok[4] = {false}, reg32[4] = {false}, will_be_reg32[4] = {false},
+        sel_ok[4] = {false};
    for (unsigned j = 0; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
       uniform_ok[j] = x.type == AGX_INDEX_UNIFORM &&
                       x.size == AGX_SIZE_32 && !(x.value & 1) &&
                       x.value + 2 <= 256 && !x.abs && !x.neg && !x.memory;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                 !x.abs && !x.neg && agx_channels(x) == 1;
-      sel_ok[j] = (x.type == AGX_INDEX_NORMAL && x.size == I->dest[0].size &&
-                   !x.abs && !x.neg && agx_channels(x) == 1) ||
+                 !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
+      will_be_reg32[j] =
+         reg32[j] || (x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_32 &&
+                      !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
+      sel_ok[j] = ((x.type == AGX_INDEX_NORMAL || x.type == AGX_INDEX_UNIFORM) &&
+                   x.size == I->dest[0].size && !x.abs && !x.neg && !x.memory &&
+                   agx_channels(x) == 1) ||
                   (x.type == AGX_INDEX_IMMEDIATE && x.value <= UINT8_MAX &&
                    !x.abs && !x.neg && !x.memory);
    }
    if (is_icmp) {
       sel_ok[2] = sel_ok[3] = true;
    }
-   if (dest32 && (uniform_ok[2] || uniform_ok[3]) && (!imm1_ok || reg32[0])) {
+   const bool cmp_reg_or_imm =
+      (will_be_reg32[0] && will_be_reg32[1]) ||
+      (will_be_reg32[0] && imm1_ok) ||
+      (imm0_ok && will_be_reg32[1]);
+   if (dest32 && (uniform_ok[2] || uniform_ok[3]) && sel_ok[2] && sel_ok[3] &&
+       cmp_reg_or_imm) {
       keep[2] = uniform_ok[2];
       keep[3] = uniform_ok[3];
-   } else if (!imm1_ok && uniform_ok[0] && reg32[1] && sel_ok[2] && sel_ok[3]) {
-      keep[0] = true;
-   } else if (!imm1_ok && uniform_ok[1] && reg32[0] && sel_ok[2] && sel_ok[3]) {
-      keep[1] = true;
+   } else if (!imm0_ok && !imm1_ok && sel_ok[2] && sel_ok[3]) {
+      if (uniform_ok[0] && reg32[1])
+         keep[0] = true;
+      else if (uniform_ok[1] && reg32[0])
+         keep[1] = true;
+      else if (uniform_ok[1] && will_be_reg32[0])
+         keep[1] = true;
+      else if (uniform_ok[0] && will_be_reg32[1])
+         keep[0] = true;
    }
 }
 
@@ -926,10 +1049,10 @@ agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I)
           agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
 }
 
-/* The uniform operands an M5 float select reads in place: every one when
- * that encodes, otherwise the first one that encodes alone. A tied min/max
- * keeps all of its uniforms or none, so its compared and selected operands
- * stay the same value. */
+/* The uniform operands an M5 float select reads in place: choose the largest
+ * subset of uniform operands that encodes natively when the remaining uniforms
+ * are copied to registers. A tied min/max keeps each compared/selected pair
+ * together so operands remain tied. */
 static void
 m5_fsel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
                       bool keep[4])
@@ -940,30 +1063,62 @@ m5_fsel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return;
 
-   bool all[4], any = false;
+   unsigned avail = 0;
    for (unsigned i = 0; i < 4; ++i) {
-      all[i] = I->src[i].type == AGX_INDEX_UNIFORM;
-      any |= all[i];
+      if (I->src[i].type == AGX_INDEX_UNIFORM)
+         avail |= 1u << i;
    }
-   if (!any)
+   if (!avail)
       return;
-   if (m5_native_fsel_uniforms(ctx, I, all)) {
-      memcpy(keep, all, sizeof(all));
-      return;
-   }
-   if (!I->invert_cond &&
-       (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-       agx_is_equiv(I->src[0], I->src[2]) &&
-       agx_is_equiv(I->src[1], I->src[3]))
-      return;
-   for (unsigned i = 0; i < 4; ++i) {
-      bool one[4] = {false};
-      one[i] = all[i];
-      if (all[i] && m5_native_fsel_uniforms(ctx, I, one)) {
-         keep[i] = true;
+
+   const bool tied = !I->invert_cond &&
+                     (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
+                     agx_is_equiv(I->src[0], I->src[2]) &&
+                     agx_is_equiv(I->src[1], I->src[3]);
+   if (tied) {
+      bool all[4] = {
+         (avail & 1u) != 0, (avail & 2u) != 0,
+         (avail & 4u) != 0, (avail & 8u) != 0,
+      };
+      if (m5_native_fsel_uniforms(ctx, I, all)) {
+         memcpy(keep, all, sizeof(all));
          return;
       }
+      if ((avail & 0xa) == 0xa && !agx_is_equiv(I->src[0], I->src[1])) {
+         bool rhs[4] = {false, true, false, true};
+         if (m5_native_fsel_uniforms(ctx, I, rhs))
+            memcpy(keep, rhs, sizeof(rhs));
+      }
+      return;
    }
+
+   /* Prefer larger uniform subsets; break ties by keeping more select arms
+    * (src[2..3], which are often per-channel values sharing one condition
+    * uniform in src[0..1] that CSE merges across channels), and then lower
+    * source index so src[0] is preferred over src[1]. */
+   unsigned best_mask = 0;
+   unsigned best_cnt = 0;
+   unsigned best_sel = 0;
+   for (unsigned sub = avail; sub; sub = (sub - 1) & avail) {
+      unsigned cnt = util_bitcount(sub);
+      unsigned sel = util_bitcount(sub & 0xcu);
+      if (cnt < best_cnt)
+         continue;
+      if (cnt == best_cnt &&
+          (sel < best_sel || (sel == best_sel && sub > best_mask)))
+         continue;
+      bool cand[4] = {
+         (sub & 1u) != 0, (sub & 2u) != 0,
+         (sub & 4u) != 0, (sub & 8u) != 0,
+      };
+      if (m5_native_fsel_uniforms(ctx, I, cand)) {
+         best_mask = sub;
+         best_cnt = cnt;
+         best_sel = sel;
+      }
+   }
+   for (unsigned i = 0; i < 4; ++i)
+      keep[i] = (best_mask & (1u << i)) != 0;
 }
 
 /* A select alternative that equals its value zero-extended to 32 bits. */
@@ -1178,6 +1333,30 @@ agx_lower_uniform_sources(agx_context *ctx)
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          !ctx->is_preamble &&
          agx3_m5_fcmpsel_uniform_cmp0(I, &m5_fsel_cond, &m5_fsel_swap);
+      /* AGX3 native reg/uniform CF compare reads its aligned low 32-bit uniform
+       * in src[1] beside a 32-bit register in src[0]. Canonicalize `u op r` to
+       * `r op' u` so it stays in the uniform file without a copy. */
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !ctx->key->dev.emit_agx3d && !ctx->is_preamble)) &&
+          (I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_WHILE_ICMP ||
+           I->op == AGX_OPCODE_BREAK_IF_ICMP) &&
+          I->nr_srcs == 2 &&
+          I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[0].size == AGX_SIZE_32 && !(I->src[0].value & 1) &&
+          I->src[0].value < 256 && !I->src[0].abs && !I->src[0].neg &&
+          !I->src[0].memory &&
+          I->src[1].type == AGX_INDEX_NORMAL &&
+          I->src[1].size == AGX_SIZE_32 && !I->src[1].abs && !I->src[1].neg &&
+          !I->src[1].memory && agx_channels(I->src[1]) == 1) {
+         enum agx_icond rev;
+         if (agx3_reverse_icond(I->icond, &rev)) {
+            agx_index tmp = I->src[0];
+            I->src[0] = I->src[1];
+            I->src[1] = tmp;
+            I->icond = rev;
+         }
+      }
       m5_canonicalize_isel_uniform_cmp(ctx, I);
       agx3_isel_uniforms_kept(ctx, I, keep_isel_uniform);
       bool keep_m5_fsel_uniform[4];
@@ -1275,7 +1454,7 @@ agx_lower_uniform_sources(agx_context *ctx)
          const bool uniform_imm_compare =
             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
              (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble)) &&
+              !ctx->key->dev.emit_agx3d && !ctx->is_preamble)) &&
             is_int_compare && I->nr_srcs == 2 &&
             I->src[s].type == AGX_INDEX_UNIFORM &&
             I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
@@ -1290,7 +1469,7 @@ agx_lower_uniform_sources(agx_context *ctx)
              I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
              I->src[0].neg ||
              (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              (ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble)));
+              (ctx->key->dev.emit_agx3d || ctx->is_preamble)));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
          /* A G17P select compares a uniform (a half, or an aligned word)
           * against an immediate zero directly, as Apple does for constant
