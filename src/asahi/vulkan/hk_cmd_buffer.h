@@ -4095,7 +4095,10 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
  * and runs workgroups of `threads`, given the open stream `cs` at *ptr. When
  * the launch would take that stream's command out of its SCS window
  * (hk_m5_rt_window_holds()), the stream ends as every compute stream does
- * and the launch opens the next one. */
+ * and the launch opens the next one. That one waits on the ended stream:
+ * what the launch recorded before the split, such as its conditional
+ * rendering grid, stays there, and the kernel may otherwise run the two
+ * commands at once (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL). */
 static inline struct hk_cs *
 hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                            struct hk_cs *cs, bool drives_intersector,
@@ -4108,7 +4111,13 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);
-   return hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   struct hk_cs *next = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (next) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(cs)].cut = cs;
+      hk_sync_apply_dep(cmd, next, dep);
+   }
+   return next;
 }
 
 /* Return true when the VDM was replaced/removed, false when it needs normal

@@ -5358,8 +5358,14 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (!cs)
          return;
    }
+   /* A single-kick trace (hk_trace_rays_single_kick()) launches whichever
+    * of its kernels the GPU selects from the one stream that names them all,
+    * so every kernel's resource profile must land in that stream. Take each
+    * captured kernel as driving the intersector: a split then comes before
+    * the first kernel, never between two. */
    cs = hk_cmd_buffer_m5_window_cs(cmd, &cmd->current_cs.cs, cs,
-                                   selected->b.info.uses_ray_traversal,
+                                   selected->b.info.uses_ray_traversal ||
+                                      cmd->m5_rt_capture,
                                    agx_workgroup_threads(local_size));
    if (!cs)
       return;
