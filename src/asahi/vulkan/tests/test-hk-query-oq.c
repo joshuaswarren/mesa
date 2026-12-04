@@ -1231,17 +1231,20 @@ test_event_retirement_stamping(void)
               sizeof(struct hk_query_access_range));
    }
 
-   /* 2. Compute followed by vkCmdSetEvent2 on G17P: event rides on compute
-    *    ts.end, ends the compute stream, and does not set untracked query
-    *    access on the compute stream. */
-   {
+   /* 2. Compute followed by vkCmdSetEvent2 on G17P. The open compute stream
+    *    takes the status store itself: no stream of its own and no
+    *    retirement stamp, which the kernel would publish on the host only
+    *    once the command retired. A closed stream carries the event on its
+    *    ts.end and does not set untracked query access. */
+   for (unsigned open = 0; open < 2; ++open) {
       test_chip = AGX_CHIP_G17P;
       struct hk_cmd_buffer *cmd = new_cmd();
       hk_cmd_buffer_device(cmd)->dev.params.features |=
          DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct hk_cs *c1 = add(cmd, true);
       c1->stats.cmds = 1;
-      cmd->current_cs.cs = c1;
+      if (open)
+         cmd->current_cs.cs = c1;
       uint64_t status = 0;
       struct agx_va va = {.addr = 0x40000};
       struct agx_bo bo = {.va = &va};
@@ -1265,10 +1268,18 @@ test_event_retirement_stamping(void)
       hk_CmdSetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
                       &info);
 
-      T("stamped compute SetEvent attaches to ts.end and closes stream",
-        last_cs(cmd) == c1 && cmd->current_cs.cs == NULL &&
-           c1->timestamp.end.handle == 77 && c1->timestamp.end.offset_B == 24 &&
-           !c1->query_access_untracked);
+      if (open) {
+         T("compute SetEvent stores the status in the open stream",
+           nstreams(cmd) == 1 && cmd->current_cs.cs == c1 &&
+              c1->stats.cmds == 2 && !c1->timestamp.end.handle &&
+              c1->query_access_untracked);
+         continue;
+      }
+
+      T("stamped compute SetEvent attaches to a closed stream's ts.end",
+        nstreams(cmd) == 1 && cmd->current_cs.cs == NULL &&
+           c1->stats.cmds == 1 && c1->timestamp.end.handle == 77 &&
+           c1->timestamp.end.offset_B == 24 && !c1->query_access_untracked);
 
       /* WaitEvents2 on the stamped event waits on c1 and notes its range. */
       const VkEvent eh = hk_event_to_handle(&event);
@@ -1409,7 +1420,9 @@ ts_query(uint32_t q)
  * clear the word before the copy read it. vkCmdCopyQueryPoolResults records
  * into a query stream (hk_query_command_cs()) that waits for the whole
  * prefix, query resets included, so the timestamp after the event is
- * otherwise covered by that stream's end stamp (stamp_covered()). */
+ * otherwise covered by that stream's end stamp (stamp_covered()). The query
+ * stream is closed before the event, which an open stream would instead
+ * store itself (hk_sync_stamp_event()). */
 static void
 test_event_stamp_not_copied(void)
 {
@@ -1462,6 +1475,7 @@ test_event_stamp_not_copied(void)
                continue;
             }
 
+            hk_cmd_buffer_end_compute(cmd);
             set_event(cmd, &event, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             T("event rides on the query copy stream's end stamp",
               copy->timestamp.end.handle == 61 && !copy->timestamp.end.addr);
@@ -1604,24 +1618,29 @@ test_event_after_render_query(void)
  * sib_earlier). Submission A's long dispatch ran on a sibling; submission B
  * records an independent dispatch and sets the event after it. The event rides
  * on that dispatch's end stamp, which must keep naming A's dispatch: unlike a
- * timestamp, an event carrier keeps the same-CDM dependency. */
+ * timestamp, an event carrier keeps the same-CDM dependency. While the
+ * dispatch's stream is open, the stream takes the status store instead, under
+ * the same dependency. */
 static void
 test_event_carrier_keeps_prior_submission(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
    const unsigned compute_k = util_logbase2(HK_SYNC_COMPUTE);
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      for (unsigned render = 0; render < 2; ++render) {
+      /* 0: a closed dispatch stream, 1: a render, 2: the open dispatch
+       * stream, which takes the status store instead of the stamp. */
+      for (unsigned variant = 0; variant < 3; ++variant) {
+         const bool render = variant == 1, open = variant == 2;
          test_chip = chips[c];
          struct hk_cmd_buffer *cmd = new_cmd();
          hk_cmd_buffer_device(cmd)->dev.params.features |=
             DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
             DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
          struct hk_cs *carrier = add(cmd, !render);
-         if (!render) {
+         if (!render)
             carrier->stats.cmds = 1;
+         if (open)
             cmd->current_cs.cs = carrier;
-         }
 
          uint64_t status = 0;
          struct agx_va va = {.addr = 0xa0000};
@@ -1630,11 +1649,17 @@ test_event_carrier_keeps_prior_submission(void)
          set_event(cmd, &event,
                    render ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
                           : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-         const bool stamped =
-            nstreams(cmd) == 1 &&
-            (render ? carrier->oq_stamp[1].handle == 71
-                    : carrier->timestamp.end.handle == 71);
-         T("event rides on the dispatch or render end stamp", stamped);
+         if (open) {
+            T("event store joins the open dispatch stream",
+              nstreams(cmd) == 1 && carrier->stats.cmds == 2 &&
+                 !carrier->timestamp.end.handle);
+         } else {
+            const bool stamped =
+               nstreams(cmd) == 1 &&
+               (render ? carrier->oq_stamp[1].handle == 71
+                       : carrier->timestamp.end.handle == 71);
+            T("event rides on the dispatch or render end stamp", stamped);
+         }
 
          /* Submission A: ten compute commands, its dispatch the last. */
          struct hk_queue q = {0};
@@ -1645,6 +1670,8 @@ test_event_carrier_keeps_prior_submission(void)
          T("event carrier submission resolves",
            hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, NULL));
          T(render ? "render event carrier names the earlier dispatch"
+         : open   ? "dispatch stream with the event store names the earlier "
+                    "dispatch"
                   : "compute event carrier names the earlier dispatch",
            carrier->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
               carrier->sync.resolved.prior[HK_SYNC_CDM] == 10);

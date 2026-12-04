@@ -3043,8 +3043,12 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    if (tail->type == HK_CS_CDM) {
       /* A compute command has a start and an end slot: the event takes the
        * end, after any start-stamp query, or shares it with an earlier set
-       * of the same event. */
-      if (tail->oq_avail_deferred)
+       * of the same event. Only a closed stream carries it: the open one
+       * takes the status store itself (hk_event_write()), with no command
+       * of its own, and the GPU writes the status when the stream ends. A
+       * retirement stamp is written only once the kernel has retired the
+       * command and published it on the host (stamps_host_published()). */
+      if (tail == cmd->current_cs.cs || tail->oq_avail_deferred)
          return false;
       if (tail->timestamp.end.handle &&
           (tail->timestamp.end.handle != req.handle ||
@@ -3059,10 +3063,6 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
       st->last[stamp_k][HK_SYNC_CDM] =
          hk_sync_later(st->last[stamp_k][HK_SYNC_CDM], tail);
       st->epoch++;
-      if (tail == cmd->current_cs.cs) {
-         stamp_carrier_launch(cmd);
-         hk_cmd_buffer_end_compute(cmd);
-      }
       return true;
    }
 
