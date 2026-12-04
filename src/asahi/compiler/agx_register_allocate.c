@@ -4220,7 +4220,14 @@ agx_ra(agx_context *ctx)
     * waves. If we only have a single wave regardless, this is pointless.
     * Without a static register split there is no wave to save.
     */
-   if (agx_has_static_register_split(ctx) &&
+   bool has_loop = false;
+   agx_foreach_block(ctx, b)
+      has_loop |= b->loop_header;
+   const bool try_remat_occupancy =
+      agx_has_static_register_split(ctx) ||
+      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+       !ctx->key->is_helper && !has_loop);
+   if (try_remat_occupancy &&
        effective_demand > agx_round_registers(1) && !spilling) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
