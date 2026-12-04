@@ -14,6 +14,7 @@
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
+#include "hk_copy_opt.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_compression.h"
@@ -1419,7 +1420,20 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
       return;
    }
 
+   VkPipelineLayout pipeline_layout;
+   result = get_image_copy_pipeline_layout(device, meta, NULL, set_layout,
+                                           &pipeline_layout, IMG2BUF);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(cmd, result);
+      return;
+   }
+
    bool per_layer = hk_copy_format_is_blocked(image->format);
+   bool have_pipeline = false;
+   struct vk_meta_image_copy_key bound_key = {0};
+   VkPipeline bound_pipeline = VK_NULL_HANDLE;
+   bool have_view = false;
+   struct hk_meta_copy_view_key bound_view_key = {0};
 
    for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
       const VkBufferImageCopy2 *region = &pCopyBufferInfo->pRegions[i];
@@ -1483,81 +1497,93 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
             .dst_format = hk_format_to_pipe_format(canonical),
          };
 
-         VkPipelineLayout pipeline_layout;
-         result = get_image_copy_pipeline_layout(device, meta, &key, set_layout,
-                                                 &pipeline_layout, false);
-         if (unlikely(result != VK_SUCCESS)) {
-            vk_command_buffer_set_error(cmd, result);
-            return;
-         }
-
-         VkImageView src_view;
-         const VkImageViewUsageCreateInfo src_view_usage = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-         };
-         const VkImageViewCreateInfo src_view_info = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-            .pNext = &src_view_usage,
-            .image = pCopyBufferInfo->srcImage,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         const struct hk_meta_copy_view_key view_key = {
+            .aspect = region->imageSubresource.aspectMask,
+            .mip_level = region->imageSubresource.mipLevel,
+            .base_layer = MAX2(region->imageOffset.z,
+                               region->imageSubresource.baseArrayLayer) +
+                          layer_offs,
+            .layer_count = per_layer ? 1 : layers,
             .format = canonical,
-            .subresourceRange =
-               {
-                  .aspectMask = region->imageSubresource.aspectMask,
-                  .baseMipLevel = region->imageSubresource.mipLevel,
-                  .baseArrayLayer =
-                     MAX2(region->imageOffset.z,
-                          region->imageSubresource.baseArrayLayer) +
-                     layer_offs,
-                  .layerCount = per_layer ? 1 : layers,
-                  .levelCount = 1,
-               },
          };
+         if (!have_view ||
+             !hk_meta_copy_view_key_equal(&bound_view_key, &view_key)) {
+            VkImageView src_view;
+            const VkImageViewUsageCreateInfo src_view_usage = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+               .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            const VkImageViewCreateInfo src_view_info = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+               .pNext = &src_view_usage,
+               .image = pCopyBufferInfo->srcImage,
+               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+               .format = canonical,
+               .subresourceRange =
+                  {
+                     .aspectMask = view_key.aspect,
+                     .baseMipLevel = view_key.mip_level,
+                     .baseArrayLayer = view_key.base_layer,
+                     .layerCount = view_key.layer_count,
+                     .levelCount = 1,
+                  },
+            };
 
-         result =
-            vk_meta_create_image_view(cmd, meta, &src_view_info, &src_view);
-         if (unlikely(result != VK_SUCCESS)) {
-            vk_command_buffer_set_error(cmd, result);
-            return;
+            result =
+               vk_meta_create_image_view(cmd, meta, &src_view_info, &src_view);
+            if (unlikely(result != VK_SUCCESS)) {
+               vk_command_buffer_set_error(cmd, result);
+               return;
+            }
+
+            VkDescriptorImageInfo src_info = {
+               .imageLayout = pCopyBufferInfo->srcImageLayout,
+               .imageView = src_view,
+            };
+
+            VkWriteDescriptorSet desc_write = {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = 0,
+               .dstBinding = BINDING_INPUT,
+               .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+               .descriptorCount = 1,
+               .pImageInfo = &src_info,
+            };
+
+            disp->CmdPushDescriptorSetKHR(vk_command_buffer_to_handle(cmd),
+                                          VK_PIPELINE_BIND_POINT_COMPUTE,
+                                          pipeline_layout, 0, 1, &desc_write);
+            bound_view_key = view_key;
+            have_view = true;
          }
 
-         VkDescriptorImageInfo src_info = {
-            .imageLayout = pCopyBufferInfo->srcImageLayout,
-            .imageView = src_view,
-         };
+         if (!have_pipeline ||
+             memcmp(&bound_key, &key, sizeof(key)) != 0) {
+            VkPipeline pipeline;
+            result = get_image_copy_pipeline(device, meta, &key,
+                                             pipeline_layout, &pipeline);
+            if (unlikely(result != VK_SUCCESS)) {
+               /* The only reason an image<->buffer copy fails with nothing else
+                * logged: the internal copy shader samples its source, and if
+                * that texture op has no grounded encoding the pipeline never
+                * builds. Without this the app just sees the command buffer's
+                * deferred error at vkEndCommandBuffer, with nothing naming the
+                * site. AGX_MESA_DEBUG=shaders prints the refused opcode. */
+               mesa_loge("meta image-copy pipeline unavailable (%d)",
+                         (int)result);
+               vk_command_buffer_set_error(cmd, result);
+               return;
+            }
 
-         VkWriteDescriptorSet desc_write = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = 0,
-            .dstBinding = BINDING_INPUT,
-            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            .descriptorCount = 1,
-            .pImageInfo = &src_info,
-         };
-
-         disp->CmdPushDescriptorSetKHR(vk_command_buffer_to_handle(cmd),
-                                       VK_PIPELINE_BIND_POINT_COMPUTE,
-                                       pipeline_layout, 0, 1, &desc_write);
-
-         VkPipeline pipeline;
-         result = get_image_copy_pipeline(device, meta, &key, pipeline_layout,
-                                          &pipeline);
-         if (unlikely(result != VK_SUCCESS)) {
-            /* The only reason an image<->buffer copy fails with nothing else
-             * logged: the internal copy shader samples its source, and if that
-             * texture op has no grounded encoding the pipeline never builds.
-             * Without this the app just sees the command buffer's deferred
-             * error at vkEndCommandBuffer, with nothing naming the site.
-             * AGX_MESA_DEBUG=shaders prints the refused opcode. */
-            mesa_loge("meta image-copy pipeline unavailable (%d)", (int)result);
-            vk_command_buffer_set_error(cmd, result);
-            return;
+            if (pipeline != bound_pipeline) {
+               disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
+                                     VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+               bound_pipeline = pipeline;
+            }
+            bound_key = key;
+            have_pipeline = true;
          }
-
-         disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
-                               VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
          enum pipe_format p_src_fmt =
             hk_format_to_pipe_format(src_image->format);
@@ -1664,7 +1690,20 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
       return;
    }
 
+   VkPipelineLayout pipeline_layout;
+   result = get_image_copy_pipeline_layout(device, meta, NULL, set_layout,
+                                           &pipeline_layout, BUF2IMG);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(cmd, result);
+      return;
+   }
+
    bool per_layer = hk_copy_format_is_blocked(image->format);
+   bool have_pipeline = false;
+   struct vk_meta_image_copy_key bound_key = {0};
+   VkPipeline bound_pipeline = VK_NULL_HANDLE;
+   bool have_view = false;
+   struct hk_meta_copy_view_key bound_view_key = {0};
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
@@ -1694,14 +1733,6 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             .block_based = hk_meta_copy_block_based(cmd, image),
          };
 
-         VkPipelineLayout pipeline_layout;
-         result = get_image_copy_pipeline_layout(device, meta, &key, set_layout,
-                                                 &pipeline_layout, true);
-         if (unlikely(result != VK_SUCCESS)) {
-            vk_command_buffer_set_error(cmd, result);
-            return;
-         }
-
          unsigned row_extent = util_format_get_nblocksx(
                                   p_format, MAX2(region->bufferRowLength,
                                                  region->imageExtent.width)) *
@@ -1715,73 +1746,93 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             util_format_get_nblocksz(p_format, region->imageExtent.depth) *
             slice_extent;
 
-         VkImageView dst_view;
-         const VkImageViewUsageCreateInfo dst_view_usage = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-            .usage = VK_IMAGE_USAGE_STORAGE_BIT,
-         };
-         const VkImageViewCreateInfo dst_view_info = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-            .pNext = &dst_view_usage,
-            .image = info->dstImage,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         const struct hk_meta_copy_view_key view_key = {
+            .aspect = region->imageSubresource.aspectMask,
+            .mip_level = region->imageSubresource.mipLevel,
+            .base_layer = MAX2(region->imageOffset.z,
+                               region->imageSubresource.baseArrayLayer) +
+                          layer_offs,
+            .layer_count = per_layer ? 1 : layers,
             .format = canonical,
-            .subresourceRange =
-               {
-                  .aspectMask = region->imageSubresource.aspectMask,
-                  .baseMipLevel = region->imageSubresource.mipLevel,
-                  .baseArrayLayer =
-                     MAX2(region->imageOffset.z,
-                          region->imageSubresource.baseArrayLayer) +
-                     layer_offs,
-                  .layerCount = per_layer ? 1 : layers,
-                  .levelCount = 1,
-               },
          };
+         if (!have_view ||
+             !hk_meta_copy_view_key_equal(&bound_view_key, &view_key)) {
+            VkImageView dst_view;
+            const VkImageViewUsageCreateInfo dst_view_usage = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+               .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+            };
+            const VkImageViewCreateInfo dst_view_info = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+               .pNext = &dst_view_usage,
+               .image = info->dstImage,
+               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+               .format = canonical,
+               .subresourceRange =
+                  {
+                     .aspectMask = view_key.aspect,
+                     .baseMipLevel = view_key.mip_level,
+                     .baseArrayLayer = view_key.base_layer,
+                     .layerCount = view_key.layer_count,
+                     .levelCount = 1,
+                  },
+            };
 
-         result =
-            vk_meta_create_image_view(cmd, meta, &dst_view_info, &dst_view);
-         if (unlikely(result != VK_SUCCESS)) {
-            vk_command_buffer_set_error(cmd, result);
-            return;
+            result =
+               vk_meta_create_image_view(cmd, meta, &dst_view_info, &dst_view);
+            if (unlikely(result != VK_SUCCESS)) {
+               vk_command_buffer_set_error(cmd, result);
+               return;
+            }
+
+            const VkDescriptorImageInfo dst_info = {
+               .imageView = dst_view,
+               .imageLayout = info->dstImageLayout,
+            };
+
+            VkWriteDescriptorSet desc_write = {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = 0,
+               .dstBinding = BINDING_OUTPUT,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+               .descriptorCount = 1,
+               .pImageInfo = &dst_info,
+            };
+
+            disp->CmdPushDescriptorSetKHR(vk_command_buffer_to_handle(cmd),
+                                          VK_PIPELINE_BIND_POINT_COMPUTE,
+                                          pipeline_layout, 0, 1, &desc_write);
+            bound_view_key = view_key;
+            have_view = true;
          }
 
-         const VkDescriptorImageInfo dst_info = {
-            .imageView = dst_view,
-            .imageLayout = info->dstImageLayout,
-         };
+         if (!have_pipeline ||
+             memcmp(&bound_key, &key, sizeof(key)) != 0) {
+            VkPipeline pipeline;
+            result = get_image_copy_pipeline(device, meta, &key,
+                                             pipeline_layout, &pipeline);
+            if (unlikely(result != VK_SUCCESS)) {
+               /* The only reason an image<->buffer copy fails with nothing else
+                * logged: the internal copy shader samples its source, and if
+                * that texture op has no grounded encoding the pipeline never
+                * builds. Without this the app just sees the command buffer's
+                * deferred error at vkEndCommandBuffer, with nothing naming the
+                * site. AGX_MESA_DEBUG=shaders prints the refused opcode. */
+               mesa_loge("meta image-copy pipeline unavailable (%d)",
+                         (int)result);
+               vk_command_buffer_set_error(cmd, result);
+               return;
+            }
 
-         VkWriteDescriptorSet desc_write = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = 0,
-            .dstBinding = BINDING_OUTPUT,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            .descriptorCount = 1,
-            .pImageInfo = &dst_info,
-         };
-
-         disp->CmdPushDescriptorSetKHR(vk_command_buffer_to_handle(cmd),
-                                       VK_PIPELINE_BIND_POINT_COMPUTE,
-                                       pipeline_layout, 0, 1, &desc_write);
-
-         VkPipeline pipeline;
-         result = get_image_copy_pipeline(device, meta, &key, pipeline_layout,
-                                          &pipeline);
-         if (unlikely(result != VK_SUCCESS)) {
-            /* The only reason an image<->buffer copy fails with nothing else
-             * logged: the internal copy shader samples its source, and if that
-             * texture op has no grounded encoding the pipeline never builds.
-             * Without this the app just sees the command buffer's deferred
-             * error at vkEndCommandBuffer, with nothing naming the site.
-             * AGX_MESA_DEBUG=shaders prints the refused opcode. */
-            mesa_loge("meta image-copy pipeline unavailable (%d)", (int)result);
-            vk_command_buffer_set_error(cmd, result);
-            return;
+            if (pipeline != bound_pipeline) {
+               disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
+                                     VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+               bound_pipeline = pipeline;
+            }
+            bound_key = key;
+            have_pipeline = true;
          }
-
-         disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
-                               VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
          struct vk_meta_push_data push = {
             .buffer = hk_buffer_address_ro(buffer, region->bufferOffset),
@@ -1817,8 +1868,22 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
       return;
    }
 
+   VkPipelineLayout pipeline_layout;
+   result = get_image_copy_pipeline_layout(device, meta, NULL, set_layout,
+                                           &pipeline_layout, BUF2IMG);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(cmd, result);
+      return;
+   }
+
    bool per_layer = hk_copy_format_is_blocked(src_image->format) ||
                     hk_copy_format_is_blocked(dst_image->format);
+   bool have_pipeline = false;
+   struct vk_meta_image_copy_key bound_key = {0};
+   VkPipeline bound_pipeline = VK_NULL_HANDLE;
+   bool have_src_view = false, have_dst_view = false;
+   struct hk_meta_copy_view_key bound_src_view_key = {0};
+   struct hk_meta_copy_view_key bound_dst_view_key = {0};
 
    for (unsigned r = 0; r < info->regionCount; ++r) {
       const VkImageCopy2 *region = &info->pRegions[r];
@@ -1864,123 +1929,152 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
 
             assert(key.nr_samples == src_image->samples);
 
-            VkPipelineLayout pipeline_layout;
-            result = get_image_copy_pipeline_layout(
-               device, meta, &key, set_layout, &pipeline_layout, true);
-            if (unlikely(result != VK_SUCCESS)) {
-               vk_command_buffer_set_error(cmd, result);
-               return;
-            }
+            const struct hk_meta_copy_view_key src_view_key = {
+               .aspect = region->srcSubresource.aspectMask & (1 << aspect),
+               .mip_level = region->srcSubresource.mipLevel,
+               .base_layer = MAX2(region->srcOffset.z,
+                                  region->srcSubresource.baseArrayLayer) +
+                             layer_offs,
+               .layer_count = per_layer ? 1 : layers,
+               .format = canonical,
+            };
+            const struct hk_meta_copy_view_key dst_view_key = {
+               .aspect = dst_aspect_mask,
+               .mip_level = region->dstSubresource.mipLevel,
+               .base_layer = MAX2(region->dstOffset.z,
+                                  region->dstSubresource.baseArrayLayer) +
+                             layer_offs,
+               .layer_count = per_layer ? 1 : layers,
+               .format = vk_format_from_pipe_format(key.dst_format),
+            };
 
             VkWriteDescriptorSet desc_writes[2];
+            VkDescriptorImageInfo src_info = {0};
+            VkDescriptorImageInfo dst_info = {0};
+            uint32_t write_count = 0;
 
-            VkImageView src_view;
-            const VkImageViewUsageCreateInfo src_view_usage = {
-               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-               .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-            };
-            const VkImageViewCreateInfo src_view_info = {
-               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-               .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-               .pNext = &src_view_usage,
-               .image = info->srcImage,
-               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-               .format = canonical,
-               .subresourceRange =
-                  {
-                     .aspectMask =
-                        region->srcSubresource.aspectMask & (1 << aspect),
-                     .baseMipLevel = region->srcSubresource.mipLevel,
-                     .baseArrayLayer =
-                        MAX2(region->srcOffset.z,
-                             region->srcSubresource.baseArrayLayer) +
-                        layer_offs,
-                     .layerCount = per_layer ? 1 : layers,
-                     .levelCount = 1,
-                  },
-            };
+            if (!have_src_view ||
+                !hk_meta_copy_view_key_equal(&bound_src_view_key,
+                                             &src_view_key)) {
+               VkImageView src_view;
+               const VkImageViewUsageCreateInfo src_view_usage = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                  .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+               };
+               const VkImageViewCreateInfo src_view_info = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+                  .pNext = &src_view_usage,
+                  .image = info->srcImage,
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                  .format = src_view_key.format,
+                  .subresourceRange =
+                     {
+                        .aspectMask = src_view_key.aspect,
+                        .baseMipLevel = src_view_key.mip_level,
+                        .baseArrayLayer = src_view_key.base_layer,
+                        .layerCount = src_view_key.layer_count,
+                        .levelCount = 1,
+                     },
+               };
 
-            result =
-               vk_meta_create_image_view(cmd, meta, &src_view_info, &src_view);
-            if (unlikely(result != VK_SUCCESS)) {
-               vk_command_buffer_set_error(cmd, result);
-               return;
+               result = vk_meta_create_image_view(cmd, meta, &src_view_info,
+                                                  &src_view);
+               if (unlikely(result != VK_SUCCESS)) {
+                  vk_command_buffer_set_error(cmd, result);
+                  return;
+               }
+
+               src_info = (VkDescriptorImageInfo){
+                  .imageView = src_view,
+                  .imageLayout = info->srcImageLayout,
+               };
+               desc_writes[write_count++] = (VkWriteDescriptorSet){
+                  .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                  .dstSet = 0,
+                  .dstBinding = BINDING_INPUT,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                  .descriptorCount = 1,
+                  .pImageInfo = &src_info,
+               };
+               bound_src_view_key = src_view_key;
+               have_src_view = true;
             }
 
-            VkDescriptorImageInfo src_info = {
-               .imageLayout = info->srcImageLayout,
-               .imageView = src_view,
-            };
+            if (!have_dst_view ||
+                !hk_meta_copy_view_key_equal(&bound_dst_view_key,
+                                             &dst_view_key)) {
+               VkImageView dst_view;
+               const VkImageViewUsageCreateInfo dst_view_usage = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                  .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+               };
+               const VkImageViewCreateInfo dst_view_info = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+                  .pNext = &dst_view_usage,
+                  .image = info->dstImage,
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                  .format = dst_view_key.format,
+                  .subresourceRange =
+                     {
+                        .aspectMask = dst_view_key.aspect,
+                        .baseMipLevel = dst_view_key.mip_level,
+                        .baseArrayLayer = dst_view_key.base_layer,
+                        .layerCount = dst_view_key.layer_count,
+                        .levelCount = 1,
+                     },
+               };
 
-            VkImageView dst_view;
-            const VkImageViewUsageCreateInfo dst_view_usage = {
-               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-               .usage = VK_IMAGE_USAGE_STORAGE_BIT,
-            };
-            const VkImageViewCreateInfo dst_view_info = {
-               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-               .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-               .pNext = &dst_view_usage,
-               .image = info->dstImage,
-               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-               .format = vk_format_from_pipe_format(key.dst_format),
-               .subresourceRange =
-                  {
-                     .aspectMask = dst_aspect_mask,
-                     .baseMipLevel = region->dstSubresource.mipLevel,
-                     .baseArrayLayer =
-                        MAX2(region->dstOffset.z,
-                             region->dstSubresource.baseArrayLayer) +
-                        layer_offs,
-                     .layerCount = per_layer ? 1 : layers,
-                     .levelCount = 1,
-                  },
-            };
+               result = vk_meta_create_image_view(cmd, meta, &dst_view_info,
+                                                  &dst_view);
+               if (unlikely(result != VK_SUCCESS)) {
+                  vk_command_buffer_set_error(cmd, result);
+                  return;
+               }
 
-            result =
-               vk_meta_create_image_view(cmd, meta, &dst_view_info, &dst_view);
-            if (unlikely(result != VK_SUCCESS)) {
-               vk_command_buffer_set_error(cmd, result);
-               return;
+               dst_info = (VkDescriptorImageInfo){
+                  .imageView = dst_view,
+                  .imageLayout = info->dstImageLayout,
+               };
+               desc_writes[write_count++] = (VkWriteDescriptorSet){
+                  .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                  .dstSet = 0,
+                  .dstBinding = BINDING_OUTPUT,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                  .descriptorCount = 1,
+                  .pImageInfo = &dst_info,
+               };
+               bound_dst_view_key = dst_view_key;
+               have_dst_view = true;
             }
 
-            const VkDescriptorImageInfo dst_info = {
-               .imageView = dst_view,
-               .imageLayout = info->dstImageLayout,
-            };
-
-            desc_writes[0] = (VkWriteDescriptorSet){
-               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-               .dstSet = 0,
-               .dstBinding = BINDING_OUTPUT,
-               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-               .descriptorCount = 1,
-               .pImageInfo = &dst_info,
-            };
-
-            desc_writes[1] = (VkWriteDescriptorSet){
-               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-               .dstSet = 0,
-               .dstBinding = BINDING_INPUT,
-               .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-               .descriptorCount = 1,
-               .pImageInfo = &src_info,
-            };
-
-            disp->CmdPushDescriptorSetKHR(
-               vk_command_buffer_to_handle(cmd), VK_PIPELINE_BIND_POINT_COMPUTE,
-               pipeline_layout, 0, ARRAY_SIZE(desc_writes), desc_writes);
-
-            VkPipeline pipeline;
-            result = get_image_copy_pipeline(device, meta, &key,
-                                             pipeline_layout, &pipeline);
-            if (unlikely(result != VK_SUCCESS)) {
-               vk_command_buffer_set_error(cmd, result);
-               return;
+            if (write_count) {
+               disp->CmdPushDescriptorSetKHR(
+                  vk_command_buffer_to_handle(cmd),
+                  VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0,
+                  write_count, desc_writes);
             }
 
-            disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
-                                  VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            if (!have_pipeline ||
+                memcmp(&bound_key, &key, sizeof(key)) != 0) {
+               VkPipeline pipeline;
+               result = get_image_copy_pipeline(device, meta, &key,
+                                                pipeline_layout, &pipeline);
+               if (unlikely(result != VK_SUCCESS)) {
+                  vk_command_buffer_set_error(cmd, result);
+                  return;
+               }
+
+               if (pipeline != bound_pipeline) {
+                  disp->CmdBindPipeline(vk_command_buffer_to_handle(cmd),
+                                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        pipeline);
+                  bound_pipeline = pipeline;
+               }
+               bound_key = key;
+               have_pipeline = true;
+            }
 
             enum pipe_format p_src_fmt =
                hk_format_to_pipe_format(src_image->format);
@@ -4840,10 +4934,23 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       struct hk_copy_batch batch = {0};
-      /* Retain the aligned 16-byte bulk path even when the original
-       * region has a scalar tail, as hk_cmd_copy does for libagx. */
-      for (unsigned i = 0; i < info->regionCount; i++) {
-         VkBufferCopy2 region = info->pRegions[i];
+      /* Coalesce consecutive contiguous regions before bulk/tail splitting,
+       * PBE admission, or batching, and retain the aligned 16-byte bulk path
+       * even when the merged region has a scalar tail. */
+      for (unsigned i = 0; i < info->regionCount; ) {
+         VkBufferCopy2 region = info->pRegions[i++];
+         if (!region.size)
+            continue;
+         while (i < info->regionCount) {
+            if (!info->pRegions[i].size) {
+               i++;
+               continue;
+            }
+            if (!hk_copy_buffer_can_coalesce(&region, &info->pRegions[i]))
+               break;
+            region.size += info->pRegions[i].size;
+            i++;
+         }
          uint64_t src = hk_buffer_address_rw(src_buffer, region.srcOffset);
          uint64_t dst = vk_meta_buffer_address(
             &dev->vk, info->dstBuffer, region.dstOffset, region.size);
@@ -4868,13 +4975,25 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       return;
    }
 
-   for (unsigned i = 0; i < info->regionCount; i++) {
-      const VkBufferCopy2 *region = &info->pRegions[i];
-      VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
-      uint64_t src = hk_buffer_address_ro(src_buffer, region->srcOffset);
+   VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+   for (unsigned i = 0; i < info->regionCount; ) {
+      VkBufferCopy2 region = info->pRegions[i++];
+      if (!region.size)
+         continue;
+      while (i < info->regionCount) {
+         if (!info->pRegions[i].size) {
+            i++;
+            continue;
+         }
+         if (!hk_copy_buffer_can_coalesce(&region, &info->pRegions[i]))
+            break;
+         region.size += info->pRegions[i].size;
+         i++;
+      }
+      uint64_t src = hk_buffer_address_ro(src_buffer, region.srcOffset);
       uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
-                                            region->dstOffset, region->size);
-      hk_cmd_copy(cmd, dst, src, region->size);
+                                            region.dstOffset, region.size);
+      hk_cmd_copy(cmd, dst, src, region.size);
    }
 }
 
@@ -5160,54 +5279,76 @@ hk_build_block_copy(const struct hk_block_copy_key *key)
 
 #undef block_push
 
+struct hk_block_copy_cache {
+   bool valid;
+   struct hk_block_copy_key key;
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+};
+
 static void
 hk_dispatch_block_copy(struct hk_cmd_buffer *cmd,
                        const struct hk_block_copy_key *key,
-                       const struct hk_block_copy_push *push)
+                       const struct hk_block_copy_push *push,
+                       struct hk_block_copy_cache *cache)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const VkPushConstantRange range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = sizeof(*push),
-   };
-   VkPipelineLayout layout;
-   VkResult result =
-      vk_meta_get_pipeline_layout(&dev->vk, &dev->meta, NULL, &range,
-                                  &key->type, sizeof(key->type), &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
 
-   VkPipeline pipeline = vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
-   if (pipeline == VK_NULL_HANDLE) {
-      const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-         .nir = hk_build_block_copy(key),
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   if (cache && cache->valid && memcmp(&cache->key, key, sizeof(*key)) == 0) {
+      layout = cache->layout;
+      pipeline = cache->pipeline;
+   } else {
+      const VkPushConstantRange range = {
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .size = sizeof(*push),
       };
-      const VkComputePipelineCreateInfo info = {
-         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-         .stage =
-            {
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-               .pNext = &nir_info,
-               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-               .pName = "main",
-            },
-         .layout = layout,
-      };
-      result = vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &info,
-                                               key, sizeof(*key), &pipeline);
-      ralloc_free(nir_info.nir);
+      VkResult result =
+         vk_meta_get_pipeline_layout(&dev->vk, &dev->meta, NULL, &range,
+                                     &key->type, sizeof(key->type), &layout);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
       }
+
+      pipeline = vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
+      if (pipeline == VK_NULL_HANDLE) {
+         const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+            .nir = hk_build_block_copy(key),
+         };
+         const VkComputePipelineCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage =
+               {
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .pNext = &nir_info,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .pName = "main",
+               },
+            .layout = layout,
+         };
+         result = vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &info,
+                                                  key, sizeof(*key), &pipeline);
+         ralloc_free(nir_info.nir);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+      }
+
+      disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      if (cache) {
+         cache->key = *key;
+         cache->layout = layout;
+         cache->pipeline = pipeline;
+         cache->valid = true;
+      }
    }
 
-   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
-   VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
-   disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(*push), push);
    disp->CmdDispatch(cb, DIV_ROUND_UP(push->width, 8),
@@ -5252,6 +5393,7 @@ hk_g17p_copy_padded_rgb_buffer_image(
       return false;
 
    VK_FROM_HANDLE(hk_buffer, buffer, buffer_handle);
+   struct hk_block_copy_cache block_cache = {0};
    for (unsigned r = 0; r < region_count; ++r) {
       const VkBufferImageCopy2 *region = &regions[r];
       uint8_t plane;
@@ -5387,7 +5529,7 @@ hk_g17p_copy_padded_rgb_buffer_image(
             push.dst_x = push.dst_y = 0;
          }
 
-         hk_dispatch_block_copy(cmd, &key, &push);
+         hk_dispatch_block_copy(cmd, &key, &push, &block_cache);
          if (vk_command_buffer_has_error(&cmd->vk))
             return true;
       }
@@ -6158,6 +6300,8 @@ hk_agx3_compressed_buffer_to_image(struct hk_cmd_buffer *cmd,
 
    VkImageView dst_view = VK_NULL_HANDLE;
    uint32_t bound_level = UINT32_MAX;
+   struct hk_agx3_compressed_buf2img_rect batch_rects[64];
+   uint32_t batch_count = 0;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkBufferImageCopy2 *region = &info->pRegions[r];
@@ -6178,7 +6322,15 @@ hk_agx3_compressed_buffer_to_image(struct hk_cmd_buffer *cmd,
          pdev->properties.maxComputeWorkGroupCount[1], &grid);
       assert(gridded);
 
-      if (r > 0) {
+      const struct hk_agx3_compressed_buf2img_rect cur_rect = {
+         .level = level,
+         .tile_x0 = grid.tile_x0,
+         .tile_y0 = grid.tile_y0,
+         .groups_x = grid.groups_x,
+         .groups_y = grid.groups_y,
+      };
+      if (hk_agx3_compressed_buf2img_needs_barrier(
+             batch_rects, batch_count, ARRAY_SIZE(batch_rects), &cur_rect)) {
          const VkMemoryBarrier2 barrier = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -6192,7 +6344,9 @@ hk_agx3_compressed_buffer_to_image(struct hk_cmd_buffer *cmd,
             .pMemoryBarriers = &barrier,
          };
          disp->CmdPipelineBarrier2(handle, &dep);
+         batch_count = 0;
       }
+      batch_rects[batch_count++] = cur_rect;
 
       if (level != bound_level) {
          const VkImageViewUsageCreateInfo dst_view_usage = {
@@ -6250,12 +6404,12 @@ hk_agx3_compressed_buffer_to_image(struct hk_cmd_buffer *cmd,
       disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                              sizeof(push), &push);
       disp->CmdDispatch(handle, grid.groups_x, grid.groups_y, 1);
+   }
 
-      if (cmd->current_cs.cs) {
-         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
-                                   hk_image_base_address(image, 0),
-                                   image->planes[0].layout.size_B);
-      }
+   if (cmd->current_cs.cs) {
+      hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                hk_image_base_address(image, 0),
+                                image->planes[0].layout.size_B);
    }
 }
 
@@ -7634,17 +7788,25 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
-   if (range == sizeof(uint32_t) && ((dstOffset & 3) == 0)) {
+   if (!range)
+      return;
+
+   if (hk_update_buffer_use_imm_writes(dstOffset, range)) {
       const bool saved_imm = cmd->state.imm_write_recording;
       cmd->state.imm_write_recording = true;
       struct hk_cs *cs =
          hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
       cmd->state.imm_write_recording = saved_imm;
       if (cs) {
-         uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
-         uint32_t val;
-         memcpy(&val, pData, sizeof(val));
-         hk_append_imm_write_dedup(cs, addr, val, false);
+         const uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+         const uint8_t *bytes = pData;
+         const uint32_t words = (uint32_t)(range / sizeof(uint32_t));
+         for (uint32_t w = 0; w < words; ++w) {
+            uint32_t val;
+            memcpy(&val, bytes + (size_t)w * sizeof(uint32_t), sizeof(val));
+            hk_append_imm_write_dedup(
+               cs, addr + (uint64_t)w * sizeof(uint32_t), val, false);
+         }
          return;
       }
    }
@@ -7652,18 +7814,32 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
       hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
 
+   const uint64_t dst =
+      vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+   const uint64_t src = hk_pool_upload(cmd, pData, range, 16);
+   if (!src) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+      return;
+   }
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      vk_meta_update_buffer(&cmd->vk, &dev->meta, dstBuffer, dstOffset, dstRange,
-                            pData);
+      uint64_t bulk_size = 0, tail_size = 0;
+      if (hk_update_buffer_split_bulk_tail(src, dst, range, &bulk_size,
+                                           &tail_size)) {
+         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst,
+                                       bulk_size);
+         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src + bulk_size,
+                                       dst + bulk_size, tail_size);
+      } else {
+         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst, range);
+      }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
    }
 
-   hk_cmd_copy(cmd,
-               vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
-               hk_pool_upload(cmd, pData, range, 4), range);
+   hk_cmd_copy(cmd, dst, src, range);
 }
 
 VKAPI_ATTR void VKAPI_CALL
