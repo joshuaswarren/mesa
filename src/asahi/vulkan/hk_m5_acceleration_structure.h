@@ -74,6 +74,28 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
 
+/* The generated grid and refit data are private to CDM. The shader-write
+ * dependency requests a CDM visibility flush, which also makes the
+ * indirect grid visible before the next dispatch reads it.
+ */
+static inline const VkDependencyInfo *
+hk_m5_update_barrier_info(void)
+{
+   static const VkMemoryBarrier2 memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+   };
+   static const VkDependencyInfo dependency = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &memory,
+   };
+   return &dependency;
+}
+
 enum hk_m5_direct_refit_mode {
    HK_M5_DIRECT_REFIT_GENERIC,
    HK_M5_DIRECT_REFIT_F32,

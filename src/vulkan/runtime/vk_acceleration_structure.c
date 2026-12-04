@@ -1564,13 +1564,13 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
       }
    }
 
-   if (batch_state.any_update)
+   const bool initialized_updates = batch_state.any_update &&
       ops->init_update_scratch(commandBuffer, states, infoCount);
 
    bool flushed_compute_after_init_update_scratch = false;
 
    /* Wait for the write_buffer_cp to land before using in compute shaders */
-   if (batch_state.any_unfused_build || batch_state.any_update) {
+   if (batch_state.any_unfused_build || initialized_updates) {
       device->flush_buffer_write_cp(commandBuffer);
       device->dispatch_table.CmdPipelineBarrier(commandBuffer,
                                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1613,9 +1613,29 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
             }
          }
 
-         if (any_fill)
-            vk_bvh_build_barrier_transfer_to_compute(commandBuffer);
-         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+         if (any_fill) {
+            const VkMemoryBarrier2 barrier = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_COPY_BIT |
+                               VK_PIPELINE_STAGE_2_CLEAR_BIT,
+               .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                                VK_ACCESS_2_SHADER_WRITE_BIT |
+                                VK_ACCESS_2_TRANSFER_READ_BIT |
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                                VK_ACCESS_2_SHADER_WRITE_BIT,
+            };
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1,
+               .pMemoryBarriers = &barrier,
+            };
+            device->dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep);
+         } else {
+            vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+         }
 
          result = vk_build_stage(morton_generate, commandBuffer, device, meta, args, states, infoCount, VK_MORTON_BUILD_FLAGS, false);
          if (result != VK_SUCCESS) {
