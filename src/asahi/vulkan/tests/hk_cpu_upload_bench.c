@@ -2308,6 +2308,44 @@ direct_draw_fast_path_correctness(struct fixture *f)
    CHECK(cmd->state.cs.descriptors.generation == 1);
    CHECK(cmd->state.cs.descriptors.identity_copy4_push_mask == 0xffffu);
 
+   /* A 16-byte write overlapping both prior ranges changes dwords 5 and 8
+    * but preserves the two between them. A fragment program reading only
+    * those two can keep its uploaded root until a write reaches them. */
+   const uint32_t overlap[] = {0x11, v16[2], v16[3], 0x22};
+   const VkPushConstantsInfoKHR update = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .layout = layout, .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .offset = 20, .size = sizeof(overlap), .pValues = overlap,
+   };
+   hk_CmdPushConstants2KHR(cb, &update);
+   const uint64_t changed = BITFIELD64_BIT(5) | BITFIELD64_BIT(8);
+   const uint64_t fs_reads = BITFIELD64_RANGE(6, 2);
+   CHECK(desc->root_change.push_dirty_dwords == changed);
+   CHECK(hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, fs_reads, desc));
+   CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, 0, desc));
+   CHECK(cmd->state.cs.descriptors.generation == 1);
+
+   hk_root_mark_push_launched(desc);
+   const uint64_t generation = desc->generation;
+   hk_CmdPushConstants2KHR(cb, &update);
+   CHECK(desc->generation == generation && desc->root_change.bypass_launched);
+   CHECK(desc->root_change.push_dirty_dwords == changed);
+
+   const uint32_t pair[] = {overlap[0], 0x33};
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 20, 8, pair);
+   CHECK(desc->root_change.push_dirty_dwords == (changed | BITFIELD64_BIT(6)));
+   CHECK(!desc->root_change.bypass_launched);
+   CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0, fs_reads, desc));
+
+   hk_root_mark_clean(desc);
+   const uint32_t last_pair[] = {0, 0x44};
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS,
+                       HK_MAX_PUSH_SIZE - sizeof(last_pair),
+                       sizeof(last_pair), last_pair);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(63));
+   CHECK((desc->push_written_dwords & BITFIELD64_RANGE(62, 2)) ==
+         BITFIELD64_RANGE(62, 2));
+
    /* 2. Pre-baked push-bypass Ioto template matches hk_agx3_try_push_only_vs_program()
     * byte-for-byte on both G17P (HAL200) and G17S (M5 HAL300), and armed
     * hk_CmdDraw() emits identical VDM + Ioto + push bytes and updates state. */

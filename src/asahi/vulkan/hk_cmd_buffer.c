@@ -2097,6 +2097,15 @@ hk_CmdBindDescriptorSets2KHR(
    }
 }
 
+/* Read the two lanes in push-data order on either host byte order. */
+static inline uint32_t
+hk_push_pair_changed_dwords(uint64_t diff)
+{
+   uint32_t words[2];
+   memcpy(words, &diff, sizeof(words));
+   return (words[0] != 0) | ((words[1] != 0) << 1);
+}
+
 static inline void
 hk_push_constants_raw(struct hk_cmd_buffer *cmd,
                       struct hk_descriptor_state *desc, uint32_t offset,
@@ -2122,14 +2131,18 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
     * keyed to the current descriptor generation. Specialize the common small
     * sizes (4, 8, 16 B) to avoid PLT memcmp/memcpy calls in draw loops. */
    uint8_t *dst = desc->root.push + offset;
+   uint32_t changed_dwords = 0;
    if (size == 16) {
       uint64_t old0, old1, new0, new1;
       memcpy(&old0, dst, 8);
       memcpy(&old1, dst + 8, 8);
       memcpy(&new0, values, 8);
       memcpy(&new1, (const uint8_t *)values + 8, 8);
-      if (((old0 ^ new0) | (old1 ^ new1)) == 0)
+      const uint64_t diff0 = old0 ^ new0, diff1 = old1 ^ new1;
+      if ((diff0 | diff1) == 0)
          return;
+      changed_dwords = hk_push_pair_changed_dwords(diff0) |
+                       (hk_push_pair_changed_dwords(diff1) << 2);
       memcpy(dst, &new0, 8);
       memcpy(dst + 8, &new1, 8);
    } else if (size == 4) {
@@ -2143,8 +2156,10 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
       uint64_t old0, new0;
       memcpy(&old0, dst, 8);
       memcpy(&new0, values, 8);
-      if (old0 == new0)
+      const uint64_t diff = old0 ^ new0;
+      if (diff == 0)
          return;
+      changed_dwords = hk_push_pair_changed_dwords(diff);
       memcpy(dst, &new0, 8);
    } else {
       if (memcmp(dst, values, size) == 0)
@@ -2152,7 +2167,13 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
       memcpy(dst, values, size);
    }
 
-   hk_root_mark_push_dirty_range(desc, offset, size);
+   /* Adjacent push dwords can be read by different shaders. A small push
+    * that only changes vertex values can leave the fragment root current. */
+   if (changed_dwords)
+      hk_root_mark_push_dirty_mask(desc, (uint64_t)changed_dwords << first_dw);
+   else
+      hk_root_mark_push_dirty_range(desc, offset, size);
+
    /* non_push_generation intentionally does not advance on push constants
     * (push constants carry no tracked resource addresses; BDA transfers
     * already set sync.xfer_any). */

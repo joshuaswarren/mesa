@@ -724,36 +724,31 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.bypass_launched = false;
 }
 
-/* Root changed in its push constants at [offset, offset + size). An earlier
- * change of any other kind since the last upload stays recorded in dirty_mask. */
+/* Keep the changed push dwords alongside changes from earlier pushes. */
+static inline void
+hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
+{
+   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
+   desc->root_change.push_dirty_dwords |= mask;
+   desc->root_change.bypass_launched = false;
+}
+
+/* Root changed in its push constants at [offset, offset + size). */
 static inline void
 hk_root_mark_push_dirty_range(struct hk_descriptor_state *desc, uint32_t offset,
                               uint32_t size)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   if (size > 0) {
-      const uint32_t first_dw = offset >> 2;
-      const uint32_t last_dw = (offset + size - 1) >> 2;
-      if (first_dw < 64) {
-         const uint32_t clamped_last = MIN2(last_dw, 63u);
-         const uint32_t count = clamped_last - first_dw + 1;
-         const uint64_t mask =
-            count == 64 ? UINT64_MAX : ((UINT64_C(1) << count) - 1) << first_dw;
-         desc->root_change.push_dirty_dwords |= mask;
-      }
-   } else {
-      desc->root_change.push_dirty_dwords = UINT64_MAX;
-   }
-   desc->root_change.bypass_launched = false;
+   const uint32_t first_dw = MIN2(offset >> 2, 64);
+   const uint32_t end_dw = MIN2(DIV_ROUND_UP(offset + size, 4), 64);
+   hk_root_mark_push_dirty_mask(
+      desc, size > 0 ? BITFIELD64_RANGE(first_dw, end_dw - first_dw) : UINT64_MAX);
 }
 
 /* Root changed in its push constants (unknown range). */
 static inline void
 hk_root_mark_push_dirty(struct hk_descriptor_state *desc)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   desc->root_change.push_dirty_dwords = UINT64_MAX;
-   desc->root_change.bypass_launched = false;
+   hk_root_mark_push_dirty_mask(desc, UINT64_MAX);
 }
 
 /* Root changed only in the dynamic_buffers[] slots named by slot_mask. */
