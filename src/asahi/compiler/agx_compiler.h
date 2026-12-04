@@ -1504,6 +1504,9 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
+unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                            unsigned *block_demand,
+                                            unsigned nr_blocks);
 unsigned agx3_tile_store_bank(agx_context *ctx);
 
 void agx_lower_64bit_postra(agx_context *ctx);

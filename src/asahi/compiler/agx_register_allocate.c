@@ -286,7 +286,8 @@ agx_values_read(agx_context *ctx)
  * linear-time. Depends on liveness information.
  */
 unsigned
-agx_calc_register_demand(agx_context *ctx, bool remat)
+agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                   unsigned *block_demand, unsigned nr_blocks)
 {
    /* Print detailed demand calculation, helpful to debug spilling */
    bool debug = false;
@@ -329,6 +330,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
    agx_foreach_block(ctx, block) {
       unsigned demand = reserved_size(ctx);
+      unsigned block_max = 0;
 
       /* Everything live-in */
       U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
@@ -336,7 +338,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             demand += widths[i];
       }
 
-      max_demand = MAX2(demand, max_demand);
+      block_max = MAX2(demand, block_max);
 
       /* To handle late-kill sources, this counter tracks the number of
        * registers to be freed after 1 extra instruction.
@@ -365,10 +367,10 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
          if (I->op == AGX_OPCODE_PRELOAD) {
             unsigned size = agx_size_align_16(I->src[0].size);
-            max_demand = MAX2(max_demand, I->src[0].value + size);
+            block_max = MAX2(block_max, I->src[0].value + size);
          } else if (I->op == AGX_OPCODE_EXPORT) {
             unsigned size = agx_size_align_16(I->src[0].size);
-            max_demand = MAX2(max_demand, I->imm + size);
+            block_max = MAX2(block_max, I->imm + size);
          }
 
          /* Handle late-kill registers from last instruction */
@@ -421,10 +423,13 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             }
          }
 
-         max_demand = MAX2(demand, max_demand);
+         block_max = MAX2(demand, block_max);
       }
 
       demand -= late_kill_count;
+      if (block_demand && block->index < nr_blocks)
+         block_demand[block->index] = block_max;
+      max_demand = MAX2(block_max, max_demand);
    }
 
    free(dest_read);
@@ -433,6 +438,12 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    if (classes != stack_classes)
       free(classes);
    return max_demand;
+}
+
+unsigned
+agx_calc_register_demand(agx_context *ctx, bool remat)
+{
+   return agx_calc_register_demand_per_block(ctx, remat, NULL, 0);
 }
 
 bool
@@ -3987,6 +3998,22 @@ agx_ra_mem_bound(agx_context *ctx)
  * sized for stays the same. A flat headroom past the boundary changed it and
  * miscompiled programs near the top of the AGX3C file.
  */
+static unsigned
+post_spill_licm_demand(const agx_context *ctx, unsigned effective_demand,
+                       unsigned max_possible_regs, unsigned licm_file)
+{
+   unsigned cap = MIN2(max_possible_regs, licm_file);
+   /* Preserve AGX3B Dynamic Caching tier boundaries (96 / 128 halves) just
+    * like the scheduler and g17p_tier_cap below. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (effective_demand <= 96u)
+         cap = MIN2(cap, 96u);
+      else if (effective_demand <= 128u)
+         cap = MIN2(cap, 128u);
+   }
+   return cap;
+}
+
 unsigned
 agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                       unsigned max_possible_regs)
@@ -4309,6 +4336,41 @@ agx_ra(agx_context *ctx)
 
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
+
+      /* Spilling skipped the pre-spill LICM and dominator uniform-CSE passes
+       * and can also rematerialize constants inside loops. Run both passes now
+       * within the current occupancy step and max_possible_regs so neither pass
+       * can introduce a new spill or cross an occupancy step.
+       */
+      if (effective_demand <= max_possible_regs &&
+          !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+         const unsigned alignment = ra_file_alignment(ctx);
+         unsigned licm_file = assignment_file(
+            ctx, effective_demand, alignment, max_possible_regs,
+            force_spilling);
+         unsigned licm_demand = post_spill_licm_demand(
+            ctx, effective_demand, max_possible_regs, licm_file);
+         /* Apply the same tier ceiling to placement headroom so hoisting does
+          * not fragment the last aligned slot below an AGX3B Dynamic Caching
+          * boundary (96 / 128 halves). */
+         licm_file = MIN2(licm_file, licm_demand);
+         if (effective_demand <= licm_demand) {
+            if (agx_opt_licm(ctx, licm_demand, licm_file)) {
+               effective_demand = agx_calc_register_demand(ctx, false);
+               licm_file = assignment_file(
+                  ctx, effective_demand, alignment, max_possible_regs,
+                  force_spilling);
+               licm_demand = post_spill_licm_demand(
+                  ctx, effective_demand, max_possible_regs, licm_file);
+               licm_file = MIN2(licm_file, licm_demand);
+            }
+            if (effective_demand <= licm_demand &&
+                agx_opt_cse_uniform_dom(ctx, licm_demand, licm_file))
+               effective_demand = agx_calc_register_demand(ctx, false);
+         }
+         assert(effective_demand <= max_possible_regs &&
+                "post-spill LICM/CSE invariant");
+      }
    }
 
    /* The cut only lowers the spill target; assignment gets the whole file. */
