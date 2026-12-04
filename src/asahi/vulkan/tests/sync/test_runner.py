@@ -68,7 +68,9 @@ class RunnerTest(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def load(self, entries, timeout=1):
+    # Long enough that a busy machine starting Python does not time out a
+    # fake test that should finish. Timeout tests pass their own.
+    def load(self, entries, timeout=10):
         path = self.root / "cases.json"
         path.write_text(
             json.dumps(
