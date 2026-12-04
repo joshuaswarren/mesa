@@ -111,57 +111,96 @@ poly_gs_index_size(enum poly_gs_shape shape)
 /* Heap to allocate from. */
 struct poly_heap {
    DEVICE(uchar) base;
-   uint32_t bottom, size;
+   uint32_t bottom; /* in POLY_HEAP_UNIT_B units */
+   uint32_t size;   /* in bytes */
+   uint32_t large_demand;
+   uint32_t pad[3];
 } PACKED;
-static_assert(sizeof(struct poly_heap) == 4 * 4,
-              "struct poly_heap must be 4 words");
+static_assert(sizeof(struct poly_heap) == 8 * 4,
+              "struct poly_heap must be 8 words");
 
 #ifdef __OPENCL_VERSION__
-static inline uint
-poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+/* A lane between the admission check and its add is still resident. AGX
+ * supports up to 128 core IDs and 1024 resident threads per core. Budget
+ * another 50% for outstanding adds.
+ *
+ * With C = the maximum capacity in units and Q = the large quantum:
+ *
+ * - Closing large admission takes a rounded-down demand of more than C/Q.
+ *   Before the closing request, large reservations total at most 2*C.
+ *   Including that request, at most 3*C can reach the cursor in the pass.
+ * - Once the cursor passes C, no new small reservation can enter. At most
+ *   Q-1 units per in-flight lane can still be added.
+ * - Large demand itself can grow past C/Q by at most C/Q per in-flight
+ *   lane after admission closes.
+ */
+#define POLY_HEAP_MAX_IN_FLIGHT (128u * 1024u * 3u / 2u)
+#define POLY_HEAP_MAX_UNITS (UINT32_MAX / POLY_HEAP_UNIT_B)
+static_assert(4ull * POLY_HEAP_MAX_UNITS + 1 +
+                 (uint64_t)POLY_HEAP_MAX_IN_FLIGHT *
+                    (POLY_HEAP_LARGE_QUANTUM - 1) <= UINT32_MAX,
+              "heap cursor must not wrap");
+static_assert((1ull + POLY_HEAP_MAX_IN_FLIGHT) *
+                 (POLY_HEAP_MAX_UNITS / POLY_HEAP_LARGE_QUANTUM) <= UINT32_MAX,
+              "heap admission counter must not wrap");
+
+static inline bool
+poly_heap_large_admission_open(global struct poly_heap *heap)
 {
-   size_B = align(size_B, 16);
-
-   uint offs =
-      atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
-
-   /* Use printf+abort because assert is stripped from release builds. */
-   if (!poly_heap_allocation_fits(offs, size_B, heap->size)) {
-      printf(
-         "FATAL: GPU heap overflow, allocating size %u, at offset %u, heap size %u!",
-         size_B, offs, heap->size);
-
-      abort();
-   }
-
-   return offs;
+   volatile global atomic_uint *demand =
+      (volatile global atomic_uint *)&heap->large_demand;
+   return atomic_load(demand) <=
+          heap->size / POLY_HEAP_UNIT_B / POLY_HEAP_LARGE_QUANTUM;
 }
 
-/* The same allocation without the printf+abort overflow report, for kernels
- * that must also be precompiled for AGX3. That backend refuses any shader
- * still carrying load_printf_buffer_address, because the printf buffer is
- * process-local and baking its address into cached machine code would poison
- * the cache, so a kernel reachable from this allocator cannot be built at all.
- *
- * Returns false on an exhausted heap and leaves *offs_out alone; the caller
- * emits empty work rather than writing through an invalid address, exactly as
- * the robust index shadow in libagx/draws.cl and the restart unroll already
- * do. Callers that keep the abort are unaffected.
- */
 static inline bool
-poly_heap_try_alloc_offs(global struct poly_heap *heap, uint size_B,
+poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
                          uint *offs_out)
 {
-   size_B = align(size_B, 16);
+   volatile global atomic_uint *cursor =
+      (volatile global atomic_uint *)&heap->bottom;
+   const uint capacity = heap->size / POLY_HEAP_UNIT_B;
 
-   uint offs =
-      atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
-
-   if (!poly_heap_allocation_fits(offs, size_B, heap->size))
+   if (atomic_load(cursor) > capacity || !poly_heap_large_admission_open(heap))
       return false;
 
-   *offs_out = offs;
+   uint units;
+   if (!poly_heap_size_units(size_B, capacity, &units)) {
+      atomic_fetch_max(cursor, capacity + 1);
+      return false;
+   }
+
+   if (units >= POLY_HEAP_LARGE_QUANTUM) {
+      volatile global atomic_uint *demand =
+         (volatile global atomic_uint *)&heap->large_demand;
+      uint request = units / POLY_HEAP_LARGE_QUANTUM;
+      /* The request that closes admission still adds to the cursor. The
+       * admitted requests together exceed capacity, so at least one will
+       * latch an overflow before the heap is reset. New callers cannot pass
+       * admission while those requests are in flight.
+       */
+      if (atomic_fetch_add(demand, request) >
+          capacity / POLY_HEAP_LARGE_QUANTUM)
+         return false;
+   }
+
+   uint old = atomic_fetch_add(cursor, units);
+   if (!poly_heap_allocation_fits(old, units, capacity))
+      return false;
+
+   *offs_out = old * POLY_HEAP_UNIT_B;
    return true;
+}
+
+static inline uint
+poly_heap_alloc_offs(global struct poly_heap *heap, uint64_t size_B)
+{
+   uint offs;
+   if (!poly_heap_try_alloc_offs(heap, size_B, &offs)) {
+      printf("FATAL: GPU heap overflow, heap size %u!", heap->size);
+      abort();
+   }
+   return offs;
 }
 
 static inline global void *
@@ -614,14 +653,17 @@ poly_work_group_scan_inclusive_add(uint x, local uint *scratch)
    return (uint2)(prefix, reduction);
 }
 
-static inline void
+/* Return the full total when each workgroup's reduction fits in a uint.
+ * The per-element output keeps its existing 32-bit representation. */
+static inline uint64_t
 poly_prefix_sum(local uint *scratch, global uint *buffer, uint len, uint words,
                 uint word, uint wg_count)
 {
    uint tid = cl_local_id.x;
 
    /* Main loop: complete workgroups processing multiple values at once */
-   uint i, count = 0;
+   uint i;
+   uint64_t count = 0;
    uint len_remainder = len % wg_count;
    uint len_rounded_down = len - len_remainder;
 
@@ -639,11 +681,12 @@ poly_prefix_sum(local uint *scratch, global uint *buffer, uint len, uint words,
     */
    global uint *ptr = &buffer[(i * words) + word];
    uint value = (tid < len_remainder) ? *ptr : 0;
-   uint scan = poly_work_group_scan_inclusive_add(value, scratch)[0];
+   uint2 sums = poly_work_group_scan_inclusive_add(value, scratch);
 
    if (tid < len_remainder) {
-      *ptr = count + scan;
+      *ptr = (uint)count + sums[0];
    }
+   return count + sums[1];
 }
 
 static inline void
@@ -707,8 +750,12 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
    }
 
    /* We need to allocate VS and GS count buffers, do so now */
-   uint vertex_buffer_size =
-      poly_tcs_in_size(vertex_count * instance_count, vs_outputs);
+   uint64_t vertices = (uint64_t)vertex_count * instance_count;
+   uint64_t vertex_buffer_size = min(vertices, (uint64_t)0xffffffffu + 1) *
+                                 poly_tcs_in_size(1, vs_outputs);
+   /* More than UINT32_MAX primitives cannot index the shader's buffers. */
+   uint64_t primitives = min((uint64_t)p->grid[0] * instance_count,
+                             (uint64_t)UINT32_MAX + 1);
 
    /* Every allocation here is checked rather than aborting, so this setup can
     * be precompiled for AGX3; see poly_heap_try_alloc_offs(). An exhausted
@@ -719,15 +766,16 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
 
    if (is_prefix_summing) {
       allocated &= poly_heap_try_alloc_offs(
-         heap, p->input_primitives * p->count_buffer_stride, &count_offs);
+         heap, primitives * p->count_buffer_stride, &count_offs);
    }
 
    allocated &=
       poly_heap_try_alloc_offs(heap, vertex_buffer_size, &vertex_offs);
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      allocated &=
-         poly_heap_try_alloc_offs(heap, p->draw.index_count * 4, &index_offs);
+      uint64_t indices = primitives * max_indices;
+      allocated &= poly_heap_try_alloc_offs(
+         heap, min(indices, (uint64_t)UINT32_MAX + 1) * 4, &index_offs);
    }
 
    if (!allocated) {

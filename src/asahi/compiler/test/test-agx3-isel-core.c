@@ -310,14 +310,21 @@ main(void)
       u.true_kind = AGX3_ISEL_UNIFORM; /* uniform comparand and select */
       u.sel_true = 10;
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
-      u.true_kind = AGX3_ISEL_IMMEDIATE; /* uniform comparand and immediate select */
+      u.true_kind = AGX3_ISEL_IMMEDIATE; /* uniform comparand + immediate select */
       u.sel_true = 1;
-      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.true_kind = AGX3_ISEL_REGISTER;
       u.sel_true = 2;
       u.false_kind = AGX3_ISEL_IMMEDIATE;
       u.sel_false = 0;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_true = 255;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.sel_true = 256; /* > 8-bit immediate select */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_REGISTER;
+      u.sel_true = 2;
       u.false_kind = AGX3_ISEL_REGISTER;
       u.sel_false = 4;
       u.cmp0 = 9; /* misaligned uniform word */
@@ -325,7 +332,21 @@ main(void)
       u.cmp0 = 256; /* high uniform file */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.cmp0 = 8;
-      u.dest_16 = true; /* no 16-bit uniform witness */
+      u.dest_16 = true; /* 16-bit result (even & odd half) with uniform comparand */
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.dest = 1;
+      u.sel_true = 3;
+      u.sel_false = 5;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_true = 1;
+      u.false_kind = AGX3_ISEL_IMMEDIATE;
+      u.sel_false = 0;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0_uniform = false; /* 16-bit result with uniform select stays refused */
+      u.cmp0 = 2;
+      u.true_kind = AGX3_ISEL_UNIFORM;
+      u.sel_true = 10;
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
    }
 

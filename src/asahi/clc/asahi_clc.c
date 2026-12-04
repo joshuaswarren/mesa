@@ -101,14 +101,11 @@ target_is_agx3(const char *target)
 
 /* Whether a target decompresses spilled compressed colour attachments in place
  * (libagx_agx3_decompress, and libagx_reset_compression_metadata for the
- * attachments a pass discards): native HAL200, and the chips with private
- * Gen10 compression (AGX_CAP_GEN10_2D_COMPRESSION). */
+ * attachments a pass discards): native AGX3B/Gen9, and M5 (Gen10). */
 static bool
 target_has_spill_decompress(const char *target)
 {
-   const enum agx_chip chip = target_chip(target);
-   return agx_chip_native_hal200(chip) ||
-          agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION);
+   return agx_chip_native_or_m5(target_chip(target));
 }
 
 static const struct spirv_to_nir_options spirv_options = {
@@ -350,7 +347,8 @@ remap_variant(nir_function *func, unsigned variant, const char *target)
 static bool
 target_supports_program(const char *target, const nir_function *func)
 {
-   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f"))
+   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
+       !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);

@@ -579,13 +579,25 @@ hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
    cmd->state.cs.shader = shader;
 }
 
-/* A compute shader compiled without custom-border emulation dispatches as
- * its emulating twin once the device has created a sampler that needs it. */
+/* A compute shader compiled without sparse-buffer guards, image-view minLod
+ * emulation, or custom-border emulation dispatches as its guarded / emulating
+ * twin once the device needs it. */
 static void
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
    struct hk_api_shader *shader = cmd->state.cs.shader;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (shader && unlikely(shader->sparse_bda_source) &&
+       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 
    if (shader && unlikely(shader->min_lod_source) &&
        p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
@@ -702,18 +714,6 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
           (!memory_scope || cs->current == cs->memory_flush_end))
          return;
 
-      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
-       * (2 occurrences, both launch tails).  The flags=5 strong flush is
-       * grounded for G18G as a chained-launch tail (rel24b+), but a
-       * standalone barrier with no launch between them is not a shape
-       * Apple's CDM emitter produces. Every native launch already ends in
-       * that record, so there is nothing to strengthen and no grounded
-       * standalone strong record to append: leave the stream as is. This
-       * does not claim write visibility beyond what the weak tail gives;
-       * see the rel16 notes. */
-      if (dev->dev.chip == AGX_CHIP_G18G)
-         return;
-
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (!hk_cdm_pack_visibility_flush(dev, memory, packed)) {
          mesa_loge("no grounded AGX3 CDM cache flush for %s",
@@ -722,6 +722,19 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                                      VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
+
+      /* Every native 26A434 G18G capture holds only the flag-free 0x60000160
+       * (2 occurrences, both launch tails).  The flags=5 strong flush is
+       * grounded for G18G as a chained-launch tail (rel24b+), but a
+       * standalone barrier with no launch between them is not a shape
+       * Apple's CDM emitter produces. Every native launch already ends in
+       * that record, so there is nothing to strengthen and no grounded
+       * standalone strong record to append: leave the stream as is. This
+       * does not claim write visibility beyond what the weak tail gives;
+       * see the rel16 notes. hk_cdm_flush_orders_image_writes() tells the
+       * compiler so: shaders there end with their own texture fences. */
+      if (!hk_cdm_flush_recorded(dev))
+         return;
 
       /* Native AGX3 launches carry a weak ordering barrier in their tail.
        * When an API operation immediately needs a cache flush, strengthen
@@ -792,7 +805,7 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    return hk_cdm_alias_scope(dev) ||
-          (dev->host_alias.dynamic && cmd->state.uses_events);
+          (dev->host_alias.dynamic && cmd->state.alias_host_wait);
 }
 
 void
@@ -826,9 +839,10 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             .value = dev->host_alias.flush_word,
          };
          cs->alias_sites++;
-         /* A following application dispatch must not drop the record
-          * (hk_dispatch_m5_native_impl()). */
+         /* A following launch must not drop the record (application
+          * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
+         cs->alias_pin = cs->current;
          return;
       }
    }
@@ -980,7 +994,7 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    const bool defer =
       allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_DEFER_FLUSH);
+      agx_chip_is_agx2(dev->dev.chip);
    assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
 
    if (cs == cs->cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER) &&
@@ -1242,7 +1256,7 @@ hk_g17p_compute_uniform_ranges(
    size_t count = 1;
    if (texture_pointers) {
       const unsigned texture_uniform = agx_chip_g17_m5(chip) &&
-         (root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
+         (root_uniform == 48 || root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
          root_uniform >= 168 ? 168 : 0;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = texture_uniform,
@@ -2224,7 +2238,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
        ((s->b.info.scratch_size || linked->b.scratch_size) &&
         !hk_compute_launch_takes_scratch(&dev->dev)) ||
-       s->b.info.uses_ray_traversal || s->info.agx3_txf_texture_valid ||
+       (s->b.info.uses_ray_traversal && !dev->m5_rt.enabled) ||
+       s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
@@ -2268,6 +2283,16 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_m5_compute_uniform_dma_ranges(cmd, s, root, ranges,
                                          ARRAY_SIZE(ranges), &count))
       goto refused;
+   if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+      if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
+         goto refused;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = HK_M5_RT_UNIFORM_BASE,
+         .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+         .address = dev->m5_rt.as_table_uniform->va->addr,
+      };
+      hk_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
+   }
    size_t capacity;
    if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &capacity))
       goto refused;
@@ -2330,7 +2355,9 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       goto refused;
    }
    if (!agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
-                                                 false, false, &launch_desc.launch_sources))
+                                                 s->b.info.uses_ray_traversal,
+                                                 s->b.info.ray_traversal_depth_nonzero,
+                                                 &launch_desc.launch_sources))
       goto refused;
    /* A constant program's TPS frame is the launch's thread-invariant spill
     * buffer (word 1 bits 3..20): the loader publishes the CProg's inputs to
@@ -2393,6 +2420,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_m5_compute_resources(cs, desc.scratch_size, 0,
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
+      cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->stats.cmds++;
       return;
    }
@@ -2405,9 +2433,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * with adjacent application dispatches too. Ray-tracing pipeline kernels
     * keep their barrier, and so does a kernel with a large per-thread scratch
     * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. */
+    * alone. Ray traversal kernels keep their barrier too: the next dispatch
+    * must not start while the intersector still runs this one's rays. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      !cmd->in_meta && !internal && !s->b.info.uses_ray_traversal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -2431,6 +2460,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
+   cs->m5_native_rq |= s->b.info.uses_ray_traversal;
    cs->stats.cmds++;
    return;
 refused:
@@ -5260,8 +5290,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
    } else if (!agx_is_indirect(grid) && !in_threads &&
-              agx_chip_has_cap(hk_cmd_buffer_device(cmd)->dev.chip,
-                               AGX_CAP_COALESCE_PURE_GLOBAL_WORKGROUPS) &&
+              agx_chip_is_agx3_single_die(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
               !selected->b.info.uses_ray_traversal && !selected->b.info.local_size &&
               !selected->b.info.scratch_size &&
@@ -5298,7 +5327,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        * delaying the next render. Keep the launch granularity for tiled
        * dispatches with a recorded dependency on an earlier render. */
       const bool render_dependent =
-         agx_chip_native_hal200(dev->dev.chip) && local_size.y > 1 &&
+         agx_chip_native_agx3(dev->dev.chip) && local_size.y > 1 &&
          cs->sync.dep[HK_SYNC_VDM].cut;
       uint16_t reshaped[3];
       if ((!render_dependent &&
@@ -5350,6 +5379,20 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
+
+      if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
+          selected->pack_loop_bound.valid &&
+          desc->root.cs.base_group[0] == 0 &&
+          desc->root.cs.base_group[1] == 0 &&
+          desc->root.cs.base_group[2] == 0 &&
+          grid.count[0] <= (uint32_t)INT32_MAX &&
+          grid.count[1] <= (uint32_t)INT32_MAX &&
+          grid.count[2] <= (uint32_t)INT32_MAX) {
+         hk_pack_eval_effective_instrs_dispatch(
+            &selected->pack_loop_bound, selected->b.info.stats.instrs,
+            pack_loop_params, desc->root.push, sizeof(desc->root.push),
+            orig_groups, &loop_bound);
+      }
 
       uint64_t work = 0;
       cs->pack_loops |= hk_pack_account_dispatch_work_eff_limit(
@@ -5445,6 +5488,9 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
+   /* Tiled variants are built with all sparse-buffer guards and twins have
+    * no tiled variants, so the tiled path keeps the bound shader; dispatch()
+    * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||

@@ -277,8 +277,16 @@ hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
    util_dynarray_foreach(writes, struct libagx_imm_write, write) {
-      hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
-                                sizeof(write->value));
+      if (write->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
+         hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
+                                   sizeof(struct poly_heap));
+         hk_drm_attachment_set_add(&dst->compute_attachments,
+                                   write->address + write->value,
+                                   sizeof(uint32_t));
+      } else {
+         hk_drm_attachment_set_add(&dst->compute_attachments, write->address,
+                                   sizeof(write->value));
+      }
    }
    hk_note_dispatched_imm_write_queries(dst);
 }
@@ -420,6 +428,28 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* Free the geometry heap whose descriptor is at heap_addr after this pass,
+ * recording in dev->rodata.heap_overflow whether an allocation of the pass ran
+ * past it (LIBAGX_IMM_WRITE_HEAP_RESET; hk_check_status() reports it). */
+void
+hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   if (!cs)
+      return;
+
+   const struct libagx_imm_write imm = {
+      .address = heap_addr,
+      .value = (uint32_t)(dev->rodata.heap_overflow_addr - heap_addr),
+      .kind = LIBAGX_IMM_WRITE_HEAP_RESET,
+   };
+   if (!cs->imm_writes.data)
+      cs->imm_writes = UTIL_DYNARRAY_INIT;
+   util_dynarray_append(&cs->imm_writes, imm);
+}
+
 void
 hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                bool after_gfx)
@@ -536,7 +566,10 @@ hk_cmd_end_query_stamped(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    hk_flush_oq_pending(cmd);
 
    const uint32_t render_seq = render->sync.seq;
+   const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
+   cmd->sync.oq_single_render_post_gfx = true;
    hk_queue_query_available_write(cmd, pool, query, 1, true);
+   cmd->sync.oq_single_render_post_gfx = saved_oq_single;
 
    struct hk_cs *cs = cmd->current_cs.post_gfx;
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
@@ -793,9 +826,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
 
    /* Occlusion availability lives in 64-bit slots of a bound timestamp
     * buffer (hk_cmd_end_query_stamped()) on chips whose kernel writes them at
-    * render retirement (hk_oq_render_stamps_supported(): G17P and M5). */
+    * render retirement. */
    const bool stamped =
-      occlusion && hk_oq_render_stamps_supported(dev->dev.chip);
+      occlusion && hk_oq_render_stamps_supported(&dev->dev);
    pool->avail_shift = stamped ? 1 : 0;
 
    /* We place the availability first and then data. Pipeline-statistics pools

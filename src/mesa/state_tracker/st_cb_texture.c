@@ -2282,6 +2282,7 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    unsigned dstz = texImage->Face + texImage->TexObject->Attrib.MinLayer;
    unsigned dst_level = 0;
    bool is_ms;
+   bool prefer_pbo_draw = false;
    bool throttled = false;
 
    st_flush_bitmap_cache(st);
@@ -2336,7 +2337,11 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
       return;
    }
 
-   if (!is_ms &&
+   if (!is_ms && unpack->BufferObj && pipe->image_copy_buffer &&
+       screen->prefer_pbo_upload_draw)
+      prefer_pbo_draw = screen->prefer_pbo_upload_draw(screen, dst);
+
+   if (!is_ms && !prefer_pbo_draw &&
        try_pbo_image_copy_buffer(ctx, dims, texImage, dst, dst_level, dstz,
                                  xoffset, yoffset, zoffset,
                                  width, height, depth,
@@ -2543,6 +2548,13 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    return;
 
 fallback:
+   if (prefer_pbo_draw &&
+       try_pbo_image_copy_buffer(ctx, dims, texImage, dst, dst_level, dstz,
+                                 xoffset, yoffset, zoffset,
+                                 width, height, depth,
+                                 format, type, pixels, unpack))
+      return;
+
    if (!throttled) {
       util_throttle_memory_usage(pipe, &st->throttle,
                                  (uint64_t) width * height * depth *

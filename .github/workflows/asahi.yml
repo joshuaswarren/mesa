@@ -5,7 +5,22 @@ name: asahi
 
 on:
   push:
+    branches: [aurora-wip]
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   workflow_dispatch:
 
 permissions:
@@ -17,20 +32,10 @@ concurrency:
 
 jobs:
   build-test:
-    runs-on: ubuntu-24.04-arm
-    container: fedora:44
+    runs-on: namespace-profile-linux-arm64-8x16
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120
     steps:
-      - name: Install build dependencies
-        run: |
-          dnf -y install dnf-plugins-core git
-          dnf -y builddep mesa
-          # The GLVND EGL dispatcher (libEGL.so.1). builddep installs
-          # libglvnd-core-devel but not libglvnd-egl, and Mesa built against
-          # GLVND provides just the vendor library, so the asahi-egl-priority
-          # tests' dlopen of libEGL.so.1 would find nothing.
-          dnf -y install ccache clang libglvnd-egl
-
       - name: Check out
         uses: actions/checkout@v4
 
@@ -38,20 +43,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-asahi-${{ github.sha }}
-          restore-keys: ccache-asahi-
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
-      - name: Configure
-        run: |
-          CC="ccache clang" CXX="ccache clang++" meson setup build \
-            -Dgallium-drivers=asahi -Dvulkan-drivers=asahi \
-            -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
-
-      - name: Build
-        run: meson compile -C build
-
-      - name: Test
-        run: meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+      - name: Build and test
+        run: bash .github/ci/mesa-arm64.sh
 
       - name: Upload test logs
         if: failure()

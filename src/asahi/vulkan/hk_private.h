@@ -20,9 +20,17 @@
 #define HK_MAX_PUSH_SIZE                 256
 #define HK_MAX_DYNAMIC_BUFFERS           64
 #define HK_MAX_RTS                       8
-#define HK_MIN_SSBO_ALIGNMENT            4
-#define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
-#define HK_MIN_UBO_ALIGNMENT             64
+#define HK_MIN_SSBO_ALIGNMENT               4
+#define HK_MIN_SSBO_ALIGNMENT_NO_SOFT_FAULT 16
+#define HK_MIN_TEXEL_BUFFER_ALIGNMENT       16
+#define HK_MIN_UBO_ALIGNMENT                64
+
+static inline uint32_t
+hk_min_ssbo_alignment(const struct agx_device *dev)
+{
+   return agx_has_soft_fault(dev) ? HK_MIN_SSBO_ALIGNMENT
+                                  : HK_MIN_SSBO_ALIGNMENT_NO_SOFT_FAULT;
+}
 #define HK_MAX_VIEWPORTS                 16
 /* The largest per-descriptor stride any binding can take. G17P storage images
  * occupy 80 bytes and round to 96 so every array element's PBE half remains
@@ -107,6 +115,18 @@ struct hk_addr_range {
 #define HK_G17P_RT_KERNEL_FEATURES                                             \
    (DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS | DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
 
+/* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
+ * (native mesh, software task). On G16G this requires the kernel to advertise
+ * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap protection is guaranteed
+ * wherever mesh shaders are exposed. */
+static inline bool
+hk_gen1_mesh_exposed(const struct agx_device *dev)
+{
+   return dev->chip == AGX_CHIP_G17P ||
+          (dev->chip == AGX_CHIP_G16G &&
+           (dev->params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT));
+}
+
 /* Native ray tracing on the GEN1 runtime: G17P and G16G, decided from the
  * kernel feature bits. The name predates G16G; the kernel contract is the same
  * on both. */
@@ -121,45 +141,33 @@ hk_g17p_rt_enabled(const struct agx_device *dev)
 /* Fallback for kernels that advertise the bounded AS execution allowance and
  * exact-prior submission contract without RENDER_RAY_QUERY: ordinary compute
  * AS construction, copies and refits can still use the GEN1 node layout
- * without creating a traversal context. Decide from the architecture and
+ * without creating a traversal context. Decide from the native AGX3B ISA and
  * kernel capability bits rather than chip IDs. Do not infer traversal support
  * from this predicate.
  */
 static inline bool
-hk_g16s_as_enabled(const struct agx_device *dev)
+hk_gen1_as_only_enabled(const struct agx_device *dev)
 {
    const uint64_t required = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                              DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
-   return dev->chip == AGX_CHIP_G17P &&
-          (dev->params.features & required) == required;
-}
-
-/* An AS-only G16G device, like the M4 Pro above: the kernel bounds AS builds
- * but does not admit traversal. */
-static inline bool
-hk_g16g_as_enabled(const struct agx_device *dev)
-{
-   const uint64_t required = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
-                             DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
-   return dev->chip == AGX_CHIP_G16G &&
+   return agx_chip_gen1_rt(dev->chip) &&
           (dev->params.features & required) == required;
 }
 
 /* Whether the device uses the GEN1 hardware ray-tracing runtime properties and
- * pipeline lowering: always on G17P, and on G16G whenever the kernel admits
- * GEN1 ray tracing or bounded AS builds. */
+ * pipeline lowering: always on G17P, and on any other native AGX3B chip
+ * whenever the kernel admits GEN1 ray tracing or bounded AS builds. */
 static inline bool
 hk_gen1_rt_chip(const struct agx_device *dev)
 {
    return dev->chip == AGX_CHIP_G17P ||
-          hk_g17p_rt_enabled(dev) || hk_g16g_as_enabled(dev);
+          hk_g17p_rt_enabled(dev) || hk_gen1_as_only_enabled(dev);
 }
 
 static inline bool
 hk_gen1_as_enabled(const struct agx_device *dev)
 {
-   return hk_g17p_rt_enabled(dev) || hk_g16s_as_enabled(dev) ||
-          hk_g16g_as_enabled(dev);
+   return hk_g17p_rt_enabled(dev) || hk_gen1_as_only_enabled(dev);
 }
 
 /* Whether a logical device enables any ray-tracing feature. Only such a

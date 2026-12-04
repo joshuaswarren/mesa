@@ -209,6 +209,28 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    *flag = enabled ? 1 : 0;
 }
 
+/* Account for one view's task dispatch. An indirect or conditional draw
+ * publishes its effective predicate in libagx_m5_task_dispatch. */
+KERNEL(1)
+libagx_m5_count_task_invocations(constant uint32_t *grid,
+                                 constant uint32_t *execute,
+                                 global uint32_t *statistic,
+                                 uint32_t local_size)
+{
+   if (execute && !*execute)
+      return;
+
+   /* A single legal task draw can reach 2^32 invocations. Accumulate the
+    * 64-bit report using native 32-bit atomics, including the carry when
+    * earlier draws have already incremented the low word. */
+   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
+   uint32_t low = invocations;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (invocations >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
+}
+
 /*
  * Software task stage (G17P): size a task draw whose grid, draw count or
  * predicate lives in GPU memory. A disabled draw, or one whose entries do not
@@ -232,8 +254,7 @@ libagx_task_setup(global struct libagx_task_record *rec,
    if (enabled && heap) {
       uint64_t size = (uint64_t)n * rec->stride_B;
       uint offs = 0;
-      enabled = size <= heap->size &&
-                poly_heap_try_alloc_offs(heap, (uint)size, &offs);
+      enabled = poly_heap_try_alloc_offs(heap, size, &offs);
       if (enabled)
          rec->entries = (uint64_t)heap->base + offs;
    }
@@ -316,7 +337,7 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
 
    if (tid == 0) {
       uint offs = 0;
-      uint ok = count > 0 && poly_heap_try_alloc_offs(heap, count * 4, &offs);
+      uint ok = count > 0 && poly_heap_try_alloc_offs(heap, (uint64_t)count * 4, &offs);
 
       offs_sh = offs;
       ok_sh = ok;
@@ -441,16 +462,17 @@ libagx_draw_robust_index_impl(
       /* Reserve only a representable span. Failed reservations leave bottom
        * unchanged, so parallel draws cannot reuse a successful allocation. */
       uint padded_offs = 0xffffffffu;
-      if (first && size_valid) {
+      if (first && size_valid && poly_heap_large_admission_open(heap)) {
          /* Failed parallel allocations must not wrap bottom and reuse a
           * successful draw's storage. Reserve only while the whole span fits. */
          volatile global atomic_uint *bottom =
             (volatile global atomic_uint *)(&heap->bottom);
          uint offset = atomic_load(bottom);
-         while (poly_heap_allocation_fits(offset, alloc_size_B, heap->size)) {
-            if (atomic_compare_exchange_weak(bottom, &offset,
-                                             offset + alloc_size_B)) {
-               padded_offs = offset;
+         uint units = alloc_size_B / POLY_HEAP_UNIT_B;
+         uint capacity = heap->size / POLY_HEAP_UNIT_B;
+         while (poly_heap_allocation_fits(offset, units, capacity)) {
+            if (atomic_compare_exchange_weak(bottom, &offset, offset + units)) {
+               padded_offs = offset * POLY_HEAP_UNIT_B;
                break;
             }
          }
@@ -610,7 +632,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       libagx_trace_rays_group_count(width, height, local_size_x_log2);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    for (uint32_t k = 0; k < kernel_count; ++k) {
       const bool run = handles[k] == selected;
@@ -663,7 +686,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    const uint32_t groups_y = groups_xy.y;
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    uint32_t chosen = kernel_count;
    for (uint32_t k = 0; k < kernel_count; ++k) {

@@ -67,6 +67,8 @@ libasahi_lib_files = files(
   'agx_ppp_w_clamp_cull2_core.h',
   'agx_pbe_agx3_core.c',
   'agx_pbe_agx3_core.h',
+  'agx_native_descriptor.c',
+  'agx_native_descriptor.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
   'agx_scratch.c',
@@ -491,8 +493,14 @@ if with_tests
     executable(
       'asahi-g17p-mrt-mixed',
       files('tests/test-agx-g17p-mrt-mixed.c'),
-      include_directories : [inc_include, inc_src, inc_asahi],
-      dependencies : [idep_nir, idep_mesautil],
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_agx_opcodes_h, idep_libagx_shaders_h,
+        idep_agx_pack,
+      ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],
@@ -753,6 +761,22 @@ if with_tests
         'tests/test-pbe-agx3-core.c',
       ),
       include_directories : [inc_include, inc_src, inc_asahi],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'asahi-lib-native-descriptor',
+    executable(
+      'asahi-lib-native-descriptor',
+      files(
+        'agx_native_descriptor.c',
+        'agx_pbe_agx3_core.c',
+        'tests/test-agx-native-descriptor.c',
+      ),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+      c_args : [c_msvc_compat_args, no_override_init_args],
     ),
     suite : ['asahi'],
   )

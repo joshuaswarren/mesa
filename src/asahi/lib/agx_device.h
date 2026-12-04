@@ -69,6 +69,8 @@ enum agx_dbg {
    /* Check cached native launch programs and root snapshots against a fresh
     * computation. */
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
+   /* Vulkan: log compute packing and memory-alias scope decisions. */
+   AGX_DBG_HKTRACE = BITFIELD_BIT(26),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
@@ -99,8 +101,10 @@ struct agx_submit_virt {
 };
 
 typedef struct {
+   /* A BO at `va` (agx_bo_create_at()), which it takes over and frees on
+    * failure too, or at a VA of its own when `va` is NULL. */
    struct agx_bo *(*bo_alloc)(struct agx_device *dev, size_t size, size_t align,
-                              enum agx_bo_flags flags);
+                              enum agx_bo_flags flags, struct agx_va *va);
    int (*bo_bind)(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                   uint32_t count);
    void (*bo_mmap)(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
@@ -766,6 +770,22 @@ agx_sibling_compute_supported(const struct agx_device *dev)
    return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) &&
           (dev->params.features & required) == required &&
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
+}
+
+/* Whether the kernel overlaps a context's independent compute commands on its
+ * own queue (COMPUTE_MULTI_CHANNEL: a command without barriers may run beside
+ * the ones before it) and userspace can keep completion ordered with the same
+ * cumulative anchor the sibling queues use. A barrier of 0 still waits on
+ * every earlier command of the queue, on whichever channel it ran.
+ */
+static inline bool
+agx_kernel_compute_overlap_supported(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                             DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                             DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) &&
+          (dev->params.features & required) == required;
 }
 
 /*

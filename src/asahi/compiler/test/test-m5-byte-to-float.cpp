@@ -202,10 +202,13 @@ compile_bytes(agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
       nir_def *v = extract(&b, ps[i], h, w);
       out[i] = is_signed(ps[i]) ? nir_i2f32(&b, v) : nir_u2f32(&b, v);
    }
-   nir_store_global(&b, nir_vec4(&b, out[0], out[1], out[2], out[3]),
-                    nir_iadd_imm(&b, addr, 16), .align_mul = 16);
-   nir_store_global(&b, nir_vec4(&b, out[4], out[5], out[6], out[7]),
-                    nir_iadd_imm(&b, addr, 32), .align_mul = 16);
+   /* Sequence the NIR builders so every host compiler inserts them in the
+    * same order. The order can affect register allocation and move counts.
+    */
+   nir_def *lo = nir_vec4(&b, out[0], out[1], out[2], out[3]);
+   nir_store_global(&b, lo, nir_iadd_imm(&b, addr, 16), .align_mul = 16);
+   nir_def *hi = nir_vec4(&b, out[4], out[5], out[6], out[7]);
+   nir_store_global(&b, hi, nir_iadd_imm(&b, addr, 32), .align_mul = 16);
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -233,13 +236,20 @@ TEST(M5ByteToFloat, CompilesOnEachTarget)
    const unsigned g18 =
       compile_bytes(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, &ok);
    EXPECT_TRUE(ok);
-   compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
+   const unsigned g17p =
+      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
+   EXPECT_TRUE(ok);
+   const unsigned g16g =
+      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, &ok);
    EXPECT_TRUE(ok);
    compile_bytes(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, &ok);
    EXPECT_TRUE(ok);
-   /* M5 converts each of the eight bytes natively; G18 keeps its halfword
-    * forms, at least one more instruction each. */
+   /* M5 and AGX3B (G16G/G17P) convert each of the eight bytes natively via
+    * int2flt; G18 keeps its halfword forms, at least one more instruction
+    * each. */
    EXPECT_GE(g18, m5 + 8);
+   EXPECT_GE(g18, g16g + 8);
+   EXPECT_GE(g18, g17p + 8);
 }
 
 /* Paired low/high u8-to-f32 unpacks on AGX3B and AGX3C (not AGX3D) fold into

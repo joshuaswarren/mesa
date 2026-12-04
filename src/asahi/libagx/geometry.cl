@@ -180,33 +180,39 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
                        uint increment_stats__2)
 {
    local uint scratch[32];
-   poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
-                   0 /* word */, 1024);
+   /* Each workgroup sums at most 1024 patches of bounded tessellation
+    * output. Across groups the index count can exceed 32 bits. */
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
 
    /* After prefix summing, we know the total # of indices, so allocate the
     * index buffer now. Elect a thread for the allocation.
     */
-   barrier(CLK_LOCAL_MEM_FENCE);
    if (cl_local_id.x != 0)
       return;
 
-   /* The last element of an inclusive prefix sum is the total sum */
-   uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
-
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
-   uint32_t size_B = total * elsize_B;
-   uint alloc_B = poly_heap_alloc_offs(p->heap, size_B);
+   uint64_t size_B = total * elsize_B;
+   uint alloc_B = 0;
+   bool allocated = poly_heap_try_alloc_offs(p->heap, size_B, &alloc_B);
+   if (!allocated) {
+      total = 0;
+      p->nr_patches = 0;
+   }
    p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
 
    /* ...and now we can generate the API indexed draw */
    global uint32_t *desc = p->out_draws;
 
-   desc[0] = total;              /* count */
+   desc[0] = (uint)total;        /* count fits the allocated index buffer */
    desc[1] = 1;                  /* instance_count */
    desc[2] = alloc_B / elsize_B; /* start */
    desc[3] = 0;                  /* index_bias */
    desc[4] = 0;                  /* start_instance */
+
+   if (!allocated)
+      abort();
 
    /* If necessary, increment clipper statistics too. This is only used when
     * there's no geometry shader following us. See poly_nir_lower_gs.c for more

@@ -44,8 +44,9 @@ extern "C" {
  * move to 55 / 42 / 40 when tiled Sobel binaries gain an optional fused
  * Sobel + Canny NMS payload. AGX3 and classic move to 56 / 43 for the
  * optional depth-only fragment main, and to 57 / 44 when payloads carry
- * the compute root prefix (AGX2 moves to 41). */
-#define HK_AGX3_SHADER_BINARY_VERSION 57u
+ * the compute root prefix (AGX2 moves to 41). AGX3 moves to 58 when M5
+ * shaders carry lazy sparse-buffer specialization state in variant_flags4. */
+#define HK_AGX3_SHADER_BINARY_VERSION 58u
 #define HK_CLASSIC_SHADER_BINARY_VERSION 44u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, and the compute

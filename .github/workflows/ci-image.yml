@@ -1,0 +1,70 @@
+name: ci-image
+
+# Builds and publishes the pre-baked Fedora 44 Arm64 container image from
+# .github/ci/Containerfile.mesa so Mesa CI skips dnf builddep on every run.
+
+on:
+  push:
+    branches: [aurora-wip]
+    paths:
+      - .github/ci/Containerfile.mesa
+      - .github/workflows/ci-image.yml
+  pull_request:
+    branches: [aurora-wip]
+    paths:
+      - .github/ci/Containerfile.mesa
+      - .github/workflows/ci-image.yml
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-push:
+    runs-on: namespace-profile-linux-arm64-8x16
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/aurora-silicon/mesa-ci
+      TAG: fedora44
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: |
+          docker build \
+            --file .github/ci/Containerfile.mesa \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --tag "${IMAGE}:${TAG}" \
+            --tag "${IMAGE}:sha-${GITHUB_SHA::12}" \
+            .
+
+      - name: Smoke test image
+        run: |
+          docker run --rm "${IMAGE}:${TAG}" sh -c '
+            set -eu
+            clang --version
+            ccache --version
+            meson --version
+            git --version
+            ldconfig -p | grep -q 'libEGL\.so\.1'
+            zstd --version
+            zstdmt --version
+          '
+
+      - name: Push image to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:sha-${GITHUB_SHA::12}"

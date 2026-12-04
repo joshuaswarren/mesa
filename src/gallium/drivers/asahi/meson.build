@@ -29,11 +29,15 @@ if with_tests
         'agx_native_descriptor.c',
         'tests/test-agx-native-descriptor.c',
       ),
-      # The AGX3 PBE encoder is the shared byte-grounded one in
-      # src/asahi/lib, the same object Honeykrisp and the D3D12 UMD drive.
-      # Compile it in rather than linking libasahi_lib, which would pull the
-      # whole device/BO layer into a pure descriptor test.
-      objects : [libasahi_lib.extract_objects('agx_pbe_agx3_core.c')],
+      # The AGX3 descriptor/PBE encoders live in src/asahi/lib, shared by
+      # Gallium and Borealis. Extract their objects rather than linking all
+      # of libasahi_lib into a pure descriptor test.
+      objects : [
+        libasahi_lib.extract_objects(
+          'agx_native_descriptor.c',
+          'agx_pbe_agx3_core.c',
+        ),
+      ],
       include_directories : [inc_src, inc_asahi],
       dependencies : [idep_agx_pack, idep_mesautil],
     ),
@@ -279,6 +283,37 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_m5_discard_store_test = executable(
+    'asahi-m5-discard-store',
+    files('tests/test-agx-m5-discard-store.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g17s', 'g17s-kernel']
+    test(
+      'asahi-' + chip + '-m5-discard-store',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_discard_store_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_m5_compression_test = executable(
     'asahi-m5-compression',
     files('tests/test-agx-m5-compression.c'),
@@ -469,6 +504,7 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_submit_test = executable(
     'asahi-submit',
     files('tests/test-agx-submit.c'),
+    link_args : ['-Wl,--wrap=drmSyncobjWait'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
@@ -547,7 +583,7 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
 
-  foreach chip : ['g13g', 'g17p', 't6041']
+  foreach chip : ['g13g', 'g16g', 'g17p', 't6041']
     test(
       'asahi-' + chip + '-gallium-submit',
       prog_python,
@@ -556,6 +592,35 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+  foreach chip : ['g17s-kernel', 't6041']
+    test(
+      'asahi-' + chip + '-gallium-server-wait',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
+              'server-wait'],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+    foreach prior : ['read', 'write']
+      test(
+        'asahi-' + chip + '-gallium-memory-barrier-after-' + prior,
+        prog_python,
+        args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
+                'memory-barrier', prior],
+        env : ['ASAHI_SHIM_CHIP=' + chip],
+        suite : ['asahi'],
+      )
+    endforeach
+  endforeach
+
+  test(
+    'asahi-g18g-single-compute-acquire',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim,
+            asahi_submit_test, 'single-compute-acquire'],
+    env : ['ASAHI_SHIM_CHIP=g18g'],
+    suite : ['asahi'],
+  )
 
   asahi_threaded_context_test = executable(
     'asahi-threaded-context',
@@ -696,6 +761,37 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
 
+  asahi_desc_cache_test = executable(
+    'asahi-desc-cache',
+    files('tests/test-agx-desc-cache.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g15g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-desc-cache',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_desc_cache_test],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_MESA_DEBUG=verify',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g14g', 'g17p']
     test(
       'asahi-' + chip + '-zero-lod-bias',
@@ -751,4 +847,35 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_g15_compute_preamble_test = executable(
+    'asahi-g15-compute-preamble',
+    files('tests/test-agx-g15-compute-preamble.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  test(
+    'asahi-g15g-compute-preamble-legacy',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g15_compute_preamble_test],
+    env : ['ASAHI_SHIM_CHIP=g15g', 'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-g15g-compute-preamble-spill',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g15_compute_preamble_test],
+    env : ['ASAHI_SHIM_CHIP=g15g', 'ASAHI_SHIM_G15G_TI_SPILL_LAUNCH=1', 'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
 endif

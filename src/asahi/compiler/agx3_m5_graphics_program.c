@@ -54,7 +54,8 @@ g17g_graphics_program_generate(
 
        desc->compiler_d >
           ((desc->fragment || stage == AGX_IOTO_G17G_PROGRAM_COMPUTE ||
-            stage == AGX_IOTO_G17G_PROGRAM_VERTEX) ? 512 : 256) ||
+            stage == AGX_IOTO_G17G_PROGRAM_VERTEX)
+              ? 512 : AGX3_G17G_MESH_COMPILER_D_MAX) ||
        (desc->writes_sample_mask && !desc->fragment) ||
        (desc->threadgroup_memory_size_B &&
         ((stage != AGX_IOTO_G17G_PROGRAM_COMPUTE && !mesh) ||

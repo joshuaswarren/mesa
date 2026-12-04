@@ -32,6 +32,10 @@ enum agx_compiler_dbg {
    AGX_DBG_LATECOV     = BITFIELD_BIT(13),
    AGX_DBG_REFUSE      = BITFIELD_BIT(14),
    AGX_DBG_BINARIES    = BITFIELD_BIT(15),
+   /* Keep K in order in 16x16 16-bit cooperative matrix operands, and B
+    * operands in the usual layout, instead of relabelling K where nothing but
+    * the products can tell K order (agx_nir_lower_cmat). */
+   AGX_DBG_NOCMATK     = BITFIELD_BIT(16),
 };
 /* clang-format on */
 

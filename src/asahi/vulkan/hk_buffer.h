@@ -25,6 +25,9 @@ struct hk_buffer {
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
+   /** Capture/replay address the application asked for, 0 for none. */
+   uint64_t opaque_capture_address;
+
    /** Bytes of that VA counted in hk_device::sparse_scratch_B. */
    uint64_t sparse_scratch_B;
 
@@ -136,8 +139,8 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 static inline bool
 hk_sparse_texel_residency_from_map(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G13G || dev->chip == AGX_CHIP_G13X ||
-          dev->chip == AGX_CHIP_G14G || dev->chip == AGX_CHIP_G14X;
+   return agx_chip_command_stream_generation(dev->chip) ==
+          AGX_CS_GENERATION_AGX2;
 }
 
 /* Whether the buffer's unbound pages are published to the device-wide map. */

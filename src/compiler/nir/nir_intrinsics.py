@@ -3455,6 +3455,9 @@ system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
 
 system_value("scs_thread_index_agx", 1, bit_sizes=[32])
+system_value("scs_batch_index_agx", 1, bit_sizes=[32])
+system_value("scs_ray_index_agx", 1, bit_sizes=[32])
+intrinsic("rt_scs_barrier_agx", src_comp=[], flags=[])
 
 # Deferred guarded global read. Source0 is the64-bit base, source1 the32-bit
 # byte offset, and source2 the exact frontend bounds predicate. False returns

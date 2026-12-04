@@ -333,12 +333,12 @@ vk_common_WaitSemaphores(VkDevice _device,
    VK_FROM_HANDLE(vk_device, device, _device);
 
    if (vk_device_is_lost(device))
-      return VK_ERROR_DEVICE_LOST;
+      return vk_device_check_status_after_wait(device);
 
    if (pWaitInfo->semaphoreCount == 0)
       return VK_SUCCESS;
 
-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(timeout);
+   uint64_t abs_timeout_ns = timeout ? os_time_get_absolute_timeout(timeout) : 0;
 
    const uint32_t wait_count = pWaitInfo->semaphoreCount;
    STACK_ARRAY(struct vk_sync_wait, waits, pWaitInfo->semaphoreCount);
@@ -358,12 +358,12 @@ vk_common_WaitSemaphores(VkDevice _device,
    if (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)
       wait_flags |= VK_SYNC_WAIT_ANY;
 
-   VkResult result = vk_sync_wait_many(device, wait_count, waits,
-                                       wait_flags, abs_timeout_ns);
+   VkResult result =
+      vk_sync_wait_many_loss_aware(device, wait_count, waits, wait_flags, abs_timeout_ns);
 
    STACK_ARRAY_FINISH(waits);
 
-   VkResult device_status = vk_device_check_status(device);
+   VkResult device_status = vk_device_check_status_after_wait(device);
    if (device_status != VK_SUCCESS)
       return device_status;
 
@@ -409,6 +409,10 @@ vk_common_SignalSemaphore(VkDevice _device,
 
    if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED) {
       result = vk_device_flush(device);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
+   } else if (unlikely(p_atomic_read(&device->deferred_submit_count) > 0)) {
+      result = vk_device_flush_deferred(device);
       if (unlikely(result != VK_SUCCESS))
          return result;
    }
@@ -674,9 +678,8 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        * block for long.
        */
       if (vk_device_supports_threaded_submit(device)) {
-         result = vk_sync_wait(device, sync, 0,
-                               VK_SYNC_WAIT_PENDING,
-                               UINT64_MAX);
+         const struct vk_sync_wait wait = { .sync = sync };
+         result = vk_sync_wait_pending_from_host(device, 1, &wait);
          if (unlikely(result != VK_SUCCESS))
             return result;
       }

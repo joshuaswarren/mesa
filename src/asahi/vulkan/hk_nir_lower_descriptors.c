@@ -61,6 +61,10 @@ struct lower_descriptors_ctx {
     * lower fragment array/cube nir_texop_lod from derivatives and sampler
     * descriptor fields. */
    bool lower_array_cube_lod_query;
+   /* Lower Gen5/Gen10 custom-border depth-compare gathers by probing raw depth
+    * with clamp-to-0/clamp-to-1 and evaluating the sampler compare op against
+    * the custom border directly in the shader. */
+   bool gen5_shadow_gather_border;
    mesa_shader_stage stage;
 };
 
@@ -1281,6 +1285,18 @@ compute_lod_lambda(nir_builder *b, nir_tex_instr *tex, nir_def *size,
    return nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
 }
 
+/* The address of an entry of the sampler heap. */
+static nir_def *
+sampler_heap_entry(nir_builder *b, nir_def *index, unsigned element_size_B)
+{
+   nir_def *heap = load_root(
+      b, 1, 64, nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)),
+      8);
+
+   return nir_iadd(b, heap,
+                   nir_imul_imm(b, nir_u2u64(b, index), element_size_B));
+}
+
 static bool
 lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
                         const struct lower_descriptors_ctx *ctx)
@@ -1341,13 +1357,8 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
       api_bias = nir_f2f32(
          b, load_resource_deref_desc(b, 1, 16, sampler,
                                      plane_offset_B + native.lod_bias, ctx));
-      nir_def *heap = load_root(
-         b, 1, 64,
-         nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)), 8);
-      nir_def *addr = nir_iadd(
-         b, heap,
-         nir_imul_imm(b, nir_u2u64(b, index),
-                      agx_chip_sampler_heap_element_size(AGX_CHIP_G13G)));
+      nir_def *addr = sampler_heap_entry(
+         b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G13G));
       word = load_speculatable(b, 1, 32, addr, 8);
    } else {
       /* Both Gen9 and Gen10 descriptors store the unbiased sampler indices and
@@ -1362,12 +1373,8 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
          plane_offset_B + native.sampler +
             offsetof(struct hk_sampled_image_descriptor_sw, g17p.lod_bias),
          ctx);
-      nir_def *heap = load_root(
-         b, 1, 64,
-         nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)), 8);
-      nir_def *addr = nir_iadd(
-         b, heap,
-         nir_imul_imm(b, nir_u2u64(b, index), HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE));
+      nir_def *addr =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
       word = load_speculatable(b, 1, 32, addr, 8);
    }
    nir_def *min_lod =
@@ -1444,13 +1451,8 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *index = load_resource_deref_desc(
       b, 1, 16, sampler, plane * native.stride + native.sampler_index, ctx);
-   nir_def *heap = load_root(
-      b, 1, 64, nir_imm_int(b, hk_root_descriptor_offset(sampler_heap_address)),
-      8);
-   nir_def *addr = nir_iadd(
-      b, heap,
-      nir_imul_imm(b, nir_u2u64(b, index),
-                   agx_chip_sampler_heap_element_size(AGX_CHIP_G15S)));
+   nir_def *addr = sampler_heap_entry(
+      b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G15S));
    nir_def *word = load_speculatable(b, 1, 32, addr, 8);
    nir_def *min_lod =
       nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);
@@ -1481,9 +1483,152 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 }
 
 static bool
-lower_tex(nir_builder *b, nir_tex_instr *tex,
-          const struct lower_descriptors_ctx *ctx)
+lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
+               const struct lower_descriptors_ctx *ctx,
+               bool allow_shadow_gather_border);
+
+static nir_tex_instr *
+clone_shadow_gather_tex(nir_builder *b, nir_tex_instr *tex, bool compare)
 {
+   nir_tex_instr *clone =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &clone->instr);
+   if (!compare) {
+      nir_tex_instr_remove_src(
+         clone, nir_tex_instr_src_index(clone, nir_tex_src_comparator));
+      clone->is_shadow = false;
+      clone->is_new_style_shadow = false;
+      clone->component = 0;
+      clone->def.bit_size = 32;
+      clone->dest_type = nir_type_float32;
+   }
+   return clone;
+}
+
+/* Gen5 samplers (M5 and G18G) carry no hardware custom border colour: the API
+ * sampler borders with opaque white (1.0) and the clamp-to-0 twin borders with
+ * transparent black (0.0). Because Gen5 leaves depth comparison to the texture
+ * instruction, two raw non-comparing gathers return bit-identical depths for
+ * interior texels (including interior NaNs) and 0.0 vs 1.0 for border texels.
+ * For border texels, compare Dref directly against the custom border using the
+ * sampler's compare_func from its sampler heap entry, clamping both for
+ * fixed-point depth formats (Texture Gen10 Type != FLOAT) per Vulkan 16.3.6. */
+static bool
+lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
+                                       const struct lower_descriptors_ctx *ctx)
+{
+   const int comparator =
+      nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   const int tex_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   const int samp_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (comparator < 0 || tex_idx < 0 || samp_idx < 0 ||
+       tex->def.num_components != 4)
+      return false;
+
+   nir_deref_instr *texture = nir_src_as_deref(tex->src[tex_idx].src);
+   nir_deref_instr *sampler = nir_src_as_deref(tex->src[samp_idx].src);
+   const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   const uint32_t plane =
+      plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(ctx->descriptor_generation);
+   assert(native.stride);
+   const uint64_t plane_offset_B = plane * native.stride;
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *clamp_0 = load_resource_deref_desc(
+      b, 1, 16, sampler, plane_offset_B + native.clamp_0_sampler_index, ctx);
+   nir_def *has_custom = nir_ige_imm(b, clamp_0, 0);
+
+   nir_tex_instr *ordinary_tex = clone_shadow_gather_tex(b, tex, true);
+   lower_tex_impl(b, ordinary_tex, ctx, false);
+   b->cursor = nir_after_instr(&ordinary_tex->instr);
+
+   nir_push_if(b, has_custom);
+   nir_def *replaced;
+   {
+      nir_tex_instr *raw_one = clone_shadow_gather_tex(b, tex, false);
+      lower_tex_impl(b, raw_one, ctx, false);
+      b->cursor = nir_after_instr(&raw_one->instr);
+
+      nir_tex_instr *raw_zero = clone_shadow_gather_tex(b, tex, false);
+      raw_zero->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
+      lower_tex_impl(b, raw_zero, ctx, false);
+      b->cursor = nir_after_instr(&raw_zero->instr);
+
+      nir_def *border = load_resource_deref_desc(
+         b, 1, 32, sampler, plane_offset_B + native.border, ctx);
+      nir_def *tex_word0 = load_resource_deref_desc(
+         b, 1, 32, texture, plane_offset_B + native.texture, ctx);
+      nir_def *tex_type = nir_iand_imm(b, nir_ushr_imm(b, tex_word0, 13), 7);
+      nir_def *is_fixed = nir_ine_imm(b, tex_type, AGX_TEXTURE_TYPE_FLOAT);
+
+      /* A Gen10 descriptor holds the unbiased sampler indices and the API LOD
+       * bias where AGX2 embeds the sampler word (sw.g17p), so the compare func,
+       * bits 39..41, comes from the heap entry of the published index. That
+       * index is only known to be valid here, so do not speculate the load. */
+      nir_def *index = load_resource_deref_desc(
+         b, 1, 16, sampler, plane_offset_B + native.sampler_index, ctx);
+      nir_def *entry =
+         sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
+      nir_def *samp_word1 = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, entry, 4), .align_mul = 8,
+         .align_offset = 4);
+      nir_def *func = nir_iand_imm(b, nir_ushr_imm(b, samp_word1, 7), 7);
+
+      nir_def *ref = nir_f2f32(b, tex->src[comparator].src.ssa);
+      ref = nir_bcsel(b, is_fixed, nir_fsat(b, ref), ref);
+      border = nir_bcsel(b, is_fixed, nir_fsat(b, border), border);
+
+      nir_def *compared = nir_ieq_imm(b, func, AGX_COMPARE_FUNC_ALWAYS);
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_LEQUAL),
+                  nir_fge(b, border, ref)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_GEQUAL),
+                  nir_fge(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_LESS),
+                  nir_flt(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_GREATER),
+                  nir_flt(b, border, ref)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_EQUAL),
+                  nir_feq(b, ref, border)));
+      compared = nir_ior(
+         b, compared,
+         nir_iand(b, nir_ieq_imm(b, func, AGX_COMPARE_FUNC_NOT_EQUAL),
+                  nir_fneu(b, ref, border)));
+
+      nir_def *border_val = nir_b2fN(b, compared, tex->def.bit_size);
+      nir_def *is_interior = nir_ieq(b, &raw_zero->def, &raw_one->def);
+      replaced = nir_bcsel(b, is_interior, &ordinary_tex->def,
+                           nir_replicate(b, border_val, 4));
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def *result = nir_if_phi(b, replaced, &ordinary_tex->def);
+   nir_def_replace(&tex->def, result);
+   return true;
+}
+
+static bool
+lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
+               const struct lower_descriptors_ctx *ctx,
+               bool allow_shadow_gather_border)
+{
+   if (allow_shadow_gather_border && ctx->gen5_shadow_gather_border &&
+       ctx->descriptor_generation == 10 && tex->is_shadow &&
+       tex->op == nir_texop_tg4 &&
+       lower_gen5_custom_border_shadow_gather(b, tex, ctx))
+      return true;
+
    if (lower_compute_lod_query(b, tex, ctx))
       return true;
 
@@ -1714,6 +1859,13 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
     * into shared native texture-shape validation. */
    tex->backend_flags &= ~HK_TEXTURE_FLAG_COMBINED_BIAS;
    return true;
+}
+
+static bool
+lower_tex(nir_builder *b, nir_tex_instr *tex,
+          const struct lower_descriptors_ctx *ctx)
+{
+   return lower_tex_impl(b, tex, ctx, true);
 }
 
 static bool
@@ -2044,7 +2196,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       intr->intrinsic == nir_intrinsic_store_deref_block_intel;
    if (ctx->sparse_soft_unmapped &&
        (is_load ||
-        (is_store && !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
+        (is_store && ctx->sparse_guarded_stores &&
+         !_mesa_set_search(ctx->sparse_guarded_stores, intr))))
       return false;
 
    nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
@@ -2166,6 +2319,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
    nir_deref_path_finish(&path);
 
    if (is_store && resident) {
+      if (ctx->sparse_guarded_stores)
+         _mesa_set_remove_key(ctx->sparse_guarded_stores, intr);
       nir_if *nif = nir_push_if(b, resident);
       nir_instr_remove(&intr->instr);
       nir_builder_instr_insert(b, &intr->instr);
@@ -2205,23 +2360,26 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-hk_nir_lower_descriptors(nir_shader *nir,
-                         const struct vk_pipeline_robustness_state *rs,
-                         uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts,
-                         bool sparse_buffer_residency,
-                         bool sparse_soft_unmapped,
-                         uint64_t sparse_ro_offset, bool scaled_sampling,
-                         bool sampler_has_lod_bias, bool d3d_nearest_mip,
-                         bool coherent_images_in_memory,
-                         bool m5_store_window,
-                         bool lower_array_cube_lod_query)
+hk_nir_lower_descriptors_ex(nir_shader *nir,
+                            const struct vk_pipeline_robustness_state *rs,
+                            uint32_t set_layout_count,
+                            struct vk_descriptor_set_layout *const *set_layouts,
+                            bool sparse_buffer_residency,
+                            bool sparse_soft_unmapped,
+                            bool defer_sparse_ssbo,
+                            uint64_t sparse_ro_offset, bool scaled_sampling,
+                            bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                            bool coherent_images_in_memory,
+                            bool m5_store_window,
+                            bool lower_array_cube_lod_query,
+                            bool gen5_shadow_gather_border)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
       .coherent_images_in_memory = coherent_images_in_memory,
       .m5_store_window = m5_store_window,
       .lower_array_cube_lod_query = lower_array_cube_lod_query,
+      .gen5_shadow_gather_border = gen5_shadow_gather_border,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,
       .d3d_nearest_mip = d3d_nearest_mip,
@@ -2264,10 +2422,11 @@ hk_nir_lower_descriptors(nir_shader *nir,
     * Apple. This is inherited from NVK.
     */
    const nir_metadata preserved =
-      ctx.coherent_images_in_memory || ctx.m5_store_window
+      ctx.coherent_images_in_memory || ctx.m5_store_window ||
+      ctx.gen5_shadow_gather_border
          ? nir_metadata_none : nir_metadata_control_flow;
    const bool lower_sparse =
-      ctx.sparse_buffer_residency &&
+      ctx.sparse_buffer_residency && !defer_sparse_ssbo &&
       (ctx.descriptor_generation == 9 || ctx.descriptor_generation == 10);
    bool pass_sparse_opt = false;
    if (lower_sparse && ctx.sparse_soft_unmapped) {
@@ -2297,4 +2456,58 @@ hk_nir_lower_descriptors(nir_shader *nir,
 
    return pass_sparse_opt || pass_lower_descriptors || pass_lower_ssbo ||
           pass_sparse_buffers;
+}
+
+bool
+hk_nir_lower_descriptors(nir_shader *nir,
+                         const struct vk_pipeline_robustness_state *rs,
+                         uint32_t set_layout_count,
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         bool sparse_buffer_residency,
+                         bool sparse_soft_unmapped,
+                         uint64_t sparse_ro_offset, bool scaled_sampling,
+                         bool sampler_has_lod_bias, bool d3d_nearest_mip,
+                         bool coherent_images_in_memory,
+                         bool m5_store_window,
+                         bool lower_array_cube_lod_query,
+                         bool gen5_shadow_gather_border)
+{
+   return hk_nir_lower_descriptors_ex(
+      nir, rs, set_layout_count, set_layouts, sparse_buffer_residency,
+      sparse_soft_unmapped, false, sparse_ro_offset, scaled_sampling,
+      sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
+      m5_store_window, lower_array_cube_lod_query,
+      gen5_shadow_gather_border);
+}
+
+/* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left
+ * out with defer_sparse_ssbo. Each store is guarded on the page of its first
+ * byte, like there; hk_lower_nir_ex() keeps deferred stores from merging
+ * across a page boundary. */
+bool
+hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
+                                nir_address_format ssbo_addr_format,
+                                bool sparse_soft_unmapped,
+                                uint64_t sparse_ro_offset)
+{
+   struct lower_descriptors_ctx ctx = {
+      .descriptor_generation = AGX_DESCRIPTOR_GENERATION_10,
+      .ssbo_addr_format = ssbo_addr_format,
+      .sparse_buffer_residency = true,
+      .sparse_soft_unmapped = sparse_soft_unmapped,
+      .sparse_ro_offset = sparse_ro_offset,
+   };
+
+   if (sparse_soft_unmapped) {
+      ctx.sparse_guarded_stores = _mesa_pointer_set_create(NULL);
+      collect_sparse_guarded_stores(nir, ctx.sparse_guarded_stores);
+   }
+
+   bool progress = nir_shader_intrinsics_pass(
+      nir, lower_sparse_buffer_deref, nir_metadata_none, &ctx);
+
+   if (ctx.sparse_guarded_stores)
+      _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
+
+   return progress;
 }

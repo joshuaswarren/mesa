@@ -120,10 +120,7 @@ check_shape(VkFormat format, bool is_zs)
    /* Chip and plane. */
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(g16s_eligible((enum agx_chip)chip, 0, &base) ==
-            (agx_chip_has_cap((enum agx_chip)chip,
-                              AGX_CAP_HAL200_LOSSLESS_COMPRESSION) ||
-             agx_chip_has_cap((enum agx_chip)chip,
-                              AGX_CAP_HAL200_COLOR_2D_COMPRESSION)));
+            agx_chip_native_agx3((enum agx_chip)chip));
    /* Plane 1 is the stencil plane of D32_SFLOAT_S8_UINT alone. */
    CHECK(g16s_eligible(AGX_CHIP_G17P, 1, &base) ==
          (format == VK_FORMAT_D32_SFLOAT_S8_UINT));
@@ -842,18 +839,19 @@ check_m4_max(void)
    d.arrayLayers = 4;
    CHECK(M4_MAX(d) && NEO(d));
 
-   /* Native HAL200 (G16G, G17P) compress colour and 1x/2x/4x depth; non-HAL200
-    * parts (AGX2, G15* M3, M5 HAL300, G18G) stay out of the HAL200 policy. */
+   /* Native AGX3B / Gen9 (G15*, G16G, G17P) compress colour and 1x/2x/4x
+    * depth; AGX2, M5 HAL300 (Gen10), and G18G stay out of the Gen9 policy. */
    CHECK(!runtime_m4_max(AGX_CHIP_G14G, 0, &c));
    d = image(VK_FORMAT_D32_SFLOAT, 1920, 1080, 1, ds);
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &d));
    d.samples = VK_SAMPLE_COUNT_2_BIT;
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
    d.samples = VK_SAMPLE_COUNT_4_BIT;
    CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &d));
-   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15G, 0, 0, &d));
 }
 
 static void

@@ -186,8 +186,9 @@ hk_upload_rodata(struct hk_device *dev)
     * own buffer object so the sampler table next to the texel-fetch sampler
     * never changes after device creation.
     */
+   const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
-                                       HK_HEAP_SLOTS * sizeof(struct poly_heap),
+                                       heap_descs_B + sizeof(uint32_t),
                                        0, 0, "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
@@ -195,8 +196,11 @@ hk_upload_rodata(struct hk_device *dev)
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, HK_HEAP_SLOTS * sizeof(struct poly_heap));
+   memset(heap_map, 0, heap_descs_B + sizeof(uint32_t));
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
+   dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
+   dev->rodata.heap_overflow =
+      (const uint32_t *)((const uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -532,6 +536,7 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 }
 
 #define HK_CODE_CHUNK_SIZE (1024 * 1024)
+#define HK_CODE_ALIGNMENT  256
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
@@ -587,6 +592,21 @@ static VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
+   /* A geometry, tessellation or index pass needed more of the geometry heap
+    * than its slot holds: the pass dropped draws or ran on unwritten
+    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
+    * if it printed one, comes first. Checked first: running on unwritten
+    * parameters may also have failed the VM, but this is the cause. */
+   if (dev->rodata.heap_overflow &&
+       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
+      /* vk_device_set_lost() logs only to debug messengers in release
+       * builds; this line always reaches stderr, once. */
+      mesa_loge("geometry heap overflow: a geometry, tessellation or index "
+                "pass needed more than its %u MiB heap slot; device lost",
+                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
+      return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+   }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */
@@ -632,7 +652,7 @@ hk_GetFenceStatus(VkDevice device, VkFence fence)
       return result;
 
    VK_FROM_HANDLE(hk_device, dev, device);
-   VkResult status = vk_device_check_status(&dev->vk);
+   VkResult status = vk_device_check_status_after_wait(&dev->vk);
    return status == VK_SUCCESS ? result : status;
 }
 
@@ -908,11 +928,13 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
 /* Whether memory can be mapped at a second GPU virtual address at any time
  * in the life of `dev`, from what it enabled (hk_cdm_alias_scope()):
  *
- * - sparse buffers and images, and capture/replay buffers, have an address
- *   of their own, and the memory bound to them keeps its own as well;
- * - an fd import of memory from elsewhere gets an address of its own, and
- *   another import may map the same pages (two dma-bufs over one memfd, or
- *   a dma-buf and a host import of its pages);
+ * - sparse buffers and images, and capture/replay buffers of
+ *   VK_EXT_buffer_device_address, have an address of their own, and the
+ *   memory bound to them keeps its own as well;
+ * - an fd import gets an address of its own. Importing one GEM object again,
+ *   our own export included, gives the same BO and address (agx_bo_import()),
+ *   but two dma-bufs can share pages under different GEM objects (two
+ *   udmabufs over one memfd), and a host import may map a dma-buf's pages;
  * - a host import gets an address of its own, and the same pages may be
  *   imported again, or be mapped by the application at a second virtual
  *   address that another import, or memory of another kind, reaches. With
@@ -920,19 +942,20 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
  *   GPU, so the GPU writes no imported page and a read through the import
  *   cannot miss a write through another address.
  *
- * Nothing else maps memory the GPU writes at two addresses: the read-only
- * shadow of every allocation is read only through sparse and capture/replay
- * buffers, and the driver's other second mappings (descriptor tables,
- * acceleration structure tables, shader code) hold memory written by the
- * CPU alone. The structures of these features may only be used when they
- * are enabled, so a device that enabled none of them never has such memory.
+ * Nothing else maps memory the GPU writes at two addresses: capture/replay
+ * memory has its address in the capture/replay region alone, and other
+ * buffers and images bound to it take that address; the read-only shadow of
+ * every allocation is read only through sparse buffers; and the driver's
+ * other second mappings (descriptor tables, acceleration structure tables,
+ * shader code) hold memory written by the CPU alone. The structures of these
+ * features may only be used when they are enabled, so a device that enabled
+ * none of them never has such memory.
  *
- * On M5 every resource through which these features map memory at a second
- * address is seen as it is created, so the scope follows the live ones
- * instead (host_alias.dynamic, hk_cdm_alias_scope()): buffers and image
- * planes with an address of their own and memory mapped again for
- * descriptor buffer capture/replay (va_alias_resources), fd and dma-buf
- * imports, and host imports that may alias (hk_host_import_aliases()). An
+ * With VA-tagged caches every resource through which these features map
+ * memory at a second address is seen as it is created, so the scope follows
+ * the live ones instead (host_alias.dynamic, hk_cdm_alias_scope()): buffers
+ * and image planes with an address of their own, fd and dma-buf imports,
+ * and host imports that may alias (hk_host_import_aliases()). An
  * acceleration structure's address is its buffer's, also on replay, so its
  * capture/replay is covered by the buffer's. An import of private anonymous
  * memory of this process (malloc, aligned_alloc, an anonymous private mmap)
@@ -953,13 +976,7 @@ hk_device_may_alias_memory(const struct hk_device *dev,
        f->sparseResidencyImage2D || f->sparseResidencyImage3D ||
        f->sparseResidency2Samples || f->sparseResidency4Samples ||
        f->sparseResidency8Samples || f->sparseResidency16Samples ||
-       f->sparseResidencyAliased)
-      return true;
-
-   if (f->bufferDeviceAddressCaptureReplay ||
-       f->bufferDeviceAddressCaptureReplayEXT ||
-       f->descriptorBufferCaptureReplay ||
-       f->accelerationStructureCaptureReplay)
+       f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
    if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
@@ -969,7 +986,7 @@ hk_device_may_alias_memory(const struct hk_device *dev,
           !instance->drirc.misc.host_memory_import_read_only;
 }
 
-/* ASAHI_M5_HOST_ALIAS_TRACE=1: name at device creation every enabled feature
+/* ASAHI_MESA_DEBUG=hktrace: name at device creation every enabled feature
  * or extension through which memory can get a second GPU address
  * (hk_device_may_alias_memory()), and the rule the device took. */
 static void
@@ -993,13 +1010,8 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                       f->sparseResidency8Samples || f->sparseResidency16Samples,
                    "sparseResidencyNSamples");
    HK_ALIAS_REASON(f->sparseResidencyAliased, "sparseResidencyAliased");
-   HK_ALIAS_REASON(f->bufferDeviceAddressCaptureReplay ||
-                      f->bufferDeviceAddressCaptureReplayEXT,
-                   "bufferDeviceAddressCaptureReplay");
-   HK_ALIAS_REASON(f->descriptorBufferCaptureReplay,
-                   "descriptorBufferCaptureReplay");
-   HK_ALIAS_REASON(f->accelerationStructureCaptureReplay,
-                   "accelerationStructureCaptureReplay");
+   HK_ALIAS_REASON(f->bufferDeviceAddressCaptureReplayEXT,
+                   "bufferDeviceAddressCaptureReplayEXT");
    HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
    HK_ALIAS_REASON(ext->EXT_external_memory_host &&
@@ -1012,11 +1024,6 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                                    : "none",
            dev->may_alias_memory, n ? reasons : " none");
 }
-
-/* A/B and fallback: the per-device rule, as before the scope followed the
- * live resources. */
-DEBUG_GET_ONCE_BOOL_OPTION(m5_host_alias_static, "ASAHI_M5_HOST_ALIAS_STATIC",
-                           false)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDevice(VkPhysicalDevice physicalDevice,
@@ -1070,13 +1077,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
-   dev->host_alias.trace = agx_chip_g17_m5(pdev->dev.chip) &&
-      debug_get_bool_option("ASAHI_M5_HOST_ALIAS_TRACE", false);
+   /* dev->dev is opened below: the chip comes from pdev. */
+   dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
+      (pdev->dev.debug & AGX_DBG_HKTRACE);
    /* A device whose dependencies always take memory scope has none to
     * decide per resource (agx_cdm_ordering_memory_scope()). */
-   if (dev->may_alias_memory && agx_chip_g17_m5(pdev->dev.chip) &&
-       !agx_cdm_ordering_memory_scope(&pdev->dev) &&
-       !debug_get_option_m5_host_alias_static()) {
+   if (dev->may_alias_memory && hk_va_tagged_caches(pdev->dev.chip) &&
+       !agx_cdm_ordering_memory_scope(&pdev->dev)) {
       /* The word hk_cdm_flush() records for a memory-scoped strong flush. */
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
@@ -1113,11 +1120,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
-   /* Bounded poll before blocking syncobj waits (see vk_device.sync_wait_poll_us).
-    * Off by default; pays CPU to skip wake-up latency on short submit->signal
-    * round trips. */
-   dev->vk.sync_wait_poll_us =
-      CLAMP(debug_get_num_option("HK_SUBMIT_POLL_US", 0), 0, 1000000);
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
     * the dies it was measured on (agx2_cdm_barrier_default_word()), the
@@ -1125,8 +1127,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * resource upgrade to the full word in hk_cdm_flush().
     */
    dev->cdm_barrier_default_mask =
-      agx2_cdm_barrier_default_word(pdev->dev.chip,
-                                    pdev->dev.params.gpu_generation);
+      agx2_cdm_barrier_default_word(pdev->dev.chip);
 
    /* Native graphics compiles the emulation in only once a custom border
     * sampler exists, and most samples then pay one branch, so D3D content keeps
@@ -1205,10 +1206,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   /* Capture-replay buffers reserve their VA and bind the fill page until
-    * memory is bound, like sparse buffers, so they need it too. */
+   /* VK_EXT_buffer_device_address capture/replay buffers reserve their VA
+    * and bind the fill page until memory is bound, like sparse buffers, so
+    * they need it too (hk_CreateBuffer()). */
    if (dev->vk.enabled_features.sparseBinding ||
-       dev->vk.enabled_features.bufferDeviceAddressCaptureReplay) {
+       dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT) {
       dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
                                        "Sparse fill page");
       if (!dev->sparse_fill || !agx_bo_map(dev->sparse_fill)) {
@@ -1298,6 +1300,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
             goto fail_queues;
       }
    }
+
+   dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
