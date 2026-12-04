@@ -7010,6 +7010,18 @@ int main(void){
             fail++;
          } else pass++;
       }
+      if(e){
+         /* AGX3C ldimm ep=3 carries waits on slots 7..8 (f23..f24) in 10 bytes. */
+         uint8_t l0[16],l7[16],l8[16],l78[16]; uint8_t n0,n7,n8,n78;
+         if(!agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0,l0,&n0) || n0!=8 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0x40u,l7,&n7) || n7!=10 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0x80u,l8,&n8) || n8!=10 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0xc0u,l78,&n78) || n78!=10 ||
+            memcmp(l7,l8,10)==0 || memcmp(l7,l78,10)==0 || memcmp(l8,l78,10)==0){
+            fprintf(stderr,"FAIL m5 ldimm slots 7..8 wait encoding\n");
+            fail++;
+         } else pass++;
+      }
    }
    if(fail){ fprintf(stderr,"agx3_alu_core: %u failed (%u passed, %u unsupported)\n",fail,pass,unsupported); return 1; }
    printf("agx3_alu_core: %u checks passed (%u unsupported forms skipped)\n",pass,unsupported);
