@@ -12853,16 +12853,23 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                           &fs_record))
       return false;
 
-   /* Match the 64-byte alignment of the bind tail's state block. */
-   struct agx_ptr state = hk_pool_vdm_alloc(cmd, fs_record.length, 64);
-   if (!state.cpu ||
-       !agx_g17p_draw_state_range_valid(state.gpu, fs_record.length))
-      return false;
+   uint64_t record_gpu = 0;
+   if (!hk_ppp_record_cache_lookup(cmd, fs_record.bytes, fs_record.length,
+                                   &record_gpu)) {
+      /* Match the 64-byte alignment of the bind tail's state block. */
+      struct agx_ptr state = hk_pool_vdm_alloc(cmd, fs_record.length, 64);
+      if (!state.cpu ||
+          !agx_g17p_draw_state_range_valid(state.gpu, fs_record.length))
+         return false;
 
-   memcpy(state.cpu, fs_record.bytes, fs_record.length);
+      memcpy(state.cpu, fs_record.bytes, fs_record.length);
+      record_gpu = state.gpu;
+      hk_ppp_record_cache_insert(cmd, fs_record.bytes, fs_record.length,
+                                 record_gpu);
+   }
 
    struct agx_vdm_ppp_state_core ppp;
-   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)state.gpu,
+   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)record_gpu,
                                     fs_record.length / 4, &ppp))
       return false;
 
@@ -12889,16 +12896,23 @@ hk_g17p_emit_cull_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           &cull_record))
       return false;
 
-   /* Match the 64-byte alignment of the bind tail's state block. */
-   struct agx_ptr state = hk_pool_vdm_alloc(cmd, cull_record.length, 64);
-   if (!state.cpu ||
-       !agx_g17p_draw_state_range_valid(state.gpu, cull_record.length))
-      return false;
+   uint64_t record_gpu = 0;
+   if (!hk_ppp_record_cache_lookup(cmd, cull_record.bytes, cull_record.length,
+                                   &record_gpu)) {
+      /* Match the 64-byte alignment of the bind tail's state block. */
+      struct agx_ptr state = hk_pool_vdm_alloc(cmd, cull_record.length, 64);
+      if (!state.cpu ||
+          !agx_g17p_draw_state_range_valid(state.gpu, cull_record.length))
+         return false;
 
-   memcpy(state.cpu, cull_record.bytes, cull_record.length);
+      memcpy(state.cpu, cull_record.bytes, cull_record.length);
+      record_gpu = state.gpu;
+      hk_ppp_record_cache_insert(cmd, cull_record.bytes, cull_record.length,
+                                 record_gpu);
+   }
 
    struct agx_vdm_ppp_state_core ppp;
-   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)state.gpu,
+   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)record_gpu,
                                     cull_record.length / 4, &ppp))
       return false;
 
@@ -13208,8 +13222,6 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 uint8_t **out, uint64_t fragment_program)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   __typeof__(gfx->m5_ppp_pack_memo) *pack = &gfx->m5_ppp_pack_memo;
 
    assert(cs->m5_ppp_emitted_valid);
    if (!agx_ppp_hal300_graphics_core_patch_program(
@@ -13218,33 +13230,22 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
    }
 
-   if (pack->valid) {
-      struct agx_ppp_hal300_graphics_fields probe = pack->fields;
-      probe.fragment_program = cs->m5_ppp_emitted.fragment_program;
-      if (!memcmp(&probe, &cs->m5_ppp_emitted, sizeof(probe))) {
-         memcpy(pack->state.bytes +
-                   pack->state.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
-                   AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
-                cs->m5_ppp_emitted_state.bytes +
-                   cs->m5_ppp_emitted_state
-                      .offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
-                   AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
-                AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
-         pack->fields.fragment_program = fragment_program;
-      }
-   }
-
    const unsigned idx = AGX_PPP_HAL300_PROGRAM_RECORD;
    const uint8_t length = cs->m5_ppp_emitted_state.lengths[idx];
-   struct agx_ptr upload = hk_pool_vdm_alloc(cmd, length, 64);
-   if (!upload.cpu)
-      return false;
-   memcpy(upload.cpu,
-          cs->m5_ppp_emitted_state.bytes + cs->m5_ppp_emitted_state.offsets[idx],
-          length);
+   const uint8_t *record_bytes =
+      cs->m5_ppp_emitted_state.bytes + cs->m5_ppp_emitted_state.offsets[idx];
+   uint64_t record_gpu = 0;
+   if (!hk_ppp_record_cache_lookup(cmd, record_bytes, length, &record_gpu)) {
+      struct agx_ptr upload = hk_pool_vdm_alloc(cmd, length, 64);
+      if (!upload.cpu)
+         return false;
+      memcpy(upload.cpu, record_bytes, length);
+      record_gpu = upload.gpu;
+      hk_ppp_record_cache_insert(cmd, record_bytes, length, record_gpu);
+   }
 
    uint8_t *start = *out;
-   if (!hk_ppp_emit_state(dev->dev.chip, out, upload.gpu, length)) {
+   if (!hk_ppp_emit_state(dev->dev.chip, out, record_gpu, length)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
@@ -13803,18 +13804,19 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          }
       }
 
-      __typeof__(gfx->m5_ppp_pack_memo) *pack = &gfx->m5_ppp_pack_memo;
-      if (!pack->valid || memcmp(&pack->fields, &fields, sizeof(fields))) {
-         pack->valid = false;
+      const struct agx_ppp_hal300_graphics_core *packed =
+         hk_m5_ppp_pack_memo_lookup(cmd, &fields);
+      struct agx_ppp_hal300_graphics_core state;
+      if (packed) {
+         state = *packed;
+      } else {
          if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, &fields,
-                                                &pack->state)) {
+                                                &state)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         pack->fields = fields;
-         pack->valid = true;
+         hk_m5_ppp_pack_memo_insert(cmd, &fields, &state);
       }
-      const struct agx_ppp_hal300_graphics_core state = pack->state;
       if (linked->variant_source &&
           (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
          fprintf(stderr, "M5 uniform blend PPP: spill=%u staging=%u root-reads=%u\n",
@@ -13835,42 +13837,39 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       }
 
       if (changed) {
-         const unsigned all_records =
-            BITFIELD_MASK(AGX_PPP_HAL300_GRAPHICS_RECORDS);
-         uint8_t *start = *out;
-         if (changed == all_records) {
-            struct agx_ptr upload =
-               hk_pool_vdm_alloc(cmd, sizeof(state.bytes), 64);
-            if (!upload.cpu)
-               return;
-            memcpy(upload.cpu, state.bytes, sizeof(state.bytes));
-            for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
-               if (!hk_ppp_emit_state(dev->dev.chip, out,
-                                      upload.gpu + state.offsets[i],
-                                      state.lengths[i])) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
+         uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
+         unsigned missed = 0;
+         uint32_t total_miss = 0;
+         u_foreach_bit(i, changed) {
+            if (!hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
+                                            state.lengths[i], &record_gpu[i])) {
+               missed |= BITFIELD_BIT(i);
+               total_miss += state.lengths[i];
             }
-         } else {
-            uint32_t total = 0;
-            u_foreach_bit(i, changed)
-               total += state.lengths[i];
-            struct agx_ptr upload = hk_pool_vdm_alloc(cmd, total, 64);
+         }
+
+         if (missed) {
+            struct agx_ptr upload = hk_pool_vdm_alloc(cmd, total_miss, 64);
             if (!upload.cpu)
                return;
             uint32_t off = 0;
-            u_foreach_bit(i, changed) {
-               memcpy((uint8_t *)upload.cpu + off,
-                      state.bytes + state.offsets[i], state.lengths[i]);
-               if (!hk_ppp_emit_state(dev->dev.chip, out, upload.gpu + off,
-                                      state.lengths[i])) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               off += state.lengths[i];
+            u_foreach_bit(i, missed) {
+               const uint8_t *src = state.bytes + state.offsets[i];
+               const uint8_t len = state.lengths[i];
+               memcpy((uint8_t *)upload.cpu + off, src, len);
+               record_gpu[i] = upload.gpu + off;
+               hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+               off += len;
+            }
+         }
+
+         uint8_t *start = *out;
+         u_foreach_bit(i, changed) {
+            if (!hk_ppp_emit_state(dev->dev.chip, out, record_gpu[i],
+                                   state.lengths[i])) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_FEATURE_NOT_PRESENT);
+               return;
             }
          }
          if (unlikely(dev->frame_anatomy))

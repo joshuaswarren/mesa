@@ -1419,14 +1419,6 @@ struct hk_graphics_state {
       bool valid;
    } g17p_vdm_update_memo;
 
-   /* The last M5 HAL300 graphics core agx_ppp_hal300_graphics_core_pack()
-    * packed, a pure function of its fields (zero-initialised, so they compare
-    * bytewise); see hk_flush_ppp_state(). */
-   struct {
-      struct agx_ppp_hal300_graphics_fields fields;
-      struct agx_ppp_hal300_graphics_core state;
-      bool valid;
-   } m5_ppp_pack_memo;
 
    uint32_t shaders_dirty;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
@@ -2749,6 +2741,31 @@ struct hk_cmd_buffer {
    } group_count_cache[16];
    bool used_group_count_cache;
 
+   /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
+    * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
+    * immutable command-pool VDM memory for the command buffer's lifetime, so
+    * exact byte matches reuse the uploaded GPU address without pool allocs. */
+#define HK_PPP_RECORD_CACHE_SIZE 32u
+#define HK_PPP_RECORD_MAX_BYTES  32u
+   struct hk_ppp_record_cache_entry {
+      uint64_t gpu_addr;
+      uint8_t length;
+      uint8_t valid;
+      uint8_t bytes[HK_PPP_RECORD_MAX_BYTES];
+   } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
+   bool used_ppp_record_cache;
+
+   /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
+    * zero-initialized fields struct (a pure function of its inputs). Lives
+    * outside `state` so resets clear only the 4-bit validity mask. */
+#define HK_M5_PPP_PACK_MEMO_SIZE 4u
+   struct hk_m5_ppp_pack_memo_entry {
+      struct agx_ppp_hal300_graphics_fields fields;
+      struct agx_ppp_hal300_graphics_core state;
+   } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
+   uint8_t m5_ppp_pack_memo_valid;
+   uint8_t m5_ppp_pack_memo_next;
+
    /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
    bool g17p_pristine;
 
@@ -3759,6 +3776,78 @@ static inline void
 hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
 {
    gfx->direct_draw_fast.valid = false;
+}
+
+static inline uint32_t
+hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
+{
+   const uint8_t *p = bytes;
+   uint32_t h = 2166136261u ^ length;
+   uint8_t i = 0;
+   for (; i + 4u <= length; i += 4u) {
+      uint32_t w;
+      memcpy(&w, p + i, sizeof(w));
+      h = (h ^ w) * 16777619u;
+   }
+   for (; i < length; ++i)
+      h = (h ^ p[i]) * 16777619u;
+   return (h ^ (h >> 16)) & (HK_PPP_RECORD_CACHE_SIZE - 1u);
+}
+
+static inline bool
+hk_ppp_record_cache_lookup(const struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t *gpu_out)
+{
+   if (!cmd->used_ppp_record_cache || !length ||
+       length > HK_PPP_RECORD_MAX_BYTES)
+      return false;
+
+   const struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   if (e->valid && e->length == length && memcmp(e->bytes, bytes, length) == 0) {
+      *gpu_out = e->gpu_addr;
+      return true;
+   }
+   return false;
+}
+
+static inline void
+hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t gpu_addr)
+{
+   if (!gpu_addr || !length || length > HK_PPP_RECORD_MAX_BYTES)
+      return;
+
+   struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   e->gpu_addr = gpu_addr;
+   e->length = length;
+   e->valid = 1;
+   memcpy(e->bytes, bytes, length);
+   cmd->used_ppp_record_cache = true;
+}
+
+static inline const struct agx_ppp_hal300_graphics_core *
+hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   u_foreach_bit(i, cmd->m5_ppp_pack_memo_valid) {
+      if (memcmp(&cmd->m5_ppp_pack_memo[i].fields, fields, sizeof(*fields)) == 0)
+         return &cmd->m5_ppp_pack_memo[i].state;
+   }
+   return NULL;
+}
+
+static inline void
+hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields,
+                           const struct agx_ppp_hal300_graphics_core *state)
+{
+   const unsigned slot =
+      cmd->m5_ppp_pack_memo_next++ & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
+   cmd->m5_ppp_pack_memo[slot].fields = *fields;
+   cmd->m5_ppp_pack_memo[slot].state = *state;
+   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
 }
 
 static inline void

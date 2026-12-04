@@ -630,6 +630,13 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
          cmd->group_count_cache[i].valid = 0;
       cmd->used_group_count_cache = false;
    }
+   if (cmd->used_ppp_record_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
+         cmd->ppp_record_cache[i].valid = 0;
+      cmd->used_ppp_record_cache = false;
+   }
+   cmd->m5_ppp_pack_memo_valid = 0;
+   cmd->m5_ppp_pack_memo_next = 0;
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
    memset(&cmd->render_pack, 0, sizeof(cmd->render_pack));
