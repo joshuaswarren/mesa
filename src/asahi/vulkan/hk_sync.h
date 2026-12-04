@@ -931,6 +931,8 @@ void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * resolve differently at each occurrence. Unless out is NULL, it receives
  * one entry per stream occurrence in submission order. Simultaneous-use
  * command buffers require out and keep their recorded streams immutable.
+ * *tail_raised_out says whether the queue tail rose where it orders a later
+ * submission's leading top-of-pipe timestamp (hk_queue::drm.last_tail_point).
  */
 bool hk_sync_resolve_submit_ex(struct hk_queue *queue,
                                struct hk_cmd_buffer *const *cmdbufs,

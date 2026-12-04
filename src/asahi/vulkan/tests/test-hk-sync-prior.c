@@ -3727,27 +3727,94 @@ main(void)
            eq->sync.submitted[HK_SYNC_VDM] == 1 &&
            eq->sync.submitted[HK_SYNC_CDM] == 0);
 
-      /* Barrier-only CB after render raises tail once, not on repeat. */
-      tail_raised = false;
-      T("barrier-only CB after render raises tail",
+      /* A barrier into compute shaders alone orders later dispatches, not a
+       * later leading top-of-pipe timestamp: the queue tail rises, the
+       * stamp's part of it does not. */
+      tail_raised = true;
+      T("compute-destination barrier after render does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           !tail_raised &&
+           memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0);
+
+      /* A TOP_OF_PIPE destination holds the stamp: raised once, not on
+       * repeat. */
+      struct hk_cmd_buffer *top = new_cmd();
+      hk_sync_barrier(top, HK_SYNC_GFX,
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT));
+      tail_raised = false;
+      T("top-of-pipe-destination barrier-only CB after render raises tail",
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            tail_raised);
       tail_raised = true;
       T("repeated barrier-only CB with no new work does not raise tail again",
-        hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            !tail_raised);
 
-      /* Non-empty CB with a trailing barrier raises tail. */
+      /* Back-to-back verified dispatches (GPUBench query kind=timestamp
+       * --verify): every command buffer makes its dispatch wait for the
+       * earlier one, ALL_COMMANDS into COMPUTE_SHADER. The compute tail
+       * rises with each submission; the stamp's does not. */
+      for (unsigned i = 0; i < 3; ++i) {
+         struct hk_cmd_buffer *disp = new_cmd();
+         hk_sync_barrier(disp,
+                         hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+         add(disp, true);
+         memcpy(tail_before, eq->sync.tail, sizeof(tail_before));
+         tail_raised = true;
+         T("dispatch after a compute-only barrier does not raise the stamp tail",
+           hk_sync_resolve_submit_ex(eq, &disp, 1, false, false, 0, NULL,
+                                     &tail_raised) &&
+              !tail_raised &&
+              (i == 0 ||
+               memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0));
+      }
+
+      /* The same dispatches behind an ALL_COMMANDS destination raise it. */
+      struct hk_cmd_buffer *all = new_cmd();
+      hk_sync_barrier(all, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      add(all, true);
+      tail_raised = false;
+      T("dispatch after an all-commands barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &all, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* So does a TOP_OF_PIPE image barrier, whose graphics class becomes the
+       * fragment and image-reading classes (brl_sync_image_barrier_kinds()). */
+      const VkImageMemoryBarrier2 image_top = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      };
+      uint8_t image_src = 0, image_dst = 0;
+      brl_sync_image_barrier_kinds(&image_top, true, &image_src, &image_dst);
+      T("top-of-pipe image barrier keeps compute and transfer classes",
+        !(image_dst & HK_SYNC_GFX) &&
+           (image_dst & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) ==
+              (HK_SYNC_COMPUTE | HK_SYNC_XFER));
+      struct hk_cmd_buffer *img = new_cmd();
+      add(img, true);
+      hk_sync_barrier(img, image_src, image_dst);
+      tail_raised = false;
+      T("compute with a trailing top-of-pipe image barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &img, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* A barrier into graphics stages alone does not. */
       struct hk_cmd_buffer *src2 = new_cmd();
       add(src2, true);
       hk_sync_barrier(src2, HK_SYNC_COMPUTE, HK_SYNC_GFX);
-      tail_raised = false;
-      T("compute with trailing barrier raises tail",
+      tail_raised = true;
+      T("compute with a trailing graphics-only barrier does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &src2, 1, false, false, 0, NULL,
                                   &tail_raised) &&
-           tail_raised);
+           !tail_raised);
 
       /* Legacy queue (exact_prior == false) never sets tail_raised. */
       struct hk_queue *lq = new_queue(false);
