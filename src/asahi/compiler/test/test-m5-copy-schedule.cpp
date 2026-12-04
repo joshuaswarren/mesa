@@ -3118,3 +3118,113 @@ TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
       EXPECT_GE(reordered, 10u) << "band " << bnd.lo << ".." << bnd.hi;
    }
 }
+
+TEST(M5CopySchedule, M5FragmentOccupancyBoundaryNoStepCross)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   s.key.dev.chip = AGX_CHIP_G17S;
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.body);
+
+   agx_index vig_in = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index coords = make_2d_coords(b, 2, 4);
+
+   /* 41 extra live f32 values (82 halves) plus coords/acc place the block
+    * inside the 104-half (1024-thread) occupancy step with less than
+    * AGX_ILP_M5_OCCUPANCY_MARGIN headroom. M5 fragment ILP must not jump to
+    * the 112-half or 128-half bucket. */
+   agx_index live[41];
+   for (unsigned i = 0; i < 41; ++i)
+      live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+   agx_index vig = agx_fmul(b, vig_in, vig_in);
+   vig = agx_fadd(b, vig, vig_in);
+
+   agx_index acc[3] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0),
+                       agx_mov_imm(b, 32, 0)};
+   for (unsigned k = 0; k < 4; ++k) {
+      agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *smp = agx_texture_sample_to(
+         b, tex, coords, agx_zero(), agx_zero(), agx_immediate(k),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      smp->mask = 0x7;
+      agx_instr *sp = agx_split(b, 4, tex);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      for (unsigned c = 0; c < 3; ++c)
+         acc[c] = agx_fadd(b, acc[c], sp->dest[c]);
+   }
+
+   agx_index out = agx_mov_imm(b, 32, 0);
+   for (unsigned c = 0; c < 3; ++c) {
+      agx_index v = agx_fmul(b, acc[c], vig);
+      agx_index inv =
+         agx_rcp(b, agx_fadd(b, v, agx_mov_imm(b, 32, 0x3f800000)));
+      agx_index tm = agx_exp2(b, agx_log2(b, agx_fmul(b, v, inv)));
+      out = agx_fadd(b, out, tm);
+   }
+   for (unsigned i = 0; i < 41; ++i)
+      out = agx_fadd(b, out, live[i]);
+   agx_unit_test(b, out);
+
+   agx_validate(b->shader, "before");
+   const unsigned peak_before = block_peak_halves(b->shader, s.body);
+   const unsigned step_before =
+      agx_occupancy_for_register_count(peak_before).max_registers;
+   EXPECT_GT(peak_before, 96u);
+   EXPECT_LE(peak_before, 104u);
+   EXPECT_EQ(step_before, 104u);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after");
+
+   const unsigned peak_after = block_peak_halves(b->shader, s.body);
+   const unsigned step_after =
+      agx_occupancy_for_register_count(peak_after).max_registers;
+   EXPECT_LE(peak_after, 104u);
+   EXPECT_EQ(step_after, step_before);
+   ralloc_free(s.mem);
+}
+
+TEST(Agx3bFragmentDeviceLoadILP, OverlapsIndependentLoadsWithinGranule)
+{
+   /* Four independent 32-bit device_loads whose consumers were interleaved in
+    * pressure order must be hoisted/overlapped on AGX3B fragment shaders while
+    * staying strictly inside the 48-half register granule. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   struct agx_shader_key *key = rzalloc(mem, struct agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key->dev.chip = AGX_CHIP_G16G;
+   b->shader->key = key;
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 1, 0,
+                         false);
+      acc = agx_fadd(b, acc, agx_fmul(b, v, v));
+   }
+   agx_unit_test(b, acc);
+
+   agx_validate(b->shader, "before");
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after");
+
+   /* Count how many device_loads issue before the first fmul consumer. */
+   unsigned loads_before_first_mul = 0;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads_before_first_mul++;
+      else if (I->op == AGX_OPCODE_FMUL)
+         break;
+   }
+   EXPECT_GE(loads_before_first_mul, 2u);
+   EXPECT_LE(block_peak_halves(b->shader, agx_start_block(b->shader)), 48u);
+   ralloc_free(mem);
+}
