@@ -21461,3 +21461,26 @@ TEST_F(AGX3PackBinary, WaitingPlainFloatFallsBackToRuntimeEncoderNotCarrier)
       EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "op=" << op;
    }
 }
+
+TEST_F(AGX3PackBinary, WaitingUniformMove32UsesIselNotCarrier)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      /* Load into r2 (async on slot 1), then overwrite r2 from a uniform:
+       * WAW hazard forces a wait on the uniform move. */
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_bitop_to(b, agx_register(4, AGX_SIZE_32),
+                   agx_uniform(8, AGX_SIZE_32), agx_immediate(0),
+                   AGX3_SEL_TT_MOV);
+      agx_stop(b);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+   }
+}

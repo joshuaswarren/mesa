@@ -21626,13 +21626,37 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
+            /* Apple's uniform->GPR copy form has no wait field, but the
+             * witnessed dual-uniform iseli32 form carries the full scoreboard
+             * wait mask on AGX3B (u < 256) and AGX3C (u < 512). Selecting the
+             * same uniform on both arms of (dest == 0) copies all 32 bits
+             * verbatim while retiring `wait` in a single instruction (the wait
+             * retires any in-flight WAW/WAR slots on `dest` first). */
+            if (wait != 0 && !agx_is_g18g(&ctx->key->dev)) {
+               const struct agx3_isel_desc d = {
+                  .dest = I->dest[0].value,
+                  .cmp0 = I->dest[0].value,
+                  .cmp1 = 0,
+                  .cond = AGX3_ISEL_ICOND_EQ,
+                  .cmp1_immediate = true,
+                  .explicit_hints = true,
+                  .dest_cache = I->dest[0].cache,
+                  .true_kind = AGX3_ISEL_UNIFORM,
+                  .false_kind = AGX3_ISEL_UNIFORM,
+                  .sel_true = I->src[0].value,
+                  .sel_false = I->src[0].value,
+                  .wait_mask = wait,
+               };
+               uint8_t isel_bytes[AGX3_ISEL_MAX_LENGTH];
+               uint8_t isel_len = 0;
+               if (agx3_isel_encode(enc, &d, isel_bytes, &isel_len) &&
+                   agx3_append(emission, isel_bytes, isel_len)) {
+                  outstanding &= (uint16_t)~wait;
+                  continue;
+               }
+            }
             uint8_t bytes[AGX3_COPY_MAX_LENGTH];
             uint8_t len = 0;
-            /* Apple's uniform->GPR copy witness has no wait field. Retire a
-             * pending producer through the already-grounded band no-op, then
-             * emit that exact copy instead of guessing scoreboard bits on a
-             * form that has none in the corpus. Meta image copies reach this
-             * when global IDs and pushed extents share a scoreboard slot. */
             const bool retired =
                wait == 0 || agx3_retire_result_wait(emission, enc, I, wait);
             if (!retired ||
