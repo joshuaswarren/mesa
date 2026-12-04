@@ -2775,3 +2775,123 @@ TEST(SharedByteOffsets, ShiftedByteOffsetPreservesHoistedDef)
    EXPECT_EQ(nir_def_instr(idx)->block, preheader);
    ralloc_free(b.shader);
 }
+
+/* Byte-aligned shifts of a shared masked word that feed byte-to-float lowering
+ * must stay ushr(masked_word, k) so u2f32 byte unpack and AGX3 normflt
+ * byte-pair fusion can pair all four lanes of the masked word. Single-use
+ * masks and non-float integer consumers still fold to ubitfield_extract. */
+TEST(SharedByteOffsets, BitfieldSlicesPreservesSharedByteToFloat)
+{
+   /* 1. Shared masked word feeding u2f32 on byte 3 (k=24), iand+u2f32 on
+    *    byte 2 (k=16), and u2u8+u2f32 on byte 1 (k=8): none of the byte-to-
+    *    float shifts may bypass the shared iand. */
+   {
+      nir_builder b = workgroup_shader("bitfield-slices-shared-u2f");
+      nir_def *x =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_iand_imm(&b, x, 0x0f0f0f0fu);
+      nir_def *b0 = nir_u2f32(&b, nir_iand_imm(&b, y, 0xffu));
+      nir_def *b1 = nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, y, 8)));
+      nir_def *b2 = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, y, 16), 0xffu));
+      nir_def *b3 = nir_u2f32(&b, nir_ushr_imm(&b, y, 24));
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, b0, b1), nir_fadd(&b, b2, b3));
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      agx_nir_opt_bitfield_slices(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "bitfield-slices-shared-u2f");
+
+      /* Byte 3 (k=24) must remain ushr(y, 24) rather than ubfx(x, 24, 4). */
+      nir_alu_instr *b3_conv = nir_def_as_alu(b3);
+      nir_alu_instr *b3_src = nir_def_as_alu(b3_conv->src[0].src.ssa);
+      EXPECT_EQ(b3_src->op, nir_op_ushr);
+      EXPECT_EQ(b3_src->src[0].src.ssa, y);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Single-use masked word feeding u2f32(ushr(iand(x, 0x0f000000), 24))
+    *    has no sibling byte lanes and still folds to ubitfield_extract. */
+   {
+      nir_builder b = workgroup_shader("bitfield-slices-single-u2f");
+      nir_def *x =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_iand_imm(&b, x, 0x0f000000u);
+      nir_def *b3 = nir_u2f32(&b, nir_ushr_imm(&b, y, 24));
+      nir_store_global(&b, b3, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "bitfield-slices-single-u2f");
+
+      nir_alu_instr *b3_conv = nir_def_as_alu(b3);
+      nir_alu_instr *b3_src = nir_def_as_alu(b3_conv->src[0].src.ssa);
+      EXPECT_EQ(b3_src->op, nir_op_ubitfield_extract);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Multi-use masked word whose k=24 shift feeds integer arithmetic (not
+    *    byte-to-float) still folds to ubitfield_extract. */
+   {
+      nir_builder b = workgroup_shader("bitfield-slices-shared-int");
+      nir_def *x =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_iand_imm(&b, x, 0x0f0f0f0fu);
+      nir_def *lo = nir_iand_imm(&b, y, 0xffu);
+      nir_def *hi = nir_ushr_imm(&b, y, 24);
+      nir_def *sum = nir_iadd(&b, lo, hi);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "bitfield-slices-shared-int");
+
+      unsigned ubfx = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_ubitfield_extract)
+               ubfx++;
+         }
+      }
+      EXPECT_EQ(ubfx, 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* End-to-end AGX3C compile: unpacking all four masked bytes of a 32-bit word
+ * to floats must keep byte 3 paired with byte 2 through normflt with zero
+ * IC-pipe bitfield extracts. */
+TEST(SharedByteOffsets, BitfieldSlicesPreservesNormfltBytePair)
+{
+   nir_builder b = workgroup_shader("bitfield-slices-normflt-pair");
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *w_base = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *off = nir_u2u64(&b, lid);
+   nir_def *q = nir_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), .align_mul = 4);
+   nir_def *w = nir_load_global(&b, 4, 32, nir_iadd(&b, w_base, off), .align_mul = 16);
+
+   nir_def *qm = nir_iand_imm(&b, q, 0x0f0f0f0fu);
+   nir_def *f0 = nir_u2f32(&b, nir_u2u8(&b, qm));
+   nir_def *f1 = nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, qm, 8)));
+   nir_def *f2 = nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, qm, 16)));
+   nir_def *f3 = nir_u2f32(&b, nir_ushr_imm(&b, qm, 24));
+
+   nir_def *acc = nir_fmul(&b, f0, nir_channel(&b, w, 0));
+   acc = nir_ffma(&b, f1, nir_channel(&b, w, 1), acc);
+   acc = nir_ffma(&b, f2, nir_channel(&b, w, 2), acc);
+   acc = nir_ffma(&b, f3, nir_channel(&b, w, 3), acc);
+   nir_store_global(&b, acc, nir_iadd(&b, out_base, off), .align_mul = 4);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17C;
+   key.dev.encoding = agx_chip_isa_encoding(AGX_CHIP_G17C);
+   key.reserved_preamble = 12;
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_EQ(part.info.stats.ic, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
