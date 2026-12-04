@@ -777,6 +777,19 @@ classify_non_shared(nir_intrinsic_instr *intr, bool *writes, bool *reads)
 }
 
 static bool
+is_tex_memory_read(const nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_txs:
+   case nir_texop_query_levels:
+   case nir_texop_texture_samples:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
 audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                           const struct tid_info *t, struct red_match *m)
 {
@@ -810,15 +823,28 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
    m->trailing_barrier = NULL;
    if (after_last_blk) {
       nir_foreach_instr(instr, after_last_blk) {
-         if (instr->type == nir_instr_type_intrinsic) {
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (is_plain_shared_barrier(intr)) {
-               m->trailing_barrier = intr;
+         if (instr->type == nir_instr_type_call ||
+             instr->type == nir_instr_type_cmat_call)
+            break;
+         if (instr->type == nir_instr_type_tex) {
+            if (is_tex_memory_read(nir_instr_as_tex(instr)))
                break;
-            }
-            if (nir_is_shared_access(intr) || is_tile_or_unknown_shared(intr))
-               break;
+            continue;
          }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (is_plain_shared_barrier(intr)) {
+            m->trailing_barrier = intr;
+            break;
+         }
+         if (nir_is_shared_access(intr) || is_tile_or_unknown_shared(intr) ||
+             intr->intrinsic == nir_intrinsic_barrier)
+            break;
+         bool w = false, r = false;
+         classify_non_shared(intr, &w, &r);
+         if (w || r)
+            break;
       }
    }
 
@@ -848,8 +874,24 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_call)
+         if (instr->type == nir_instr_type_call ||
+             instr->type == nir_instr_type_cmat_call)
             return false;
+         if (instr->type == nir_instr_type_tex) {
+            if (!is_tex_memory_read(nir_instr_as_tex(instr)))
+               continue;
+            bool strictly_before_prod =
+               (block->index < prod_blk_idx) ||
+               (block == m->prod_block && instr->index < max_prod_store_idx);
+            bool strictly_after_red = (block->index > last_step_blk_idx);
+            if (strictly_before_prod)
+               pre_reads = true;
+            else if (strictly_after_red)
+               post_reads = true;
+            else
+               return false;
+            continue;
+         }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -885,6 +927,20 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                    (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
                    nir_intrinsic_memory_semantics(intr) != 0)
                   other_shared_before = false;
+            } else if ((nir_intrinsic_memory_modes(intr) & ~nir_var_mem_shared) &&
+                       nir_intrinsic_memory_semantics(intr) != 0) {
+               /* A non-shared memory fence (e.g. release/acquire around a
+                * workgroup rendezvous) must not lose the rendezvous between
+                * pre- and post-reduction non-shared ops or fences. */
+               if (strictly_before_prod) {
+                  pre_writes = true;
+                  pre_reads = true;
+               } else if (strictly_after_red) {
+                  post_writes = true;
+                  post_reads = true;
+               } else {
+                  return false;
+               }
             }
             continue;
          }
@@ -1392,8 +1448,18 @@ remove_dead_leading_shared_barrier(nir_function_impl *impl, unsigned invocations
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_call)
+         if (instr->type == nir_instr_type_call ||
+             instr->type == nir_instr_type_cmat_call)
             return false;
+         if (instr->type == nir_instr_type_tex) {
+            if (!is_tex_memory_read(nir_instr_as_tex(instr)))
+               continue;
+            if (!first_bar)
+               pre_reads = true;
+            else
+               post_reads = true;
+            continue;
+         }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -1414,14 +1480,24 @@ remove_dead_leading_shared_barrier(nir_function_impl *impl, unsigned invocations
             else
                classify_non_shared(intr, &pre_writes, &pre_reads);
          } else {
-            if (intr->intrinsic == nir_intrinsic_barrier)
-               break;
+            if (intr->intrinsic == nir_intrinsic_barrier) {
+               if (block == first_bar->instr.block &&
+                   nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+                  goto done_scan;
+               if ((nir_intrinsic_memory_modes(intr) & ~nir_var_mem_shared) &&
+                   nir_intrinsic_memory_semantics(intr) != 0) {
+                  post_writes = true;
+                  post_reads = true;
+               }
+               continue;
+            }
             if (!nir_is_shared_access(intr) && !is_tile_or_unknown_shared(intr))
                classify_non_shared(intr, &post_writes, &post_reads);
          }
       }
    }
 
+done_scan:
    if (!first_bar || shared_before)
       return false;
 
