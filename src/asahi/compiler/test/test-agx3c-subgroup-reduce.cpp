@@ -1144,4 +1144,345 @@ TEST(Agx3cSubgroupReduce, SpeculatableSharedAccessMatchesAndVolatileRejected)
    }
 }
 
+static void
+emit_subgroup0_tree_steps(nir_builder *b, nir_def *tid, nir_def *off,
+                          bool with_trailing_barrier)
+{
+   for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+      nir_def *cond = (stride == 1) ? nir_ieq_imm(b, tid, 0)
+                                    : nir_ult_imm(b, tid, stride);
+      nir_push_if(b, cond);
+      nir_def *lo_off = (stride == 1) ? nir_imm_int(b, 0) : off;
+      nir_def *hi_off = (stride == 1) ? nir_imm_int(b, 4)
+                                      : nir_iadd_imm(b, off, stride * 4);
+      nir_def *lo = nir_load_shared(b, 1, 32, lo_off, .base = 0, .align_mul = 4);
+      nir_def *hi = nir_load_shared(b, 1, 32, hi_off, .base = 0, .align_mul = 4);
+      nir_store_shared(b, nir_iadd(b, lo, hi), lo_off, .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(b, NULL);
+      if (stride > 1 || with_trailing_barrier)
+         emit_shared_barrier(b);
+   }
+}
+
+static nir_def *
+emit_txf_2d(nir_builder *b, nir_def *coord)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return nir_channel(b, &tex->def, 0);
+}
+
+static bool
+shader_contains_instr(const nir_shader *nir, const nir_instr *target)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr == target)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+TEST(Agx3cSubgroupReduce, Wg64TrailingBarrierAfterNonSharedOpInMergeBlockKept)
+{
+   /* A barrier in after_last_blk that follows a non-shared memory read/write
+    * (including a sampled txf fetch) or another barrier is not the reduction's
+    * trailing barrier and must not be deleted when the reduction lowers. */
+   for (int mode = 0; mode < 4; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-merge-block-bar");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 128;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+      nir_store_shared(&b, tid, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+      emit_subgroup0_tree_steps(&b, tid, off, false);
+
+      nir_def *extra = tid;
+      if (mode == 0) {
+         /* Global store -> WG barrier -> global load in after_last_blk. */
+         nir_store_global(&b, tid, nir_iadd(&b, out_addr, nir_u2u64(&b, off)),
+                          .align_mul = 4);
+         emit_shared_barrier(&b);
+         nir_def *peer = nir_ishl_imm(&b, nir_ixor(&b, tid, nir_imm_int(&b, 32)), 2);
+         extra = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, out_addr, nir_u2u64(&b, peer)),
+            .align_mul = 4);
+      } else if (mode == 1) {
+         /* Storage image load -> WG barrier -> storage image store (WAR). */
+         nir_def *handle = nir_imm_int(&b, 0);
+         nir_def *peer_coord =
+            nir_vec4(&b, nir_imm_int(&b, 0), nir_ixor(&b, tid, nir_imm_int(&b, 32)),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_def *self_coord =
+            nir_vec4(&b, nir_imm_int(&b, 0), tid, nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0));
+         extra = nir_channel(
+            &b,
+            nir_bindless_image_load(&b, 4, 32, handle, peer_coord,
+                                    nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                    .image_dim = GLSL_SAMPLER_DIM_2D,
+                                    .format = PIPE_FORMAT_R32_UINT,
+                                    .dest_type = nir_type_uint32),
+            0);
+         emit_shared_barrier(&b);
+         nir_bindless_image_store(&b, handle, self_coord, nir_imm_int(&b, 0),
+                                  nir_vec4(&b, tid, tid, tid, tid),
+                                  nir_imm_int(&b, 0),
+                                  .image_dim = GLSL_SAMPLER_DIM_2D,
+                                  .format = PIPE_FORMAT_R32_UINT,
+                                  .src_type = nir_type_uint32);
+      } else if (mode == 2) {
+         /* Memory-only barrier before WG barrier in after_last_blk. */
+         nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_ssbo);
+         emit_shared_barrier(&b);
+      } else {
+         /* Sampled txf fetch -> WG barrier -> aliasing storage image write. */
+         nir_def *peer_coord2 =
+            nir_vec2(&b, nir_imm_int(&b, 0), nir_ixor(&b, tid, nir_imm_int(&b, 32)));
+         nir_def *self_coord =
+            nir_vec4(&b, nir_imm_int(&b, 0), tid, nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0));
+         extra = emit_txf_2d(&b, peer_coord2);
+         emit_shared_barrier(&b);
+         nir_bindless_image_store(&b, nir_imm_int(&b, 0), self_coord,
+                                  nir_imm_int(&b, 0),
+                                  nir_vec4(&b, tid, tid, tid, tid),
+                                  nir_imm_int(&b, 0),
+                                  .image_dim = GLSL_SAMPLER_DIM_2D,
+                                  .format = PIPE_FORMAT_R32_UINT,
+                                  .src_type = nir_type_uint32);
+      }
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, res, extra), out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader)) << "mode=" << mode;
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wg64 merge block barrier kept");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u)
+         << "mode=" << mode;
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier),
+                mode == 2 ? 2u : 1u)
+         << "mode=" << mode;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, Wg64ReleaseAcquireFencesAroundReductionPreserveRendezvous)
+{
+   /* global store -> kept WG barrier -> global release fence -> subgroup-0
+    * reduction with WG barriers -> global acquire fence -> peer load.
+    * The earlier kept WG barrier runs BEFORE the release fence, so a WG
+    * rendezvous must survive between the release and acquire fences. */
+   for (bool single_step : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-rel-acq-reduction");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 128;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_store_global(&b, tid, nir_iadd(&b, addr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      emit_shared_barrier(&b);
+      nir_intrinsic_instr *rel = nir_barrier(
+         &b, .execution_scope = SCOPE_NONE,
+         .memory_scope = SCOPE_WORKGROUP,
+         .memory_semantics = NIR_MEMORY_RELEASE,
+         .memory_modes = nir_var_mem_ssbo);
+
+      nir_push_if(&b, nir_ult_imm(&b, tid, single_step ? 2 : 32));
+      nir_store_shared(&b, tid, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+      if (single_step) {
+         nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+         nir_def *lo = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .base = 0, .align_mul = 4);
+         nir_def *hi = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 4),
+                                       .base = 0, .align_mul = 4);
+         nir_store_shared(&b, nir_iadd(&b, lo, hi), nir_imm_int(&b, 0),
+                          .base = 0, .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      } else {
+         emit_subgroup0_tree_steps(&b, tid, off, true);
+      }
+
+      nir_intrinsic_instr *acq = nir_barrier(
+         &b, .execution_scope = SCOPE_NONE,
+         .memory_scope = SCOPE_WORKGROUP,
+         .memory_semantics = NIR_MEMORY_ACQUIRE,
+         .memory_modes = nir_var_mem_ssbo);
+      nir_def *peer = nir_ishl_imm(&b, nir_ixor(&b, tid, nir_imm_int(&b, 32)), 2);
+      nir_def *loaded = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, peer)), .align_mul = 4);
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, res, loaded), addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      bool changed = agx_nir_opt_shared_tree_reduce(b.shader);
+      nir_validate_shader(b.shader, "wg64 release acquire fences");
+      if (single_step)
+         EXPECT_FALSE(changed);
+
+      /* Verify at least one SCOPE_WORKGROUP barrier survives strictly between
+       * rel and acq. */
+      bool seen_rel = false, seen_wg_between = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr == &rel->instr)
+                  seen_rel = true;
+               else if (instr == &acq->instr)
+                  seen_rel = false;
+               else if (seen_rel && instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_barrier &&
+                      nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+                     seen_wg_between = true;
+               }
+            }
+         }
+      }
+      EXPECT_TRUE(seen_wg_between) << "single_step=" << single_step;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, Wg64LeadingBarrierFollowedByNonWgBarrierPreserved)
+{
+   /* remove_dead_leading_shared_barrier() must keep scanning past a memory-only
+    * (SCOPE_NONE) or subgroup-only (SCOPE_SUBGROUP) barrier in the same block,
+    * and must not drop first_bar when an intervening non-shared memory fence
+    * precedes a same-block SCOPE_WORKGROUP barrier.
+    *
+    * Here only a read (pre_reads=true, pre_writes=false) precedes first_bar and
+    * the only non-shared write is in block 0 after the inner barrier, so the
+    * generated nir_reduce in a later block (a read) cannot mask a missed write. */
+   for (int mode = 0; mode < 4; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-leading-nonwg-bar");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 128;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+      nir_def *peer = nir_ishl_imm(&b, nir_ixor(&b, tid, nir_imm_int(&b, 32)), 2);
+
+      /* Read (mode 3 uses sampled txf; modes 0..2 use global load) before first_bar. */
+      nir_def *loaded = (mode == 3)
+         ? emit_txf_2d(&b, nir_vec2(&b, nir_imm_int(&b, 0),
+                                    nir_ixor(&b, tid, nir_imm_int(&b, 32))))
+         : nir_load_global(&b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, peer)),
+                           .align_mul = 4);
+
+      nir_intrinsic_instr *first_bar =
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      nir_intrinsic_instr *second_bar = NULL;
+
+      if (mode == 0) {
+         nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_ssbo);
+      } else if (mode == 1) {
+         nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                     .memory_scope = SCOPE_SUBGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      } else if (mode == 2) {
+         /* Immediately adjacent same-block SCOPE_WORKGROUP barrier subsumes first_bar. */
+         second_bar = nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                                  .memory_scope = SCOPE_WORKGROUP,
+                                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                                  .memory_modes = nir_var_mem_shared);
+      } else {
+         /* Intervening non-shared acquire fence before second WG barrier:
+          * first_bar sits before the fence and must survive. */
+         nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQUIRE,
+                     .memory_modes = nir_var_image);
+         second_bar = nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                                  .memory_scope = SCOPE_WORKGROUP,
+                                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                                  .memory_modes = nir_var_mem_shared);
+      }
+
+      /* The shader's ONLY non-shared write is right here in block 0. */
+      nir_store_global(&b, loaded, nir_iadd(&b, addr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+
+      /* Subgroup-0 reduction with no post-reduction global write. */
+      nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+      nir_store_shared(&b, loaded, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+      emit_subgroup0_tree_steps(&b, tid, off, true);
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .align_mul = 4);
+      nir_store_shared(&b, res, nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader)) << "mode=" << mode;
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wg64 leading non-wg barrier");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u)
+         << "mode=" << mode;
+
+      if (mode == 2) {
+         EXPECT_FALSE(shader_contains_instr(b.shader, &first_bar->instr));
+         EXPECT_TRUE(shader_contains_instr(b.shader, &second_bar->instr));
+      } else {
+         EXPECT_TRUE(shader_contains_instr(b.shader, &first_bar->instr))
+            << "mode=" << mode;
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
