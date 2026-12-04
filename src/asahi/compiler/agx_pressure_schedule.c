@@ -2788,7 +2788,8 @@ agx_ilp_schedule(agx_context *ctx)
    uint8_t *ra_size16 = NULL;
    signed occupancy_cap = 0, load_cap = 0, program_peak = 0, program_ra_peak = 0;
    const bool measure_peak =
-      m5_compute || shared_compute_loads || geometry_copy || m5_fragment;
+      m5_compute || shared_compute_loads || geometry_copy || m5_fragment ||
+      agx3b_fragment_ilp;
    if (measure_peak || ctx->is_preamble) {
       size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
@@ -2812,9 +2813,21 @@ agx_ilp_schedule(agx_context *ctx)
                                 ilp_block_ra_demand(ctx, block, ra_size16, memctx));
       }
    }
-   if (measure_peak && !dynamic) {
-      /* Keep the original occupancy policy for static splits and traversal. */
-      if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= AGX_ILP_M5_MAX_HALVES) {
+   if (measure_peak && !dynamic && !agx3b_fragment_ilp) {
+      /* Keep the original occupancy policy for static splits and traversal.
+       * For M5 fragments, stay strictly inside the shader's current occupancy
+       * step rather than rounding up into a lower-occupancy bucket when peak
+       * is within AGX_ILP_M5_OCCUPANCY_MARGIN of a step boundary. */
+      if (m5_fragment) {
+         if (program_peak >= 0 &&
+             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= AGX_ILP_M5_MAX_HALVES) {
+            const int step_top =
+               agx_occupancy_for_register_count(program_peak).max_registers;
+            if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= step_top)
+               occupancy_cap = step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
+         }
+         load_cap = agx_ilp_m5_device_load_cap(program_peak);
+      } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= AGX_ILP_M5_MAX_HALVES) {
          occupancy_cap = agx_occupancy_for_register_count(
             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers -
             AGX_ILP_M5_OCCUPANCY_MARGIN;
@@ -2824,6 +2837,27 @@ agx_ilp_schedule(agx_context *ctx)
             occupancy_cap = MIN2(occupancy_cap, static_cap);
             load_cap = MIN2(load_cap, static_cap);
          }
+      }
+   }
+
+   signed m5_ra_cap = 0;
+   if (m5_fragment && !dynamic && program_ra_peak >= 0 &&
+       program_ra_peak + 4 <= AGX_ILP_M5_MAX_HALVES) {
+      const int ra_step_top =
+         agx_occupancy_for_register_count(program_ra_peak).max_registers;
+      if (program_ra_peak + 4 <= ra_step_top)
+         m5_ra_cap = ra_step_top - 4;
+   }
+
+   signed agx3b_ra_cap = 0;
+   if (agx3b_fragment_ilp && program_ra_peak >= 0) {
+      const int max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+      if (program_ra_peak + 4 <= max_halves) {
+         const int ra_step_top =
+            agx_occupancy_for_register_count(program_ra_peak).max_registers;
+         const int bound = MIN2(ra_step_top, max_halves);
+         if (program_ra_peak + 4 <= bound)
+            agx3b_ra_cap = bound - 4;
       }
    }
 
@@ -3048,14 +3082,17 @@ agx_ilp_schedule(agx_context *ctx)
             signed load_growth = 0;
             signed gfx_fwd_cap = AGX_ILP_FS_SAMPLE_HALVES;
             signed gfx_hard_cap = 0;
+            const uint8_t *gfx_cap_sizes = NULL;
+            bool gfx_strict_ra = false;
             if (agx3b_fragment_ilp) {
                if (!agx3b_frag_cap_ready) {
                   agx3b_frag_cap = agx_ilp_agx3b_fragment_cap(
                      ctx, &size16, memctx, &agx3b_frag_program_peak);
                   agx3b_frag_cap_ready = true;
                }
-               if (size16 && agx3b_frag_cap > 0) {
+               if (size16 && ra_size16 && agx3b_frag_cap > 0 && agx3b_ra_cap > 0) {
                   signed granule_cap = agx3b_frag_cap;
+                  signed ra_granule_cap = agx3b_ra_cap;
                   if (agx3b_frag_program_peak <= 48) {
                      granule_cap =
                         agx3b_frag_program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= 48
@@ -3067,12 +3104,24 @@ agx_ilp_schedule(agx_context *ctx)
                            ? MIN2(granule_cap, 96 - AGX_ILP_M5_OCCUPANCY_MARGIN)
                            : 0;
                   }
+                  if (program_ra_peak <= 48) {
+                     ra_granule_cap =
+                        program_ra_peak + 4 <= 48 ? MIN2(ra_granule_cap, 44) : 0;
+                  } else if (program_ra_peak <= 96) {
+                     ra_granule_cap =
+                        program_ra_peak + 4 <= 96 ? MIN2(ra_granule_cap, 92) : 0;
+                  }
                   const signed peak = ilp_block_peak(ctx, block, size16, memctx);
-                  if (granule_cap > peak) {
-                     load_growth =
-                        MIN2(granule_cap - peak, AGX_ILP_FS_SAMPLE_HALVES);
+                  const signed ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (granule_cap > peak && ra_granule_cap > ra_peak) {
+                     load_growth = MIN2(MIN2(granule_cap - peak,
+                                             ra_granule_cap - ra_peak),
+                                        AGX_ILP_FS_SAMPLE_HALVES);
                      gfx_fwd_cap = MIN2(AGX_ILP_FS_SAMPLE_HALVES, granule_cap);
-                     gfx_hard_cap = granule_cap;
+                     gfx_hard_cap = ra_granule_cap;
+                     gfx_cap_sizes = ra_size16;
+                     gfx_strict_ra = true;
                   }
                }
             } else {
@@ -3083,6 +3132,19 @@ agx_ilp_schedule(agx_context *ctx)
                   if (vtx_cap > peak) {
                      load_growth = MIN2(vtx_cap - peak, AGX_ILP_FS_SAMPLE_HALVES);
                      gfx_fwd_cap = MIN2(AGX_ILP_FS_SAMPLE_HALVES, vtx_cap);
+                  }
+               } else if (m5_fragment_ilp && !dynamic) {
+                  if (m5_ra_cap > 0 && ra_size16) {
+                     const signed ra_peak =
+                        ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                     const signed raw_growth = MAX2(occupancy_cap - peak, 0);
+                     const signed ra_growth = MAX2(m5_ra_cap - ra_peak, 0);
+                     load_growth = MIN2(raw_growth, ra_growth);
+                     if (load_growth > 0) {
+                        gfx_hard_cap = m5_ra_cap;
+                        gfx_cap_sizes = ra_size16;
+                        gfx_strict_ra = true;
+                     }
                   }
                } else {
                   load_growth = dynamic
@@ -3100,9 +3162,9 @@ agx_ilp_schedule(agx_context *ctx)
                      scheduled = ilp_schedule_block(
                         ctx, block, memctx, native_uniforms, alu_latency,
                         16 * alu_latency, load_growth, gfx_hard_cap,
-                        gfx_hard_cap > 0 ? size16 : NULL, false, true,
+                        gfx_cap_sizes, false, true,
                         gfx_fwd_cap, gfx_windows[w], false, true, true, false,
-                        false, pass == 0, false, false, false, false,
+                        false, pass == 0, false, false, false, gfx_strict_ra,
                         agx3b_vertex_ilp, &dag_state);
                   }
                }
@@ -3255,9 +3317,11 @@ agx_ilp_schedule(agx_context *ctx)
             agx3b_fragment && samples < AGX_ILP_FS_MIN_SAMPLES;
          signed slack = AGX_ILP_FS_SAMPLE_SLACK;
          signed peak = 0;
+         signed m5_strict_slack = 0;
          if (m5_fragment) {
             peak = ilp_block_peak(ctx, block, size16, memctx);
             slack = MAX2(slack, occupancy_cap - peak);
+            m5_strict_slack = MIN2(slack, occupancy_cap - peak);
          } else if (agx3b_fragment || ilp_agx2_shadow_block(ctx, block)) {
             if (!agx3b_frag_cap_ready) {
                agx3b_frag_cap = agx_ilp_agx3b_fragment_cap(
@@ -3296,50 +3360,62 @@ agx_ilp_schedule(agx_context *ctx)
             agx3b_cap > peak ? MIN2(slack, agx3b_cap - peak) : 0;
          bool scheduled = false;
          if (m5_fragment_ilp && !ilp_block_has_discard_or_zs(block)) {
-            const signed tight_slack =
-               occupancy_cap > peak ? MIN2(slack, occupancy_cap - peak) : 8;
-            unsigned pbr_device_loads = 0;
-            ilp_block_compute_loads(block, &pbr_device_loads);
-            if (pbr_device_loads >= 2) {
-               scheduled = ilp_schedule_block(
-                  ctx, block, memctx, native_uniforms, alu_latency,
-                  16 * alu_latency, tight_slack, 0, NULL, false, true,
-                  AGX_ILP_FS_SAMPLE_HALVES, AGX_ILP_FS_HOIST_SAMPLES, false,
-                  true, false, false, false, true, false, false, false, false,
-                  false, &dag_state);
-            }
-            if (!scheduled) {
-               scheduled = ilp_schedule_block(
-                  ctx, block, memctx, native_uniforms, alu_latency,
-                  16 * alu_latency, tight_slack, 0, NULL, false, true,
-                  AGX_ILP_FS_SAMPLE_HALVES, AGX_ILP_FS_HOIST_SAMPLES, false,
-                  false, false, false, false, true, false, false, false, false,
-                  false, &dag_state);
-            }
-         } else if (agx3b_fragment && !agx3b_wait_pix_interlock &&
-                    !ilp_block_has_discard_or_zs(block)) {
-            if (agx3b_strict_slack > 0) {
+            const signed ra_peak =
+               ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16, memctx) : 0;
+            const signed m5_eff_slack =
+               m5_ra_cap > ra_peak ? MIN2(m5_strict_slack, m5_ra_cap - ra_peak) : 0;
+            if (m5_eff_slack > 0) {
                unsigned pbr_device_loads = 0;
                ilp_block_compute_loads(block, &pbr_device_loads);
                if (pbr_device_loads >= 2) {
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
-                     16 * alu_latency, agx3b_strict_slack,
-                     size16 && agx3b_cap > 0 ? agx3b_cap : 0,
-                     size16 && agx3b_cap > 0 ? size16 : NULL, false, true,
-                     agx3b_fwd, AGX_ILP_FS_HOIST_SAMPLES, false, true, false,
-                     false, false, true, false, false, false, false, false,
-                     &dag_state);
+                     16 * alu_latency, m5_eff_slack, m5_ra_cap, ra_size16,
+                     false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                     AGX_ILP_FS_HOIST_SAMPLES, false, true, false, false, false,
+                     true, false, false, false, true, false, &dag_state);
                }
                if (!scheduled) {
                   scheduled = ilp_schedule_block(
                      ctx, block, memctx, native_uniforms, alu_latency,
-                     16 * alu_latency, agx3b_strict_slack,
-                     size16 && agx3b_cap > 0 ? agx3b_cap : 0,
-                     size16 && agx3b_cap > 0 ? size16 : NULL, false, true,
-                     agx3b_fwd, AGX_ILP_FS_HOIST_SAMPLES, false, false, false,
-                     false, false, true, false, false, false, false, false,
+                     16 * alu_latency, m5_eff_slack, m5_ra_cap, ra_size16,
+                     false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                     AGX_ILP_FS_HOIST_SAMPLES, false, false, false, false,
+                     false, true, false, false, false, true, false,
                      &dag_state);
+               }
+            }
+         } else if (agx3b_fragment && !agx3b_wait_pix_interlock &&
+                    !ilp_block_has_discard_or_zs(block)) {
+            const signed ra_peak =
+               ra_size16 ? ilp_block_ra_demand(ctx, block, ra_size16, memctx) : 0;
+            const signed eff_ra_cap =
+               agx3b_sfu_block && peak >= AGX_ILP_AGX3B_SAMPLE_GRANULE_CAP &&
+               peak <= AGX_ILP_AGX3B_GRANULE_HALVES
+                  ? MIN2(agx3b_ra_cap, ra_peak)
+                  : agx3b_ra_cap;
+            const signed agx3b_eff_slack =
+               eff_ra_cap > ra_peak
+                  ? MIN2(agx3b_strict_slack, eff_ra_cap - ra_peak)
+                  : 0;
+            if (agx3b_eff_slack > 0 && ra_size16) {
+               unsigned pbr_device_loads = 0;
+               ilp_block_compute_loads(block, &pbr_device_loads);
+               if (pbr_device_loads >= 2) {
+                  scheduled = ilp_schedule_block(
+                     ctx, block, memctx, native_uniforms, alu_latency,
+                     16 * alu_latency, agx3b_eff_slack, eff_ra_cap, ra_size16,
+                     false, true, agx3b_fwd, AGX_ILP_FS_HOIST_SAMPLES, false,
+                     true, false, false, false, true, false, false, false, true,
+                     false, &dag_state);
+               }
+               if (!scheduled) {
+                  scheduled = ilp_schedule_block(
+                     ctx, block, memctx, native_uniforms, alu_latency,
+                     16 * alu_latency, agx3b_eff_slack, eff_ra_cap, ra_size16,
+                     false, true, agx3b_fwd, AGX_ILP_FS_HOIST_SAMPLES, false,
+                     false, false, false, false, true, false, false, false,
+                     true, false, &dag_state);
                }
             }
             if (!scheduled && agx3b_sfu_block) {
@@ -3356,19 +3432,35 @@ agx_ilp_schedule(agx_context *ctx)
             }
          }
          if (!scheduled && !agx3b_sfu_only && !agx3b_wait_pix_interlock) {
+            const bool agx3_frag = agx3b_fragment || m5_fragment;
+            const signed agx3_ra_peak =
+               agx3_frag && ra_size16
+                  ? ilp_block_ra_demand(ctx, block, ra_size16, memctx)
+                  : 0;
+            const signed agx3_ra_cap =
+               m5_fragment ? m5_ra_cap : agx3b_ra_cap;
+            const signed agx3_raw_slack =
+               m5_fragment ? m5_strict_slack : agx3b_strict_slack;
+            const signed agx3_fb_slack =
+               agx3_ra_cap > agx3_ra_peak
+                  ? MIN2(agx3_raw_slack, agx3_ra_cap - agx3_ra_peak)
+                  : 0;
             const signed fallback_slack =
-               agx3b_fragment ? agx3b_strict_slack : slack;
-            if (!agx3b_fragment ||
-                (size16 && agx3b_cap > 0 && fallback_slack > 0)) {
+               agx3_frag ? agx3_fb_slack : slack;
+            const signed fallback_cap =
+               agx3_frag ? agx3_ra_cap : 0;
+            const uint8_t *fallback_sizes =
+               agx3_frag ? ra_size16 : NULL;
+            if (!agx3_frag ||
+                (fallback_sizes && fallback_cap > 0 && fallback_slack > 0)) {
                ilp_schedule_block(ctx, block, memctx, native_uniforms,
                                   alu_latency, 16 * alu_latency, fallback_slack,
-                                  agx3b_fragment ? agx3b_cap : 0,
-                                  agx3b_fragment ? size16 : NULL, false, true,
+                                  fallback_cap, fallback_sizes, false, true,
                                   agx3b_fragment ? agx3b_fwd
                                                  : AGX_ILP_FS_SAMPLE_HALVES,
                                   AGX_ILP_FS_HOIST_SAMPLES, false, false, false,
                                   false, false, false, false, false, false,
-                                  false, false, &dag_state);
+                                  agx3_frag, false, &dag_state);
             }
          }
       } else if (!in_loop[block->index] && !ctx->is_preamble &&

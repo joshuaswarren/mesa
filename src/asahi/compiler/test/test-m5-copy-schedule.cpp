@@ -3228,3 +3228,66 @@ TEST(Agx3bFragmentDeviceLoadILP, OverlapsIndependentLoadsWithinGranule)
    EXPECT_LE(block_peak_halves(b->shader, agx_start_block(b->shader)), 48u);
    ralloc_free(mem);
 }
+
+TEST(Agx3FragmentILP, StrictRaCapProtectsOccupancyCliff)
+{
+   /* A fragment block near the 104-half (1024-thread) occupancy cliff with
+    * vec3 (6-half unrounded, 8-half RA power-of-two) device loads must enforce
+    * RA-demand occupancy caps on both AGX3B and AGX3C so ILP load overlap never
+    * pushes the shader over the 104-half cliff. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      struct agx_shader_key *key = rzalloc(mem, struct agx_shader_key);
+      key->dev.encoding = enc;
+      key->dev.chip =
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+      b->shader->key = key;
+
+      agx_index addr = agx_uniform(0, AGX_SIZE_64);
+      /* Hold 43 32-bit values (86 halves + 4 reserved = 90 RA halves) live
+       * across two vec3 device loads (6 unrounded / 8 RA halves each). */
+      agx_index live[43];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+      agx_index l0 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_device_load_to(b, l0, addr, agx_immediate(0), AGX_FORMAT_I32, 0x7, 0,
+                         false);
+      agx_index c0[3] = {agx_temp(b->shader, AGX_SIZE_32),
+                         agx_temp(b->shader, AGX_SIZE_32),
+                         agx_temp(b->shader, AGX_SIZE_32)};
+      agx_instr *sp0 = agx_split(b, 3, l0);
+      for (unsigned i = 0; i < 3; ++i)
+         sp0->dest[i] = c0[i];
+      agx_index acc = agx_fadd(b, c0[0], c0[1]);
+      acc = agx_fadd(b, acc, c0[2]);
+
+      agx_index l1 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_device_load_to(b, l1, addr, agx_immediate(16), AGX_FORMAT_I32, 0x7, 0,
+                         false);
+      agx_index c1[3] = {agx_temp(b->shader, AGX_SIZE_32),
+                         agx_temp(b->shader, AGX_SIZE_32),
+                         agx_temp(b->shader, AGX_SIZE_32)};
+      agx_instr *sp1 = agx_split(b, 3, l1);
+      for (unsigned i = 0; i < 3; ++i)
+         sp1->dest[i] = c1[i];
+      acc = agx_fadd(b, acc, c1[0]);
+      acc = agx_fadd(b, acc, c1[1]);
+      acc = agx_fadd(b, acc, c1[2]);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         acc = agx_fadd(b, acc, live[i]);
+      agx_unit_test(b, acc);
+
+      agx_validate(b->shader, "before");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after");
+      agx_compute_liveness(b->shader);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), 104u)
+         << "enc=" << enc;
+      ralloc_free(mem);
+   }
+}
