@@ -3906,6 +3906,25 @@ submit_stream_kind(const struct hk_cs *cs, bool alias_mem_stale)
                                                           : 0);
 }
 
+/* The part of the queue tail on subqueue sq that a leading top-of-pipe
+ * timestamp of a later submission must latch after (hk_queue.c,
+ * last_tail_point). The stamp's first scope is empty, so only an earlier
+ * dependency whose second scope holds it orders it: one with TOP_OF_PIPE or
+ * ALL_COMMANDS among its destination stages, as a second scope holds the
+ * destination stages and those logically later (Vulkan 1.3, 7.1.2), and no
+ * stage precedes TOP_OF_PIPE. hk_sync_kinds_dst() names every class for
+ * those, and the compute and transfer classes keep their requirement through
+ * every narrowing of a destination (hk_sync_barrier(),
+ * brl_sync_image_barrier_kinds()): the lower of their tails is at least what
+ * any such dependency asks. A tail of one class alone, such as a
+ * COMPUTE_SHADER destination raises between dispatches, leaves it as it was. */
+static uint64_t
+stamp_tail(const struct hk_sync_queue *q, unsigned sq)
+{
+   return MIN2(q->tail[util_logbase2(HK_SYNC_COMPUTE)][sq],
+               q->tail[util_logbase2(HK_SYNC_XFER)][sq]);
+}
+
 bool
 hk_sync_resolve_submit_ex(struct hk_queue *queue,
                           struct hk_cmd_buffer *const *cmdbufs, unsigned count,
@@ -4417,18 +4436,20 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
    util_dynarray_fini(&submitted);
 
    if (queue->sync.exact_prior) {
-      bool tail_raised = false;
+      uint64_t stamp_before[HK_SYNC_NUM_SQ];
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         stamp_before[sq] = stamp_tail(&queue->sync, sq);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            if (ss.carry_absolute[k][sq] != queue->sync.tail[k][sq]) {
-               queue->sync.tail[k][sq] = ss.carry_absolute[k][sq];
-               tail_raised = true;
-            }
+            queue->sync.tail[k][sq] = ss.carry_absolute[k][sq];
             if (ss.last[k][sq] > 0)
                queue->sync.last_absolute[k][sq] =
                   queue->sync.submitted[sq] + ss.last[k][sq];
          }
       }
+      bool tail_raised = false;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         tail_raised |= stamp_tail(&queue->sync, sq) != stamp_before[sq];
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             if (ss.last_heap_slot[hs][sq] > 0)

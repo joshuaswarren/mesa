@@ -89,11 +89,13 @@ struct hk_queue {
        * start stamp would latch. */
       uint64_t last_query_reset_point;
 
-      /* Latest timeline point covered by a queue barrier tail
-       * (queue->sync.tail), cleared to 0 once observed complete. Because
-       * queue->sync.tail holds monotonic ordinals that never reset to 0,
-       * tracking its timeline point lets leading TOP_OF_PIPE timestamps
-       * re-engage the fast path once the barrier's source work has finished. */
+      /* Latest timeline point of a submission that raised the part of the
+       * queue barrier tail (queue->sync.tail) a leading TOP_OF_PIPE
+       * timestamp is ordered after (stamp_tail() in hk_sync.c), cleared to 0
+       * once observed complete. Because queue->sync.tail holds monotonic
+       * ordinals that never reset to 0, tracking its timeline point lets
+       * leading TOP_OF_PIPE timestamps re-engage the fast path once the
+       * barrier's source work has finished. */
       uint64_t last_tail_point;
    } drm;
 
