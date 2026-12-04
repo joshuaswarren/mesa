@@ -1243,4 +1243,24 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+
+  # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
+  # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
+  # The meson test runs strict in-domain mode (-x); edge probing stays
+  # available by hand via -s/-n/-e/-v.
+  test(
+    'agx3_pack_fuzz',
+    executable(
+      'agx3_fuzz',
+      files('test/fuzz-agx3-pack.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
+                      idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    args : ['-n', '4096', '-e', 'all', '-x'],
+  )
 endif
