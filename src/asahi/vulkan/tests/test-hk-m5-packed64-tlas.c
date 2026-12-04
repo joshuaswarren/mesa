@@ -559,14 +559,14 @@ sim_merge_shared_kv_list(uint64_t local_kvs[SIM_WG_SIZE][SIM_KVS_PER_THREAD],
       src_b_start, src_b_len, first_dst_elem);
    uint32_t first_b = first_dst_elem - first_a;
 
-   uint32_t a_clamped = src_a_start + first_a;
-   if (a_clamped >= SIM_KEYVALS_PER_WG)
-      a_clamped = SIM_KEYVALS_PER_WG - 1u;
-   uint32_t b_clamped = src_b_start + first_b;
-   if (b_clamped >= SIM_KEYVALS_PER_WG)
-      b_clamped = SIM_KEYVALS_PER_WG - 1u;
-   uint64_t a_key = shared_kvs[a_clamped];
-   uint64_t b_key = shared_kvs[b_clamped];
+   assert(src_a_len && src_b_len);
+   uint32_t last_a = src_a_start + src_a_len - 1u;
+   uint32_t last_b = src_b_start + src_b_len - 1u;
+   assert(last_a < SIM_KEYVALS_PER_WG && last_b < SIM_KEYVALS_PER_WG);
+   uint32_t a_index = MIN2(src_a_start + first_a, last_a);
+   uint32_t b_index = MIN2(src_b_start + first_b, last_b);
+   uint64_t a_key = shared_kvs[a_index];
+   uint64_t b_key = shared_kvs[b_index];
 
    for (uint32_t i = 0; i < SIM_KVS_PER_THREAD; ++i) {
       if (first_dst_elem + i >= total_len)
@@ -587,9 +587,8 @@ sim_merge_shared_kv_list(uint64_t local_kvs[SIM_WG_SIZE][SIM_KVS_PER_THREAD],
             ++first_a;
          else
             ++first_b;
-         uint32_t next_idx = pick_a ? (src_a_start + first_a) : (src_b_start + first_b);
-         if (next_idx >= SIM_KEYVALS_PER_WG)
-            next_idx = SIM_KEYVALS_PER_WG - 1u;
+         uint32_t next_idx = pick_a ? MIN2(src_a_start + first_a, last_a)
+                                    : MIN2(src_b_start + first_b, last_b);
          uint64_t next_key = shared_kvs[next_idx];
          a_key = pick_a ? next_key : a_key;
          b_key = pick_a ? b_key : next_key;
@@ -975,7 +974,7 @@ check_m5_packed64_tlas(void)
    static const uint32_t sort_sizes[] = {
       0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 127, 128, 129, 193, 255, 256, 257,
       300, 301, 511, 512, 513, 514, 1023, 1024, 1025, 1600, 2047, 2048, 2049,
-      6000
+      4096, 6000, VK_PACKED64_MAX_LEAVES,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sort_sizes); ++i) {
       for (uint32_t mode = 0; mode < 3u; ++mode)
@@ -1000,7 +999,9 @@ check_m5_packed64_tlas(void)
       assert(ref_pack_key64_u32(0, 0, v, max_leaf17, true) ==
              ((spread << 13) | max_leaf17));
    }
-   static const uint32_t sort_sizes17[] = {0, 1, 512, 513, 8191, 8192, 8193};
+   static const uint32_t sort_sizes17[] = {
+      0, 1, 512, 513, 1025, 4096, 8191, 8192, 8193,
+   };
    for (unsigned i = 0; i < ARRAY_SIZE(sort_sizes17); ++i) {
       uint32_t count = sort_sizes17[i];
       for (uint32_t mode = 0; mode < 3u; ++mode)

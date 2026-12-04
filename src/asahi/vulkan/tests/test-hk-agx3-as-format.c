@@ -114,6 +114,21 @@ probe_m5_as_size(VkDevice _device,
                  const struct vk_acceleration_structure_build_state *state)
 {
    m5_build_config_probe = state->config;
+   if (state->leaf_node_count == 65536 &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+      /* A legacy 64-workgroup sort writes its seventh pass to the odd
+       * buffer. Neither key format may truncate the leaf count or shrink
+       * either scratch buffer at the 16-bit boundary. */
+      assert(!state->config.packed_u64_keys);
+      assert(state->morton_sort_dispatch_size == 64);
+      assert(state->morton_sort_passes == 7);
+      const unsigned key_size = state->config.u64_keys
+         ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
+      assert(state->scratch.sort_buffer_offset[1] -
+             state->scratch.sort_buffer_offset[0] == 65536 * key_size);
+      assert(state->scratch.sort_internal_offset -
+             state->scratch.sort_buffer_offset[1] == 65536 * key_size);
+   }
    return hk_m5_get_as_size(_device, state);
 }
 
