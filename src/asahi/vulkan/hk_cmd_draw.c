@@ -3665,6 +3665,24 @@ hk_merge_render_iview(struct hk_rendering_state *render,
    }
 }
 
+static inline void
+hk_note_render_footprint(struct hk_cmd_buffer *cmd,
+                         const struct hk_image_view *view, VkRect2D area,
+                         uint32_t layers, bool preserve_layers,
+                         bool preserve_load)
+{
+   if (!view)
+      return;
+
+   const struct vk_image *image = view->vk.image;
+   const uint32_t level = view->vk.base_mip_level;
+   const uint32_t first_layer = view->vk.base_array_layer;
+   hk_sync_pass_footprint(cmd, image, level, first_layer, first_layer + layers,
+                          u_minify(image->extent.width, level),
+                          u_minify(image->extent.height, level), area,
+                          preserve_layers, preserve_load);
+}
+
 static void
 hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     struct ail_layout *z_layout, struct ail_layout *s_layout,
@@ -6427,52 +6445,29 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
 
-   /* Tile hazards (hk_sync.h): every attachment this instance may store,
-    * before its first control stream exists. */
-   {
-      const uint32_t pass_layers = render->view_mask
-                                      ? util_last_bit(render->view_mask)
-                                      : render->layer_count;
-      const struct hk_image_view *written[2 * HK_MAX_RTS + 2];
-      bool preserve_loaded[2 * HK_MAX_RTS + 2] = {false};
-      unsigned nr_written = 0;
-      /* LOAD preserves samples that later draws may not touch. Keep their
-       * producer even for a whole-tile render area: an earlier attachment
-       * clear may have been lowered to compute (hk_optimize_empty_vdm()),
-       * which nothing else orders before this render. That holds for depth
-       * and stencil as for colour: Counter-Strike 2 clears its depth in a
-       * pass of its own and loads it in the next, without a barrier. */
-      for (uint32_t i = 0; i < render->color_att_count; i++) {
-         preserve_loaded[nr_written] =
-            pRenderingInfo->pColorAttachments[i].loadOp ==
-               VK_ATTACHMENT_LOAD_OP_LOAD;
-         written[nr_written++] = render->color_att[i].iview;
-         written[nr_written++] = render->color_att[i].resolve_iview;
-      }
-      const VkRenderingAttachmentInfo *z_att = pRenderingInfo->pDepthAttachment;
-      const VkRenderingAttachmentInfo *s_att = pRenderingInfo->pStencilAttachment;
-      preserve_loaded[nr_written] =
-         z_att && z_att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-      written[nr_written++] = render->depth_att.iview;
-      preserve_loaded[nr_written] =
-         s_att && s_att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-      written[nr_written++] = render->stencil_att.iview;
-      for (unsigned i = 0; i < nr_written; ++i) {
-         const struct hk_image_view *iview = written[i];
-         if (!iview)
-            continue;
-         const uint32_t level = iview->vk.base_mip_level;
-         hk_sync_pass_footprint(
-            cmd, iview->vk.image, level, iview->vk.base_array_layer,
-            iview->vk.base_array_layer + MAX2(pass_layers, 1),
-            u_minify(iview->vk.image->extent.width, level),
-            u_minify(iview->vk.image->extent.height, level), render->area,
-            render->view_mask &&
-               render->view_mask != BITFIELD64_MASK(pass_layers),
-            preserve_loaded[i]);
-      }
-      hk_sync_pass_footprints_done(cmd);
+   /* Keep LOAD dependencies even for whole tiles: an earlier attachment
+    * clear may have run on compute, and a draw need not touch every sample. */
+   const bool preserve_layers =
+      render->view_mask && render->view_mask != BITFIELD64_MASK(layer_count);
+   const uint32_t footprint_layers = MAX2(layer_count, 1);
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      const struct hk_attachment *att = &render->color_att[i];
+      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
+                               preserve_layers,
+                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
+                               footprint_layers, preserve_layers, false);
    }
+
+   const struct hk_attachment *depth = &render->depth_att;
+   const struct hk_attachment *stencil = &render->stencil_att;
+   hk_note_render_footprint(cmd, depth->iview, render->area, footprint_layers,
+                            preserve_layers,
+                            depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   hk_note_render_footprint(cmd, stencil->iview, render->area, footprint_layers,
+                            preserve_layers,
+                            stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
    render->cr.width =
@@ -7309,6 +7304,52 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_begin_rendering(commandBuffer, taken);
 }
 
+static inline bool
+hk_render_color_resolved(const struct hk_rendering_state *render, unsigned i)
+{
+   return render->g17p_direct_color_resolve ||
+          (render->agx2_resolve_mask & BITFIELD_BIT(i));
+}
+
+static bool
+hk_render_needs_meta_resolve(const struct hk_rendering_state *render)
+{
+   if (render->flags & VK_RENDERING_SUSPENDING_BIT)
+      return false;
+
+   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
+       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
+      return true;
+
+   for (unsigned i = 0; i < render->color_att_count; i++) {
+      if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
+          !hk_render_color_resolved(render, i))
+         return true;
+   }
+
+   return false;
+}
+
+static void
+hk_meta_resolve_attachment(const struct hk_attachment *att, bool resolved,
+                            VkRenderingAttachmentInfo *info,
+                            VkRenderingAttachmentFlagsInfoKHR *flags)
+{
+   *flags = (VkRenderingAttachmentFlagsInfoKHR){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+      .flags = att->flags,
+   };
+   *info = (VkRenderingAttachmentInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .pNext = flags,
+      .imageView = hk_image_view_to_handle(att->iview),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .resolveMode = resolved ? VK_RESOLVE_MODE_NONE : att->resolve_mode,
+      .resolveImageView = hk_image_view_to_handle(att->resolve_iview),
+      .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
@@ -7527,87 +7568,39 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (suspend_resumable)
       susp->render = *render;
 
-   bool need_resolve = false;
+   const bool need_resolve = hk_render_needs_meta_resolve(render);
+   VkRenderingAttachmentInfo vk_color_att[HK_MAX_RTS], vk_depth_att, vk_stencil_att;
+   VkRenderingAttachmentFlagsInfoKHR vk_color_flags[HK_MAX_RTS];
+   VkRenderingAttachmentFlagsInfoKHR vk_depth_flags, vk_stencil_flags;
+   VkRenderingInfo vk_render;
 
-   /* Translate render state back to VK for meta */
-   VkRenderingAttachmentInfo vk_color_att[HK_MAX_RTS];
-   VkRenderingAttachmentFlagsInfoKHR vk_color_att_flags[HK_MAX_RTS];
-   for (uint32_t i = 0; i < render->color_att_count; i++) {
-      const bool resolved = render->g17p_direct_color_resolve ||
-                            (render->agx2_resolve_mask & BITFIELD_BIT(i));
-      if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE && !resolved)
-         need_resolve = true;
-
-      vk_color_att_flags[i] = (VkRenderingAttachmentFlagsInfoKHR) {
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
-         .flags = render->color_att[i].flags,
-      };
-      vk_color_att[i] = (VkRenderingAttachmentInfo){
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .pNext = &vk_color_att_flags[i],
-         .imageView = hk_image_view_to_handle(render->color_att[i].iview),
-         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .resolveMode = resolved
-                           ? VK_RESOLVE_MODE_NONE
-                           : render->color_att[i].resolve_mode,
-         .resolveImageView =
-            hk_image_view_to_handle(render->color_att[i].resolve_iview),
-         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   if (need_resolve) {
+      if (!render->color_att_count)
+         vk_color_att[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      for (unsigned i = 0; i < render->color_att_count; i++) {
+         hk_meta_resolve_attachment(&render->color_att[i],
+                                     hk_render_color_resolved(render, i),
+                                     &vk_color_att[i], &vk_color_flags[i]);
+      }
+      hk_meta_resolve_attachment(&render->depth_att, false, &vk_depth_att,
+                                  &vk_depth_flags);
+      hk_meta_resolve_attachment(&render->stencil_att, false, &vk_stencil_att,
+                                  &vk_stencil_flags);
+      vk_render = (VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = render->area,
+         .layerCount = render->layer_count,
+         .viewMask = render->view_mask,
+         .colorAttachmentCount = render->color_att_count,
+         .pColorAttachments = vk_color_att,
+         .pDepthAttachment = &vk_depth_att,
+         .pStencilAttachment = &vk_stencil_att,
       };
    }
 
-   const VkRenderingAttachmentFlagsInfoKHR vk_depth_att_flags = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
-      .flags = render->depth_att.flags,
-   };
-   const VkRenderingAttachmentInfo vk_depth_att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .pNext = &vk_depth_att_flags,
-      .imageView = hk_image_view_to_handle(render->depth_att.iview),
-      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-      .resolveMode = render->depth_att.resolve_mode,
-      .resolveImageView =
-         hk_image_view_to_handle(render->depth_att.resolve_iview),
-      .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-   };
-   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      need_resolve = true;
-
-   const VkRenderingAttachmentFlagsInfoKHR vk_stencil_att_flags = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
-      .flags = render->stencil_att.flags,
-   };
-   const VkRenderingAttachmentInfo vk_stencil_att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .pNext = &vk_stencil_att_flags,
-      .imageView = hk_image_view_to_handle(render->stencil_att.iview),
-      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-      .resolveMode = render->stencil_att.resolve_mode,
-      .resolveImageView =
-         hk_image_view_to_handle(render->stencil_att.resolve_iview),
-      .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-   };
-   if (render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      need_resolve = true;
-
-   const VkRenderingInfo vk_render = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = render->area,
-      .layerCount = render->layer_count,
-      .viewMask = render->view_mask,
-      .colorAttachmentCount = render->color_att_count,
-      .pColorAttachments = vk_color_att,
-      .pDepthAttachment = &vk_depth_att,
-      .pStencilAttachment = &vk_stencil_att,
-   };
-
-   const bool suspending = render->flags & VK_RENDERING_SUSPENDING_BIT;
-   if (suspending)
-      need_resolve = false;
-
    memset(render, 0, sizeof(*render));
 
-   hk_sync_end_rendering(cmd, suspending);
+   hk_sync_end_rendering(cmd, suspending_pass);
 
    /* Classic upstream submits each render after its predecessor. In
     * particular, coherent advanced blending in a later render pass must

@@ -591,12 +591,174 @@ test_in_cb_resume_forbids_direct_resolve(void)
    return 0;
 }
 
+static int
+test_begin_rendering_footprints(void)
+{
+   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+   struct hk_image src, dst;
+   init_2d_image(&src, format, VK_SAMPLE_COUNT_4_BIT, 128, 128);
+   init_2d_image(&dst, format, VK_SAMPLE_COUNT_1_BIT, 256, 256);
+   dst.vk.mip_levels = 2;
+   src.vk.array_layers = dst.vk.array_layers = 6;
+   struct hk_image_view src_view = {
+      .vk = {.base.type = VK_OBJECT_TYPE_IMAGE_VIEW, .image = &src.vk,
+             .format = format, .base_array_layer = 1},
+   };
+   struct hk_image_view dst_view = {
+      .vk = {.base.type = VK_OBJECT_TYPE_IMAGE_VIEW, .image = &dst.vk,
+             .format = format, .base_mip_level = 1, .base_array_layer = 2},
+   };
+   VkRenderingAttachmentInfo attachments[] = {
+      {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&src_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = hk_image_view_to_handle(&dst_view),
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      },
+   };
+   VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .flags = VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT,
+      .renderArea = {.extent = {128, 128}}, .layerCount = 1,
+      .colorAttachmentCount = ARRAY_SIZE(attachments),
+      .pColorAttachments = attachments,
+   };
+   const enum pipe_format formats[] = {PIPE_FORMAT_NONE, PIPE_FORMAT_R8G8B8A8_UNORM};
+
+   for (unsigned i = 0; i < 2; i++) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G17S;
+      info.viewMask = i ? 0x5 : 0;
+      const uint32_t layers = i ? 3 : 1;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+
+      /* Reuse synthetic tile programs so this tests real pass recording
+       * without compiling shaders or submitting to the GPU. */
+      render->tilebuffer = agx_build_tilebuffer_layout_resident(
+         formats, ARRAY_SIZE(formats), src.vk.samples, layers > 1,
+         AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      render->cr.layers = layers;
+      render->flags = info.flags;
+      struct hk_g17p_bg_eot_cache_entry *cached =
+         hk_g17p_bg_eot_cache_get(&f.cmd, &info, i != 0);
+      CHECK(cached);
+      cached->valid_variants = 0xf;
+
+      const uint32_t push = 0x12345678;
+      hk_CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_FRAGMENT_BIT,
+                          0, sizeof(push), &push);
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cmd.sync.pass_fp_count == 2);
+      const struct hk_sync_footprint *fp = f.cmd.sync.pass_fp;
+      CHECK(fp[0].image == &src.vk && fp[0].level == 0);
+      CHECK(fp[0].layer0 == 1 && fp[0].layer1 == 1 + layers);
+      CHECK(fp[0].preserve && fp[0].partial == (i != 0));
+      CHECK(fp[1].image == &dst.vk && fp[1].level == 1);
+      CHECK(fp[1].layer0 == 2 && fp[1].layer1 == 2 + layers);
+      CHECK(fp[1].preserve == (i != 0) && fp[1].partial == (i != 0));
+      CHECK(!render->no_attachments && !render->color_att[0].iview);
+      CHECK(render->color_att[1].iview == &src_view);
+
+      const VkRenderingEndInfoKHR end = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+      };
+      hk_CmdEndRendering2KHR(cb, &end);
+      CHECK(!render->color_att_count && !f.cmd.sync.in_pass);
+      struct hk_descriptor_state *desc = &f.cmd.state.gfx.descriptors;
+      hk_root_mark_clean(desc);
+      hk_CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_FRAGMENT_BIT,
+                          0, sizeof(push), &push);
+      CHECK(desc->generation == 1 && !hk_root_dirty(desc));
+      fixture_fini(&f);
+   }
+
+   return 0;
+}
+
+static unsigned meta_resolve_calls;
+
+void __wrap_hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
+                                      const VkRenderingInfo *info);
+void
+__wrap_hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
+                                 const VkRenderingInfo *info)
+{
+   meta_resolve_calls++;
+   assert(cmd->state.gfx.render.color_att_count == 0);
+   assert(info->colorAttachmentCount == 2 && info->layerCount == 1);
+   assert(info->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE);
+   assert(info->pColorAttachments[1].resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT);
+   assert(info->pColorAttachments[1].resolveImageView != VK_NULL_HANDLE);
+   assert(info->pColorAttachments[1].resolveImageLayout == VK_IMAGE_LAYOUT_GENERAL);
+   assert(info->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+   assert(info->pStencilAttachment->resolveMode == VK_RESOLVE_MODE_NONE);
+   const VkRenderingAttachmentFlagsInfoKHR *flags =
+      info->pColorAttachments[1].pNext;
+   assert(flags->sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR);
+   assert(flags->flags == VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR);
+}
+
+static int
+test_end_rendering_meta_resolve(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_image_view dst = {.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW};
+   const struct hk_rendering_state render = {
+      .color_att_count = 2,
+      .layer_count = 1,
+      .agx2_resolve_mask = BITFIELD_BIT(0),
+      .color_att = {
+         {.resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT, .resolve_iview = &dst},
+         {.resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT, .resolve_iview = &dst,
+          .flags = VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR},
+      },
+      .depth_att = {.resolve_mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                    .resolve_iview = &dst},
+   };
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+   f.cmd.state.gfx.render = render;
+   hk_sync_begin_rendering(&f.cmd, false);
+   hk_CmdEndRendering2KHR(cb, &end);
+   CHECK(meta_resolve_calls == 1);
+
+   f.cmd.state.gfx.render = render;
+   f.cmd.state.gfx.render.flags = VK_RENDERING_SUSPENDING_BIT;
+   hk_sync_begin_rendering(&f.cmd, false);
+   hk_CmdEndRendering2KHR(cb, &end);
+   CHECK(meta_resolve_calls == 1);
+
+   f.cmd.state.gfx.render = render;
+   f.cmd.state.gfx.render.g17p_direct_color_resolve = true;
+   f.cmd.state.gfx.render.depth_att.resolve_mode = VK_RESOLVE_MODE_NONE;
+   hk_sync_begin_rendering(&f.cmd, false);
+   hk_CmdEndRendering2KHR(cb, &end);
+   CHECK(meta_resolve_calls == 1);
+
+   fixture_fini(&f);
+   return 0;
+}
+
 int
 main(void)
 {
    if (test_resolve_fold_fs_barriers())
       return 1;
    if (test_in_cb_resume_forbids_direct_resolve())
+      return 1;
+
+   if (test_begin_rendering_footprints() || test_end_rendering_meta_resolve())
       return 1;
 
    printf("hk_resolve_fold_resume: %u checks passed\n", checks);
