@@ -19624,10 +19624,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             }
 
             uint16_t fsel_wait = wait;
-            const bool retire_wait =
-               dest_16 ? (fsel_wait > 32 ||
-                          (fsel_wait && (fsel_wait & (fsel_wait - 1))))
-                       : (fsel_wait != 0 && fsel_wait != 32);
+            const bool retire_wait = (fsel_wait & ~UINT16_C(0x3f)) != 0;
             if (retire_wait)
                fsel_wait = 0;
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
@@ -19745,7 +19742,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (invalid)
                   AGX3_REFUSE(I);
                uint16_t fsel_wait = wait;
-               if (fsel_wait != 0 && fsel_wait != 32) {
+               if (fsel_wait & ~UINT16_C(0x3f)) {
                   if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                      AGX3_REFUSE(I);
                   fsel_wait = 0;
@@ -19809,7 +19806,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const unsigned condition =
                immediate_first ? agx3_fcond_reverse(I->fcond) : I->fcond;
             uint16_t fsel_wait = wait;
-            if (fsel_wait != 0 && fsel_wait != 32) {
+            if (fsel_wait & ~UINT16_C(0x3f)) {
                if (!agx3_retire_select_waits(emission, enc, I, fsel_wait))
                   AGX3_REFUSE(I);
                fsel_wait = 0;
@@ -22026,13 +22023,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
                continue;
             }
-            /* The exact G17P LDIMM16 form has no witnessed scoreboard field.
-             * A materialized half constant can nevertheless be scheduled
-             * directly after an async producer, so retire its dependency
-             * through the established native no-op before loading it. */
+            /* AGX3B form ldimm 1 8 carries all six wait bits (f17..f22) for
+             * both 16-bit and 32-bit destinations; pass wait directly. */
+            const bool mov16_retire = (wait & ~UINT16_C(0x3f)) != 0;
             if (I->imm > 0xffff ||
-                (wait && !agx3_retire_result_wait(emission, enc, I, wait)) ||
-                !agx3_alu_mov16(enc, I->dest[0].value, I->imm, 0, bytes, &len) ||
+                (mov16_retire && !agx3_retire_result_wait(emission, enc, I, wait)) ||
+                !agx3_alu_mov16(enc, I->dest[0].value, I->imm,
+                                mov16_retire ? 0 : wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;

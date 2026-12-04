@@ -58,7 +58,7 @@ agx3_cf_icmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
    const bool c = enc == AGX_ISA_ENCODING_AGX3C;
    if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) || !src ||
        !hints || !out || !len ||
-       (c ? (wait_mask >> 8) != 0 : (wait_mask != 0 && wait_mask != 32)))
+       (c ? (wait_mask >> 8) != 0 : (wait_mask >> 6) != 0))
       return false;
    for (unsigned i = 0; i < 2; ++i)
       if (src[i] >= 256 || (hints[i].cache && hints[i].discard))
@@ -73,13 +73,10 @@ agx3_cf_icmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
       KV(26,hints[1].cache), KV(28,hints[1].discard), KV(29,sign_extend),
    };
    unsigned n = 10;
-   if (c) {
-      for (unsigned i = 0; i < 8; ++i)
-         fields[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
-   } else {
-      fields[n++] = (struct agx3_field_kv)KV(39, wait_mask == 32);
-   }
-   for (unsigned ep = 0; ep < (c ? 3u : 2u); ++ep)
+   const unsigned wait_bits = c ? 8u : 6u;
+   for (unsigned i = 0; i < wait_bits; ++i)
+      fields[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   for (unsigned ep = 0; ep < 3u; ++ep)
       if (agx3_bind_compose(enc, AGX3_MN_icmp, ep, base, c ? 6 : 4, fields, n, out,
                             len))
          return true;
@@ -216,7 +213,7 @@ agx3_cf_icmp_imm16_runtime(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
    if ((!agx3b(enc) && !gpu1) || !icond_ok(cond) || !slot_ok(slot) ||
        src >= 256 ||
        !out || !len || (hint.cache && hint.discard) ||
-       (gpu1 ? wait_mask > 255 : (wait_mask != 0 && wait_mask != 32)))
+       (gpu1 ? wait_mask > 255 : wait_mask > 0x3f))
       return false;
    if (gpu1) {
       const bool sign = cond == AGX3_CF_ICOND_SLT || cond == AGX3_CF_ICOND_SGT;
@@ -239,21 +236,27 @@ agx3_cf_icmp_imm16_runtime(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
       const struct agx3_field_kv base[] = {
          KV(9, 2), KV(10, 1), KV(24, 1), KV(25, 1),
       };
-      const struct agx3_field_kv fields[] = {
+      struct agx3_field_kv fields[10] = {
          KV(2, src), KV(16, imm), KV(42, cond), KV(31, slot),
-         KV(39, wait_mask == 32),
       };
-      return agx3_bind_compose(enc, AGX3_MN_icmp, 0, base, 4, fields, 5, out,
-                               len);
+      for (unsigned i = 0; i < 6; ++i)
+         fields[4 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+      if (agx3_bind_compose(enc, AGX3_MN_icmp, 0, base, 4, fields, 10, out, len))
+         return true;
+      return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, 4, fields, 10, out, len);
    }
    const struct agx3_field_kv base[] = {
-      KV(9,2), KV(10,1), KV(14,1), KV(24,1), KV(25,1), KV(32,3), KV(33,82),
+      KV(9,2), KV(10,1), KV(14,1), KV(24,1), KV(25,1),
    };
-   const struct agx3_field_kv fields[] = {
+   struct agx3_field_kv fields[12] = {
       KV(2,src), KV(16,imm), KV(42,cond), KV(31,slot), KV(11,hint.cache),
-      KV(13,hint.discard), KV(39,wait_mask == 32),
+      KV(13,hint.discard),
    };
-   return agx3_bind_compose(enc,AGX3_MN_icmp,1,base,gpu1 ? 7 : 5,fields,7,out,len);
+   for (unsigned i = 0; i < 6; ++i)
+      fields[6 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   if (agx3_bind_compose(enc, AGX3_MN_icmp, 1, base, 5, fields, 12, out, len))
+      return true;
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, 5, fields, 12, out, len);
 }
 
 /* G18G only: agx3_cf_icmp_imm16_runtime() as the G18G layer emits it on
