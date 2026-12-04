@@ -252,6 +252,7 @@ struct spill_ctx {
     * k (see keep_in_registers()).
     */
    bool remat_only;
+   bool allow_repeat_load_evict;
 };
 
 static inline struct spill_block *
@@ -932,6 +933,7 @@ remove_W_if_present(struct spill_ctx *ctx, unsigned v)
 struct candidate {
    unsigned node;
    dist_t dist;
+   uint8_t repeat_load;
 };
 
 /*
@@ -954,6 +956,98 @@ keep_in_registers(const struct spill_ctx *ctx, unsigned node)
    return ctx->remat_only && !ctx->remat[node];
 }
 
+static bool
+is_remat_only_alu(const struct spill_ctx *ctx, unsigned node)
+{
+   const agx_instr *I = ctx->repeat[node];
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD)
+      return false;
+
+   agx_foreach_ssa_src(I, s) {
+      if (!ctx->remat[I->src[s].value])
+         return false;
+   }
+   return true;
+}
+
+static bool
+is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
+                          dist_t node_dist)
+{
+   if (ctx->remat_only || node_dist == 0)
+      return false;
+
+   const agx_instr *I = ctx->repeat[node];
+   if (!I)
+      return false;
+
+   const bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+   if (is_load) {
+      int16_t offset;
+      if (!I->memory_can_reorder || I->memory_is_packed ||
+          ctx->shader->uniforms_written ||
+          !remat_load_offset(I, ctx->repeat_comp[node], &offset))
+         return false;
+   }
+
+   /* Prefer evicting a repeatable pure ALU or reorderable load over spilling a
+    * non-repeatable value when every non-remat SSA source is either itself
+    * remat-derived (for ALU) or a single live register in W with a closer next
+    * use so reload_by_repeat can recompute it without scratch. */
+   unsigned non_remat_srcs = 0;
+   unsigned remat_alu_srcs = 0;
+   agx_foreach_ssa_src(I, s) {
+      unsigned v = I->src[s].value;
+      if (ctx->remat[v])
+         continue;
+      if (!is_load && is_remat_only_alu(ctx, v)) {
+         remat_alu_srcs++;
+         continue;
+      }
+      if (!BITSET_TEST(ctx->W, v))
+         return false;
+      if (ctx->next_uses[v] >= ctx->ip + node_dist)
+         return false;
+      non_remat_srcs++;
+   }
+
+   if (is_load && non_remat_srcs > 0)
+      return false;
+
+   return non_remat_srcs <= 1 && remat_alu_srcs <= 1 &&
+          (non_remat_srcs + remat_alu_srcs) <= 1;
+}
+
+/*
+ * On AGX3, a read-only device_load outside loops whose address operands are
+ * strictly uniform/immediate (zero SSA sources) can always be reloaded by
+ * repeating the load without any temporary register room or register-source
+ * dependency. Prefer evicting such loads (with dist > 0) ahead of values that
+ * must spill to scratch, while still evicting source-free remats first.
+ */
+static uint8_t
+is_source_free_repeat_load(const struct spill_ctx *ctx, unsigned v, dist_t dist)
+{
+   if (!ctx->allow_repeat_load_evict || dist == 0 || dist == DIST_INFINITY ||
+       ctx->remat[v] != NULL)
+      return 0;
+
+   const agx_instr *L = ctx->repeat[v];
+   if (!L || L->op != AGX_OPCODE_DEVICE_LOAD)
+      return 0;
+
+   const struct spill_block *sb =
+      spill_block((struct spill_ctx *)ctx, ctx->block);
+   int16_t off;
+   if (sb->in_loop || !remat_load_offset(L, ctx->repeat_comp[v], &off))
+      return 0;
+
+   agx_foreach_ssa_src(L, s)
+      return 0;
+
+   return 1;
+}
+
 static int
 cmp_dist(const void *left_, const void *right_, void *ctx_)
 {
@@ -969,11 +1063,17 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
     * depend on hash-table iteration order or qsort instability and prefer
     * keeping more recently defined inner values over older outer values.
     */
-   bool remat_left = ctx->remat[left->node] != NULL && left->dist > 0;
-   bool remat_right = ctx->remat[right->node] != NULL && right->dist > 0;
+   unsigned tier_left =
+      (ctx->remat[left->node] != NULL && left->dist > 0) ? 3 :
+      left->repeat_load ? 2 :
+      (is_cheap_repeat_candidate(ctx, left->node, left->dist) ? 1 : 0);
+   unsigned tier_right =
+      (ctx->remat[right->node] != NULL && right->dist > 0) ? 3 :
+      right->repeat_load ? 2 :
+      (is_cheap_repeat_candidate(ctx, right->node, right->dist) ? 1 : 0);
 
-   if (remat_left != remat_right)
-      return remat_left ? 1 : -1;
+   if (tier_left != tier_right)
+      return (tier_left > tier_right) - (tier_left < tier_right);
    else if (left->dist != right->dist)
       return (left->dist > right->dist) - (left->dist < right->dist);
    else
@@ -1003,9 +1103,11 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    BITSET_FOREACH_SET(i, ctx->W, ctx->n) {
       assert(j < ctx->nW);
 
+      const dist_t dist = ctx->next_uses[i] - ctx->ip;
       candidates[j++] = (struct candidate){
          .node = i,
-         .dist = ctx->next_uses[i] - ctx->ip,
+         .dist = dist,
+         .repeat_load = is_source_free_repeat_load(ctx, i, dist),
       };
    }
 
@@ -1653,7 +1755,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    foreach_next_use(&sb->next_use_in, i, dist) {
       assert(j < nP);
-      candidates[j++] = (struct candidate){.node = i, .dist = dist};
+      candidates[j++] = (struct candidate){
+         .node = i,
+         .dist = dist,
+         .repeat_load = is_source_free_repeat_load(ctx, i, dist),
+      };
    }
 
    assert(j == nP);
@@ -1741,7 +1847,11 @@ compute_w_entry(struct spill_ctx *ctx)
          insert_W(ctx, i);
          sb->W_entry[sb->nW_entry++] = i;
       } else if (freq[i]) {
-         candidates[j++] = (struct candidate){.node = i, .dist = dist};
+         candidates[j++] = (struct candidate){
+         .node = i,
+         .dist = dist,
+         .repeat_load = is_source_free_repeat_load(ctx, i, dist),
+      };
       }
    }
 
@@ -1788,6 +1898,7 @@ compute_w_entry(struct spill_ctx *ctx)
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
          .dist = dist,
+         .repeat_load = 0,
       };
    }
 
@@ -2423,6 +2534,21 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    unsigned *freq = rzalloc_array(memctx, unsigned, n);
    struct candidate *candidates = ralloc_array(memctx, struct candidate, n);
 
+   bool has_loop = false;
+   agx_foreach_block(ctx, block)
+      has_loop |= block->loop_header;
+
+   /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
+    * values that must spill to scratch. Skip vertex shaders (whose no-preamble
+    * path relies on spills to trigger preamble retry) and optional looped
+    * sampled-compute caps (which fall back to 0 spills when capped spills are
+    * excessive).
+    */
+   const bool allow_repeat_load_evict =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && !remat_only &&
+      ctx->stage != MESA_SHADER_VERTEX &&
+      (!ctx->sampled_cap_applied || !has_loop);
+
    agx_foreach_block(ctx, block) {
       memset(W, 0, BITSET_BYTES(n));
       memset(S, 0, BITSET_BYTES(n));
@@ -2447,6 +2573,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .S = S,
          .spill_base = n,
          .remat_only = remat_only,
+         .allow_repeat_load_evict = allow_repeat_load_evict,
       };
 
       compute_w_entry(&sctx);
