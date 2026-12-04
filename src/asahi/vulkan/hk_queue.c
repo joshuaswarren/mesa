@@ -5865,6 +5865,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
       .max_static_work = hk_pack_max_static_work(dev),
+      .m5_window_threads = hk_m5_rt_window_threads(&dev->m5_rt),
    };
    const bool trace = dev->dev.debug & AGX_DBG_HKTRACE;
    const int64_t t0_ns = trace ? os_time_get_nano() : 0;
@@ -8097,6 +8098,15 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          }
 
          hk_pack_fold_member(cmd, cs, source, item, last, &preceding_kinds);
+      }
+
+      /* The plan keeps members apart by the SCS window, but launches fused
+       * here are not members: check the packet itself before it can run. */
+      if (!hk_m5_rt_window_holds(limits.m5_window_threads, cs->m5_native_rq,
+                                 cs->m5_max_workgroup_threads)) {
+         hk_packed_runs_free(dev, out);
+         memset(out, 0, sizeof(*out));
+         return false;
       }
 
       assert(!cs->stream_linked);

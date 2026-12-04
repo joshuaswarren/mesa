@@ -1131,6 +1131,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    struct hk_cs *last = NULL;
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
@@ -1145,6 +1146,10 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&
           !(last->sync.heap_slot && cs->sync.heap_slot &&
             last->sync.heap_slot != cs->sync.heap_slot) &&
+          hk_m5_rt_window_holds(m5_window,
+                                last->m5_native_rq || cs->m5_native_rq,
+                                MAX2(last->m5_max_workgroup_threads,
+                                     cs->m5_max_workgroup_threads)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
 
          hk_sync_merge(cmd, last, cs);

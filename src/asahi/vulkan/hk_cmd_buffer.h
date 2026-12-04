@@ -1887,6 +1887,10 @@ struct hk_cs {
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
    bool m5_native_rq;
    bool m5_matrix_ops;
+   /* Threads of the largest workgroup an M5 launch of this stream runs
+    * (hk_m5_compute_resources()). With m5_native_rq it stays within the SCS
+    * window (hk_m5_rt_window_holds()). */
+   uint32_t m5_max_workgroup_threads;
 
    /* Threads of the application's direct dispatches in this stream, and
     * whether it holds an indirect one (hk_queue::sib only takes streams with
@@ -2485,6 +2489,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->uses_sampler_heap |= b->uses_sampler_heap;
    a->gen1_native_rq |= b->gen1_native_rq;
    a->m5_native_rq |= b->m5_native_rq;
+   a->m5_max_workgroup_threads =
+      MAX2(a->m5_max_workgroup_threads, b->m5_max_workgroup_threads);
    a->as_build |= b->as_build;
    a->uses_global_atomics |= b->uses_global_atomics;
    a->pack_loops |= b->pack_loops;
@@ -4083,6 +4089,35 @@ static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
+}
+
+/* The stream for an M5 launch that does or does not drive the intersector
+ * and runs workgroups of `threads`, given the open stream `cs` at *ptr. When
+ * the launch would take that stream's command out of its SCS window
+ * (hk_m5_rt_window_holds()), the stream ends as every compute stream does
+ * and the launch opens the next one. That one waits on the ended stream:
+ * what the launch recorded before the split, such as its conditional
+ * rendering grid, stays there, and the kernel may otherwise run the two
+ * commands at once (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL). */
+static inline struct hk_cs *
+hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                           struct hk_cs *cs, bool drives_intersector,
+                           uint32_t threads)
+{
+   const uint32_t window =
+      hk_m5_rt_window_threads(&hk_cmd_buffer_device(cmd)->m5_rt);
+   if (hk_m5_rt_window_holds(window, cs->m5_native_rq || drives_intersector,
+                             MAX2(cs->m5_max_workgroup_threads, threads)))
+      return cs;
+
+   hk_cmd_buffer_end_compute_internal(cmd, ptr);
+   struct hk_cs *next = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (next) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(cs)].cut = cs;
+      hk_sync_apply_dep(cmd, next, dep);
+   }
+   return next;
 }
 
 /* Return true when the VDM was replaced/removed, false when it needs normal
