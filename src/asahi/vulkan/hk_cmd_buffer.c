@@ -1706,23 +1706,29 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the previous launch's trailing barrier word in place (hk_cmd_dispatch.c).
        * Non-AGX2 command streams (such as G18G/HAL300), fullcdmbarrier, and
        * open graphics batches still end the compute stream as on the base. */
-      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size) {
-         uint8_t src_kinds, dst_kinds;
-         hk_sync_dependency_kinds(pDependencyInfo, false, &src_kinds,
-                                  &dst_kinds);
-         if (src_kinds & HK_SYNC_XFER)
-            hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
-      }
+      uint8_t src_kinds, dst_kinds;
+      hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
+                               &src_kinds, &dst_kinds);
+      if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size &&
+          (src_kinds & HK_SYNC_XFER))
+         hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
       if (hk_cdm_record_pipeline_barrier(cmd, pDependencyInfo))
          hk_cmd_buffer_end_compute(cmd);
 
       hk_cmd_buffer_end_graphics(cmd);
-      /* Preserve the same conservative ordering in the shared submit graph,
-       * including kernels that advertise exact prior barriers on AGX2. */
+      /* On serialized AGX2 queues, the submit wire header preserves full
+       * prefix ordering on both engines; record the barrier's exact stage
+       * classes so queue->sync.stage_overlap can keep fragment-only
+       * dependencies out of the tiling prefix. Other non-native chips keep
+       * the conservative HK_SYNC_ALL barrier. */
       uint8_t init_dst;
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, &init_dst);
-      hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      if (agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2)
+         hk_sync_barrier(cmd, src_kinds, dst_kinds);
+      else
+         hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       if (init)
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       return;
