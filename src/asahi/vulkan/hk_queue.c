@@ -8589,7 +8589,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.kind = pre->sync.kind;
             dst->sync.heap_slot = pre->sync.heap_slot;
             dst->sync.vtx_images = pre->sync.vtx_images;
-            const uint8_t pre_carry = hk_sync_full_kinds(dst->sync.kind);
+            dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
+            const uint8_t pre_carry = hk_sync_stream_carry(&dst->sync,
+                                                           dst->sync.kind);
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = pre->sync.dep[sq].prior;
                dst->sync.dep_ta[sq].prior = pre->sync.dep_ta[sq].prior;
