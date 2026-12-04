@@ -1139,17 +1139,42 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
  * full stage-prefix submission capability on M5, preserve the existing vertex
  * constant program. */
 static inline bool
+hk_m5_stage_prefixes(enum agx_chip chip, uint64_t features)
+{
+   return agx_chip_g17_m5(chip) &&
+          (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
+          (features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                       DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2));
+}
+
+static inline bool
 hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
                   bool hw,
                   mesa_shader_stage stage, bool agx3_gen1_fragment_rq)
 {
-   const bool m5_stage_prefixes =
-      agx_chip_g17_m5(chip) &&
-      (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
-      (features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
-                   DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2));
-   const bool m5_cprog = agx_chip_g17_m5(chip) && !m5_stage_prefixes;
+   const bool m5_cprog = agx_chip_g17_m5(chip) &&
+                         !hk_m5_stage_prefixes(chip, features);
    return (native_preamble || m5_cprog) && hw &&
+          stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+/* Whether a hardware vertex shader that hk_allow_vs_cprog() refuses because
+ * the M5 kernel advertises stage prefixes may still take its native vertex
+ * constant program when its main body uses TPS.
+ *
+ * The constant program costs a render its vertex-over-fragment overlap only
+ * through the vertex TPS it adds. A vertex shader whose main body spills or
+ * uses scratch already has vertex TPS of its own, which sets
+ * cs->m5_vertex_tps for every render that draws with it, so the constant
+ * program costs it no overlap. hk_compile_nir() compiles such a shader
+ * without the constant program first, and compiles it again with one only
+ * when that compile uses TPS. */
+static inline bool
+hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
+                               mesa_shader_stage stage,
+                               bool agx3_gen1_fragment_rq)
+{
+   return hk_m5_stage_prefixes(chip, features) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
