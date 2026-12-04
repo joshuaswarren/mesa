@@ -462,16 +462,17 @@ libagx_draw_robust_index_impl(
       /* Reserve only a representable span. Failed reservations leave bottom
        * unchanged, so parallel draws cannot reuse a successful allocation. */
       uint padded_offs = 0xffffffffu;
-      if (first && size_valid) {
+      if (first && size_valid && poly_heap_large_admission_open(heap)) {
          /* Failed parallel allocations must not wrap bottom and reuse a
           * successful draw's storage. Reserve only while the whole span fits. */
          volatile global atomic_uint *bottom =
             (volatile global atomic_uint *)(&heap->bottom);
          uint offset = atomic_load(bottom);
-         while (poly_heap_allocation_fits(offset, alloc_size_B, heap->size)) {
-            if (atomic_compare_exchange_weak(bottom, &offset,
-                                             offset + alloc_size_B)) {
-               padded_offs = offset;
+         uint units = alloc_size_B / POLY_HEAP_UNIT_B;
+         uint capacity = heap->size / POLY_HEAP_UNIT_B;
+         while (poly_heap_allocation_fits(offset, units, capacity)) {
+            if (atomic_compare_exchange_weak(bottom, &offset, offset + units)) {
+               padded_offs = offset * POLY_HEAP_UNIT_B;
                break;
             }
          }
@@ -631,7 +632,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       libagx_trace_rays_group_count(width, height, local_size_x_log2);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    for (uint32_t k = 0; k < kernel_count; ++k) {
       const bool run = handles[k] == selected;
@@ -684,7 +686,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    const uint32_t groups_y = groups_xy.y;
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
-   const uint32_t selected = *raygen_handle;
+   const uint32_t selected =
+      (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
    uint32_t chosen = kernel_count;
    for (uint32_t k = 0; k < kernel_count; ++k) {

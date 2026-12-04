@@ -2758,7 +2758,7 @@ test_draw_indirect_scope(void)
    }
 }
 
-/* U1/U2: chips with AGX_CAP_CDM_OVERLAP_SPLIT (G15G, G16G, G17P, M5) keep
+/* U1/U2: single-die AGX3 chips (native AGX3B and single-die M5) keep
  * compute streams split so later barriers do not retroactively stall earlier
  * compute behind a render or delay a graphics consumer behind independent
  * post-barrier compute, while pure compute ALL->ALL chains stay coalesced. */
@@ -2768,7 +2768,7 @@ test_cdm_overlap_splits(void)
    unsigned tested = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(end_stamp_chips); ++i) {
       const enum agx_chip chip = end_stamp_chips[i];
-      if (!agx_chip_has_cap(chip, AGX_CAP_CDM_OVERLAP_SPLIT))
+      if (!agx_chip_is_agx3_single_die(chip))
          continue;
       tested++;
 
@@ -2919,10 +2919,8 @@ test_cdm_overlap_splits(void)
 
    T("at least one chip tests CDM overlap splits", tested > 0);
 
-   /* Unmeasured chips (G15S, G15C, G17D) do not enable compute overlap
-    * splits yet. */
-   const enum agx_chip excluded[] = {AGX_CHIP_G15S, AGX_CHIP_G15C,
-                                     AGX_CHIP_G17D};
+   /* Multi-die G17D does not enable compute overlap splits. */
+   const enum agx_chip excluded[] = {AGX_CHIP_G17D};
    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
       struct hk_cmd_buffer *cmd = timestamp_cmd(excluded[i], true);
       struct hk_cs *c1 = add(cmd, true);
@@ -2930,7 +2928,7 @@ test_cdm_overlap_splits(void)
       c1->stats.cmds = 1;
       hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
       hk_sync_check_cs(cmd);
-      T("unmeasured chip keeps C1 open (no extra CDM split)",
+      T("multi-die G17D keeps C1 open (no extra CDM split)",
         cmd->current_cs.cs == c1);
    }
 }
@@ -3202,6 +3200,101 @@ test_compute_self_cut(void)
    }
 }
 
+/* An end stamp on a compute command follows earlier compute commands through
+ * the compute subqueue alone only while the kernel runs a queue's compute on
+ * one firmware channel. */
+static void
+test_multi_channel_stamp(void)
+{
+   for (unsigned multi = 0; multi < 2; ++multi) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *first = timestamp_cmd(AGX_CHIP_G17S, true);
+      add(first, true)->stats.cmds = 1;
+      T("multi-channel stamp: first submission resolves", submit(q, first));
+
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (multi)
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      struct hk_cs *c2 = add(cmd, true);
+      cmd->current_cs.cs = c2;
+      c2->stats.cmds = 1;
+      end_timestamp(cmd, 0);
+      T("multi-channel stamp: the stamp ends c2",
+        c2->timestamp.end.handle == 1 && !cmd->current_cs.cs);
+      T("multi-channel stamp: c2 waits for c1 only with several channels",
+        multi ? c2->sync.dep[HK_SYNC_CDM].cut == c1
+              : c2->sync.dep[HK_SYNC_CDM].cut == NULL);
+      T("multi-channel stamp: resolves", submit(q, cmd));
+      T("multi-channel stamp: c2 waits for the compute prefix through c1 "
+        "only with several channels",
+        multi ? c2->sync.resolved.barrier[HK_SYNC_CDM] == c1->sync.resolved.index
+              : c2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+                   c2->sync.resolved.prior[HK_SYNC_CDM] == 0);
+
+      /* The stamp on the first compute command of a submission waits for
+       * the earlier submission's compute only with several channels. */
+      struct hk_cmd_buffer *next = timestamp_cmd(AGX_CHIP_G17S, true);
+      if (multi)
+         hk_cmd_buffer_device(next)->dev.params.features |=
+            DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      struct hk_cs *timed = add(next, true);
+      next->current_cs.cs = timed;
+      timed->stats.cmds = 1;
+      end_timestamp(next, 1);
+      T("multi-channel stamp: next submission resolves", submit(q, next));
+      T("multi-channel stamp: the first stamp of a submission waits for the "
+        "earlier one only with several channels",
+        timed->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        (multi ? timed->sync.resolved.prior[HK_SYNC_CDM] != 0
+               : timed->sync.resolved.prior[HK_SYNC_CDM] == 0));
+   }
+}
+
+static void
+test_retired_history(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *compute = new_cmd();
+   struct hk_cmd_buffer *render = new_cmd();
+   add(compute, true);
+   add(render, false);
+   struct hk_cmd_buffer *empty = new_cmd();
+
+   for (unsigned i = 1; i <= 2 * HK_SYNC_RETIRED_RING; ++i) {
+      q->drm.timeline_value = i;
+      struct hk_cmd_buffer *cb = (i & 1) ? compute : render;
+      T("record a mixed-engine submission",
+        hk_sync_resolve_submit(q, &cb, 1, false, false, 0, NULL));
+   }
+   uint64_t point = HK_SYNC_RETIRED_RING;
+   T("an evicted point cannot credit a newer submission",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == 0 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == 0);
+   for (unsigned i = 1; i <= HK_SYNC_RETIRED_RING; ++i) {
+      ++point;
+      T("consume only the completed prefix across wrap",
+        hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+        q->sync.retired_ord[HK_SYNC_VDM] == point / 2 &&
+        q->sync.retired_ord[HK_SYNC_CDM] == (point + 1) / 2 &&
+        q->sync.retired_count == HK_SYNC_RETIRED_RING - i);
+   }
+
+   q->drm.timeline_value = point + 3;
+   T("record higher point", hk_sync_resolve_submit(q, &render, 1, false, false, point, NULL));
+   q->drm.timeline_value = point;
+   T("record earlier point after completion check",
+     hk_sync_resolve_submit(q, &compute, 1, false, false, point, NULL));
+   T("repeated completion check sees the cumulative ordinals at the inserted point",
+     hk_sync_resolve_submit(q, &empty, 1, false, false, point, NULL) &&
+     q->sync.retired_ord[HK_SYNC_VDM] == point / 2 + 1 &&
+     q->sync.retired_ord[HK_SYNC_CDM] == point / 2 + 1 &&
+     q->sync.retired_count == 0);
+}
+
 int
 main(void)
 {
@@ -3210,6 +3303,7 @@ main(void)
    if (!test_context)
       return EXIT_FAILURE;
    test_submit_stream_count();
+   test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
@@ -3239,6 +3333,7 @@ main(void)
    test_stamp_kind_isolation();
    test_cdm_overlap_splits();
    test_compute_self_cut();
+   test_multi_channel_stamp();
    {
       /* A submission longer than the 16-bit barrier field: a wait on a
        * command past it is named by its ordinal (that command went in an
@@ -3458,6 +3553,137 @@ main(void)
       render->sync.dep_ta[HK_SYNC_CDM].cut = NULL;
       T("merge allowed when later render does not wait on earlier compute",
         !hk_sync_merge_delays(m, deform, as_build));
+   }
+   /* Full M5 deform -> AS build -> G-buffer -> RT sequence:
+    * hk_sync_end_cs_if_gfx_waits() splits the deform stream before the build
+    * and cmd->sync.as_build keeps internal DRAW_INDIRECT build barriers from
+    * ordering the G-buffer render pass behind the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *deform = add(m, true);
+      m->current_cs.cs = deform;
+      deform->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                           VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("M5 AS build splits compute stream waited on by graphics",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("G-buffer render waits on deform only, overlapping M5 AS build",
+        render->sync.dep[HK_SYNC_CDM].cut == deform &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == deform);
+      T("merge keeps deform separate from M5 AS build",
+        hk_sync_merge_delays(m, deform, as_build));
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      struct hk_cs *rt = add(m, true);
+      T("post-render RT dispatch waits on both render and M5 AS build",
+        rt->sync.dep[HK_SYNC_VDM].cut == render &&
+           rt->sync.dep[HK_SYNC_CDM].cut == as_build);
+   }
+   /* Deferred clear flushed before an M5 AS build: flushing before
+    * hk_sync_end_cs_if_gfx_waits() and cmd->sync.as_build keeps the clear's
+    * graphics barrier intact so a later render pass waits on the clear stream
+    * while still overlapping the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      /* Flush a deferred clear before the split: emits a compute fill and a
+       * graphics-visible barrier while cmd->sync.as_build is still false. */
+      hk_sync_xfer_begin(m);
+      struct hk_cs *clear = add(m, true);
+      m->current_cs.cs = clear;
+      clear->stats.cmds = 1;
+      hk_sync_xfer_end(m);
+      hk_sync_barrier(m, HK_SYNC_XFER, HK_SYNC_ALL);
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("deferred clear before AS build splits into its own stream",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("render after deferred clear + AS build waits on clear only",
+        render->sync.dep[HK_SYNC_CDM].cut == clear &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == clear);
+      T("merge keeps deferred clear separate from AS build",
+        hk_sync_merge_delays(m, clear, as_build));
+   }
+   /* A run of acceleration-structure builds with an application barrier into
+    * every stage after each, as for one build per bottom-level structure:
+    * the stream that ends with the previous build stays open, so the run
+    * shares one stream. Other compute work after a build still splits. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *builds = add(m, true);
+      m->current_cs.cs = builds;
+      builds->stats.cmds = 3;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build right after a build keeps the build stream open",
+        m->current_cs.cs == builds);
+
+      builds->stats.cmds = 6;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      /* An application dispatch after the build. */
+      builds->stats.cmds = 7;
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build after other compute work splits the stream",
+        m->current_cs.cs == NULL);
    }
    /* hk_sync_resolve_submit_ex() tail_raised_out and barrier-free empty CBs. */
    {
@@ -3712,6 +3938,41 @@ main(void)
       T("retired-prior clears both priors and ta_split when all retired",
         r4->sync.resolved.prior[HK_SYNC_VDM] == 0 && r4->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
            !r4->sync.resolved.ta_split);
+
+      /* Independent submit with no tail, no wait_floor, no host_flush, and no
+       * cross-submit prior dependency does not need a syncobj query to prune. */
+      struct hk_queue *nq = new_queue(true);
+      nq->drm.timeline_value = 20;
+      struct hk_cmd_buffer *ind1 = new_cmd();
+      add(ind1, true);
+      T("prior-prune setup ind1",
+        hk_sync_resolve_submit(nq, &ind1, 1, false, false, 0, NULL));
+      struct hk_cmd_buffer *ind2 = new_cmd();
+      add(ind2, true);
+      const uint64_t zero_floor[HK_SYNC_NUM_SQ] = {0, 0};
+      const uint64_t live_floor[HK_SYNC_NUM_SQ] = {0, 1};
+      T("prior-prune skips query for independent compute submit",
+        hk_sync_submit_has_unretired_priors(nq) &&
+           !hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
+      T("prior-prune requests query when host_flush is set",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, true));
+      T("prior-prune requests query when wait_floor is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, live_floor, false));
+
+      struct hk_cmd_buffer *bar = new_cmd();
+      hk_sync_barrier(bar, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      add(bar, true);
+      T("prior-prune requests query when submit has cross-submit dep",
+        hk_sync_submit_needs_prior_prune(nq, &bar, 1, zero_floor, false));
+
+      nq->drm.timeline_value = 21;
+      struct hk_cmd_buffer *tail_cb = new_cmd();
+      add(tail_cb, true);
+      hk_sync_barrier(tail_cb, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      T("prior-prune setup tail_cb",
+        hk_sync_resolve_submit(nq, &tail_cb, 1, false, false, 0, NULL));
+      T("prior-prune requests query when queue tail is live",
+        hk_sync_submit_needs_prior_prune(nq, &ind2, 1, zero_floor, false));
    }
    /* Bounded live recent tile-hazard fast path (<= 16 live entries),
     * spill-to-hash (> 16 live entries), and non-monotonic fallback all detect

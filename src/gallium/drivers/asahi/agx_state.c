@@ -663,7 +663,7 @@ fixup_border_zs(enum pipe_format orig, union pipe_color_union *c)
    }
 }
 
-static void agx_pack_native_sampler_entries(enum agx_chip chip,
+static void agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
                                             struct agx_sampler_state *so);
 
 static void *
@@ -737,8 +737,8 @@ agx_create_sampler_state(struct pipe_context *pctx,
    }
 
    const struct agx_device *dev = agx_device(pctx->screen);
-   if (agx_chip_native_agx3(dev->chip))
-      agx_pack_native_sampler_entries(dev->chip, so);
+   if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip))
+      agx_pack_native_sampler_entries(dev->chip, !agx_context(pctx)->support_lod_bias, so);
 
    return so;
 }
@@ -3168,7 +3168,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled,
                &key.reserved_preamble, uniform_base,
                agx_chip_agx3_path(dev->chip));
-      if (agx_chip_native_agx3(dev->chip))
+      if (agx_chip_native_or_m5(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_g17p_storage_records,
                   texture_descriptor_size);
    }
@@ -3229,7 +3229,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
    const bool try_cs_cprog =
-      agx_chip_native_agx3(dev->chip) && agx_chip_native_preamble(dev->chip) &&
+      agx_chip_native_agx3(dev->chip) && agx_dev_native_compute_preamble(dev) &&
       stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
@@ -4741,6 +4741,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   &(nir_lower_tex_options){.lower_txf_offset = true,
                                            .lower_txd = true});
       NIR_PASS(_, nir, agx_nir_lower_texture_early, support_lod_bias);
+      if (agx_chip_g17_m5(dev->chip))
+         NIR_PASS(_, nir, agx_nir_lower_rectangle_lod);
    }
 
    /* Keep API image bindings alive after atomics/stores become global memory
@@ -7331,15 +7333,32 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* Re-emit state because the layout might have changed from under us.
-       * TODO: optimize this somehow?
+      /* Repack only when the view has not been packed for this descriptor
+       * generation yet or the resource's backing storage/layout generation
+       * advanced since the cached pack.
        */
-      if (!agx_pack_texture(descriptor_generation, &tex->desc, rsrc,
-                            tex->format, &tex->base))
-         {
+      const uint64_t rsrc_gen = p_atomic_read(&rsrc->desc_generation);
+      if (tex->desc_packed_gen != descriptor_generation ||
+          tex->desc_generation != rsrc_gen) {
+         if (!agx_pack_texture(descriptor_generation, &tex->desc, rsrc,
+                               tex->format, &tex->base)) {
+            tex->desc_packed_gen = AGX_DESCRIPTOR_GENERATION_UNKNOWN;
             agx_native_descriptor_reject_batch(batch, "sampled texture");
             return;
          }
+         tex->desc_packed_gen = descriptor_generation;
+         tex->desc_generation = rsrc_gen;
+      } else if (unlikely(dev->debug & AGX_DBG_VERIFY)) {
+         struct agx_gallium_texture_descriptor fresh;
+         if (!agx_pack_texture(descriptor_generation, &fresh, rsrc,
+                               tex->format, &tex->base) ||
+             memcmp(&fresh, &tex->desc, descriptor_size) != 0) {
+            mesa_loge("asahi: cached texture descriptor differs from fresh "
+                      "pack (gen=%" PRIu64 ", rsrc=%p)",
+                      rsrc_gen, rsrc);
+            assert(!"cached texture descriptor mismatch");
+         }
+      }
 
       memcpy(texture, &tex->desc, descriptor_size);
       if (buffer_metadata.cpu && tex->base.target == PIPE_BUFFER) {
@@ -7401,13 +7420,14 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct pipe_image_view *view = &ctx->stage[stage].images[i];
+      agx_batch_track_image(batch, view);
       if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
-         if (view->shader_access & PIPE_IMAGE_ACCESS_WRITE)
+         if (((view->shader_access | view->access) & PIPE_IMAGE_ACCESS_WRITE) ||
+             (cs->so->info.image_pbe_mask & BITFIELD64_BIT(i)))
             batch->vtx_needs_render_barrier = true;
          else
             agx_batch_note_vtx_read(batch, agx_resource(view->resource));
       }
-      agx_batch_track_image(batch, view);
       if (agx_chip_native_or_g18g(dev->chip) &&
           view->resource->target == PIPE_BUFFER)
          batch->stage_uniforms[stage].image_buffer_size[i] =
@@ -7675,10 +7695,24 @@ agx_native_sampler_state(const struct pipe_sampler_state *state,
  * sampler state and the chip alone, so it is packed when the state is created
  * and copied into a table from then on. */
 static void
-agx_pack_native_sampler_entries(enum agx_chip chip,
+agx_pack_native_sampler_entries(enum agx_chip chip, bool bias_in_descriptor,
                                 struct agx_sampler_state *so)
 {
    const struct pipe_sampler_state *state = &so->base;
+   if (agx_chip_hal300_path(chip)) {
+      agx_pack_g17_api_sampler(chip, &so->native[AGX_NATIVE_SAMPLER_API], state,
+                              so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
+                                                     : so->border_colour,
+                              bias_in_descriptor);
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_API);
+      if (so->uses_custom_border) {
+         agx_pack_g17_api_sampler(chip, &so->native[AGX_NATIVE_SAMPLER_CLAMP], state,
+                                 AGX_BORDER_COLOUR_TRANSPARENT_BLACK, bias_in_descriptor);
+         so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_CLAMP);
+      }
+      return;
+   }
+
    struct agx_gallium_native_sampler entry = agx_native_sampler_state(
       state, so->uses_custom_border ? AGX_BORDER_COLOUR_OPAQUE_WHITE
                                     : so->border_colour);
@@ -7697,6 +7731,7 @@ agx_pack_native_sampler_entries(enum agx_chip chip,
       cfg.lod_bias = CLAMP(state->lod_bias, -16.0, 16.0);
       AGX_SAMPLER_HAL200_pack(so->native[AGX_NATIVE_SAMPLER_QUERY_LOD].opaque,
                               &cfg);
+      so->native_packed |= BITFIELD_BIT(AGX_NATIVE_SAMPLER_QUERY_LOD);
    }
 
    if (!so->uses_custom_border)
@@ -7725,6 +7760,27 @@ agx_pack_native_sampler_entries(enum agx_chip chip,
  * with compare_mode; the comparison itself is requested by the sample
  * instruction. This mirrors hk_pack_native_sampler(), including LEQUAL for a
  * sampler without a comparison. */
+
+static void
+agx_verify_native_sampler_entries(struct agx_context *ctx,
+                                  const struct agx_sampler_state *sampler,
+                                  size_t entry_size)
+{
+   const enum agx_chip chip = agx_device(ctx->base.screen)->chip;
+   struct agx_sampler_state fresh = {
+      .base = sampler->base,
+      .uses_custom_border = sampler->uses_custom_border,
+      .border_colour = sampler->border_colour,
+   };
+   agx_pack_native_sampler_entries(chip, !ctx->support_lod_bias, &fresh);
+   bool match = fresh.native_packed == sampler->native_packed;
+   u_foreach_bit(i, fresh.native_packed)
+      match &= memcmp(&fresh.native[i], &sampler->native[i], entry_size) == 0;
+   if (!match) {
+      mesa_loge("asahi: cached sampler differs from fresh pack on %s", agx_chip_name(chip));
+      assert(!"cached native sampler mismatch");
+   }
+}
 
 static void
 agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
@@ -7780,20 +7836,11 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
          uint8_t *out = (uint8_t *)T.cpu + sampler_length * (i + 1);
          if (sampler) {
-            const struct pipe_sampler_state *state = &sampler->base;
-            if (g18) {
-               agx_pack_g17_api_sampler(dev->chip, out, state,
-                                        sampler->uses_custom_border
-                                           ? AGX_BORDER_COLOUR_OPAQUE_WHITE
-                                           : sampler->border_colour,
-                                        !ctx->support_lod_bias);
-            } else {
-               memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API],
-                      sampler_length);
-               if (!(sampler->native_packed &
-                     BITFIELD_BIT(AGX_NATIVE_SAMPLER_API)))
-                  agx_native_descriptor_rejected(dev, "sampler");
-            }
+            if (unlikely(dev->debug & AGX_DBG_VERIFY))
+               agx_verify_native_sampler_entries(ctx, sampler, sampler_length);
+            memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API], sampler_length);
+            if (!(sampler->native_packed & BITFIELD_BIT(AGX_NATIVE_SAMPLER_API)))
+               agx_native_descriptor_rejected(dev, "sampler");
 
             if (sampler->uses_custom_border) {
                uint16_t clamp_handle;
@@ -7806,12 +7853,6 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
                uint8_t *clamp = (uint8_t *)T.cpu +
                                 sampler_length * clamp_handle;
-               if (g18) {
-                  agx_pack_g17_api_sampler(dev->chip, clamp, state,
-                                           AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
-                                           !ctx->support_lod_bias);
-                  continue;
-               }
                memcpy(clamp, &sampler->native[AGX_NATIVE_SAMPLER_CLAMP],
                       sampler_length);
                if (!(sampler->native_packed &
@@ -7819,7 +7860,7 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
                   agx_native_descriptor_rejected(dev,
                                                  "custom-border sampler");
 
-               if (agx_shadow_gather_custom_border(dev->chip)) {
+               if (!g18 && agx_shadow_gather_custom_border(dev->chip)) {
                   uint8_t *probe = (uint8_t *)T.cpu + sampler_length *
                      (AGX_GALLIUM_G17P_BORDER_NONCOMPARE_BASE + i);
                   memcpy(probe, &sampler->native[AGX_NATIVE_SAMPLER_PROBE],
@@ -7910,12 +7951,9 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
          uint8_t *out = (uint8_t *)T.cpu + sampler_length * (i + 1);
          if (sampler) {
-            const struct pipe_sampler_state *state = &sampler->base;
-            agx_pack_g17_api_sampler(dev->chip, out, state,
-                                     sampler->uses_custom_border
-                                        ? AGX_BORDER_COLOUR_OPAQUE_WHITE
-                                        : sampler->border_colour,
-                                     !ctx->support_lod_bias);
+            if (unlikely(dev->debug & AGX_DBG_VERIFY))
+               agx_verify_native_sampler_entries(ctx, sampler, sampler_length);
+            memcpy(out, &sampler->native[AGX_NATIVE_SAMPLER_API], sampler_length);
 
             if (sampler->uses_custom_border) {
                uint16_t clamp_handle;
@@ -7928,9 +7966,8 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
                uint8_t *clamp = (uint8_t *)T.cpu +
                                 sampler_length * clamp_handle;
-               agx_pack_g17_api_sampler(dev->chip, clamp, state,
-                                        AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
-                                        !ctx->support_lod_bias);
+               memcpy(clamp, &sampler->native[AGX_NATIVE_SAMPLER_CLAMP],
+                      sampler_length);
             }
          } else {
             /* An unbound slot keeps the texel-fetch sampler's state. */
@@ -8335,6 +8372,31 @@ agx_graphics_tps_frame(const struct agx_device *dev,
    return dev->chip == AGX_CHIP_G18G ? ALIGN_POT(frame, 16) : frame;
 }
 
+static uint64_t
+agx_g17p_resource_pair_va(struct agx_batch *batch, mesa_shader_stage stage)
+{
+   const uint64_t texture_base = batch->stage_uniforms[stage].texture_base;
+   const uint64_t samplers = batch->samplers[stage];
+   if (!texture_base || !samplers)
+      return 0;
+
+   if (batch->g17p_resource_pair[stage].va &&
+       batch->g17p_resource_pair[stage].texture_base == texture_base &&
+       batch->g17p_resource_pair[stage].samplers == samplers)
+      return batch->g17p_resource_pair[stage].va;
+
+   const uint64_t pointers[2] = {texture_base, samplers};
+   const uint64_t va =
+      agx_pool_upload_aligned(&batch->pool, pointers, sizeof(pointers), 8);
+   if (!va)
+      return 0;
+
+   batch->g17p_resource_pair[stage].texture_base = texture_base;
+   batch->g17p_resource_pair[stage].samplers = samplers;
+   batch->g17p_resource_pair[stage].va = va;
+   return va;
+}
+
 /* A uniform range that agx_g17p_collect_graphics_uniform_ranges() did not
  * read from a system value table. */
 #define AGX_G17P_RANGE_NO_TABLE 0xff
@@ -8384,12 +8446,7 @@ agx_g17p_collect_graphics_uniform_ranges(
           (batch->ctx->stage[stage].custom_borders &&
            !cs->g17p_custom_border_emulation))
          return false;
-      const uint64_t pointers[2] = {
-         batch->stage_uniforms[stage].texture_base,
-         batch->samplers[stage],
-      };
-      const uint64_t pointer_va = agx_pool_upload_aligned(
-         &batch->pool, pointers, sizeof(pointers), 8);
+      const uint64_t pointer_va = agx_g17p_resource_pair_va(batch, stage);
       if (!pointer_va)
          return false;
       if (range_table)
@@ -9373,10 +9430,9 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
       ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
    const mesa_shader_stage stage = cs->stage;
-   /* A tessellation evaluation shader run as the vertex shader takes the
-    * pair like the vertex shader. */
-   const bool vertex_stage =
-      stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL;
+   /* A tessellation evaluation shader and a geometry shader's copy program
+    * run as the vertex shader and take the pair like it. */
+   const bool vertex_stage = stage != MESA_SHADER_FRAGMENT;
    const bool resource_pair =
       batch->texture_count[stage] != 0 &&
       (stage == MESA_SHADER_FRAGMENT ||
@@ -9391,7 +9447,10 @@ agx_build_native_g17g_graphics_program(struct agx_batch *batch,
     * m5-texture-abi-witness-20260913.txt). The resource pair below is that
     * prefix. */
 
-   if (batch->texture_count[stage] && !resource_pair)
+   /* The table is bound for the whole geometry shader, whose copy program
+    * may read none of it. */
+   if (batch->texture_count[stage] && !resource_pair &&
+       stage != MESA_SHADER_GEOMETRY)
       AGX3_PROGRAM_REFUSE("textures without the resource prefix");
    if (resource_pair) {
       if (!batch->stage_uniforms[stage].texture_base ||
@@ -10369,7 +10428,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
          info->main_offset;
    const bool cs_cprog =
       !linked && agx_chip_native_agx3(dev->chip) &&
-      agx_chip_native_preamble(dev->chip) && info && info->has_preamble &&
+      agx_dev_native_compute_preamble(dev) && info && info->has_preamble &&
       agx_g17p_cs_cprog_qualified(info);
    /* The thread-private frame SPECTPR declares: register spills, and the
     * 16-byte word a device atomic returns its old value through. Declaring
@@ -10502,7 +10561,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
    struct agx3_cdm_direct_template_sources launch_sources;
    if (!agx3_cdm_direct_template_sources_compute(
           info->uses_resource_info_query &&
-             agx_chip_query_ti_spill(dev->chip),
+             (agx_chip_query_ti_spill(dev->chip) ||
+              agx_dev_g15_spill_launch(dev)),
           info->uses_ray_traversal, info->ray_traversal_depth_nonzero,
           &launch_sources))
       return agx_g17p_compute_failed("launch template");
@@ -10590,6 +10650,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
             batch->ctx->compute_blitter.active
          ? 0x5
          : 0;
+   launch.g15_hal200_launch = agx_dev_g15_spill_launch(dev);
    if (indirect_local) {
       /* The kernel that writes this grid is already its own dispatch earlier
        * in the stream, behind a full barrier, so the launch stands alone. */
@@ -11652,6 +11713,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
        * existing minimal flags-0 barrier. */
       const uint8_t barrier_flags =
          (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
+      launch.g15_hal200_launch = agx_dev_g15_spill_launch(dev);
       if (indirect_local
              ? !agx3_g17p_native_indirect_compute_launch_append(
                   &launch, grid.ptr, barrier_flags, &sink)
@@ -17238,11 +17300,12 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* Face culling state needs to be specialized for tess */
    ctx->dirty |= AGX_DIRTY_RS;
 
-   /* M5 refuses a draw with rasterization discarded (agx_draw_vbo()): the
-    * prepass above has already counted, and with no geometry shader there
-    * is nothing else to do. */
+   /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
+    * prepass above has already counted, and with no geometry shader and no
+    * memory write in the evaluation shader there is nothing else to do. */
    if (m5 && ctx->rast->base.rasterizer_discard &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].shader) {
+       !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader->info.writes_memory) {
       if (unbind_tcs_when_done)
          ctx->base.bind_tcs_state(&ctx->base, NULL);
       return;
@@ -18003,6 +18066,28 @@ agx_multidraw_can_skip_common(struct agx_context *ctx,
    return !agx_needs_passthrough_gs(ctx, info, NULL, &xfb_passthrough, false);
 }
 
+static inline void
+agx_batch_note_draw_prims(struct agx_batch *batch,
+                          const struct pipe_draw_info *info,
+                          const struct pipe_draw_start_count_bias *draw)
+{
+   if (batch->prims_unknown)
+      return;
+
+   if (info->primitive_restart || info->instance_count > 4) {
+      batch->prims_unknown = true;
+      return;
+   }
+
+   uint64_t p = (uint64_t)u_decomposed_prims_for_vertices(info->mode,
+                                                          draw->count) *
+                info->instance_count;
+   if (p > 4 || batch->known_prims + p > 4)
+      batch->known_prims = 5;
+   else
+      batch->known_prims += p;
+}
+
 static bool
 agx_multidraw_can_skip(struct agx_context *ctx,
                        const struct pipe_draw_info *info)
@@ -18017,6 +18102,8 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
                         uint64_t ib, size_t ib_extent)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
+
+   agx_batch_note_draw_prims(batch, info, d);
 
    if (ctx->time_elapsed)
       agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
@@ -19456,11 +19543,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       xfb_on_cpu = true;
    }
 
-   /* With rasterization discarded a G17G draw has nothing left for the GPU
-    * (the draw profile refuses it, and a render of refused draws is dropped
-    * with its clears). Only the primitives-generated count remains. */
+   /* With rasterization discarded, a G17G draw whose vertex shader writes no
+    * memory has nothing left for the GPU. Only the primitives-generated count
+    * remains. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        ctx->rast->base.rasterizer_discard && !indirect &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory &&
        !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        (xfb_on_cpu || !ctx->streamout.num_targets ||
@@ -19532,6 +19620,22 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                               batch->repeat.vdm_end == batch->vdm.current;
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
+
+   if (indirect || ctx->cond_query ||
+       ctx->stage[MESA_SHADER_GEOMETRY].shader ||
+       ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
+       ctx->streamout.num_targets ||
+       (ctx->stage[MESA_SHADER_VERTEX].shader &&
+        ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory))
+      batch->vtx_needs_render_barrier = true;
+
+   if (indirect || info->mode == MESA_PRIM_PATCHES ||
+       ctx->stage[MESA_SHADER_GEOMETRY].shader ||
+       ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
+       ctx->streamout.num_targets)
+      batch->prims_unknown = true;
+   else
+      agx_batch_note_draw_prims(batch, info, draws);
    uint64_t ib = 0;
    size_t ib_extent = 0;
 
@@ -19637,6 +19741,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs) {
+      batch->vtx_needs_render_barrier = true;
+      batch->prims_unknown = true;
       batch->uniforms.geometry_params =
          agx_batch_geometry_params(batch, ib, ib_extent, info, draws, indirect);
 
@@ -20044,6 +20150,7 @@ agx_texture_barrier(struct pipe_context *pipe, unsigned flags)
       return;
 
    agx_flush_all(ctx, "Texture barrier");
+   ctx->batches.barrier_seqnum = ctx->batches.seqnum;
 }
 
 void

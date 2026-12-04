@@ -4,8 +4,8 @@
  */
 
 /*
- * AGX3C intra-subgroup shared-memory tree reduction lowering and single-lane
- * guarded select sinking.
+ * AGX3 (AGX3B/AGX3C) intra-subgroup shared-memory tree reduction lowering and
+ * single-lane guarded select sinking.
  *
  * 1. agx_nir_opt_shared_tree_reduce():
  *    Recognizes provably intra-subgroup (stride S = 2^k <= 16, halving down to
@@ -205,7 +205,8 @@ parse_shared_access(const nir_shader *shader, const struct tid_info *t,
    bool is_store = intr->intrinsic == nir_intrinsic_store_shared;
    if (!is_load && !is_store)
       return false;
-   if (nir_intrinsic_access(intr) != 0)
+   const unsigned allowed_access = ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER;
+   if ((nir_intrinsic_access(intr) & ~allowed_access) != 0)
       return false;
 
    unsigned bit_size = is_load ? intr->def.bit_size : nir_src_bit_size(intr->src[0]);

@@ -73,7 +73,8 @@ run(bool deferred)
    };
    vk_object_base_init(NULL, &device.base, VK_OBJECT_TYPE_DEVICE);
    device._lost.reported = true;
-   list_inithead(&device.queues);
+   require(vk_device_queue_list_init(&device) == VK_SUCCESS,
+           "queue list init failed");
    struct vk_queue queue;
    const VkDeviceQueueCreateInfo create = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -144,6 +145,7 @@ run(bool deferred)
    require(p_atomic_read(&calls) == (deferred ? 0 : 1),
            "a queued callback ran after device loss");
    vk_queue_finish(&queue);
+   vk_device_queue_list_finish(&device);
    vk_object_base_finish(&device.base);
    printf("%s: PASS\n", deferred ? "deferred cancellation" :
           "active callback, queued cancellation, recording teardown");

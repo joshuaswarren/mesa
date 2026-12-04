@@ -1326,6 +1326,9 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * so where a value goes no longer changes the register count. Put values
  * without a bank constraint above the low bank there, within the registers
  * already used, unless they feed a low-bank collect.
+ *
+ * G15 and G16G keep lowest first: on G16G this makes the loops of
+ * GPUBench compute.uber 16-26% larger.
  */
 #define G17P_LOW_BANK_HALVES 128
 
@@ -1398,7 +1401,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) ||
+   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -2281,7 +2284,7 @@ static bool
 pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -2318,7 +2321,7 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                    unsigned count, unsigned align, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[d]);
@@ -3458,7 +3461,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
  * have only a single successor.
  */
 static void
-agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
+agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
+                           unsigned max_regs, const uint8_t *ncomps)
 {
    bool any_succ = false;
    unsigned nr_phi = 0;
@@ -3527,13 +3531,24 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
        * the phi destinations plus this block's live-outs.  Stay inside the
        * allocated file so the register count is unchanged. */
       agx_index temp = agx_null();
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           block->reg_to_ssa_out[RA_GPR]) {
          const uint32_t *out = block->reg_to_ssa_out[RA_GPR];
-         const unsigned top = ctx->max_reg + 1;
+         BITSET_DECLARE(live_out_gpr, AGX_NUM_REGS) = {0};
+         const unsigned bound = MIN2(max_regs, (unsigned)AGX_NUM_REGS);
+         for (unsigned r = 0; r < bound; ++r) {
+            if (out[r] != ~0u) {
+               const unsigned nr = MIN2((unsigned)ncomps[out[r]],
+                                        (unsigned)AGX_NUM_REGS - r);
+               BITSET_SET_COUNT(live_out_gpr, r, nr);
+            }
+         }
+         const unsigned top = MIN2(ctx->max_reg + 1, bound);
          for (unsigned reg = ALIGN_POT(reserved_size(ctx), 2);
               reg + 2 <= top; reg += 2) {
-            if (out[reg] != ~0u || out[reg + 1] != ~0u)
+            if (BITSET_TEST(live_out_gpr, reg) ||
+                BITSET_TEST(live_out_gpr, reg + 1))
                continue;
 
             bool touched = false;
@@ -4186,14 +4201,17 @@ agx_ra(agx_context *ctx)
     * as long as its demand, and so every decision below, stays the same and
     * the registers assignment will use keep room for each loop's values
     * (agx_licm_demand_bound()). */
-   const unsigned licm_demand =
-      agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
-   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT) &&
-       agx_opt_licm(ctx, licm_demand,
-                    assignment_file(ctx, licm_demand,
-                                    ra_file_alignment(ctx), max_possible_regs,
-                                    force_spilling)))
-      effective_demand = agx_calc_register_demand(ctx, false);
+   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      const unsigned licm_demand =
+         agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
+      const unsigned licm_file = assignment_file(
+         ctx, licm_demand, ra_file_alignment(ctx), max_possible_regs,
+         force_spilling);
+      if (agx_opt_licm(ctx, licm_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+      if (agx_opt_cse_uniform_dom(ctx, effective_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+   }
 
    bool remat = false;
    const unsigned full_budget = max_possible_regs;
@@ -4420,7 +4438,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) &&
+       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
@@ -5254,7 +5272,7 @@ agx_ra(agx_context *ctx)
 
    /* Insert parallel copies lowering phi nodes and exports */
    agx_foreach_block(ctx, block) {
-      agx_insert_parallel_copies(ctx, block);
+      agx_insert_parallel_copies(ctx, block, max_regs, ncomps);
    }
 
    lower_exports(ctx);

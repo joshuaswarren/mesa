@@ -22,6 +22,7 @@
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_device_memory.h"
 #include "hk_image_view.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
@@ -29,6 +30,7 @@
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_m5_rt.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_native_descriptor.h"
 #include "hk_nir_lower_mesh.h"
@@ -127,6 +129,10 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     */
    const uint64_t features = dev->params.features;
    _mesa_blake3_update(&blake3_ctx, &features, sizeof(features));
+   /* Mesh shaders whose shared memory and outputs do not fit together
+    * compile only when the kernel reports the bound their slot pool needs. */
+   const bool mesh_spill = dev->params.max_mesh_workgroups != 0;
+   _mesa_blake3_update(&blake3_ctx, &mesh_spill, sizeof(mesh_spill));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -147,12 +153,11 @@ hk_get_device_extensions(const struct agx_device *dev,
                          struct vk_device_extension_table *ext)
 {
    /* Keep the upstream AGX2 extension profile until the newly added common
-    * implementations have been qualified there. Native AGX3 and M5 keep
-    * their existing exposure.
+    * implementations have been qualified there. Every chip on the native
+    * graphics path (G15, G16G, G17P) and M5 takes the extended profile.
     */
-   const bool native_agx3 = (agx_chip_native_agx3(dev->chip) &&
-                             dev->params.gpu_generation > 15) ||
-                            agx_chip_g17_m5(dev->chip);
+   const bool native_agx3 =
+      agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip);
 
    /*
     * VK_KHR_ray_query and everything it depends on, through the software
@@ -426,13 +431,13 @@ hk_get_device_features(
 
       
       .taskShader = supported_extensions->EXT_mesh_shader &&
-                    (dev->chip == AGX_CHIP_G17P ||
+                    (agx_chip_gen1_mesh(dev->chip) ||
                      (agx_chip_g17_m5(dev->chip) &&
                       hk_m5_task_record(dev->params.features))),
       .meshShader = supported_extensions->EXT_mesh_shader,
       /* G17P and M5 replay a multiview mesh draw per view, as other draws,
        * with the view index as every vertex's layer (hk_lower_multiview). */
-      .multiviewMeshShader = (dev->chip == AGX_CHIP_G17P ||
+      .multiviewMeshShader = (agx_chip_gen1_mesh(dev->chip) ||
                               agx_chip_g17_m5(dev->chip)) &&
                              supported_extensions->EXT_mesh_shader,
       .primitiveFragmentShadingRateMeshShader = false,
@@ -529,6 +534,12 @@ hk_get_device_features(
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = false,
+
+      /* VK_EXT_shader_float8 */
+      .shaderFloat8 = supported_extensions->EXT_shader_float8,
+      .shaderFloat8CooperativeMatrix =
+         supported_extensions->EXT_shader_float8 &&
+         supported_extensions->KHR_cooperative_matrix,
 
       /* VK_NV_cooperative_matrix2: each feature is enabled where it is
        * implemented. */
@@ -1168,7 +1179,7 @@ hk_get_device_properties(const struct agx_device *dev,
       agx_chip_agx3_path(dev->chip);
    /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
     * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = dev->chip == AGX_CHIP_G17P ? 256 : 1024;
+   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1198,13 +1209,14 @@ hk_get_device_properties(const struct agx_device *dev,
     * giving a theoretical limit of 119. We round down to 116 to give a sensible
     * limit in vec4s.
     */
-   /* G17P's 8-bit UVS indices and native vertex-state counts also cover the
-    * fixed-function copies above and the unlinked shader's default Layer and
-    * PointSize. The API's 128 components include position; these defaults and
-    * fixed copies are internal reservations. Fragment coefficients retain
+   /* G17P and M5 8-bit UVS indices and native vertex-state counts also cover
+    * the fixed-function copies above and the unlinked shader's default Layer
+    * and PointSize. The API's 128 components include position; these defaults
+    * and fixed copies are internal reservations. Fragment coefficients retain
     * their independent bound. The 136-word clip boundary is hardware-tested.
     */
-   unsigned max_vgt_output_components = dev->chip == AGX_CHIP_G17P ? 128 : 116;
+   unsigned max_vgt_output_components =
+      agx_chip_max_vgt_output_components(dev->chip);
 
    *properties = (struct vk_properties){
       .cooperativeMatrixSupportedStages = features->cooperativeMatrix
@@ -1265,11 +1277,13 @@ hk_get_device_properties(const struct agx_device *dev,
                                    ? HK_M5_SPARSE_ADDR_SPACE_SIZE
                                    : HK_SPARSE_ADDR_SPACE_SIZE,
       /* The classic AGX2 root upload has one USC uniform record, limited
-       * to 64 halfwords. Keep upstream's eight-set limit: the native
-       * sixteen-set root needs 68 halfwords and uses a separate loader.
+       * to 64 halfwords, so it keeps upstream's eight-set limit. The native
+       * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and
+       * runs on every native graphics chip, G15 included.
        */
       .maxBoundDescriptorSets =
-         dev->params.gpu_generation <= 15 ? 8 : HK_MAX_SETS,
+         dev->params.gpu_generation <= 15 && !agx_chip_native_agx3(dev->chip)
+            ? 8 : HK_MAX_SETS,
       /* VK_KHR_acceleration_structure limits.  The counts are the
        * specification's own 24/29-bit encoding maxima, which is what bounds
        * us: the geometry, instance and primitive ids all live in packed
@@ -1300,8 +1314,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
-      .maxRayRecursionDepth = hk_gen1_rt_chip(dev) ?
-         HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
+      .maxRayRecursionDepth =
+         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+            HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
@@ -1422,7 +1437,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .minMemoryMapAlignment = os_page_size,
       .minTexelBufferOffsetAlignment = HK_MIN_TEXEL_BUFFER_ALIGNMENT,
       .minUniformBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
-      .minStorageBufferOffsetAlignment = HK_MIN_SSBO_ALIGNMENT,
+      .minStorageBufferOffsetAlignment = hk_min_ssbo_alignment(dev),
       .minTexelOffset = -8,
       .maxTexelOffset = 7,
       .minTexelGatherOffset = -8,
@@ -1490,7 +1505,7 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
-         (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) &&
+         (agx_chip_gen1_mesh(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
          features->meshShader,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
@@ -1583,7 +1598,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .requiredSubgroupSizeStages =
          VK_SHADER_STAGE_COMPUTE_BIT |
          (features->rayTracingPipeline ? HK_RAY_TRACING_STAGES : 0) |
-         (dev->chip == AGX_CHIP_G17P && features->meshShader
+         (agx_chip_gen1_mesh(dev->chip) && features->meshShader
              ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
              : 0),
       .maxInlineUniformBlockSize = HK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
@@ -2071,6 +2086,57 @@ hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+/* Like the border emulation above: a program that creates its first
+ * sparse-residency buffer after compiling pipelines needs guarded twins and
+ * misses the cache next run unless the guards start on. */
+static bool
+hk_sparse_bda_residency_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk sparse bda residency";
+   const char *process = util_get_process_name();
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   if (process)
+      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_sparse_bda_residency_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   size_t size;
+   if (!hk_sparse_bda_residency_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_sparse_bda_residency_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2106,6 +2172,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    if (pdev->vk.disk_cache != NULL) {
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);
+      hk_sparse_bda_residency_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;
@@ -2128,7 +2195,7 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 }
 
 uint64_t
-hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
+hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit)
 {
    uint64_t total_ram_B = 0;
    const bool has_mem = os_get_total_physical_memory(&total_ram_B);
@@ -2140,6 +2207,7 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
       } else {
          pdev->sysmem_heap_percent = 1.0f;
       }
+      *allocation_limit = pdev->sysmem;
       return pdev->sysmem;
    }
 
@@ -2147,10 +2215,20 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
       return 0;
 
    struct hk_instance *instance = hk_physical_device_instance(pdev);
-   return hk_resolve_uma_sysmem_heap(
+   const uint64_t heap = hk_resolve_uma_sysmem_heap(
       total_ram_B, instance->drirc.misc.heap_memory_percent,
       pdev->dev.has_memory_limits, pdev->dev.params.memory_limit,
       pdev->dev.params.client_memory_limit, &pdev->sysmem_heap_percent);
+   /* Without an advertised cap, preserve the pre-all-RAM admission limit.
+    * The heap property still describes the entire addressable UMA heap. */
+   bool uncapped = !pdev->dev.has_memory_limits ||
+                   (!pdev->dev.params.memory_limit &&
+                    !pdev->dev.params.client_memory_limit);
+   bool heuristic = instance->drirc.misc.heap_memory_percent <= OS_GPU_HEAP_SIZE_HEURISTIC;
+   *allocation_limit = uncapped && heuristic
+                          ? ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20)
+                          : heap;
+   return heap;
 }
 
 static simple_mtx_t hk_heap_usage_lock = SIMPLE_MTX_INITIALIZER;
@@ -2327,14 +2405,17 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* Devices that build the native M5 format (hk_agx3_as_format_for_chip())
-    * traverse it in software (hk_nir_lower_m5_ray_queries.c): shader ALU and
-    * global loads in every stage, with no kernel feature. Ray pipelines stay
-    * off. */
+   /* M5 structures have a software query lowering in every shader stage.
+    * With the compute traversal resources, trace-rays kernels can also lower
+    * their scene traversal through the M5 query path. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
+      supported_extensions.KHR_ray_tracing_pipeline =
+         hk_m5_rt_supported(&pdev->dev);
+      supported_extensions.KHR_ray_tracing_maintenance1 =
+         supported_extensions.KHR_ray_tracing_pipeline;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
@@ -2348,6 +2429,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * encodings. */
    supported_extensions.KHR_shader_bfloat16 =
       agx_chip_cooperative_matrix_supported(pdev->dev.chip);
+
+   /* FP8 conversions are lowered in NIR across all encodings; FP8 cooperative
+    * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
+   supported_extensions.EXT_shader_float8 = true;
 
    /* Most of VK_NV_cooperative_matrix2 (flexible dimensions, tensor
     * addressing, block loads, per-element operations, reductions) is lowered
@@ -2363,8 +2448,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
 
    struct vk_features supported_features;
-   /* G17P runs mesh shaders natively and task shaders in software. */
-   if (pdev->dev.chip == AGX_CHIP_G17P)
+   /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
+   if (hk_gen1_mesh_exposed(&pdev->dev))
       supported_extensions.EXT_mesh_shader = true;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
@@ -2450,7 +2535,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       }
    }
 
-   uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev);
+   uint64_t allocation_limit;
+   uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev, &allocation_limit);
    if (sysmem_size_B == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                          "Failed to query total system memory");
@@ -2466,6 +2552,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
    pdev->mem_heaps[sysmem_heap_idx] = (struct hk_memory_heap){
       .size = sysmem_size_B,
+      .allocation_limit = allocation_limit,
       .used = &pdev->heap_usage->used[sysmem_heap_idx],
       .cached = &pdev->heap_usage->cached[sysmem_heap_idx],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
@@ -2683,7 +2770,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
             uint64_t allocated = p_atomic_read(heap->used);
-            uint64_t used = allocated + p_atomic_read(&heap->cached->value);
+            uint64_t cached = p_atomic_read(&heap->cached->value);
+            uint64_t used = allocated + cached;
 
             /* From the Vulkan 1.3.278 spec:
              *
@@ -2711,11 +2799,27 @@ hk_GetPhysicalDeviceMemoryProperties2(
                /* Scale the budget the same way the heap was scaled. */
                percent *= pdev->sysmem_heap_percent;
 
-               budget = vk_physical_device_heap_budget_from_system(
-                  &pdev->vk, percent, heap->size, used);
+               /* vkAllocateMemory refuses what would leave less than
+                * hk_memory_reserve() free, after freeing the idle cached
+                * BOs. Count only free memory above the reserve, and the
+                * cached BOs once they make up any shortfall below it. */
+               uint64_t available;
+               budget = 0;
+               if (os_get_available_system_memory(&available)) {
+                  uint64_t reserve = hk_memory_reserve();
+                  uint64_t shortfall = reserve - MIN2(reserve, available);
+                  budget = vk_physical_device_heap_budget(
+                     available - MIN2(available, reserve), percent,
+                     heap->size, used - MIN2(cached, shortfall));
+               }
             }
 
-            p->heapBudget[i] = budget;
+            /* The budget includes what the application already holds, also
+             * on a failed query and when rounding down to MiB would drop
+             * below it. Every advertised heap needs a positive budget, even
+             * when it is empty. */
+            budget = MAX2(budget, allocated);
+            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
          }
 
          /* From the Vulkan 1.3.278 spec:
@@ -2777,6 +2881,17 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
             prio->priorityCount = ARRAY_SIZE(hk_global_queue_priorities);
             memcpy(&prio->priorities, hk_global_queue_priorities,
                    sizeof(hk_global_queue_priorities));
+         }
+
+         VkQueueFamilyOwnershipTransferPropertiesKHR *transfer = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
+         if (transfer) {
+            /* All exposed queue families share identical kernel queues and
+             * optimal image layouts (both compressed and uncompressed), so
+             * any optimal image can be accessed across every exposed family
+             * without a queue family ownership transfer. */
+            transfer->optimalImageTransferToQueueFamilies =
+               BITFIELD_MASK(pdev->queue_family_count);
          }
       }
    }
@@ -2859,6 +2974,33 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             }
          }
       }
+      if (pdev->vk.supported_features.shaderFloat8CooperativeMatrix) {
+         const struct {
+            VkComponentTypeKHR a, b, c;
+         } fp8_configs[] = {
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR},
+            {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT},
+         };
+         for (unsigned size = max_size; size >= 8; size /= 2) {
+            for (unsigned i = 0; i < ARRAY_SIZE(fp8_configs); ++i) {
+               vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+                  *p = (VkCooperativeMatrixPropertiesKHR) {
+                     .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                     .MSize = size, .NSize = size, .KSize = size,
+                     .AType = fp8_configs[i].a,
+                     .BType = fp8_configs[i].b,
+                     .CType = fp8_configs[i].c,
+                     .ResultType = fp8_configs[i].c,
+                     .saturatingAccumulation = VK_FALSE,
+                     .scope = VK_SCOPE_SUBGROUP_KHR,
+                  };
+               }
+            }
+         }
+      }
       for (unsigned size = max_size; size >= 8; size /= 2) {
          const VkComponentTypeKHR types[] = {VK_COMPONENT_TYPE_FLOAT16_KHR,
             VK_COMPONENT_TYPE_BFLOAT16_KHR};
@@ -2925,6 +3067,7 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
+   const bool fp8 = pdev->vk.supported_features.shaderFloat8CooperativeMatrix;
    const struct {
       VkComponentTypeKHR a, b, c;
       VkBool32 sat;
@@ -2935,6 +3078,10 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
+      {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE},
       {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
       {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR, VK_FALSE},
@@ -2948,6 +3095,11 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
       if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                     configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+         continue;
+      if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                   configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                   configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
          continue;
       vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
          *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
@@ -2973,6 +3125,11 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
             if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+               continue;
+            if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                         configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
                continue;
             /* 32x16@128 and 32x32@256 split to 8x8 subgroup tiles; iGeMM16x16x16 is 16x16 only. */
             if (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||

@@ -54,7 +54,7 @@ main(void)
    dev->vk.physical = &pdev->vk;
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
    dev->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NATIVE;
-   list_inithead(&dev->vk.queues);
+   CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = AGX_CHIP_G17P;
    dev->dev.fd = -1;
 
@@ -127,6 +127,7 @@ main(void)
    vk_queue_finish(&q1.vk);
 
    vk_queue_finish(&q0.vk);
+   vk_device_queue_list_finish(&dev->vk);
    vk_object_base_finish(&dev->vk.base);
    free(pdev);
    free(dev);

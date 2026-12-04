@@ -163,6 +163,8 @@ SR = enum("sr", {
    195: 'background_layer_id',
    # Native M5 ray shader reads normalized SR59 (hardware byte0xea).
    234: 'scs_thread_index',
+   239: 'scs_batch_index',
+   240: 'scs_ray_index',
    # Native object_amplify and mesh_amplified payload pointer witness.
    235: 'mesh_payload_lo',
    236: 'mesh_payload_hi',

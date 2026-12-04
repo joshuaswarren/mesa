@@ -451,6 +451,7 @@ struct hk_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
+   bool oq_single_render_post_gfx;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
@@ -508,6 +509,10 @@ struct hk_sync_state {
    /* Recording the commands of an acceleration-structure build
     * (hk_sync_barrier()). */
    bool as_build;
+   /* The compute stream the latest acceleration-structure build ended in,
+    * and its launch count then (hk_sync_note_as_build_end()). */
+   struct hk_cs *as_build_end_cs;
+   uint32_t as_build_end_cmds;
 
    /* Timestamps written as copies of an earlier end stamp
     * (hk_sync_write_timestamp()), and the latest stream on each subqueue
@@ -519,6 +524,12 @@ struct hk_sync_state {
     * (hk_sync_flush_stamp_copies()). */
    struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
    uint8_t stamp_copy_count;
+   /* A later timestamp was placed on a stream without flushing the pending
+    * copies first (for example inside a render pass, or on a pass-merge
+    * candidate). Converting those pending copies into post-stream carriers
+    * could then latch them after that later timestamp, so they must stay
+    * value copies of their sources. */
+   bool stamp_copy_must_copy;
    struct hk_cs *stamp_copy_after[HK_SYNC_NUM_SQ];
 
    /* Source kinds of the host-availability dependencies recorded and not yet
@@ -796,6 +807,7 @@ struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
  * command that follows cannot run before the stamp is taken. */
 void hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd);
 void hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd);
+void hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd);
 
 /* Timestamps. */
 void hk_sync_write_timestamp(struct hk_cmd_buffer *cmd,
@@ -811,6 +823,12 @@ void hk_sync_flush_pending_timestamp(struct hk_cmd_buffer *cmd);
  * end it. Every later first scope that names HK_SYNC_STAMP orders after
  * them; no application dependency does. */
 void hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd);
+
+/* When pending timestamp copies are eligible to become timestamp-only carriers
+ * of their own, emit those carriers before later work opens so each stamp stays
+ * at its recorded position. Copies that must keep a value-copy launch stay
+ * pending. */
+void hk_sync_flush_stamp_copies_as_carriers(struct hk_cmd_buffer *cmd);
 
 /* The compute stream a timestamp query reset records into: after every
  * earlier stream but other such resets (HK_SYNC_QRESET_SCOPE). Record with
@@ -880,6 +898,11 @@ bool hk_sync_submit_needs_completed(const struct hk_queue *queue,
                                     struct hk_cmd_buffer *const *cmdbufs,
                                     unsigned count);
 bool hk_sync_submit_has_unretired_priors(const struct hk_queue *queue);
+bool hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
+                                      struct hk_cmd_buffer *const *cmdbufs,
+                                      unsigned count,
+                                      const uint64_t wait_floor[HK_SYNC_NUM_SQ],
+                                      bool host_flush);
 
 /* The driver's own resolve pass after a render: waits on the render. */
 void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd);

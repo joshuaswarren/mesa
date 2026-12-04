@@ -100,7 +100,8 @@ store_elem(nir_builder *b, nir_deref_instr *mat, unsigned e, nir_def *v)
 
 static nir_def *
 cmat_convert_elem(nir_builder *b, nir_def *v,
-                  enum glsl_base_type src_type, enum glsl_base_type dst_type)
+                  enum glsl_base_type src_type, enum glsl_base_type dst_type,
+                  bool sat)
 {
    if (src_type == dst_type)
       return v;
@@ -110,12 +111,34 @@ cmat_convert_elem(nir_builder *b, nir_def *v,
       if (dst_type == GLSL_TYPE_FLOAT)
          return v;
       src_type = GLSL_TYPE_FLOAT;
+   } else if (src_type == GLSL_TYPE_FLOAT_E4M3FN) {
+      v = nir_e4m3fn2f(b, v);
+      if (dst_type == GLSL_TYPE_FLOAT)
+         return v;
+      src_type = GLSL_TYPE_FLOAT;
+   } else if (src_type == GLSL_TYPE_FLOAT_E5M2) {
+      v = nir_e5m22f(b, v);
+      if (dst_type == GLSL_TYPE_FLOAT)
+         return v;
+      src_type = GLSL_TYPE_FLOAT;
    }
 
    if (dst_type == GLSL_TYPE_BFLOAT16) {
       if (src_type != GLSL_TYPE_FLOAT)
-         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT);
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
       return nir_f2bf(b, v);
+   }
+
+   if (dst_type == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (src_type != GLSL_TYPE_FLOAT)
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e4m3fn_sat(b, v) : nir_f2e4m3fn(b, v);
+   }
+
+   if (dst_type == GLSL_TYPE_FLOAT_E5M2) {
+      if (src_type != GLSL_TYPE_FLOAT)
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e5m2_sat(b, v) : nir_f2e5m2(b, v);
    }
 
    nir_alu_type src_alu = nir_get_nir_type_for_glsl_base_type(src_type);
@@ -136,14 +159,17 @@ static nir_def *
 cmat_alu_elem(nir_builder *b, nir_op op, enum glsl_base_type type,
               nir_def *x, nir_def *y)
 {
-   if (type == GLSL_TYPE_BFLOAT16) {
-      x = nir_bf2f(b, x);
+   const bool widen_f32 = type == GLSL_TYPE_BFLOAT16 ||
+                          type == GLSL_TYPE_FLOAT_E4M3FN ||
+                          type == GLSL_TYPE_FLOAT_E5M2;
+   if (widen_f32) {
+      x = cmat_convert_elem(b, x, type, GLSL_TYPE_FLOAT, false);
       if (y)
-         y = nir_bf2f(b, y);
+         y = cmat_convert_elem(b, y, type, GLSL_TYPE_FLOAT, false);
    }
    nir_def *res = y ? nir_build_alu2(b, op, x, y) : nir_build_alu1(b, op, x);
-   if (type == GLSL_TYPE_BFLOAT16)
-      res = nir_f2bf(b, res);
+   if (widen_f32)
+      res = cmat_convert_elem(b, res, GLSL_TYPE_FLOAT, type, false);
    return res;
 }
 
@@ -274,9 +300,13 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
        m * n > AGX_CMAT_MAX_ELEMS)
       return false;
 
-   /* bf16 inputs/accumulators compute in fp32 and round the result back. */
+   /* bf16 and fp8 inputs/accumulators compute in fp32 and round the result back. */
    const enum glsl_base_type compute_type =
-      dc.element_type == GLSL_TYPE_BFLOAT16 ? GLSL_TYPE_FLOAT : dc.element_type;
+      (dc.element_type == GLSL_TYPE_BFLOAT16 ||
+       dc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+       dc.element_type == GLSL_TYPE_FLOAT_E5M2)
+         ? GLSL_TYPE_FLOAT
+         : dc.element_type;
 
    unsigned save = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
@@ -286,20 +316,20 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
    nir_def *owner = nir_imm_int(b, 0);
    for (unsigned e = 0; e < m * k; e++) {
       av[e] = cmat_convert_elem(b, gather_elem(b, a, e, owner),
-                                da.element_type, compute_type);
+                                da.element_type, compute_type, false);
       owner = owner_next(b, owner, a_cnt);
    }
    owner = nir_imm_int(b, 0);
    for (unsigned e = 0; e < k * n; e++) {
       bv[e] = cmat_convert_elem(b, gather_elem(b, mat_b, e, owner),
-                                db.element_type, compute_type);
+                                db.element_type, compute_type, false);
       owner = owner_next(b, owner, a_cnt);
    }
 
    for (unsigned e = 0; e < m * n; e++) {
       unsigned i = e / n, j = e % n;
       nir_def *acc = cmat_convert_elem(b, load_elem(b, c, e),
-                                       dc.element_type, compute_type);
+                                       dc.element_type, compute_type, false);
       for (unsigned kk = 0; kk < k; kk++) {
          if (glsl_base_type_is_integer(compute_type))
             acc = nir_iadd(b, acc, nir_imul(b, av[i * k + kk], bv[kk * n + j]));
@@ -307,7 +337,7 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
             acc = nir_ffma(b, av[i * k + kk], bv[kk * n + j], acc);
       }
       store_elem(b, d, e,
-                 cmat_convert_elem(b, acc, compute_type, dd.element_type));
+                 cmat_convert_elem(b, acc, compute_type, dd.element_type, false));
    }
 
    b->fp_math_ctrl = save;
@@ -444,11 +474,13 @@ lower_convert(nir_builder *b, struct hash_table *orig,
          owner = owner_next(b, owner, a);
    }
 
+   const bool sat = nir_intrinsic_saturate(intr);
    unsigned save = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
    for (unsigned e = 0; e < dd.rows * dd.cols; e++)
       store_elem(b, dst, e,
-                 cmat_convert_elem(b, sv[e], sd.element_type, dd.element_type));
+                 cmat_convert_elem(b, sv[e], sd.element_type, dd.element_type,
+                                   sat));
    b->fp_math_ctrl = save;
 
    nir_instr_remove(&intr->instr);

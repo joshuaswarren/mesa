@@ -12,7 +12,8 @@ extern "C" {
 
 static std::vector<uint8_t>
 compile_native_fma(unsigned mode, unsigned components,
-                   enum agx_chip chip = AGX_CHIP_G17P, bool weak = false)
+                   enum agx_chip chip = AGX_CHIP_G17P, bool weak = false,
+                   bool frontend_algebraic = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "native fused FP32 operation");
@@ -37,6 +38,8 @@ compile_native_fma(unsigned mode, unsigned components,
    key.no_preamble = true;
    key.reserved_preamble = 32;
    key.fs.nr_samples = 1;
+   if (frontend_algebraic)
+      NIR_PASS(_, b.shader, nir_opt_algebraic);
    /* As the drivers do, where the shader enters them. */
    agx_nir_lower_fma_rte(b.shader, chip);
    if (chip == AGX_CHIP_G17C)
@@ -148,6 +151,61 @@ TEST(NativeFMA, RepairTakesOnlyStrictFMA)
       EXPECT_EQ(strict, 1u);
       EXPECT_EQ(weak, 1u);
       ralloc_free(b.shader);
+   }
+}
+
+/* Rusticl runs nir_opt_algebraic before agx_shader_initialize(): OpenCL mad()
+ * must still reach the repair as ffma_weak and leave it unrepaired. */
+TEST(NativeFMA, MadSurvivesFrontendAlgebraic)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "OpenCL mad");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 8);
+      nir_def *z = agx_test_load_preamble(&b, 1, 32, 12);
+      /* As vtn_opencl.c builds OpenCLstd_Mad. */
+      b.fp_math_ctrl |= nir_fp_no_contract | nir_fp_no_transform;
+      nir_store_global(&b, nir_ffma_weak(&b, x, y, z), nir_imm_int64(&b, 0),
+                       .align_mul = 4);
+
+      NIR_PASS(_, b.shader, nir_opt_algebraic);
+      EXPECT_FALSE(agx_nir_lower_fma_rte(b.shader, chip));
+      EXPECT_TRUE(agx_nir_lower_ffma_weak(b.shader));
+      nir_validate_shader(b.shader, "OpenCL mad");
+
+      unsigned strict = 0, weak = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            strict += nir_instr_as_alu(instr)->op == nir_op_ffma;
+            weak += nir_instr_as_alu(instr)->op == nir_op_ffma_weak;
+         }
+      }
+      EXPECT_EQ(strict, 1u);
+      EXPECT_EQ(weak, 0u);
+      ralloc_free(b.shader);
+
+      /* Full codegen after frontend nir_opt_algebraic: weak stays unrepaired,
+       * strict still takes the tininess repair on both AGX2 and AGX3B. */
+      auto weak_plain = compile_native_fma(0, 1, chip, true, true);
+      auto weak_rte_ftz =
+         compile_native_fma(FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
+                               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32,
+                            1, chip, true, true);
+      auto strict_plain = compile_native_fma(0, 1, chip, false, true);
+      auto strict_rte_ftz =
+         compile_native_fma(FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
+                               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32,
+                            1, chip, false, true);
+      EXPECT_FALSE(weak_plain.empty());
+      EXPECT_EQ(weak_plain, weak_rte_ftz);
+      EXPECT_NE(strict_plain, strict_rte_ftz);
    }
 }
 

@@ -4,9 +4,19 @@
 #include "agx_nir_gen1_ray_query.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
-#include <assert.h>
+#include "compiler/spirv/spirv.h"
 #include <stdio.h>
 #include <stdlib.h>
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "%s:%d: check failed: %s\n",                           \
+                 __FILE__, __LINE__, #cond);                                    \
+         exit(EXIT_FAILURE);                                                   \
+      }                                                                        \
+   } while (0)
+
 static void
 standard_ray_query(unsigned count, unsigned array, bool instances, bool candidates,
                    bool wrapper)
@@ -18,7 +28,7 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
    b.shader->info.ray_queries = count + wrapper;
    nir_variable *queries[8];
    nir_def *rqs[8];
-   assert(count && count <= 8);
+   CHECK(count && count <= 8);
    const struct glsl_type *array_type = array == 2 ?
       glsl_array_type(glsl_array_type(glsl_uint64_t_type(), 4, 0), 2, 0) :
       glsl_array_type(glsl_uint64_t_type(), count, 0);
@@ -50,7 +60,7 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
    }
    nir_variable *wrapper_query = NULL;
    if (wrapper) {
-      assert(count == 1 && !array);
+      CHECK(count == 1 && !array);
       wrapper_query = nir_local_variable_create(
          b.impl, glsl_uint64_t_type(), "wrapper_query");
       wrapper_query->data.ray_query = true;
@@ -122,10 +132,12 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
    };
    struct agx_gen1_ray_query_layout bad_layout = layout;
    bad_layout.payload_uniform++;
-   assert(!agx_nir_lower_gen1_ray_query(b.shader, &bad_layout));
-   assert(queries[0]->data.ray_query && b.shader->info.ray_queries == count + wrapper);
-   assert(agx_nir_lower_gen1_ray_query(b.shader, &layout));
-   assert(!b.shader->info.ray_queries);
+   bool lowered_bad_layout = agx_nir_lower_gen1_ray_query(b.shader, &bad_layout);
+   CHECK(!lowered_bad_layout);
+   CHECK(queries[0]->data.ray_query && b.shader->info.ray_queries == count + wrapper);
+   bool lowered = agx_nir_lower_gen1_ray_query(b.shader, &layout);
+   CHECK(lowered);
+   CHECK(!b.shader->info.ray_queries);
    if (wrapper) {
       NIR_PASS(_, b.shader, nir_opt_copy_prop);
       NIR_PASS(_, b.shader, nir_opt_constant_folding);
@@ -142,21 +154,21 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
                bounds_reads++;
          }
       }
-      assert(bounds_reads);
+      CHECK(bounds_reads);
    }
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            assert(!nir_intrinsic_is_ray_query(intr->intrinsic));
+            CHECK(!nir_intrinsic_is_ray_query(intr->intrinsic));
             if (intr->intrinsic == nir_intrinsic_store_scs_base_agx &&
                 nir_intrinsic_base(intr) == 7) {
                /* Native Gen1 clears pending bit6, without forcing bit4. */
-               assert(nir_def_instr(intr->src[0].ssa)->type == nir_instr_type_alu);
+               CHECK(nir_def_instr(intr->src[0].ssa)->type == nir_instr_type_alu);
                nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(intr->src[0].ssa));
-               assert(alu->op == nir_op_iand);
-               assert(nir_src_is_const(alu->src[1].src));
-               assert(nir_src_as_uint(alu->src[1].src) == 0xffbf);
+               CHECK(alu->op == nir_op_iand);
+               CHECK(nir_src_is_const(alu->src[1].src));
+               CHECK(nir_src_as_uint(alu->src[1].src) == 0xffbf);
             }
             if (intr->intrinsic == nir_intrinsic_store_scs_uniform_agx &&
                 nir_intrinsic_component(intr) == 2 &&
@@ -164,17 +176,17 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
                /* The native G17P packet and GPU register probe establish
                 * twelve dwords (48 bytes) of saved context per resident warp. */
                nir_instr *index = nir_def_instr(intr->src[2].ssa);
-               assert(index->type == nir_instr_type_alu);
+               CHECK(index->type == nir_instr_type_alu);
                nir_alu_instr *mul = nir_instr_as_alu(index);
-               assert(mul->op == nir_op_imul);
-               assert(nir_src_is_const(mul->src[1].src));
-               assert(nir_src_as_uint(mul->src[1].src) == 12);
+               CHECK(mul->op == nir_op_imul);
+               CHECK(nir_src_is_const(mul->src[1].src));
+               CHECK(nir_src_as_uint(mul->src[1].src) == 12);
             }
             if (intr->intrinsic == nir_intrinsic_load_scs_base_agx &&
                 nir_intrinsic_base(intr) == 263)
-               assert(nir_intrinsic_flags(intr) == 8);
+               CHECK(nir_intrinsic_flags(intr) == 8);
             if (intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx)
-               assert(intr->src[0].ssa->bit_size == 32);
+               CHECK(intr->src[0].ssa->bit_size == 32);
          }
       }
    }
@@ -185,11 +197,156 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
       .has_scratch = true,
    };
    struct agx_shader_part part = {0};
-   assert(agx_compile_shader_nir(b.shader, &key, &part));
-   assert(part.info.uses_ray_traversal && part.info.main_size);
+   bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+   CHECK(compiled);
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
    free(part.binary);
    ralloc_free(b.shader);
    printf("Gen1_STANDARD_RAY_QUERY_PASS count=%u array=%u candidates=%u wrapper=%u\n", count, array, candidates, wrapper);
+}
+
+static void
+sequential_ray_query_liveness(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 sequential ray query liveness");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_variable *iter =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_def *as = nir_imm_int64(&b, 0x10002000000ull);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, iter);
+   nir_break_if(&b, nir_uge_imm(&b, i, 4));
+   nir_store_var(&b, iter, nir_iadd_imm(&b, i, 1), 1);
+
+   /* First query: shadow ray only checks committed intersection type. */
+   nir_def *rq0 = &nir_build_deref_var(&b, query)->def;
+   nir_rq_initialize(&b, rq0, as, nir_imm_int(&b, 5), nir_imm_int(&b, 255),
+                     nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                     nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq0)));
+   nir_def *cand_type0 = nir_rq_load(&b, 1, 32, rq0,
+      .ray_query_value = nir_ray_query_value_intersection_type, .committed = false);
+   nir_push_if(&b, nir_ieq_imm(&b, cand_type0,
+      SpvRayQueryCandidateIntersectionTypeRayQueryCandidateIntersectionTriangleKHR));
+   nir_rq_confirm_intersection(&b, rq0);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *shadow_type = nir_rq_load(&b, 1, 32, rq0,
+      .ray_query_value = nir_ray_query_value_intersection_type, .committed = true);
+
+   /* Second query reuses the same rayQuery variable and reads barycentrics +
+    * instance ID on committed hits and candidate instance ID during traversal. */
+   nir_def *rq1 = &nir_build_deref_var(&b, query)->def;
+   nir_rq_initialize(&b, rq1, as,
+                     nir_ishl_imm(&b, nir_iand_imm(&b, tid, 1), 1),
+                     nir_imm_int(&b, 255),
+                     nir_imm_vec3(&b, 0, 0, -2), nir_imm_float(&b, 0),
+                     nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 20));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq1)));
+   nir_def *cand_type1 = nir_rq_load(&b, 1, 32, rq1,
+      .ray_query_value = nir_ray_query_value_intersection_type, .committed = false);
+   nir_def *triangle = nir_ieq_imm(&b, cand_type1,
+      SpvRayQueryCandidateIntersectionTypeRayQueryCandidateIntersectionTriangleKHR);
+   nir_def *cand_id = nir_rq_load(&b, 1, 32, rq1,
+      .ray_query_value = nir_ray_query_value_intersection_instance_id, .committed = false);
+   nir_push_if(&b, nir_iand(&b, triangle, nir_ine_imm(&b, cand_id, 0)));
+   nir_rq_confirm_intersection(&b, rq1);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_iadd(&b, nir_load_var(&b, acc), shadow_type);
+   nir_store_var(&b, acc, sum, 1);
+   nir_def *committed_type = nir_rq_load(&b, 1, 32, rq1,
+      .ray_query_value = nir_ray_query_value_intersection_type, .committed = true);
+   nir_push_if(&b, nir_ieq_imm(&b, committed_type,
+      SpvRayQueryCommittedIntersectionTypeRayQueryCommittedIntersectionTriangleKHR));
+   nir_def *inst_id = nir_rq_load(&b, 1, 32, rq1,
+      .ray_query_value = nir_ray_query_value_intersection_instance_id, .committed = true);
+   nir_def *bary = nir_rq_load(&b, 2, 32, rq1,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics, .committed = true);
+   nir_def *hit = nir_iadd(&b, inst_id, nir_channel(&b, bary, 0));
+   nir_store_var(&b, acc, nir_iadd(&b, sum, hit), 1);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc),
+                    nir_imm_int64(&b, 0x10003040000ull),
+                    .align_mul = 4, .write_mask = 1);
+
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+   bool lowered = agx_nir_lower_gen1_ray_query(b.shader, &layout);
+   CHECK(lowered);
+
+   /* The outer loop header should carry only iter, acc, and rq_launched (3
+    * PHIs), with zero leaked candidate PHIs from either query. */
+   nir_loop *outer_loop = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_loop) {
+         outer_loop = nir_cf_node_as_loop(node);
+         break;
+      }
+   }
+   CHECK(outer_loop);
+   unsigned outer_phis = 0;
+   nir_foreach_phi(phi, nir_loop_first_block(outer_loop))
+      outer_phis++;
+   if (outer_phis > 3) {
+      fprintf(stderr, "Expected at most 3 outer-loop PHIs, found %u\n", outer_phis);
+      exit(EXIT_FAILURE);
+   }
+
+   /* Dead non-touch SCS loads must be removed while touch sweep loads stay. */
+   unsigned touch_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx ||
+             intr->intrinsic == nir_intrinsic_load_scs_uniform_agx) {
+            if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)
+               touch_loads++;
+            else if (nir_intrinsic_flags(intr) == 0)
+               CHECK(!nir_def_is_unused(&intr->def));
+         }
+      }
+   }
+   CHECK(touch_loads == 24);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+   CHECK(compiled);
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   ralloc_free(b.shader);
+   printf("Gen1_SEQUENTIAL_RAY_QUERY_LIVENESS_PASS outer_phis=%u touch=%u\n",
+          outer_phis, touch_loads);
 }
 
 int main(void) {
@@ -205,6 +362,7 @@ int main(void) {
  standard_ray_query(8, 2, true, false, false);
  standard_ray_query(1, 0, true, true, false);
  standard_ray_query(1, 0, true, true, true);
+ sequential_ray_query_liveness();
  glsl_type_singleton_decref();
  return 0;
 }

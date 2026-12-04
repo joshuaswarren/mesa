@@ -62,6 +62,10 @@ struct hk_mesh_info {
    uint64_t primitive_outputs;
    bool writes_cull_primitive;
 
+   /* G17P and M5: bytes of the spill pool slot each workgroup holds while
+    * its API body runs (agx_mesh_spill_claim()), 0 for none. */
+   uint32_t spill_B;
+
    
 
    bool reads_draw_id;

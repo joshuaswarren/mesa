@@ -206,6 +206,8 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    if (!rsc)
       return NULL;
 
+   rsc->desc_generation = 1;
+
    rsc->modifier = whandle->modifier == DRM_FORMAT_MOD_INVALID
                       ? DRM_FORMAT_MOD_LINEAR
                       : whandle->modifier;
@@ -357,7 +359,22 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    handle->format = rsrc->layout.format;
    handle->modifier = rsrc->modifier;
 
+   /* The frontend passes its context, which may be a u_threaded_context. */
+   if (ctx)
+      agx_submit_pending(agx_context(threaded_context_unwrap_sync(ctx)));
+
    return true;
+}
+
+static bool
+agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
+{
+   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
+    * shares its G17P profile, but direct copies win on compressed textures.
+    * A storage transition on the driver thread can change the modifier.
+    */
+   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
+          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
 }
 
 static bool
@@ -602,7 +619,7 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
 {
    const bool msaa = templ->nr_samples > 1;
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 &&
           (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
@@ -637,7 +654,7 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
               (dev->params.features &
                DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN10_2D_COMPRESSION) &&
+   return agx_chip_g17_m5(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
           templ->width0 >= 16 && templ->height0 >= 16 &&
@@ -790,6 +807,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    nresource = CALLOC_STRUCT(agx_resource);
    if (!nresource)
       return NULL;
+
+   nresource->desc_generation = 1;
 
    nresource->base.b = *templ;
    nresource->base.b.screen = screen;
@@ -1023,6 +1042,7 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    /* Swap the pointers, dropping a reference */
    agx_bo_unreference(dev, rsrc->bo);
    rsrc->bo = new_;
+   agx_resource_bump_desc_generation(rsrc);
    BITSET_ZERO(rsrc->invalidated_levels);
 
    /* Reemit descriptors using this resource */
@@ -1100,6 +1120,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
    dst->layout = src->layout;
    dst->modifier = src->modifier;
    dst->shadowed_bytes = 0;
+   agx_resource_bump_desc_generation(dst);
 
    BITSET_SET(dst->data_valid, 0);
    agx_valid_buffer_range_add(dst, 0, pdst->width0);
@@ -1313,7 +1334,7 @@ agx_blit_from_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.src.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 static void
@@ -1333,7 +1354,7 @@ agx_blit_to_staging(struct pipe_context *pctx, struct agx_transfer *trans)
    blit.mask = util_format_get_mask(blit.dst.format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
 
-   agx_blit(pctx, &blit);
+   agx_blit_render(pctx, &blit);
 }
 
 /*
@@ -1875,9 +1896,10 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_bo *old = rsrc->bo;
    rsrc->base.b.bind = new_res->base.b.bind;
    rsrc->layout = new_res->layout;
-   rsrc->modifier = new_res->modifier;
+   p_atomic_set(&rsrc->modifier, new_res->modifier);
    rsrc->bo = new_res->bo;
    new_res->bo = old;
+   agx_resource_bump_desc_generation(rsrc);
 
    /* Any sampler view or image already bound to a stage keeps pointing at rsrc,
     * so force descriptor re-upload after the BO/layout swap. */
@@ -1944,16 +1966,11 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
       agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
    }
    rsrc->base.is_shared = true;
-}
 
-static unsigned
-build_timestamp_offset(struct agx_batch *batch, unsigned offset)
-{
-   return (agx_batch_idx(batch) * sizeof(struct agx_timestamps)) + offset;
+   agx_submit_pending(agx_context(pctx));
+   agx_context(pctx)->batches.barrier_seqnum =
+      agx_context(pctx)->batches.seqnum;
 }
-
-#define timestamp_offset(batch, offs)                                          \
-   build_timestamp_offset(batch, offsetof(struct agx_timestamps, offs))
 
 /* Native G18 ZLS arrays use either 16-KiB pages (bit 0) or 128-byte
  * cachelines. The upper field stores units minus one. In particular, a
@@ -2146,6 +2163,11 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    if ((dev->debug & AGX_DBG_NOCLUSTER) && !agx_chip_native_hal200(dev->chip))
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
+   if (agx_chip_native_or_m5(dev->chip) &&
+       (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
+       !batch->prims_unknown && batch->known_prims <= 4)
+      c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+
    c->bg.rsrc_spec = (uint32_t)pipeline_clear.rsrc_spec;
    c->eot.rsrc_spec = (uint32_t)pipeline_store.rsrc_spec;
    c->partial_bg.rsrc_spec = (uint32_t)pipeline_load.rsrc_spec;
@@ -2239,8 +2261,8 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
         batch->ctx->timestamps)) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
-      c->ts_vtx.start.offset = timestamp_offset(batch, vtx_start);
-      c->ts_frag.end.offset = timestamp_offset(batch, frag_end);
+      c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
    }
 }
 
@@ -2394,11 +2416,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
    if (batch->timestamps.size > 0 || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
-      cmdbuf->ts.start.offset = timestamp_offset(batch, comp_start);
+      cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
       /* Always write comp_end so GL_TIME_ELAPSED queries on compute-only
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
-      cmdbuf->ts.end.offset = timestamp_offset(batch, comp_end);
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
    }
 }
 
@@ -2589,7 +2611,8 @@ agx_try_fast_clear_batch(struct agx_context *ctx, struct agx_batch *batch)
     * overwritten by its clear, matching agx_flush_render()'s
     * `batch->load & ~batch->clear`. */
    if (batch->cdm.bo || !batch->vdm.bo || !batch->initialized ||
-       batch->draws || batch->draw || !batch->clear ||
+       batch->draws || batch->draw || batch->known_prims ||
+       batch->prims_unknown || !batch->clear ||
        batch->resolve != batch->clear ||
        batch->key.resolve || batch->feedback || batch->native_rejected)
       return false;
@@ -2739,8 +2762,8 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
    }
 
-   agx_batch_submit(ctx, batch, has_cdm ? &compute : NULL,
-                    has_vdm ? &render : NULL);
+   agx_batch_queue_or_submit(ctx, batch, has_cdm ? &compute : NULL,
+                             has_vdm ? &render : NULL);
 }
 
 static void
@@ -2991,6 +3014,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    util_dynarray_init(&ctx->writer, ctx);
    util_dynarray_init(&ctx->global_buffers, ctx);
+   util_dynarray_init(&ctx->pending.batches, ctx);
 
    pctx->stream_uploader = u_upload_create_default(pctx);
    if (!pctx->stream_uploader) {
@@ -3810,7 +3834,9 @@ static void
 agx_resource_set_stencil(struct pipe_resource *prsrc,
                          struct pipe_resource *stencil)
 {
-   agx_resource(prsrc)->separate_stencil = agx_resource(stencil);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   rsrc->separate_stencil = agx_resource(stencil);
+   agx_resource_bump_desc_generation(rsrc);
 }
 
 static struct pipe_resource *
@@ -3983,6 +4009,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->resource_from_handle = agx_resource_from_handle;
    screen->resource_get_handle = agx_resource_get_handle;
    screen->resource_get_param = agx_resource_get_param;
+   screen->prefer_pbo_upload_draw = agx_prefer_pbo_upload_draw;
    screen->resource_create_with_modifiers = agx_resource_create_with_modifiers;
    screen->set_damage_region = agx_resource_set_damage_region;
    screen->get_timestamp = agx_get_timestamp;

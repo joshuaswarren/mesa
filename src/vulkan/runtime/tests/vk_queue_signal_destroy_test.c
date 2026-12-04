@@ -41,6 +41,7 @@ static int signal_in_gate;
 static int signal_gate_open;
 
 static int fail_next_submit_lost;
+static int sync_finished;
 
 static void
 require(bool condition, const char *message)
@@ -159,6 +160,7 @@ mock_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value
 static void
 mock_finish(struct vk_device *device, struct vk_sync *sync)
 {
+   p_atomic_set(&sync_finished, 1);
 }
 
 static VkResult
@@ -322,7 +324,6 @@ signal_gate_release_and_disarm(void)
 struct wait_idle_args {
    struct vk_queue *queue;
    VkResult result;
-   int done;
 };
 
 static int
@@ -330,7 +331,6 @@ wait_idle_thread(void *data)
 {
    struct wait_idle_args *args = data;
    args->result = vk_common_QueueWaitIdle(vk_queue_to_handle(args->queue));
-   p_atomic_set(&args->done, 1);
    return 0;
 }
 
@@ -420,7 +420,8 @@ init_device_and_threaded_queue(struct vk_physical_device *pdev,
    };
    vk_object_base_init(NULL, &device->base, VK_OBJECT_TYPE_DEVICE);
    device->_lost.reported = true;
-   list_inithead(&device->queues);
+   require(vk_device_queue_list_init(device) == VK_SUCCESS,
+           "queue list init failed");
 
    const VkDeviceQueueCreateInfo qinfo = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -434,6 +435,7 @@ init_device_and_threaded_queue(struct vk_physical_device *pdev,
 static void
 test_queue_wait_idle_destroy_race(struct vk_queue *q)
 {
+   p_atomic_set(&sync_finished, 0);
    driver_gate_arm();
 
    struct wait_idle_args args = { .queue = q };
@@ -442,16 +444,15 @@ test_queue_wait_idle_destroy_race(struct vk_queue *q)
            "thrd_create failed");
 
    wait_flag(&driver_in_gate, "QueueWaitIdle submit did not enter gate");
-   /* Give the waiter time to wake from vk_sync_wait and reach vk_sync_finish.
-    * Without synchronization, it frees & unmaps the internal sync while the
-    * submit thread is still inside driver_submit, causing a deterministic
-    * SIGSEGV in vk_sync_note_pending() once the gate opens.
+   /* The waiter may return while the submit path owns the marker. Check the
+    * lifetime of the guarded sync until the driver has released it.
     */
    sleep_ms(40);
-   const bool freed_early = p_atomic_read(&args.done) != 0;
+   const bool freed_early = p_atomic_read(&sync_finished) != 0;
 
    driver_gate_release_and_disarm();
    require(thrd_join(thr, NULL) == thrd_success, "thrd_join failed");
+   wait_flag(&sync_finished, "QueueWaitIdle retained its completed marker");
    require(!freed_early,
            "QueueWaitIdle freed its sync before vk_queue_submit_final finished");
    require(args.result == VK_SUCCESS, "QueueWaitIdle failed");
@@ -608,6 +609,7 @@ test_dropped_signal_destroy_race(void)
    init_device_and_threaded_queue(&pdev, &device, &q);
 
    p_atomic_set(&fail_next_submit_lost, 1);
+   p_atomic_set(&sync_finished, 0);
    signal_gate_arm();
 
    struct wait_idle_args args = { .queue = &q };
@@ -617,16 +619,18 @@ test_dropped_signal_destroy_race(void)
 
    wait_flag(&signal_in_gate, "dropped signal did not enter signal gate");
    sleep_ms(40);
-   const bool freed_early = p_atomic_read(&args.done) != 0;
+   const bool freed_early = p_atomic_read(&sync_finished) != 0;
 
    signal_gate_release_and_disarm();
    require(thrd_join(thr, NULL) == thrd_success, "thrd_join failed");
+   wait_flag(&sync_finished, "QueueWaitIdle retained its dropped marker");
    require(!freed_early,
            "QueueWaitIdle freed sync while dropped vk_sync_signal was active");
    require(args.result == VK_ERROR_DEVICE_LOST,
            "QueueWaitIdle did not observe device loss");
 
    vk_queue_finish(&q);
+   vk_device_queue_list_finish(&device);
    vk_object_base_finish(&device.base);
    printf("Dropped signal destroy race: PASS\n");
 }
@@ -649,6 +653,7 @@ main(void)
            "final QueueWaitIdle failed");
 
    vk_queue_finish(&q);
+   vk_device_queue_list_finish(&device);
    vk_object_base_finish(&device.base);
 
    test_dropped_signal_destroy_race();

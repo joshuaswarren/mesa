@@ -303,10 +303,11 @@ struct hk_agx3_refit_args {
 struct hk_m5_refit_args {
    /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
    VOID_REF retained;
-   VOID_REF metadata;
+   /* REFIT: destination span offset from the Vulkan AS base. */
+   uint64_t retained_offset;
    VOID_REF intermediate_bvh;
    REF(vk_ir_header) header;
-   /* PREPARE and REFIT: an arrival counter per IR node, 16 bytes apart. */
+   /* PREPARE and REFIT: one arrival word per internal IR node. */
    VOID_REF parents;
    uint32_t root_offset;
    uint32_t leaf_bound;
@@ -369,6 +370,40 @@ struct hk_m5_leaf_batch_args {
    REF(uint32_t) bases;
    uint32_t count;
    uint32_t padding;
+};
+
+/* Direct-to-native in-place M5 triangle BLAS refit
+ * (agx3_m5_legacy_direct_refit.comp): reads vertices directly from Vulkan
+ * geometry buffers, encodes native M5 leaf and inner nodes in place, and
+ * writes the BLAS envelope in a single dispatch. */
+struct hk_m5_direct_refit_task {
+   VOID_REF plan;
+   VOID_REF intermediate_bvh;
+   VOID_REF output_bvh;
+   REF(uint32_t) arrivals;
+   REF(uint32_t) node_status;
+   REF(uint32_t) envelope_status;
+   REF(vk_bvh_geometry_data) geometries;
+   uint64_t retained_offset;
+   uint64_t retained_bytes;
+   uint32_t root_offset;
+   uint32_t leaf_bound;
+   uint32_t node_bound;
+   uint32_t resource_id;
+   uint32_t geometry_count;
+   uint32_t first_group;
+   uint32_t group_count;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_m5_direct_refit_task, 8);
+#endif
+
+struct hk_m5_direct_refit_args {
+   REF(hk_m5_direct_refit_task) tasks;
+   uint32_t count;
+   uint32_t first_group;
 };
 
 /* Push constants of refit encoding. */
@@ -532,6 +567,18 @@ struct hk_agx3_envelope_args {
    uint32_t keep_retained;
    /* A refit: the prepare phase cleared the instance pointers already. */
    uint32_t refit;
+};
+
+struct hk_m5_envelope_args {
+   REF(hk_agx3_envelope_job) jobs;
+   REF(uint32_t) status;
+   uint32_t job_count;
+   uint32_t padding;
+   /* BUILD: the retained span for the single job, or zeros. */
+   uint64_t retained_offset;
+   uint64_t retained_bytes;
+   /* UPDATE: one refit task per job, in the same order. */
+   REF(hk_m5_refit_args) refits;
 };
 
 /* Scratch records for parallel binary-to-wide planning. Phases are separate
