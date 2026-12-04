@@ -2781,3 +2781,71 @@ TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
       EXPECT_EQ(e.b->shader->out->rodata.size_16, 4u);
    }
 }
+
+TEST(AGX3UniformAlu, M5ModifiedFmaKeepsNativeMinifloatsInline)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index z = agx_temp(b->shader, AGX_SIZE_32);
+
+   /* 1. Negated/abs multiplier with immediate addend (1.0 - x*y) stays inline. */
+   agx_instr *add_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    agx_neg(x), agx_abs(y),
+                                    agx_immediate_f(1.0f));
+   /* 2. Saturated modified multiplier with immediate addend stays inline. */
+   agx_instr *add_imm_sat = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        agx_neg(x), y, agx_immediate_f(0.5f));
+   add_imm_sat->saturate = true;
+   /* 3. Immediate multiplier with negated addend stays inline. */
+   agx_instr *mul_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    x, agx_immediate_f(0.5f), agx_neg(z));
+   /* 4. Two immediates with negated register folds sign into multiplier. */
+   agx_instr *two_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    agx_neg(x), agx_immediate_f(0.5f),
+                                    agx_immediate_f(1.0f));
+   /* 5. Saturated two-immediate materializes only multiplier, keeping addend. */
+   agx_instr *two_imm_sat = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        x, agx_immediate_f(0.5f),
+                                        agx_immediate_f(1.0f));
+   two_imm_sat->saturate = true;
+
+   agx_lower_uniform_sources(b->shader);
+
+   EXPECT_EQ(add_imm->src[2].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(add_imm->src[2].value, agx_immediate_f(1.0f).value);
+   EXPECT_TRUE(add_imm->src[0].neg);
+   EXPECT_TRUE(add_imm->src[1].abs);
+
+   EXPECT_EQ(add_imm_sat->src[2].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(add_imm_sat->src[2].value, agx_immediate_f(0.5f).value);
+
+   EXPECT_EQ(mul_imm->src[1].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(mul_imm->src[1].value, agx_immediate_f(0.5f).value);
+   EXPECT_TRUE(mul_imm->src[2].neg);
+
+   EXPECT_EQ(two_imm->src[1].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(two_imm->src[1].value, agx_immediate_f(-0.5f).value);
+   EXPECT_FALSE(two_imm->src[0].neg);
+   EXPECT_EQ(two_imm->src[2].type, AGX_INDEX_IMMEDIATE);
+
+   EXPECT_EQ(two_imm_sat->src[1].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(two_imm_sat->src[2].type, AGX_INDEX_IMMEDIATE);
+
+   unsigned mov_imms = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         mov_imms++;
+   }
+   EXPECT_EQ(mov_imms, 1u);
+
+   ralloc_free(mem);
+}

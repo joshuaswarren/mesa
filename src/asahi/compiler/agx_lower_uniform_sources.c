@@ -285,11 +285,30 @@ agx3_move_uniform_negation(agx_context *ctx, agx_instr *I)
    return I;
 }
 
-/* Modified M5 FMA uses the witnessed register-only modifier encoder.
- * Convert minifloats exactly before RA, preserving the one fused operation.
- * Unmodified immediate FMA keeps its existing compact operand forms. */
+static bool
+agx3_m5_fma_non_imm_src_ok(agx_index x, bool allow_uniform)
+{
+   return (x.type == AGX_INDEX_NORMAL ||
+           (allow_uniform && x.type == AGX_INDEX_UNIFORM)) &&
+          !x.memory && agx_channels(x) == 1 &&
+          (x.size == AGX_SIZE_32 || x.size == AGX_SIZE_16);
+}
+
+static bool
+agx3_m5_fma_plain_imm_ok(agx_index x)
+{
+   return x.type == AGX_INDEX_IMMEDIATE && !x.abs && !x.neg && !x.memory &&
+          x.value <= UINT8_MAX;
+}
+
+/* Keep minifloat immediates inline on modified M5 FMA forms that the packer
+ * encodes natively (agx3_falu_fma_addend_imm_width_mod,
+ * agx3_falu_fma_mul_imm_mod, and agx3_falu_fma_two_imm with multiplier sign
+ * folding), and materialize only immediates that have no native modified form.
+ */
 static void
-agx3_lower_m5_modified_fma_immediates(agx_context *ctx, agx_instr *I)
+agx3_lower_m5_modified_fma_immediates(agx_context *ctx, agx_instr *I,
+                                      bool indexed_tps)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        I->op != AGX_OPCODE_FFMA || I->nr_dests != 1 || I->nr_srcs != 3)
@@ -301,21 +320,86 @@ agx3_lower_m5_modified_fma_immediates(agx_context *ctx, agx_instr *I)
    if (!modified)
       return;
 
-   /* Native G17G terrain fragments saturate a*b + 0.5 with the
-    * minifloat addend in place (f51 = 32, f14 = 1, both multipliers plain
-    * GPRs): agx3_falu_fma_addend_imm_width_mod encodes exactly that, so
-    * keep the literal instead of rematerializing it before every use. */
-   if (I->saturate && I->dest[0].size == AGX_SIZE_32 &&
-       I->src[2].type == AGX_INDEX_IMMEDIATE && !I->src[2].abs &&
-       !I->src[2].neg) {
+   /* Keep register assignment stable for indexed TPS. Removing the literal
+    * temporaries can keep the address add from retiring the previous TPS
+    * generation, leaving LDTPS to require a separate scoreboard carrier. The
+    * original saturated register form already used the inline addend. */
+   if (indexed_tps && I->saturate && I->dest[0].size == AGX_SIZE_32 &&
+       agx3_m5_fma_plain_imm_ok(I->src[2])) {
       bool plain = true;
-      for (unsigned s = 0; s < 2; ++s) {
-         const agx_index x = I->src[s];
-         plain &= x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                  agx_channels(x) == 1 && !x.abs && !x.neg && !x.memory;
+      for (unsigned i = 0; i < 2; ++i) {
+         const agx_index src = I->src[i];
+         plain &= agx3_m5_fma_non_imm_src_ok(src, false) &&
+                  src.size == AGX_SIZE_32 && !src.abs && !src.neg;
       }
       if (plain)
          return;
+   }
+
+   const bool dest_ok = !indexed_tps && I->dest[0].type == AGX_INDEX_NORMAL &&
+                        !I->dest[0].memory && agx_channels(I->dest[0]) == 1 &&
+                        (I->dest[0].size == AGX_SIZE_32 ||
+                         I->dest[0].size == AGX_SIZE_16);
+
+   /* Allow uniform operands to coexist with an inline immediate only when no
+    * native M5 uniform FMA form could ever accept this instruction (saturate
+    * or abs), so we never inhibit uniform FMA promotion (`R*U+U`, `R.neg*U+U`,
+    * `R*U-R`, `R*U.neg+imm`) and cause an extra uniform-to-GPR copy. */
+   const bool any_abs = I->src[0].abs || I->src[1].abs || I->src[2].abs;
+   const bool allow_uniform = I->saturate || any_abs;
+
+   /* 1. Modified register multipliers with a plain minifloat addend
+    *    (e.g. `ffma a.neg, b, #1.0` or `ffma.sat a.neg, b, #0.5`):
+    *    agx3_falu_fma_addend_imm_width_mod / _narrow_m5 encode all multiplier
+    *    abs/neg/width modifiers and saturation directly. */
+   if (dest_ok && agx3_m5_fma_plain_imm_ok(I->src[2]) &&
+       agx3_m5_fma_non_imm_src_ok(I->src[0], allow_uniform) &&
+       agx3_m5_fma_non_imm_src_ok(I->src[1], allow_uniform))
+      return;
+
+   /* 2. Exactly one plain minifloat multiplier with non-immediate partner and
+    *    addend: agx3_falu_fma_mul_imm_mod / _narrow_m5 encode partner abs/neg
+    *    (folding partner neg into the minifloat), addend abs/neg, narrow
+    *    widths, and saturation directly. */
+   const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+   const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
+   if (dest_ok && imm0 != imm1 && I->src[2].type != AGX_INDEX_IMMEDIATE) {
+      const unsigned imm_idx = imm0 ? 0 : 1;
+      const unsigned reg_idx = imm_idx ^ 1;
+      if (agx3_m5_fma_plain_imm_ok(I->src[imm_idx]) &&
+          agx3_m5_fma_non_imm_src_ok(I->src[reg_idx], allow_uniform) &&
+          agx3_m5_fma_non_imm_src_ok(I->src[2], allow_uniform))
+         return;
+   }
+
+   /* 3. Two plain minifloat immediates (one multiplier and the addend):
+    *    fold a negated register multiplicand into the minifloat multiplier
+    *    ((-a) * k == a * (-k) bitwise), leaving an unmodified two-immediate
+    *    FMA when no other modifier remains, or materializing only the
+    *    multiplier so the addend stays inline via case 1. */
+   if (dest_ok && imm0 != imm1 && agx3_m5_fma_plain_imm_ok(I->src[2])) {
+      const unsigned imm_idx = imm0 ? 0 : 1;
+      const unsigned reg_idx = imm_idx ^ 1;
+      if (agx3_m5_fma_plain_imm_ok(I->src[imm_idx]) &&
+          agx3_m5_fma_non_imm_src_ok(I->src[reg_idx], true)) {
+         if (I->src[reg_idx].neg) {
+            I->src[imm_idx].value ^= 0x80;
+            I->src[reg_idx].neg = false;
+         }
+         if (!I->saturate && !I->src[reg_idx].abs &&
+             I->dest[0].size == AGX_SIZE_32 &&
+             I->src[reg_idx].size == AGX_SIZE_32)
+            return;
+         if (I->dest[0].size == AGX_SIZE_16 &&
+             I->src[reg_idx].size == AGX_SIZE_32)
+            return;
+
+         /* Materialize only the multiplier; the addend stays inline. */
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         uint32_t bits = fui(agx_minifloat_decode(I->src[imm_idx].value));
+         I->src[imm_idx] = agx_mov_imm(&b, 32, bits);
+         return;
+      }
    }
 
    agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -981,8 +1065,20 @@ agx_lower_uniform_sources(agx_context *ctx)
       agx_isa_is_agx3(ctx->key->dev.encoding)
          ? calloc(nr_widened, sizeof(*widened)) : NULL;
 
+   bool indexed_tps = false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       ctx->scratch_size_B) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD &&
+             I->src[0].type != AGX_INDEX_IMMEDIATE) {
+            indexed_tps = true;
+            break;
+         }
+      }
+   }
+
    agx_foreach_instr_global_safe(ctx, I) {
-      agx3_lower_m5_modified_fma_immediates(ctx, I);
+      agx3_lower_m5_modified_fma_immediates(ctx, I, indexed_tps);
 
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
          I = agx3_move_uniform_negation(ctx, I);
