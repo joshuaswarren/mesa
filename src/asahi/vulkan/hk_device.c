@@ -542,31 +542,70 @@ struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
-   struct agx_bo *bo = NULL;
+
+   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
+    * outside heap->lock so we neither stall concurrent shader uploads nor
+    * discard the active chunk's remaining USC window space. */
+   if (size > HK_CODE_CHUNK_SIZE) {
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+                       "Shader code");
+      if (!bo || !agx_bo_map(bo)) {
+         agx_bo_unreference(&dev->dev, bo);
+         return NULL;
+      }
+      *offset = 0;
+      return bo;
+   }
 
    simple_mtx_lock(&heap->lock);
    uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (!heap->chunk || size > heap->chunk->size ||
-       at > heap->chunk->size - size) {
-      struct agx_bo *chunk =
-         agx_bo_create(&dev->dev, MAX2(HK_CODE_CHUNK_SIZE, size), 0,
-                       AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
-      if (!chunk || !agx_bo_map(chunk)) {
-         agx_bo_unreference(&dev->dev, chunk);
-         goto out;
-      }
-      agx_bo_unreference(&dev->dev, heap->chunk);
-      heap->chunk = chunk;
-      at = 0;
+   if (likely(heap->chunk && size <= heap->chunk->size &&
+              at <= heap->chunk->size - size)) {
+      heap->offset = at + size;
+      *offset = at;
+      struct agx_bo *bo = heap->chunk;
+      agx_bo_reference(bo);
+      simple_mtx_unlock(&heap->lock);
+      return bo;
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
+    * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
+   struct agx_bo *new_chunk =
+      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+   if (!new_chunk || !agx_bo_map(new_chunk)) {
+      agx_bo_unreference(&dev->dev, new_chunk);
+      return NULL;
    }
 
-   heap->offset = at + size;
-   *offset = at;
-   bo = heap->chunk;
-   agx_bo_reference(bo);
-
-out:
+   struct agx_bo *drop_bo = NULL;
+   struct agx_bo *bo = NULL;
+   simple_mtx_lock(&heap->lock);
+   at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
+   if (heap->chunk && size <= heap->chunk->size &&
+       at <= heap->chunk->size - size) {
+      /* Another thread installed a fresh chunk while we were allocating. */
+      heap->offset = at + size;
+      *offset = at;
+      bo = heap->chunk;
+      agx_bo_reference(bo);
+      drop_bo = new_chunk;
+   } else {
+      drop_bo = heap->chunk;
+      heap->chunk = new_chunk;
+      heap->offset = size;
+      *offset = 0;
+      bo = new_chunk;
+      agx_bo_reference(bo);
+   }
    simple_mtx_unlock(&heap->lock);
+
+   if (drop_bo)
+      agx_bo_unreference(&dev->dev, drop_bo);
+
    return bo;
 }
 
@@ -1355,7 +1394,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->heap_lock, mtx_plain);
    simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
    list_inithead(&dev->sparse_buffers.list);
-   simple_mtx_init(&dev->shader_binary_cache.lock, mtx_plain);
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+   dev->shader_binary_cache.count = 0;
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);

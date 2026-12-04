@@ -638,6 +638,7 @@ main(void)
    simple_mtx_init(&dev->dev.bo_mmap_lock, mtx_plain);
    simple_mtx_init(&dev->dev.bo_cache.lock, mtx_plain);
    simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
+   simple_mtx_init(&dev->dev.usc_vma_lock, mtx_plain);
    list_inithead(&dev->dev.bo_cache.lru);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->dev.bo_cache.buckets); ++i)
       list_inithead(&dev->dev.bo_cache.buckets[i]);
@@ -1139,6 +1140,7 @@ main(void)
    simple_mtx_destroy(&dev->host_alias.cmd_lock);
    simple_mtx_destroy(&dev->host_alias.lock);
    util_vma_heap_finish(&dev->dev.main_heap);
+   simple_mtx_destroy(&dev->dev.usc_vma_lock);
    simple_mtx_destroy(&dev->dev.vma_lock);
    simple_mtx_destroy(&dev->dev.bo_cache.lock);
    simple_mtx_destroy(&dev->dev.bo_mmap_lock);

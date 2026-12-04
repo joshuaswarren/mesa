@@ -171,6 +171,7 @@ init_mock_device(struct agx_device *dev)
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
 
    list_inithead(&dev->bo_cache.lru);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
@@ -203,6 +204,7 @@ finish_mock_device(struct agx_device *dev)
    simple_mtx_destroy(&dev->bo_cache.lock);
    simple_mtx_destroy(&dev->bo_map_lock);
    simple_mtx_destroy(&dev->bo_mmap_lock);
+   simple_mtx_destroy(&dev->usc_vma_lock);
    simple_mtx_destroy(&dev->vma_lock);
 }
 
