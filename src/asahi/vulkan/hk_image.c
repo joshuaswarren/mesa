@@ -494,12 +494,15 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
       if (!format_list || format_list->viewFormatCount == 0) {
          /* Without a list any compatible format may view the image, and
-          * compressed data only decodes through its own channel layout. The
-          * hk_mutable_format_srgb_pair application option asserts that only
-          * the format's sRGB/UNORM twin (same channels) will. */
+          * compressed data only decodes through its own channel layout. Admit
+          * formats whose entire supported Vulkan compatibility class shares
+          * one AIL channel layout (8-bit R8, 128-bit RGBA32, depth/stencil),
+          * or when hk_mutable_format_srgb_pair asserts only sRGB/UNORM twins
+          * will view the image. */
          const bool has_twin = util_format_srgb(p_format) != PIPE_FORMAT_NONE ||
                                util_format_is_srgb(p_format);
-         if (!srgb_pair_views || !has_twin)
+         if (!hk_format_mutable_class_always_compatible(api_format) &&
+             (!srgb_pair_views || !has_twin))
             return false;
       }
 
@@ -623,6 +626,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
 
@@ -652,12 +656,22 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R16G16_SINT: bit = 256; break;
    case VK_FORMAT_R8G8B8A8_SNORM:
    case VK_FORMAT_R8G8B8A8_UINT:
-   case VK_FORMAT_R8G8B8A8_SINT: bit = 512; break;
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: bit = 512; break;
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
    case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
-   case VK_FORMAT_B8G8R8A8_UNORM: bit = 8192; break;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB: bit = 8192; break;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
    case VK_FORMAT_R8G8_UINT:
@@ -683,8 +697,11 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    default: return false;
    }
    /* A mutable image's views may be FLOAT when the image is not: the list
-    * check in hk_can_compress() keeps them to the image's channel layout. */
-   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list)
+    * check in hk_can_compress() keeps them to the image's channel layout, and
+    * single-channel-layout classes (R8, RGBA32) have no image atomics in any
+    * view format. */
+   if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list &&
+       !hk_format_mutable_class_always_compatible(info->format))
       return false;
    return (HK_M5_STORAGE_COMPRESSION_DEFAULT & bit) != 0;
 }
@@ -745,8 +762,11 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
       const struct VkImageFormatListCreateInfo *list =
          pNext ? vk_find_struct_const(pNext, IMAGE_FORMAT_LIST_CREATE_INFO)
                : NULL;
-      if (!list || !list->viewFormatCount)
-         return false;
+      if (!list || !list->viewFormatCount) {
+         if (!hk_format_mutable_class_always_compatible(format))
+            return false;
+         return true;
+      }
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
          if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
@@ -826,7 +846,8 @@ hk_interchange_supported(const struct agx_device *dev, VkFormat format,
          return false;
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
-         if (!ail_formats_compatible(
+         if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
+             !ail_formats_compatible(
                 p_format, hk_format_to_pipe_format(list->pViewFormats[i])))
             return false;
       }

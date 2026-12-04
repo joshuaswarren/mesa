@@ -166,6 +166,38 @@ hk_g17p_compression_depth_format(VkFormat format)
           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
+/* Whether every Vulkan-supported image-view format in `format`'s Vulkan
+ * compatibility class shares the exact same AIL compression channel layout.
+ * Under VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT without a VkImageFormatListCreateInfo:
+ *  - 8-bit formats: Borealis exposes no R4G4 or scaled/A8 formats, so every
+ *    legal view has AGX_CHANNELS_R8.
+ *  - 128-bit uncompressed formats: Borealis exposes no 64-bit-channel formats
+ *    (and uncompressed images cannot be viewed as block-compressed formats), so
+ *    every legal view has AGX_CHANNELS_R32G32B32A32.
+ *  - Depth/stencil formats: each is its own singleton compatibility class in
+ *    the Vulkan spec. */
+static inline bool
+hk_format_mutable_class_always_compatible(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8_SRGB:
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+   case VK_FORMAT_S8_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Mesa-private WSI image marker (src/vulkan/wsi/wsi_common_private.h). */
 #define HK_G17P_WSI_IMAGE_CREATE_INFO_MESA ((VkStructureType)1000001002)
 
@@ -626,12 +658,21 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
    const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
+      const void *following;
       memcpy(&type, next, sizeof(type));
-      if (type != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
+             sizeof(following));
+      if (type == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+         format_list = next;
+      } else if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         VkExternalMemoryImageCreateInfo external;
+         memcpy(&external, next, sizeof(external));
+         if (external.handleTypes)
+            return false;
+      } else {
          return false;
-      format_list = next;
-      memcpy(&next, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(next));
+      }
+      next = following;
    }
 
    if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
