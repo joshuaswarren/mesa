@@ -855,6 +855,9 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    agx_block **blocks = calloc(MAX2(nr_blocks, 1), sizeof(*blocks));
    struct licm_loop *loops = calloc(MAX2(nr_blocks, 1), sizeof(*loops));
    unsigned nr_loops = 0;
+   bool progress = false;
+   if (!blocks || !loops)
+      goto out_loops;
 
    agx_foreach_block(ctx, block)
       blocks[block->index] = block;
@@ -875,11 +878,8 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
       }
    }
 
-   if (!nr_loops) {
-      free(blocks);
-      free(loops);
-      return false;
-   }
+   if (!nr_loops)
+      goto out_loops;
 
    /* Innermost first: an operand hoisted out of an inner loop lands in the
     * outer loop's body and is considered again there. */
@@ -887,6 +887,20 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
 
    agx_index *replace = calloc(MAX2(ctx->alloc, 1), sizeof(*replace));
    unsigned *def_block_idx = malloc(MAX2(ctx->alloc, 1) * sizeof(*def_block_idx));
+   BITSET_WORD *pinned = BITSET_CALLOC(MAX2(ctx->alloc, 1));
+   unsigned *orig_block_demand =
+      ctx->has_spill_pcopy_reserved
+         ? calloc(MAX2(nr_blocks, 1), sizeof(*orig_block_demand))
+         : NULL;
+   unsigned *cur_block_demand =
+      ctx->has_spill_pcopy_reserved
+         ? calloc(MAX2(nr_blocks, 1), sizeof(*cur_block_demand))
+         : NULL;
+   if (!replace || !def_block_idx || !pinned ||
+       (ctx->has_spill_pcopy_reserved &&
+        (!orig_block_demand || !cur_block_demand)))
+      goto out_alloc;
+
    for (unsigned i = 0; i < MAX2(ctx->alloc, 1); ++i)
       def_block_idx[i] = UINT32_MAX;
    agx_foreach_block(ctx, block) {
@@ -897,15 +911,6 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
          }
       }
    }
-   BITSET_WORD *pinned = BITSET_CALLOC(MAX2(ctx->alloc, 1));
-   unsigned *orig_block_demand =
-      ctx->has_spill_pcopy_reserved
-         ? calloc(MAX2(nr_blocks, 1), sizeof(*orig_block_demand))
-         : NULL;
-   unsigned *cur_block_demand =
-      ctx->has_spill_pcopy_reserved
-         ? calloc(MAX2(nr_blocks, 1), sizeof(*cur_block_demand))
-         : NULL;
    bool liveness_valid = false;
    agx_foreach_instr_global(ctx, I) {
       if (!plain_use(I)) {
@@ -920,7 +925,6 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    util_dynarray_init(&moves, NULL);
    util_dynarray_init(&rewrites, NULL);
    util_dynarray_init(&merged, NULL);
-   bool progress = false;
    unsigned shader_greedy_trials = 0;
 
    for (unsigned l = 0; l < nr_loops; ++l) {
@@ -1138,11 +1142,14 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    util_dynarray_fini(&merged);
    util_dynarray_fini(&rewrites);
    util_dynarray_fini(&moves);
+
+out_alloc:
    free(cur_block_demand);
    free(orig_block_demand);
    free(pinned);
    free(def_block_idx);
    free(replace);
+out_loops:
    free(loops);
    free(blocks);
    return progress;
