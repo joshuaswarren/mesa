@@ -400,3 +400,212 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleReordersIndepLoadsWhenSpil
    EXPECT_GT(before_peak, 240);
    EXPECT_LT(after_peak, 64);
 }
+
+static int64_t
+block_excess_halves(agx_context *ctx, agx_block *block, int budget)
+{
+   agx_compute_liveness(ctx);
+   std::vector<uint8_t> size16(MAX2(ctx->alloc, 1u), 0);
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         size16[I->dest[d].value] = agx_index_size_16(I->dest[d]);
+   }
+   std::vector<bool> live(MAX2(ctx->alloc, 1u), false);
+   int out = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      live[v] = true;
+      out += size16[v];
+   }
+   int pressure = 0;
+   int64_t excess = 0;
+   agx_foreach_instr_in_block_rev(block, I) {
+      int delta = 0;
+      agx_foreach_ssa_dest(I, d) {
+         if (live[I->dest[d].value])
+            delta -= agx_index_size_16(I->dest[d]);
+      }
+      agx_foreach_ssa_src(I, s) {
+         bool dupe = false;
+         for (unsigned i = 0; i < s; ++i) {
+            if (agx_is_equiv(I->src[i], I->src[s])) {
+               dupe = true;
+               break;
+            }
+         }
+         if (!dupe && !live[I->src[s].value])
+            delta += agx_index_size_16(I->src[s]);
+      }
+      pressure += delta;
+      if (out + pressure > budget)
+         excess += (int64_t)(out + pressure - budget);
+      agx_foreach_ssa_dest(I, d)
+         live[I->dest[d].value] = false;
+      agx_foreach_ssa_src(I, s)
+         live[I->src[s].value] = true;
+   }
+   return excess;
+}
+
+static std::vector<agx_instr *>
+block_instr_order(agx_block *block)
+{
+   std::vector<agx_instr *> order;
+   agx_foreach_instr_in_block(block, I)
+      order.push_back(I);
+   return order;
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
+{
+   /* Wide independent non-coherent device loads consumed in reverse order
+    * cannot be sunk while loads stay serialized in the DAG. The retry with
+    * independent load reordering is gated to AGX3B/AGX3C so AGX2 preserves
+    * its baseline schedule verbatim. */
+   struct target_case {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+      bool expect_reorder;
+   };
+   const target_case cases[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE, true},
+   };
+
+   for (const target_case &tc : cases) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, tc.encoding, tc.chip, 64);
+      agx_context *ctx = b->shader;
+      ctx->stage = tc.stage;
+      ctx->nir->info.stage = tc.stage;
+      agx_block *blk = agx_start_block(ctx);
+
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      const unsigned N = 36;
+      agx_index loads[N];
+      for (unsigned i = 0; i < N; ++i) {
+         loads[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, loads[i], base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0xf, 0, false);
+      }
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = N; i-- > 0;) {
+         agx_instr *sp = agx_split(b, 4, loads[i]);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_iadd(b, acc, sp->dest[c], 0);
+      }
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before");
+      const auto before_order = block_instr_order(blk);
+      const int before_peak = block_peak_halves(ctx, blk);
+      ASSERT_GT(before_peak, 256);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after");
+
+      const auto after_order = block_instr_order(blk);
+      const int after_peak = block_peak_halves(ctx, blk);
+
+      if (tc.expect_reorder) {
+         EXPECT_LT(after_peak, 64);
+         EXPECT_NE(after_order, before_order);
+      } else {
+         EXPECT_EQ(after_peak, before_peak);
+         EXPECT_EQ(after_order, before_order);
+      }
+   }
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAgx3)
+{
+   /* A block with an irreducible live-in peak above the register budget and
+    * a separate grouped-def range hits the exact same peak under bottom-up
+    * scheduling, but with lower integrated spill-budget excess. Equal-peak
+    * tie-breaking is gated to AGX3B/AGX3C so AGX2 keeps the original order. */
+   struct target_case {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+      bool expect_tiebreak;
+   };
+   const target_case cases[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE, true},
+   };
+
+   for (const target_case &tc : cases) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, tc.encoding, tc.chip, 64);
+      agx_context *ctx = b->shader;
+      ctx->stage = tc.stage;
+      ctx->nir->info.stage = tc.stage;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *body = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, exit);
+
+      /* Hold 135 32-bit values (270 halves > 256) live across body, plus 10
+       * live-in values (20 halves) that pin body's irreducible peak. */
+      b->cursor = agx_after_block(entry);
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 135; ++i)
+         held.push_back(agx_mov_imm(b, 32, 1000 + i));
+      std::vector<agx_index> pin;
+      for (unsigned i = 0; i < 10; ++i)
+         pin.push_back(agx_mov_imm(b, 32, 2000 + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (agx_index v : pin)
+         acc = agx_iadd(b, acc, v, 0);
+
+      /* 6 grouped defs (+12 halves < +20 pin peak) whose sinking keeps peak
+       * tied while reducing integrated excess above the spill budget. */
+      std::vector<agx_index> grouped;
+      for (unsigned i = 0; i < 6; ++i)
+         grouped.push_back(agx_mov_imm(b, 32, 3000 + i));
+      for (agx_index v : grouped)
+         acc = agx_iadd(b, acc, v, 0);
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc;
+      for (agx_index h : held)
+         out = agx_iadd(b, out, h, 0);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before");
+      const auto before_order = block_instr_order(body);
+      const int before_peak = block_peak_halves(ctx, body);
+      const int64_t before_excess = block_excess_halves(ctx, body, 256);
+      ASSERT_GT(before_peak, 256);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after");
+
+      const auto after_order = block_instr_order(body);
+      const int after_peak = block_peak_halves(ctx, body);
+      const int64_t after_excess = block_excess_halves(ctx, body, 256);
+
+      EXPECT_EQ(after_peak, before_peak);
+      if (tc.expect_tiebreak) {
+         EXPECT_LT(after_excess, before_excess);
+         EXPECT_NE(after_order, before_order);
+      } else {
+         EXPECT_EQ(after_excess, before_excess);
+         EXPECT_EQ(after_order, before_order);
+      }
+   }
+}

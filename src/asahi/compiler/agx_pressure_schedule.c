@@ -480,8 +480,8 @@ static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
 
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
-                        struct util_dynarray *all_nodes, signed spill_budget,
-                        signed *out_peak)
+                        struct util_dynarray *all_nodes, bool break_peak_ties,
+                        signed spill_budget, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -506,7 +506,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    agx_foreach_instr_in_block_rev(block, I) {
       pressure += calculate_pressure_delta_dense(I, s->live);
       orig_max_pressure = MAX2(pressure, orig_max_pressure);
-      if (live_out_halves + pressure > spill_budget)
+      if (break_peak_ties && live_out_halves + pressure > spill_budget)
          orig_excess += (int64_t)(live_out_halves + pressure - spill_budget);
       sched_liveness_update_dense(s->live, I);
    }
@@ -585,7 +585,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
-      if (live_out_halves + pressure > spill_budget)
+      if (break_peak_ties && live_out_halves + pressure > spill_budget)
          sched_excess += (int64_t)(live_out_halves + pressure - spill_budget);
       dag_prune_head(s->dag, &node->dag);
 
@@ -596,12 +596,14 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    if (out_peak)
       *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
 
-   /* Bail if it looks like it's worse. Break equal-peak ties by lower
-    * integrated spill-budget excess so multi-barrier blocks that still hit
-    * the same single peak still benefit from lower pressure in other ranges. */
+   /* Bail if it looks like it's worse. On AGX3B/AGX3C, break equal-peak ties
+    * by lower integrated spill-budget excess so multi-barrier blocks that
+    * still hit the same single peak still benefit from lower pressure in
+    * other ranges. */
    const bool improved =
       max_pressure < orig_max_pressure ||
-      (max_pressure == orig_max_pressure && sched_excess < orig_excess);
+      (break_peak_ties && max_pressure == orig_max_pressure &&
+       sched_excess < orig_excess);
    if (!improved) {
       free(schedule);
       return;
@@ -653,10 +655,10 @@ agx_pressure_schedule(agx_context *ctx)
       .touched_end = 0,
    };
 
+   const bool is_agx3 =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
    const signed spill_budget =
-      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding)
-         ? (signed)agx_ilp_effective_register_budget(ctx)
-         : 256;
+      is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx) : 0;
 
    agx_foreach_block(ctx, block) {
       if (list_is_empty(&block->instructions) ||
@@ -664,11 +666,13 @@ agx_pressure_schedule(agx_context *ctx)
          continue;
 
       bool has_matmad = false;
-      agx_foreach_instr_in_block(block, I) {
-         if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
-             I->op == AGX_OPCODE_MATMAD8_AGX3) {
-            has_matmad = true;
-            break;
+      if (is_agx3) {
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+                I->op == AGX_OPCODE_MATMAD8_AGX3) {
+               has_matmad = true;
+               break;
+            }
          }
       }
 
@@ -681,17 +685,20 @@ agx_pressure_schedule(agx_context *ctx)
          continue;
 
       signed block_peak = 0;
-      pressure_schedule_block(ctx, block, &sctx, &all_nodes, spill_budget, &block_peak);
+      pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
+                              spill_budget, &block_peak);
 
-      /* If a non-matmad block still exceeds the active register budget and
-       * would spill, retry with independent non-coherent load reordering so
-       * pressure scheduling can shrink live load ranges before RA. */
-      if (!has_matmad && block_peak > spill_budget) {
+      /* If an AGX3B/AGX3C non-matmad block still exceeds the active register
+       * budget and would spill, retry with independent non-coherent load
+       * reordering so pressure scheduling can shrink live load ranges before
+       * RA. */
+      if (is_agx3 && !has_matmad && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
-            pressure_schedule_block(ctx, block, &sctx, &all_nodes, spill_budget, &block_peak);
+            pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                    spill_budget, &block_peak);
       }
    }
 
