@@ -621,9 +621,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
          if (dev->dev.replay_heap_initialized)
             va_flags |= AGX_VA_CAPTURE_REPLAY;
-         /* A kernel that reclaims is asked without a check above, so as in
-          * agx_bo_create_checked(), a refusal evicts the idle cached BOs and
-          * tries once more. A failed agx_bo_create_at() frees its address. */
+         /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
+          * cached BOs and tries once more; with bit 49 this is the only
+          * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt)
                agx_bo_cache_evict_all(&dev->dev);
