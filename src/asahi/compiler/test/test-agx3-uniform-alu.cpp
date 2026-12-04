@@ -3119,3 +3119,52 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
 
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, AGX3BMultiBlockTexturePublicationFusion)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   /* Create a two-block CFG so list_length(&ctx->blocks) > 1. */
+   agx_block *b0 = b->cursor.block;
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+
+   b->cursor = agx_after_block(b0);
+   agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index r2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_imm_to(b, r0, 0x3f800000);
+   agx_mov_imm_to(b, r1, 0x40000000);
+   agx_mov_imm_to(b, r2, 0x40400000);
+
+   /* Inside b1, fuse an FADD + PERSP_MUL_AGX3 coordinate pair into a scalar
+    * texture publication without staging copies. */
+   b->cursor = agx_after_block(b1);
+   agx_index u = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *add = agx_fadd_to(b, u, r0, r1);
+   agx_instr *pmul = agx_persp_mul_agx3_to(b, v, r0, r2, 2);
+   agx_instr *pub =
+      agx_publish_texture_scalar_agx3(b, u, v, agx_null(), 1);
+   agx_index res = agx_get_vec_index(1, AGX_SIZE_32, 2);
+   res.type = AGX_INDEX_RESOURCE;
+   agx_texture_sample_to(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), res,
+                         agx_immediate(0), agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_null(), AGX_DIM_2D,
+                         AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                         AGX_GATHER_NONE, false);
+
+   EXPECT_TRUE(agx3_fuse_fma_texture_publications(b->shader));
+   EXPECT_TRUE(add->agx3_tex_coord_stage);
+   EXPECT_TRUE(add->agx3_tex_coord_start);
+   EXPECT_TRUE(pmul->agx3_tex_coord_stage);
+   EXPECT_TRUE(pub->agx3_tex_coords_staged);
+   EXPECT_TRUE(agx_is_null(pub->src[0]));
+   EXPECT_TRUE(agx_is_null(pub->src[1]));
+   ralloc_free(mem);
+}

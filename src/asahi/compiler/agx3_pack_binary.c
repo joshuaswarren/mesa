@@ -1580,20 +1580,48 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       uint16_t src[3] = {0};
       bool live[3] = {0}, discard[3] = {0};
       const bool uniform0 = I->src[1].type == AGX_INDEX_UNIFORM;
+      const bool imm0 = fma && enc == AGX_ISA_ENCODING_AGX3B &&
+                        I->src[1].type == AGX_INDEX_IMMEDIATE;
       for (unsigned s = 1; s < I->nr_srcs; ++s) {
          agx_index x = I->src[s];
-         if (x.size != AGX_SIZE_32 || agx_channels(x) != 1 || x.abs ||
-             x.neg || x.memory ||
-             !(agx3_src_is_register(x) || (fma && s == 1 && uniform0)))
+         const bool is_imm0 = imm0 && s == 1;
+         if (x.size != (is_imm0 ? AGX_SIZE_16 : AGX_SIZE_32) ||
+             agx_channels(x) != 1 || x.abs || x.neg || x.memory ||
+             !(agx3_src_is_register(x) ||
+               (fma && s == 1 && (uniform0 || imm0))))
             return false;
          src[s - 1] = x.value;
-         if (x.type != AGX_INDEX_UNIFORM) {
+         if (x.type != AGX_INDEX_UNIFORM && x.type != AGX_INDEX_IMMEDIATE) {
             discard[s - 1] = x.discard || x.kill;
             live[s - 1] = x.cache && !discard[s - 1];
          }
       }
-      if (!agx3_stage_vertex_alu(enc, fma, staging_half, slot, src,
-                                uniform0, live, discard, wait_mask, bytes, &len))
+      bool ok = false;
+      if (imm0 && src[0] == agx_minifloat_encode(1.0f)) {
+         const uint16_t add_src[2] = {src[1], src[2]};
+         const enum agx3_alu_hint add_hints[2] = {
+            discard[1] ? AGX3_ALU_HINT_DISCARD
+            : live[1]  ? AGX3_ALU_HINT_CACHE
+                       : AGX3_ALU_HINT_NONE,
+            discard[2] ? AGX3_ALU_HINT_DISCARD
+            : live[2]  ? AGX3_ALU_HINT_CACHE
+                       : AGX3_ALU_HINT_NONE,
+         };
+         ok = agx3_alu_fadd_stage(enc, staging_half, slot, add_src, add_hints,
+                                  wait_mask, bytes, &len);
+      }
+      if (!ok) {
+         const enum agx3_stage_fma_source source0 =
+            uniform0 ? AGX3_STAGE_FMA_UNIFORM
+            : imm0   ? AGX3_STAGE_FMA_IMMEDIATE
+                     : AGX3_STAGE_FMA_REGISTER;
+         ok = fma ? agx3_stage_fma(enc, staging_half, slot, src, source0,
+                                   live, discard, wait_mask, bytes, &len)
+                  : agx3_stage_vertex_alu(enc, false, staging_half, slot, src,
+                                          false, live, discard, wait_mask,
+                                          bytes, &len);
+      }
+      if (!ok)
          return false;
    } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
                                       I->src[1].kill, slot, wait_mask, bytes, &len)) {
@@ -14237,6 +14265,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 active_coord_resource == UINT32_MAX || !I->imm ||
                 I->imm > resource_capacity || publication_values[I->imm])
                AGX3_PACK_FAIL();
+            resources[active_coord_resource].fixed_base = UINT16_MAX;
             publication_values[I->imm] = active_coord_resource + 1;
             active_coord_resource = UINT32_MAX;
             continue;
