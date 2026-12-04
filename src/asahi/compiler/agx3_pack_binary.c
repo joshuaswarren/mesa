@@ -8638,41 +8638,6 @@ agx3_fuse_compact_minifloat_wait(struct util_dynarray *emission,
    return true;
 }
 
-/* Allocate the actual operand footprint from the sampler-private register
- * file. Lifetimes follow the consuming operations' scoreboard slots, shared
- * with texel fetches and image writes, rather than three fixed sample groups.
- * The caller has already retired I's complete operand/result wait and has not
- * started its staging or result write, so I's result is a ready carrier.
- */
-static bool
-agx3_allocate_staging(struct util_dynarray *emission,
-                      enum agx_isa_encoding enc, const agx_instr *I,
-                      struct agx3_staging_banks *banks,
-                      uint16_t *outstanding, uint8_t slot,
-                      unsigned span, unsigned avoid_end,
-                      uint64_t reserved_halves, uint16_t *base)
-{
-   uint16_t waits;
-   /* Eight-half sample banks (2D-array layer + comparison, packed per-lane
-    * LOD, 3D) align to eight halves so consecutive banks stay disjoint and
-    * satisfy PACK_SMPIR's bank alignment on both AGX3B and AGX3C. Ordinary
-    * four-half coordinates keep their native four-half alignment. */
-   const unsigned alignment = span >= 8 ? 8 : 4;
-   if (!agx3_staging_plan_above_reserved(banks, span, alignment,
-                                         AGX3_STAGING_HALFS, avoid_end,
-                                         reserved_halves, base, &waits))
-      return false;
-
-   if (waits) {
-      if (!agx3_retire_result_wait(emission, enc, I, waits))
-         return false;
-      *outstanding &= (uint16_t)~waits;
-      *outstanding |= (uint16_t)(1u << (slot - 1));
-      agx3_staging_forget(banks, waits);
-   }
-   return true;
-}
-
 /* An operand wait covers the instruction's inputs and overwritten destination,
  * not an arbitrary r0. An r0 identity can race an unrelated load still
  * writing r0. Carry the exact dependency mask on one scalar operand,
@@ -16508,26 +16473,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const bool staged_sample =
                !I->query_lod && !I->agx3_tex_coords_staged &&
                !agx_texture_resource(I);
-            {
-               /* A texture sample's planned scoreboard wait is retired on a
-                * carrier instruction, not encoded in the sample's own staging
-                * copies: on G17P their wait field does not take effect. Only
-                * this sample's wait moves, so unrelated work is not
-                * serialised. */
-               /* A LOD query is not a staged sample: it has its own operand
-                * and slot protocol, so its wait stays where it is. */
-               /* PERSP_MUL/FADD coordinate publications already belong to a
-                * native transaction. SMP consumes that transaction through
-                * its coordinate-slot wait below; moving the wait to a
-                * carrier would retire it before the sample can consume it.
-                * Only the late COPY publication needs the carrier. */
-               const uint16_t live = staged_sample ? wait : 0;
-               if (live) {
-                  if (!agx3_retire_result_wait(emission, enc, I, live))
-                     AGX3_REFUSE(I);
-                  wait &= (uint16_t)~live;
-               }
-            }
+            /* Only the late COPY publication needs a carrier; LOD queries
+             * and native coordinate publications have their own slot protocol.
+             * Keep the GPR wait until bank selection so any staging conflicts
+             * can retire in the same carrier, before staging touches a GPR. */
+            const uint16_t staged_wait = staged_sample ? wait : 0;
+            wait &= (uint16_t)~staged_wait;
             assert(texture_ops_left > 0);
             const bool final = --texture_ops_left == 0;
             assert(texture_samples_remaining > 0);
@@ -16734,52 +16685,50 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 * sampler-private file. A sample must not overwrite a bank
                 * still consumed by a fetch (and vice versa). */
                agx3_staging_release(&staging_banks, outstanding_here);
+               uint16_t staging_wait = 0;
                if (reuse_xy) {
-                  assert(relocatable_coordinates && staged_sample && !wait);
+                  assert(relocatable_coordinates && staged_sample);
                   bank_base = sample_xy_bank;
                } else if (relocatable_coordinates) {
                   assert(staged_sample);
-                  /* A 2D-array sample with register descriptors stages on
-                   * fixed slot 6 (agx3_emit_texture_sample). Retire any live
-                   * slot-6 result before staging so reissuing slot 6 cannot
-                   * satisfy an older consumer early. */
+                  /* Register-indexed array staging reissues slot 6. Plan
+                   * banks as though that slot were already retired. */
                   const bool register_operands =
                      I->src[3].type == AGX_INDEX_REGISTER ||
                      I->src[4].type == AGX_INDEX_REGISTER;
-                  if (banked_shadow_array && register_operands &&
-                      (outstanding_here & (1u << 5))) {
-                     if (!agx3_retire_result_wait(emission, enc, I, 1u << 5))
-                        AGX3_REFUSE(I);
-                     outstanding &= (uint16_t)~(1u << 5);
-                     if (slot)
-                        outstanding |= (uint16_t)(1u << (slot - 1));
-                     agx3_staging_forget(&staging_banks, 1u << 5);
+                  if (banked_shadow_array && register_operands) {
+                     staging_wait = outstanding_here & (1u << 5);
+                     agx3_staging_forget(&staging_banks, staging_wait);
                   }
-                  if (!agx3_allocate_staging(emission, enc, I, &staging_banks,
-                                             &outstanding, slot, sample_span,
-                                             fixed_gradient_staging,
-                                             use_stage_cache ? stage_cache_halves
-                                                             : 0,
-                                             &bank_base))
+
+                  uint16_t bank_wait;
+                  const unsigned alignment = sample_span >= 8 ? 8 : 4;
+                  if (!agx3_staging_plan_above_reserved(
+                         &staging_banks, sample_span, alignment,
+                         AGX3_STAGING_HALFS, fixed_gradient_staging,
+                         use_stage_cache ? stage_cache_halves : 0,
+                         &bank_base, &bank_wait))
                      AGX3_REFUSE(I);
+                  staging_wait |= bank_wait;
                } else {
-                  const uint16_t retire = agx3_staging_conflicts(
-                     &staging_banks, 0, sample_span);
-                  if (retire) {
-                     /* Ordinary samples retired their complete GPR wait
-                      * above. No staging has issued yet, so the result
-                      * remains ready for a resource-only carrier. Native
-                      * coordinate/query transactions do not have this proof. */
-                     const bool retired = staged_sample
-                        ? agx3_retire_result_wait(emission, enc, I, retire)
-                        : agx3_retire_slots_noop(emission, enc, retire);
-                     if (!retired)
-                        AGX3_REFUSE(I);
-                     outstanding &= (uint16_t)~retire;
-                     if (slot)
-                        outstanding |= (uint16_t)(1u << (slot - 1));
-                     agx3_staging_forget(&staging_banks, retire);
-                  }
+                  staging_wait = agx3_staging_conflicts(&staging_banks, 0,
+                                                        sample_span);
+               }
+
+               if (staged_sample) {
+                  /* Retire the full logical wait before the identity touches
+                   * the result register, plus any readers of the chosen bank. */
+                  if (!agx3_retire_result_wait(emission, enc, I,
+                                               staged_wait | staging_wait))
+                     AGX3_REFUSE(I);
+               } else if (!agx3_retire_slots_noop(emission, enc, staging_wait)) {
+                  AGX3_REFUSE(I);
+               }
+               if (staging_wait) {
+                  outstanding &= (uint16_t)~staging_wait;
+                  if (slot)
+                     outstanding |= (uint16_t)(1u << (slot - 1));
+                  agx3_staging_forget(&staging_banks, staging_wait);
                }
             }
             if (use_stage_cache) {
