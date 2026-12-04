@@ -3104,3 +3104,73 @@ TEST(AGX3VisionOpts, Wave8SwarW8ByteSum)
       ralloc_free(b.shader);
    }
 }
+
+TEST(AGX3VisionOpts, MergeWordLoadsSkipsCoherent)
+{
+   auto make_load = [](agx_builder *b, agx_index base, agx_index idx,
+                       int32_t byte_off, bool coherent) {
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32, 1,
+                                        2, coherent);
+      I->memory_byte_offset = byte_off;
+      return dst;
+   };
+
+   /* Coherent (including SPIR-V volatile) loads must never be merged. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      agx_index l0 = make_load(b, base, idx, 0, true);
+      agx_index l1 = make_load(b, base, idx, 4, true);
+      agx_unit_test(b, agx_iadd(b, l0, l1, 0));
+
+      EXPECT_FALSE(agx3_merge_m5_word_loads(b->shader));
+
+      unsigned loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            loads++;
+            EXPECT_EQ(I->mask, 1u);
+            EXPECT_TRUE(I->coherent);
+         }
+      }
+      EXPECT_EQ(loads, 2u);
+      ralloc_free(mem);
+   }
+
+   /* Non-coherent consecutive scalar loads on AGX3C fragment still merge. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      agx_index l0 = make_load(b, base, idx, 0, false);
+      agx_index l1 = make_load(b, base, idx, 4, false);
+      agx_unit_test(b, agx_iadd(b, l0, l1, 0));
+
+      EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+
+      unsigned loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            loads++;
+            EXPECT_EQ(I->mask, 0x3u);
+            EXPECT_FALSE(I->coherent);
+         }
+      }
+      EXPECT_EQ(loads, 1u);
+      ralloc_free(mem);
+   }
+}
