@@ -253,6 +253,10 @@ static agx_instr *
 agx3_move_uniform_negation(agx_context *ctx, agx_instr *I)
 {
    if (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA) {
+      if (I->src[0].neg && I->src[1].neg) {
+         I->src[0].neg = false;
+         I->src[1].neg = false;
+      }
       for (unsigned s = 0; s < 2; ++s) {
          agx_index *u = &I->src[s], *x = &I->src[1 - s];
          if (u->type == AGX_INDEX_UNIFORM && u->neg && !u->abs &&
@@ -699,7 +703,7 @@ agx3_m5_negate_uniform_difference(agx_context *ctx, agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
        I->op != AGX_OPCODE_FADD || I->nr_dests != 1 || I->nr_srcs != 2 ||
-       I->saturate || !I->no_signed_zero ||
+       I->saturate ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32)
       return false;
    unsigned u = I->src[0].type == AGX_INDEX_UNIFORM ? 0 : 1;
@@ -709,15 +713,24 @@ agx3_m5_negate_uniform_difference(agx_context *ctx, agx_instr *I)
       return false;
 
    const unsigned value = I->dest[0].value;
+   bool all_abs = true;
+   bool any_abs = false;
    agx_foreach_instr_global(ctx, J) {
       agx_foreach_ssa_src(J, s) {
          if (J->src[s].value != value)
             continue;
-         if ((J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
-              J->op != AGX_OPCODE_FFMA) || J->src[s].abs)
+         if (J->src[s].abs) {
+            any_abs = true;
+            continue;
+         }
+         all_abs = false;
+         if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
+             J->op != AGX_OPCODE_FFMA)
             return false;
       }
    }
+   if (!all_abs && (any_abs || !I->no_signed_zero))
+      return false;
 
    agx_index r = reg, n = uni;
    r.neg = false;
@@ -726,11 +739,76 @@ agx3_m5_negate_uniform_difference(agx_context *ctx, agx_instr *I)
    I->src[1] = n;
    agx_foreach_instr_global(ctx, J) {
       agx_foreach_ssa_src(J, s) {
-         if (J->src[s].value == value)
+         if (J->src[s].value == value && !J->src[s].abs)
             J->src[s].neg = !J->src[s].neg;
       }
    }
    return true;
+}
+
+/* M5 (AGX3C) native uniform FMA/FMUL negation canonicalization:
+ * - (-a) * (-b) == a * b (exact in IEEE 754) cancels both negations.
+ * - (-r) * u + addend has no M5 uniform form when addend is a register or
+ *   immediate, whereas r * (-u) + addend is native (bit-exact in IEEE 754).
+ * - r * (-u) and (-r) * u on unsaturated FMUL have no M5 uniform FMUL form,
+ *   whereas ffma(r, -u, #-0.0) is bit-exact in RTE and encodes in one native
+ *   8-byte uniform FMA without copying u to a GPR. */
+static agx_instr *
+agx3_m5_canonicalize_float_uniform_neg(agx_context *ctx, agx_instr *I)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
+       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1 ||
+       (I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FFMA))
+      return I;
+
+   /* (-a) * (-b) == a * b */
+   if (I->src[0].neg && I->src[1].neg) {
+      I->src[0].neg = false;
+      I->src[1].neg = false;
+      if (m5_native_float_uniform(ctx, I))
+         return I;
+   }
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index u = I->src[s], r = I->src[1 - s];
+      if (u.type != AGX_INDEX_UNIFORM || u.size != AGX_SIZE_32 || u.abs ||
+          u.memory || (u.value & 1) || u.value >= 512 ||
+          r.type != AGX_INDEX_NORMAL || r.size != AGX_SIZE_32 || r.abs ||
+          r.memory || agx_channels(r) != 1)
+         continue;
+
+      if (I->op == AGX_OPCODE_FFMA && r.neg && !u.neg) {
+         agx_instr candidate = *I;
+         agx_index sources[3];
+         memcpy(sources, I->src, sizeof(sources));
+         sources[s].neg = true;
+         sources[1 - s].neg = false;
+         candidate.src = sources;
+         if (m5_native_float_uniform(ctx, &candidate)) {
+            I->src[s].neg = true;
+            I->src[1 - s].neg = false;
+            return I;
+         }
+      } else if (I->op == AGX_OPCODE_FMUL && !I->saturate && (r.neg ^ u.neg)) {
+         agx_index nr = r, nu = u;
+         nr.neg = false;
+         nu.neg = true;
+         agx_instr candidate = *I;
+         agx_index sources[3] = {nr, nu, agx_negzero()};
+         candidate.op = AGX_OPCODE_FFMA;
+         candidate.nr_srcs = 3;
+         candidate.src = sources;
+         if (m5_native_float_uniform(ctx, &candidate)) {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            agx_instr *fma = agx_ffma_to(&b, I->dest[0], nr, nu, agx_negzero());
+            fma->no_signed_zero = I->no_signed_zero;
+            agx_remove_instruction(I);
+            return fma;
+         }
+      }
+   }
+   return I;
 }
 
 /* Native M5 bounded-buffer code uses uniform compare/select operands.
@@ -1246,8 +1324,12 @@ agx_lower_uniform_sources(agx_context *ctx)
       const bool native_integer =
          agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
                                            I, false, &integer_desc);
-      if (!m5_native_float_uniform(ctx, I))
-         agx3_m5_negate_uniform_difference(ctx, I);
+      if (!m5_native_float_uniform(ctx, I)) {
+         I = agx3_m5_canonicalize_float_uniform_neg(ctx, I);
+         at = I;
+         if (!m5_native_float_uniform(ctx, I))
+            agx3_m5_negate_uniform_difference(ctx, I);
+      }
       const bool native_m5_float = m5_native_float_uniform(ctx, I);
       bool keep_m5_float_uniform[3] = {false};
       if (!native_m5_float)
