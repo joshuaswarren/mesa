@@ -4375,7 +4375,6 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
        I->src[4].type == AGX_INDEX_REGISTER);
    return stage_ok &&
           I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->query_lod &&
-          !agx_texture_resource(I) &&
           I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
           !I->agx3_tex_coords_staged && I->nr_srcs >= 5 &&
           !(register_operands && I->dim == AGX_DIM_2D_ARRAY);
