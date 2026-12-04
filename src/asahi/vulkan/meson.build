@@ -1327,6 +1327,10 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+  test('hk_m5_packed64_tlas', executable('hk_m5_packed64_tlas_test',
+    files('tests/test-hk-m5-packed64-tlas.c'),
+    include_directories : [inc_include, inc_src]),
+    suite : ['asahi'])
   test('hk_as_registry', executable('hk_as_registry_test',
     files('tests/test-hk-as-registry.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -1915,6 +1919,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-b10g11r11-nan',
+    files('tests/vulkan_b10g11r11_nan.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-dynamic-offset-draws',
     files('tests/vulkan_dynamic_offset_draws.c'),
     include_directories : [inc_include],
@@ -2146,7 +2159,8 @@ if with_tests
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
-    link_args : [ld_args_gc_sections]),
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_meta_resolve_rendering']),
     timeout : 30, suite : ['asahi'])
   test('hk_bg_eot_cache_key', executable('hk_bg_eot_cache_key_test',
     files('tests/test-hk-bg-eot-cache-key.c'),
@@ -2165,6 +2179,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=drmSyncobjCreate',
       '-Wl,--wrap=drmSyncobjDestroy']),
+    timeout : 30, suite : ['asahi'])
+  test('hk_draw_ppp_dedup', executable('hk_draw_ppp_dedup_test',
+    files('tests/test-hk-draw-ppp-dedup.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
 endif
 

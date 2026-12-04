@@ -724,36 +724,31 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.bypass_launched = false;
 }
 
-/* Root changed in its push constants at [offset, offset + size). An earlier
- * change of any other kind since the last upload stays recorded in dirty_mask. */
+/* Keep the changed push dwords alongside changes from earlier pushes. */
+static inline void
+hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
+{
+   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
+   desc->root_change.push_dirty_dwords |= mask;
+   desc->root_change.bypass_launched = false;
+}
+
+/* Root changed in its push constants at [offset, offset + size). */
 static inline void
 hk_root_mark_push_dirty_range(struct hk_descriptor_state *desc, uint32_t offset,
                               uint32_t size)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   if (size > 0) {
-      const uint32_t first_dw = offset >> 2;
-      const uint32_t last_dw = (offset + size - 1) >> 2;
-      if (first_dw < 64) {
-         const uint32_t clamped_last = MIN2(last_dw, 63u);
-         const uint32_t count = clamped_last - first_dw + 1;
-         const uint64_t mask =
-            count == 64 ? UINT64_MAX : ((UINT64_C(1) << count) - 1) << first_dw;
-         desc->root_change.push_dirty_dwords |= mask;
-      }
-   } else {
-      desc->root_change.push_dirty_dwords = UINT64_MAX;
-   }
-   desc->root_change.bypass_launched = false;
+   const uint32_t first_dw = MIN2(offset >> 2, 64);
+   const uint32_t end_dw = MIN2(DIV_ROUND_UP(offset + size, 4), 64);
+   hk_root_mark_push_dirty_mask(
+      desc, size > 0 ? BITFIELD64_RANGE(first_dw, end_dw - first_dw) : UINT64_MAX);
 }
 
 /* Root changed in its push constants (unknown range). */
 static inline void
 hk_root_mark_push_dirty(struct hk_descriptor_state *desc)
 {
-   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
-   desc->root_change.push_dirty_dwords = UINT64_MAX;
-   desc->root_change.bypass_launched = false;
+   hk_root_mark_push_dirty_mask(desc, UINT64_MAX);
 }
 
 /* Root changed only in the dynamic_buffers[] slots named by slot_mask. */
@@ -1419,14 +1414,6 @@ struct hk_graphics_state {
       bool valid;
    } g17p_vdm_update_memo;
 
-   /* The last M5 HAL300 graphics core agx_ppp_hal300_graphics_core_pack()
-    * packed, a pure function of its fields (zero-initialised, so they compare
-    * bytewise); see hk_flush_ppp_state(). */
-   struct {
-      struct agx_ppp_hal300_graphics_fields fields;
-      struct agx_ppp_hal300_graphics_core state;
-      bool valid;
-   } m5_ppp_pack_memo;
 
    uint32_t shaders_dirty;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
@@ -2037,6 +2024,17 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
    bool m5_ppp_emitted_valid;
+
+   /* Last VDM vertex-state record emitted into this VDM stream
+    * (hk_agx3_publish_vertex_state() on AGX3/M5, hk_agx2_publish_vertex_state()
+    * on AGX2). Hardware retains the latched vertex state across draws until
+    * another vertex/mesh state update, stream link, or stream end, so
+    * byte-identical consecutive updates are elided. */
+   uint8_t agx3_vdm_vs_emitted[AGX_VDM_STATE_UPDATE_LENGTH];
+   uint8_t agx3_vdm_vs_emitted_len;
+   bool agx3_vdm_vs_emitted_valid;
+   uint32_t agx2_vdm_vs_emitted[6];
+   bool agx2_vdm_vs_emitted_valid;
 
    struct util_dynarray render_resources;
    /* The render_resources entry the last draw matched or appended, see
@@ -2737,6 +2735,45 @@ struct hk_cmd_buffer {
       uint64_t addr;
    } group_count_cache[16];
    bool used_group_count_cache;
+
+   /* Per-recording draw-parameter and draw-ID upload caches, placed outside
+    * `state` like group_count_cache so unused recordings skip zeroing them. */
+   struct hk_draw_params_cache_entry {
+      uint32_t first, first_instance, valid;
+      uint64_t addr;
+   } draw_params_cache[16];
+   bool used_draw_params_cache;
+
+   struct hk_draw_id_cache_entry {
+      uint32_t draw_id, valid;
+      uint64_t addr;
+   } draw_id_cache[16];
+   bool used_draw_id_cache;
+
+   /* Per-recording PPP record upload cache (M5 HAL300 graphics core records
+    * and G15/G16/G17P HAL200 standalone FS/CULL records). Records live in
+    * immutable command-pool VDM memory for the command buffer's lifetime, so
+    * exact byte matches reuse the uploaded GPU address without pool allocs. */
+#define HK_PPP_RECORD_CACHE_SIZE 32u
+#define HK_PPP_RECORD_MAX_BYTES  32u
+   struct hk_ppp_record_cache_entry {
+      uint64_t gpu_addr;
+      uint8_t length;
+      uint8_t valid;
+      uint8_t bytes[HK_PPP_RECORD_MAX_BYTES];
+   } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
+   bool used_ppp_record_cache;
+
+   /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
+    * zero-initialized fields struct (a pure function of its inputs). Lives
+    * outside `state` so resets clear only the 4-bit validity mask. */
+#define HK_M5_PPP_PACK_MEMO_SIZE 4u
+   struct hk_m5_ppp_pack_memo_entry {
+      struct agx_ppp_hal300_graphics_fields fields;
+      struct agx_ppp_hal300_graphics_core state;
+   } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
+   uint8_t m5_ppp_pack_memo_valid;
+   uint8_t m5_ppp_pack_memo_next;
 
    /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
    bool g17p_pristine;
@@ -3765,6 +3802,120 @@ hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
    gfx->direct_draw_fast.valid = false;
 }
 
+static inline uint32_t
+hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
+{
+   const uint8_t *p = bytes;
+   uint32_t h = 2166136261u ^ length;
+   uint8_t i = 0;
+   for (; i + 4u <= length; i += 4u) {
+      uint32_t w;
+      memcpy(&w, p + i, sizeof(w));
+      h = (h ^ w) * 16777619u;
+   }
+   for (; i < length; ++i)
+      h = (h ^ p[i]) * 16777619u;
+   return (h ^ (h >> 16)) & (HK_PPP_RECORD_CACHE_SIZE - 1u);
+}
+
+static inline bool
+hk_ppp_record_cache_lookup(const struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t *gpu_out)
+{
+   if (!cmd->used_ppp_record_cache || !length ||
+       length > HK_PPP_RECORD_MAX_BYTES)
+      return false;
+
+   const struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   if (e->valid && e->length == length && memcmp(e->bytes, bytes, length) == 0) {
+      *gpu_out = e->gpu_addr;
+      return true;
+   }
+   return false;
+}
+
+static inline void
+hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t gpu_addr)
+{
+   if (!gpu_addr || !length || length > HK_PPP_RECORD_MAX_BYTES)
+      return;
+
+   struct hk_ppp_record_cache_entry *e =
+      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   e->gpu_addr = gpu_addr;
+   e->length = length;
+   e->valid = 1;
+   memcpy(e->bytes, bytes, length);
+   cmd->used_ppp_record_cache = true;
+}
+
+static inline const struct agx_ppp_hal300_graphics_core *
+hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   u_foreach_bit(i, cmd->m5_ppp_pack_memo_valid) {
+      if (memcmp(&cmd->m5_ppp_pack_memo[i].fields, fields, sizeof(*fields)) == 0)
+         return &cmd->m5_ppp_pack_memo[i].state;
+   }
+   return NULL;
+}
+
+static inline void
+hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
+                           const struct agx_ppp_hal300_graphics_fields *fields,
+                           const struct agx_ppp_hal300_graphics_core *state)
+{
+   const unsigned slot =
+      cmd->m5_ppp_pack_memo_next++ & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
+   cmd->m5_ppp_pack_memo[slot].fields = *fields;
+   cmd->m5_ppp_pack_memo[slot].state = *state;
+   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
+}
+
+static inline void
+hk_cs_invalidate_vdm_vertex_state(struct hk_cs *cs)
+{
+   if (cs) {
+      cs->agx3_vdm_vs_emitted_valid = false;
+      cs->agx2_vdm_vs_emitted_valid = false;
+   }
+}
+
+/* Record an AGX3 VDM Vertex State Update on `cs`. Returns true when it
+ * differs from the stream's latched update (caller must emit it) and false
+ * when the stream already latched the exact same bytes. */
+static inline bool
+hk_cs_should_emit_agx3_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              uint8_t length)
+{
+   assert(length <= sizeof(cs->agx3_vdm_vs_emitted));
+   if (cs->agx3_vdm_vs_emitted_valid &&
+       cs->agx3_vdm_vs_emitted_len == length &&
+       memcmp(cs->agx3_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx3_vdm_vs_emitted, bytes, length);
+   cs->agx3_vdm_vs_emitted_len = length;
+   cs->agx3_vdm_vs_emitted_valid = true;
+   return true;
+}
+
+static inline bool
+hk_cs_should_emit_agx2_vdm_vs(struct hk_cs *cs, const void *bytes,
+                              size_t length)
+{
+   assert(length == sizeof(cs->agx2_vdm_vs_emitted));
+   if (cs->agx2_vdm_vs_emitted_valid &&
+       memcmp(cs->agx2_vdm_vs_emitted, bytes, length) == 0)
+      return false;
+
+   memcpy(cs->agx2_vdm_vs_emitted, bytes, length);
+   cs->agx2_vdm_vs_emitted_valid = true;
+   return true;
+}
+
 static void
 hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
 {
@@ -3782,8 +3933,10 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    gfx->direct_draw_fast.valid = false;
    gfx->direct_draw_fast.unsupported_linked_vs = NULL;
-   if (cmd->current_cs.gfx)
+   if (cmd->current_cs.gfx) {
       cmd->current_cs.gfx->g17p_bind_tail.valid = false;
+      hk_cs_invalidate_vdm_vertex_state(cmd->current_cs.gfx);
+   }
 }
 
 static inline struct hk_api_shader *
@@ -4744,6 +4897,12 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
+                                    const struct hk_image *image,
+                                    unsigned plane, unsigned level,
+                                    unsigned layer, uint32_t layer_count,
+                                    bool reset_only, unsigned barrier);
 
 /* VK_KHR_device_address_commands: the buffer and offset that the buffer
  * commands use for the address range. A range that may lie in a sparse

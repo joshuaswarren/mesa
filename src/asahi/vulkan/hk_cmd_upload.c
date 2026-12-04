@@ -200,12 +200,29 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
                           uint32_t first_instance)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool reuse_enabled =
+      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
    uint32_t params[] = {first, first_instance};
-   if (agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
-       gfx->g17p_draw_params_host_valid && gfx->draw_params &&
-       memcmp(gfx->g17p_draw_params_value, params, sizeof(params)) == 0) {
-      hk_upload_stat(cmd, draw_param_reuses, 1);
-      return;
+   const uint32_t hash =
+      ((first * 2654435761u) ^ (first_instance * 2246822519u)) >> 28;
+   struct hk_draw_params_cache_entry *entry = &cmd->draw_params_cache[hash];
+
+   if (reuse_enabled && gfx->g17p_draw_params_host_valid) {
+      if (gfx->draw_params &&
+          gfx->g17p_draw_params_value[0] == first &&
+          gfx->g17p_draw_params_value[1] == first_instance) {
+         hk_upload_stat(cmd, draw_param_reuses, 1);
+         return;
+      }
+
+      if (likely(cmd->used_draw_params_cache && entry->valid &&
+                 entry->first == first &&
+                 entry->first_instance == first_instance)) {
+         gfx->draw_params = entry->addr;
+         memcpy(gfx->g17p_draw_params_value, params, sizeof(params));
+         hk_upload_stat(cmd, draw_param_reuses, 1);
+         return;
+      }
    }
 
    const uint64_t addr = hk_pool_upload(cmd, params, sizeof(params), 4);
@@ -214,6 +231,13 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
    if (!addr)
       return;
    memcpy(gfx->g17p_draw_params_value, params, sizeof(params));
+   if (reuse_enabled) {
+      entry->first = first;
+      entry->first_instance = first_instance;
+      entry->valid = 1;
+      entry->addr = addr;
+      cmd->used_draw_params_cache = true;
+   }
    hk_upload_stat(cmd, draw_param_uploads, 1);
    hk_upload_stat(cmd, draw_param_bytes, sizeof(params));
 }
@@ -222,11 +246,24 @@ void
 hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (gfx->g17p_draw_id_value == draw_id &&
-       gfx->g17p_draw_id_host_valid && gfx->draw_id_ptr &&
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip)) {
-      hk_upload_stat(cmd, draw_id_reuses, 1);
-      return;
+   const bool reuse_enabled =
+      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+   struct hk_draw_id_cache_entry *entry =
+      &cmd->draw_id_cache[draw_id & (ARRAY_SIZE(cmd->draw_id_cache) - 1u)];
+
+   if (reuse_enabled && gfx->g17p_draw_id_host_valid) {
+      if (gfx->g17p_draw_id_value == draw_id && gfx->draw_id_ptr) {
+         hk_upload_stat(cmd, draw_id_reuses, 1);
+         return;
+      }
+
+      if (likely(cmd->used_draw_id_cache && entry->valid &&
+                 entry->draw_id == draw_id)) {
+         gfx->draw_id_ptr = entry->addr;
+         gfx->g17p_draw_id_value = draw_id;
+         hk_upload_stat(cmd, draw_id_reuses, 1);
+         return;
+      }
    }
 
    gfx->g17p_draw_id_value = draw_id;
@@ -235,6 +272,12 @@ hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    gfx->g17p_draw_id_host_valid = gfx->draw_id_ptr != 0;
    if (!gfx->draw_id_ptr)
       return;
+   if (reuse_enabled) {
+      entry->draw_id = draw_id;
+      entry->valid = 1;
+      entry->addr = gfx->draw_id_ptr;
+      cmd->used_draw_id_cache = true;
+   }
    hk_upload_stat(cmd, draw_id_uploads, 1);
    hk_upload_stat(cmd, draw_id_bytes, sizeof(draw_id));
 }

@@ -2311,12 +2311,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    /* Same-queue binary waits become prior floors (hk_gpu_waits.h). Only while
     * every earlier submission stayed on the primary kernel queue with exact
     * ordinals continuing from the signal: not across a kernel queue
-    * replacement, not after a sibling kernel queue has run, not on a split
-    * submission, and not behind a prepended command (sparse flush or
-    * timestamp carrier). */
+    * replacement, not after a sibling kernel queue has run, and not on
+    * the segments of a submit split around leading timestamps. */
    const bool gpu_waits_ok = queue->sync.exact_prior && !queue->sib.used;
-   const bool gpu_waits =
-      gpu_waits_ok && allow_gpu_waits && !replaced && !prepend_cdm;
+   const bool gpu_waits = hk_queue_submit_can_lower_gpu_waits(
+      gpu_waits_ok, allow_gpu_waits, replaced, flush_sstt);
    uint64_t wait_floor[HK_SYNC_NUM_SQ] = {0};
 
    /* At most one wait on the queue's own timeline: the kernel refuses two
@@ -2606,6 +2605,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          },
       };
       if (queue->sync.exact_prior) {
+         /* The carrier covers every lowered binary wait, including before
+          * the timestamp write. The resolver chains the following work
+          * after the carrier and applies the same floor to it. */
+         assert(wait_floor[HK_SYNC_VDM] <= prior_base[HK_SYNC_VDM]);
+         assert(wait_floor[HK_SYNC_CDM] <= prior_base[HK_SYNC_CDM]);
          uint64_t prior[HK_SYNC_NUM_SQ] = {
             prior_base[HK_SYNC_VDM],
             prior_base[HK_SYNC_CDM],
@@ -8561,12 +8565,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
       uint8_t preceding = 0;
       unsigned added = 0;
-      uint8_t cdm_preceding = 0;
-      uint8_t pre_cdm_preceding = 0;
+      struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
       uint8_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
-      bool cdm_req_cut[HK_SYNC_NUM_KINDS] = {false};
-      bool pre_cdm_req_cut[HK_SYNC_NUM_KINDS] = {false};
-      bool pre_needs_cdm_cut[HK_RENDER_PACK_MAX_PRE] = {false};
       unsigned n_pre = 0, n_post = 0;
       bool ok = true;
       for (unsigned m = 0; ok && m < run->count; ++m) {
@@ -8577,10 +8577,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          const struct hk_cs *item = hk_render_pack_find_vdm(source, &pre, &post);
          if (!item)
             item = list_first_entry(&source->control_streams, struct hk_cs, node);
+         struct hk_cs *packed_pre = NULL, *packed_post = NULL;
          if (pre) {
             assert(n_pre < HK_RENDER_PACK_MAX_PRE);
-            const unsigned pre_idx = n_pre;
-            struct hk_cs *dst = &p->pre_cs[n_pre++];
+            struct hk_cs *dst = packed_pre = &p->pre_cs[n_pre++];
             *dst = *pre;
             list_inithead(&dst->node);
             dst->cmd = &p->cmd;
@@ -8600,20 +8600,20 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   dst->sync.dep_ta[sq].prior |= carried_req[k][sq];
                }
             }
-            if (pre_idx > 0 &&
-                ((dst->sync.dep[HK_SYNC_CDM].prior & pre_cdm_preceding) ||
-                 (dst->sync.dep_ta[HK_SYNC_CDM].prior & pre_cdm_preceding)))
-               pre_needs_cdm_cut[pre_idx] = true;
-            u_foreach_bit(k, pre_carry) {
-               if (pre_idx > 0 && pre_cdm_req_cut[k])
-                  pre_needs_cdm_cut[pre_idx] = true;
+            struct hk_cs *cut =
+               hk_render_pack_pre_cdm_cut(&p->cmd, pre, last_cdm);
+            /* A hoisted pre stream cannot wait for a moved post stream. */
+            if (cut && cut->sync.seq >= n_pre) {
+               ok = false;
+               break;
             }
-            pre_cdm_preceding |= pre->sync.kind;
-            cdm_preceding |= pre->sync.kind;
+            dst->sync.dep[HK_SYNC_CDM].cut = cut;
+            dst->sync.dep_ta[HK_SYNC_CDM].cut = cut;
+            dst->sync.seq = n_pre;
          }
          if (post) {
             assert(n_post < HK_HEAP_SLOTS);
-            struct hk_cs *dst = &p->post_cs[n_post++];
+            struct hk_cs *dst = packed_post = &p->post_cs[n_post++];
             *dst = *post;
             list_inithead(&dst->node);
             dst->cmd = &p->cmd;
@@ -8625,18 +8625,17 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
                dst->sync.dep_ta[sq].prior = post->sync.dep_ta[sq].prior;
             }
-            cdm_preceding |= post->sync.kind;
+            /* Reserve space for all hoisted pre streams and the render.
+             * The final list below assigns the actual sequence numbers. */
+            dst->sync.seq = HK_RENDER_PACK_MAX_PRE + 1 + n_post;
          }
          ok = hk_render_pack_add(&p->cmd, &p->cs, source, item, added == 0,
                                  added + 1 == run->real_count, &preceding);
          added++;
+         if (n_pre || n_post)
+            hk_render_pack_add_cdm_tail(&p->cmd, source, pre, post,
+                                        packed_pre, packed_post, last_cdm);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-            const struct hk_sync_dep *creq = &source->sync.req[k][HK_SYNC_CDM];
-            if (creq->cut || (creq->prior & cdm_preceding))
-               cdm_req_cut[k] = true;
-            if ((pre && creq->cut == pre) ||
-                (creq->prior & pre_cdm_preceding))
-               pre_cdm_req_cut[k] = true;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                carried_req[k][sq] |= source->sync.req[k][sq].prior;
          }
@@ -8655,10 +8654,6 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          uint32_t seq = 0;
          for (unsigned j = 0; j < n_pre; ++j) {
             p->pre_cs[j].sync.seq = ++seq;
-            if (j > 0 && pre_needs_cdm_cut[j]) {
-               p->pre_cs[j].sync.dep[HK_SYNC_CDM].cut = &p->pre_cs[j - 1];
-               p->pre_cs[j].sync.dep_ta[HK_SYNC_CDM].cut = &p->pre_cs[j - 1];
-            }
             list_addtail(&p->pre_cs[j].node, &p->cmd.control_streams);
             u_foreach_bit(k, p->pre_cs[j].sync.kind)
                p->cmd.sync.last[k][HK_SYNC_CDM] = &p->pre_cs[j];
@@ -8679,12 +8674,6 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             u_foreach_bit(k, p->post_cs[j].sync.kind)
                p->cmd.sync.last[k][HK_SYNC_CDM] = &p->post_cs[j];
             p->cmd.sync.last_any[HK_SYNC_CDM] = &p->post_cs[j];
-         }
-         struct hk_cs *last_cdm =
-            n_post ? &p->post_cs[n_post - 1] : &p->pre_cs[n_pre - 1];
-         for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-            if (cdm_req_cut[k] || p->cmd.sync.req[k][HK_SYNC_CDM].cut)
-               p->cmd.sync.req[k][HK_SYNC_CDM].cut = last_cdm;
          }
       }
 

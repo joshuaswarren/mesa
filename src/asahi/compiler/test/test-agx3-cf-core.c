@@ -819,6 +819,47 @@ main(void)
                               false, 0, 0, 2, out, &len));
    }
 
+   /* Verify native wait_mask encoding on icmp/fcmp ep 2 forms (AGX3B & AGX3C). */
+   {
+      uint8_t a[AGX3_CF_MAX_LENGTH], b[AGX3_CF_MAX_LENGTH];
+      uint8_t la = 0, lb = 0;
+      const struct agx3_cf_source_hints h[2] = {{false, false}, {false, false}};
+      const uint16_t s[2] = {2, 4};
+      const bool half2[2] = {true, false};
+      for (unsigned e = 0; e < 2; ++e) {
+         const enum agx_isa_encoding enc =
+            e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         const uint16_t w1 = 0x1u, w2 = e ? 0x80u : 0x20u;
+         ++checks;
+         if (!agx3_cf_icmp_reg_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 4, w1, a, &la) ||
+             !agx3_cf_icmp_reg_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 4, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+         ++checks;
+         if (!agx3_cf_icmp_imm_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 0, w1, a, &la) ||
+             !agx3_cf_icmp_imm_wait(enc, AGX3_CF_ICOND_EQ, 0, 2, 0, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+         ++checks;
+         if (!agx3_cf_fcmp_reg_wait(enc, AGX3_CF_FCOND_LT, false, 0, 2, 4, w1, a, &la) ||
+             !agx3_cf_fcmp_reg_wait(enc, AGX3_CF_FCOND_LT, false, 0, 2, 4, w2, b, &lb) ||
+             la != lb || memcmp(a, b, la) == 0)
+            ++failures;
+      }
+      ++checks;
+      if (!agx3_cf_icmp_width_m5(AGX3_CF_ICOND_EQ, 0, s, half2, h, 0x81u, a, &la) ||
+          !agx3_cf_icmp_width_m5(AGX3_CF_ICOND_EQ, 0, s, half2, h, 0x02u, b, &lb) ||
+          la != lb || memcmp(a, b, la) == 0)
+         ++failures;
+      ++checks;
+      if (!agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ, 0, s, h, 0x80u, a, &la) ||
+          !agx3_cf_icmp_reg16(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ, 0, s, h, 0x01u, b, &lb) ||
+          la != lb || memcmp(a, b, la) == 0)
+         ++failures;
+      REJECT(agx3_cf_icmp_reg_wait(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0, 2, 4, 0x40u, a, &la));
+      REJECT(agx3_cf_fcmp_reg_wait(AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT, false, 0, 2, 4, 0x100u, a, &la));
+   }
+
    if (failures) {
       fprintf(stderr, "agx3_cf_core: %u of %u checks failed\n", failures,
               checks);

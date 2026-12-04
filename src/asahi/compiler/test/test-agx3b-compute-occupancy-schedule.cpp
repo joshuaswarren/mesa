@@ -236,3 +236,128 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeKeepsDynamicLoadGrowth)
    const int after = block_peak_halves(ctx, body);
    EXPECT_GT(after, 104);
 }
+
+/* Straight-line AGX3C compute blocks with device loads keep their occupancy
+ * step under allocator-compatible RA demand (m5_cs_ra_cap) rather than
+ * dropping resident threads per core across the whole dispatch. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeStraightLineStaysInOccupancyStep)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 128);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 32; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 0xf,
+                         0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before");
+   const int before = block_peak_halves(ctx, entry);
+   ASSERT_LE(before, 80);
+   ASSERT_EQ(agx_occupancy_for_register_count(before).max_threads, 1024u);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after");
+
+   const int after = block_peak_halves(ctx, entry);
+   EXPECT_LE(after, 104);
+   EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads, 1024u);
+}
+
+/* When a sampled AGX3C compute shader is compiled under the tight sampled-cap
+ * budget (144 halves), dynamic load hoisting bounds its growth to that active
+ * RA cap instead of expanding against the full 240-half file and causing
+ * avoidable scratch spills. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeSampledCapBoundsLoadGrowth)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 64);
+   key.has_scratch = true;
+   key.optional_spills = true;
+   agx_context *ctx = b->shader;
+   ctx->sampled_cap_level = AGX_SAMPLED_CAP_TIGHT;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index c0 = agx_mov_imm(b, 32, 0);
+   agx_index c1 = agx_mov_imm(b, 32, 0);
+   agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coord, 2);
+   col->src[0] = c0;
+   col->src[1] = c1;
+
+   agx_index tex_acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index t = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, t, coord, agx_immediate(0), agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, t);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      tex_acc = agx_fadd(b, tex_acc, sp->dest[0]);
+   }
+
+   /* Hold 56 f32s (112 halves) across the loop so pre-ILP peak is ~128 halves,
+    * right inside the 144-half tight sampled cap. */
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 56; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 0xf,
+                         0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = tex_acc;
+   for (agx_index h : held)
+      out = agx_fadd(b, out, h);
+   agx_unit_test(b, out);
+
+   agx_validate(ctx, "before");
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_LE(before, 144);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after");
+
+   const int after = block_peak_halves(ctx, body);
+   EXPECT_LE(after, 144);
+}

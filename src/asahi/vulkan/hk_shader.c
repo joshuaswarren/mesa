@@ -9683,6 +9683,66 @@ hk_g17p_compile_vs_cprog(struct hk_device *dev, nir_shader **nir,
 }
 
 /*
+ * An M5 hardware vertex shader on a kernel with render stage prefixes
+ * (hk_m5_vs_cprog_beside_main_tps()): compile a clone without the vertex
+ * constant program, as such a kernel otherwise does. When that main body
+ * uses TPS (spills or scratch), the shader already has vertex TPS, so compile
+ * it again with the constant program through hk_g17p_compile_vs_cprog() and
+ * keep that compile unless its main body needs more TPS. *vs_cprog reports
+ * which was kept.
+ *
+ * Returns true with `shader->b` and `*nir` set to the kept compile. Returns
+ * false, with `shader->b` cleared and `*nir` untouched, only when the clone
+ * did not compile; the caller then compiles `*nir` itself and reports why.
+ */
+static bool
+hk_m5_compile_vs_cprog_beside_main_tps(struct hk_device *dev, nir_shader **nir,
+                                       const struct agx_shader_key *key,
+                                       struct hk_shader *shader, bool *vs_cprog)
+{
+   nir_shader *plain = nir_shader_clone(NULL, *nir);
+   if (!plain)
+      return false;
+
+   struct agx_shader_key plain_key = *key;
+   if (!agx_compile_shader_nir(plain, &plain_key, &shader->b)) {
+      memset(&shader->b, 0, sizeof(shader->b));
+      ralloc_free(plain);
+      return false;
+   }
+
+   const unsigned plain_tps_B =
+      MAX2(shader->b.info.scratch_size,
+           shader->b.info.agx3_spectpr_scratch_size);
+   if (!plain_tps_B) {
+      ralloc_free(*nir);
+      *nir = plain;
+      *vs_cprog = false;
+      return true;
+   }
+
+   const struct agx_shader_part plain_part = shader->b;
+   memset(&shader->b, 0, sizeof(shader->b));
+   if (hk_g17p_compile_vs_cprog(dev, nir, key, shader) &&
+       MAX2(shader->b.info.scratch_size,
+            shader->b.info.agx3_spectpr_scratch_size) <= plain_tps_B) {
+      free(plain_part.binary);
+      ralloc_free(plain);
+      *vs_cprog = true;
+      return true;
+   }
+
+   /* hk_g17p_compile_vs_cprog() either declined (shader->b cleared, *nir
+    * untouched) or kept a compile that needs more TPS; keep the plain one. */
+   free(shader->b.binary);
+   shader->b = plain_part;
+   ralloc_free(*nir);
+   *nir = plain;
+   *vs_cprog = false;
+   return true;
+}
+
+/*
  * The fragment constant program (formed when a fragment reads
  * descriptor-backed memory it can hoist) is launched by the same bounded
  * native protocol as the vertex one, and hk_g17p_basic_graphics_program_
@@ -11181,13 +11241,21 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * program (e.g. ProjMat * ModelViewMat). On M5 kernels that advertise
     * render stage prefixes, omit the vertex constant program so non-spilling
     * vertex shaders stay free of TPS and can overlap earlier fragment work
-    * through stage prefixes (hk_allow_vs_cprog()). */
-   const bool vs_cprog = hk_allow_vs_cprog(
+    * through stage prefixes (hk_allow_vs_cprog()). A vertex shader whose
+    * main body uses TPS anyway takes it after all
+    * (hk_m5_vs_cprog_beside_main_tps()). */
+   bool vs_cprog = hk_allow_vs_cprog(
       dev->dev.chip, agx_chip_native_preamble(dev->dev.chip),
       dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
+   if (!compiled &&
+       hk_m5_vs_cprog_beside_main_tps(dev->dev.chip, dev->dev.params.features,
+                                      hw, nir->info.stage,
+                                      shader->info.agx3_gen1_fragment_rq))
+      compiled = hk_m5_compile_vs_cprog_beside_main_tps(dev, &nir, &backend_key,
+                                                        shader, &vs_cprog);
    if (!compiled &&
        agx_chip_native_or_m5(dev->dev.chip) &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !backend_key.no_preamble)

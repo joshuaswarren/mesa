@@ -2386,6 +2386,36 @@ test_discard_transition_carry(void)
 }
 
 static void
+test_timestamp_carrier_with_lowered_wait(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add(cmd, false);
+   struct hk_cmd_buffer *cmds[] = {cmd};
+   q->sync.submitted[HK_SYNC_VDM] = 14;
+   q->sync.submitted[HK_SYNC_CDM] = 17;
+   q->sync.wait_floor[HK_SYNC_VDM] = 10;
+   q->sync.wait_floor[HK_SYNC_CDM] = 12;
+
+   T("timestamp carrier permits lowering on the original exact queue",
+     hk_queue_submit_can_lower_gpu_waits(true, true, false, false));
+   T("legacy queues, segmented submits, queue replacement and SSTT flushes "
+     "retain their kernel waits",
+     !hk_queue_submit_can_lower_gpu_waits(false, true, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, false, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, true, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, false, true));
+   T("timestamp carrier resolves without a kernel input wait",
+     hk_sync_resolve_submit(q, cmds, 1, true, false, 0, NULL));
+   T("both halves of the render follow the carrier",
+     render->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+     render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   T("both halves retain the lowered render floor",
+     render->sync.resolved.prior[HK_SYNC_VDM] == 10 &&
+     render->sync.resolved.prior_ta[HK_SYNC_VDM] == 10);
+}
+
+static void
 test_chain_first_skips_empty_buffers(void)
 {
    for (unsigned exact = 0; exact < 2; ++exact) {
@@ -3365,6 +3395,7 @@ main(void)
    test_g17p_tiling_order();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
+   test_timestamp_carrier_with_lowered_wait();
    test_repeated_recording();
    test_simultaneous_recording();
    test_rt_kernel_gate();
