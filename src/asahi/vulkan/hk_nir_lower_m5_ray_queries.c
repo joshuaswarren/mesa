@@ -1617,6 +1617,19 @@ m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
       nir_pop_loop(b, loop);
 }
 
+static void
+undef_hit_payload(nir_builder *b, nir_def *index, struct m5_hit_vars *hit,
+                  bool include_t)
+{
+   if (include_t)
+      rq_store(b, index, hit->t, nir_undef(b, 1, 32));
+   rq_store(b, index, hit->primitive, nir_undef(b, 1, 32));
+   rq_store(b, index, hit->geometry, nir_undef(b, 1, 32));
+   rq_store(b, index, hit->barycentrics, nir_undef(b, 2, 32));
+   rq_store(b, index, hit->frontface, nir_undef(b, 1, 1));
+   rq_store(b, index, hit->opaque, nir_undef(b, 1, 1));
+}
+
 static nir_def *
 lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
                  const struct m5_rq_site *site,
@@ -1632,6 +1645,16 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
    };
    nir_store_var(b, p.result, nir_imm_false(b), 0x1);
    nir_store_var(b, p.stop, nir_imm_false(b), 0x1);
+
+   /* A candidate intersection is only valid while proceed() returns true, so
+    * clear and undefine it unconditionally on entry to proceed(). Doing this
+    * outside the active branch prevents candidate fields from becoming
+    * loop-carried across while (rayQueryProceedEXT(...)) loops. */
+   if (vars->candidate.kind) {
+      rq_store(b, index, vars->candidate.kind, nir_imm_int(b, M5_HIT_NONE));
+      rq_store(b, index, vars->candidate.instance, nir_imm_int64(b, 0));
+      undef_hit_payload(b, index, &vars->candidate, true);
+   }
 
    nir_push_if(b, rq_load(b, index, vars->active));
    {
@@ -1691,9 +1714,11 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    rq_store(b, index, vars->closest.kind, nir_imm_int(b, M5_HIT_NONE));
    rq_store(b, index, vars->closest.t, instr->src[7].ssa);
    rq_store(b, index, vars->closest.instance, nir_imm_int64(b, 0));
-   if (site->needs_candidates || vars->needs_sw) {
+   undef_hit_payload(b, index, &vars->closest, false);
+   if (vars->candidate.kind) {
       rq_store(b, index, vars->candidate.kind, nir_imm_int(b, M5_HIT_NONE));
       rq_store(b, index, vars->candidate.instance, nir_imm_int64(b, 0));
+      undef_hit_payload(b, index, &vars->candidate, true);
    }
 
    if (vars->needs_sw) {

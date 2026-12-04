@@ -1061,6 +1061,86 @@ check_workgroup_clique_fallback(const struct hk_m5_rt_hw_config *hw)
           check_workgroup_clique_fallback_case(hw, 0, 0, 0, false, false);
 }
 
+/* Re-initializing a ray query inside a bounce loop must overwrite hit-payload
+ * fields with undef so previous-iteration payload values do not stay live as
+ * loop-carried phis across iterations. */
+static bool
+check_hit_payload_no_loop_carry(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_undef_loop_carry");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *rq = new_query(&b, "q");
+   nir_variable *iter = nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iter, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 0x1);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iter);
+      nir_break_if(&b, nir_uge_imm(&b, i, 4));
+      nir_store_var(&b, iter, nir_iadd_imm(&b, i, 1), 0x1);
+
+      init(&b, rq, as);
+      nir_loop *inner = nir_push_loop(&b);
+      {
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_def *cprim = nir_rq_load(&b, 1, 32, rq, .committed = false,
+                                      .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+         nir_push_if(&b, nir_ine_imm(&b, cprim, 0));
+         nir_rq_confirm_intersection(&b, rq);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, inner);
+
+      nir_def *hit = nir_ine_imm(&b,
+         nir_rq_load(&b, 1, 32, rq, .committed = true,
+                     .ray_query_value = nir_ray_query_value_intersection_type), 0);
+      nir_push_if(&b, hit);
+      {
+         nir_def *prim = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+         nir_def *geom = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+         nir_def *bary = nir_rq_load(&b, 2, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+         nir_def *sum = nir_iadd(&b, nir_iadd(&b, prim, geom),
+                                 nir_f2u32(&b, nir_channel(&b, bary, 0)));
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), sum), 0x1);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after hit payload undef lowering");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_remove_phis(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after ssa/dce on bounce loop");
+
+   /* In the outer loop header, only iter and acc (plus hw_owner) should be
+    * loop-carried phis; none of the 6 committed/candidate hit-payload fields
+    * (primitive, geometry, barycentrics, frontface, opaque, candidate.t) may
+    * survive as loop-carried phis. */
+   nir_block *outer_hdr = nir_loop_first_block(outer);
+   unsigned hdr_phis = 0;
+   nir_foreach_phi(phi, outer_hdr)
+      ++hdr_phis;
+   CHECK(hdr_phis <= 3);
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1096,6 +1176,7 @@ main(void)
              check(false, &hw) && check(true, &hw) &&
              check_owner_guard(&hw) &&
              check_workgroup_clique_fallback(&hw) &&
+             check_hit_payload_no_loop_carry(&hw) &&
              check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
