@@ -1229,7 +1229,11 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
-      if (dst->storage_backings && copy->descriptorCount > 1) {
+      /* Only singleton bindings have storage backing metadata. An array
+       * copy contained within one binding cannot touch any of it. */
+      if (dst->storage_backings && copy->descriptorCount > 1 &&
+          (uint64_t)copy->dstArrayElement + copy->descriptorCount >
+             dst_binding_layout->array_size) {
          memset(dst->storage_backings, 0,
                 dst->layout->binding_count * sizeof(*dst->storage_backings));
       } else if (copy->descriptorCount == 1 &&
@@ -1274,19 +1278,28 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const uint8_t *src_map = desc_ubo_data(
             src, copy->srcBinding, copy->srcArrayElement, &src_max_size);
 
-         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
-            if (copy_size > dst_max_size || copy_size > src_max_size)
-               break;
+         if (copy->descriptorCount > 0 &&
+             copy_size <= dst_max_size && copy_size <= src_max_size) {
+            /* The last record only needs copy_size bytes, even when the
+             * source or destination stride includes padding. */
+            uint32_t count = copy->descriptorCount;
+            if ((uint64_t)(count - 1) * dst_stride > dst_max_size - copy_size)
+               count = 1 + (dst_max_size - copy_size) / dst_stride;
+            if ((uint64_t)(count - 1) * src_stride > src_max_size - copy_size)
+               count = 1 + (src_max_size - copy_size) / src_stride;
 
-            memcpy(dst_map, src_map, copy_size);
-            hk_desc_publish_batch_add(&batch, dst, dst_map, copy_size);
+            const bool packed_dst = dst_stride == copy_size;
+            const bool publish_each = dst->cpu_cached && !packed_dst;
 
-            dst_map += dst_stride;
-            src_map += src_stride;
-            dst_max_size =
-               dst_max_size >= dst_stride ? dst_max_size - dst_stride : 0;
-            src_max_size =
-               src_max_size >= src_stride ? src_max_size - src_stride : 0;
+            for (uint32_t j = 0; j < count; j++) {
+               uint8_t *record = dst_map + (size_t)j * dst_stride;
+               memcpy(record, src_map + (size_t)j * src_stride, copy_size);
+               if (publish_each)
+                  hk_desc_publish_batch_add(&batch, dst, record, copy_size);
+            }
+            if (packed_dst)
+               hk_desc_publish_batch_add(&batch, dst, dst_map,
+                                         (size_t)count * copy_size);
             updated = true;
          }
       }
