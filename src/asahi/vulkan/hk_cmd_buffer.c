@@ -2048,9 +2048,12 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
    desc->dynamic_buffer_end = MAX2(desc->dynamic_buffer_end, dyn_buffer_start);
 
    hk_upload_stat(cmd, descriptor_binds, 1);
-   const bool retain_root = hk_can_retain_descriptor_root(cmd, desc);
-   if (!non_dynbuf_root_changed && !binding_changed && !set_updated &&
-       retain_root) {
+   /* Inspect bound programs only when the upload might be avoidable. */
+   const bool retain_root =
+      !non_dynbuf_root_changed && !set_updated &&
+      !(binding_changed && dynbuf_changed_mask) &&
+      hk_can_retain_descriptor_root(cmd, desc);
+   if (!binding_changed && retain_root) {
       if (!dynbuf_changed_mask) {
          hk_upload_stat(cmd, descriptor_noops, 1);
          return;
@@ -2063,8 +2066,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
 
    /* CPU-decoded descriptor programs retain their conservative invalidation:
     * their inputs can change in set memory without changing its address. */
-   if (non_dynbuf_root_changed || dynbuf_changed_mask || set_updated ||
-       !retain_root)
+   if (!retain_root)
       hk_root_mark_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;

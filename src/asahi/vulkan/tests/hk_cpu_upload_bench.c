@@ -217,6 +217,65 @@ correctness(struct fixture *f)
 }
 
 static void
+descriptor_rebind_invalidation(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+   reset(f);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+
+   hk_root_mark_clean(desc);
+   desc->sets_dirty = 0;
+   const uint64_t generation = desc->generation;
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation);
+   CHECK(!hk_root_dirty(desc) && !desc->sets_dirty);
+
+   p_atomic_inc(&f->set->update_seq);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation + 1);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->sets_dirty == BITFIELD_BIT(0));
+
+   /* A new fragment program using CPU-decoded samplers requires the
+    * conservative path for update-after-bind even on an identical bind. */
+   struct hk_api_shader *fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, false));
+   CHECK(fs);
+   fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs->variants[0].compiled = true;
+   fs->variants[0].info.agx3_combined_sampler_valid = true;
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs);
+   f->set_layout.has_update_after_bind = true;
+   hk_root_mark_clean(desc);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->generation == generation + 2);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   f->set_layout.has_update_after_bind = false;
+
+   /* Replaying even an empty secondary invalidates previously bound state. */
+   struct hk_cmd_buffer *secondary = calloc(1, sizeof(*secondary));
+   CHECK(secondary);
+   secondary->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   secondary->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   vk_cmd_queue_init(&secondary->vk.cmd_queue);
+   const VkCommandBuffer secondary_cb = hk_cmd_buffer_to_handle(secondary);
+   hk_CmdExecuteCommands(cb, 1, &secondary_cb);
+   CHECK(desc->sets[0] == NULL && !cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->sets[0] == f->set && desc->sets_dirty == BITFIELD_BIT(0));
+   CHECK(desc->root.dynamic_buffers[0].base_addr == 0x400010);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   vk_free_queue(&secondary->vk.cmd_queue);
+   free(secondary);
+   free(fs);
+   reset(f);
+}
+
+static void
 push_descriptor_and_msaa_correctness(struct fixture *f)
 {
    struct hk_cmd_buffer *cmd = &f->cmd;
@@ -3481,6 +3540,7 @@ main(int argc, char **argv)
    CHECK(batches && batches <= 1000000);
    struct fixture *f = fixture();
    correctness(f);
+   descriptor_rebind_invalidation(f);
    reuse_correctness(f);
    graphics_launch_replay_correctness(f);
    vertex_input_elision_correctness(f);
