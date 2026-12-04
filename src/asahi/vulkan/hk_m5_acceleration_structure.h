@@ -73,6 +73,23 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         VkDeviceAddress envelope_status);
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
+
+enum hk_m5_direct_refit_mode {
+   HK_M5_DIRECT_REFIT_GENERIC,
+   HK_M5_DIRECT_REFIT_F32,
+   HK_M5_DIRECT_REFIT_F16,
+   HK_M5_DIRECT_REFIT_MODE_COUNT,
+};
+
+struct hk_m5_direct_refit_batch {
+   uint32_t *order;
+   uint32_t count;
+};
+
+uint32_t hk_m5_partition_updates(
+   const struct vk_acceleration_structure_build_state *states,
+   uint32_t *order, uint32_t count, uint32_t *bottom,
+   struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT]);
 void
 hk_m5_native_build_config(VkDevice device,
                           struct vk_acceleration_structure_build_state *state);

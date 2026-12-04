@@ -10,6 +10,7 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_device.h"
 #include "hk_m5_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
@@ -445,9 +446,127 @@ check_m5_updateable_hploc_config(void)
    }
 }
 
+static void
+check_m5_retained_arrivals(void)
+{
+   const uint32_t leaves[] = {1, 2, 3, 1024, 1025, 65536};
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
+      struct hk_agx3_as_layout layout;
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      const uint32_t nodes = layout.node_bound;
+      const uint32_t counters = nodes - leaves[i];
+      const uint32_t arrivals = HK_M5_PLAN_ARRIVALS(nodes);
+      const uint32_t bytes = HK_M5_PLAN_BYTES(nodes, leaves[i]);
+
+      assert(arrivals == HK_M5_PLAN_JOBS(nodes) +
+                         nodes * sizeof(struct hk_agx3_leaf_job));
+      assert(bytes == ALIGN_POT(arrivals + counters * sizeof(uint32_t), 8));
+      /* SAVE_PLAN uses one invocation per node, including the padding word. */
+      assert((bytes - arrivals) / sizeof(uint32_t) <= nodes);
+   }
+}
+
+static void
+check_m5_direct_refit_batches(void)
+{
+   static const struct {
+      VkFormat format;
+      uint32_t stride;
+      uint32_t vertex_offset;
+      uint32_t primitive_offset;
+      bool transform;
+   } cases[] = {
+      {VK_FORMAT_R32G32B32_SFLOAT,       12, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    20, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,    10, 2, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    17, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     9, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     8, 0, 1, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, true},
+      {VK_FORMAT_R16G16B16A16_SNORM,      8, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, false},
+      {VK_FORMAT_UNDEFINED,              0, 0, 0, false},
+   };
+   enum { N = ARRAY_SIZE(cases) };
+   VkAccelerationStructureGeometryKHR geoms[N];
+   VkAccelerationStructureBuildGeometryInfoKHR infos[N];
+   VkAccelerationStructureBuildRangeInfoKHR ranges[N];
+   struct vk_acceleration_structure_build_state states[N];
+   uint32_t order[N];
+   uint32_t grouped[HK_M5_DIRECT_REFIT_MODE_COUNT][N];
+   struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT] = {0};
+   struct vk_acceleration_structure handles[N + 1] = {0};
+
+   for (unsigned i = 0; i < N; ++i) {
+      handles[i].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+      VkAccelerationStructureKHR handle = vk_acceleration_structure_to_handle(&handles[i]);
+      geoms[i] = (VkAccelerationStructureGeometryKHR){
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .vertexFormat = cases[i].format,
+            .vertexStride = cases[i].stride,
+            .vertexData.deviceAddress = 0x1000 + cases[i].vertex_offset,
+            .indexType = VK_INDEX_TYPE_NONE_KHR,
+            .transformData.deviceAddress = cases[i].transform ? 0x2000 : 0,
+         },
+      };
+      ranges[i] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = 1,
+         .primitiveOffset = cases[i].primitive_offset,
+         .firstVertex = 3,
+      };
+      infos[i] = (VkAccelerationStructureBuildGeometryInfoKHR){
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+         .flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+         .srcAccelerationStructure = handle,
+         .dstAccelerationStructure = handle,
+         .geometryCount = 1,
+         .pGeometries = &geoms[i],
+      };
+      states[i] = (struct vk_acceleration_structure_build_state){
+         .build_info = &infos[i],
+         .build_range_infos = &ranges[i],
+         .leaf_node_count = 1,
+         .config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE,
+         .config.updateable = true,
+      };
+      order[i] = i;
+   }
+   handles[N].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+   infos[8].dstAccelerationStructure = vk_acceleration_structure_to_handle(&handles[N]);
+   infos[9].type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   geoms[9].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+
+   /* Empty geometries must not downgrade a pointer-array build. */
+   const VkAccelerationStructureGeometryKHR *f16_geoms[] = {&geoms[7], &geoms[2]};
+   const VkAccelerationStructureBuildRangeInfoKHR f16_ranges[] = {{0}, ranges[2]};
+   infos[2].geometryCount = ARRAY_SIZE(f16_geoms);
+   infos[2].pGeometries = NULL;
+   infos[2].ppGeometries = f16_geoms;
+   states[2].build_range_infos = f16_ranges;
+
+   for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
+      direct[mode].order = grouped[mode];
+
+   uint32_t bottom = N - 1;
+   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 2);
+   assert(bottom == 1 && order[0] == 8 && order[1] == 9);
+   assert(direct[HK_M5_DIRECT_REFIT_F32].count == 2);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][0] == 0);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][1] == 1);
+   assert(direct[HK_M5_DIRECT_REFIT_F16].count == 1);
+   assert(grouped[HK_M5_DIRECT_REFIT_F16][0] == 2);
+   assert(direct[HK_M5_DIRECT_REFIT_GENERIC].count == 5);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(grouped[HK_M5_DIRECT_REFIT_GENERIC][i] == i + 3);
+}
+
 int
 main(void)
 {
+   check_m5_retained_arrivals();
+   check_m5_direct_refit_batches();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);

@@ -288,11 +288,16 @@ struct hk_agx3_refit_args {
 #define HK_M5_REFIT_REFIT     3u
 #define HK_M5_REFIT_COPY_PLAN 4u
 
+#define HK_M5_REFIT_INIT_PLAN    (1u << 0)
+#define HK_M5_REFIT_INDEX_LEAVES (1u << 1)
+
 /* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
  * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
  * node (~0 for the root and for leaves in no node), then node_bound
  * hk_agx3_leaf_jobs (their IR and image addresses are stale), then one
- * self-resetting arrival word per possible internal IR node. The tail is
+ * self-resetting arrival word per possible internal IR node. The retained
+ * triangle plan can index its leaf jobs in the spare high word of each
+ * IR offset. The tail is
  * padded to eight bytes for the AS copy and serialization kernels. */
 #define HK_M5_PLAN_STATE    0u
 #define HK_M5_PLAN_ENVELOPE 32u
@@ -334,7 +339,7 @@ struct hk_m5_refit_args {
    /* REFIT: the native image and its structure's ID. */
    VOID_REF output_bvh;
    uint32_t resource_id;
-   uint32_t padding;
+   uint32_t plan_flags;
 };
 
 #ifdef VULKAN
@@ -398,19 +403,33 @@ struct hk_m5_direct_refit_task {
    uint32_t node_bound;
    uint32_t resource_id;
    uint32_t geometry_count;
+   uint32_t max_groups;
+};
+
+struct hk_m5_direct_refit_range {
    uint32_t first_group;
-   uint32_t group_count;
-   uint32_t padding;
+   uint32_t work_count;
 };
 
 #ifdef VULKAN
 TYPE(hk_m5_direct_refit_task, 8);
+TYPE(hk_m5_direct_refit_range, 4);
 #endif
 
 struct hk_m5_direct_refit_args {
    REF(hk_m5_direct_refit_task) tasks;
+   REF(hk_m5_direct_refit_range) ranges;
    uint32_t count;
    uint32_t first_group;
+};
+
+struct hk_m5_direct_refit_grid_args {
+   REF(hk_m5_direct_refit_task) tasks;
+   REF(hk_m5_direct_refit_range) ranges;
+   REF(uint32_t) grids;
+   uint32_t count;
+   uint32_t max_groups;
+   uint32_t grid_count;
 };
 
 /* Push constants of refit encoding. */
@@ -505,8 +524,31 @@ struct hk_agx3_leaf_job {
    uint32_t triangle_offsets[8];
 };
 
+/* M5 retained jobs keep 32-bit IR offsets. Version 1 reuses their high
+ * words as an array of leaf-job IDs in the order assigned by SAVE_PLAN.
+ * Each record still occupies 64 bytes and preserves its original job ID.
+ */
+struct hk_m5_retained_job {
+   uint32_t ir_offset;
+   uint32_t leaf_job;
+   uint64_t parent_word;
+   uint32_t root_slot;
+   uint32_t child_slot;
+   uint32_t child_count;
+   uint32_t node_kind;
+   uint32_t triangle_offsets[8];
+};
+
 #ifdef VULKAN
 TYPE(hk_agx3_leaf_job, 8);
+TYPE(hk_m5_retained_job, 8);
+
+REF(hk_m5_retained_job)
+m5_retained_job(uint64_t plan, uint node_bound, uint id)
+{
+   return INDEX(hk_m5_retained_job,
+                plan + uint64_t(HK_M5_PLAN_JOBS(node_bound)), id);
+}
 #endif
 
 struct hk_agx3_leaf_args {
@@ -609,9 +651,17 @@ struct hk_agx3_plan_state {
    uint32_t error;
    /* Leaf-job child offsets and positions handed out by the refit save
     * phase (see hk_agx3_retained_job). */
+   /* M5 uses these words only in its retained copy of the state. They
+    * contain the exact leaf-job count and the worklist format version.
+    * Older M5 builds wrote zero to both words.
+    */
    uint32_t saved_offsets;
    uint32_t saved_positions;
 };
+
+#define HK_M5_PLAN_LEAF_INDEX_VERSION 1u
+#define HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT (1u << 31)
+#define HK_M5_DIRECT_REFIT_GRID_STRIDE 4u
 
 #ifdef VULKAN
 TYPE(hk_agx3_plan_node, 4);
