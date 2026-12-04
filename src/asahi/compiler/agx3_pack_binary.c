@@ -8137,12 +8137,12 @@ agx3_cf_uniform32(agx_index src)
 static bool
 agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
                      const agx_instr *I, bool is_float, unsigned flag_slot,
-                     bool *invert, bool g18g)
+                     uint16_t wait_mask, bool *invert, bool g18g)
 {
    uint8_t bytes[AGX3_CF_MAX_LENGTH];
    uint8_t len = 0;
 
-   if (I->nr_srcs != 2)
+   if (I->nr_srcs != 2 || (g18g && wait_mask != 0))
       return false;
 
    if (is_float && enc == AGX_ISA_ENCODING_AGX3C &&
@@ -8165,8 +8165,8 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       };
       return agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert) &&
              agx3_cf_fcmp_width_m5(cond, or_nan, flag_slot, src, half,
-                                    absolute, hints, 0, bytes, &len) &&
-             agx3_append(emission, bytes, len);
+                                    absolute, hints, wait_mask, bytes, &len) &&
+             (!emission || agx3_append(emission, bytes, len));
    }
 
    if (!is_float && enc == AGX_ISA_ENCODING_AGX3C &&
@@ -8182,8 +8182,8 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          {I->src[1].cache, I->src[1].discard},
       };
       return agx3_cf_map_icond(I->icond, &cond) &&
-             agx3_cf_icmp_width_m5(cond, flag_slot, src, half, hints, bytes, &len) &&
-             agx3_append(emission, bytes, len);
+             agx3_cf_icmp_width_m5(cond, flag_slot, src, half, hints, wait_mask, bytes, &len) &&
+             (!emission || agx3_append(emission, bytes, len));
    }
 
    if (!is_float && agx3_cf_reg16(I->src[0]) && agx3_cf_reg16(I->src[1]) &&
@@ -8214,10 +8214,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       }
       if ((!unconditional_break && (I->src[0].kill || I->src[1].kill)) ||
           !agx3_cf_map_icond(I->icond, &condition) ||
-          !agx3_cf_icmp_reg16(enc, condition, flag_slot, src, hints, 0, bytes,
+          !agx3_cf_icmp_reg16(enc, condition, flag_slot, src, hints, wait_mask, bytes,
                               &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    /* Branching on a 16-bit integer against a constant (Mesa keeps booleans
@@ -8239,9 +8239,9 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
              : agx3_cf_icmp_imm16_runtime)(enc, cond16, flag_slot, source.value,
              (uint8_t)constant.value,
              (struct agx3_cf_source_hints){source.cache, source.discard},
-             0, bytes, &len))
+             wait_mask, bytes, &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    /* Branching on a float against a constant: f18, the compare's second
@@ -8296,7 +8296,7 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          agx3_cf_fcmp_zero_imm(
             enc, condition, or_nan, flag_slot, source.value,
             source.size == AGX_SIZE_16, minifloat,
-            (struct agx3_cf_source_hints){source.cache, source.discard}, 0,
+            (struct agx3_cf_source_hints){source.cache, source.discard}, wait_mask,
             bytes, &len);
       if (!encoded) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
@@ -8310,7 +8310,7 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
                     mapped ? condition : 0, mapped ? or_nan : 0, flag_slot);
          return false;
       }
-      return agx3_append(emission,bytes,len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    if (is_float && (enc == AGX_ISA_ENCODING_AGX3B ||
@@ -8333,10 +8333,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          {I->src[0].cache, I->src[0].discard},
          {I->src[1].cache, I->src[1].discard}};
       if (!agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert) ||
-          !agx3_cf_fcmp_reg_neg(enc, cond, or_nan, flag_slot, src, neg, hints,
-                                bytes, &len))
+          !agx3_cf_fcmp_reg_neg_wait(enc, cond, or_nan, flag_slot, src, neg, hints,
+                                     wait_mask, bytes, &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    /* An absolute comparison source: like `fsel`, the control-flow compare
@@ -8361,9 +8361,9 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          {I->src[1].cache, I->src[1].discard}};
       if (!agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert) ||
           !agx3_cf_fcmp_reg_abs(enc, cond, or_nan, flag_slot, src, abs, hints,
-                                0, bytes, &len))
+                                wait_mask, bytes, &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    /* Two half-float registers compare natively, as Apple's G17P compiler
@@ -8382,10 +8382,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          {I->src[0].cache, I->src[0].discard},
          {I->src[1].cache, I->src[1].discard}};
       if (!agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert) ||
-          !agx3_cf_fcmp_reg16(enc, cond, or_nan, flag_slot, src, hints, 0,
+          !agx3_cf_fcmp_reg16(enc, cond, or_nan, flag_slot, src, hints, wait_mask,
                               bytes, &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    /* An aligned 32-bit uniform against an
@@ -8405,10 +8405,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          enum agx3_cf_icond cond;
          if (!agx3_cf_map_icond(I->icond, &cond) ||
              (uniform_second && !agx3_cf_swap_icond(&cond)) ||
-             !agx3_cf_icmp_uniform_imm(enc, cond, flag_slot, uniform.value,
-                                       (uint8_t)constant.value, bytes, &len))
+             !agx3_cf_icmp_uniform_imm_wait(enc, cond, flag_slot, uniform.value,
+                                            (uint8_t)constant.value, wait_mask, bytes, &len))
             return false;
-         return agx3_append(emission, bytes, len);
+         return (!emission || agx3_append(emission, bytes, len));
       }
    }
 
@@ -8422,13 +8422,13 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
        !I->src[1].abs && !I->src[1].neg) {
       enum agx3_cf_icond cond;
       if (!agx3_cf_map_icond(I->icond, &cond) ||
-          !agx3_cf_icmp_reg_uniform32(
+          !agx3_cf_icmp_reg_uniform32_wait(
              enc, cond, flag_slot, I->src[0].value, I->src[1].value,
              (struct agx3_cf_source_hints){I->src[0].cache,
                                            I->src[0].discard},
-             bytes, &len))
+             wait_mask, bytes, &len))
          return false;
-      return agx3_append(emission, bytes, len);
+      return (!emission || agx3_append(emission, bytes, len));
    }
 
    bool ok;
@@ -8441,8 +8441,8 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
           !agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert))
          return false;
 
-      ok = agx3_cf_fcmp_reg(enc, cond, or_nan, flag_slot, I->src[0].value,
-                            I->src[1].value, bytes, &len);
+      ok = agx3_cf_fcmp_reg_wait(enc, cond, or_nan, flag_slot, I->src[0].value,
+                                 I->src[1].value, wait_mask, bytes, &len);
    } else {
       enum agx3_cf_icond cond;
       if (!agx3_cf_map_icond(I->icond, &cond))
@@ -8463,17 +8463,17 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
          return false;
       if (rhs.type == AGX_INDEX_IMMEDIATE && !rhs.abs && !rhs.neg &&
           rhs.value <= UINT8_MAX) {
-         ok = agx3_cf_icmp_imm(enc, cond, flag_slot, lhs.value, rhs.value,
-                               bytes, &len);
+         ok = agx3_cf_icmp_imm_wait(enc, cond, flag_slot, lhs.value, rhs.value,
+                                    wait_mask, bytes, &len);
       } else if (agx3_cf_reg32(rhs)) {
-         ok = agx3_cf_icmp_reg(enc, cond, flag_slot, lhs.value, rhs.value,
-                               bytes, &len);
+         ok = agx3_cf_icmp_reg_wait(enc, cond, flag_slot, lhs.value, rhs.value,
+                                    wait_mask, bytes, &len);
       } else {
          return false;
       }
    }
 
-   return ok && agx3_append(emission, bytes, len);
+   return ok && (!emission || agx3_append(emission, bytes, len));
 }
 
 static bool
@@ -9045,6 +9045,32 @@ struct agx3_emit_level {
    struct agx3_emit_slots at_if, then_end, breaks;
 };
 
+
+static bool
+agx3_cf_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
+                         uint16_t wait_mask, bool g18g)
+{
+   if (g18g || wait_mask == 0 || agx3_is_loop_guard_push(I) ||
+       agx3_is_loop_entry_push(I))
+      return false;
+   const bool is_if =
+      I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
+   const bool is_while =
+      I->op == AGX_OPCODE_WHILE_ICMP || I->op == AGX_OPCODE_WHILE_FCMP;
+   const bool is_break_if =
+      I->op == AGX_OPCODE_BREAK_IF_ICMP || I->op == AGX_OPCODE_BREAK_IF_FCMP;
+   if (!(is_if || is_while || is_break_if))
+      return false;
+   if ((is_if && I->nest != 1) || (is_break_if && I->nest == 0))
+      return false;
+   const bool is_float = I->op == AGX_OPCODE_IF_FCMP ||
+                         I->op == AGX_OPCODE_WHILE_FCMP ||
+                         I->op == AGX_OPCODE_BREAK_IF_FCMP;
+   bool invert = I->invert_cond;
+   return agx3_emit_cf_compare(NULL, enc, I, is_float, 0, wait_mask, &invert,
+                               g18g);
+}
+
 static int
 agx3_try_control_flow(struct util_dynarray *emission,
                       struct util_dynarray *fixups, enum agx_isa_encoding enc,
@@ -9102,11 +9128,6 @@ agx3_try_control_flow(struct util_dynarray *emission,
    }
 
    if (is_if || is_while || is_break_if) {
-      /* The all-clear compare/cnd forms are witnessed only for register-ready
-       * inputs.  A local dependency wait also keeps memory-dependent control
-       * flow fail-closed. */
-      if (wait_mask != 0)
-         return -1;
       /* A loop owns two exec-mask levels (Mesa's nest=1 break and the
        * loop's continue test, CNDLT; the backedge footer pops them with
        * CNDEND(2)), and every enclosing `if` the break also escapes adds
@@ -9136,7 +9157,7 @@ agx3_try_control_flow(struct util_dynarray *emission,
       if (flag_slot >= 6)
          return -1;
       if (!agx3_emit_cf_compare(emission, enc, I, is_float, flag_slot,
-                                &invert, g18g)) {
+                                wait_mask, &invert, g18g)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "AGX3 control-flow compare refused\n");
          return -1;
@@ -14789,11 +14810,16 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       agx3_slot_live_before(sl, res, count, entry_wait, live_before);
       /* Breaks first: whether a loop entry keeps its state depends on
        * whether the breaks in its body drain. */
+      const bool cf_g18g = agx_is_g18g(&ctx->key->dev);
       for (unsigned i = 0;
            i < count && ctx->agx3_break_joins == AGX3_BREAKS_JOIN_GAINFUL;
            ++i) {
+         const bool break_can_wait =
+            !res[i].wait_mask ||
+            agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
+                                     cf_g18g);
          if (sl[i].cf == AGX3_SLOT_CF_NONE && sl[i].cf_break &&
-             !res[i].wait_mask &&
+             break_can_wait &&
              !agx3_break_keeps_state(sl, res, count, i, live_before[i])) {
             sl[i].cf = AGX3_SLOT_CF_DRAIN;
             ctx->agx3_refused_breaks++;
@@ -14806,7 +14832,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          const bool loop_entry =
             agx3_is_loop_entry_push(ordered[i]) && sl[i].cf_arm;
-         if (res[i].wait_mask ||
+         const bool wait_needs_drain =
+            res[i].wait_mask &&
+            !agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
+                                      cf_g18g);
+         if (wait_needs_drain ||
              (loop_entry && (ctx->agx3_loop_entry_drain_all ||
                              !agx3_loop_entry_keeps_state(
                                 sl, res, count, i, live_before[i])))) {
@@ -15338,24 +15368,45 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * into the arm the boundary opens. */
          uint16_t cf_wait = wait;
          uint16_t cf_outstanding = outstanding_here;
+         bool cf_compare_drains = false;
          if (agx3_is_cf_op(I) && sl[instr_index].cf == AGX3_SLOT_CF_NONE)
             cf_outstanding = 0;
          if (agx3_is_cf_op(I) && sl[instr_index].cf != AGX3_SLOT_CF_NONE) {
             const uint16_t retire = (uint16_t)(cf_wait | cf_outstanding);
             if (retire != 0) {
-               if (!agx3_retire_slots_noop(emission, enc, retire))
-                  AGX3_REFUSE(I);
-               if (cf_drains[instr_index]) {
-                  agx3_native_stats.cf_drains++;
-                  agx3_native_stats.loop_cf_drains += loop_depth > 0;
+               const bool cf_has_pixel_prelude =
+                  (m5_sidefx_entry && !g17p_colour_open &&
+                   (I->op == AGX_OPCODE_IF_ICMP ||
+                    I->op == AGX_OPCODE_IF_FCMP)) ||
+                  (I == m5_coverage_entry_before && !g17p_colour_open) ||
+                  (g17p_mrt.valid && g17p_mrt.local_read_combined &&
+                   g17p_mrt.entry_at_block0_cf && !g17p_mrt_acquired) ||
+                  (fragment_ray_query && !ray_query_acquired);
+               if (!cf_has_pixel_prelude &&
+                   agx3_cf_compare_can_wait(enc, I, retire,
+                                            agx_is_g18g(&ctx->key->dev))) {
+                  cf_compare_drains = true;
+                  cf_wait = retire;
+                  cf_outstanding = 0;
+                  if (cf_drains[instr_index]) {
+                     agx3_native_stats.cf_drains++;
+                     agx3_native_stats.loop_cf_drains += loop_depth > 0;
+                  }
+               } else {
+                  if (!agx3_retire_slots_noop(emission, enc, retire))
+                     AGX3_REFUSE(I);
+                  if (cf_drains[instr_index]) {
+                     agx3_native_stats.cf_drains++;
+                     agx3_native_stats.loop_cf_drains += loop_depth > 0;
+                  }
+                  cf_wait = 0;
+                  cf_outstanding = 0;
+                  outstanding = 0;
+                  agx3_r0_inflight &= (uint16_t)~retire;
+                  image_write_slots &= (uint16_t)~retire;
+                  local_read_load_only_slots &= (uint16_t)~retire;
+                  agx3_staging_release(&staging_banks, 0);
                }
-               cf_wait = 0;
-               cf_outstanding = 0;
-               outstanding = 0;
-               agx3_r0_inflight &= (uint16_t)~retire;
-               image_write_slots &= (uint16_t)~retire;
-               local_read_load_only_slots &= (uint16_t)~retire;
-               agx3_staging_release(&staging_banks, 0);
             }
          }
 
@@ -15422,7 +15473,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             after_loop_backedge,
             I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER && after_loop_exit_test,
             loop_depth, &cf_compare_end, agx_is_g18g(&ctx->key->dev));
-         if (early_compare && cf > 0 && cf_compare_end > cf_start) {
+         if (early_compare && cf_wait == 0 && cf > 0 &&
+             cf_compare_end > cf_start) {
             struct agx3_early_compare c = {
                .I = I, .block = block, .instr_start = span_start,
                .compare_start = cf_start, .compare_end = cf_compare_end,
@@ -15434,6 +15486,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (cf < 0)
             AGX3_REFUSE(I);
          if (cf > 0) {
+            if (cf_compare_drains) {
+               outstanding = 0;
+               agx3_r0_inflight &= (uint16_t)~cf_wait;
+               image_write_slots &= (uint16_t)~cf_wait;
+               local_read_load_only_slots &= (uint16_t)~cf_wait;
+               agx3_staging_release(&staging_banks, 0);
+            } else if (cf_wait != 0) {
+               outstanding &= (uint16_t)~cf_wait;
+               agx3_r0_inflight &= (uint16_t)~cf_wait;
+               image_write_slots &= (uint16_t)~cf_wait;
+               local_read_load_only_slots &= (uint16_t)~cf_wait;
+               agx3_staging_forget(&staging_banks, cf_wait);
+            }
             const struct agx3_slot_instr *cf_e = &sl[instr_index];
             if (cf_e->cf_else && cf_depth && cf_level[cf_depth - 1].arm) {
                struct agx3_emit_level *L = &cf_level[cf_depth - 1];

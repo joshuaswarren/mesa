@@ -8557,13 +8557,11 @@ TEST_F(AGX3PackBinary, NativeStatsCountControlFlowDrains)
 
          /* The arm's pop joins instead of draining (agx3_slot_core.h): the
           * store after it waits for the load itself. A compare reading the
-          * load waits for it through a carrier, as no branch carries a
-          * wait. */
+          * load encodes the wait directly on icmp instead of a carrier. */
          EXPECT_FALSE(pack(b).empty());
          EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
          EXPECT_EQ(agx3_native_stats.loop_cf_drains, 0u);
-         EXPECT_GE(agx3_native_stats.wait_carriers,
-                   compare_reads_load ? 1u : 0u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
       }
    }
 }
@@ -8721,13 +8719,15 @@ TEST_F(AGX3PackBinary, ArmJoinNeverGrowsTheProgram)
  * the if drains as before and nothing is left for the pop. */
 TEST_F(AGX3PackBinary, IfReadingALoadStillDrains)
 {
+   /* An IF compare reading an in-flight load now carries its own scoreboard
+    * wait directly on the icmp/fcmp instruction without a carrier or drain. */
    for (int e = 0; e < 2; ++e) {
       agx_builder *b =
          builder(e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B);
       build_load_then_if(b, false, true);
       EXPECT_FALSE(pack(b).empty());
       EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
-      EXPECT_GE(agx3_native_stats.wait_carriers, 1u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    }
 }
 
@@ -9340,15 +9340,17 @@ TEST_F(AGX3PackBinary, MemoryDependentControlFlowRetiresOutstandingLoad)
    agx_stop(b);
 
    const auto bin = pack(b);
-   uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+   uint8_t cmp[AGX3_CF_MAX_LENGTH], len = 0;
    bool found_wait = false;
    for (unsigned slot = 0; slot < 6; ++slot) {
-      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0,
-                                              1u << slot, wait, &len));
+      ASSERT_TRUE(agx3_cf_icmp_imm_wait(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_CF_ICOND_EQ, 0, 8, 0,
+                                        1u << slot, cmp, &len));
       found_wait |=
-         std::search(bin.begin(), bin.end(), wait, wait + len) != bin.end();
+         std::search(bin.begin(), bin.end(), cmp, cmp + len) != bin.end();
    }
    EXPECT_TRUE(found_wait);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
 }
 
 TEST_F(AGX3PackBinary, RefusesUngroundedUnconditionalBreak)
@@ -21505,4 +21507,44 @@ TEST_F(AGX3PackBinary, Agx3cSplitSampleStagingKeepsRunInFlight)
    const auto code = pack(b);
    ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
    EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+}
+
+TEST_F(AGX3PackBinary, ControlFlowCompareCarriesWaitWithoutDrainOrCarrier)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b0, b2);
+      agx_block_add_successor(b1, b2);
+
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_begin_cf(b);
+      agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, true, b2);
+      agx_jmp_exec_none(b, b2);
+
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_fadd_to(&ab, agx_register(8, AGX_SIZE_32),
+                  agx_register(6, AGX_SIZE_32), agx_register(6, AGX_SIZE_32));
+
+      agx_builder pb = agx_init_builder(b->shader, agx_after_block(b2));
+      agx_pop_exec(&pb, 1);
+      agx_stop(&pb);
+
+      agx3_native_stats = {};
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+      EXPECT_EQ(agx3_native_stats.cf_drains, 0u) << "enc=" << enc;
+   }
 }
