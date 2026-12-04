@@ -122,12 +122,17 @@ libagx_copy_image(global uint8_t *dest, global uint8_t *src,
                   uint dest_tiles_per_row, uint src_tiles_per_row,
                   uint dest_tile_width_log2, uint dest_tile_height_log2,
                   uint src_tile_width_log2, uint src_tile_height_log2,
-                  uint blocksize_B, uint dest_tiled, uint src_tiled)
+                  uint blocksize_B, uint dest_tiled, uint src_tiled,
+                  uint aligned_width__6)
 {
    uint x = cl_global_id.x;
    uint y = cl_global_id.y;
    if (x >= width_el || y >= height_el)
       return;
+
+   /* The recorder proves whole-element alignment for variants 1..5. */
+   if (aligned_width__6)
+      blocksize_B = 1u << (aligned_width__6 - 1);
 
    uint dest_offset_B = libagx_copy_image_offset_pow2(
       dest_x_el + x, dest_y_el + y, dest_pitch_B, dest_tiles_per_row,
@@ -138,7 +143,7 @@ libagx_copy_image(global uint8_t *dest, global uint8_t *src,
 
    global uint8_t *d = dest + dest_offset_B;
    global uint8_t *s = src + src_offset_B;
-   uintptr_t align = (uintptr_t)d | (uintptr_t)s;
+   uintptr_t align = aligned_width__6 ? 0 : ((uintptr_t)d | (uintptr_t)s);
 
    if (blocksize_B == 16 && (align & 15) == 0) {
       *(global uint4 *)d = *(global uint4 *)s;

@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "compiler/libcl/libcl.h"
+#include "query.h"
 
 #ifdef __OPENCL_VERSION__
 #include "compiler/libcl/libcl_vk.h"
@@ -74,5 +74,56 @@ libagx_copy_query_g17p_result(GLOBAL volatile uint32_t *availability,
          ((GLOBAL uint64_t *)dst)[reports_per_query] = available;
       else
          ((GLOBAL uint32_t *)dst)[reports_per_query] = available;
+   }
+}
+
+/* The recorder knows the memory layout for single-counter pools. Poll only
+ * on the launch path that orders the producer before the waiting consumer. */
+static inline void
+libagx_copy_single_query(GLOBAL volatile uint32_t *availability,
+                         GLOBAL volatile uint64_t *results,
+                         GLOBAL uint16_t *oq_index, uint64_t dst_addr,
+                         uint64_t dst_stride, uint32_t first_query,
+                         uint32_t flags, uint32_t invocation, bool poll,
+                         enum libagx_query_layout layout)
+{
+   const uint32_t query = first_query + invocation;
+   const uint64_t dst = dst_addr + (uint64_t)invocation * dst_stride;
+   uint64_t value;
+   bool available;
+
+   if (layout == LIBAGX_QUERY_LAYOUT_SENTINEL) {
+      do {
+         value = results[query];
+         available = value != LIBAGX_QUERY_UNAVAILABLE;
+      } while (poll && !available && (flags & VK_QUERY_RESULT_WAIT_BIT));
+   } else {
+      do {
+         available = libagx_query_available(
+            availability, layout == LIBAGX_QUERY_LAYOUT_INDEXED_STAMP, query);
+      } while (poll && !available && (flags & VK_QUERY_RESULT_WAIT_BIT));
+
+      value = 0;
+      if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         uint32_t index = layout == LIBAGX_QUERY_LAYOUT_LINEAR
+                            ? query : oq_index[query];
+         if (layout == LIBAGX_QUERY_LAYOUT_LINEAR ||
+             index != LIBAGX_QUERY_INDEX_UNUSED)
+            value = results[index];
+      }
+   }
+
+   if (flags & VK_QUERY_RESULT_64_BIT) {
+      GLOBAL uint64_t *out = (GLOBAL uint64_t *)dst;
+      if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
+         out[0] = value;
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+         out[1] = available;
+   } else {
+      GLOBAL uint32_t *out = (GLOBAL uint32_t *)dst;
+      if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
+         out[0] = value;
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+         out[1] = available;
    }
 }

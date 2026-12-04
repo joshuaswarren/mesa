@@ -192,13 +192,16 @@ libagx_reset_compression_metadata(global uint64_t *metadata,
                                   uint64_t tile_uncompressed,
                                   uint32_t metadata_layer_stride_tl,
                                   uint16_t metadata_width_tl,
-                                  uint16_t metadata_height_tl)
+                                  uint16_t metadata_height_tl,
+                                  uint dense__2)
 {
-   if (cl_global_id.x < metadata_width_tl &&
-       cl_global_id.y < metadata_height_tl) {
-      uint index_tl = index_metadata(cl_global_id, metadata_width_tl,
-                                     metadata_height_tl,
-                                     metadata_layer_stride_tl);
+   uint3 c = cl_global_id;
+   if (c.x < metadata_width_tl && c.y < metadata_height_tl) {
+      /* A dense reset writes the same value to the entire footprint. */
+      uint index_tl = dense__2
+         ? c.y * metadata_width_tl + c.x + c.z * metadata_layer_stride_tl
+         : index_metadata(c, metadata_width_tl, metadata_height_tl,
+                          metadata_layer_stride_tl);
       metadata[index_tl] = tile_uncompressed;
    }
 
