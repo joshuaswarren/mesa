@@ -2667,3 +2667,111 @@ TEST(SharedByteOffsets, BitfieldSlicesDisjointIorOverlap)
    EXPECT_EQ(nir_def_as_alu(st[1]->src[0].ssa)->op, nir_op_ior);
    ralloc_free(b.shader);
 }
+
+/* When agx_nir_opt_shared_byte_offsets() runs after LICM and
+ * agx_nir_opt_bitfield_slices(), newly-bounded hoisted offsets must be
+ * rewritten at the original u2u16 location rather than sunk into the loop. */
+TEST(SharedByteOffsets, PreservesHoistedOffsetAcrossBitfieldSlices)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "preserve-hoisted-shared");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 16384;
+
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *tid = nir_channel(&b, id, 0);
+   nir_def *lane = nir_iand_imm(&b, tid, 1u);
+   nir_def *hi =
+      nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1), lane,
+                      nir_imm_int(&b, 3));
+   nir_def *lo = nir_ushr_imm(&b, nir_iand_imm(&b, tid, 8u), 1);
+   nir_def *disjoint = nir_ior(&b, hi, lo);
+
+   nir_def *t1 = nir_imul_imm(&b, nir_iand_imm(&b, tid, 7u), 40u);
+   nir_def *t2 = nir_imul_imm(&b, nir_iand_imm(&b, tid, 1u), 1280u);
+   nir_def *sum0 = nir_iadd(&b, nir_iadd(&b, disjoint, t2), t1);
+   nir_def *u0 = nir_u2u16(&b, sum0);
+   nir_def *u1 = nir_u2u16(&b, nir_iadd_imm(&b, sum0, 0x280u));
+   nir_def *u2 = nir_u2u16(&b, nir_iadd_imm(&b, sum0, 4u));
+   nir_block *preheader = nir_def_instr(u0)->block;
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *v0 = nir_load_shared(&b, 4, 16, u0, .base = 0, .align_mul = 8);
+   nir_def *v1 = nir_load_shared(&b, 4, 16, u0, .base = 80, .align_mul = 8);
+   nir_def *v2 = nir_load_shared(&b, 4, 16, u1, .base = 0, .align_mul = 8);
+   nir_def *v3 = nir_load_shared(&b, 4, 16, u1, .base = 80, .align_mul = 8);
+   nir_def *v4 = nir_load_shared(&b, 4, 16, u2, .base = 0, .align_mul = 8);
+   nir_def *acc = nir_iadd(&b, nir_iadd(&b, v0, v1),
+                           nir_iadd(&b, nir_iadd(&b, v2, v3), v4));
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0), .align_mul = 8);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *loads[5] = {
+      nir_def_as_intrinsic(v0),
+      nir_def_as_intrinsic(v1),
+      nir_def_as_intrinsic(v2),
+      nir_def_as_intrinsic(v3),
+      nir_def_as_intrinsic(v4),
+   };
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "preserve-hoisted-shared");
+
+   /* The +4 element offset on v4 folds into .base (+8 bytes for 16-bit). */
+   EXPECT_EQ(nir_intrinsic_base(loads[4]), 8u);
+
+   /* Every rewritten u2u16 and its 32-bit address arithmetic stays hoisted in
+    * the preheader instead of being re-emitted inside the loop body. */
+   for (unsigned i = 0; i < ARRAY_SIZE(loads); ++i) {
+      nir_def *off = nir_get_io_offset_src(loads[i])->ssa;
+      ASSERT_TRUE(nir_def_is_alu(off));
+      EXPECT_EQ(nir_def_instr(off)->block, preheader) << "load " << i;
+      nir_def *wide = nir_def_as_alu(off)->src[0].src.ssa;
+      EXPECT_EQ(nir_def_instr(wide)->block, preheader) << "load " << i;
+   }
+   ralloc_free(b.shader);
+}
+
+/* fold_shifted_byte_offset() must likewise keep a hoisted u2u16 in its
+ * original pre-loop block when folding a constant byte addend into .base. */
+TEST(SharedByteOffsets, ShiftedByteOffsetPreservesHoistedDef)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "preserve-hoisted-shifted");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 16384;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *var = nir_ishl_imm(&b, nir_iand_imm(&b, tid, 0x3fu), 2);
+   nir_def *shifted = nir_ushr_imm(&b, nir_iadd_imm(&b, var, 16u), 2);
+   nir_def *u = nir_u2u16(&b, shifted);
+   nir_block *preheader = nir_def_instr(u)->block;
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *v = nir_load_shared(&b, 1, 32, u, .base = 0, .align_mul = 4);
+   nir_store_global(&b, v, nir_imm_int64(&b, 0), .align_mul = 4);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(v);
+
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "preserve-hoisted-shifted");
+
+   EXPECT_EQ(nir_intrinsic_base(load), 16u);
+   nir_def *off = nir_get_io_offset_src(load)->ssa;
+   ASSERT_TRUE(nir_def_is_alu(off));
+   EXPECT_EQ(nir_def_instr(off)->block, preheader);
+   nir_def *idx = nir_def_as_alu(off)->src[0].src.ssa;
+   EXPECT_EQ(nir_def_instr(idx)->block, preheader);
+   ralloc_free(b.shader);
+}

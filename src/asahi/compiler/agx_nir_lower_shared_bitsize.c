@@ -604,6 +604,7 @@ agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
 
 struct elem_candidate {
    nir_intrinsic_instr *intr;
+   nir_instr *u2u16_instr;
    nir_block *block;
    unsigned segment;
    nir_scalar sum;
@@ -772,6 +773,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
        nir_scalar_alu_op(s) != nir_op_u2u16)
       return false;
 
+   nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
    const bool small_shared =
@@ -837,6 +839,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
 
    qsort(out->terms, count, sizeof(out->terms[0]), compare_scaled_terms);
    out->intr = intr;
+   out->u2u16_instr = u2u16_instr;
    out->block = block;
    out->segment = segment;
    out->sum = s;
@@ -875,6 +878,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (s.def->bit_size != 16 || !nir_scalar_is_alu(s) ||
        nir_scalar_alu_op(s) != nir_op_u2u16)
       return false;
+   nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
    if (base > 255)
@@ -902,7 +906,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (nir_unsigned_upper_bound(b->shader, data, variable) > limit)
          continue;
 
-      b->cursor = nir_before_instr(&intr->instr);
+      b->cursor = nir_before_instr(u2u16_instr);
       nir_def *index = nir_ushr_imm(b, nir_mov_scalar(b, variable), shift);
       nir_src_rewrite(offset, nir_u2u16(b, index));
       nir_intrinsic_set_base(intr, base + add);
@@ -1090,7 +1094,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
                       expr_matches_canonical(cand->sum, cand->terms,
                                              cand->count, anchor_c))
                      continue;
-                  b.cursor = nir_before_instr(&cand->intr->instr);
+                  b.cursor = nir_before_instr(cand->u2u16_instr);
                   nir_def *variable = emit_affine_expr(
                      &b, cand->terms, cand->count, anchor_c);
                   nir_src_rewrite(nir_get_io_offset_src(cand->intr),
@@ -1176,7 +1180,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
                       expr_matches_canonical(cand->sum, cand->terms,
                                              cand->count, anchor_c))
                      continue;
-                  b.cursor = nir_before_instr(&cand->intr->instr);
+                  b.cursor = nir_before_instr(cand->u2u16_instr);
                   nir_def *variable = emit_affine_expr(
                      &b, cand->terms, cand->count, anchor_c);
                   nir_src_rewrite(nir_get_io_offset_src(cand->intr),
@@ -1226,7 +1230,10 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
       if (!rewrite)
          continue;
 
-      b.cursor = nir_before_instr(&c->intr->instr);
+      /* Emit at the original u2u16 so post-LICM runs keep loop-invariant
+       * shared-memory bases hoisted outside loops. Every term in c->terms
+       * dominates c->u2u16_instr, which dominates c->intr. */
+      b.cursor = nir_before_instr(c->u2u16_instr);
       nir_def *variable =
          emit_affine_expr(&b, c->terms, c->count, (uint32_t)c->e_hi);
       nir_src_rewrite(nir_get_io_offset_src(c->intr), nir_u2u16(&b, variable));
