@@ -743,12 +743,14 @@ m5_canonicalize_isel_uniform_cmp(const agx_context *ctx, agx_instr *I)
 }
 
 /*
- * The ICMPSEL operands that read the uniform file in place. G17P reads an
+ * The ICMP/ICMPSEL operands that read the uniform file in place. G17P reads an
  * aligned 32-bit uniform directly as one comparand beside a 32-bit register
- * (f36/f42 = 3, f51/f57 = 3) or as either select (f66/f72 = 3, f83/f89 = 3),
- * 32-bit result (agx3_isel_core.c witnesses); M5's forms are queried from its
- * encoder. Prefer the selects when both kinds are present, since a uniform
- * comparand is only witnessed beside register selects.
+ * (f36/f42 = 3, f51/f57 = 3) with a 32-bit or 16-bit result and register or
+ * 8-bit immediate select arms, or as either 32-bit select (f66/f72 = 3,
+ * f83/f89 = 3) with a 32-bit result (agx3_isel_core.c); M5's forms are queried
+ * from its encoder. Prefer the selects when both kinds are present on a 32-bit
+ * result, since uniform comparands and uniform selects cannot combine in one
+ * instruction.
  */
 static void
 agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
@@ -761,34 +763,44 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
       return;
    }
 
+   const bool is_icmp = I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2;
+   const bool is_icmpsel = I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4;
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       ctx->is_preamble || I->op != AGX_OPCODE_ICMPSEL ||
-       I->nr_dests != 1 || I->nr_srcs != 4 ||
-       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
-       I->src[0].size != AGX_SIZE_32)
+       ctx->is_preamble || (!is_icmp && !is_icmpsel) ||
+       I->nr_dests != 1 || I->saturate ||
+       (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
+       agx_channels(I->dest[0]) != 1 || I->src[0].size != AGX_SIZE_32)
       return;
 
+   const bool dest32 = I->dest[0].size == AGX_SIZE_32;
    const bool imm1_ok =
       I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= UINT8_MAX &&
       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
    if (!imm1_ok && I->src[1].size != AGX_SIZE_32)
       return;
 
-   bool uniform_ok[4], reg32[4];
-   for (unsigned j = 0; j < 4; ++j) {
+   bool uniform_ok[4] = {false}, reg32[4] = {false}, sel_ok[4] = {false};
+   for (unsigned j = 0; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
       uniform_ok[j] = x.type == AGX_INDEX_UNIFORM &&
                       x.size == AGX_SIZE_32 && !(x.value & 1) &&
                       x.value + 2 <= 256 && !x.abs && !x.neg && !x.memory;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
                  !x.abs && !x.neg && agx_channels(x) == 1;
+      sel_ok[j] = (x.type == AGX_INDEX_NORMAL && x.size == I->dest[0].size &&
+                   !x.abs && !x.neg && agx_channels(x) == 1) ||
+                  (x.type == AGX_INDEX_IMMEDIATE && x.value <= UINT8_MAX &&
+                   !x.abs && !x.neg && !x.memory);
    }
-   if ((uniform_ok[2] || uniform_ok[3]) && (!imm1_ok || reg32[0])) {
+   if (is_icmp) {
+      sel_ok[2] = sel_ok[3] = true;
+   }
+   if (dest32 && (uniform_ok[2] || uniform_ok[3]) && (!imm1_ok || reg32[0])) {
       keep[2] = uniform_ok[2];
       keep[3] = uniform_ok[3];
-   } else if (!imm1_ok && uniform_ok[0] && reg32[1] && reg32[2] && reg32[3]) {
+   } else if (!imm1_ok && uniform_ok[0] && reg32[1] && sel_ok[2] && sel_ok[3]) {
       keep[0] = true;
-   } else if (!imm1_ok && uniform_ok[1] && reg32[0] && reg32[2] && reg32[3]) {
+   } else if (!imm1_ok && uniform_ok[1] && reg32[0] && sel_ok[2] && sel_ok[3]) {
       keep[1] = true;
    }
 }
@@ -890,9 +902,11 @@ agx3_zext_select(agx_index x, const agx_index *widened, unsigned nr_widened,
 }
 
 /*
- * Every native uniform ISEL form writes a 32-bit result, so a comparison
- * producing a 16-bit boolean (an ICMP, or an ICMPSEL selecting halves) copied
- * its uniform comparand into a GPR at each use. When the 32-bit select of the
+ * On M5 (AGX3C), every native uniform ISEL form writes a 32-bit result, so a
+ * comparison producing a 16-bit boolean (an ICMP, or an ICMPSEL selecting
+ * halves) copied its uniform comparand into a GPR at each use. AGX3B encodes
+ * 16-bit results with a 32-bit uniform comparand natively and skips this
+ * widening to avoid inflating register pressure. When the 32-bit select of the
  * same comparison reads that uniform in place, compute it instead and take
  * its low half. Its alternatives are 8-bit immediates or 16-bit results
  * widened here, so its upper half is zero and its lower half is exactly the
@@ -905,7 +919,8 @@ agx3_widen_uniform_compare(agx_context *ctx, agx_instr *I, agx_index *widened,
                            unsigned nr_widened)
 {
    const bool icmp = I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2;
-   if ((!icmp && !(I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)) ||
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       (!icmp && !(I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)) ||
        I->nr_dests != 1 || I->saturate ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
        I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1 ||
