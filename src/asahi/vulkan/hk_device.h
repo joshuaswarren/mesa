@@ -40,7 +40,7 @@ struct hk_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define HK_SHADER_BINARY_CACHE_MAX 16
+#define HK_SHADER_BINARY_CACHE_MAX 64
 #define HK_CMD_SYNCOBJ_POOL 64
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -380,7 +380,8 @@ struct hk_device {
     * Every API create still gets a distinct vk_shader wrapper and distinct
     * mutable link caches. */
    struct {
-      simple_mtx_t lock;
+      struct u_rwlock lock;
+      uint32_t count;
       struct hk_shader_binary_cache_entry
          *entries[HK_SHADER_BINARY_CACHE_MAX];
    } shader_binary_cache;
@@ -405,6 +406,9 @@ struct hk_device {
    struct list_head cmd_pending_queues;
    /* Submissions that completed with an error: kept until destruction. */
    struct list_head cmd_pending_failed;
+   /* Recycled single-chunk hk_cmd_pending records (protected by cmd_pending_lock). */
+   struct list_head cmd_pending_free;
+   unsigned cmd_pending_free_count;
    /* Recording memory quarantined after device loss. */
    struct list_head cmd_lost_bos;
    struct list_head cmd_lost_spans;
@@ -420,6 +424,8 @@ struct hk_device {
    struct {
       bool ready;
       bool oom;
+      /* Atomic mirror of pending element count for lock-free empty checks. */
+      uint32_t pending_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):

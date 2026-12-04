@@ -1541,6 +1541,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       push_set->size = layout->non_variable_descriptor_buffer_size;
       push_set->data_dirty = true;
    }
+   if (push_set->size > push_set->dirty_size)
+      push_set->dirty_size = push_set->size;
    *set = (struct hk_descriptor_set){
       .layout = layout,
       .size = sizeof(push_set->data),

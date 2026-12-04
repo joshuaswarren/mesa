@@ -2041,6 +2041,15 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+
+  test('hk_copy_query_heap_opt', executable('hk_copy_query_heap_opt_test',
+    files('tests/test-hk-copy-query-heap-opt.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests
@@ -2168,6 +2177,35 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_cmdpool_submit_comp', executable('hk_cmdpool_submit_comp_test',
+    files('tests/test-hk-cmdpool-submit-comp.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy']),
+    timeout : 30, suite : ['asahi'])
+  test('hk_submit_sync_oom', executable('hk_submit_sync_oom_test',
+    files('tests/test-hk-submit-sync-oom.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=malloc',
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=drmSyncobjCreate',
+      '-Wl,--wrap=drmSyncobjDestroy',
+      '-Wl,--wrap=drmSyncobjTimelineSignal',
+      '-Wl,--wrap=drmSyncobjTimelineWait',
+      '-Wl,--wrap=drmSyncobjTransfer',
+      '-Wl,--wrap=drmSyncobjQuery',
+      '-Wl,--wrap=drmSyncobjQuery2',
+      '-Wl,--wrap=drmSyncobjWait']),
     timeout : 30, suite : ['asahi'])
   test('hk_draw_ppp_dedup', executable('hk_draw_ppp_dedup_test',
     files('tests/test-hk-draw-ppp-dedup.c'),

@@ -398,9 +398,24 @@ struct hk_sync_stream {
     * what earlier dependencies ask of later transfer work. */
    bool brl_transition;
    uint8_t brl_carry;
+   /* Pre-rasterization helpers in a depth-only render do not access
+    * spilled color attachments on behalf of the fragment stages. */
+   bool depth_only_pre_gfx;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
 };
+
+static inline uint8_t
+hk_sync_stream_carry(const struct hk_sync_stream *stream, uint8_t kind)
+{
+   if (stream->brl_transition)
+      return stream->brl_carry;
+
+   uint8_t carry = hk_sync_full_kinds(kind);
+   if (stream->depth_only_pre_gfx)
+      carry &= ~HK_SYNC_GFX_FRAG;
+   return carry;
+}
 
 #define HK_HEAP_SLOTS 8u
 

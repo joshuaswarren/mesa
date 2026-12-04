@@ -527,7 +527,7 @@ hk_render_pack_pre_cs_refusal(
       if ((bs_pre->sync.dep[HK_SYNC_CDM].prior & post_kinds) ||
           (bs_pre->sync.dep_ta[HK_SYNC_CDM].prior & post_kinds))
          return "pre-graphics after post-graphics";
-      const uint8_t pre_full = hk_sync_full_kinds(bs_pre->sync.kind);
+      const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
       u_foreach_bit(k, pre_full) {
          if (run_post_tail_req[k] & post_kinds)
             return "pre-graphics after post-graphics";
@@ -547,7 +547,7 @@ hk_render_pack_pre_cs_refusal(
        (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & run_vdm_kinds))
       return "api compute depends on render";
 
-   const uint8_t pre_full = hk_sync_full_kinds(bs_pre->sync.kind);
+   const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
    u_foreach_bit(k, pre_full) {
       if (run_vdm_tail_req[k] & run_vdm_kinds)
          return "api compute ordered after render";

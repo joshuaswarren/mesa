@@ -1734,6 +1734,48 @@ test_image_barrier_vertex_class(void)
 }
 
 static void
+test_depth_only_pre_graphics(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      for (unsigned separate = 0; separate < 2; separate++) {
+         for (unsigned color = 0; color < 2; color++) {
+            struct hk_cmd_buffer *a = timestamp_cmd(chips[i], true);
+            struct hk_cmd_buffer *b = separate ? timestamp_cmd(chips[i], true) : a;
+            struct hk_cs *producer = add(a, false);
+            hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+            hk_sync_begin_rendering(b, false);
+            b->state.gfx.render.color_att_count = color;
+            b->state.gfx.render.depth_att.iview =
+               (struct hk_image_view *)(uintptr_t)1;
+            struct hk_cs *render = add_slot(b, &b->current_cs.gfx, false);
+            struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
+            if (!separate) {
+               T("the local fragment wait stays off depth-only pre-graphics",
+                 pre->sync.dep[HK_SYNC_VDM].cut == (color ? producer : NULL));
+            }
+            hk_sync_end_rendering(b, false);
+
+            struct hk_queue *queue = new_queue(true);
+            struct hk_cmd_buffer *pair[] = {a, b};
+            T("depth-only pre-graphics submit resolves",
+              hk_sync_resolve_submit(queue, pair, separate ? 2 : 1,
+                                     false, false, 0, NULL));
+            T("fragment-only dependency does not reach depth-only CDM",
+              waits_on_nothing(pre, HK_SYNC_VDM) == !color);
+            T("the render keeps the fragment wait and its draw-data producer",
+              render->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+              render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+         }
+      }
+   }
+}
+
+static void
 test_vertex_image_bloom(void)
 {
    /* Find three distinct keys with pairwise-disjoint 64-bit bloom bits. */
@@ -3997,6 +4039,7 @@ main(void)
         n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
         n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
    }
+   test_depth_only_pre_graphics();
    test_vertex_image_bloom();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an
