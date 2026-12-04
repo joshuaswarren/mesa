@@ -1883,6 +1883,7 @@ static void
 hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
                         uint32_t secondary_B, uint32_t shared_B, uint32_t threads)
 {
+   cs->m5_max_workgroup_threads = MAX2(cs->m5_max_workgroup_threads, threads);
    const struct drm_asahi_compute_program profile = {
       .primary_bytes = scratch_B, .secondary_bytes = secondary_B,
       .threadgroup_bytes = shared_B, .threads = threads,
@@ -1945,6 +1946,11 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                          : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
                                                  : &cmd->current_cs.cs;
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
+   if (!cs)
+      return;
+   cs = hk_cmd_buffer_m5_window_cs(cmd, target, cs, false,
+                                   prog->b.workgroup.x * prog->b.workgroup.y *
+                                      prog->b.workgroup.z);
    if (!cs)
       return;
    if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
@@ -5347,6 +5353,11 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (!cs)
          return;
    }
+   cs = hk_cmd_buffer_m5_window_cs(cmd, &cmd->current_cs.cs, cs,
+                                   selected->b.info.uses_ray_traversal,
+                                   agx_workgroup_threads(local_size));
+   if (!cs)
+      return;
    uint8_t saved_im2col_push[sizeof(struct hk_im2col_push)];
    if (has_im2col_push) {
       memcpy(saved_im2col_push, desc->root.push + im2col_push_off, sizeof(saved_im2col_push));

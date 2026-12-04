@@ -169,6 +169,32 @@ struct hk_m5_rt {
    uint64_t default_control;
 };
 
+/* Threads in one clique of the SCS layout. */
+#define HK_M5_RT_CLIQUE_THREADS 32u
+
+/* Threads of the largest workgroup a compute command that drives the
+ * intersector can make resident: the kernel opens the SCS window of the
+ * layout's cliques once for the whole command (one register per command, not
+ * per launch), and no larger workgroup of that command starts, whether it
+ * takes a ray query or not. Zero without the intersector back end. */
+static inline uint32_t
+hk_m5_rt_window_threads(const struct hk_m5_rt *rt)
+{
+   return rt->enabled ? rt->layout.cliques * HK_M5_RT_CLIQUE_THREADS : 0;
+}
+
+/* Whether a compute command keeps every workgroup inside the SCS window
+ * (hk_m5_rt_window_threads(), zero for none): either none of its launches
+ * drives the intersector, or its largest workgroup fits the window.
+ * Recording, merging and packing of M5 compute streams keep this. */
+static inline bool
+hk_m5_rt_window_holds(uint32_t window_threads, bool drives_intersector,
+                      uint32_t max_workgroup_threads)
+{
+   return !window_threads || !drives_intersector ||
+          max_workgroup_threads <= window_threads;
+}
+
 /* The device can run the intersector back end: an M5 chip with the AGX3C
  * intersector encodings, and a kernel that sizes per-dispatch SCS storage
  * (it needs the dispatch storage declarations of COMPUTE_RESOURCES). */

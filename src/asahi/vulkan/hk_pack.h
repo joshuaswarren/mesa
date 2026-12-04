@@ -106,6 +106,9 @@ struct hk_pack_limits {
    /* Per-packet static thread-instruction budget; 0 uses
     * HK_PACK_MAX_STATIC_WORK. */
    uint64_t max_static_work;
+   /* Threads of the SCS window an M5 command that drives the intersector
+    * opens (hk_m5_rt_window_threads()); 0 where no command opens one. */
+   uint32_t m5_window_threads;
 };
 
 struct hk_pack_run {
