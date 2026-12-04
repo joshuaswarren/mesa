@@ -1026,7 +1026,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
  * must spill to scratch, while still evicting source-free remats first.
  */
 static uint8_t
-is_source_free_repeat_load(const struct spill_ctx *ctx, unsigned v, dist_t dist)
+is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
 {
    if (!ctx->allow_repeat_load_evict || dist == 0 || dist == DIST_INFINITY ||
        ctx->remat[v] != NULL)
@@ -1037,7 +1037,7 @@ is_source_free_repeat_load(const struct spill_ctx *ctx, unsigned v, dist_t dist)
       return 0;
 
    const struct spill_block *sb =
-      spill_block((struct spill_ctx *)ctx, ctx->block);
+      spill_block(ctx, ctx->block);
    int16_t off;
    if (sb->in_loop || !remat_load_offset(L, ctx->repeat_comp[v], &off))
       return 0;
