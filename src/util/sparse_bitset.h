@@ -379,7 +379,7 @@ _u_sparse_bitset_next_set(const struct u_sparse_bitset *s, uintptr_t *node_,
 }
 
 static inline unsigned
-_u_sparse_bitset_first_set(struct u_sparse_bitset *s, uintptr_t *node_)
+_u_sparse_bitset_first_set(const struct u_sparse_bitset *s, uintptr_t *node_)
 {
    uintptr_t node = 0;
    if (!_u_sparse_bitset_is_small(s)) {
