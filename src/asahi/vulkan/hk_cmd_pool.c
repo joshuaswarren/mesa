@@ -530,6 +530,7 @@ hk_CreateCommandPool(VkDevice _device,
    pool->num_free_vdm_spans = 0;
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
+   pool->num_free_push_sets = 0;
 
    *pCmdPool = hk_cmd_pool_to_handle(pool);
 
@@ -578,6 +579,12 @@ hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
    }
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
+
+   for (uint32_t i = 0; i < pool->num_free_push_sets; ++i) {
+      vk_free(&pool->vk.alloc, pool->free_push_sets[i]);
+      pool->free_push_sets[i] = NULL;
+   }
+   pool->num_free_push_sets = 0;
 }
 
 VkResult
@@ -604,13 +611,7 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
                          struct list_head *bos)
 {
    const struct hk_device *dev = hk_cmd_pool_device(pool);
-   /* Under virtio every BO is an external object, which the host kernel locks
-    * on every submit: a pool hoarding hundreds of idle BOs slows all submits. */
-   const unsigned max_free =
-      agx_chip_native_or_m5(dev->dev.chip) &&
-         type == HK_CMD_BO_MAIN && !dev->dev.is_virtio
-         ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-         : HK_CMD_POOL_BO_MAX;
+   const unsigned max_free = hk_cmd_pool_bo_cache_max(&dev->dev, type);
    const unsigned max_free_spans =
       hk_cmd_pool_span_cache_max(&dev->dev, type);
 
@@ -629,7 +630,9 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
          hk_cmd_bo_destroy(hk_cmd_pool_device(pool),
                            &pool->vk.alloc, bo);
       } else {
-         list_addtail(&bo->link, &pool->free_bos[type]);
+         /* LIFO keeps the hottest CPU-cached/TLB-warm BOs at the head,
+          * matching free_spans, free_ioto_spans, free_vdm_spans and free_cs. */
+         list_add(&bo->link, &pool->free_bos[type]);
          pool->num_free_bos[type]++;
       }
    }
@@ -661,14 +664,22 @@ hk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
 }
 
 void
-hk_cmd_pool_clean_vdm(const struct hk_vdm_allocation *allocation)
+hk_cmd_pool_clean_vdm_range(const struct hk_vdm_allocation *allocation,
+                            size_t size)
 {
    const struct hk_vdm_slab *slab = allocation->slab;
-   if (!slab->map)
+   if (!slab->map || !size)
       return;
+   const size_t clean_size = MIN2(size, (size_t)allocation->size);
    util_flush_range_no_fence(
       (uint8_t *)slab->map + (allocation->addr - slab->bo->va->addr),
-      allocation->size);
+      clean_size);
+}
+
+void
+hk_cmd_pool_clean_vdm(const struct hk_vdm_allocation *allocation)
+{
+   hk_cmd_pool_clean_vdm_range(allocation, allocation->size);
 }
 
 /* Driver-owned buffers are pinned independently by each submission. */

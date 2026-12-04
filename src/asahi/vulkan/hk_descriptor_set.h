@@ -174,6 +174,9 @@ struct hk_push_descriptor_set {
    VkDescriptorSetLayoutCreateFlags layout_flags;
    /* Bytes of data the last update's layout uses */
    uint32_t size;
+   /* High-water mark of bytes written into data[] since allocation/reset,
+    * so pool recycling only zeroes the touched prefix instead of all 16 KiB. */
+   uint32_t dirty_size;
    /* Snapshot of the last pool upload for this push set in this command
     * buffer; populated only when backed by CPU-cached (AGX_BO_WRITEBACK)
     * command memory so a subsequent flush can compare bytes without reading

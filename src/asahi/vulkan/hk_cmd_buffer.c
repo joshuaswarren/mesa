@@ -182,7 +182,12 @@ hk_descriptor_state_fini(struct hk_cmd_buffer *cmd,
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
    for (unsigned i = 0; i < HK_MAX_SETS; i++) {
-      vk_free(&pool->vk.alloc, desc->push[i]);
+      if (!desc->push[i])
+         continue;
+      if (pool->num_free_push_sets < HK_CMD_POOL_PUSH_SET_CACHE_MAX)
+         pool->free_push_sets[pool->num_free_push_sets++] = desc->push[i];
+      else
+         vk_free(&pool->vk.alloc, desc->push[i]);
       desc->push[i] = NULL;
    }
 }
@@ -503,6 +508,8 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->uploader.root.bos);
    list_inithead(&cmd->vdm_allocations);
    list_inithead(&cmd->control_streams);
+   /* Freshly zalloc'd command buffers already match post-reset state. */
+   cmd->g17p_pristine = true;
 
    *cmd_buffer_out = &cmd->vk;
 
@@ -1254,8 +1261,14 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    }
    list_for_each_entry(struct hk_vdm_allocation, allocation,
                        &cmd->vdm_allocations, link) {
-      hk_cmd_pool_clean_vdm(allocation);
-      cleaned = true;
+      size_t size = allocation->size;
+      if (allocation == cmd->g17p_vdm_last_allocation &&
+          cmd->uploader.vdm.base == allocation->addr)
+         size = MIN2(size, (size_t)cmd->uploader.vdm.offset);
+      if (size) {
+         hk_cmd_pool_clean_vdm_range(allocation, size);
+         cleaned = true;
+      }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
    if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
@@ -2348,12 +2361,23 @@ hk_cmd_push_descriptors(struct hk_cmd_buffer *cmd,
 {
    assert(set < HK_MAX_SETS);
    if (unlikely(desc->push[set] == NULL)) {
-      desc->push[set] =
-         vk_zalloc(&cmd->vk.pool->alloc, sizeof(*desc->push[set]), 8,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (unlikely(desc->push[set] == NULL)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return NULL;
+      struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+      if (pool->num_free_push_sets) {
+         struct hk_push_descriptor_set *push =
+            pool->free_push_sets[--pool->num_free_push_sets];
+         pool->free_push_sets[pool->num_free_push_sets] = NULL;
+         const uint32_t dirty =
+            MIN2(MAX2(push->dirty_size, push->size), (uint32_t)sizeof(push->data));
+         memset(push, 0, offsetof(struct hk_push_descriptor_set, data) + dirty);
+         desc->push[set] = push;
+      } else {
+         desc->push[set] =
+            vk_zalloc(&cmd->vk.pool->alloc, sizeof(*desc->push[set]), 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (unlikely(desc->push[set] == NULL)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return NULL;
+         }
       }
    }
 

@@ -3502,15 +3502,27 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    struct hk_cmd_pool *pool = cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
    size_t initial_size = hk_cs_root_size(dev->dev.chip, compute);
 
-   /* Recycle a pool-owned hk_cs (keeping scissor/depth_bias storage warm)
-    * when available to avoid per-pass heap traffic on steady-state recordings. */
+   /* Recycle a pool-owned hk_cs (keeping warm dynarray storage across resets)
+    * when available to avoid per-stream heap traffic on steady-state recordings. */
    struct hk_cs *cs;
+   struct util_dynarray compute_resources = UTIL_DYNARRAY_INIT;
+   struct util_dynarray render_resources = UTIL_DYNARRAY_INIT;
+   struct util_dynarray imm_writes = UTIL_DYNARRAY_INIT;
+   struct util_dynarray imm_write_query_ranges = UTIL_DYNARRAY_INIT;
+   struct util_dynarray oq_stamps = UTIL_DYNARRAY_INIT;
+   struct util_dynarray query_access_ranges = UTIL_DYNARRAY_INIT;
    struct util_dynarray scissor = UTIL_DYNARRAY_INIT;
    struct util_dynarray depth_bias = UTIL_DYNARRAY_INIT;
    if (pool && !list_is_empty(&pool->free_cs)) {
       cs = list_first_entry(&pool->free_cs, struct hk_cs, node);
       list_del(&cs->node);
       pool->num_free_cs--;
+      compute_resources = cs->compute_resources;
+      render_resources = cs->render_resources;
+      imm_writes = cs->imm_writes;
+      imm_write_query_ranges = cs->imm_write_query_ranges;
+      oq_stamps = cs->oq_stamps;
+      query_access_ranges = cs->query_access_ranges;
       scissor = cs->scissor;
       depth_bias = cs->depth_bias;
    } else {
@@ -3530,12 +3542,15 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       .chunk = root,
       .current = root.cpu,
       .end = root.cpu + initial_size,
+      .compute_resources = compute_resources,
+      .render_resources = render_resources,
+      .imm_writes = imm_writes,
+      .imm_write_query_ranges = imm_write_query_ranges,
+      .oq_stamps = oq_stamps,
+      .query_access_ranges = query_access_ranges,
       .scissor = scissor,
       .depth_bias = depth_bias,
    };
-
-   util_dynarray_init(&cs->compute_resources, NULL);
-   util_dynarray_init(&cs->render_resources, NULL);
    list_inithead(&cs->node);
    hk_drm_attachment_set_init(&cs->compute_attachments);
    /* Only known meta destinations are collected so far. */
@@ -3949,6 +3964,16 @@ hk_cs_destroy(struct hk_cs *cs)
 }
 
 #define HK_CMD_POOL_CS_CACHE_MAX 4u
+#define HK_CS_DYNARRAY_MAX_RETAIN (64u * 1024u)
+
+static inline void
+hk_cs_recycle_dynarray(struct util_dynarray *buf)
+{
+   if (buf->capacity > HK_CS_DYNARRAY_MAX_RETAIN)
+      util_dynarray_fini(buf);
+   else
+      util_dynarray_clear(buf);
+}
 
 static inline void
 hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
@@ -3959,16 +3984,16 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    }
 
    hk_cs_invalidate_compute_pair(cs);
-   util_dynarray_fini(&cs->compute_resources);
-   util_dynarray_fini(&cs->render_resources);
-   util_dynarray_fini(&cs->imm_writes);
+   hk_cs_recycle_dynarray(&cs->compute_resources);
+   hk_cs_recycle_dynarray(&cs->render_resources);
+   hk_cs_recycle_dynarray(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
-   util_dynarray_fini(&cs->imm_write_query_ranges);
-   util_dynarray_fini(&cs->oq_stamps);
-   util_dynarray_fini(&cs->query_access_ranges);
-   util_dynarray_clear(&cs->scissor);
-   util_dynarray_clear(&cs->depth_bias);
+   hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
+   hk_cs_recycle_dynarray(&cs->oq_stamps);
+   hk_cs_recycle_dynarray(&cs->query_access_ranges);
+   hk_cs_recycle_dynarray(&cs->scissor);
+   hk_cs_recycle_dynarray(&cs->depth_bias);
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
