@@ -23,10 +23,12 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    out += draw * words;
    in += draw * stride_el;
 
-   /* Copy enabled draws, zero predicated draws. */
-   for (uint i = 0; i < words; ++i) {
-      out[i] = enabled ? in[i] : 0;
-   }
+   /* Vulkan strides only guarantee dword alignment, including for the
+    * fifth indexed-draw word. The vector builtins require scalar alignment. */
+   uint4 command = enabled ? vload4(0, in) : (uint4)(0);
+   vstore4(command, 0, out);
+   if (indexed__2)
+      out[4] = enabled ? in[4] : 0;
 }
 
 /*
