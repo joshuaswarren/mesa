@@ -142,9 +142,10 @@ void hk_gpu_waits_forget_destroyed(struct hk_device *dev,
                                    struct vk_sync *permanent,
                                    struct vk_sync *temporary);
 
-/* A binary wait of a submission to queue: if queue signalled it last, raise
- * floor to that submission's ordinals and return true; the wait then needs
- * no input sync. Any record of the sync is consumed. queue may be NULL. */
+/* Consume the records of a binary wait. No input sync is needed when
+ * the producer's completion has been observed, or when the waiting queue
+ * can express the dependency by raising floor to its own ordinals. Pass
+ * NULL for queue and floor when only the completion proof is usable. */
 bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                        const struct vk_sync *sync,
                        uint64_t floor[HK_SYNC_NUM_SQ]);

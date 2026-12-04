@@ -626,6 +626,52 @@ test_opaque_fd_export_interleaved(void)
 }
 
 static void
+test_completed_binary_wait(void)
+{
+   struct test_fixture *f = new_fixture();
+   struct vk_sync binary = {.type = &f->pdev.syncobj_sync_type};
+   const struct vk_sync_signal signal = {.sync = &binary};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 9);
+   T("a cross-queue wait still needs an input sync before completion",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 10);
+   T("a completed cross-queue wait imports no ordinals",
+     hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
+   T("completion applies only to the consumed payload",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   T("a wait-only submit can consume a completed payload",
+     hk_gpu_waits_take(&f->dev, NULL, &binary, NULL));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   T("an in-flight replacement invalidates the previous proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &binary, NULL));
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, token, 1, &signal, VK_SUCCESS,
+                           true, 20);
+   T("a replacement consumed before publication cannot leave a proof",
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   struct vk_sync shared = {
+      .type = binary.type,
+      .flags = VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE,
+   };
+   const struct vk_sync_signal shared_signal = {.sync = &shared};
+   publish_completion(&f->dev, &f->q1, 10, 1, &shared_signal);
+   T("shared payloads always use DRM",
+     !hk_gpu_waits_take(&f->dev, NULL, &shared, NULL));
+   free_fixture(f);
+}
+
+static void
 test_opaque_fd_sharing(void)
 {
    struct test_fixture *f = new_fixture();
@@ -1195,6 +1241,7 @@ main(void)
    test_eviction_before_second_queue(false);
    test_eviction_before_second_queue(true);
    test_submit_signal_failure();
+   test_completed_binary_wait();
    test_opaque_fd_sharing();
    test_opaque_fd_export_interleaved();
    test_timeline_opaque_fd_failure(false, false);

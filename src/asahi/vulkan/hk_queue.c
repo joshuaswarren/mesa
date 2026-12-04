@@ -113,9 +113,12 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 {
    int fd = dev->dev.fd;
 
-   /* Transfer the waits into the queue timeline. */
+   /* Transfer unresolved waits into the queue timeline. */
+   const uint64_t previous_point = queue->drm.timeline_value;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
+      if (hk_gpu_waits_take(dev, NULL, wait->sync, NULL))
+         continue;
 
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
@@ -134,11 +137,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
     * queue (vkd3d-proton implements ID3D12CommandQueue::Wait as such an
     * empty batch), so later submissions wait for this point themselves
     * (queue_submit_recordings()). */
-   if (submit->wait_count)
+   if (queue->drm.timeline_value != previous_point)
       queue->drm.empty_wait_point = queue->drm.timeline_value;
 
    /* The signals also cover these waits, which no ordinal names. */
-   hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
    return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
                                          false, 0, queue_signal_timeline);
 }
@@ -2369,7 +2371,6 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             continue;
       } else if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
                                    submit->waits[i].sync, wait_floor)) {
-         /* Without gpu_waits this only consumes the wait's record. */
          continue;
       }
 
