@@ -2269,12 +2269,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    /* Same-queue binary waits become prior floors (hk_gpu_waits.h). Only while
     * every earlier submission stayed on the primary kernel queue with exact
     * ordinals continuing from the signal: not across a kernel queue
-    * replacement, not after a sibling kernel queue has run, not on a split
-    * submission, and not behind a prepended command (sparse flush or
-    * timestamp carrier). */
+    * replacement, not after a sibling kernel queue has run, and not on
+    * the segments of a submit split around leading timestamps. */
    const bool gpu_waits_ok = queue->sync.exact_prior && !queue->sib.used;
-   const bool gpu_waits =
-      gpu_waits_ok && allow_gpu_waits && !replaced && !prepend_cdm;
+   const bool gpu_waits = hk_queue_submit_can_lower_gpu_waits(
+      gpu_waits_ok, allow_gpu_waits, replaced, flush_sstt);
    uint64_t wait_floor[HK_SYNC_NUM_SQ] = {0};
 
    /* At most one wait on the queue's own timeline: the kernel refuses two
@@ -2560,6 +2559,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          },
       };
       if (queue->sync.exact_prior) {
+         /* The carrier covers every lowered binary wait, including before
+          * the timestamp write. The resolver chains the following work
+          * after the carrier and applies the same floor to it. */
+         assert(wait_floor[HK_SYNC_VDM] <= prior_base[HK_SYNC_VDM]);
+         assert(wait_floor[HK_SYNC_CDM] <= prior_base[HK_SYNC_CDM]);
          uint64_t prior[HK_SYNC_NUM_SQ] = {
             prior_base[HK_SYNC_VDM],
             prior_base[HK_SYNC_CDM],

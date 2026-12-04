@@ -221,6 +221,15 @@ struct hk_queue {
    } sib;
 };
 
+/* A timestamp carrier already waits for the entire prior command prefix.
+ * Only an SSTT flush prepends a command that does not name that prefix. */
+static inline bool
+hk_queue_submit_can_lower_gpu_waits(bool exact_ordinals, bool allow_gpu_waits,
+                                    bool replaced, bool flush_sstt)
+{
+   return exact_ordinals && allow_gpu_waits && !replaced && !flush_sstt;
+}
+
 static inline struct hk_device *
 hk_queue_device(struct hk_queue *queue)
 {
