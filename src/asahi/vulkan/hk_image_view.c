@@ -955,6 +955,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
    }
+   view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);
 
    /* First, figure out which image planes we need. For depth/stencil, we only
     * have one aspect viewed at a time.

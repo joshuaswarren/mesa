@@ -17,6 +17,7 @@
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_image.h"
 #include "hk_m5_acceleration_structure.h"
 
 static bool force_next_chunk_switch;
@@ -538,6 +539,214 @@ test_flush_capability_matches_stream(void)
 }
 
 static void
+agx3_reset_cs_with_weak_barrier(struct fixture *f)
+{
+   f->cs.current = f->stream + 64;
+   f->cs.weak_barrier_end = f->cs.current;
+   f->cs.strong_flush_end = NULL;
+   f->cs.memory_flush_end = NULL;
+   f->cs.app_dispatch_end = f->cs.current;
+   f->cs.stats.cmds = 1;
+   f->cs.stats.flushes = 0;
+   f->cmd.current_cs.cs = &f->cs;
+   f->cmd.sync.xfer_write_count = 0;
+   f->cmd.sync.xfer_any = NULL;
+}
+
+static void
+test_agx3_war_and_layout_barrier_flushes(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G15G, 15},
+      {AGX_CHIP_G16G, 16},
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17S, 17},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, chips[ci].chip, chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.dev.params.num_clusters_total = 1;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct hk_image plain_img;
+      memset(&plain_img, 0, sizeof(plain_img));
+      plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      plain_img.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+      /* 1. Empty VkDependencyInfo is a complete no-op: preserves suspended
+       * pass, sync.epoch, and open weak barrier. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.suspended_pass.valid = true;
+      const uint32_t epoch0 = f.cmd.sync.epoch;
+      const VkDependencyInfo empty = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      };
+      hk_CmdPipelineBarrier2(cb, &empty);
+      assert(f.cmd.suspended_pass.valid);
+      assert(f.cmd.sync.epoch == epoch0);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == f.cs.current);
+
+      /* 2. TOP_OF_PIPE -> FRAGMENT_SHADER (src_kinds == 0) does not bump
+       * sync.epoch or emit a CDM flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      const uint32_t epoch1 = f.cmd.sync.epoch;
+      VkImageMemoryBarrier2 init_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&plain_img),
+      };
+      const VkDependencyInfo init_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &init_bar,
+      };
+      hk_CmdPipelineBarrier2(cb, &init_dep);
+      assert(f.cmd.sync.epoch == epoch1);
+      assert(f.cs.strong_flush_end == NULL);
+
+      /* 3. WAR image layout transition (SHADER_READ_ONLY -> GENERAL,
+       * COMPUTE -> COMPUTE, SHADER_READ -> SHADER_WRITE) keeps the weak
+       * ordering record instead of upgrading to a strong flags=5 flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 war_img = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&plain_img),
+      };
+      const VkDependencyInfo war_img_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &war_img,
+      };
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+
+      /* 4. Cross-stage WAR (ALL_COMMANDS -> ALL_COMMANDS, SHADER_READ ->
+       * SHADER_WRITE) also keeps the weak ordering record. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 all_war = war_img;
+      all_war.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      all_war.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      all_war.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      all_war.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      const VkDependencyInfo all_war_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &all_war,
+      };
+      hk_CmdPipelineBarrier2(cb, &all_war_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+
+      /* 5. Safety: RAW image transition MUST emit a strong flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 raw_img = war_img;
+      raw_img.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      raw_img.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      raw_img.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      raw_img.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      const VkDependencyInfo raw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &raw_img,
+      };
+      hk_CmdPipelineBarrier2(cb, &raw_dep);
+      assert(f.cs.strong_flush_end != NULL);
+
+      /* 6. Safety: WAW image barrier MUST emit a strong flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 waw_img = war_img;
+      waw_img.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      waw_img.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      const VkDependencyInfo waw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &waw_img,
+      };
+      hk_CmdPipelineBarrier2(cb, &waw_dep);
+      assert(f.cs.strong_flush_end != NULL);
+
+      /* 7. Safety: visibility-only half (srcAccess = 0, dstAccess = READ)
+       * MUST emit a strong flush (Vulkan dependency chain). */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 vis_img = war_img;
+      vis_img.srcAccessMask = 0;
+      vis_img.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      const VkDependencyInfo vis_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &vis_img,
+      };
+      hk_CmdPipelineBarrier2(cb, &vis_dep);
+      assert(f.cs.strong_flush_end != NULL);
+
+      /* 8. Safety: queue-family ownership transfer MUST emit a strong flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      VkImageMemoryBarrier2 qf_img = war_img;
+      qf_img.srcAccessMask = 0;
+      qf_img.dstAccessMask = 0;
+      qf_img.srcQueueFamilyIndex = 0;
+      qf_img.dstQueueFamilyIndex = 1;
+      const VkDependencyInfo qf_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &qf_img,
+      };
+      hk_CmdPipelineBarrier2(cb, &qf_dep);
+      assert(f.cs.strong_flush_end != NULL);
+
+      /* 9. Safety: pending transfer write forgotten into graphics MUST flush
+       * even on a WAR access mask. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.sync.xfer_any = &f.cs;
+      VkMemoryBarrier2 xfer_gfx_war = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      };
+      const VkDependencyInfo xfer_gfx_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &xfer_gfx_war,
+      };
+      hk_CmdPipelineBarrier2(cb, &xfer_gfx_dep);
+      assert(f.cs.strong_flush_end != NULL);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
+static void
 test_m5_indirect_refit_visibility(void)
 {
    struct fixture f;
@@ -575,6 +784,7 @@ main(void)
    test_defer_flush_g13(AGX_CHIP_G13X);
    test_defer_flush_g13(AGX_CHIP_G14G);
    test_defer_flush_g13(AGX_CHIP_G14X);
+   test_agx3_war_and_layout_barrier_flushes();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
