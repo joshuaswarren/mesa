@@ -473,10 +473,10 @@ struct hk_sync_state {
 
    /* G17P transfer writes not yet ordered before graphics (see
     * hk_sync_xfer_write): the destination of the transfer being recorded,
-    * the noted writes, and the latest stream with a write any graphics work
-    * may access. xfer_version changes whenever the notes do. */
+    * the count of noted writes (stored in xfer_writes[] at the tail), and the
+    * latest stream with a write any graphics work may access. xfer_version
+    * changes whenever the notes do. */
    struct hk_sync_xfer_dst xfer_dst;
-   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
    uint8_t xfer_write_count;
    struct hk_cs *xfer_any;
    uint32_t xfer_version;
@@ -531,13 +531,8 @@ struct hk_sync_state {
 
    /* Timestamps written as copies of an earlier end stamp
     * (hk_sync_write_timestamp()), and the latest stream on each subqueue
-    * whose stamp they read. They are recorded in one launch in a
-    * timestamp-only compute stream ordered after those streams: the next
-    * timestamp carrier that follows them anyway, or a command of their own
-    * before the next query command or event write, at the end of the
-    * command buffer, or when the batch is full
-    * (hk_sync_flush_stamp_copies()). */
-   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+    * whose stamp they read. Entries live in stamp_copies[] at the tail,
+    * bounded by stamp_copy_count. */
    uint8_t stamp_copy_count;
    /* A later timestamp was placed on a stream without flushing the pending
     * copies first (for example inside a render pass, or on a pass-merge
@@ -552,10 +547,10 @@ struct hk_sync_state {
     * after this submission's work (hk_sync_host_flush_prefix()). */
    uint8_t host_flush_kinds;
 
-   /* Tile hazards: attachment footprints of the open pass instance and
-    * the latest earlier render stream it shares a tile with. The command
-    * buffer keeps the recorded instances (hk_cmd_buffer::sync_pass_records). */
-   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   /* Tile hazards: attachment footprints of the open pass instance (stored in
+    * pass_fp[] at the tail, bounded by pass_fp_count) and the latest earlier
+    * render stream it shares a tile with. The command buffer keeps the
+    * recorded instances (hk_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
    /* The latest earlier render that only the fragment half waits for: it
@@ -592,6 +587,13 @@ struct hk_sync_state {
     * HK_SYNC_GFX_MEM. */
    bool has_alias_image_render;
    uint32_t buffer_alias_mem_gen;
+
+   /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
+    * overwritten via a full struct assignment before its count advances, and
+    * every reader stays below *_count. */
+   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
 };
 
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A

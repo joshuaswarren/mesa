@@ -568,6 +568,12 @@ hk_cmd_buffer_begin_compute(struct hk_cmd_buffer *cmd,
 void
 hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
 {
+   if (!cmd->used_cs) {
+      cmd->state.cs.cdm_barrier_pending = false;
+      cmd->state.cs.cdm_barrier_full_needed = false;
+      cmd->state.cs.cdm_stream_has_images = false;
+      return;
+   }
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    memcpy(push, cmd->state.cs.descriptors.push, sizeof(push));
    memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
@@ -582,6 +588,7 @@ void
 hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
                            struct hk_api_shader *shader)
 {
+   cmd->used_cs = true;
    cmd->state.cs.shader = shader;
 }
 
@@ -5712,6 +5719,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
 
    const struct hk_compute_state saved = cmd->state.cs;
 
+   cmd->used_cs = true;
    cmd->state.cs.shader = shader;
    cmd->state.cs.descriptors = *rt;
 

@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define HK_DRM_MAX_FRAGMENT_ATTACHMENTS 20
 
@@ -56,6 +57,16 @@ unsigned hk_drm_submit_command_limit(bool batch_enabled,
 uint16_t hk_drm_render_command_size(bool native, bool exact_prior);
 
 void hk_drm_attachment_set_init(struct hk_drm_attachment_set *set);
+
+static inline void
+hk_drm_attachment_set_copy(struct hk_drm_attachment_set *dst,
+                           const struct hk_drm_attachment_set *src)
+{
+   dst->count = src->count;
+   dst->complete = src->complete;
+   if (src->count)
+      memcpy(dst->list, src->list, src->count * sizeof(src->list[0]));
+}
 
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
                                uint64_t pointer, uint64_t size);

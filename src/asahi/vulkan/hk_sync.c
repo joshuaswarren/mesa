@@ -101,7 +101,19 @@ req_for_kinds_ta(const struct hk_cmd_buffer *cmd, uint8_t kinds,
 void
 hk_sync_reset(struct hk_cmd_buffer *cmd)
 {
-   memset(&cmd->sync, 0, sizeof(cmd->sync));
+   static_assert(offsetof(struct hk_sync_state, stamp_copy_count) <
+                    offsetof(struct hk_sync_state, stamp_copies) &&
+                 offsetof(struct hk_sync_state, pass_fp_count) <
+                    offsetof(struct hk_sync_state, stamp_copies) &&
+                 offsetof(struct hk_sync_state, xfer_write_count) <
+                    offsetof(struct hk_sync_state, stamp_copies),
+                 "count guards must sit in the zeroed hk_sync_state prefix");
+   static_assert(offsetof(struct hk_sync_state, pass_fp) >
+                    offsetof(struct hk_sync_state, stamp_copies) &&
+                 offsetof(struct hk_sync_state, xfer_writes) >
+                    offsetof(struct hk_sync_state, pass_fp),
+                 "count-guarded arrays must stay at the tail of hk_sync_state");
+   memset(&cmd->sync, 0, offsetof(struct hk_sync_state, stamp_copies));
    util_dynarray_clear(&cmd->sync_pass_records);
 }
 

@@ -122,7 +122,7 @@ hk_drm_render_command_size(bool native, bool exact_prior)
 void
 hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 {
-   memset(set, 0, sizeof(*set));
+   set->count = 0;
    set->complete = true;
 }
 
@@ -171,7 +171,8 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
                               const struct drm_asahi_attachment *attachments,
                               uint32_t count, uint32_t limit)
 {
-   struct hk_drm_attachment_set trial = *set;
+   struct hk_drm_attachment_set trial;
+   hk_drm_attachment_set_copy(&trial, set);
    for (uint32_t i = 0; i < count; ++i) {
       if (!attachments[i].pointer || !attachments[i].size)
          continue;

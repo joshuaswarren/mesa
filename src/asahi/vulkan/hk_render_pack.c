@@ -319,7 +319,8 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
        a->ppp_multisamplectl != b->ppp_multisamplectl)
       return "sample locations";
    if (resolving) {
-      struct hk_drm_attachment_set merged = a->fragment_attachments;
+      struct hk_drm_attachment_set merged;
+      hk_drm_attachment_set_copy(&merged, &a->fragment_attachments);
       if (!attachment_set_merge(&merged, &b->fragment_attachments, false))
          return "attachment set";
    } else if (!attachment_sets_equal(&a->fragment_attachments,
@@ -1046,8 +1047,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * makes it (hk_m5_pass_merge_begin()): no whole-pass render flags. */
    cs->m5_continued_pass = true;
 
-   memset(&packet->sync, 0, sizeof(packet->sync));
-   util_dynarray_clear(&packet->sync_pass_records);
+   hk_sync_reset(packet);
    list_inithead(&packet->control_streams);
    list_addtail(&cs->node, &packet->control_streams);
 }
