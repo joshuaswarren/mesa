@@ -12243,6 +12243,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
    }
 
    memset(s->linked.fast, 0, sizeof(s->linked.fast));
+   memset(s->linked.fast_hash, 0, sizeof(s->linked.fast_hash));
    s->linked.fast_count = 0;
 
    if (s->linked.ht) {

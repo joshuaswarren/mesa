@@ -9786,7 +9786,7 @@ hk_get_prolog_epilog(struct hk_device *dev, void *data, size_t data_size,
 static struct hk_linked_shader *
 hk_get_fast_linked_locked_vs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_vs *key,
-                             bool promote_fast)
+                             uint32_t key_hash, bool promote_fast)
 {
    struct agx_shader_part *prolog =
       hk_get_prolog_epilog(dev, &key->prolog, sizeof(key->prolog),
@@ -9806,8 +9806,8 @@ hk_get_fast_linked_locked_vs(struct hk_device *dev, struct hk_shader *shader,
    linked->sw_indexing_hw_vs = key->prolog.hw && key->prolog.adjacency;
    linked->b.uses_base_param |= linked->sw_indexing;
 
-   hk_shader_fast_link_publish_locked(shader, linked, key, sizeof(*key),
-                                      promote_fast);
+   hk_shader_fast_link_publish_locked_hashed(shader, linked, key, sizeof(*key),
+                                             key_hash, promote_fast);
    return linked;
 }
 
@@ -10982,7 +10982,7 @@ hk_fs_partial_mrt_opaque_eligible(const struct hk_linked_shader *linked,
 static struct hk_linked_shader *
 hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_fs *key,
-                             bool promote_fast)
+                             uint32_t key_hash, bool promote_fast)
 {
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
@@ -11048,8 +11048,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
             mono_linked->g17p_prolog_uses_root = key->prolog.statistics;
             mono_linked->fs_color_written =
                hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
-            hk_shader_fast_link_publish_locked(shader, mono_linked, key,
-                                               sizeof(*key), promote_fast);
+            hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
+                                                      sizeof(*key), key_hash,
+                                                      promote_fast);
             return mono_linked;
          }
          if (layout) {
@@ -11113,8 +11114,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
             mono_linked->partial_mrt_opaque_eligible =
                hk_fs_partial_mrt_opaque_eligible(
                   mono_linked, &mono_linked->partial_mrt_written_mask);
-            hk_shader_fast_link_publish_locked(shader, mono_linked, key,
-                                               sizeof(*key), promote_fast);
+            hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
+                                                      sizeof(*key), key_hash,
+                                                      promote_fast);
             return mono_linked;
          }
       }
@@ -11184,15 +11186,20 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
       hk_fs_partial_mrt_opaque_eligible(linked,
                                         &linked->partial_mrt_written_mask);
 
-   hk_shader_fast_link_publish_locked(shader, linked, key, sizeof(*key),
-                                      promote_fast);
+   hk_shader_fast_link_publish_locked_hashed(shader, linked, key, sizeof(*key),
+                                             key_hash, promote_fast);
    return linked;
 }
 
 static __attribute__((noinline)) struct hk_linked_shader *
 hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
-                        void *key, bool promote_fast)
+                        void *key, uint32_t key_hash, bool key_hash_valid,
+                        bool promote_fast)
 {
+   const size_t key_size = hk_fast_link_key_size(shader->info.stage);
+   if (!key_hash_valid)
+      key_hash = hk_shader_fast_link_key_hash(key, key_size);
+
    struct hk_linked_shader *linked;
    simple_mtx_lock(&shader->linked.lock);
 
@@ -11201,7 +11208,8 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
       return NULL;
    }
 
-   struct hash_entry *ent = _mesa_hash_table_search(shader->linked.ht, key);
+   struct hash_entry *ent =
+      _mesa_hash_table_search_pre_hashed(shader->linked.ht, key_hash, key);
 
    if (ent) {
       linked = ent->data;
@@ -11209,9 +11217,11 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
          hk_shader_fast_link_promote_locked(shader, linked);
    } else {
       if (shader->info.stage == MESA_SHADER_VERTEX)
-         linked = hk_get_fast_linked_locked_vs(dev, shader, key, promote_fast);
+         linked = hk_get_fast_linked_locked_vs(dev, shader, key, key_hash,
+                                               promote_fast);
       else if (shader->info.stage == MESA_SHADER_FRAGMENT)
-         linked = hk_get_fast_linked_locked_fs(dev, shader, key, promote_fast);
+         linked = hk_get_fast_linked_locked_fs(dev, shader, key, key_hash,
+                                               promote_fast);
       else
          UNREACHABLE("invalid stage");
    }
@@ -11228,10 +11238,14 @@ hk_prelink_fast_linked(struct hk_device *dev, struct hk_shader *shader,
                        void *key)
 {
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
-   if (hk_shader_fast_link_lookup_lockfree(shader, key, key_size))
+   uint32_t key_hash = 0;
+   bool key_hash_valid = false;
+   if (hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
+                                                  &key_hash, &key_hash_valid))
       return;
 
-   (void)hk_get_fast_linked_slow(dev, shader, key, false);
+   (void)hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
+                                 false);
 }
 
 /*
@@ -11242,12 +11256,16 @@ struct hk_linked_shader *
 hk_get_fast_linked(struct hk_device *dev, struct hk_shader *shader, void *key)
 {
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
+   uint32_t key_hash = 0;
+   bool key_hash_valid = false;
    struct hk_linked_shader *linked =
-      hk_shader_fast_link_lookup_lockfree(shader, key, key_size);
+      hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
+                                                 &key_hash, &key_hash_valid);
    if (likely(linked))
       return linked;
 
-   return hk_get_fast_linked_slow(dev, shader, key, true);
+   return hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
+                                  true);
 }
 
 static __attribute__((hot)) bool
@@ -11273,11 +11291,15 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
          return true;
    }
 
+   uint32_t key_hash = 0;
+   bool key_hash_valid = false;
    struct hk_linked_shader *new =
-      hk_shader_fast_link_lookup_lockfree(shader, key, key_size);
+      hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
+                                                 &key_hash, &key_hash_valid);
    if (unlikely(!new)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      new = hk_get_fast_linked_slow(dev, shader, key, true);
+      new = hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
+                                    true);
       if (!new) {
          mesa_loge("failed to compile or link required %s shader parts",
                    _mesa_shader_stage_to_string(stage));
