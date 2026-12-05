@@ -12,6 +12,7 @@
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_descriptor_table.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -19,6 +20,7 @@
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 #include "vk_acceleration_structure.h"
+#include "vk_instance.h"
 #include "vk_ycbcr_conversion.h"
 
 #include <assert.h>
@@ -92,6 +94,7 @@ reset_flushes(void)
 }
 
 struct test_env {
+   struct vk_instance instance;
    struct hk_physical_device pdev;
    struct hk_device dev;
    struct hk_image img;
@@ -120,6 +123,11 @@ create_env(enum agx_chip chip, bool m5_native_as)
    struct test_env *e = calloc(1, sizeof(*e));
    assert(e);
 
+   vk_object_base_init(NULL, &e->instance.base, VK_OBJECT_TYPE_INSTANCE);
+   e->instance.base.client_visible = true;
+   list_inithead(&e->instance.debug_utils.callbacks);
+   list_inithead(&e->instance.debug_report.callbacks);
+   e->pdev.vk.instance = &e->instance;
    e->pdev.dev.chip = chip;
    vk_object_base_init(NULL, &e->pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    e->dev.vk.physical = &e->pdev.vk;
@@ -233,6 +241,7 @@ destroy_env(struct test_env *e)
    vk_object_base_finish(&e->ycbcr.base);
    vk_object_base_finish(&e->dev.vk.base);
    vk_object_base_finish(&e->pdev.vk.base);
+   vk_object_base_finish(&e->instance.base);
    free(e);
 }
 
@@ -1848,9 +1857,306 @@ test_gen10_mutable_and_null_descriptors(enum agx_chip chip, bool m5_native_as)
    destroy_env(e);
 }
 
-int
-main(void)
+static void
+test_mutable_missing_type_lists(enum agx_chip chip)
 {
+   struct test_env *e = create_env(chip, false);
+   const VkDevice dev = hk_device_to_handle(&e->dev);
+   const unsigned gen = agx_chip_descriptor_generation(chip);
+   const uint32_t expected_stride =
+      hk_descriptor_generation_is_agx2(gen)
+         ? hk_sampled_image_descriptor_layout(gen).stride
+         : HK_MAX_DESCRIPTOR_SIZE;
+
+   /* Omitted VkMutableDescriptorTypeCreateInfoEXT is valid per
+    * VK_EXT_mutable_descriptor_type and must use the worst-case mutable size. */
+   const VkDescriptorSetLayoutBinding single_mutable = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+      .descriptorCount = 2,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo omitted_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &single_mutable,
+   };
+   VkDescriptorSetLayoutSupport support = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+   };
+   hk_GetDescriptorSetLayoutSupport(dev, &omitted_ci, &support);
+   assert(support.supported);
+
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(dev, &omitted_ci, NULL, &handle) ==
+          VK_SUCCESS);
+   VK_FROM_HANDLE(hk_descriptor_set_layout, layout, handle);
+   assert(layout->binding[0].stride == expected_stride);
+   assert(layout->non_variable_descriptor_buffer_size == 2 * expected_stride);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+
+   /* Short VkMutableDescriptorTypeCreateInfoEXT (count < bindingCount):
+    * binding 1 has no list entry and must fall back to the empty-list sizing
+    * rather than asserting or reading out of bounds. */
+   const VkDescriptorType b0_types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+   const VkMutableDescriptorTypeListEXT short_list = {
+      .descriptorTypeCount = ARRAY_SIZE(b0_types),
+      .pDescriptorTypes = b0_types,
+   };
+   const VkMutableDescriptorTypeCreateInfoEXT short_info = {
+      .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+      .mutableDescriptorTypeListCount = 1,
+      .pMutableDescriptorTypeLists = &short_list,
+   };
+   const VkDescriptorSetLayoutBinding two_mutable[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo short_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &short_info,
+      .bindingCount = ARRAY_SIZE(two_mutable),
+      .pBindings = two_mutable,
+   };
+   support.supported = VK_FALSE;
+   hk_GetDescriptorSetLayoutSupport(dev, &short_ci, &support);
+   assert(support.supported);
+
+   handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(dev, &short_ci, NULL, &handle) ==
+          VK_SUCCESS);
+   layout = hk_descriptor_set_layout_from_handle(handle);
+   assert(layout->binding[0].stride == sizeof(struct hk_buffer_address));
+   assert(layout->binding[1].stride == expected_stride);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+
+   destroy_env(e);
+}
+
+static void
+test_layout_binding_and_sampler_wrap(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   const VkDevice dev = hk_device_to_handle(&e->dev);
+
+   /* binding == UINT32_MAX: binding + 1 must not wrap to 0 and write OOB. */
+   const VkDescriptorSetLayoutBinding max_binding = {
+      .binding = UINT32_MAX,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo max_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &max_binding,
+   };
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(dev, &max_ci, NULL, &handle) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+   assert(handle == VK_NULL_HANDLE);
+
+   /* Sum of immutable sampler counts overflowing uint32_t must fail cleanly
+    * rather than wrapping to a tiny allocation and overflowing samplers[]. */
+   const VkSampler dummy_sampler = hk_sampler_to_handle(&e->samplers_1p[0]);
+   const VkDescriptorSetLayoutBinding wrap_samplers[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .descriptorCount = 0x80000001u,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .pImmutableSamplers = &dummy_sampler,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .descriptorCount = 0x80000001u,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .pImmutableSamplers = &dummy_sampler,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo wrap_samplers_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(wrap_samplers),
+      .pBindings = wrap_samplers,
+   };
+   assert(hk_CreateDescriptorSetLayout(dev, &wrap_samplers_ci, NULL, &handle) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+   assert(handle == VK_NULL_HANDLE);
+
+   destroy_env(e);
+}
+
+static void
+test_layout_size_and_dynamic_overflow(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   const VkDevice dev = hk_device_to_handle(&e->dev);
+
+   /* 16-byte UBO * 0x10000000 wraps uint32_t to 0, colliding binding 1 at
+    * offset 0 and returning a bogus 16-byte layout size if unchecked. */
+   const VkDescriptorSetLayoutBinding ubo_wrap[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 0x10000000u,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo ubo_wrap_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(ubo_wrap),
+      .pBindings = ubo_wrap,
+   };
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(dev, &ubo_wrap_ci, NULL, &handle) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(handle == VK_NULL_HANDLE);
+
+   /* Variable-count binding whose stride * descriptorCount wraps uint32_t must
+    * not wrap max_buffer_size to a tiny value. */
+   const VkDescriptorBindingFlags var_flags[2] = {
+      0,
+      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo var_flags_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(var_flags),
+      .pBindingFlags = var_flags,
+   };
+   const VkDescriptorSetLayoutBinding var_wrap[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 0x10000000u,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo var_wrap_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &var_flags_ci,
+      .bindingCount = ARRAY_SIZE(var_wrap),
+      .pBindings = var_wrap,
+   };
+   assert(hk_CreateDescriptorSetLayout(dev, &var_wrap_ci, NULL, &handle) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(handle == VK_NULL_HANDLE);
+
+   /* Dynamic buffer count exceeding uint8_t capacity must not wrap
+    * dynamic_buffer_index onto earlier bindings. */
+   const VkDescriptorSetLayoutBinding dyn_wrap[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .descriptorCount = 256,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo dyn_wrap_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(dyn_wrap),
+      .pBindings = dyn_wrap,
+   };
+   assert(hk_CreateDescriptorSetLayout(dev, &dyn_wrap_ci, NULL, &handle) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+   assert(handle == VK_NULL_HANDLE);
+
+   destroy_env(e);
+}
+
+static void
+test_descriptor_table_reserve_underflow(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   struct hk_descriptor_table table = {0};
+   simple_mtx_init(&table.mutex, mtx_plain);
+   table.desc_size = 32;
+   table.alloc = 64;
+   table.max_alloc = 64;
+   table.next_desc = 16;
+
+   uint32_t first = 0xdeadbeefu;
+   /* count > max_alloc must not underflow (max_alloc - count) and wrap
+    * next_desc backwards onto already-allocated slots. */
+   assert(hk_descriptor_table_reserve_range(&e->dev, &table, UINT32_MAX,
+                                            &first) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(table.next_desc == 16);
+   assert(first == 0xdeadbeefu);
+
+   assert(hk_descriptor_table_reserve_range(&e->dev, &table, UINT32_MAX - 15u,
+                                            &first) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(table.next_desc == 16);
+
+   assert(hk_descriptor_table_reserve_range(&e->dev, &table, 49, &first) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(table.next_desc == 16);
+
+   /* Exact remaining capacity still succeeds. */
+   assert(hk_descriptor_table_reserve_range(&e->dev, &table, 48, &first) ==
+          VK_SUCCESS);
+   assert(first == 16);
+   assert(table.next_desc == 64);
+
+   simple_mtx_destroy(&table.mutex);
+   destroy_env(e);
+}
+
+int
+main(int argc, char **argv)
+{
+   const char *mode = argc > 1 ? argv[1] : NULL;
+   if (mode) {
+      if (strcmp(mode, "mutable-missing") == 0) {
+         test_mutable_missing_type_lists(AGX_CHIP_G13G);
+         test_mutable_missing_type_lists(AGX_CHIP_G17P);
+         return 0;
+      }
+      if (strcmp(mode, "layout-binding-wrap") == 0) {
+         test_layout_binding_and_sampler_wrap();
+         return 0;
+      }
+      if (strcmp(mode, "layout-size-overflow") == 0) {
+         test_layout_size_and_dynamic_overflow();
+         return 0;
+      }
+      if (strcmp(mode, "table-reserve") == 0) {
+         test_descriptor_table_reserve_underflow();
+         return 0;
+      }
+      fprintf(stderr, "unknown mode: %s\n", mode);
+      return 2;
+   }
+
    test_copy_strided_buffer_array(AGX_CHIP_G15G, false);
    test_copy_strided_buffer_array(AGX_CHIP_G16G, false);
    test_copy_strided_buffer_array(AGX_CHIP_G17P, false);
@@ -1879,6 +2185,11 @@ main(void)
    test_gen10_mutable_and_null_descriptors(AGX_CHIP_G18G, false);
    test_allocate_immutable_samplers_single_flush();
    test_update_seq_after_publish();
+   test_mutable_missing_type_lists(AGX_CHIP_G13G);
+   test_mutable_missing_type_lists(AGX_CHIP_G17P);
+   test_layout_binding_and_sampler_wrap();
+   test_layout_size_and_dynamic_overflow();
+   test_descriptor_table_reserve_underflow();
    printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

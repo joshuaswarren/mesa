@@ -279,9 +279,9 @@ hk_descriptor_get_type_list(VkDescriptorType type,
                             const uint32_t info_idx)
 {
    const VkMutableDescriptorTypeListEXT *type_list = NULL;
-   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
-      assert(info != NULL);
-      assert(info_idx < info->mutableDescriptorTypeListCount);
+   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && info != NULL &&
+       info_idx < info->mutableDescriptorTypeListCount &&
+       info->pMutableDescriptorTypeLists != NULL) {
       type_list = &info->pMutableDescriptorTypeLists[info_idx];
    }
    return type_list;
@@ -300,6 +300,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    uint32_t immutable_sampler_count = 0;
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
+      if (binding->binding == UINT32_MAX)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       num_bindings = MAX2(num_bindings, binding->binding + 1);
 
       /* From the Vulkan 1.1.97 spec for VkDescriptorSetLayoutBinding:
@@ -313,8 +315,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
        * We need to be careful here and only parse pImmutableSamplers if we
        * have one of the right descriptor types.
        */
-      if (binding_has_immutable_samplers(binding))
+      if (binding_has_immutable_samplers(binding)) {
+         if (binding->descriptorCount > UINT32_MAX - immutable_sampler_count)
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          immutable_sampler_count += binding->descriptorCount;
+      }
    }
 
    VK_MULTIALLOC(ma);
@@ -326,6 +331,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
    if (!vk_descriptor_set_layout_multizalloc(&dev->vk, &ma, pCreateInfo))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
    layout->binding_count = num_bindings;
    layout->descriptor_generation =
@@ -355,9 +362,9 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       vk_find_struct_const(pCreateInfo->pNext,
                            MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
 
-   uint32_t buffer_size = 0;
-   uint32_t max_variable_size = 0;
-   uint8_t dynamic_buffer_count = 0;
+   uint64_t buffer_size = 0;
+   uint64_t max_variable_size = 0;
+   uint32_t dynamic_buffer_count = 0;
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  Check for NULL (empty binding) and then
@@ -405,6 +412,10 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       layout->binding[b].array_size = binding->descriptorCount;
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+         if (binding->descriptorCount > UINT8_MAX - dynamic_buffer_count) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          layout->binding[b].dynamic_buffer_index = dynamic_buffer_count;
          dynamic_buffer_count += binding->descriptorCount;
       }
@@ -430,9 +441,15 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          assert(util_is_power_of_two_nonzero(alignment));
 
          buffer_size = align64(buffer_size, alignment);
+         if (buffer_size > UINT32_MAX) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
          layout->binding[b].offset = buffer_size;
          layout->binding[b].stride = stride;
 
+         const uint64_t binding_size =
+            (uint64_t)stride * binding->descriptorCount;
          if (layout->binding[b].flags &
              VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
             /* From the Vulkan 1.3.256 spec:
@@ -447,13 +464,18 @@ hk_CreateDescriptorSetLayout(VkDevice device,
              * In other words, it has to be the last binding.
              */
             assert(b == num_bindings - 1);
-            max_variable_size = stride * binding->descriptorCount;
+            max_variable_size = binding_size;
          } else {
             /* the allocation size will be computed at descriptor allocation,
              * but the buffer size will be already aligned as this binding will
              * be the last
              */
-            buffer_size += stride * binding->descriptorCount;
+            buffer_size += binding_size;
+         }
+         if (buffer_size > UINT32_MAX ||
+             max_variable_size > UINT32_MAX - buffer_size) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          }
       }
    }
@@ -461,7 +483,6 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
-   layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
    hk_descriptor_set_layout_hash(layout);
 

@@ -52,7 +52,7 @@ hk_descriptor_table_alloc_single(struct hk_device *dev,
                                  struct hk_descriptor_table *table)
 {
    const uint32_t new_alloc = table->max_alloc;
-   const uint32_t new_bo_size = new_alloc * table->desc_size;
+   const uint64_t new_bo_size = (uint64_t)new_alloc * table->desc_size;
 
    struct agx_bo *new_bo = agx_bo_create(&dev->dev, new_bo_size, 0,
                                          AGX_BO_ZERO_ON_REUSE,
@@ -375,7 +375,8 @@ hk_descriptor_table_reserve_range(struct hk_device *dev,
 {
    simple_mtx_lock(&table->mutex);
    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (table->next_desc <= table->max_alloc - count)
+   if (count <= table->max_alloc &&
+       table->next_desc <= table->max_alloc - count)
       result = hk_descriptor_table_ensure_locked(dev, table,
                                                  table->next_desc + count);
    if (result == VK_SUCCESS) {
