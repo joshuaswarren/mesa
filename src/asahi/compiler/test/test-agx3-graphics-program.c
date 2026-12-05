@@ -509,6 +509,7 @@ test_vertex_inline_imm_programs(void)
       unsigned base_size;
       unsigned copy_ext_delta;
    } targets[] = {
+      {AGX_CHIP_G15G, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G16G, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G17P, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G17S, 2, AGX_IOTO_G17G_VERTEX_NO_RESOURCE_PROGRAM_SIZE, 4},

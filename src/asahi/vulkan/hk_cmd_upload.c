@@ -127,15 +127,19 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
 
-   /* CPU write-back roots need explicit CPU-to-GPU publication. Clean the
-    * written head/tail while hot in L1 (skipping the unused dynamic_buffers
-    * hole); vkEndCommandBuffer completes all recorded root cleans with a
-    * single fence before submission can consume them. */
+   /* CPU write-back roots need explicit CPU-to-GPU publication. When the
+    * upload is contiguous (no unused dynamic_buffers hole), defer cleaning
+    * to hk_cmd_buffer_publish_cached_uploads() so adjacent roots clean each
+    * cache line once linearly after stores drain instead of stalling per
+    * upload. Uploads with a hole still clean only the written head/tail. */
    if (root_cached && util_has_cache_ops()) {
-      util_flush_range_no_fence(root_ptr.cpu, head_B);
-      if (tail_B < root_size)
+      if (tail_B >= root_size) {
+         cmd->uploader.root.needs_clean = true;
+      } else {
+         util_flush_range_no_fence(root_ptr.cpu, head_B);
          util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,
-                                  root_size - tail_B);
+                                   root_size - tail_B);
+      }
    }
 
    desc->uploaded_root = root_ptr;

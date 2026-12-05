@@ -542,6 +542,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->uploader.root.offset = 0;
    cmd->uploader.root.capacity = 0;
    cmd->uploader.root.cpu_cached = false;
+   cmd->uploader.root.needs_clean = false;
    cmd->uploader.vdm.map = NULL;
    cmd->uploader.vdm.base = 0;
    cmd->uploader.vdm.offset = 0;
@@ -628,6 +629,10 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       cmd->g17p_bg_eot_cache_next = 0;
       cmd->g17p_bg_eot_cache_used = false;
    }
+   if (cmd->g17p_cs_cache_used) {
+      cmd->g17p_cs_cache.valid = false;
+      cmd->g17p_cs_cache_used = false;
+   }
    if (unlikely(cmd->used_rt)) {
       memset(&cmd->rt, 0, sizeof(cmd->rt));
       cmd->used_rt = false;
@@ -682,6 +687,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    hk_flush_deferred_clears(cmd);
    cmd->state.cs.cdm_barrier_full_needed = true;
    cmd->state.cs.cdm_stream_has_images = true;
+   cmd->g17p_cs_cache.valid = false;
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary.  Their last bound state is therefore
@@ -1288,6 +1294,18 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
+   if (cmd->uploader.root.needs_clean) {
+      list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
+         size_t size = bo->size;
+         if (cmd->uploader.root.map == bo->map)
+            size = MIN2(size, cmd->uploader.root.offset);
+         if (size) {
+            util_flush_range_no_fence(bo->map, size);
+            cleaned = true;
+         }
+      }
+      cmd->uploader.root.needs_clean = false;
+   }
    if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
       return false;
 
@@ -4257,8 +4275,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
    uint16_t push_min_B = HK_MAX_PUSH_SIZE;
    uint16_t push_max_B = 0;
    bool all_inline_push =
-      (agx_chip_native_hal200(dev->dev.chip) ||
-       agx_chip_g17_m5(dev->dev.chip)) &&
+      agx_chip_native_or_m5(dev->dev.chip) &&
       s->info.stage == MESA_SHADER_VERTEX && !s->b.info.has_preamble &&
       !s->info.agx3_gen1_fragment_rq && !gfx->g17p_hoisted_preamble_va &&
       count > 0;

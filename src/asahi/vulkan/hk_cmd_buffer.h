@@ -2634,6 +2634,33 @@ struct hk_uploader {
 
    /* Current backing BO is mapped CPU write-back (AGX_BO_WRITEBACK). */
    bool cpu_cached;
+
+   /* Contiguous writes deferred their per-upload cache cleans to
+    * vkEndCommandBuffer() (root uploader). */
+   bool needs_clean;
+};
+
+#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+
+/* Per-command-buffer steady-state compute launch cache: when consecutive
+ * native AGX3 dispatches reuse the same shader and non-push descriptor state,
+ * reuse the published Ioto program directly (exact root hit) or patch the
+ * cached loader inline on push-constant-only root updates. */
+struct hk_g17p_compute_launch_cache {
+   bool valid;
+   uint8_t kind;
+   uint16_t range_count;
+   uint16_t program_length;
+   uint32_t root_range_mask;
+   const struct hk_shader *s;
+   const struct hk_linked_shader *linked;
+   const void *loader;
+   const uint8_t *program_bytes;
+   uint64_t root_ptr;
+   uint64_t texture_pointers;
+   uint64_t non_push_generation;
+   struct agx3_compute_program launch;
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
 /*
@@ -2684,6 +2711,9 @@ struct hk_cmd_buffer {
     * state.gfx (g17p_ioto..g17p_spilled_rt_descs) is populated, so AGX2 and
     * compute-only recordings skip clearing their 8.5 KiB on reset. */
    bool g17p_gfx_caches_used;
+
+   struct hk_g17p_compute_launch_cache g17p_cs_cache;
+   bool g17p_cs_cache_used;
 
    /* Ray-tracing bind point state lives outside `state` so graphics and
     * compute recordings skip clearing and tearing down its descriptors. */

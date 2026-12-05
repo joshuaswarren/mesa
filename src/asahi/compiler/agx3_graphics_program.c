@@ -615,7 +615,7 @@ agx3_g17p_vertex_inline_imm_program_generate(
    const uint16_t *uniform_halfs, const uint32_t *initial_values,
    unsigned dword_count, struct agx3_inline_imm_program *program)
 {
-   if (!agx_chip_native_hal200(chip) || !desc || !uniform_halfs || !program ||
+   if (!agx_chip_native_agx3(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
