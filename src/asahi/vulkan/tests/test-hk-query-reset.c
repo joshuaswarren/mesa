@@ -5,6 +5,7 @@
 
 #include "asahi/libagx/query.h"
 #include "hk_cmd_buffer.h"
+#include "hk_query_pool.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -248,6 +249,26 @@ main(void)
    assert(cs.stats.query_reset_dispatches == 3);
    hk_cmd_buffer_end_compute(cmd);
    assert(flushes == 2);
+   /* Batched query resets apply to native AGX3 and M5; meta-fill availability
+    * publication stays restricted to native AGX3 where hk_g17p_meta_fill_addr()
+    * is supported. */
+   assert(!hk_query_reset_batch_supported(AGX_CHIP_G13G));
+   assert(!hk_query_reset_batch_supported(AGX_CHIP_G18G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G15G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G16G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G17P));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G17G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G17S));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G17C));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G17D));
+
+   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G17P));
+   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G16G));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17G));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17S));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17C));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17D));
+
    free(cmd);
    puts(
       "query reset drains: empty, reset recording, consumer and stream end passed");

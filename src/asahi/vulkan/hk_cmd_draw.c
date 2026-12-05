@@ -5946,15 +5946,10 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          /* Remember transitioned images until the head instance's attachments
           * are known (hk_render_pack_begin()): needed for MSAA and for
           * UNDEFINED transitions on ALIAS_BIT images. */
-         if (e->transition_count < ARRAY_SIZE(e->transitions)) {
-            if (undef_alias)
-               e->head_undef_alias_mask |= BITFIELD_BIT(e->transition_count);
-            e->transitions[e->transition_count++] = image;
-         } else {
-            e->transitions_overflow = true;
-            if (undef_alias)
-               e->head_undef_alias_overflow = true;
-         }
+         hk_render_pack_note_image_unique(
+            e->transitions, &e->transition_count, ARRAY_SIZE(e->transitions),
+            &e->transitions_overflow, &e->head_undef_alias_mask,
+            &e->head_undef_alias_overflow, undef_alias, image);
       }
    }
    return dep;
@@ -6219,8 +6214,13 @@ hk_render_pack_tail_moved(const struct hk_cmd_buffer *cmd,
    if (cmd->sync.next_seq != e->tail_next_seq ||
        cmd->sync.epoch != e->tail_epoch)
       return "dependency";
+   /* A fragment-end timestamp rides on the merged render's fragment-end stamp
+    * (latching no earlier than this member), matching
+    * hk_render_pack_member_refusal_streams() and hk_render_pack_add();
+    * hk_render_pack_stamps_compatible() enforces slot uniqueness and
+    * monotonicity across the run. */
    if (cs->current != e->tail_current || cs->end != e->tail_end ||
-       cs->timestamp.start.handle || cs->timestamp.end.handle)
+       cs->timestamp.start.handle)
       return "stream";
    return NULL;
 }
@@ -7679,7 +7679,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       hk_render_pack_pass_from_render(&empty_fixup_pass, render);
 
    perf_debug(cmd, "End rendering");
-   hk_cmd_buffer_end_graphics(cmd);
+   if (!hk_cmd_buffer_end_graphics(cmd))
+      cs = NULL;
 
    if (continuable || !rpack_refusal)
       merge->render = *render;
@@ -7733,7 +7734,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (!agx_chip_native_or_m5(chip) && chip != AGX_CHIP_G18G)
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
-   if (suspend_resumable && cs->end == end_before &&
+   if (suspend_resumable && cs && cs->end == end_before &&
        !vk_command_buffer_has_error(&cmd->vk)) {
       susp->cs = cs;
       susp->resume_current = resume_current;
@@ -7749,8 +7750,16 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       susp->valid = true;
    }
 
-   if (continuable && !need_resolve && cs->end == end_before &&
-       !vk_command_buffer_has_error(&cmd->vk)) {
+   /* hk_cmd_buffer_end_graphics() may have destroyed an empty VDM stream via
+    * hk_optimize_empty_vdm() or emitted a trailing post-graphics heap-reset
+    * stream. Keep strict last-stream candidacy for intra-CB pass merge, and
+    * allow a matching post-graphics heap reset for cross-CB render packing. */
+   const bool cs_alive =
+      cs && !list_is_empty(&cmd->control_streams) &&
+      list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs;
+   const bool cs_deferred = cmd->state.deferred_clear_count != 0;
+   if (continuable && !need_resolve && cs_alive && !cs_deferred &&
+       cs->end == end_before && !vk_command_buffer_has_error(&cmd->vk)) {
       merge->cs = cs;
       merge->resume_current = resume_current;
       merge->after_current = cs->current;
@@ -7765,10 +7774,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->att_available = false;
       merge->valid = true;
    }
+   const bool rpack_cs_alive =
+      cs_alive || hk_render_pack_tail_cs_alive(cmd, cs);
    /* The render state is cleared by now; the candidate kept a copy. */
-   hk_render_pack_end(cmd, cs, &merge->render,
+   hk_render_pack_end(cmd, rpack_cs_alive ? cs : NULL, &merge->render,
                       rpack_refusal                 ? rpack_refusal
                       : need_resolve                ? "resolve"
+                      : !rpack_cs_alive             ? "no draws"
+                      : cs_deferred                 ? "deferred clear"
                       : cs->end != end_before ||
                             vk_command_buffer_has_error(&cmd->vk)
                          ? "stream"
@@ -7799,7 +7812,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    }
 
    if (msaa_resolve_pending.cs &&
-       (cs->end != end_before || vk_command_buffer_has_error(&cmd->vk)))
+       (!cs || cs->end != end_before || vk_command_buffer_has_error(&cmd->vk)))
       msaa_resolve_pending.cs = NULL;
    if (msaa_resolve_pending.cs)
       msaa_resolve_pending.next_seq = cmd->sync.next_seq;

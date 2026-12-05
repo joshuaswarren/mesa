@@ -138,6 +138,12 @@ enum agx_barrier {
     */
    AGX_PREGFX = (1 << 1),
    AGX_POSTGFX = (1 << 2),
+
+   /* Disjoint internal precompiled launch (e.g. consecutive query resets) that
+    * may overlap an immediately preceding AGX_BARRIER_OVERLAP launch in the
+    * same AGX3/M5 CDM stream while leaving a trailing weak ordering barrier at
+    * the end of the batch. */
+   AGX_BARRIER_OVERLAP = (1 << 3),
 };
 
 struct agx_draw {

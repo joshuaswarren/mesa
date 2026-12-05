@@ -1946,6 +1946,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * ordering-only compute barriers. Where a later host import could alias,
        * the record is a patch site like any other. */
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
@@ -1961,9 +1962,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * dispatch may not drop it. Image barriers, transfer sources and host
        * access take the memory-scoped strong flush below. */
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
    } else if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, alias_scope);

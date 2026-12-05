@@ -183,6 +183,35 @@ struct hk_render_pack_edges {
    const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 };
 
+/* Record a transitioned image in a bounded head tracking list without
+ * duplicating repeated subresource barriers on the same VkImage. When an
+ * already-tracked image receives a later UNDEFINED transition on an ALIAS_BIT
+ * image, record its slot in `undef_alias_mask`. */
+static inline void
+hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
+                                 unsigned cap, bool *overflow,
+                                 uint8_t *undef_alias_mask,
+                                 bool *undef_alias_overflow, bool undef_alias,
+                                 const struct vk_image *image)
+{
+   for (unsigned i = 0; i < *count; ++i) {
+      if (list[i] == image) {
+         if (undef_alias)
+            *undef_alias_mask |= BITFIELD_BIT(i);
+         return;
+      }
+   }
+   if (*count < cap) {
+      if (undef_alias)
+         *undef_alias_mask |= BITFIELD_BIT(*count);
+      list[(*count)++] = image;
+   } else {
+      *overflow = true;
+      if (undef_alias)
+         *undef_alias_overflow = true;
+   }
+}
+
 static inline void
 hk_render_pack_reset(struct hk_render_pack_edges *e)
 {
@@ -265,6 +294,13 @@ const char *hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
  * compute, no query/timestamp/OQ work, and bound to a non-zero heap slot). */
 bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
 
+/* Whether render stream `cs` survived hk_cmd_buffer_end_graphics() as a
+ * render-pack tail candidate: either it is still the last stream in
+ * `cmd->control_streams`, or it is immediately followed only by its own
+ * pure post-graphics geometry-heap reset stream. */
+bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_cs *cs);
+
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
 const char *hk_render_pack_pre_cs_refusal(
@@ -315,6 +351,18 @@ const struct hk_cs *hk_render_pack_member(const struct hk_cmd_buffer *cmd);
 /* The merged render's timestamps a member's take (bit 0 vertex end, bit 1
  * fragment end): a run holds at most one member timestamp of each. */
 unsigned hk_render_pack_stamp_slots(const struct hk_cs *cs);
+
+/* Whether appending a member carrying `next_stamps` (from
+ * hk_render_pack_stamp_slots()) to a packed run already carrying `run_stamps`
+ * fits without slot collision and preserves timestamp monotonicity: a
+ * fragment-end stamp (bit 1) on an earlier member must not precede a
+ * vertex-end stamp (bit 0) on a later member, since the merged render latches
+ * vertex-end before fragment-end. */
+static inline bool
+hk_render_pack_stamps_compatible(unsigned run_stamps, unsigned next_stamps)
+{
+   return !(run_stamps & next_stamps) && !((run_stamps & 2u) && next_stamps);
+}
 
 /* Why `cmd` is no member (hk_render_pack_member()), or NULL. */
 const char *hk_render_pack_member_refusal(const struct hk_cmd_buffer *cmd);
