@@ -168,4 +168,18 @@ hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
           leaf_node_count > 0u && primitive_count == leaf_node_count &&
           hk_agx3_refit_fused_all(leaf_node_count);
 }
+
+/* Multi-geometry in-place small/medium triangle updates can also skip prepare
+ * and triangle placement when encoded via the batched direct triangle pass
+ * using a geometry descriptor table. */
+static inline bool
+hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
+                                          uint32_t non_empty_geometries,
+                                          uint32_t total_primitives,
+                                          uint32_t leaf_node_count)
+{
+   return skips_leaves && in_place && non_empty_geometries >= 1u &&
+          leaf_node_count > 0u && total_primitives == leaf_node_count &&
+          hk_agx3_refit_fused_all(leaf_node_count);
+}
 #endif

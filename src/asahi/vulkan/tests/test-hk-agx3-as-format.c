@@ -726,6 +726,14 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 0, 0));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 2048, 2048));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 4, 6000, 6000));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 8, 8192, 8192));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 0, 0, 0));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(false, true, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
@@ -759,8 +767,12 @@ main(void)
    check_program(&blocks_first->refit_encode, &records_first->refit_encode);
    check_program(&blocks_first->refit_encode_triangles,
                  &records_first->refit_encode_triangles);
+   check_program(&blocks_first->refit_encode_triangles_batched,
+                 &records_first->refit_encode_triangles_batched);
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
+   check_program(&blocks_first->refit_encode_direct_batched,
+                 &records_first->refit_encode_direct_batched);
    check_m5_updateable_hploc_config();
 
    return 0;

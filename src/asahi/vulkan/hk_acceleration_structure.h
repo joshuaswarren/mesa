@@ -51,7 +51,8 @@ struct hk_gen1_program {
  * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
 struct hk_gen1_leaf_programs {
    struct hk_gen1_program node, node_pairs, refit_encode,
-      refit_encode_triangles, refit_encode_direct;
+      refit_encode_triangles, refit_encode_triangles_batched,
+      refit_encode_direct, refit_encode_direct_batched;
 };
 const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
 const uint32_t *hk_gen1_agx3_refit_spirv(size_t *size_B);

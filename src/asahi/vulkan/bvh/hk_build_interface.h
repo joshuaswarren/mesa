@@ -214,6 +214,7 @@ struct hk_agx3_refit_top_args {
 
 #ifdef VULKAN
 TYPE(hk_agx3_refit_state, 8);
+TYPE(hk_agx3_refit_top_args, 8);
 #endif
 
 struct hk_agx3_refit_args {
@@ -258,6 +259,21 @@ struct hk_agx3_refit_args {
    uint32_t level;
    /* Prepare: the update generated no IR leaves, so no active leaf count. */
    uint32_t no_leaves;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_refit_args, 8);
+#endif
+
+struct hk_agx3_refit_prepare_batch_args {
+   REF(hk_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
+struct hk_agx3_refit_top_batch_args {
+   REF(hk_agx3_refit_top_args) tasks;
 };
 
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
@@ -448,6 +464,17 @@ struct hk_agx3_refit_encode_args {
    VOID_REF triangles;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_refit_encode_args, 8);
+#endif
+
+struct hk_agx3_refit_encode_batch_args {
+   REF(hk_agx3_refit_encode_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
 /* Push constants of direct single-geometry in-place triangle refit encoding
  * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips prepare and
  * triangle placement by loading vertices directly from the application's
@@ -460,6 +487,38 @@ struct hk_agx3_refit_direct_args {
    vk_bvh_geometry_data geometry;
    uint32_t slot_bias;
    uint32_t leaf_bound;
+};
+
+/* Batched direct in-place triangle refit task (single- or multi-geometry). */
+struct hk_agx3_refit_direct_task {
+   VOID_REF metadata;
+   VOID_REF bounds;
+   VOID_REF output_bvh;
+   REF(uint32_t) status;
+   REF(vk_bvh_geometry_data) geometries;
+   uint32_t geometry_count;
+   uint32_t slot_bias;
+   uint32_t leaf_bound;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_refit_direct_task, 8);
+#endif
+
+struct hk_agx3_refit_direct_grid_args {
+   REF(hk_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   VOID_REF dispatch;
+   uint32_t count;
+   uint32_t padding;
+};
+
+struct hk_agx3_refit_direct_batch_args {
+   REF(hk_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 /* A triangle as an update's leaf pass leaves it, at its leaf's slot: its
@@ -486,6 +545,39 @@ struct hk_agx3_refit_leaf_args {
    vk_bvh_geometry_data geometry;
    uint32_t leaf_bound;
    uint32_t primitive_count;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_refit_leaf_args, 8);
+
+/* Locate the batched task whose cumulative workgroup range contains `g`,
+ * returning the task index along with the workgroup's local index and the
+ * task's total workgroup count. */
+uint
+hk_agx3_batch_find_task(REF(uint32_t) group_ends, uint count, uint g,
+                        out uint local_group, out uint group_count)
+{
+   uint lo = 0u, hi = count - 1u;
+   while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (g < DEREF(INDEX(uint32_t, group_ends, mid)))
+         hi = mid;
+      else
+         lo = mid + 1u;
+   }
+   uint start = lo == 0u ? 0u : DEREF(INDEX(uint32_t, group_ends, lo - 1u));
+   uint end = DEREF(INDEX(uint32_t, group_ends, lo));
+   local_group = g - start;
+   group_count = end - start;
+   return lo;
+}
+#endif
+
+struct hk_agx3_refit_leaf_batch_args {
+   REF(hk_agx3_refit_leaf_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 
