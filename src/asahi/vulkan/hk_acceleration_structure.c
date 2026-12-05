@@ -3327,19 +3327,19 @@ hk_gen1_rq_generated_slot_matches(const uint8_t *code,
 static bool
 hk_gen1_rq_init_generated(struct hk_device *dev)
 {
-   static uint64_t rows[AGX3_RT_GEN1_RUNTIME_MAP_ROWS][3];
-   static uint8_t body[0x4000];
+   const size_t body_bytes = 0x4000;
+   uint8_t *body = malloc(body_bytes);
    uint8_t entry[AGX3_RT_GEN1_ENTRY_MAX_SIZE], constants[AGX3_RT_GEN1_DEFAULT_CONSTANTS_SIZE];
    const uint8_t *table;
    size_t body_length, entry_length, table_length;
-   dev->gen1_rq_maps = calloc(630, 3 * sizeof(uint64_t));
+   dev->gen1_rq_maps = calloc(AGX3_RT_GEN1_RUNTIME_MAP_ROWS, 3 * sizeof(uint64_t));
    dev->gen1_rq_user_image = malloc(0x60000);
-   if (!dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
+   uint64_t (*rows)[3] = (uint64_t (*)[3])dev->gen1_rq_maps;
+   if (!body || !dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
        !agx3_rt_gen1_runtime_code_map(rows) ||
        !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(dev),
                                         dev->gen1_rq_user_image, 0x60000))
       goto fail;
-   memcpy(dev->gen1_rq_maps, rows, sizeof(rows));
    agx3_rt_gen1_runtime_uniforms(dev->gen1_rq_uniforms);
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
@@ -3354,29 +3354,29 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (!code || !ift) goto fail;
    memset(code, 0, 11108352);
    for (unsigned slot = 0; slot < AGX3_RT_GEN1_RUNTIME_SLOTS; ++slot) {
-      if (!agx3_rt_gen1_stub_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
+      if (!agx3_rt_gen1_stub_body_generate(slot, body, body_bytes, &body_length)) goto fail;
       memcpy(code + rows[slot * 3][0], body, body_length);
       if (!agx3_rt_gen1_runtime_constants(slot, &table, &table_length) || table_length > rows[slot * 3 + 1][1])
          goto fail;
       memcpy(code + rows[slot * 3 + 1][0], table, table_length);
    }
-   if (!agx3_rt_gen1_instance_push_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_INSTANCE_PUSH_SLOT * 3 + 1][0], table, table_length);
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
-      if (!agx3_rt_gen1_clique_body_generate(slot, body, sizeof(body), &body_length)) goto fail;
+      if (!agx3_rt_gen1_clique_body_generate(slot, body, body_bytes, &body_length)) goto fail;
       memcpy(code + rows[slot * 3][0], body, body_length);
    }
    if (!agx3_rt_gen1_default_body_generate(body, &body_length)) goto fail;
    agx3_rt_gen1_default_constants(constants);
    memcpy(code + rows[0][0], body, body_length);
    memcpy(code + rows[1][0], constants, sizeof(constants));
-   if (!agx3_rt_gen1_triangle_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_TRIANGLE_SLOT * 3 + 1][0], table, table_length);
-   if (!agx3_rt_gen1_aabb_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_aabb_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_aabb_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3 + 1][0], table, table_length);
@@ -3391,20 +3391,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    agx3_rt_gen1_default_constants(constants);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, 0, body, body_length, constants, sizeof(constants)))
       goto fail;
-   if (!agx3_rt_gen1_triangle_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_triangle_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_TRIANGLE_SLOT, body, body_length, table, table_length))
       goto fail;
-   if (!agx3_rt_gen1_aabb_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_aabb_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_aabb_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_AABB_SLOT, body, body_length, table, table_length))
       goto fail;
-   if (!agx3_rt_gen1_instance_push_body_generate(body, sizeof(body), &body_length)) goto fail;
+   if (!agx3_rt_gen1_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
    agx3_rt_gen1_instance_push_constants(&table, &table_length);
    if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3_RT_GEN1_INSTANCE_PUSH_SLOT, body, body_length, table, table_length))
       goto fail;
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
-      if (!agx3_rt_gen1_clique_body_generate(slot, body, sizeof(body), &body_length) ||
+      if (!agx3_rt_gen1_clique_body_generate(slot, body, body_bytes, &body_length) ||
           !agx3_rt_gen1_runtime_constants(slot, &table, &table_length) ||
           !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
          goto fail;
@@ -3413,16 +3413,18 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
       util_flush_range(code, 11108352);
       util_flush_range(ift, 0x4000);
    }
-   for (unsigned i = 0; i < 630; i++) {
+   for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
       if (agx_bo_bind(&dev->dev, dev->gen1_rq_code, r[2], r[1], r[0],
                       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
          goto fail;
       dev->gen1_rq_bound_maps++;
    }
+   free(body);
    dev->gen1_native_rq = true;
    return true;
 fail:
+   free(body);
    hk_gen1_rq_finish(dev);
    return false;
 }
