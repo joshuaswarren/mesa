@@ -738,8 +738,8 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
       return;
 
    agx_msg("batch failed after submission: %s\n", strerror(-info.status));
-   const bool first_fault = !ctx->any_faults;
-   ctx->any_faults = true;
+   const bool first_fault = !p_atomic_read(&ctx->any_faults);
+   p_atomic_set(&ctx->any_faults, true);
    if (first_fault && ctx->reset.reset)
       ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
 }

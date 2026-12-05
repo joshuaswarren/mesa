@@ -217,12 +217,16 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
    int fd = -1, ret;
 
    /* A failed submission must not export an earlier rendering success. */
-   if (ctx->any_faults)
+   if (p_atomic_read(&ctx->any_faults))
       return false;
 
    /* Ensure ctx->syncobj reflects any queued work before snapshotting it. */
    agx_submit_pending(ctx);
-   if (ctx->any_faults)
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
+   if (p_atomic_read(&ctx->any_faults))
       return false;
 
    /* Common path with no deferred server-wait fence: snapshot ctx->syncobj

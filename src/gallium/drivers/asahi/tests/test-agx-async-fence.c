@@ -22,6 +22,7 @@
 
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 
 /* after agx_state.h, as in the other gallium tests */
@@ -179,6 +180,84 @@ static const struct scenario scenarios[] = {
     true},
 };
 
+/* An async batch that fails after submit returns must be retired on the next
+ * Gallium flush or fence snapshot so the fault is reported promptly and no
+ * stale success fence is exported. */
+static void
+check_flush_retirement(struct pipe_screen *screen)
+{
+   for (unsigned mode = 0; mode < 4; mode++) {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+      ctx->async_submit = true;
+      struct pipe_device_reset_callback cb = {.reset = on_reset};
+      pctx->set_device_reset_callback(pctx, &cb);
+
+      /* Keep the batch pending during submit, as on real async hardware. */
+      polls_pending = true;
+      export_mode = EXPORT_OK;
+      info_status = (mode == 3) ? 1 : -EIO;
+      info_errno = 0;
+      exports = infos = resets = 0;
+      last_reset = PIPE_NO_RESET;
+
+      struct agx_batch *batch = agx_get_batch(ctx);
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+      CHECK(agx_batch_is_submitted(batch));
+
+      /* The GPU has now completed the batch. */
+      polls_pending = false;
+
+      if (mode == 0) {
+         /* Plain flush without fence retires the failed batch. */
+         pctx->flush(pctx, NULL, 0);
+         CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+         CHECK(exports == 1 && infos == 1);
+         CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+         CHECK(p_atomic_read(&ctx->any_faults));
+         CHECK(pctx->get_device_reset_status(pctx) ==
+               PIPE_GUILTY_CONTEXT_RESET);
+      } else if (mode == 1) {
+         /* Fence flush retires the failed batch and refuses fence export. */
+         struct pipe_fence_handle *fence = NULL;
+         pctx->flush(pctx, &fence, 0);
+         CHECK(!fence);
+         CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+         CHECK(exports == 1 && infos == 1);
+         CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+         CHECK(p_atomic_read(&ctx->any_faults));
+         CHECK(pctx->get_device_reset_status(pctx) ==
+               PIPE_GUILTY_CONTEXT_RESET);
+      } else if (mode == 2) {
+         /* Direct fence creation also retires the failed batch first. */
+         struct pipe_fence_handle *fence = agx_fence_create(ctx);
+         CHECK(!fence);
+         CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+         CHECK(exports == 1 && infos == 1);
+         CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+         CHECK(p_atomic_read(&ctx->any_faults));
+         CHECK(pctx->get_device_reset_status(pctx) ==
+               PIPE_GUILTY_CONTEXT_RESET);
+      } else {
+         /* A completed healthy async batch still exports a signalled fence. */
+         struct pipe_fence_handle *fence = NULL;
+         pctx->flush(pctx, &fence, 0);
+         CHECK(fence && p_atomic_read(&fence->signaled));
+         CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+         CHECK(exports == 1 && infos == 1);
+         CHECK(resets == 0 && !p_atomic_read(&ctx->any_faults));
+         CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+         screen->fence_reference(screen, &fence, NULL);
+      }
+
+      check_closed();
+      export_mode = EXPORT_FAILS;
+      pctx->destroy(pctx);
+   }
+}
+
 int
 main(void)
 {
@@ -232,6 +311,8 @@ main(void)
       polls_pending = false;
       pctx->destroy(pctx);
    }
+
+   check_flush_retirement(screen);
 
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
