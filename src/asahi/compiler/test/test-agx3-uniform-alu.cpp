@@ -37,7 +37,11 @@ TEST(AGX3UniformALU, PackedUniformLoadPointerBoundaries)
       {AGX_ISA_ENCODING_AGX3C, 448, 452, false, false},
       {AGX_ISA_ENCODING_AGX3C, 450, 448, false, false},
       {AGX_ISA_ENCODING_AGX3C, 448, 450, true, false},
-      {AGX_ISA_ENCODING_AGX3B, 448, 450, false, false},
+      {AGX_ISA_ENCODING_AGX3B, 256, 258, false, true},
+      {AGX_ISA_ENCODING_AGX3B, 448, 450, false, true},
+      {AGX_ISA_ENCODING_AGX3B, 508, 510, false, true},
+      {AGX_ISA_ENCODING_AGX3B, 512, 514, false, false},
+      {AGX_ISA_ENCODING_AGX3B, 250, 252, false, false},
    };
    for (const auto &t : cases) {
       void *mem = ralloc_context(NULL);

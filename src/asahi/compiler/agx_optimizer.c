@@ -648,9 +648,11 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return;
 
    const uint32_t mode = I->src[0].value;
-   /* Only the native AGX3C byte conversion forms can elide wider masks. */
-   const bool agx3c_byte =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   /* Both AGX3B and AGX3C native byte-to-float conversion forms ignore the
+    * upper byte and can elide wider low-byte masks. */
+   const bool agx3_byte =
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !I->saturate && I->round == AGX_ROUND_RTE &&
       agx_channels(I->src[1]) == 1 &&
       ((mode == AGX_CONVERT_U8_TO_F && I->dest[0].size == AGX_SIZE_32) ||
@@ -660,7 +662,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (is_agx2) {
       if (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_S8_TO_F)
          return;
-   } else if (!agx3c_byte) {
+   } else if (!agx3_byte) {
       if (I->dest[0].size != AGX_SIZE_32 ||
           (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_U16_TO_F))
          return;
@@ -679,7 +681,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       const bool existing_mask = is_agx2 ? covers_low_byte :
          (mode != AGX_CONVERT_S8_TO_F && mask.value == 0xff);
       const bool extended_mask =
-         agx3c_byte && covers_low_byte && agx_channels(val) == 1 &&
+         agx3_byte && covers_low_byte && agx_channels(val) == 1 &&
          !mask.abs && !mask.neg;
       if (mask.type == AGX_INDEX_IMMEDIATE &&
           (existing_mask || extended_mask) &&
@@ -1404,10 +1406,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          /* On AGX3B the LDDEV base operand (group 567) is orthogonal to
           * element width and component mask and reads any four-half-aligned
-          * low-file uniform directly. Keep the compute, non-internal,
-          * non-secondary, non-coherent scope so vertex/fragment fixed-shape
-          * paths remain unchanged, and match agx3_translate_mem destination
-          * and mask invariants across I8/I16/F16/I32. */
+          * uniform across 0..508 directly. Keep the non-internal,
+          * non-secondary, non-coherent scope, and match agx3_translate_mem
+          * destination and mask invariants across I8/I16/F16/I32. */
          const bool agx3b_fmt_ok =
             (I->format == AGX_FORMAT_I8 &&
              ((!I->memory_is_packed && I->mask == 0x1 &&
@@ -1431,8 +1432,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          const bool agx3b_uniform_base =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-            ctx->nir && !ctx->nir->info.internal && !ctx->key->secondary &&
+            !ctx->is_preamble &&
+            (!ctx->nir || !ctx->nir->info.internal) && !ctx->key->secondary &&
             !I->coherent && I->nr_dests == 1 && !I->dest[0].memory &&
             agx3b_fmt_ok &&
             !src.kill && !src.cache && !src.discard &&
@@ -1589,11 +1590,13 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def->src[0].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* Native G17S texel fetches can read a static descriptor directly
-       * from CProg uniforms. Keep it through copy propagation, then let
-       * uniform-source validation enforce the witnessed range/alignment. */
-      const bool m5_texture_uniform =
-         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      /* Native AGX3B and AGX3C texel fetches can read a static descriptor
+       * directly from CProg uniforms. Keep it through copy propagation, then
+       * let uniform-source validation enforce the witnessed range/alignment. */
+      const bool agx3_texture_uniform =
+         ctx->key &&
+         (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
          I->op == AGX_OPCODE_TEXTURE_LOAD && s == 3 &&
          def->src[0].type == AGX_INDEX_UNIFORM &&
          agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
@@ -1612,7 +1615,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       /* ALU instructions cannot take 64-bit. G17P SMP's texture/sampler index
        * operands can (agx_lower_uniform_sources
        * copies back any placement the native form cannot encode). */
-      if (def->src[0].size == AGX_SIZE_64 && !m5_texture_uniform &&
+      if (def->src[0].size == AGX_SIZE_64 && !agx3_texture_uniform &&
           !m5_sample_uniform &&
           !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) &&
           !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1) &&
