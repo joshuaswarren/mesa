@@ -582,8 +582,8 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
     * TODO: Check that this is actually right? Passes CTS at least.
     */
    blocksize_B *= samples;
-   uint body_offs = (twiddled * blocksize_B) / sizeof(uint4);
-   body_offs += cl_global_id.z * body_layer_stride_uint4;
+   uint64_t body_offs = ((uint64_t)twiddled * blocksize_B) / sizeof(uint4);
+   body_offs += (uint64_t)cl_global_id.z * body_layer_stride_uint4;
 
    /* Write 8 copies of the clear colour. We vectorize with 128-bit writes,
     * unless 8 copies would be less than 128-bit which only occurs for 8-bit

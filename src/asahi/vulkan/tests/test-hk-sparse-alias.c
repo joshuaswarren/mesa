@@ -6,6 +6,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <string.h>
+#include "hk_image_view.h"
 #include "../hk_queue.c"
 
 static struct drm_asahi_gem_bind_op recorded[64];
@@ -172,7 +173,7 @@ image_aliases(struct hk_device *dev, struct hk_device_memory *memory)
          assert(page < 4);
          ++seen[page];
          unsigned resource_page = (op->addr + j - va.addr) / AIL_PAGESIZE;
-         unsigned idx = ail_page_to_sparse_index_el(layout, 0, resource_page);
+         uint64_t idx = ail_page_to_sparse_index_el(layout, 0, resource_page);
          agx_unpack(stderr, (uint32_t *)metadata + idx, SPARSE_BLOCK, block);
          assert(block.enabled && block.address == op->addr + j);
       }
@@ -190,6 +191,150 @@ image_aliases(struct hk_device *dev, struct hk_device_memory *memory)
    fail_bind = false;
    free(before);
    free(metadata);
+}
+
+static void
+large_image_sparse_miptail_and_view(struct hk_device *dev)
+{
+   const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
+   struct agx_bo big_bo = {.uapi_handle = 7, .size = 2 * gib4};
+   struct hk_device_memory big_mem = {.bo = &big_bo};
+   big_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   /* 2-layer 16384x16384 RGBA32F twiddled image: mip_tail_stride == 4 GiB.
+    * Opaque miptail binding must preserve 64-bit mip_tail_stride and per-layer
+    * memory offsets without truncating to 0. */
+   struct hk_image twiddled = {0};
+   twiddled.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   twiddled.vk.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   twiddled.vk.image_type = VK_IMAGE_TYPE_2D;
+   twiddled.vk.extent = (VkExtent3D){16384, 16384, 1};
+   twiddled.vk.mip_levels = 1;
+   twiddled.vk.array_layers = 2;
+   twiddled.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   twiddled.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   twiddled.plane_count = 1;
+   struct ail_layout *tl = &twiddled.planes[0].layout;
+   *tl = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 2,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(tl);
+   struct agx_va twiddled_va = {.addr = UINT64_C(0x400000000),
+                                .size_B = tl->size_B};
+   twiddled.planes[0].va = &twiddled_va;
+
+   VkSparseMemoryBind tail_bind = {
+      .resourceOffset = HK_MIP_TAIL_START_OFFSET,
+      .size = 2 * gib4,
+      .memory = hk_device_memory_to_handle(&big_mem),
+      .memoryOffset = 0,
+   };
+   VkSparseImageOpaqueMemoryBindInfo opaque = {
+      .image = hk_image_to_handle(&twiddled),
+      .bindCount = 1,
+      .pBinds = &tail_bind,
+   };
+   recorded_count = 0;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &opaque) == VK_SUCCESS);
+   /* Adjacent layers merge into a single 8 GiB RW+RO pair when stride == layer_stride. */
+   assert(recorded_count == 2);
+   check_pair(0, twiddled_va.addr, 0, 2 * gib4, 7, dev);
+
+   /* Also verify non-merged layers where z * mip_tail_stride crosses 4 GiB:
+    * 3 layers with mip_tail_stride = 2 GiB and layer_stride_B = 4 GiB. */
+   struct hk_image noncontig = twiddled;
+   noncontig.planes[0].layout.depth_px = 3;
+   noncontig.planes[0].layout.layer_stride_B = gib4;
+   noncontig.planes[0].layout.mip_tail_stride = gib4 / 2;
+   noncontig.planes[0].layout.size_B = 3 * gib4;
+   struct agx_va noncontig_va = {.addr = UINT64_C(0x400000000),
+                                 .size_B = 3 * gib4};
+   noncontig.planes[0].va = &noncontig_va;
+   opaque.image = hk_image_to_handle(&noncontig);
+   tail_bind.size = 3 * (gib4 / 2);
+   recorded_count = 0;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &opaque) == VK_SUCCESS);
+   assert(recorded_count == 6);
+   check_pair(0, noncontig_va.addr, 0, gib4 / 2, 7, dev);
+   check_pair(2, noncontig_va.addr + gib4, gib4 / 2, gib4 / 2, 7, dev);
+   check_pair(4, noncontig_va.addr + 2 * gib4, gib4, gib4 / 2, 7, dev);
+
+   /* Sparse image view descriptor at layer 2048 of a 2049-layer 4 GiB/layer
+    * image: ail_page_to_sparse_index_el() * AIL_SPARSE_ELSIZE_B == 4 GiB must
+    * not wrap in 32-bit unsigned arithmetic in hk_image_view.c. */
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *vdev = calloc(1, sizeof(*vdev));
+   assert(pdev && vdev);
+   pdev->dev.chip = AGX_CHIP_G13G;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   vdev->vk.physical = &pdev->vk;
+   vdev->dev.chip = AGX_CHIP_G13G;
+   vdev->vk.alloc = *vk_default_allocator();
+   vk_object_base_init(&vdev->vk, &vdev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+   struct hk_image sparse_img = {0};
+   sparse_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   sparse_img.vk.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   sparse_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   sparse_img.vk.extent = (VkExtent3D){16384, 16384, 1};
+   sparse_img.vk.mip_levels = 1;
+   sparse_img.vk.array_layers = 2049;
+   sparse_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   sparse_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   sparse_img.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   sparse_img.plane_count = 1;
+   struct ail_layout *sl = &sparse_img.planes[0].layout;
+   *sl = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 2049,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(sl);
+   assert(sl->mip_tail_first_lod > 0);
+   struct agx_bo dummy_map = {.size = sl->sparse_table_size_B};
+   sparse_img.planes[0].sparse_map = &dummy_map;
+   sparse_img.planes[0].sparse_map_addr = UINT64_C(0x100000000);
+   sparse_img.planes[0].addr = UINT64_C(0x200000000);
+
+   VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = hk_image_to_handle(&sparse_img),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 2048,
+         .layerCount = 1,
+      },
+   };
+   VkImageView view_handle = VK_NULL_HANDLE;
+   assert(hk_CreateImageView(hk_device_to_handle(vdev), &view_info, NULL,
+                             &view_handle) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_image_view, view, view_handle);
+   agx_unpack(stderr, &view->planes[0].sampled, TEXTURE, tex);
+   assert(tex.mode == AGX_IMAGE_MODE_SPARSE);
+   assert(tex.address == sparse_img.planes[0].sparse_map_addr + gib4);
+
+   hk_DestroyImageView(hk_device_to_handle(vdev), view_handle, NULL);
+   vk_object_base_finish(&vdev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   free(vdev);
+   free(pdev);
 }
 
 int
@@ -210,6 +355,7 @@ main(void)
    dev->dev.ops.bo_bind = record_bind;
    buffer_aliases(dev, &memory);
    image_aliases(dev, &memory);
+   large_image_sparse_miptail_and_view(dev);
    printf("sparse alias mapping transactions passed (%u VM_BIND batches)\n",
           bind_calls);
    free(dev);

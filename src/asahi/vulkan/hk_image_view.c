@@ -448,7 +448,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * Either way we're okay.
        */
       if (plane->sparse_map && level < layout->mip_tail_first_lod) {
-         unsigned page = 0;
+         uint64_t page = 0;
          if (denom.x > 1) {
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
@@ -456,7 +456,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cfg.mode = AGX_IMAGE_MODE_SPARSE;
          cfg.address = plane->sparse_map_addr +
                        ail_page_to_sparse_index_el(layout, layer, page) *
-                          AIL_SPARSE_ELSIZE_B;
+                          (uint64_t)AIL_SPARSE_ELSIZE_B;
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);

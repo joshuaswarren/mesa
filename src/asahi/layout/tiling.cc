@@ -65,10 +65,10 @@ template <typename T, bool is_store>
 static void
 memcpy_small_el(void *_tiled, void *_linear,
                 const struct ail_layout *tiled_layout, unsigned level,
-                unsigned linear_pitch_B, unsigned sx_el, unsigned sy_el,
+                size_t linear_pitch_B, unsigned sx_el, unsigned sy_el,
                 unsigned swidth_el, unsigned sheight_el)
 {
-   unsigned linear_pitch_el = linear_pitch_B / sizeof(T);
+   size_t linear_pitch_el = linear_pitch_B / sizeof(T);
    unsigned stride_el = tiled_layout->stride_el[level];
    unsigned sx_end_el = sx_el + swidth_el;
    unsigned sy_end_el = sy_el + sheight_el;
@@ -96,8 +96,8 @@ memcpy_small_el(void *_tiled, void *_linear,
       T *linear_row = linear;
 
       for (unsigned x_el = sx_el; x_el < sx_end_el; ++x_el) {
-         unsigned tile_idx = (y_tile + (x_el >> log2_tile_width_el));
-         unsigned tile_offset_el = tile_idx * tile_area_el;
+         size_t tile_idx = (y_tile + (x_el >> log2_tile_width_el));
+         size_t tile_offset_el = tile_idx * tile_area_el;
 
          T *ptiled = &tiled[tile_offset_el + y_offs_el + x_offs_el];
          T *plinear = (linear_row++);
@@ -118,7 +118,7 @@ memcpy_small_el(void *_tiled, void *_linear,
 template <typename T, bool is_store>
 void
 memcpy_small(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-             unsigned level, unsigned linear_pitch_B, unsigned sx_px,
+             unsigned level, size_t linear_pitch_B, unsigned sx_px,
              unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
 {
    enum pipe_format format = tiled_layout->format;
@@ -154,7 +154,7 @@ ail_compact_bits(unsigned v)
 static void
 ail_detile_32bpp(void *_tiled, void *_linear,
                  const struct ail_layout *tiled_layout, unsigned level,
-                 unsigned linear_pitch_B, unsigned sx, unsigned sy,
+                 size_t linear_pitch_B, unsigned sx, unsigned sy,
                  unsigned width, unsigned height)
 {
    static const unsigned row_offs[4] = {0, 2, 8, 10};
@@ -184,7 +184,8 @@ ail_detile_32bpp(void *_tiled, void *_linear,
             continue;
          }
 
-         const uint32_t *tile = tiled + (ty * tiles_per_row + tx) * area;
+         const uint32_t *tile =
+            tiled + (size_t)(ty * tiles_per_row + tx) * area;
          uint8_t *dst = linear + (y0 - sy) * linear_pitch_B + (x0 - sx) * 4;
 
          for (unsigned i = 0; i < area; i += 16) {
@@ -216,7 +217,7 @@ ail_detile_32bpp(void *_tiled, void *_linear,
 static void
 ail_tile_32bpp(void *_tiled, void *_linear,
                const struct ail_layout *tiled_layout, unsigned level,
-               unsigned linear_pitch_B, unsigned sx, unsigned sy,
+               size_t linear_pitch_B, unsigned sx, unsigned sy,
                unsigned width, unsigned height)
 {
    static const unsigned row_offs[4] = {0, 2, 8, 10};
@@ -247,7 +248,7 @@ ail_tile_32bpp(void *_tiled, void *_linear,
             continue;
          }
 
-         uint32_t *tile = tiled + (ty * tiles_per_row + tx) * area;
+         uint32_t *tile = tiled + (size_t)(ty * tiles_per_row + tx) * area;
          const uint8_t *src =
             linear + (y0 - sy) * linear_pitch_B + (x0 - sx) * 4;
 
@@ -307,13 +308,13 @@ struct ail_line_tables {
     */
    bool neon;
    /* If not, or not on arm64: the linear offset of each element of a line */
-   unsigned offs[64];
+   size_t offs[64];
 };
 
 /* The tables of a box's lines, for its pitch and the tile's Z-order */
 template <typename T, bool is_store>
 static void
-ail_line_tables_init(struct ail_line_tables *tab, unsigned linear_pitch_B,
+ail_line_tables_init(struct ail_line_tables *tab, size_t linear_pitch_B,
                      unsigned space_mask_x, unsigned space_mask_y)
 {
    const unsigned n = 64 / sizeof(T);
@@ -337,7 +338,7 @@ ail_line_tables_init(struct ail_line_tables *tab, unsigned linear_pitch_B,
  */
 template <typename T, bool is_store>
 static inline void
-ail_line_small(T *t, uint8_t *l, unsigned linear_pitch_B, const unsigned *offs,
+ail_line_small(T *t, uint8_t *l, size_t linear_pitch_B, const size_t *offs,
                bool neon
 #if defined(__aarch64__)
                ,
@@ -403,11 +404,11 @@ ail_line_small(T *t, uint8_t *l, unsigned linear_pitch_B, const unsigned *offs,
  */
 template <typename T, bool is_store>
 static ATTRIBUTE_NOINLINE void
-ail_lines_tile(T *tile, uint8_t *linear, unsigned linear_pitch_B, unsigned area,
+ail_lines_tile(T *tile, uint8_t *linear, size_t linear_pitch_B, unsigned area,
                unsigned space_mask_x, unsigned space_mask_y,
                const struct ail_line_tables *tab)
 {
-   const unsigned *offs = tab->offs;
+   const size_t *offs = tab->offs;
    bool neon = tab->neon;
 #if defined(__aarch64__)
    uint8x16x4_t perm = vld1q_u8_x4((ail_line_perms<T, is_store>.p));
@@ -436,12 +437,12 @@ ail_lines_tile(T *tile, uint8_t *linear, unsigned linear_pitch_B, unsigned area,
  */
 template <typename T, bool is_store>
 static ATTRIBUTE_NOINLINE void
-ail_lines_interior(T *tile, uint8_t *linear, unsigned linear_pitch_B,
+ail_lines_interior(T *tile, uint8_t *linear, size_t linear_pitch_B,
                    unsigned dx0, unsigned dy0, unsigned dx1, unsigned dy1,
                    unsigned line_w, unsigned line_h, unsigned space_mask_x,
                    unsigned space_mask_y, const struct ail_line_tables *tab)
 {
-   const unsigned *offs = tab->offs;
+   const size_t *offs = tab->offs;
    bool neon = tab->neon;
    unsigned step_x = ail_space_bits(line_w);
    unsigned step_y = ail_space_bits(line_h) << 1;
@@ -485,7 +486,7 @@ template <typename T, bool is_store>
 static void
 ail_lines_small(void *_tiled, void *_linear,
                 const struct ail_layout *tiled_layout, unsigned level,
-                unsigned linear_pitch_B, unsigned sx, unsigned sy,
+                size_t linear_pitch_B, unsigned sx, unsigned sy,
                 unsigned width, unsigned height)
 {
    const unsigned n = 64 / sizeof(T);
@@ -520,7 +521,7 @@ ail_lines_small(void *_tiled, void *_linear,
 
       for (unsigned tx = sx / tw; tx <= (ex - 1) / tw; ++tx) {
          unsigned x0 = tx * tw;
-         T *tile = tiled + (ty * tiles_per_row + tx) * area;
+         T *tile = tiled + (size_t)(ty * tiles_per_row + tx) * area;
 
          if (x0 >= sx && x0 + tw <= ex && y0 >= sy && y0 + th <= ey) {
             uint8_t *l =
@@ -614,7 +615,7 @@ ail_lines_small_ok(const struct ail_layout *tiled_layout, unsigned level,
 
 void
 ail_detile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-           unsigned level, unsigned linear_pitch_B, unsigned sx_px,
+           unsigned level, size_t linear_pitch_B, unsigned sx_px,
            unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
 {
    unsigned width_px = u_minify(tiled_layout->width_px, level);
@@ -655,7 +656,7 @@ ail_detile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
 
 void
 ail_tile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-         unsigned level, unsigned linear_pitch_B, unsigned sx_px,
+         unsigned level, size_t linear_pitch_B, unsigned sx_px,
          unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
 {
    unsigned width_px = u_minify(tiled_layout->width_px, level);

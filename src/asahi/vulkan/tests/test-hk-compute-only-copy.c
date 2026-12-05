@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
@@ -14,6 +15,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
@@ -30,6 +32,21 @@ static unsigned vk_meta_copy_buf2img_gfx_calls;
 static unsigned vk_meta_resolve_calls;
 static unsigned vk_meta_blit_calls;
 static uint32_t last_copy_image_blocksize_B;
+
+struct recorded_fill_dispatch {
+   struct agx_grid grid;
+   struct libagx_fill_uint4_args args;
+};
+
+struct recorded_fast_clear_dispatch {
+   struct agx_grid grid;
+   struct libagx_fast_clear_args args;
+};
+
+static struct recorded_fill_dispatch fill_dispatches[64];
+static unsigned fill_dispatch_count;
+static struct recorded_fast_clear_dispatch fast_clear_dispatches[64];
+static unsigned fast_clear_dispatch_count;
 
 uint64_t __wrap_vk_meta_lookup_object(struct vk_meta_device *meta,
                                       VkObjectType obj_type,
@@ -75,13 +92,25 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            void *data, size_t data_size)
 {
    (void)cmd;
-   (void)grid;
    (void)barrier;
-   (void)idx;
    precomp_dispatches++;
    if (data && data_size == sizeof(struct libagx_copy_image_args)) {
       const struct libagx_copy_image_args *args = data;
       last_copy_image_blocksize_B = args->blocksize_B;
+   } else if (idx == LIBAGX_FILL_UINT4 && data &&
+              data_size == sizeof(struct libagx_fill_uint4_args)) {
+      if (fill_dispatch_count < ARRAY_SIZE(fill_dispatches)) {
+         fill_dispatches[fill_dispatch_count].grid = grid;
+         memcpy(&fill_dispatches[fill_dispatch_count].args, data, data_size);
+      }
+      fill_dispatch_count++;
+   } else if (data && data_size == sizeof(struct libagx_fast_clear_args)) {
+      if (fast_clear_dispatch_count < ARRAY_SIZE(fast_clear_dispatches)) {
+         fast_clear_dispatches[fast_clear_dispatch_count].grid = grid;
+         memcpy(&fast_clear_dispatches[fast_clear_dispatch_count].args, data,
+                data_size);
+      }
+      fast_clear_dispatch_count++;
    }
 }
 
@@ -255,6 +284,8 @@ reset_counters(void)
    vk_meta_resolve_calls = 0;
    vk_meta_blit_calls = 0;
    last_copy_image_blocksize_B = 0;
+   fill_dispatch_count = 0;
+   fast_clear_dispatch_count = 0;
 }
 
 static void
@@ -642,6 +673,460 @@ test_chip(enum agx_chip chip)
    free(pdev);
 }
 
+static void
+test_large_image_clears_and_host_copies(void)
+{
+   const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = AGX_CHIP_G17P;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.alloc = *vk_default_allocator();
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->vk.pool = &pool->vk;
+
+   /* 1. Uncompressed 16384x16384x1 RGBA32F clear (4 GiB single level):
+    * hk_clear_image() must preserve the 64-bit level size instead of
+    * truncating 4 GiB to 0 in uint32_t. */
+   struct hk_image clear_img = {0};
+   clear_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   clear_img.vk.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   clear_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   clear_img.vk.extent = (VkExtent3D){16384, 16384, 1};
+   clear_img.vk.mip_levels = 1;
+   clear_img.vk.array_layers = 1;
+   clear_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   clear_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   clear_img.plane_count = 1;
+   clear_img.planes[0].addr = UINT64_C(0x1000000000);
+   clear_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&clear_img.planes[0].layout);
+   assert(ail_get_level_size_B(&clear_img.planes[0].layout, 0) == gib4);
+
+   const uint32_t clear_color[4] = {0x3f800000u, 0x40000000u, 0x40400000u,
+                                    0x40800000u};
+   VkImageSubresourceRange range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+
+   reset_counters();
+   hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
+   assert(fill_dispatch_count == 1);
+   assert(fill_dispatches[0].grid.count[0] == (uint32_t)(gib4 / 16));
+   assert(fill_dispatches[0].grid.count[1] == 1);
+   assert(fill_dispatches[0].args.address == clear_img.planes[0].addr);
+   assert(fill_dispatches[0].args.layer_stride_uint4 == (uint32_t)(gib4 / 16));
+
+   /* 2. Uncompressed 16384x16384x20 RGBA32F array clear (80 GiB total):
+    * exceeds libagx_fill_uint4's 32-bit uint4 index span (64 GiB), so
+    * hk_clear_image() must split dispatches per layer with 64-bit addresses. */
+   clear_img.vk.array_layers = 20;
+   clear_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 20,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&clear_img.planes[0].layout);
+   range.layerCount = 20;
+
+   reset_counters();
+   hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
+   assert(fill_dispatch_count == 20);
+   for (unsigned l = 0; l < 20; ++l) {
+      assert(fill_dispatches[l].grid.count[0] == (uint32_t)(gib4 / 16));
+      assert(fill_dispatches[l].grid.count[1] == 1);
+      assert(fill_dispatches[l].args.address ==
+             clear_img.planes[0].addr + (uint64_t)l * gib4);
+      assert(fill_dispatches[l].args.layer_stride_uint4 == 0);
+   }
+
+   /* 2b. Synthetic single-layer clear with exactly 2^32 uint4s (64 GiB):
+    * final element index is UINT32_MAX, so hk_stride_span_fits_u32() is true,
+    * yet size_uint4 itself overflows uint32_t and would dispatch grid.x == 0
+    * if passed to the unsplit path. Must split into UINT32_MAX + 1 chunks. */
+   struct hk_image boundary_img = clear_img;
+   boundary_img.vk.array_layers = 1;
+   boundary_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&boundary_img.planes[0].layout);
+   boundary_img.planes[0].layout.size_B = UINT64_C(1) << 36;
+   boundary_img.planes[0].layout.layer_stride_B = UINT64_C(1) << 36;
+   boundary_img.planes[0].layout.level_offsets_B[0] = 0;
+   boundary_img.planes[0].layout.level_offsets_B[1] = UINT64_C(1) << 36;
+   assert(ail_get_level_size_B(&boundary_img.planes[0].layout, 0) ==
+          (UINT64_C(1) << 36));
+   VkImageSubresourceRange boundary_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   reset_counters();
+   hk_clear_image(cmd, &boundary_img, PIPE_FORMAT_NONE, clear_color,
+                  &boundary_range, true);
+   assert(fill_dispatch_count == 2);
+   assert(fill_dispatches[0].grid.count[0] == UINT32_MAX);
+   assert(fill_dispatches[0].grid.count[1] == 1);
+   assert(fill_dispatches[0].args.address == boundary_img.planes[0].addr);
+   assert(fill_dispatches[0].args.layer_stride_uint4 == 0);
+   assert(fill_dispatches[1].grid.count[0] == 1);
+   assert(fill_dispatches[1].grid.count[1] == 1);
+   assert(fill_dispatches[1].args.address ==
+          boundary_img.planes[0].addr + (uint64_t)UINT32_MAX * 16);
+   assert(fill_dispatches[1].args.layer_stride_uint4 == 0);
+
+   /* 3. Compressed 20-layer array clear past 64 GiB body span:
+    * libagx_fast_clear indexes body in 32-bit uint4 units, so hk_clear_image()
+    * must split per-layer with 64-bit body and metadata addresses. */
+   clear_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 20,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&clear_img.planes[0].layout);
+   assert(ail_is_level_logically_compressed(&clear_img.planes[0].layout, 0));
+
+   reset_counters();
+   hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
+   assert(fast_clear_dispatch_count == 20);
+   for (unsigned l = 0; l < 20; ++l) {
+      assert(fast_clear_dispatches[l].grid.count[2] == 1);
+      assert(fast_clear_dispatches[l].args.body ==
+             clear_img.planes[0].addr +
+                (uint64_t)l * clear_img.planes[0].layout.layer_stride_B);
+      assert(fast_clear_dispatches[l].args.meta ==
+             clear_img.planes[0].addr +
+                clear_img.planes[0].layout.metadata_offset_B +
+                (uint64_t)l *
+                   clear_img.planes[0].layout.compression_layer_stride_B);
+      assert(fast_clear_dispatches[l].args.body_layer_stride_uint4 == 0);
+      assert(fast_clear_dispatches[l].args.meta_layer_stride_tl == 0);
+   }
+
+   /* 3b. Single-layer compressed 4x MSAA 16384x16384 RGBA32F clear (16 GiB):
+    * body size exceeds 4 GiB so libagx_fast_clear must widen twiddled *
+    * blocksize_B to 64-bit before dividing by sizeof(uint4), while still
+    * fitting in one batched dispatch (size_uint4 = 1 GiB <= UINT32_MAX). */
+   struct hk_image msaa_comp_img = clear_img;
+   msaa_comp_img.vk.array_layers = 1;
+   msaa_comp_img.vk.samples = VK_SAMPLE_COUNT_4_BIT;
+   msaa_comp_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 4,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&msaa_comp_img.planes[0].layout);
+   assert(ail_is_level_logically_compressed(&msaa_comp_img.planes[0].layout, 0));
+   assert(ail_get_level_size_B(&msaa_comp_img.planes[0].layout, 0) == 4 * gib4);
+   reset_counters();
+   hk_clear_image(cmd, &msaa_comp_img, PIPE_FORMAT_NONE, clear_color,
+                  &boundary_range, true);
+   assert(fast_clear_dispatch_count == 1);
+   assert(fast_clear_dispatches[0].grid.count[0] ==
+          ail_metadata_width_tl(&msaa_comp_img.planes[0].layout, 0));
+   assert(fast_clear_dispatches[0].grid.count[1] ==
+          ail_metadata_height_tl(&msaa_comp_img.planes[0].layout, 0));
+   assert(fast_clear_dispatches[0].grid.count[2] == 1);
+   assert(fast_clear_dispatches[0].args.body == msaa_comp_img.planes[0].addr);
+   assert(fast_clear_dispatches[0].args.meta ==
+          msaa_comp_img.planes[0].addr +
+             msaa_comp_img.planes[0].layout.metadata_offset_B);
+   assert(fast_clear_dispatches[0].args.body_layer_stride_uint4 ==
+          (uint32_t)(msaa_comp_img.planes[0].layout.layer_stride_B / 16));
+
+   /* 4. Host image copies across 4 GiB layer strides using sparse anonymous
+    * mappings (only the few touched pages fault in). */
+   const size_t map_size = (size_t)(2 * gib4);
+   uint8_t *host_buf = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   uint8_t *img_a_buf = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   uint8_t *img_b_buf = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   assert(host_buf != MAP_FAILED && img_a_buf != MAP_FAILED &&
+          img_b_buf != MAP_FAILED);
+
+   struct hk_device_memory mem_a = {.copy_map = img_a_buf};
+   struct hk_device_memory mem_b = {.copy_map = img_b_buf};
+   struct hk_image img_a = {0};
+   struct hk_image img_b = {0};
+   const VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const uint32_t pix0[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+   const uint32_t pix1[4] = {0xaaaaaaaau, 0xbbbbbbbbu, 0xccccccccu, 0xddddddddu};
+   const uint32_t zero_pix[4] = {0, 0, 0, 0};
+
+   /* 4a. Linear 2-layer 16384x16384 RGBA32F (layer_stride_B == 4 GiB) with
+    * memoryRowLength = 16384, memoryImageHeight = 16384 (host layer stride ==
+    * 4 GiB) and imageOffset.y = 16383 (row offset near 4 GiB). */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool tiled = (pass == 1);
+      memset(&img_a, 0, sizeof(img_a));
+      img_a.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_a.vk.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      img_a.vk.image_type = VK_IMAGE_TYPE_2D;
+      img_a.vk.extent = (VkExtent3D){16384, 16384, 1};
+      img_a.vk.mip_levels = 1;
+      img_a.vk.array_layers = 2;
+      img_a.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img_a.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      img_a.plane_count = 1;
+      img_a.planes[0].mem = &mem_a;
+      img_a.planes[0].layout = (struct ail_layout){
+         .width_px = 16384,
+         .height_px = 16384,
+         .depth_px = 2,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = tiled ? AIL_TILING_GPU : AIL_TILING_LINEAR,
+         .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      ail_make_miptree(&img_a.planes[0].layout);
+      assert(img_a.planes[0].layout.layer_stride_B == gib4);
+
+      img_b = img_a;
+      img_b.planes[0].mem = &mem_b;
+
+      const uint32_t off_x = tiled ? 3 : 5;
+      const uint32_t off_y = tiled ? 7 : 16383;
+      const uint64_t elem_off_0 =
+         tiled ? ail_get_tiled_element_B(&img_a.planes[0].layout, 0, off_x,
+                                         off_y, 0)
+               : ail_get_linear_pixel_B(&img_a.planes[0].layout, 0, off_x,
+                                        off_y, 0);
+      const uint64_t elem_off_1 =
+         tiled ? ail_get_tiled_element_B(&img_a.planes[0].layout, 0, off_x,
+                                         off_y, 1)
+               : ail_get_linear_pixel_B(&img_a.planes[0].layout, 0, off_x,
+                                        off_y, 1);
+      assert(elem_off_1 == elem_off_0 + gib4);
+
+      memcpy(host_buf, pix0, sizeof(pix0));
+      memcpy(host_buf + gib4, pix1, sizeof(pix1));
+      memcpy(img_a_buf + elem_off_0, zero_pix, sizeof(zero_pix));
+      memcpy(img_a_buf + elem_off_1, zero_pix, sizeof(zero_pix));
+      memcpy(img_b_buf + elem_off_0, zero_pix, sizeof(zero_pix));
+      memcpy(img_b_buf + elem_off_1, zero_pix, sizeof(zero_pix));
+
+      VkMemoryToImageCopyEXT m2i_region = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+         .pHostPointer = host_buf,
+         .memoryRowLength = 16384,
+         .memoryImageHeight = 16384,
+         .imageSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 2,
+         },
+         .imageOffset = {(int32_t)off_x, (int32_t)off_y, 0},
+         .imageExtent = {1, 1, 1},
+      };
+      VkCopyMemoryToImageInfoEXT m2i_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+         .dstImage = hk_image_to_handle(&img_a),
+         .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &m2i_region,
+      };
+      assert(hk_CopyMemoryToImageEXT(vk_dev, &m2i_info) == VK_SUCCESS);
+      assert(memcmp(img_a_buf + elem_off_0, pix0, sizeof(pix0)) == 0);
+      assert(memcmp(img_a_buf + elem_off_1, pix1, sizeof(pix1)) == 0);
+
+      VkImageCopy2 i2i_region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = m2i_region.imageSubresource,
+         .srcOffset = m2i_region.imageOffset,
+         .dstSubresource = m2i_region.imageSubresource,
+         .dstOffset = m2i_region.imageOffset,
+         .extent = {1, 1, 1},
+      };
+      VkCopyImageToImageInfoEXT i2i_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO_EXT,
+         .srcImage = hk_image_to_handle(&img_a),
+         .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .dstImage = hk_image_to_handle(&img_b),
+         .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &i2i_region,
+      };
+      assert(hk_CopyImageToImageEXT(vk_dev, &i2i_info) == VK_SUCCESS);
+      assert(memcmp(img_b_buf + elem_off_0, pix0, sizeof(pix0)) == 0);
+      assert(memcmp(img_b_buf + elem_off_1, pix1, sizeof(pix1)) == 0);
+
+      memcpy(host_buf, zero_pix, sizeof(zero_pix));
+      memcpy(host_buf + gib4, zero_pix, sizeof(zero_pix));
+      VkImageToMemoryCopyEXT i2m_region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+         .pHostPointer = host_buf,
+         .memoryRowLength = 16384,
+         .memoryImageHeight = 16384,
+         .imageSubresource = m2i_region.imageSubresource,
+         .imageOffset = m2i_region.imageOffset,
+         .imageExtent = {1, 1, 1},
+      };
+      VkCopyImageToMemoryInfoEXT i2m_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+         .srcImage = hk_image_to_handle(&img_b),
+         .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &i2m_region,
+      };
+      assert(hk_CopyImageToMemoryEXT(vk_dev, &i2m_info) == VK_SUCCESS);
+      assert(memcmp(host_buf, pix0, sizeof(pix0)) == 0);
+      assert(memcmp(host_buf + gib4, pix1, sizeof(pix1)) == 0);
+   }
+
+   /* 4b. Full-row-span > 4 GiB tiled 32bpp host copy:
+    * 16384x16384 R8G8B8A8 with memoryRowLength = 1048576 (4 MiB pitch) and
+    * extent = {64, 1025, 1} crosses the 4 GiB row-offset boundary at y = 1024.
+    * Exercises both full-tile ail_tile_32bpp/ail_detile_32bpp and partial-tile
+    * memcpy_small paths without 32-bit (y0 - sy) * linear_pitch_B wraparound. */
+   {
+      struct hk_image r8_img = {0};
+      r8_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      r8_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      r8_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      r8_img.vk.extent = (VkExtent3D){16384, 16384, 1};
+      r8_img.vk.mip_levels = 1;
+      r8_img.vk.array_layers = 1;
+      r8_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      r8_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      r8_img.plane_count = 1;
+      r8_img.planes[0].layout = (struct ail_layout){
+         .width_px = 16384,
+         .height_px = 16384,
+         .depth_px = 1,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      ail_make_miptree(&r8_img.planes[0].layout);
+      assert(r8_img.planes[0].layout.size_B <= map_size);
+      r8_img.planes[0].mem = &mem_a;
+
+      const uint32_t row_len_px = 1048576u; /* 4 MiB linear_pitch_B */
+      const uint64_t pitch_B = (uint64_t)row_len_px * 4;
+      const uint32_t px_row0 = 0x11223344u;
+      const uint32_t px_row1024 = 0xaabbccddu;
+      const uint32_t px_zero = 0u;
+      memcpy(host_buf, &px_row0, sizeof(px_row0));
+      memcpy(host_buf + pitch_B * 1024, &px_row1024, sizeof(px_row1024));
+
+      VkMemoryToImageCopyEXT span_m2i = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+         .pHostPointer = host_buf,
+         .memoryRowLength = row_len_px,
+         .memoryImageHeight = 1025,
+         .imageSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+         .imageOffset = {0, 0, 0},
+         .imageExtent = {64, 1025, 1},
+      };
+      VkCopyMemoryToImageInfoEXT span_m2i_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+         .dstImage = hk_image_to_handle(&r8_img),
+         .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &span_m2i,
+      };
+      assert(hk_CopyMemoryToImageEXT(vk_dev, &span_m2i_info) == VK_SUCCESS);
+
+      memcpy(host_buf, &px_zero, sizeof(px_zero));
+      memcpy(host_buf + pitch_B * 1024, &px_zero, sizeof(px_zero));
+
+      VkImageToMemoryCopyEXT span_i2m = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+         .pHostPointer = host_buf,
+         .memoryRowLength = row_len_px,
+         .memoryImageHeight = 1025,
+         .imageSubresource = span_m2i.imageSubresource,
+         .imageOffset = {0, 0, 0},
+         .imageExtent = {64, 1025, 1},
+      };
+      VkCopyImageToMemoryInfoEXT span_i2m_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+         .srcImage = hk_image_to_handle(&r8_img),
+         .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &span_i2m,
+      };
+      assert(hk_CopyImageToMemoryEXT(vk_dev, &span_i2m_info) == VK_SUCCESS);
+
+      uint32_t got0 = 0, got1024 = 0;
+      memcpy(&got0, host_buf, sizeof(got0));
+      memcpy(&got1024, host_buf + pitch_B * 1024, sizeof(got1024));
+      assert(got0 == px_row0);
+      assert(got1024 == px_row1024);
+   }
+
+   munmap(host_buf, map_size);
+   munmap(img_a_buf, map_size);
+   munmap(img_b_buf, map_size);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -654,6 +1139,8 @@ main(void)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_chip(chips[i]);
+
+   test_large_image_clears_and_host_copies();
 
    return 0;
 }

@@ -662,6 +662,7 @@ TEST(LargeImages, TwiddledLevelOver4GiB)
    EXPECT_EQ(twiddled.level_offsets_B[1], gib4);
    EXPECT_EQ(ail_get_level_size_B(&twiddled, 0), gib4);
    EXPECT_EQ(twiddled.layer_stride_B, gib4);
+   EXPECT_EQ(twiddled.mip_tail_stride, gib4);
    EXPECT_EQ(twiddled.size_B, gib4);
 }
 
@@ -722,4 +723,26 @@ TEST(LargeImages, SparseTableSize64)
    EXPECT_EQ(sparse.sparse_folios_per_layer, 1024u);
    EXPECT_EQ(sparse.sparse_table_size_B,
              UINT64_C(1024) * 2048 * AIL_FOLIO_SIZE_B);
+
+   /* Beyond 4 GiB of sparse page table (2049 layers of 4 GiB each),
+    * layer 2048 starts at element index 2^30 (byte offset 4 GiB). */
+   struct ail_layout sparse_over4 = sparse;
+   sparse_over4.depth_px = 2049;
+   ail_make_miptree(&sparse_over4);
+   const uint64_t idx_4gib =
+      ail_page_to_sparse_index_el(&sparse_over4, 2048, 0);
+   EXPECT_EQ(idx_4gib, UINT64_C(2048) * 1024 * AIL_FOLIO_SIZE_EL);
+   EXPECT_EQ(idx_4gib * AIL_SPARSE_ELSIZE_B,
+             UINT64_C(4) * 1024 * 1024 * 1024);
+
+   /* Beyond 2^32 sparse elements (8193 layers), the element index itself
+    * exceeds 32 bits. */
+   struct ail_layout sparse_over32_el = sparse;
+   sparse_over32_el.depth_px = 8193;
+   ail_make_miptree(&sparse_over32_el);
+   const uint64_t idx_over32 =
+      ail_page_to_sparse_index_el(&sparse_over32_el, 8192, 0);
+   EXPECT_EQ(idx_over32, UINT64_C(8192) * 1024 * AIL_FOLIO_SIZE_EL);
+   EXPECT_EQ(idx_over32 * AIL_SPARSE_ELSIZE_B,
+             UINT64_C(16) * 1024 * 1024 * 1024);
 }
