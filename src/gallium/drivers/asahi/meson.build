@@ -683,6 +683,14 @@ if with_tests and with_tools.contains('drm-shim')
     env : ['ASAHI_SHIM_CHIP=g18g'],
     suite : ['asahi'],
   )
+  test(
+    'asahi-g18g-compute-resources',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim,
+            asahi_submit_test, 'g18-compute-resources'],
+    env : ['ASAHI_SHIM_CHIP=g18g'],
+    suite : ['asahi'],
+  )
 
   asahi_threaded_context_test = executable(
     'asahi-threaded-context',

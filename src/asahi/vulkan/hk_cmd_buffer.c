@@ -6207,7 +6207,9 @@ hk_g18_prepare_precomp_launch(
          ? MAX2(256u, ALIGN_POT(prog->info.local_size * 4u, 64u))
          : 0;
    if (!prog->bo || !prog->info.main_size || !prog->info.nr_gprs ||
-       prog->info.nr_preamble_gprs || scratch_bytes > max_spill ||
+       prog->info.nr_preamble_gprs ||
+       (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
+       scratch_bytes > max_spill ||
        shared_bytes > 32768u ||
        (prog->info.rodata.size_16 && !prog->rodata_offset) ||
        (prog->info.printf_uniform &&

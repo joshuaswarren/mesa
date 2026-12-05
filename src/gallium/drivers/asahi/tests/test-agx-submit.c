@@ -27,6 +27,12 @@ static bool expect_fragment_barriers;
 static uint16_t expected_vdm_barrier, expected_cdm_barrier;
 static uint32_t first_output, expected_acquire;
 static bool hold_retirement;
+static struct {
+   unsigned count;
+   uint16_t size[4];
+   uint32_t flags[4];
+   struct drm_asahi_g18_compute_resources resources[4];
+} recorded_computes;
 
 int __real_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                          int64_t timeout, unsigned flags, uint32_t *first);
@@ -65,12 +71,13 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       CHECK(anchor->handle == ctx->sib.anchor);
       CHECK(anchor->timeline_value == ctx->sib.anchor_point + 1);
    } else {
-      CHECK(submit->out_sync_count == 1 || submit->out_sync_count == 3);
+      CHECK(submit->out_sync_count == 0 || submit->out_sync_count == 1 ||
+            submit->out_sync_count == 3);
    }
    if (submit->out_sync_count == 1) {
       first_output = syncs[submit->in_sync_count].handle;
       CHECK(first_output);
-   } else {
+   } else if (submit->out_sync_count >= 3) {
       CHECK(syncs[submit->in_sync_count].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
       CHECK(syncs[submit->in_sync_count + 1].sync_type ==
             DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ);
@@ -89,6 +96,18 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          CHECK(h->vdm_barrier == (check_custom_barriers ? expected_vdm_barrier : 0) &&
                h->cdm_barrier == (check_custom_barriers ? expected_cdm_barrier : 0));
+         if (recorded_computes.count < ARRAY_SIZE(recorded_computes.size)) {
+            const unsigned idx = recorded_computes.count++;
+            recorded_computes.size[idx] = h->size;
+            const struct drm_asahi_cmd_compute *c =
+               (const void *)(data + cursor + sizeof(*h));
+            recorded_computes.flags[idx] = c->flags;
+            if (h->size == sizeof(struct drm_asahi_cmd_compute_g18)) {
+               const struct drm_asahi_cmd_compute_g18 *g =
+                  (const void *)(data + cursor + sizeof(*h));
+               recorded_computes.resources[idx] = g->resources;
+            }
+         }
          prefix[1]++;
          computes++;
       } else if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
@@ -1369,6 +1388,95 @@ run_single_compute_acquire(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+run_g18_compute_resources(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   CHECK(dev->chip == AGX_CHIP_G18G);
+   const uint64_t saved_features = dev->params.features;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   for (unsigned with_feat = 0; with_feat < 2; ++with_feat) {
+      if (with_feat)
+         dev->params.features = saved_features |
+                                DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      else
+         dev->params.features = saved_features &
+                                ~DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      CHECK(agx_g18_compute_resources(dev) == (with_feat != 0));
+
+      calls = computes = renders = expected_inputs = 0;
+      expected_acquire = first_output = 0;
+      memset(&recorded_computes, 0, sizeof(recorded_computes));
+
+      /* Two dispatches exercise both the intermediate prepass submit and the
+       * tail submit in agx_batch_submit(). */
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_cdm_dispatch first = {
+         .start = 0,
+         .end = 32,
+         .trace_mode = AGX_CDM_MODE_DIRECT,
+         .resources = {
+            .version = 2,
+            .flags = 1,
+            .registers_16 = 48,
+            .scratch_bytes = 128,
+            .spectpr_scratch_bytes = 128,
+            .staging_16 = 6,
+            .local_bytes = 512,
+            .local_size = {32, 2, 1},
+         },
+      };
+      struct agx_cdm_dispatch second = {
+         .start = 32,
+         .end = 64,
+         .trace_mode = AGX_CDM_MODE_DIRECT,
+         .resources = {
+            .version = 0,
+            .flags = 1,
+            .registers_16 = 32,
+         },
+      };
+      util_dynarray_append(&batch->cdm_dispatch, first);
+      util_dynarray_append(&batch->cdm_dispatch, second);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(calls == 2 && computes == 2 && renders == 0);
+      CHECK(recorded_computes.count == 2);
+      for (unsigned i = 0; i < 2; ++i) {
+         if (with_feat) {
+            CHECK(recorded_computes.size[i] ==
+                  sizeof(struct drm_asahi_cmd_compute_g18));
+            CHECK(recorded_computes.flags[i] & DRM_ASAHI_COMPUTE_G18_RESOURCES);
+         } else {
+            CHECK(recorded_computes.size[i] ==
+                  sizeof(struct drm_asahi_cmd_compute));
+            CHECK(!(recorded_computes.flags[i] &
+                    DRM_ASAHI_COMPUTE_G18_RESOURCES));
+         }
+      }
+      if (with_feat) {
+         CHECK(recorded_computes.resources[0].version == 2);
+         CHECK(recorded_computes.resources[0].registers_16 == 48);
+         CHECK(recorded_computes.resources[0].scratch_bytes == 128);
+         CHECK(recorded_computes.resources[0].local_bytes == 512);
+         CHECK(recorded_computes.resources[1].version == 1);
+         CHECK(recorded_computes.resources[1].registers_16 == 32);
+      }
+      agx_sync_all(ctx, "g18 compute resources retirement");
+   }
+
+   dev->params.features = saved_features;
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1395,6 +1503,10 @@ main(int argc, char **argv)
    dev->ops.submit = inspect_submit;
    if (argc == 2 && !strcmp(argv[1], "single-compute-acquire")) {
       run_single_compute_acquire(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "g18-compute-resources")) {
+      run_g18_compute_resources(screen);
       goto done;
    }
 

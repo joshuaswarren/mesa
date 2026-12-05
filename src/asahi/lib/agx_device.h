@@ -825,6 +825,19 @@ agx_m5_compute_takes_scratch(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
 }
 
+/*
+ * Whether the kernel accepts the G18 compute resource suffix
+ * (DRM_ASAHI_COMPUTE_G18_RESOURCES, struct drm_asahi_cmd_compute_g18).
+ * Only kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES parse
+ * the 264-byte payload; without it, userspace sends the plain compute
+ * command and refuses compute launches that need private scratch frames.
+ */
+static inline bool
+agx_g18_compute_resources(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
+}
+
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew
  * the high words of the background/EOT resource specifiers for the native
  * AGX3 path, whose USC window sits at 2^40, and kernels that predate them

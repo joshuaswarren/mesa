@@ -59,6 +59,8 @@ test_uapi_extension_layout(void)
                  "G18 graphics scratch feature ABI");
    static_assert(DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES == (1ULL << 32),
                  "G18 native tile samples feature ABI");
+   static_assert(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES == (1ULL << 52),
+                 "G18 compute resources feature ABI");
 }
 
 static void
@@ -300,6 +302,69 @@ test_legacy_kernel_command_boundaries(void)
    assert(hk_drm_render_command_size(true, true) == 336);
 }
 
+static void
+test_g18_compute_resources_feature_gate(void)
+{
+   struct drm_asahi_cmd_compute base = {
+      .flags = DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE,
+      .cdm_ctrl_stream_base = UINT64_C(0x10000),
+      .cdm_ctrl_stream_end = UINT64_C(0x10040),
+   };
+   const struct drm_asahi_g18_compute_resources res_v2 = {
+      .version = 2,
+      .flags = 1,
+      .registers_16 = 64,
+      .scratch_bytes = 256,
+      .spectpr_scratch_bytes = 256,
+      .staging_16 = 8,
+      .local_bytes = 1024,
+      .local_size = {32, 4, 1},
+   };
+   struct drm_asahi_cmd_compute_g18 out;
+   uint16_t size = 0;
+
+   /* Without DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, do not emit the suffix. */
+   assert(!hk_drm_compute_command_g18_pack(0, &base, &res_v2, &out, &size));
+   assert(!hk_drm_compute_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES,
+      &base, &res_v2, &out, &size));
+   assert((base.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) == 0);
+
+   /* With the feature bit, emit the 264-byte payload with the flag and suffix. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, &res_v2, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.base.legacy.flags ==
+          (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE |
+           DRM_ASAHI_COMPUTE_G18_RESOURCES));
+   assert(out.base.legacy.cdm_ctrl_stream_base == base.cdm_ctrl_stream_base);
+   assert(out.base.legacy.cdm_ctrl_stream_end == base.cdm_ctrl_stream_end);
+   assert(out.base.scs_layout == 0);
+   assert(out.base.prior_vdm == 0 && out.base.prior_cdm == 0);
+   assert(out.resources.version == 2);
+   assert(out.resources.registers_16 == 64);
+   assert(out.resources.scratch_bytes == 256);
+   assert(out.resources.spectpr_scratch_bytes == 256);
+   assert(out.resources.local_bytes == 1024);
+   assert(out.resources.local_size[0] == 32 &&
+          out.resources.local_size[1] == 4 &&
+          out.resources.local_size[2] == 1);
+
+   /* Uninitialized version defaults to 1. */
+   const struct drm_asahi_g18_compute_resources res_v0 = {
+      .version = 0,
+      .flags = 1,
+      .registers_16 = 32,
+   };
+   assert(hk_drm_compute_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, &res_v0, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.resources.version == 1);
+   assert(out.resources.registers_16 == 32);
+}
+
 int
 main(void)
 {
@@ -312,6 +377,7 @@ main(void)
    test_fragment_attachment_ranges();
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();
+   test_g18_compute_resources_feature_gate();
    puts("Honeykrisp DRM render resource specs: all checks passed");
    return 0;
 }

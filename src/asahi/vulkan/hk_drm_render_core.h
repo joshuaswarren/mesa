@@ -55,6 +55,11 @@ unsigned hk_drm_submit_command_limit(bool batch_enabled,
 
 uint16_t hk_drm_render_command_size(bool native, bool exact_prior);
 
+bool hk_drm_compute_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   const struct drm_asahi_g18_compute_resources *resources,
+   struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out);
+
 void hk_drm_attachment_set_init(struct hk_drm_attachment_set *set);
 
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
