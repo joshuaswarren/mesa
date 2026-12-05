@@ -901,7 +901,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       blob_reader_init(&reader, both_blob.data, both_blob.size);
       struct vk_shader *deser = NULL;
       VkResult res = hk_device_shader_ops.deserialize(
-         &dev->vk, &reader, VK_SHADER_STAGE_COMPUTE_BIT,
+         &dev->vk, &reader, hk_shader_binary_version(chip),
          &dev->vk.alloc, &deser);
       CHECK(res == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT && deser == NULL);
    }
@@ -944,6 +944,83 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
            "lazy=%u (-%u instrs)\n",
            chip, instrs(both_fresh), instrs(a_border),
            instrs(lazy_a), instrs(both_fresh) - instrs(lazy_a));
+
+   /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
+    * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) must keep
+    * both custom-border and minLod emulation compiled in even when device
+    * flags are 0, so already-recorded command buffers stay valid after a
+    * late descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do
+    * not disable lazy deferral. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation, 0);
+   const struct {
+      VkDescriptorSetLayoutCreateFlags set_flags;
+      VkDescriptorBindingFlags binding_flags;
+      bool expect_eager;
+   } late_cases[] = {
+      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, true},
+      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, true},
+      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0, true},
+      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR |
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+       0, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(late_cases); ++i) {
+      struct hk_descriptor_set_layout *late_layout =
+         create_single_binding_layout(pdev,
+                                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+      late_layout->vk.flags = late_cases[i].set_flags;
+      late_layout->binding[0].flags = late_cases[i].binding_flags;
+      late_layout->has_update_after_bind = late_cases[i].binding_flags != 0;
+      struct vk_descriptor_set_layout *late_layouts[1] = {&late_layout->vk};
+
+      struct hk_api_shader *s = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, late_layouts);
+      if (late_cases[i].expect_eager) {
+         CHECK(!s->border_source && !s->min_lod_source);
+         CHECK(!s->border_emulating && !s->min_lod_emulating);
+         CHECK(instrs(s) == instrs(both_fresh));
+         /* Eager binary must also deserialize while device flags are 0. */
+         struct blob eager_blob;
+         blob_init(&eager_blob);
+         CHECK(s->vk.ops->serialize(&dev->vk, &s->vk, &eager_blob));
+         struct blob_reader reader;
+         blob_reader_init(&reader, eager_blob.data, eager_blob.size);
+         struct vk_shader *deser = NULL;
+         CHECK(hk_device_shader_ops.deserialize(
+                  &dev->vk, &reader, hk_shader_binary_version(chip),
+                  &dev->vk.alloc, &deser) == VK_SUCCESS &&
+               deser != NULL);
+         hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+         blob_finish(&eager_blob);
+      } else {
+         CHECK(s->border_source && s->min_lod_source);
+         CHECK(instrs(s) == instrs(lazy_a));
+      }
+      hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
+      free(late_layout);
+   }
+
+   /* An UPDATE_AFTER_BIND storage buffer in another set does not force eager
+    * emulation on a static sampled binding. */
+   {
+      struct hk_descriptor_set_layout *uab_ssbo =
+         create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      uab_ssbo->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+      uab_ssbo->binding[0].flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      uab_ssbo->has_update_after_bind = true;
+      struct vk_descriptor_set_layout *two_sets[2] = {&samp_layout->vk,
+                                                      &uab_ssbo->vk};
+      struct hk_api_shader *s = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 2, two_sets);
+      CHECK(s->border_source && s->min_lod_source);
+      CHECK(instrs(s) == instrs(lazy_a));
+      hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
+      free(uab_ssbo);
+   }
 
    blob_finish(&both_blob);
    hk_api_shader_destroy(&dev->vk, &lazy_b->vk, &dev->vk.alloc);

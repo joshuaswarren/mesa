@@ -7566,16 +7566,61 @@ static uint8_t
 hk_static_set_mask(uint32_t set_layout_count,
                    struct vk_descriptor_set_layout *const *set_layouts);
 
+/* Whether any descriptor set layout in the shader's pipeline layout can
+ * mutate a sampled image or sampler descriptor after a draw or dispatch is
+ * recorded (update-after-bind, update-unused-while-pending, or a non-push
+ * descriptor buffer). */
+static bool
+hk_layouts_have_late_sampled_descriptors(
+   uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts)
+{
+   if (set_layout_count && !set_layouts)
+      return true;
+   const VkDescriptorBindingFlags late =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+   for (unsigned s = 0; s < set_layout_count; ++s) {
+      if (!set_layouts[s])
+         continue;
+      const VkDescriptorSetLayoutCreateFlags lflags = set_layouts[s]->flags;
+      const bool desc_buf =
+         (lflags & (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+                    VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) &&
+         !(lflags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+      const struct hk_descriptor_set_layout *layout =
+         vk_to_hk_descriptor_set_layout(set_layouts[s]);
+      for (unsigned b = 0; b < layout->binding_count; ++b) {
+         const VkDescriptorType type = layout->binding[b].type;
+         if (type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+             type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+             type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+            continue;
+         if (desc_buf || (layout->binding[b].flags & late))
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool
 hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
-                        enum hk_feature_key features)
+                        enum hk_feature_key features,
+                        uint32_t set_layout_count,
+                        struct vk_descriptor_set_layout *const *set_layouts)
 {
    struct hk_instance *instance =
       hk_physical_device_instance(hk_device_physical(dev));
-   return hk_lazy_border_min_lod_supported(dev->dev.chip) &&
-          instance->drirc.misc.image_view_min_lod &&
-          (features & HK_FEAT_IMAGE_VIEW_MIN_LOD) &&
-          !nir->info.internal;
+   if (!hk_lazy_border_min_lod_supported(dev->dev.chip) ||
+       !instance->drirc.misc.image_view_min_lod ||
+       !(features & HK_FEAT_IMAGE_VIEW_MIN_LOD) ||
+       nir->info.internal)
+      return false;
+   if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
+       hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
+      return false;
+   return true;
 }
 
 static bool
@@ -13749,7 +13794,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (!twin_of && !nir->info.io_lowered &&
        !deferred_min_lod_in && !deferred_sparse_bda_in) {
       const bool want_lazy_min_lod =
-         !twin_of && hk_lazy_min_lod_enabled(dev, nir, features) &&
+         !twin_of &&
+         hk_lazy_min_lod_enabled(dev, nir, features, info->set_layout_count,
+                                 info->set_layouts) &&
          hk_nir_needs_image_view_min_lod(nir);
       if (want_lazy_min_lod) {
          if (p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
@@ -13906,11 +13953,19 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* Compile the custom-border emulation in only once the physical device has
     * a sampler that needs it (hk_CreateSampler). Until then, drop its branches
     * and keep this NIR to compile the emulating twin from. A shader whose
-    * emulation lost the shape it was built with keeps it. */
+    * emulation lost the shape it was built with keeps it. On AGX2, shaders
+    * whose layout permits late sampled/sampler descriptor updates keep the
+    * emulation in so already-recorded command buffers remain valid. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool border_emulating = false;
-   if (hk_lazy_border_min_lod_supported(dev->dev.chip)) {
+   const bool allow_lazy_border =
+      agx_chip_native_or_m5(dev->dev.chip) ||
+      (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
+       (twin_of ||
+        !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
+                                                  info->set_layouts)));
+   if (allow_lazy_border) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
       util_dynarray_init(&ifs, NULL);
@@ -16077,7 +16132,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             hk_maybe_build_compute_opt(dev, nir, info, &co_cands[i]);
       }
       const bool want_lazy_min_lod =
-         hk_lazy_min_lod_enabled(dev, nir, hk_features) &&
+         hk_lazy_min_lod_enabled(dev, nir, hk_features, info->set_layout_count,
+                                 info->set_layouts) &&
          hk_nir_needs_image_view_min_lod(nir);
       if (want_lazy_min_lod) {
          if (p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
