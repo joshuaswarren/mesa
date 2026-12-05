@@ -237,6 +237,20 @@ instr_reorderable(nir_instr *instr)
    }
 }
 
+/* Whether every non-phi instruction in `block` before `stop` (or in the whole
+ * block when `stop` is NULL) is reorderable. */
+static bool
+block_prefix_reorderable(nir_block *block, const nir_instr *stop)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr == stop)
+         break;
+      if (instr->type != nir_instr_type_phi && !instr_reorderable(instr))
+         return false;
+   }
+   return true;
+}
+
 /* Whether a sample may move across this control flow: only if-statements
  * whose arms hold no jump, loop or side effect. */
 static bool
@@ -245,10 +259,8 @@ cf_list_reorderable(struct exec_list *list)
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_block:
-         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-            if (instr->type != nir_instr_type_phi && !instr_reorderable(instr))
-               return false;
-         }
+         if (!block_prefix_reorderable(nir_cf_node_as_block(node), NULL))
+            return false;
          break;
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
@@ -329,8 +341,13 @@ clear_moves(nir_block *target, nir_instr *tex)
 static bool
 hoist_sample(nir_loop *loop, nir_instr *tex)
 {
+   /* Do not cross a non-reorderable instruction earlier in tex's own block. */
+   if (!block_prefix_reorderable(tex->block, tex))
+      return false;
+
    /* Walk back over reorderable conditional blocks while the sample's
-    * sources stay available. */
+    * sources stay available and no intervening top-level block holds a
+    * non-reorderable instruction. */
    nir_block *target = NULL;
    nir_cf_node *prev = nir_cf_node_prev(&tex->block->cf_node);
    while (cf_node_reorderable(prev)) {
@@ -341,6 +358,10 @@ hoist_sample(nir_loop *loop, nir_instr *tex)
       if (!ok)
          break;
       target = candidate;
+      /* Appending to `candidate` stays after its instructions, but walking
+       * past `candidate` would cross them. */
+      if (!block_prefix_reorderable(candidate, NULL))
+         break;
       prev = nir_cf_node_prev(&candidate->cf_node);
    }
    if (!target)
