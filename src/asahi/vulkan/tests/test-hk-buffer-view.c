@@ -505,6 +505,153 @@ check_agx3_g17p_unchanged(void)
 }
 
 static void
+check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
+{
+   struct test_fixture f;
+   fixture_init(&f, chip, 1024);
+   assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+   const unsigned gen = agx_chip_descriptor_generation(chip);
+   assert(hk_descriptor_generation_is_agx3(gen));
+
+   const struct hk_storage_image_descriptor_layout layout =
+      hk_storage_image_descriptor_layout(gen);
+   const unsigned pbe_size = hk_pbe_descriptor_size(gen);
+
+   struct hk_native_pbe_descriptor null_pbe;
+   assert(hk_set_null_native_pbe(gen, &null_pbe));
+
+   uint8_t expected_null[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+   memcpy(expected_null + layout.pbe, &null_pbe, pbe_size);
+
+   const uint64_t base_addr = f.dev.dev.main_heap_base + 0x1000;
+   const uint64_t extra_addr =
+      f.dev.dev.main_heap_base + f.dev.dev.main_heap_size + 0x1000;
+
+   /* 1. Uniform texel buffers (and storage RGB32) must write the architectural
+    * null PBE instead of leaving bytes [32..64) all zeroes. */
+   {
+      uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      const VkDescriptorAddressInfoEXT u_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = base_addr + 4,
+         .range = 64 * 4,
+         .format = VK_FORMAT_R32_UINT,
+      };
+      memset(packed, 0, sizeof(packed));
+      hk_texel_buffer_descriptor(&f.dev, &u_info, false, packed);
+      assert(memcmp(packed + layout.pbe, &null_pbe, pbe_size) == 0);
+
+      const VkDescriptorAddressInfoEXT rgb32_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = base_addr + 8,
+         .range = 64 * 12,
+         .format = VK_FORMAT_R32G32B32_UINT,
+      };
+      memset(packed, 0, sizeof(packed));
+      hk_texel_buffer_descriptor(&f.dev, &rgb32_info, false, packed);
+      assert(memcmp(packed + layout.pbe, &null_pbe, pbe_size) == 0);
+
+      memset(packed, 0, sizeof(packed));
+      hk_texel_buffer_descriptor(&f.dev, &rgb32_info, true, packed);
+      assert(memcmp(packed + layout.pbe, &null_pbe, pbe_size) == 0);
+   }
+
+   /* 2. Zero-element storage texel buffer (0 < range < blocksize_B) at a
+    * window-aligned address must clamp PBE height to 1 instead of packing
+    * height == 0 (which fails and falls back to null_pbe). */
+   {
+      uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+      const VkDescriptorAddressInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = f.dev.dev.main_heap_base,
+         .range = 4,
+         .format = VK_FORMAT_R32G32B32A32_UINT,
+      };
+      hk_texel_buffer_descriptor(&f.dev, &info, true, packed);
+      assert(memcmp(packed + layout.pbe, &null_pbe, pbe_size) != 0);
+
+      struct agx_pbe_agx3_2d_fields pbe_u;
+      assert(agx_pbe_agx3_2d_unpack(gen, packed + layout.pbe, pbe_size, &pbe_u));
+      assert(pbe_u.buffer == f.dev.dev.main_heap_base);
+      assert(pbe_u.width == AGX_TEXTURE_BUFFER_WIDTH);
+      assert(pbe_u.height == 1);
+
+      struct hk_g17p_buffer_texture_metadata meta;
+      memcpy(&meta, packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+             sizeof(meta));
+      assert(meta.elements == 0);
+      assert(meta.offset_el == 0);
+      assert(meta.address == f.dev.dev.main_heap_base);
+   }
+
+   /* 3. RGB32 must reject non-4-byte-aligned addresses and out-of-range
+    * element counts with the null descriptor. */
+   for (uint32_t tail = 1; tail < 16; ++tail) {
+      if (tail % 4 == 0)
+         continue;
+      uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+      const VkDescriptorAddressInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = base_addr + tail,
+         .range = 12 * 16,
+         .format = VK_FORMAT_R32G32B32_SFLOAT,
+      };
+      hk_texel_buffer_descriptor(&f.dev, &info, false, packed);
+      assert(memcmp(packed, expected_null, sizeof(expected_null)) == 0);
+   }
+   {
+      const uint64_t bad_ranges[] = {
+         ((uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE + 1) * 12,
+         UINT64_MAX & ~UINT64_C(0xf),
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_ranges); ++i) {
+         uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = base_addr + 4,
+            .range = bad_ranges[i],
+            .format = VK_FORMAT_R32G32B32_SFLOAT,
+         };
+         hk_texel_buffer_descriptor(&f.dev, &info, false, packed);
+         assert(memcmp(packed, expected_null, sizeof(expected_null)) == 0);
+      }
+   }
+
+   /* 4. Dedicated path must reject huge ranges without overflowing uint64_t
+    * DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH) and must not
+    * allocate a dedicated heap slot. */
+   {
+      const uint32_t next_before = f.dev.sampled_images.next_desc;
+      const struct {
+         VkFormat format;
+         uint64_t address;
+         uint64_t range;
+      } overflow_cases[] = {
+         {VK_FORMAT_R8_UINT, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
+         {VK_FORMAT_R8_UINT, extra_addr + 15,
+          (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE - 14},
+         {VK_FORMAT_R32_UINT, extra_addr + 4,
+          (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE * 4},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(overflow_cases); ++i) {
+         uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = overflow_cases[i].address,
+            .range = overflow_cases[i].range,
+            .format = overflow_cases[i].format,
+         };
+         hk_texel_buffer_descriptor(&f.dev, &info, true, packed);
+         assert(memcmp(packed, expected_null, sizeof(expected_null)) == 0);
+      }
+      assert(f.dev.sampled_images.next_desc == next_before);
+   }
+
+   fixture_finish(&f);
+}
+
+static void
 check_sparse_buffers_bounds_and_rwlock(void)
 {
    struct test_fixture f;
@@ -576,6 +723,9 @@ main(void)
    check_agx2_chip(AGX_CHIP_G13G);
    check_agx2_chip(AGX_CHIP_G14G);
    check_agx3_g17p_unchanged();
+   check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G17P);
+   check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G17S);
+   check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G18G);
    check_sparse_buffers_bounds_and_rwlock();
    puts("honeykrisp buffer view descriptors: passed");
    return 0;

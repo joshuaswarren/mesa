@@ -535,6 +535,11 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    simple_mtx_lock(&w->lock);
 
    if (first != UINT32_MAX && rgb32) {
+      if ((address & 3) != 0 || elements > AGX_TEXTURE_BUFFER_MAX_SIZE) {
+         simple_mtx_unlock(&w->lock);
+         return false;
+      }
+
       /* Read in bounds at the exact address, see above. */
       *base = address;
       *offset_el = 0;
@@ -596,12 +601,14 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    /* A texture of its own, as hk_CreateBufferView() would build it. */
    *base = address & ~UINT64_C(0xf);
    *offset_el = (address & 0xf) / blocksize_B;
-   const uint64_t height =
-      DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
-   if ((address & 0xf) % blocksize_B || height > AGX_TEXTURE_BUFFER_MAX_HEIGHT) {
+   if ((address & 0xf) % blocksize_B ||
+       elements > AGX_TEXTURE_BUFFER_MAX_SIZE - *offset_el) {
       simple_mtx_unlock(&w->lock);
       return false;
    }
+   const uint64_t height =
+      DIV_ROUND_UP(elements + *offset_el, AGX_TEXTURE_BUFFER_WIDTH);
+   assert(height <= AGX_TEXTURE_BUFFER_MAX_HEIGHT);
 
    const struct hk_texel_window_key key = {
       .base = *base,
@@ -784,10 +791,12 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       return;
    }
 
-   if (storage) {
-      hk_pack_texel_window_pbe(
-         dev, format, base,
-         DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH), &pbe);
+   if (storage && !hk_texel_rgb32(format)) {
+      const uint32_t height =
+         MAX2(DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH), 1);
+      hk_pack_texel_window_pbe(dev, format, base, height, &pbe);
+   } else {
+      hk_set_null_native_pbe(generation, &pbe);
    }
 
    memcpy(packed + native.texture, &tex, sizeof(tex));
