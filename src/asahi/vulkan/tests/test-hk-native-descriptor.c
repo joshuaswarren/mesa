@@ -2159,9 +2159,41 @@ main(void)
 
 #undef CHECK_PBE_REJECT
 
-   struct hk_native_pbe_descriptor null_pbe9, null_pbe10;
+   struct agx_pbe_packed expected_agx2_null_pbe;
+   agx_pack(&expected_agx2_null_pbe, PBE, cfg) {
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.levels = 1;
+      cfg.layout = AGX_LAYOUT_TWIDDLED;
+      cfg.channels = AGX_CHANNELS_R8;
+      cfg.type = AGX_TEXTURE_TYPE_UNORM;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_R;
+      cfg.swizzle_b = AGX_CHANNEL_R;
+      cfg.swizzle_a = AGX_CHANNEL_R;
+      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   assert(((const uint8_t *)&expected_agx2_null_pbe)[0] == 0x10);
+
+   struct hk_native_pbe_descriptor null_pbe7, null_pbe8, null_pbe9, null_pbe10;
+   memset(&null_pbe7, 0xa5, sizeof(null_pbe7));
+   memset(&null_pbe8, 0xa5, sizeof(null_pbe8));
+   assert(hk_set_null_native_pbe(7, &null_pbe7));
+   assert(hk_set_null_native_pbe(8, &null_pbe8));
+   assert(memcmp(&null_pbe7, &expected_agx2_null_pbe,
+                 sizeof(expected_agx2_null_pbe)) == 0);
+   assert(memcmp(&null_pbe8, &expected_agx2_null_pbe,
+                 sizeof(expected_agx2_null_pbe)) == 0);
+   assert(((const uint8_t *)&null_pbe7)[0] == 0x10 &&
+          ((const uint8_t *)&null_pbe8)[0] == 0x10);
+   assert(null_pbe7.opaque[6] == 0 && null_pbe7.opaque[7] == 0);
+   assert(null_pbe8.opaque[6] == 0 && null_pbe8.opaque[7] == 0);
+
    assert(hk_set_null_native_pbe(9, &null_pbe9));
    assert(hk_set_null_native_pbe(10, &null_pbe10));
+   assert((((const uint8_t *)&null_pbe9)[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
+   assert((((const uint8_t *)&null_pbe10)[0] & 0xf) ==
+          AGX_TEXTURE_DIMENSION_2D);
    assert(memcmp(&null_pbe9, &(struct hk_native_pbe_descriptor){0},
                  sizeof(null_pbe9)) != 0);
    assert(memcmp(&null_pbe10, &(struct hk_native_pbe_descriptor){0},

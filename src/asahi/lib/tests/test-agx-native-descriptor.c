@@ -258,15 +258,49 @@ test_pbe_reconciled_profiles(void)
    srgb2d.srgb = true;
    assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &srgb2d));
 
-   /* Null PBE writes 24B on AGX2 (preserving tail) and 32B on AGX3. */
-   memset(&packed, 0xa5, sizeof(packed));
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_8, &packed));
-   assert(packed.opaque[6] == 0xa5a5a5a5 && packed.opaque[7] == 0xa5a5a5a5);
+   /* Null PBE writes 24B on AGX2 (preserving tail) matching upstream
+    * agx_set_null_pbe() (1D twiddled, word 0 byte 0 == 0x10), and 32B on
+    * AGX3 (2D twiddled, byte 0 == 0x12).
+    */
+   struct agx_pbe_packed expected_agx2_null_pbe;
+   agx_pack(&expected_agx2_null_pbe, PBE, cfg) {
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.levels = 1;
+      cfg.layout = AGX_LAYOUT_TWIDDLED;
+      cfg.channels = AGX_CHANNELS_R8;
+      cfg.type = AGX_TEXTURE_TYPE_UNORM;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_R;
+      cfg.swizzle_b = AGX_CHANNEL_R;
+      cfg.swizzle_a = AGX_CHANNEL_R;
+      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   assert(((const uint8_t *)&expected_agx2_null_pbe)[0] == 0x10);
 
-   memset(&packed, 0xa5, sizeof(packed));
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &packed));
-   assert(packed.opaque[6] == 0 && packed.opaque[7] == 0);
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed));
+   const enum agx_descriptor_generation agx2_gens[] = {
+      AGX_DESCRIPTOR_GENERATION_7,
+      AGX_DESCRIPTOR_GENERATION_8,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_gens); ++i) {
+      memset(&packed, 0xa5, sizeof(packed));
+      assert(agx_set_null_native_pbe(agx2_gens[i], &packed));
+      assert(memcmp(&packed, &expected_agx2_null_pbe,
+                    sizeof(expected_agx2_null_pbe)) == 0);
+      assert(((const uint8_t *)&packed)[0] == 0x10);
+      assert(packed.opaque[6] == 0xa5a5a5a5 && packed.opaque[7] == 0xa5a5a5a5);
+   }
+
+   const enum agx_descriptor_generation agx3_gens[] = {
+      AGX_DESCRIPTOR_GENERATION_9,
+      AGX_DESCRIPTOR_GENERATION_10,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_gens); ++i) {
+      memset(&packed, 0xa5, sizeof(packed));
+      assert(agx_set_null_native_pbe(agx3_gens[i], &packed));
+      assert((((const uint8_t *)&packed)[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
+      assert(packed.opaque[6] == 0 && packed.opaque[7] == 0);
+   }
 }
 
 static void
@@ -303,6 +337,40 @@ test_samplers(void)
    assert(agx_pack_native_sampler(AGX_CHIP_G18G, &txf, &state));
    assert(!agx_pack_native_sampler(AGX_CHIP_G17P, &txf, &state));
    assert(!agx_pack_native_sampler(AGX_CHIP_G14G, &txf, &state));
+
+   /* When comparison is disabled on Gen4 and Gen9/HAL200, bits 42:39
+    * (compare_enable and compare_func) stay zero regardless of compare_func;
+    * enabling comparison writes both fields.
+    */
+   struct agx_native_sampler_state noncompare = {
+      .minimum_lod = 1.0f,
+      .maximum_lod = 14.0f,
+      .maximum_anisotropy = 4,
+      .magnify = AGX_FILTER_LINEAR,
+      .minify = AGX_FILTER_LINEAR,
+      .mip_filter = AGX_MIP_FILTER_LINEAR,
+      .compare_enable = false,
+      .compare_func = AGX_COMPARE_FUNC_ALWAYS,
+      .reduction_mode = AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+   };
+   const enum agx_chip gen4_hal200_chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gen4_hal200_chips); ++i) {
+      struct agx_native_sampler_descriptor off, on;
+      assert(agx_pack_native_sampler(gen4_hal200_chips[i], &off, &noncompare));
+      /* Bits 42:39 sit at word1[10:7]. */
+      assert(((off.opaque[1] >> 7) & 0xf) == 0);
+
+      struct agx_native_sampler_state compare_on = noncompare;
+      compare_on.compare_enable = true;
+      assert(agx_pack_native_sampler(gen4_hal200_chips[i], &on, &compare_on));
+      assert(((on.opaque[1] >> 7) & 0x7) == AGX_COMPARE_FUNC_ALWAYS);
+      assert(((on.opaque[1] >> 10) & 0x1) == 1);
+   }
 }
 
 int
