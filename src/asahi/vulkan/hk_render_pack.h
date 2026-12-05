@@ -183,6 +183,35 @@ struct hk_render_pack_edges {
    const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 };
 
+/* Record a transitioned image in a bounded head tracking list without
+ * duplicating repeated subresource barriers on the same VkImage. When an
+ * already-tracked image receives a later UNDEFINED transition on an ALIAS_BIT
+ * image, record its slot in `undef_alias_mask`. */
+static inline void
+hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
+                                 unsigned cap, bool *overflow,
+                                 uint8_t *undef_alias_mask,
+                                 bool *undef_alias_overflow, bool undef_alias,
+                                 const struct vk_image *image)
+{
+   for (unsigned i = 0; i < *count; ++i) {
+      if (list[i] == image) {
+         if (undef_alias)
+            *undef_alias_mask |= BITFIELD_BIT(i);
+         return;
+      }
+   }
+   if (*count < cap) {
+      if (undef_alias)
+         *undef_alias_mask |= BITFIELD_BIT(*count);
+      list[(*count)++] = image;
+   } else {
+      *overflow = true;
+      if (undef_alias)
+         *undef_alias_overflow = true;
+   }
+}
+
 static inline void
 hk_render_pack_reset(struct hk_render_pack_edges *e)
 {

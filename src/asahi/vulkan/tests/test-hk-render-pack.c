@@ -1588,6 +1588,47 @@ test_vtx_img_bloom(void)
 }
 
 static void
+test_note_image_unique(void)
+{
+   const struct vk_image *list[HK_RENDER_PACK_TRANSITIONS];
+   uint8_t count = 0;
+   uint8_t undef_alias_mask = 0;
+   bool overflow = false;
+   bool undef_alias_overflow = false;
+   uintptr_t fake[HK_RENDER_PACK_TRANSITIONS + 2];
+   for (unsigned i = 0; i < ARRAY_SIZE(fake); ++i)
+      fake[i] = i + 1;
+
+   /* Repeated subresource barriers on the same images never overflow. */
+   for (unsigned r = 0; r < 8; ++r) {
+      for (unsigned i = 0; i < HK_RENDER_PACK_TRANSITIONS; ++i)
+         hk_render_pack_note_image_unique(
+            list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+            &undef_alias_overflow, false, (const struct vk_image *)&fake[i]);
+   }
+   T("note_image_unique: repeated barriers on tracked images deduplicate",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow && !undef_alias_mask &&
+     !undef_alias_overflow);
+
+   /* A later UNDEFINED ALIAS_BIT barrier on an already-tracked image upgrades
+    * its bit in undef_alias_mask without overflowing. */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true, (const struct vk_image *)&fake[1]);
+   T("note_image_unique: duplicate undef_alias barrier updates mask without overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && !overflow &&
+     undef_alias_mask == BITFIELD_BIT(1) && !undef_alias_overflow);
+
+   /* A distinct image past capacity sets overflow (and undef_alias_overflow). */
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true,
+      (const struct vk_image *)&fake[HK_RENDER_PACK_TRANSITIONS]);
+   T("note_image_unique: extra distinct image sets overflow",
+     count == HK_RENDER_PACK_TRANSITIONS && overflow && undef_alias_overflow);
+}
+
+static void
 test_stamp_compatibility(void)
 {
    T("stamps_compatible: empty run accepts any slot",
@@ -1705,6 +1746,7 @@ main(void)
    };
    test_tail_cs_alive();
    test_stamp_compatibility();
+   test_note_image_unique();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

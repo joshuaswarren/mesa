@@ -5946,15 +5946,10 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          /* Remember transitioned images until the head instance's attachments
           * are known (hk_render_pack_begin()): needed for MSAA and for
           * UNDEFINED transitions on ALIAS_BIT images. */
-         if (e->transition_count < ARRAY_SIZE(e->transitions)) {
-            if (undef_alias)
-               e->head_undef_alias_mask |= BITFIELD_BIT(e->transition_count);
-            e->transitions[e->transition_count++] = image;
-         } else {
-            e->transitions_overflow = true;
-            if (undef_alias)
-               e->head_undef_alias_overflow = true;
-         }
+         hk_render_pack_note_image_unique(
+            e->transitions, &e->transition_count, ARRAY_SIZE(e->transitions),
+            &e->transitions_overflow, &e->head_undef_alias_mask,
+            &e->head_undef_alias_overflow, undef_alias, image);
       }
    }
    return dep;
