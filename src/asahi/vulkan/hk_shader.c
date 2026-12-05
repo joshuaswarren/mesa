@@ -11611,11 +11611,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .no_preamble = dev->dev.chip == AGX_CHIP_G18G ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
           !m5_fs_cprog) ||
-         /* G15 with the spill-carrying launch forms a preamble only for a
-          * compute kernel (g17p_compute_cprog); its fragment shaders keep
-          * none. */
+         /* Native AGX3B forms a preamble when the device supports native
+          * graphics preambles (or compute preambles for compute shaders);
+          * fragment shaders that read no descriptors skip it here (uniform
+          * export shaders can still form one during monolithic linking). */
          (agx_chip_native_agx3(dev->dev.chip) &&
-          ((!agx_chip_native_preamble(dev->dev.chip) && !g17p_compute_cprog) ||
+          ((!agx_dev_native_graphics_preamble(&dev->dev) &&
+            !g17p_compute_cprog) ||
            (!fs_reads_descriptors && !g17p_compute_cprog))),
    };
 
@@ -11758,7 +11760,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * main body uses TPS anyway takes it after all
     * (hk_m5_vs_cprog_beside_main_tps()). */
    bool vs_cprog = hk_allow_vs_cprog(
-      dev->dev.chip, agx_chip_native_preamble(dev->dev.chip),
+      dev->dev.chip, agx_dev_native_graphics_preamble(&dev->dev),
       dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
@@ -12859,7 +12861,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
       .no_preamble =
          (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
          (agx_chip_native_agx3(dev->dev.chip) &&
-          (!agx_chip_native_preamble(dev->dev.chip) || !fs_reads_descriptors)),
+          (!agx_dev_native_graphics_preamble(&dev->dev) ||
+           !fs_reads_descriptors)),
    };
    backend_key.g17p_native_uniforms =
       (agx_chip_native_agx3(dev->dev.chip) || m5_fs_cprog) &&

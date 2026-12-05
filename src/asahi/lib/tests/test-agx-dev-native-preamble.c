@@ -41,28 +41,37 @@ main(void)
    struct agx_device dev;
 
    /* G15G: legacy firmware has no preamble; the spill-carrying launch
-    * turns it on, whatever the HAL generation reports. */
+    * turns both compute and graphics preambles on, whatever the HAL generation
+    * reports. */
    device(&dev, AGX_CHIP_G15G, 0, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev));
+   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev) &&
+         !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15G, 0, DRM_ASAHI_GPU_HAL_200);
-   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev));
+   CHECK(!agx_dev_g15_spill_launch(&dev) && !agx_dev_native_compute_preamble(&dev) &&
+         !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15G, bit, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(agx_dev_g15_spill_launch(&dev) && agx_dev_native_compute_preamble(&dev));
+   CHECK(agx_dev_g15_spill_launch(&dev) && agx_dev_native_compute_preamble(&dev) &&
+         agx_dev_native_graphics_preamble(&dev));
 
    /* The other G15 parts follow the same firmware fact. */
    device(&dev, AGX_CHIP_G15S, 0, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(!agx_dev_native_compute_preamble(&dev));
+   CHECK(!agx_dev_native_compute_preamble(&dev) &&
+         !agx_dev_native_graphics_preamble(&dev));
    device(&dev, AGX_CHIP_G15S, bit, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(agx_dev_native_compute_preamble(&dev));
+   CHECK(agx_dev_native_compute_preamble(&dev) &&
+         agx_dev_native_graphics_preamble(&dev));
 
    /* Qualified chips keep their preamble without the bit; the bit means
     * nothing off G15. */
    device(&dev, AGX_CHIP_G16G, 0, DRM_ASAHI_GPU_HAL_200);
-   CHECK(agx_dev_native_compute_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+   CHECK(agx_dev_native_compute_preamble(&dev) &&
+         agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
    device(&dev, AGX_CHIP_G17P, bit, DRM_ASAHI_GPU_HAL_200);
-   CHECK(agx_dev_native_compute_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+   CHECK(agx_dev_native_compute_preamble(&dev) &&
+         agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
    device(&dev, AGX_CHIP_G14G, bit, DRM_ASAHI_GPU_HAL_LEGACY);
-   CHECK(!agx_dev_native_compute_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+   CHECK(!agx_dev_native_compute_preamble(&dev) &&
+         !agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
 
    /* Packers accept a constant program on every native AGX3B chip. */
    CHECK(agx_chip_supports_cprog(AGX_CHIP_G15G) &&

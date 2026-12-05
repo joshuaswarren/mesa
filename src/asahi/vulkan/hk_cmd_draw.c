@@ -10344,7 +10344,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * colour from a uniform buffer has a constant program already and keeps
     * its own key; the same terms reach that program here, and the result
     * launches with its own layout (hk_g17p_mono_own_layout()). */
-   bool uniform_exports = agx_chip_native_preamble(dev->dev.chip) &&
+   bool uniform_exports = agx_dev_native_graphics_preamble(&dev->dev) &&
                           shader->g17p_mono_key.no_preamble;
    if (uniform_exports) {
       nir_divergence_analysis(nir);
@@ -10538,8 +10538,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    /* An M5 inline-samples program keeps the main's layout (its emulated
     * render target heap may extend the push window); any other program must
     * also follow the pixel protocol (hk_g17p_mono_part_refusal()). Uniform
-    * exports are G17P-only (agx_chip_native_preamble()), so an inline-samples
-    * program is compiled once. */
+    * exports require a native graphics preamble
+    * (agx_dev_native_graphics_preamble()), so an inline-samples program is
+    * compiled once. */
    struct agx_shader_part expected = shader->b;
    if (inline_samples && ekey->native_spills)
       expected.info.push_count = MAX2(expected.info.push_count,
