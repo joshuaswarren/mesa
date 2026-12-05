@@ -218,6 +218,10 @@ pr)
 		head=$ARG
 	fi
 	load_canonical
+	if [ -z "$CANON" ]; then
+		CANON=$(git rev-parse -q --verify "$head:$CANON_PATH" 2>/dev/null || true)
+		[ -n "$CANON" ] && log "canonical missing on $DEFAULT_BRANCH; using $head:$CANON_PATH ($CANON)"
+	fi
 	out=$(scan_commit "$head" | awk -F'\t' '$1 != "missing"')
 	if [ -n "$out" ]; then
 		log "Assistant instruction files that are not Aurora policy copies:"
