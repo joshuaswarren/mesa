@@ -813,7 +813,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)))
       key->static_non_first_fan = true;
 
-   if (chip == AGX_CHIP_G17P && state->ms != NULL &&
+   if (agx_chip_native_agx3(chip) && state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
@@ -8138,7 +8138,7 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
        */
       nir_move_options sink_opts = opts;
       if (agx_chip_g17_m5(dev->dev.chip) ||
-          agx_chip_native_hal200(dev->dev.chip))
+          agx_chip_native_agx3(dev->dev.chip))
          sink_opts |= nir_move_load_global;
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
@@ -11159,7 +11159,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * Forced-early fragments test once at the start already (the unroll
        * hoists that update ahead of the copies) and keep their order. */
       const bool g17p_test_once =
-         dev->dev.chip == AGX_CHIP_G17P && nir->info.fs.uses_sample_shading &&
+         agx_chip_native_agx3(dev->dev.chip) && nir->info.fs.uses_sample_shading &&
          !nir->info.fs.early_fragment_tests;
       /* M5 unrolls its sample-shaded mains the same way. A main too large
        * to unroll here (inlined with its epilog at draw time) keeps the
@@ -11169,7 +11169,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          !nir->info.fs.early_fragment_tests;
 
       bool a2c_in_main = false;
-      if (dev->dev.chip == AGX_CHIP_G17P && key && key->fs.static_a2c &&
+      if (agx_chip_native_agx3(dev->dev.chip) && key && key->fs.static_a2c &&
           !g17p_test_once &&
           nir->info.fs.uses_discard && !nir->info.fs.early_fragment_tests &&
           !nir->info.writes_memory &&
@@ -11183,15 +11183,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (!m5_test_once)
             NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
                      agx_chip_g17_m5(dev->dev.chip));
-      } else if (dev->dev.chip == AGX_CHIP_G17P) {
+      } else if (agx_chip_native_agx3(dev->dev.chip)) {
          if (!g17p_test_once) {
             NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p,
                      a2c_in_main ? &a2c_in_main : NULL);
          }
          shader->info.fs.a2c_in_main = a2c_in_main;
-      } else if (agx_chip_native_agx3(dev->dev.chip))
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
-      else
+      } else
          NIR_PASS(_, nir, agx_nir_lower_sample_mask);
 
       /* With alpha-to-coverage statically off or in the main part and no
@@ -12797,6 +12795,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
             &meta.epilog_key);
    if (agx_chip_g17_m5(dev->dev.chip)) {
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, true);
+   } else if (agx_chip_native_agx3(dev->dev.chip)) {
+      NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
    } else {
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
    }

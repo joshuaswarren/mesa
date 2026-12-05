@@ -1070,16 +1070,14 @@ kill_alpha_coverage_at_update(nir_function_impl *impl, nir_def *slot,
 }
 
 /*
- * Native G16G variant. A MOVMSK coverage update takes the killed lanes out of
- * the quad: derivatives and quad operations after a demote then read stale
- * neighbours and helperInvocationEXT() lanes stop contributing
+ * Native AGX3 deferred demote lowering. A kill-only MOVMSK coverage update
+ * removes killed lanes from helper-state / quadgroup / subgroup operations
  * (dEQP-VK.glsl.demote.*_deriv, draw.renderpass.shader_invocation.helper_*).
  * Demote only needs the fragment's coverage gone by the time its colour is
  * stored, so accumulate every demote into one killed mask and issue a single
- * coverage update at the end of the shader. With early tests the tests still
- * run at the start; otherwise the final update also runs the tests, which is
- * the fused form run_tests_after_last_discard() builds for an unconditional
- * last discard.
+ * testing coverage update. With early tests the tests still run at the start;
+ * otherwise the single testing update also runs the tests, which is the fused
+ * form run_tests_after_last_discard() builds for an unconditional last discard.
  */
 static bool
 lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
@@ -1149,11 +1147,13 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
 
    /* The update ends a SIMD group once its lanes are killed or have failed
     * the tests the update runs, and until it runs a discarding shader has no
-    * early tests at all, however rarely it discards. On G17P the lanes it
-    * kills keep feeding their quad's derivatives while the quad lives. It
-    * would drop the side effects of fragments that fail the tests, though,
-    * and change the lanes that helper state and subgroup operations see.
-    * Depth-writing and forced-early shaders stay on the update at the end. */
+    * early tests at all, however rarely it discards. Across native AGX3B
+    * (G15/G16/G17P) and M5 (AGX3C), the single testing update keeps killed
+    * lanes feeding their quad's derivatives while the quad lives. It would
+    * drop the side effects of fragments that fail the tests, though, and
+    * change the lanes that helper state, quadgroup, and subgroup operations
+    * see (guarded by lane_state_instr()). Depth-writing and forced-early
+    * shaders stay on the update at the end. */
    early_update &= !early && !writes_zs && !shader->info.writes_memory &&
                    !shader->info.fs.uses_sample_shading &&
                    !cf_list_has(&impl->body, lane_state_instr) &&
@@ -1255,8 +1255,8 @@ agx_nir_lower_sample_mask_deferred(nir_shader *shader)
    return lower_sample_mask_deferred(shader, false, false, NULL, false, false);
 }
 
-/* G17P: the final coverage update right after the last demote on each path.
- * With a2c_in_main the shader's last demote is alpha-to-coverage's, and
+/* Native AGX3: the final coverage update right after the last demote on each
+ * path. With a2c_in_main the shader's last demote is alpha-to-coverage's, and
  * *a2c_in_main returns whether it stayed in the shader. */
 bool
 agx_nir_lower_sample_mask_deferred_g17p(nir_shader *shader, bool *a2c_in_main)
