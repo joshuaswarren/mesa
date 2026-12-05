@@ -2230,8 +2230,6 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
    struct hk_linked_shader linked_fs = {0};
-   uint8_t scissor[AGX_SCISSOR_LENGTH] = {0};
-   uint8_t depth_bias[AGX_DEPTH_BIAS_LENGTH] = {0};
    vk_dynamic_graphics_state_clear_dirty(dyn);
    gfx->dirty = gfx->shaders_dirty = gfx->linked_dirty = 0;
    gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -2253,43 +2251,32 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    dyn->ia.primitive_restart_index = UINT16_MAX;
    dyn->vp.viewport_count = 1;
    cs->tib.sample_size_B = 8;
-   cs->scissor = (struct util_dynarray){.data = scissor, .size = sizeof(scissor)};
-   cs->depth_bias = (struct util_dynarray){.data = depth_bias, .size = sizeof(depth_bias)};
    cs->g17p_bind_tail.valid = true;
-   cs->g17p_bind_tail.scissor_size = sizeof(scissor);
-   cs->g17p_bind_tail.depth_bias_size = sizeof(depth_bias);
-   cs->g17p_bind_tail.viewport_count = 1;
-   seed_g15_bind_tail(gfx);
-   gfx->g17p_bind_tail.viewport_count = 1;
-   cs->g17p_draw_state.offset = fast->draw_state_offset;
-   cs->g17p_draw_state.scissor_size = sizeof(scissor);
-   cs->g17p_draw_state.depth_bias_size = sizeof(depth_bias);
-   cs->g17p_draw_state.viewport_count = 1;
+   cs->restart_index_set = false;
 
    const struct agx_draw draw = agx_draw_indexed(
       6, 1, 2, -3, 0, gfx->index.buffer.addr, gfx->index.buffer.range,
       gfx->index.size, true);
-   for (unsigned i = 0; i < 2; ++i) {
-      struct util_dynarray *array = i ? &cs->depth_bias : &cs->scissor;
-      array->size -= sizeof(uint32_t);
-      hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
-      CHECK(!fast->valid);
-      array->size += sizeof(uint32_t);
-   }
-   const uint32_t selector = cs->g17p_draw_state.offset;
-   cs->g17p_draw_state.offset = 0;
+
+   /* Must not arm before the stream holds the active restart index. */
    hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
    CHECK(!fast->valid);
-   cs->g17p_draw_state.offset = selector;
 
+   cs->restart_index_set = true;
+   cs->restart_index = 0x1234;
+   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   CHECK(!fast->valid);
+
+   cs->restart_index = UINT16_MAX;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
    hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
    CHECK(!fast->valid);
    vk_dynamic_graphics_state_clear_dirty(dyn);
 
    hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
-   CHECK(fast->valid && fast->indexed && fast->emit_restart_record);
-   CHECK(fast->push_bypass_ready && fast->draw_state_offset == selector);
+   CHECK(fast->valid && fast->indexed && !fast->emit_restart_record &&
+         !fast->needs_bind_tail_on_vdm_update);
+   CHECK(fast->push_bypass_ready);
    const uint32_t push[5] = {1, 2, 3, 4, 5};
    hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f->layout),
                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), push);
@@ -2298,14 +2285,16 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    hk_CmdDrawIndexed(cb, 6, 1, 2, -3, 0);
    CHECK(cs->stats.calls == calls + 1 && fast->valid);
    CHECK(gfx->descriptors.root_change.bypass_launched);
-   const uint8_t *record = check_g15_vdm_prefix(start, selector);
-   uint32_t words[9];
+   uint32_t header;
+   memcpy(&header, start, sizeof(header));
+   CHECK(header == AGX_VDM_STATE_UPDATE_HEADER);
+   const uint8_t *record = start + AGX_VDM_STATE_UPDATE_LENGTH;
+   uint32_t words[7];
    CHECK((const uint8_t *)cs->current == record + sizeof(words));
    memcpy(words, record, sizeof(words));
-   CHECK(words[0] == 0x40000001 && words[1] == UINT16_MAX);
-   CHECK(words[2] == (fast->draw_header_word | 1) && words[3] == 0x23400004);
-   CHECK(words[4] == 6 && words[5] == 1 && (int32_t)words[6] == -3);
-   CHECK(words[7] == 14 && words[8] == 0);
+   CHECK(words[0] == (fast->draw_header_word | 1) && words[1] == 0x23400004);
+   CHECK(words[2] == 6 && words[3] == 1 && (int32_t)words[4] == -3);
+   CHECK(words[5] == 14 && words[6] == 0);
 }
 
 static void

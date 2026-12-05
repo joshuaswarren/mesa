@@ -15495,7 +15495,7 @@ tail:
        hk_vertex_state_has_bind_tail(dev->dev.chip)) {
       if (!hk_g17p_emit_native_bind_tail(
              cmd, cs, &out, tail_match == HK_G17P_BIND_TAIL_KNOWN_MATCH,
-             agx_chip_native_hal200(dev->dev.chip), tail_emitted)) {
+             agx_chip_native_agx3(dev->dev.chip), tail_emitted)) {
          mesa_loge("failed to emit native HAL200 bind tail for %s",
                    agx_chip_name(dev->dev.chip));
          vk_command_buffer_set_error(&cmd->vk,
@@ -16489,14 +16489,12 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    const bool is_native_agx3 = agx_chip_native_agx3(dev->dev.chip);
-   const bool is_hal200 = agx_chip_native_hal200(dev->dev.chip);
    if (!is_native_agx3 || !ordinary_draw_path ||
        (gfx->g17p_hoist_preamble_requested && !gfx->g17p_hoisted_preamble_va))
       return false;
 
    const bool any_dyn_dirty = vk_dynamic_graphics_state_any_dirty(dyn);
-   if ((unlikely(any_dyn_dirty) &&
-        (!is_hal200 || !hk_dyn_only_cull_dirty(dyn))) ||
+   if ((unlikely(any_dyn_dirty) && !hk_dyn_only_cull_dirty(dyn)) ||
        gfx->shaders_dirty || gfx->linked_dirty || (gfx->dirty & ~HK_DIRTY_VB))
       return false;
 
@@ -16552,7 +16550,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        gfx->g17p_bind_tail_memo.fs != fs ||
        (unlikely(!dyn_gen_match) &&
         !hk_g17p_bind_tail_dyn_matches_slow(dyn, &gfx->g17p_bind_tail_dyn,
-                                            is_hal200)) ||
+                                            true)) ||
        prepared->in_meta != cmd->in_meta ||
        prepared->linked_vs != linked_vs ||
        prepared->linked_fs != linked_fs ||
@@ -16566,13 +16564,10 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool cull_matches_prepared =
       prepared->cull_word == cs->g17p_bind_tail.cull_word;
    if (unlikely(any_dyn_dirty || !dyn_gen_match || !cull_matches_prepared)) {
-      if (!is_hal200) {
-         if (cull_matches_prepared)
-            prepared->dynamic_generation = dyn->generation;
-      } else if (any_dyn_dirty ||
-                 gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
-                 gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
-                 !cull_matches_prepared) {
+      if (any_dyn_dirty ||
+          gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
+          gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
+          !cull_matches_prepared) {
          if (!agx_ppp_hal200_cull_mode_pack(
                 dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
                 gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
@@ -16717,7 +16712,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           hk_g17p_prepared_bind_tail_matches_impl(cmd, prepared, !root_bypass));
 #endif
    const enum hk_g17p_bind_tail_match tail_match =
-      (is_hal200 && tail_known_match &&
+      (is_native_agx3 && tail_known_match &&
        prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
        prepared->cull_word == cs->g17p_bind_tail.cull_word)
          ? HK_G17P_BIND_TAIL_ELIDED
@@ -17793,16 +17788,15 @@ hk_g17p_draw_primitive_supported(enum agx_primitive topology)
    return topology < 16 && (UINT32_C(0xea6b) >> topology) & 1;
 }
 
-/* The restart State Update policy for HAL200 indexed direct draws. G17P keeps
- * the VDM stream's restart index across draws, so it re-emits the record only
- * when hk_g17p_restart_state_needed(); the other native chips carry the record
- * on every indexed draw. Shared by hk_g17p_emit_draw() and the cached
- * direct-draw emitter (hk_agx3_arm_direct_draw_fast()), so both emit the same
- * record sequence. */
+/* The restart State Update policy for native AGX3 indexed direct draws. Native
+ * AGX3 chips keep the VDM stream's restart index across draws, so emit the
+ * record only when hk_g17p_restart_state_needed(). Shared by
+ * hk_g17p_emit_draw() and the cached direct-draw emitter
+ * (hk_agx3_arm_direct_draw_fast()), so both emit the same record sequence. */
 static inline bool
 hk_hal200_restart_record_every_draw(enum agx_chip chip)
 {
-   return chip != AGX_CHIP_G17P;
+   return false;
 }
 
 static inline bool
@@ -18301,9 +18295,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const enum agx_chip chip = dev->dev.chip;
    const bool is_native_agx3 = agx_chip_native_agx3(chip);
-   const bool is_hal200 = agx_chip_native_hal200(chip);
    const bool is_m5 = agx_chip_g17_m5(chip);
-   const bool needs_bind_tail_on_vdm_update = is_native_agx3 && !is_hal200;
+   const bool needs_bind_tail_on_vdm_update = false;
    if ((!is_native_agx3 && !is_m5) || cmd->in_meta || dev->frame_anatomy ||
        draw_id != 0 || agx_is_indirect(draw.b) || needs_idx_robust ||
        geom || tess || adj ||
@@ -20376,7 +20369,6 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
 
    const enum agx_chip chip = dev->dev.chip;
    const bool native_agx3 = agx_chip_native_agx3(chip);
-   const bool native_hal200 = agx_chip_native_hal200(chip);
    const bool m5 = agx_chip_g17_m5(chip);
    if (!native_agx3 && !m5)
       return start;
@@ -20470,25 +20462,21 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
              !hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset))
             return start;
 
-         if (native_hal200) {
-            if (!gfx->g17p_bind_tail_memo.valid)
+         if (!gfx->g17p_bind_tail_memo.valid)
+            return start;
+         if (!batch) {
+            if (cs->g17p_bind_tail.valid &&
+                (cs->g17p_bind_tail.state_compact !=
+                    gfx->g17p_bind_tail_memo.state_compact ||
+                 cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
+                 cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size ||
+                 cs->g17p_bind_tail.viewport_count !=
+                    prepared->viewport_count ||
+                 prepared->fragment_program !=
+                    cs->g17p_bind_tail.fs_program ||
+                 prepared->cull_word != cs->g17p_bind_tail.cull_word))
                return start;
-            if (!batch) {
-               if (cs->g17p_bind_tail.valid &&
-                   (cs->g17p_bind_tail.state_compact !=
-                       gfx->g17p_bind_tail_memo.state_compact ||
-                    cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
-                    cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size ||
-                    cs->g17p_bind_tail.viewport_count !=
-                       prepared->viewport_count ||
-                    prepared->fragment_program !=
-                       cs->g17p_bind_tail.fs_program ||
-                    prepared->cull_word != cs->g17p_bind_tail.cull_word))
-                  return start;
-               need_bind_tail_every_draw = false;
-            } else {
-               need_bind_tail_every_draw = true;
-            }
+            need_bind_tail_every_draw = false;
          } else {
             need_bind_tail_every_draw = true;
          }
@@ -20692,7 +20680,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
             memcpy(out, prepared->tail.bytes, prepared->tail.length);
             out += prepared->tail.length;
             tail_emitted = true;
-            if (native_hal200 && !batch) {
+            if (!batch) {
                cs->g17p_bind_tail.fs_program = prepared->fragment_program;
                cs->g17p_bind_tail.state_compact =
                   gfx->g17p_bind_tail_memo.state_compact;
