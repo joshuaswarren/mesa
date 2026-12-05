@@ -18559,8 +18559,11 @@ agx3c_uvsw_staging_halves(const std::vector<uint8_t> &code)
  * textureLod issued behind several loads in flight reaches past 80, and
  * agx3_pack_binary() refuses the shader. agx3_pack_program() then packs it
  * once more with every output's UVSW staging at or above ALIGN(footprint, 8),
- * provided the outputs still end within AGX3_STAGED_WRITE_LIMIT; a footprint
- * past 112 stays refused. */
+ * provided the outputs still end within AGX3_STAGED_WRITE_LIMIT. When the
+ * natural round-robin slot would push the read footprint past 112 (leaving no
+ * room for the 16-half output region), slot assignment caps max_slot so the
+ * sample reuses a lower slot and fits cleanly; spans over 112 even on slot 1
+ * stay refused. */
 TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
@@ -18583,16 +18586,16 @@ TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
          EXPECT_GE(h, AGX3_G18G_READ_STAGING_LIMIT);
    }
 
+   /* Footprints in (80, 112]: natural round-robin slot stays unchanged, first
+    * attempt refuses, and agx3_pack_program() retries with outputs above. */
    static const struct {
       unsigned loads, coord;
-   } cases[] = {{6, 32}, {6, 44}, {6, 60}, {7, 52}, {7, 56}, {7, 60}};
-   for (const auto &c : cases) {
+   } retry_cases[] = {{6, 32}, {6, 44}, {6, 60}, {7, 52}};
+   for (const auto &c : retry_cases) {
       SCOPED_TRACE(testing::Message()
                    << c.loads << " loads, coordinate " << c.coord);
       const unsigned footprint = 8 * c.loads + c.coord + 4;
       const unsigned floor = ALIGN_POT(footprint, 8);
-      const bool fits =
-         floor + AGX3_G18G_OUTPUT_STAGING_LIMIT <= AGX3_STAGED_WRITE_LIMIT;
 
       /* One attempt alone refuses, and says how far the reads reach. */
       agx_builder *once =
@@ -18608,10 +18611,8 @@ TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
       agx_builder *b =
          g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord);
       util_dynarray_init(&bin, mem_ctx);
-      ASSERT_EQ(agx3_pack_program(b->shader, &bin), fits)
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
          << agx3_last_pack_refusal();
-      if (!fits)
-         continue;
       EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, floor);
       const std::vector<uint8_t> code((uint8_t *)bin.data,
                                       (uint8_t *)bin.data + bin.size);
@@ -18619,6 +18620,37 @@ TEST_F(AGX3PackBinary, G18GVertexOutputsMoveAboveHighTextureReads)
       EXPECT_EQ(halves.size(), 4u + c.loads);
       for (unsigned h : halves) {
          EXPECT_GE(h, floor);
+         EXPECT_LE(h, 126u);
+         EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
+      }
+      EXPECT_LE(b->shader->agx3_staging_halfs, AGX3_STAGED_WRITE_LIMIT);
+   }
+
+   /* Footprints whose natural slot 8 would exceed 112 (116 and 120): capping
+    * max_slot keeps the sample on a low slot (slot 1 here), so reads stay
+    * within [0, 80) and outputs pack from 80 on the first attempt, including
+    * with a second register-level sample following it. */
+   static const struct {
+      unsigned loads, coord;
+      bool relay;
+   } capped_cases[] = {{7, 56, false}, {7, 60, false}, {7, 60, true}};
+   for (const auto &c : capped_cases) {
+      SCOPED_TRACE(testing::Message()
+                   << "capped " << c.loads << " loads, coordinate " << c.coord
+                   << (c.relay ? ", relay" : ""));
+      agx_builder *b =
+         g18g_vs_sample_then_outputs(builder(enc), c.loads, c.coord, c.relay);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_g18g_output_staging_floor, 0u);
+      const std::vector<uint8_t> code((uint8_t *)bin.data,
+                                      (uint8_t *)bin.data + bin.size);
+      const auto halves = agx3c_uvsw_staging_halves(code);
+      EXPECT_EQ(halves.size(), (c.relay ? 8u : 4u) + c.loads);
+      for (unsigned h : halves) {
+         EXPECT_GE(h, AGX3_G18G_READ_STAGING_LIMIT);
          EXPECT_LE(h, 126u);
          EXPECT_LE(h + 2, b->shader->agx3_staging_halfs);
       }
