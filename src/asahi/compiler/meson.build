@@ -1245,6 +1245,19 @@ if with_tests
     suite : ['asahi'],
   )
 
+  test(
+    'agx_nir_opt_select_load',
+    executable(
+      'agx_nir_opt_select_load_test',
+      files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
   # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
   # The meson test runs strict in-domain mode (-x); edge probing stays

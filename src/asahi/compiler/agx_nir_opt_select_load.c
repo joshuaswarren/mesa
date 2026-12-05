@@ -67,6 +67,7 @@ same_shape(const nir_intrinsic_instr *a, const nir_intrinsic_instr *b)
    return a->intrinsic == b->intrinsic &&
           a->def.num_components == b->def.num_components &&
           a->def.bit_size == b->def.bit_size && a->src[0].ssa == b->src[0].ssa &&
+          a->src[1].ssa->bit_size == b->src[1].ssa->bit_size &&
           nir_intrinsic_base(a) == nir_intrinsic_base(b) &&
           nir_intrinsic_format(a) == nir_intrinsic_format(b) &&
           nir_intrinsic_access(a) == nir_intrinsic_access(b) &&
@@ -83,6 +84,9 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    nir_scalar cond = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
    nir_scalar t = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
    nir_scalar f = nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+   if (t.comp != f.comp)
+      return false;
+
    unsigned swizzle[NIR_MAX_VEC_COMPONENTS] = {t.comp};
 
    /* One index is selected for the whole vector, so every component must agree
