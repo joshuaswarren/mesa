@@ -1115,6 +1115,11 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          return result;
    }
 
+   const VkMemoryBarrier compute_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+   };
    const VkMemoryBarrier barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1148,16 +1153,23 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          vk_common_CmdPushConstants(command_buffer, layout[stage],
                                     VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
                                     &push);
-         hk_cmd_dispatch_unaligned(
-            command_buffer,
-            fused ? HK_AGX3_PLAN_FUSED_GROUP_SIZE
-                  : (phase == 4 ? 1 : args->node_bound),
-            1, 1);
+         uint32_t threads = args->node_bound;
+         if (fused)
+            threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+         else if (phase == 4)
+            threads = 1;
+         else if (phase == 1)
+            threads = args->node_bound > args->leaf_bound
+                         ? args->node_bound - args->leaf_bound : 1;
+         hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
       }
+      const bool last_phase = phase + 1 == plan_phases;
       vk_common_CmdPipelineBarrier(
          command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-         0, 1, &barrier, 0, NULL, 0, NULL);
+         last_phase ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                    : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+         0, 1, last_phase ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
    }
 
    /* Large TLAS builds still rely on the envelope pass to clear the instance
@@ -1665,6 +1677,26 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                            sizeof(struct vk_ir_header), UINT64_C(8));
+         const VkGeometryTypeKHR geom_type =
+            vk_get_as_geometry_type(state->build_info);
+         bool homogeneous_opacity = true;
+         if (geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+            bool first_opaque = false;
+            for (uint32_t g = 0; g < state->build_info->geometryCount; ++g) {
+               const VkAccelerationStructureGeometryKHR *geom =
+                  state->build_info->pGeometries
+                     ? &state->build_info->pGeometries[g]
+                     : state->build_info->ppGeometries[g];
+               const bool opaque =
+                  (geom->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0;
+               if (g == 0)
+                  first_opaque = opaque;
+               else if (opaque != first_opaque) {
+                  homogeneous_opacity = false;
+                  break;
+               }
+            }
+         }
          items[item_count++] = (struct hk_agx3_build_item){
             .plan = {
                .intermediate_bvh = scratch + state->scratch.ir_offset,
@@ -1676,7 +1708,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                .leaf_bound = state->leaf_node_count,
                .node_bound = native.node_bound, .slot_bound = native.slot_bound,
                .resource_id = resource_id,
-               .geometry_type = vk_get_as_geometry_type(state->build_info),
+               .geometry_type = geom_type,
                .retained_offset = hk_agx3_retained_offset(state),
                .build_flags = state->build_info->flags,
                /* An update re-encodes the retained jobs, which refit one
@@ -1684,13 +1716,13 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                 * be updated pair triangles; and not those preferring a fast
                 * build, where finding pairs costs more than it saves. */
                .pairs = !allow_update &&
-                        vk_get_as_geometry_type(state->build_info) ==
-                           VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+                        geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
                         !(state->build_info->flags &
                           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
+               .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
                .metadata = metadata,
             },
-            .node_status = encode + native.node_status,
+            .node_status = 0,
             .envelope_status = encode + native.envelope_status,
             .slot_bias = slot_bias,
          };

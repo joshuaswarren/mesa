@@ -329,7 +329,7 @@ main()
       const bool kind_ok = kind <= HK_AGX3_NODE_AABBS;
 #endif
       if (count < 1u || count > 8 || !kind_ok) {
-         if (lane == 0)
+         if (lane == 0 && uint64_t(args.status) != 0ul)
             DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_INVALID_COUNT;
          live = false;
       }
@@ -356,17 +356,23 @@ main()
    uint my_bad = 0;
 #if !defined(HK_AGX3_REFIT_DIRECT)
    VOID_REF child_ir = 0ul;
+#if !defined(HK_AGX3_REFIT)
+   uint raw_off = 0u;
+   VOID_REF inter_bvh = 0ul;
+#endif
    if (mine) {
 #if defined(HK_AGX3_REFIT)
       uint child_off = args.triangles == 0ul
          ? DEREF(INDEX(uint32_t, offsets, record.first + lane)) : 0u;
       child_ir = OFFSET(args.intermediate_bvh, child_off);
 #else
-      uint child_off = DEREF(job).triangle_offsets[lane];
+      raw_off = DEREF(job).triangle_offsets[lane];
+      uint child_off = raw_off;
 #ifdef HK_AGX3_LEAF_PAIRS
       child_off &= ~3u;
 #endif
-      child_ir = OFFSET(DEREF(job).intermediate_bvh, child_off);
+      inter_bvh = DEREF(job).intermediate_bvh;
+      child_ir = OFFSET(inter_bvh, child_off);
 #endif
    }
 #endif
@@ -486,9 +492,7 @@ main()
          my_hi = max(max(my_vertices[0], my_vertices[1]), my_vertices[2]);
 #else
          /* A pair names the internal node over its two triangles. */
-         uint offset = DEREF(job).triangle_offsets[lane];
-         bool paired = (offset & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
-         VOID_REF inter_bvh = DEREF(job).intermediate_bvh;
+         bool paired = (raw_off & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
          REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(child_ir);
          REF(vk_ir_triangle_node) second = src;
          if (paired) {
@@ -575,7 +579,8 @@ main()
       return;
    if (node_bad != 0u) {
       if (lane == 0) {
-         DEREF(INDEX(uint32_t, args.status, id)) = node_bad;
+         if (uint64_t(args.status) != 0ul)
+            DEREF(INDEX(uint32_t, args.status, id)) = node_bad;
 #ifdef HK_AGX3_REFIT
          store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)),
                     HK_AGX3_FAILED_BOUNDS, HK_AGX3_FAILED_BOUNDS);
@@ -684,7 +689,8 @@ main()
       store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
    }
    if (lane == 0) {
-      DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
+      if (uint64_t(args.status) != 0ul)
+         DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
 #ifdef HK_AGX3_REFIT
       /* Its parent's encoding reads these (agx3_refit.comp). */
       store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);

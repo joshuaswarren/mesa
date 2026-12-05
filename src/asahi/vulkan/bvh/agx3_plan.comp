@@ -243,7 +243,8 @@ count_leaves(uint start)
          : DEREF(INDEX(hk_agx3_plan_node, args.nodes, index)).depth;
       if (index < args.leaf_bound || (flags & HK_AGX3_PLAN_PAIR) != 0u) {
 #endif
-         if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+             args.homogeneous_opacity == 0u) {
             uint current_opacity;
             if (index < args.leaf_bound) {
                REF(vk_ir_triangle_node) triangle = REF(vk_ir_triangle_node)(
@@ -261,7 +262,8 @@ count_leaves(uint start)
             }
 #else
       if (index < args.leaf_bound) {
-         if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+             args.homogeneous_opacity == 0u) {
             REF(vk_ir_triangle_node) triangle = REF(vk_ir_triangle_node)(
                OFFSET(args.intermediate_bvh, source_offset(index)));
             uint current_opacity = DEREF(triangle).geometry_id_and_flags &
@@ -699,8 +701,7 @@ initialize(uint id)
 void
 link_and_count(uint id)
 {
-   if (id < args.leaf_bound ||
-       id >= args.leaf_bound + internal_count)
+   if (id >= args.leaf_bound + internal_count)
       return;
    uvec2 pair = children(id);
    for (uint c = 0; c < 2; c++)
@@ -751,12 +752,14 @@ classify(uint id)
          }
       }
       if (active_node) {
+         if ((args.build_flags & 1u) != 0u) {
 #ifdef HK_AGX3_PLAN_PAIRS
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
-            depth | (node.depth & (HK_AGX3_PLAN_PAIR | HK_AGX3_PLAN_PAIR_OPAQUE));
+            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
+               depth | (node.depth & (HK_AGX3_PLAN_PAIR | HK_AGX3_PLAN_PAIR_OPAQUE));
 #else
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
+            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
 #endif
+         }
          selected = id == root || node.leaf_count <= 8u || depth % 3u == 0u;
       }
    }
@@ -779,23 +782,8 @@ classify(uint id)
       return;
    }
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = job;
-   hk_agx3_leaf_job output_job;
-   output_job.intermediate_bvh = args.intermediate_bvh;
-   output_job.output_bvh = args.output_bvh;
-   output_job.root_slot = id == root ? 0u : 0xffffffffu;
-   output_job.child_slot = 0;
-   output_job.child_count = 0;
-   output_job.node_kind =
-      node.leaf_count <= 8
-         ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-               ? HK_AGX3_NODE_INSTANCES
-               : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                  ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF)
-         : HK_AGX3_NODE_INNER;
-   for (uint i = 0; i < 8; i++)
-      output_job.triangle_offsets[i] = 0;
-   DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)) = output_job;
-   atomicMax(DEREF(args.state).depth, (depth + 2u) / 3u + 1u);
+   if (id == root)
+      DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).root_slot = 0u;
 }
 
 void
@@ -885,8 +873,16 @@ emit(uint id)
       return;
    }
    REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, node.job);
+   DEREF(job).intermediate_bvh = args.intermediate_bvh;
+   DEREF(job).output_bvh = args.output_bvh;
    DEREF(job).child_slot = first;
    DEREF(job).child_count = count;
+   DEREF(job).node_kind =
+      leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                 ? HK_AGX3_NODE_INSTANCES
+                 : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                    ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF)
+           : HK_AGX3_NODE_INNER;
    for (uint c = 0; c < count; c++) {
 #ifdef HK_AGX3_PLAN_PAIRS
       DEREF(job).triangle_offsets[c] =
@@ -957,7 +953,7 @@ main()
    if (DEREF(args.state).error != 0)
       return;
    if (args.phase == 1)
-      link_and_count(id);
+      link_and_count(id + args.leaf_bound);
    if (args.phase == 2)
       classify(id);
    if (args.phase == 3)
