@@ -2289,9 +2289,9 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   /* G17P publishes no render resources. hk_flush_gfx_state() has already
-    * added the memory writes of every bound program to the stream. */
-   if (likely(dev->dev.chip == AGX_CHIP_G17P)) {
+   /* Native AGX3 chips publish no render resources. hk_flush_gfx_state() has
+    * already added the memory writes of every bound program to the stream. */
+   if (likely(agx_chip_native_agx3(dev->dev.chip))) {
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);

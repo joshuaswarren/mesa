@@ -1525,11 +1525,36 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   /* All native AGX3 chips (G15G, G15S, G15C, G16G, and G17P above) share the
+    * vertex/fragment split for render-to-render barriers. */
+   const enum agx_chip native_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_chips); ++i) {
+      struct hk_cmd_buffer *ncmd = timestamp_cmd(native_chips[i], true);
+      struct hk_cs *nwriter = add(ncmd, false);
+      hk_sync_note_memory_write(ncmd, nwriter);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nplain = add(ncmd, false);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nnext = add(ncmd, false);
+      T("native AGX3 fragment half waits on the previous render",
+        nnext->sync.dep[HK_SYNC_VDM].cut == nplain);
+      T("native AGX3 vertex half waits on the latest memory writer",
+        nnext->sync.dep_ta[HK_SYNC_VDM].cut == nwriter);
+      struct hk_queue *nqueue = new_queue(true);
+      T("native AGX3 memory-writer submit", submit(nqueue, ncmd));
+      T("native AGX3 resolved vertex half",
+        nnext->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        nnext->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        nnext->sync.resolved.ta_split);
+   }
+
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G14G, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);
-   T("other chips: vertex half keeps the whole dependency",
+   T("AGX2 chips: vertex half keeps the whole dependency",
      next->sync.dep_ta[HK_SYNC_VDM].cut == plain);
 }
 

@@ -4593,7 +4593,7 @@ static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_g17p_or_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* AGX2 returns its shader-base-relative USC offset.  G17P returns the absolute
