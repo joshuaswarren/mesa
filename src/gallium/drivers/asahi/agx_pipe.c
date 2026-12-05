@@ -3218,9 +3218,12 @@ agx_get_device_vendor(struct pipe_screen *pscreen)
 static const char *
 agx_get_name(struct pipe_screen *pscreen)
 {
-   struct agx_device *dev = agx_device(pscreen);
+   struct agx_screen *screen = agx_screen(pscreen);
 
-   return dev->name;
+   if (screen->renderer_name[0])
+      return screen->renderer_name;
+
+   return screen->dev.name;
 }
 
 static void
@@ -3972,6 +3975,13 @@ agx_screen_create(int fd, struct renderonly *ro,
     */
    if (driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
+
+   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+      const struct agx_device *dev = &agx_screen->dev;
+      snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
+               "AGX G%u%c %02X", dev->params.gpu_generation,
+               dev->params.gpu_variant, dev->params.gpu_revision + 0xA0);
+   }
 
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs

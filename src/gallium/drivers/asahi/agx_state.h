@@ -1681,6 +1681,7 @@ struct agx_screen {
    struct slab_parent_pool transfer_pool;
 
    float heap_memory_percent;
+   char renderer_name[64];
 };
 
 static inline struct agx_screen *
