@@ -115,7 +115,10 @@ inspect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                                             : (check_custom_barriers ? expected_vdm_barrier : 0)));
          CHECK(h->cdm_barrier == (prefix[1] ? 1
                                             : (check_custom_barriers ? expected_cdm_barrier : 0)));
-         CHECK(h->size == agx_render_command_size(dev));
+         const size_t expected_render_size =
+            dev->chip == AGX_CHIP_G18G ? sizeof(struct drm_asahi_cmd_render)
+                                       : agx_render_command_size(dev);
+         CHECK(h->size == expected_render_size);
          const struct drm_asahi_cmd_render *r =
             (const void *)(data + cursor + sizeof(*h));
          CHECK(!!(r->flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) ==
@@ -1579,6 +1582,66 @@ run_g18_compute_resources(struct pipe_screen *screen)
    }
 
    dev->params.features = saved_features;
+
+   /* Empty compute passes (cdm.bo allocated with 0 recorded dispatches):
+    * - On G18G, a mixed batch drops compute, submits the render, and must set
+    *   batch->compute_dropped so query_state[].has_cdm stays false and
+    *   retirement does not consume unwritten compute timestamps.
+    * - On G17G (base M5), a mixed batch must follow the shared M5 path
+    *   (drop compute, set batch->compute_dropped, and submit the render)
+    *   instead of rejecting the whole batch; a compute-only empty batch must
+    *   retire cleanly without native_rejected. */
+   {
+      const enum agx_chip saved_chip = dev->chip;
+      const enum agx_chip chips[2] = {AGX_CHIP_G18G, AGX_CHIP_G17G};
+
+      for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+         dev->chip = chips[ci];
+         calls = computes = renders = expected_inputs = 0;
+         expected_acquire = first_output = 0;
+         memset(&recorded_computes, 0, sizeof(recorded_computes));
+         ctx->any_faults = false;
+         hold_submitted = true;
+
+         struct agx_batch *mixed = agx_get_batch(ctx);
+         const unsigned idx = agx_batch_idx(mixed);
+         mixed->cdm = agx_encoder_allocate(mixed, dev);
+         ctx->batch = NULL;
+
+         struct drm_asahi_cmd_compute c = {0};
+         struct drm_asahi_cmd_render r = {0};
+         agx_batch_submit(ctx, mixed, &c, &r);
+
+         CHECK(!mixed->native_rejected);
+         CHECK(mixed->compute_dropped);
+         CHECK(calls == 1 && computes == 0 && renders == 1);
+         CHECK(!ctx->batches.query_state[idx].has_cdm);
+         CHECK(ctx->batches.query_state[idx].has_vdm);
+
+         hold_submitted = false;
+         agx_sync_all(ctx, "empty compute mixed batch retirement");
+      }
+
+      /* G17G compute-only batch with 0 dispatches retires cleanly via
+       * compute_dropped without native_rejected. */
+      dev->chip = AGX_CHIP_G17G;
+      calls = computes = renders = expected_inputs = 0;
+      expected_acquire = first_output = 0;
+      memset(&recorded_computes, 0, sizeof(recorded_computes));
+      ctx->any_faults = false;
+
+      struct agx_batch *empty_cs = agx_get_compute_batch(ctx);
+      ctx->batch = NULL;
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, empty_cs, &c, NULL);
+
+      CHECK(!empty_cs->native_rejected);
+      CHECK(empty_cs->compute_dropped);
+      CHECK(calls == 0 && computes == 0 && renders == 0);
+
+      dev->chip = saved_chip;
+   }
+
    pctx->destroy(pctx);
 }
 
