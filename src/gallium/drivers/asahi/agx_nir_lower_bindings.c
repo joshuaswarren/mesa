@@ -258,8 +258,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
             return false;
 
          STATIC_ASSERT(PIPE_MAX_SHADER_IMAGES <= 64);
-         const unsigned count =
-            MIN2(b->shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
+         const unsigned count = MIN2(
+            MAX2(b->shader->info.num_images,
+                 BITSET_LAST_BIT(b->shader->info.images_used)),
+            PIPE_MAX_SHADER_IMAGES);
          const unsigned max_slot = count ? count - 1 : 0;
          if (nir_scalar_is_const(index_scalar)) {
             const unsigned slot =
@@ -334,8 +336,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
       /* Remap according to the driver layout */
       unsigned offset = BITSET_LAST_BIT(b->shader->info.textures_used);
-      const unsigned image_count =
-         MIN2(b->shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
+      const unsigned image_count = MIN2(
+         MAX2(b->shader->info.num_images,
+              BITSET_LAST_BIT(b->shader->info.images_used)),
+         PIPE_MAX_SHADER_IMAGES);
       const unsigned max_image_slot = image_count ? image_count - 1 : 0;
 
       /* For reads and queries, we use the texture descriptor which is first.
@@ -508,8 +512,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
          index = nir_imm_int(b, tex->texture_index);
 
       /* As above */
-      const unsigned tex_count =
-         MIN2(b->shader->info.num_textures, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+      const unsigned tex_count = MIN2(
+         MAX2(b->shader->info.num_textures,
+              BITSET_LAST_BIT(b->shader->info.textures_used)),
+         PIPE_MAX_SHADER_SAMPLER_VIEWS);
       const unsigned max_tex_slot = tex_count ? tex_count - 1 : 0;
       index =
          nir_umin(b, index, nir_imm_intN_t(b, max_tex_slot, index->bit_size));
@@ -586,8 +592,11 @@ custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
    nir_def *fixed = nir_ine_imm(b, nir_iand_imm(b, packed, 8), 0);
    nir_def *ref = tex->src[nir_tex_instr_src_index(
       tex, nir_tex_src_comparator)].src.ssa;
-   nir_def *depth = nir_f2fN(b, nir_channel(b, query_custom_border(b, tex), 0),
-                             ref->bit_size);
+   nir_def *depth = nir_channel(
+      b,
+      nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                              nir_type_float | ref->bit_size, false, false),
+      0);
 
    /* OpenGL 4.6 section 8.23 clamps both operands for fixed-point depth;
     * floating-point depth preserves their full range. */
@@ -647,8 +656,11 @@ custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
    nir_def *fixed = nir_ine_imm(b, nir_iand_imm(b, packed, 8), 0);
    nir_def *ref = tex->src[nir_tex_instr_src_index(
       tex, nir_tex_src_comparator)].src.ssa;
-   nir_def *depth = nir_f2fN(b, nir_channel(b, query_custom_border(b, tex), 0),
-                            ref->bit_size);
+   nir_def *depth = nir_channel(
+      b,
+      nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                              nir_type_float | ref->bit_size, false, false),
+      0);
    ref = nir_bcsel(b, fixed, nir_fsat(b, ref), ref);
    depth = nir_bcsel(b, fixed, nir_fsat(b, depth), depth);
 
@@ -767,9 +779,11 @@ lower_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex)
       nir_def *raw_zero = &zero->def;
 
       nir_def *ref = tex->src[comparator].src.ssa;
-      nir_def *border = nir_channel(b, query_custom_border(b, tex), 0);
-      if (border->bit_size != ref->bit_size)
-         border = nir_f2fN(b, border, ref->bit_size);
+      nir_def *border = nir_channel(
+         b,
+         nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                 nir_type_float | ref->bit_size, false, false),
+         0);
       nir_def *shifted_ref = nir_fadd(b, ref, nir_fsub_imm(b, 1.0, border));
 
       nir_tex_instr *shifted_tex = clone_tex(b, tex, true);

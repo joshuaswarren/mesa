@@ -322,7 +322,168 @@ check_g18_fp16_shadow(void)
                                             &fully_supported));
    CHECK(fully_supported);
    nir_validate_shader(b.shader, "G18G fp16 shadow gather custom border");
+
+   /* Custom border query for fp32 comparator must stay fp32 (no fp16 precision
+    * loss or >65504 overflow before comparison). After lower_custom_border_query
+    * replaces nir_texop_custom_border_color_agx with load_preamble, there must
+    * be no f2f16 conversion on the border value and shadow comparison must
+    * operate on 32-bit floats directly. */
+   bool saw_f2f16 = false;
+   bool saw_fp32_shadow_cmp = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+                alu->op == nir_op_f2f16_rtz)
+               saw_f2f16 = true;
+            if ((alu->op == nir_op_flt || alu->op == nir_op_fge ||
+                 alu->op == nir_op_feq || alu->op == nir_op_fneu) &&
+                alu->src[0].src.ssa->bit_size == 32 &&
+                alu->src[1].src.ssa->bit_size == 32)
+               saw_fp32_shadow_cmp = true;
+         }
+      }
+   }
+   CHECK(!saw_f2f16);
+   CHECK(saw_fp32_shadow_cmp);
    ralloc_free(b.shader);
+
+   /* G18G fp16 filtered shadow (nir_texop_tex) must also query custom border
+    * at fp32 without an f2f16 round-trip. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18 fp16 shadow filtered border");
+      fb.shader->info.workgroup_size[0] = 32;
+      fb.shader->info.workgroup_size[1] = 1;
+      fb.shader->info.workgroup_size[2] = 1;
+
+      nir_tex_instr *ftex = nir_tex_instr_create(fb.shader, 2);
+      ftex->op = nir_texop_tex;
+      ftex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      ftex->coord_components = 2;
+      ftex->is_shadow = true;
+      ftex->is_new_style_shadow = true;
+      ftex->dest_type = nir_type_float16;
+      ftex->sampler_index = 0;
+      ftex->texture_index = 0;
+      ftex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                         nir_imm_vec2(&fb, -0.1f, 0.6f));
+      ftex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                         nir_imm_float(&fb, 0.5f));
+      nir_def_init(&ftex->instr, &ftex->def, 1, 16);
+      nir_builder_instr_insert(&fb, &ftex->instr);
+      nir_store_global(&fb, nir_f2f32(&fb, &ftex->def),
+                       nir_imm_int64(&fb, 0x200000), .align_mul = 4);
+      BITSET_SET(fb.shader->info.samplers_used, 0);
+      BITSET_SET(fb.shader->info.textures_used, 0);
+      fb.shader->info.num_textures = 1;
+
+      bool fbindless = false;
+      struct agx_lower_bindings_options fopts = {
+         .uses_bindless_samplers = &fbindless,
+         .g17p_native_sampler_handles = true,
+         .g18 = true,
+         .bindful_sampler_count = AGX_GALLIUM_G17P_API_SAMPLERS,
+      };
+      agx_nir_lower_bindings(fb.shader, &fopts);
+      agx_nir_lower_texture_for_generation(fb.shader, AGX_DESCRIPTOR_GENERATION_10);
+      agx_preprocess_nir_g18g(fb.shader);
+
+      bool fsupported = false;
+      CHECK(agx_nir_lower_custom_border_native(fb.shader, true, true, &fsupported));
+      CHECK(fsupported);
+      nir_validate_shader(fb.shader, "G18G fp16 shadow filtered custom border");
+
+      bool f_f2f16 = false;
+      bool f_fp32_cmp = false;
+      nir_foreach_function_impl(impl, fb.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+                   alu->op == nir_op_f2f16_rtz)
+                  f_f2f16 = true;
+               if ((alu->op == nir_op_flt || alu->op == nir_op_fge ||
+                    alu->op == nir_op_feq || alu->op == nir_op_fneu) &&
+                   alu->src[0].src.ssa->bit_size == 32 &&
+                   alu->src[1].src.ssa->bit_size == 32)
+                  f_fp32_cmp = true;
+            }
+         }
+      }
+      CHECK(!f_f2f16);
+      CHECK(f_fp32_cmp);
+      ralloc_free(fb.shader);
+   }
+
+   /* G17G (M5) fp16 shadow gather must also query custom border directly at
+    * fp32 so |border| > 65504 does not overflow to inf/NaN in shifted_ref. */
+   {
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g17g fp16 shadow gather border");
+      gb.shader->info.workgroup_size[0] = 32;
+      gb.shader->info.workgroup_size[1] = 1;
+      gb.shader->info.workgroup_size[2] = 1;
+
+      nir_tex_instr *gtex = nir_tex_instr_create(gb.shader, 2);
+      gtex->op = nir_texop_tg4;
+      gtex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      gtex->coord_components = 2;
+      gtex->is_shadow = true;
+      gtex->dest_type = nir_type_float16;
+      gtex->sampler_index = 0;
+      gtex->texture_index = 0;
+      gtex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                         nir_imm_vec2(&gb, -0.1f, 0.6f));
+      gtex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                         nir_imm_float(&gb, 0.5f));
+      nir_def_init(&gtex->instr, &gtex->def, 4, 16);
+      nir_builder_instr_insert(&gb, &gtex->instr);
+      nir_store_global(&gb, nir_f2f32(&gb, &gtex->def),
+                       nir_imm_int64(&gb, 0x200000), .align_mul = 16);
+      BITSET_SET(gb.shader->info.samplers_used, 0);
+      BITSET_SET(gb.shader->info.textures_used, 0);
+      gb.shader->info.num_textures = 1;
+
+      bool gbindless = false;
+      struct agx_lower_bindings_options gopts = {
+         .uses_bindless_samplers = &gbindless,
+         .g17p_native_sampler_handles = true,
+         .table_index_crawls = true,
+         .bindful_sampler_count = AGX_GALLIUM_G17P_API_SAMPLERS,
+      };
+      agx_nir_lower_bindings(gb.shader, &gopts);
+      agx_nir_lower_texture_for_generation(gb.shader, AGX_DESCRIPTOR_GENERATION_9);
+      agx_preprocess_nir(gb.shader);
+
+      CHECK(agx_nir_lower_custom_border_g17g(gb.shader));
+      nir_validate_shader(gb.shader, "G17G fp16 shadow gather custom border");
+
+      bool g_f2f16 = false;
+      bool g_fp32_shift = false;
+      nir_foreach_function_impl(impl, gb.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+                   alu->op == nir_op_f2f16_rtz)
+                  g_f2f16 = true;
+               if (alu->op == nir_op_fadd && alu->def.bit_size == 32)
+                  g_fp32_shift = true;
+            }
+         }
+      }
+      CHECK(!g_f2f16);
+      CHECK(g_fp32_shift);
+      ralloc_free(gb.shader);
+   }
 }
 
 static void
@@ -545,6 +706,78 @@ check_oob_image_mask(void)
          }
       }
       CHECK(!saw_underflow);
+      ralloc_free(b.shader);
+   }
+
+   /* Post-nir_shader_gather_info / sparse bindings where num_textures==0 and
+    * num_images==0 while *_used bitsets mark higher slots must preserve valid
+    * slots >= 1 and clamp OOB indices to BITSET_LAST_BIT(*_used) - 1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sparse used bitset slots");
+      b.shader->info.num_images = 0;
+      b.shader->info.num_textures = 0;
+      BITSET_SET(b.shader->info.images_used, 3);
+      BITSET_SET(b.shader->info.textures_used, 5);
+
+      nir_def *valid_img = nir_imm_int(&b, 3);
+      nir_def *oob_img = nir_imm_int(&b, PIPE_MAX_SHADER_IMAGES + 5);
+      nir_def *addr = nir_image_texel_address(
+         &b, 64, valid_img, nir_imm_ivec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32_UINT);
+      nir_store_global(&b, addr, nir_imm_int64(&b, 0x200000), .align_mul = 8);
+      nir_image_store(&b, oob_img, nir_imm_ivec4(&b, 0, 0, 0, 0),
+                      nir_imm_int(&b, 0), nir_imm_ivec4(&b, 1, 0, 0, 0),
+                      nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                      .format = PIPE_FORMAT_R32_UINT);
+
+      nir_def *dyn = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->texture_index = 0;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_vec2(&b, 0.25f, 0.25f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, dyn);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x200010),
+                       .align_mul = 16);
+
+      bool bindless = false;
+      uint64_t addr_mask = 0;
+      uint64_t pbe_mask = 0;
+      struct agx_lower_bindings_options options = {
+         .uses_bindless_samplers = &bindless,
+         .image_records = 2,
+         .image_address_mask = &addr_mask,
+         .image_pbe_mask = &pbe_mask,
+         .g17p_bindless_storage = true,
+      };
+      CHECK(agx_nir_lower_bindings(b.shader, &options));
+      nir_validate_shader(b.shader, "sparse used bitset slots");
+      CHECK(addr_mask == BITFIELD64_BIT(3));
+      CHECK(pbe_mask == BITFIELD64_BIT(3));
+
+      bool saw_tex_clamp_5 = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_umin &&
+                   nir_src_is_const(alu->src[1].src) &&
+                   nir_src_as_uint(alu->src[1].src) == 5) {
+                  saw_tex_clamp_5 = true;
+               }
+            }
+         }
+      }
+      CHECK(saw_tex_clamp_5);
       ralloc_free(b.shader);
    }
 }
