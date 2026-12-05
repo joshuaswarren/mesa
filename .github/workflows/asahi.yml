@@ -49,6 +49,41 @@ jobs:
       - name: Build and test
         run: bash .github/ci/mesa-arm64.sh
 
+      - name: Package the tested ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/mesa-edge"
+          meson install -C build --no-rebuild --tags runtime --destdir "$stage"
+          python3 - "$stage" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          stage = Path(sys.argv[1])
+          manifest, = stage.rglob("asahi_icd*.json")
+          data = json.loads(manifest.read_text())
+          library = stage / data["ICD"]["library_path"].lstrip("/")
+          if not library.is_file():
+              raise SystemExit(f"Missing staged Vulkan driver: {library}")
+          data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
+          manifest.write_text(json.dumps(data, indent=2) + "\n")
+          PYTHON
+          printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE_COMMIT"
+          cp -a licenses "$stage/"
+          cp docs/license.rst "$stage/LICENSE.rst"
+          tar -C "$stage" -czf "$RUNNER_TEMP/mesa-edge-$GITHUB_SHA.tar.gz" .
+
+      - name: Upload the ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-edge-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/mesa-edge-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
