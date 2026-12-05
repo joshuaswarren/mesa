@@ -8,6 +8,7 @@
 #include "vk_pipeline.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -341,10 +342,389 @@ check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
    free(layout);
 }
 
+static void
+check_gap_binding(void)
+{
+   /* A sparse layout with bindings {0, 2} has binding_count == 3 and an
+    * all-zero gap slot at binding[1] (array_size == 0, stride == 0).
+    * hk_nir_layout_has_descriptors() must reject shaders referencing the gap
+    * slot before hk_nir_lower_descriptors() aborts on stride == 0 or an
+    * incompatible binding type. */
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + 3 * sizeof(layout->binding[0]));
+   CHECK(layout);
+   layout->descriptor_generation = AGX_DESCRIPTOR_GENERATION_10;
+   layout->binding_count = 3;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .array_size = 1,
+      .stride = 16,
+      .offset = 0,
+   };
+   /* binding[1] intentionally left zero-initialized (gap / descriptorCount==0). */
+   layout->binding[2] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .array_size = 1,
+      .stride = 16,
+      .offset = 16,
+   };
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* SSBO referencing gap binding 1 */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-gap-ssbo");
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 5, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 1,
+         .desc_type = nir_descriptor_type_storage_buffer,
+         .resource_type = nir_resource_type_read_write_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 5, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *root = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_store_global(&b, nir_load_deref(&b, root), nir_imm_int64(&b, 0x100000),
+                       .align_mul = 4);
+      CHECK(!hk_nir_layout_has_descriptors(b.shader, 1, layouts));
+      ralloc_free(b.shader);
+   }
+
+   /* Sampled image deref referencing gap binding 1 */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-gap-tex");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "tex");
+      var->data.descriptor_set = 0;
+      var->data.binding = 1;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txs;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_int32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def_init(&tex->instr, &tex->def, 2, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x100000),
+                       .align_mul = 8);
+      CHECK(!hk_nir_layout_has_descriptors(b.shader, 1, layouts));
+      ralloc_free(b.shader);
+   }
+
+   free(layout);
+}
+
+static void
+check_type_mismatch(void)
+{
+   /* SSBO resource_index targeting a SAMPLER binding would hit
+    * UNREACHABLE("Not an SSBO descriptor") in lower_ssbo_resource_index(). */
+   struct hk_descriptor_set_layout *samp_layout =
+      make_layout(VK_DESCRIPTOR_TYPE_SAMPLER);
+   struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-mismatch-ssbo-on-sampler");
+      nir_def *desc = make_binding_desc(&b, true, true);
+      nir_deref_instr *root = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_store_global(&b, nir_load_deref(&b, root), nir_imm_int64(&b, 0x100000),
+                       .align_mul = 4);
+      CHECK(!hk_nir_layout_has_descriptors(b.shader, 1, samp_layouts));
+      ralloc_free(b.shader);
+   }
+   free(samp_layout);
+
+   /* Sampled image deref targeting a dynamic SSBO binding (stride == 0) would
+    * abort in load_image_handle() / load_descriptor(). */
+   struct hk_descriptor_set_layout *dyn_layout =
+      make_layout(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+   dyn_layout->binding[0].stride = 0;
+   struct vk_descriptor_set_layout *dyn_layouts[1] = {&dyn_layout->vk};
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-mismatch-tex-on-dyn");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "tex");
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txs;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_int32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def_init(&tex->instr, &tex->def, 2, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x100000),
+                       .align_mul = 8);
+      CHECK(!hk_nir_layout_has_descriptors(b.shader, 1, dyn_layouts));
+      ralloc_free(b.shader);
+   }
+   free(dyn_layout);
+}
+
+static void
+check_set_oob(void)
+{
+   /* set >= HK_MAX_SETS must be rejected even if set_layout_count > HK_MAX_SETS. */
+   struct hk_descriptor_set_layout *layout =
+      make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   struct vk_descriptor_set_layout *layouts[HK_MAX_SETS + 1] = {0};
+   layouts[HK_MAX_SETS] = &layout->vk;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hk-set-oob");
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_set = HK_MAX_SETS, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *root = nir_build_deref_cast(
+      &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+   nir_store_global(&b, nir_load_deref(&b, root), nir_imm_int64(&b, 0x100000),
+                    .align_mul = 4);
+
+   CHECK(!hk_nir_layout_has_descriptors(b.shader, HK_MAX_SETS + 1, layouts));
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_zero_array_clamp(void)
+{
+   /* With clamp_desc_array_bounds enabled and array_size == 0, descriptor
+    * lowering must clamp dynamic indices to 0 rather than underflowing
+    * (array_size - 1) to UINT32_MAX. */
+   struct hk_descriptor_set_layout *layout =
+      make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   layout->binding[0].array_size = 0;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hk-zero-array-clamp");
+   nir_def *dyn = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                         .range = 32);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 4, 32, dyn, .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *root = nir_build_deref_cast(
+      &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+   nir_store_global(&b, nir_load_deref(&b, root), nir_imm_int64(&b, 0x100000),
+                    .align_mul = 4);
+
+   struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+   rs.uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   CHECK(hk_nir_lower_descriptors(b.shader, &rs, 1, layouts, false, false, 0,
+                                  false, false, false, false, false, false,
+                                  false));
+   nir_validate_shader(b.shader, "zero array_size clamp");
+
+   bool saw_underflow = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_umin &&
+                nir_src_is_const(alu->src[1].src) &&
+                nir_src_as_uint(alu->src[1].src) == UINT32_MAX) {
+               saw_underflow = true;
+            }
+         }
+      }
+   }
+   CHECK(!saw_underflow);
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_ssbo_binding_size_wrap(void)
+{
+   /* array_size * stride == 0x10000000 * 16 == 2^32 wrapped to 0 in uint32_t
+    * inside lower_ssbo_resource_index(), producing a zero-sized bounded
+    * descriptor load. Saturate to UINT32_MAX instead. */
+   struct hk_descriptor_set_layout *layout =
+      make_layout(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   layout->binding[0].array_size = 0x10000000u;
+   layout->binding[0].stride = 16;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hk-ssbo-size-wrap");
+   nir_def *desc = make_binding_desc(&b, true, true);
+   nir_deref_instr *root = nir_build_deref_cast(
+      &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+   nir_store_global(&b, nir_load_deref(&b, root), nir_imm_int64(&b, 0x100000),
+                    .align_mul = 4);
+
+   struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+   rs.storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   CHECK(hk_nir_lower_descriptors(b.shader, &rs, 1, layouts, false, false, 0,
+                                  false, false, false, false, false, false,
+                                  false));
+   NIR_PASS(_, b.shader, nir_lower_alu_to_scalar, NULL, NULL);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_algebraic);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_cse);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   nir_validate_shader(b.shader, "ssbo binding size saturation");
+
+   unsigned bounded_loads = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant_bounded) {
+               nir_scalar sz = nir_scalar_resolved(intr->src[2].ssa, 0);
+               CHECK(nir_scalar_is_const(sz));
+               CHECK(nir_scalar_as_uint(sz) == UINT32_MAX);
+               bounded_loads++;
+            }
+         }
+      }
+   }
+   CHECK(bounded_loads == 1);
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_valid_layouts_accepted(void)
+{
+   /* Verify valid UBO, dynamic UBO, inline UBO, SSBO, dynamic SSBO,
+    * acceleration structure, sampled/storage image, sampler, and mutable
+    * bindings are all accepted by hk_nir_layout_has_descriptors(). */
+   const struct {
+      VkDescriptorType vk_type;
+      nir_descriptor_type nir_type;
+      nir_resource_type res_type;
+      uint32_t stride;
+   } buf_cases[] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nir_descriptor_type_uniform_buffer,
+       nir_resource_type_uniform_buffer, 16},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+       nir_descriptor_type_uniform_buffer, nir_resource_type_uniform_buffer, 0},
+      {VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+       nir_descriptor_type_uniform_buffer, nir_resource_type_uniform_buffer, 1},
+      {VK_DESCRIPTOR_TYPE_MUTABLE_EXT, nir_descriptor_type_uniform_buffer,
+       nir_resource_type_uniform_buffer, 64},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nir_descriptor_type_storage_buffer,
+       nir_resource_type_read_write_storage_buffer, 16},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+       nir_descriptor_type_storage_buffer,
+       nir_resource_type_read_write_storage_buffer, 0},
+      {VK_DESCRIPTOR_TYPE_MUTABLE_EXT, nir_descriptor_type_storage_buffer,
+       nir_resource_type_read_write_storage_buffer, 64},
+      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+       nir_descriptor_type_acceleration_structure,
+       nir_resource_type_acceleration_structure, 8},
+      {VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+       nir_descriptor_type_acceleration_structure,
+       nir_resource_type_acceleration_structure, 64},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(buf_cases); i++) {
+      struct hk_descriptor_set_layout *layout =
+         make_layout(buf_cases[i].vk_type);
+      layout->binding[0].stride = buf_cases[i].stride;
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-valid-buf");
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = buf_cases[i].nir_type,
+         .resource_type = buf_cases[i].res_type);
+      nir_store_global(&b, nir_channel(&b, idx, 0), nir_imm_int64(&b, 0x100000),
+                       .align_mul = 4);
+      CHECK(hk_nir_layout_has_descriptors(b.shader, 1, layouts));
+      ralloc_free(b.shader);
+      free(layout);
+   }
+
+   const VkDescriptorType img_types[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(img_types); i++) {
+      struct hk_descriptor_set_layout *layout = make_layout(img_types[i]);
+      layout->binding[0].stride = 64;
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-valid-img");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_uniform,
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "tex");
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txs;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_int32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def_init(&tex->instr, &tex->def, 2, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x100000),
+                       .align_mul = 8);
+      CHECK(hk_nir_layout_has_descriptors(b.shader, 1, layouts));
+      ralloc_free(b.shader);
+      free(layout);
+   }
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-gap-binding")) {
+         check_gap_binding();
+      } else if (!strcmp(argv[1], "--check-type-mismatch")) {
+         check_type_mismatch();
+      } else if (!strcmp(argv[1], "--check-set-oob")) {
+         check_set_oob();
+      } else if (!strcmp(argv[1], "--check-zero-array-clamp")) {
+         check_zero_array_clamp();
+      } else if (!strcmp(argv[1], "--check-ssbo-binding-size-wrap")) {
+         check_ssbo_binding_size_wrap();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
+
+   check_valid_layouts_accepted();
+   check_gap_binding();
+   check_type_mismatch();
+   check_set_oob();
+   check_zero_array_clamp();
+   check_ssbo_binding_size_wrap();
    check_ssbo_addr_format_matches_descriptor_gen();
    check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, false);
    check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, false);
