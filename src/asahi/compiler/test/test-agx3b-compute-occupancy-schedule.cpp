@@ -609,3 +609,118 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAg
       }
    }
 }
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillModeDrainsReadyTextureSamplesAndCollects)
+{
+   /* A spilling block with many texture samples reading shared 64-bit texture
+    * and sampler handles plus a grid of coordinate collects: the first sample
+    * has delta = -8 + 4(coord) + 4(tex) + 4(sampler) = +4, which exceeds the
+    * +2 delta of fadd reductions. In spill mode, agx_pressure_schedule must
+    * drain ready multi-word texture samples and eager-schedule collects rather
+    * than opening all sample outputs simultaneously. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G16G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index tex_lo = agx_temp(ctx, AGX_SIZE_32);
+   agx_local_load_to(b, tex_lo, agx_immediate(0), agx_immediate(0),
+                     AGX_FORMAT_I32, 0x1);
+   agx_index tex_hi = agx_temp(ctx, AGX_SIZE_32);
+   agx_local_load_to(b, tex_hi, agx_immediate(4), agx_immediate(0),
+                     AGX_FORMAT_I32, 0x1);
+   agx_index tex_h = agx_temp(ctx, AGX_SIZE_64);
+   agx_instr *tc = agx_collect_to(b, tex_h, 2);
+   tc->src[0] = tex_lo;
+   tc->src[1] = tex_hi;
+   agx_index smp_h = agx_mov(b, agx_uniform(20, AGX_SIZE_64));
+
+   /* 4 X and 4 Y scalars forming a 4x4 grid of 16 coordinate collects. */
+   agx_index xs[4], ys[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      xs[i] = agx_fadd(b, agx_uniform(2 * i, AGX_SIZE_32), agx_immediate_f(1.0f));
+      ys[i] = agx_fadd(b, agx_uniform(8 + 2 * i, AGX_SIZE_32), agx_immediate_f(2.0f));
+   }
+
+   /* 32 independent accumulators so baseline pressure exceeds the 192h budget. */
+   const unsigned N = 32;
+   agx_index samples[N];
+   for (unsigned i = 0; i < N; ++i) {
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = xs[i & 3];
+      col->src[1] = ys[(i >> 2) & 3];
+      samples[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, samples[i], coord, agx_immediate(0),
+                            agx_immediate(0), tex_h, smp_h, agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < N; ++i) {
+      agx_instr *sp = agx_split(b, 4, samples[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+      acc = agx_fadd(b, acc, sp->dest[1]);
+      acc = agx_fadd(b, acc, sp->dest[2]);
+      acc = agx_fadd(b, acc, sp->dest[3]);
+   }
+   agx_unit_test(b, acc);
+
+   const int before_peak = block_peak_halves(ctx, blk);
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after spill-mode pressure schedule");
+   const int after_peak = block_peak_halves(ctx, blk);
+
+   EXPECT_GT(before_peak, 192);
+   EXPECT_LT(after_peak, 64);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, OccupancyCliffPressureSchedulePromotesTier)
+{
+   /* A non-spilling AGX3C compute block whose independent device loads sit
+    * above the 104-half (1024-thread) occupancy cliff when kept in program
+    * order. Occupancy-cliff pressure scheduling reorders the independent loads
+    * so the block strictly crosses into the 1024-thread tier (<= 100 halves
+    * with 4-half ILP/RA headroom). */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C,
+                                        AGX_CHIP_G17S, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   const unsigned N = 15;
+   agx_index loads[N];
+   for (unsigned i = 0; i < N; ++i) {
+      loads[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, loads[i], base, agx_immediate(i * 16),
+                         AGX_FORMAT_I32, 0xf, 0, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < N; ++i) {
+      agx_instr *sp = agx_split(b, 4, loads[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+      acc = agx_fadd(b, acc, sp->dest[1]);
+      acc = agx_fadd(b, acc, sp->dest[2]);
+      acc = agx_fadd(b, acc, sp->dest[3]);
+   }
+   agx_unit_test(b, acc);
+
+   const int before_peak = block_peak_halves(ctx, blk);
+   ASSERT_GT(before_peak, 104);
+   ASSERT_LT(before_peak, 248);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after occupancy-cliff pressure schedule");
+   const int after_peak = block_peak_halves(ctx, blk);
+
+   EXPECT_LE(after_peak, 100);
+   EXPECT_LT(after_peak, before_peak);
+}

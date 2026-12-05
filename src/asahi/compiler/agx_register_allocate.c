@@ -376,6 +376,7 @@ agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
          /* Handle late-kill registers from last instruction */
          demand -= late_kill_count;
          late_kill_count = 0;
+         const bool split = agx_trial_coalesces_split(ctx, I);
 
          /* Late-kill sources the first time we see them. This simplifies RA. We
           * could optimize to early-kill in some situations if we wanted.
@@ -396,8 +397,12 @@ agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
                }
             }
 
-            if (!skip)
-               late_kill_count += widths[I->src[s].value];
+            if (!skip) {
+               if (split)
+                  demand -= widths[I->src[s].value];
+               else
+                  late_kill_count += widths[I->src[s].value];
+            }
          }
 
          /* Make destinations live */
@@ -3105,6 +3110,10 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             }
          }
       }
+      if (!coalesce_split && agx_trial_coalesces_split(rctx->shader, I)) {
+         rctx->shader->ra_failed = true;
+         return;
+      }
       if (coalesce_split) {
          assert(ra_class_for_index(I->src[0]) == RA_GPR);
          unsigned reg = ssa_to_reg[I->src[0].value];
@@ -4254,8 +4263,23 @@ agx_ra(agx_context *ctx)
       agx_has_static_register_split(ctx) ||
       (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
        !ctx->key->is_helper && !has_loop);
-   if (try_remat_occupancy &&
-       effective_demand > agx_round_registers(1) && !spilling) {
+   if (ctx->occupancy_remat_cap) {
+      /* The normal remat heuristic leaves room for several constants to be
+       * live together. Here the caller can discard the trial, so only reject
+       * when even the estimate without rematerializable values cannot fit. */
+      const unsigned target = ROUND_DOWN_TO(
+         MIN2(max_possible_regs, ctx->occupancy_remat_cap),
+         ra_file_alignment(ctx));
+      if (spilling || (effective_demand > target &&
+                       agx_calc_register_demand(ctx, true) >= target)) {
+         ctx->ra_failed = true;
+         return;
+      }
+
+      remat = effective_demand > target;
+      max_possible_regs = target;
+   } else if (try_remat_occupancy &&
+              effective_demand > agx_round_registers(1) && !spilling) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -4307,6 +4331,11 @@ agx_ra(agx_context *ctx)
 
       if (remat && (ctx->remat_fallback_spilled ||
                     effective_demand > max_possible_regs)) {
+         if (ctx->occupancy_remat_cap) {
+            ctx->ra_failed = true;
+            return;
+         }
+
          /* The reduced budget is only an occupancy optimization. The
           * remat-only pass keeps every value it cannot rematerialize in a
           * register (agx_spill.c keep_in_registers()), so it can miss that
@@ -4335,6 +4364,15 @@ agx_ra(agx_context *ctx)
       }
 
       /* The resulting program can now be assigned registers */
+      /* Spill/reload insertion may extend the source of a split we
+       * expected to coalesce. Keep the ordinary allocation if that makes
+       * the trial exceed its register budget.
+       */
+      if (effective_demand > max_possible_regs && ctx->compute_split_remat &&
+          ctx->stage == MESA_SHADER_COMPUTE) {
+         ctx->ra_failed = true;
+         return;
+      }
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
 
       /* Spilling skipped the pre-spill LICM and dominator uniform-CSE passes

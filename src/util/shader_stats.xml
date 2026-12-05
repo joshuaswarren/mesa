@@ -45,6 +45,7 @@
       <stat name="Staging copies">AGX3: copies into the staging register file</stat>
       <stat name="Loop immediates">Immediate moves inside loops after register allocation</stat>
       <stat name="Loop uniform copies">Copies from the uniform file inside loops after register allocation</stat>
+      <stat name="Texture operations">Number of texture samples, texture loads and image loads</stat>
     </isa>
 
    <family name="Pan">

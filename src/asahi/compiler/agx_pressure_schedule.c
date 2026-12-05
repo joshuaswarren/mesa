@@ -50,6 +50,9 @@ struct sched_node {
 
    /* Cached pressure delta for the current live set */
    int32_t delta;
+
+   /* Whether this node roots a net live-in-shrinking chain */
+   bool defers_live_in;
 };
 
 static void
@@ -432,12 +435,32 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
  * hoisting sample_mask.
  */
 static struct sched_node *
-choose_instr(struct sched_ctx *s)
+choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
+   int32_t min_collect_delta = 1;
+   struct sched_node *best_collect = NULL;
+   int32_t min_load_delta = INT32_MAX;
+   struct sched_node *best_load = NULL;
+   bool have_non_deferred = false;
+
+   if (defer_live_in) {
+      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+         if (!n->defers_live_in &&
+             n->instr->op != AGX_OPCODE_SAMPLE_MASK &&
+             n->instr->op != AGX_OPCODE_SAMPLE_MASK_AGX3 &&
+             n->instr->op != AGX_OPCODE_ZS_EMIT &&
+             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3) {
+            have_non_deferred = true;
+            break;
+         }
+      }
+   }
 
    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+      if (have_non_deferred && n->defers_live_in)
+         continue;
       /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
        * to run earlier, and potentially to discard the entire quad invocation
        * earlier, reducing how much redundant fragment shader we run.
@@ -467,21 +490,76 @@ choose_instr(struct sched_ctx *s)
       assert(n->delta == calculate_pressure_delta_dense(n->instr, s->live));
       int32_t delta = n->delta;
 
-      if (delta < min_delta) {
+      if (lifo_collect && n->instr->op == AGX_OPCODE_COLLECT &&
+          delta <= 0 && delta <= min_collect_delta) {
+         best_collect = n;
+         min_collect_delta = delta;
+      }
+
+      if (lifo_collect &&
+          (n->instr->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           n->instr->op == AGX_OPCODE_TEXTURE_LOAD ||
+           n->instr->op == AGX_OPCODE_IMAGE_LOAD) &&
+          n->instr->nr_dests == 1 &&
+          agx_index_size_16(n->instr->dest[0]) >= 4 &&
+          delta <= min_load_delta) {
+         best_load = n;
+         min_load_delta = delta;
+      }
+
+      if (lifo_collect ? (delta <= min_delta) : (delta < min_delta)) {
          best = n;
          min_delta = delta;
       }
    }
 
+   if (best_collect)
+      return best_collect;
+   if (best_load && min_delta > 0)
+      return best_load;
    return best;
 }
 
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
+static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
+                                  const uint8_t *ra_size16, void *memctx);
+static signed agx_prev_occupancy_tier_max(signed peak);
+
+static agx_instr **
+save_block_order(const agx_block *block, unsigned *out_count)
+{
+   unsigned n = 0;
+   agx_foreach_instr_in_block(block, I)
+      n++;
+   *out_count = n;
+   if (!n)
+      return NULL;
+
+   agx_instr **arr = malloc(n * sizeof(*arr));
+   if (!arr) {
+      *out_count = 0;
+      return NULL;
+   }
+   unsigned i = 0;
+   agx_foreach_instr_in_block(block, I)
+      arr[i++] = I;
+   return arr;
+}
+
+static void
+restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
+{
+   for (unsigned i = 0; i < n; ++i)
+      agx_remove_instruction(arr[i]);
+   for (unsigned i = 0; i < n; ++i)
+      list_addtail(&arr[i]->link, &block->instructions);
+}
 
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
-                        signed spill_budget, signed *out_peak)
+                        signed spill_budget, bool lifo_collect,
+                        bool defer_live_in, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -577,11 +655,78 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    int64_t sched_excess = 0;
    pressure = 0;
 
+   if (defer_live_in) {
+      /* Identify SSA values live-in to block and dead on exit (live-in kills).
+       * A pure subtree whose descendants kill more live-in halves than its
+       * output size shrinks pressure when placed at the top of the block
+       * (scheduled last in bottom-up order). */
+      BITSET_WORD *defined_in_dag = BITSET_CALLOC(ctx->alloc);
+      BITSET_WORD *live_after_dag = BITSET_CALLOC(ctx->alloc);
+      uint16_t *kill_in = calloc(nr_dag, sizeof(*kill_in));
+      if (defined_in_dag && live_after_dag && kill_in) {
+         U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+            BITSET_SET(live_after_dag, v);
+         agx_foreach_instr_in_block_rev(block, I) {
+            if (!instr_after_logical_end(I))
+               break;
+            sched_liveness_update_dense(live_after_dag, I);
+         }
+         util_dynarray_foreach(all_nodes, struct sched_node *, np) {
+            const agx_instr *I = (*np)->instr;
+            agx_foreach_ssa_dest(I, d)
+               BITSET_SET(defined_in_dag, I->dest[d].value);
+         }
+         struct sched_node **nodes = all_nodes->data;
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            struct sched_node *nu = nodes[u];
+            const agx_instr *I = nu->instr;
+            uint32_t kh = 0;
+            bool pure_reduce = I->nr_dests == 1 && !agx_is_null(I->dest[0]) &&
+                               I->op != AGX_OPCODE_DEVICE_LOAD &&
+                               I->op != AGX_OPCODE_LOCAL_LOAD &&
+                               I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                               I->op != AGX_OPCODE_TEXTURE_LOAD &&
+                               I->op != AGX_OPCODE_IMAGE_LOAD &&
+                               I->op != AGX_OPCODE_PHI;
+            if (pure_reduce) {
+               agx_foreach_ssa_src(I, src) {
+                  bool dupe = false;
+                  for (unsigned i = 0; i < src; ++i) {
+                     if (agx_is_equiv(I->src[i], I->src[src])) {
+                        dupe = true;
+                        break;
+                     }
+                  }
+                  if (dupe)
+                     continue;
+                  const unsigned sv = I->src[src].value;
+                  if (!BITSET_TEST(defined_in_dag, sv) &&
+                      !BITSET_TEST(live_after_dag, sv) &&
+                      s->def_size[sv] > 0) {
+                     kh += s->def_size[sv];
+                  }
+               }
+               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                  struct sched_node *nv = (struct sched_node *)e->child;
+                  if (nv->index < nr_dag)
+                     kh += kill_in[nv->index];
+               }
+               kill_in[u] = (uint16_t)MIN2(kh, 65535u);
+               const unsigned dsz = agx_index_size_16(I->dest[0]);
+               nu->defers_live_in = kill_in[u] > dsz;
+            }
+         }
+      }
+      free(defined_in_dag);
+      free(live_after_dag);
+      free(kill_in);
+   }
+
    struct sched_node **schedule = malloc(nr_dag * sizeof(struct sched_node *));
    unsigned nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s);
+      struct sched_node *node = choose_instr(s, lifo_collect, defer_live_in);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -601,8 +746,9 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
     * still hit the same single peak still benefit from lower pressure in
     * other ranges. */
    const bool improved =
+      defer_live_in ||
       max_pressure < orig_max_pressure ||
-      (break_peak_ties && max_pressure == orig_max_pressure &&
+      (!lifo_collect && break_peak_ties && max_pressure == orig_max_pressure &&
        sched_excess < orig_excess);
    if (!improved) {
       free(schedule);
@@ -616,6 +762,38 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    free(schedule);
+}
+
+static int64_t
+block_remat_excess(const agx_context *ctx, const agx_block *block,
+                   const uint8_t *weight16, signed budget, BITSET_WORD *live)
+{
+   memset(live, 0, BITSET_BYTES(ctx->alloc));
+   signed cur = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      BITSET_SET(live, v);
+      cur += weight16[v];
+   }
+   int64_t excess = cur > budget ? (int64_t)(cur - budget) : 0;
+   agx_foreach_instr_in_block_rev(block, I) {
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned v = I->dest[d].value;
+         if (BITSET_TEST(live, v)) {
+            BITSET_CLEAR(live, v);
+            cur -= weight16[v];
+         }
+      }
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (!BITSET_TEST(live, v)) {
+            BITSET_SET(live, v);
+            cur += weight16[v];
+         }
+      }
+      if (cur > budget)
+         excess += (int64_t)(cur - budget);
+   }
+   return excess;
 }
 
 void
@@ -660,6 +838,28 @@ agx_pressure_schedule(agx_context *ctx)
    const signed spill_budget =
       is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx) : 0;
 
+   const unsigned nr_blocks = ctx->num_blocks;
+   bool *block_has_matmad = is_agx3 && !ctx->is_preamble && nr_blocks
+                               ? calloc(nr_blocks, sizeof(*block_has_matmad))
+                               : NULL;
+   uint8_t *ra_size16 = block_has_matmad ? calloc(ctx->alloc, sizeof(*ra_size16)) : NULL;
+   uint8_t *remat_size16 = block_has_matmad ? calloc(ctx->alloc, sizeof(*remat_size16)) : NULL;
+   if (ra_size16 && remat_size16) {
+      agx_foreach_instr_global(ctx, I) {
+         const bool is_remat =
+            I->op == AGX_OPCODE_MOV_IMM ||
+            (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            const uint8_t w =
+               util_next_power_of_two(agx_index_size_16(I->dest[d]));
+            ra_size16[v] = w;
+            remat_size16[v] = is_remat ? 0 : w;
+         }
+      }
+   }
+   signed program_peak = 0;
+
    agx_foreach_block(ctx, block) {
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
@@ -675,6 +875,8 @@ agx_pressure_schedule(agx_context *ctx)
             }
          }
       }
+      if (block_has_matmad && block->index < nr_blocks)
+         block_has_matmad[block->index] = has_matmad;
 
       util_dynarray_clear(&all_nodes);
       sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
@@ -686,21 +888,271 @@ agx_pressure_schedule(agx_context *ctx)
 
       signed block_peak = 0;
       pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
-                              spill_budget, &block_peak);
+                              spill_budget, false, false, &block_peak);
 
-      /* If an AGX3B/AGX3C non-matmad block still exceeds the active register
-       * budget and would spill, retry with independent non-coherent load
-       * reordering so pressure scheduling can shrink live load ranges before
-       * RA. */
+      /* If an AGX3 block still exceeds the active register budget and would
+       * spill, retry with LIFO collect/texture-sample draining and independent
+       * non-coherent load reordering so pressure scheduling can shrink live
+       * load ranges before RA. */
+      if (is_agx3 && block_peak > spill_budget) {
+         util_dynarray_clear(&all_nodes);
+         sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                               &dag_state, false, has_matmad);
+         if (sctx.dag)
+            pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                    spill_budget, true, false, &block_peak);
+      }
       if (is_agx3 && !has_matmad && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, &block_peak);
+                                    spill_budget, false, false, &block_peak);
+         if (block_peak > spill_budget) {
+            util_dynarray_clear(&all_nodes);
+            sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                                  &dag_state, false, true);
+            if (sctx.dag)
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       spill_budget, true, false, &block_peak);
+         }
       }
+
+      if (block_peak > spill_budget && ra_size16 && remat_size16) {
+         unsigned nr_orig = 0;
+         agx_instr **orig_order = save_block_order(block, &nr_orig);
+         if (orig_order) {
+            signed best_remat =
+               ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+            int64_t best_excess =
+               block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+            signed best_ra =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            agx_instr **best_order = NULL;
+            unsigned best_nr = 0;
+
+            for (unsigned pass = 0; pass < (has_matmad ? 1u : 2u); ++pass) {
+               const bool reorder = pass == 1 || has_matmad;
+               restore_block_order(block, orig_order, nr_orig);
+               util_dynarray_clear(&all_nodes);
+               sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                     &all_nodes, &dag_state, false, reorder);
+               if (!sctx.dag)
+                  continue;
+               signed tmp_peak = 0;
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       spill_budget, false, true, &tmp_peak);
+               const signed cand_remat =
+                  ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+               const int64_t cand_excess =
+                  block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+               const signed cand_ra =
+                  ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+               if (cand_remat < best_remat ||
+                   (cand_remat == best_remat &&
+                    (cand_excess < best_excess ||
+                     (cand_excess == best_excess && cand_ra < best_ra)))) {
+                  free(best_order);
+                  best_order = save_block_order(block, &best_nr);
+                  best_remat = cand_remat;
+                  best_excess = cand_excess;
+                  best_ra = cand_ra;
+               }
+            }
+
+            if (best_order) {
+               restore_block_order(block, best_order, best_nr);
+               free(best_order);
+            } else {
+               restore_block_order(block, orig_order, nr_orig);
+            }
+            free(orig_order);
+         }
+      }
+
+      program_peak = MAX2(program_peak, block_peak);
    }
+
+   /* Occupancy-cliff retry on AGX3: measure exact allocator-compatible demand
+    * (including vector power-of-two rounding and rematerializable constants).
+    * When the whole shader fits in its active budget but sits above a higher
+    * occupancy tier, retry every bottleneck block above that tier. Commit
+    * all-or-nothing only when EVERY bottleneck block drops to <= target_tier
+    * in exact RA demand without raising non-rematerializable demand. */
+   if (block_has_matmad && program_peak <= spill_budget) {
+      signed *ra_peaks = calloc(nr_blocks, sizeof(*ra_peaks));
+      signed *remat_peaks = calloc(nr_blocks, sizeof(*remat_peaks));
+
+      if (ra_size16 && remat_size16 && ra_peaks && remat_peaks) {
+         bool has_loop = false;
+         signed prog_ra_peak = 0;
+         signed prog_remat_peak = 0;
+         agx_foreach_block(ctx, block) {
+            has_loop |= block->loop_header;
+            if (block->index >= nr_blocks)
+               continue;
+            ra_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            remat_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+            prog_ra_peak = MAX2(prog_ra_peak, ra_peaks[block->index]);
+            prog_remat_peak = MAX2(prog_remat_peak, remat_peaks[block->index]);
+         }
+
+         const bool remat_trial = ctx->occupancy_remat_cap > 0;
+         const signed raw_target_tier =
+            remat_trial && prog_ra_peak > (signed)ctx->occupancy_remat_cap
+               ? (signed)ctx->occupancy_remat_cap
+               : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
+                     ? agx_prev_occupancy_tier_max(prog_ra_peak)
+                     : 0);
+         /* Leave 4 halves of RA/ILP headroom below the tier top so
+          * agx_ilp_schedule keeps its strict step clamp armed instead of
+          * falling back to uncapped dynamic growth. */
+         const signed target_tier =
+            remat_trial
+               ? raw_target_tier
+               : ((ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
+                     ? raw_target_tier - 4
+                     : raw_target_tier);
+
+         /* Skip when RA's own remat-only occupancy pass already reaches
+          * target_tier or better on a loop-free shader. */
+         const signed remat_slack =
+            4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
+         const bool ra_remat_already_reaches =
+            !remat_trial && !has_loop && !ctx->key->is_helper &&
+            prog_remat_peak + remat_slack <= target_tier;
+
+         if (target_tier > 0 && !ra_remat_already_reaches) {
+            struct saved_blk {
+               agx_block *block;
+               agx_instr **orig;
+               unsigned nr_orig;
+            };
+            struct util_dynarray saved = UTIL_DYNARRAY_INIT;
+            bool all_promoted = true;
+
+            agx_foreach_block(ctx, block) {
+               if (block->index >= nr_blocks ||
+                   ra_peaks[block->index] <= target_tier)
+                  continue;
+
+               const bool has_matmad = block_has_matmad[block->index];
+               /* Uncapped dynamic compute sample hoisting in agx_ilp_schedule()
+                * rewrites texture-sample-only compute blocks immediately after
+                * pressure scheduling; avoid perturbing their pre-ILP order. */
+               if (ctx->stage == MESA_SHADER_COMPUTE) {
+                  unsigned nr_tex = 0, nr_dev = 0;
+                  agx_foreach_instr_in_block(block, I) {
+                     if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                         I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                         I->op == AGX_OPCODE_IMAGE_LOAD)
+                        nr_tex++;
+                     else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
+                              I->op == AGX_OPCODE_LOCAL_LOAD)
+                        nr_dev++;
+                  }
+                  if (nr_tex >= 4 && nr_dev == 0) {
+                     all_promoted = false;
+                     break;
+                  }
+               }
+               const signed orig_ra = ra_peaks[block->index];
+               const signed orig_remat = remat_peaks[block->index];
+
+               unsigned nr_orig = 0;
+               agx_instr **orig_order = save_block_order(block, &nr_orig);
+               if (!orig_order) {
+                  all_promoted = false;
+                  break;
+               }
+
+               agx_instr **best_order = NULL;
+               unsigned best_nr = 0;
+               signed best_ra = orig_ra;
+               signed best_remat = orig_remat;
+
+               const struct {
+                  bool reorder_loads;
+                  bool lifo_collect;
+                  bool defer_live_in;
+               } modes[5] = {
+                  {has_matmad, true, false},
+                  {has_matmad, false, true},
+                  {true, false, false},
+                  {true, true, false},
+                  {true, false, true},
+               };
+
+               for (unsigned m = 0; m < 5; ++m) {
+                  if (m >= 2 && has_matmad)
+                     break;
+                  restore_block_order(block, orig_order, nr_orig);
+                  util_dynarray_clear(&all_nodes);
+                  sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                        &all_nodes, &dag_state, false,
+                                        modes[m].reorder_loads);
+                  if (!sctx.dag)
+                     continue;
+
+                  signed tmp_peak = 0;
+                  pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                          target_tier, modes[m].lifo_collect,
+                                          modes[m].defer_live_in, &tmp_peak);
+                  const signed cand_ra =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  const signed cand_remat =
+                     ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+
+                  const bool better =
+                     remat_trial
+                        ? (cand_ra <= orig_ra &&
+                           (cand_remat < best_remat ||
+                            (cand_remat == best_remat && cand_ra < best_ra)))
+                        : (cand_ra <= target_tier &&
+                           cand_remat <= orig_remat &&
+                           (cand_ra < best_ra ||
+                            (cand_ra == best_ra && cand_remat < best_remat)));
+                  if (better) {
+                     free(best_order);
+                     best_order = save_block_order(block, &best_nr);
+                     best_ra = cand_ra;
+                     best_remat = cand_remat;
+                  }
+               }
+
+               if (!best_order) {
+                  restore_block_order(block, orig_order, nr_orig);
+                  free(orig_order);
+                  if (remat_trial)
+                     continue;
+                  all_promoted = false;
+                  break;
+               }
+
+               restore_block_order(block, best_order, best_nr);
+               free(best_order);
+               struct saved_blk sb = {block, orig_order, nr_orig};
+               util_dynarray_append(&saved, sb);
+            }
+
+            util_dynarray_foreach(&saved, struct saved_blk, sb) {
+               if (!all_promoted)
+                  restore_block_order(sb->block, sb->orig, sb->nr_orig);
+               free(sb->orig);
+            }
+            util_dynarray_fini(&saved);
+         }
+      }
+
+      free(ra_peaks);
+      free(remat_peaks);
+   }
+   free(ra_size16);
+   free(remat_size16);
+   free(block_has_matmad);
 
    /* Clean up after liveness analysis */
    agx_foreach_instr_global(ctx, I) {
@@ -805,6 +1257,14 @@ ilp_agx3b_sample_relocatable(const agx_instr *I)
 /* Traversal pressure affects the amount of work in flight. Fragment
  * programs also retain their tuned policy: sample staging and constrained
  * operands can exhaust their low banks well before the full file fills. */
+static bool
+ilp_m5_compute(const agx_context *ctx)
+{
+   return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+          !ctx->is_preamble;
+}
+
 static bool
 ilp_dynamic_caching(const agx_context *ctx)
 {
@@ -3821,4 +4281,1125 @@ agx_hoist_loads(agx_context *ctx)
          }
       }
    }
+}
+
+static signed
+agx_prev_occupancy_tier_max(signed peak)
+{
+   if (peak <= 104)
+      return 0;
+
+   const unsigned capped = (unsigned)MIN2(peak, 256);
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(capped).max_threads;
+   for (unsigned r = capped; r > 104;) {
+      r = r > 8 ? r - 8 : 104;
+      const struct agx_occupancy occ = agx_occupancy_for_register_count(r);
+      if (occ.max_threads > cur_threads)
+         return (signed)occ.max_registers;
+   }
+   return 104;
+}
+
+static bool
+remat_chain_is_pure_alu(const agx_instr *I, bool uniforms_written)
+{
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+      if (I->src[0].type != AGX_INDEX_NORMAL)
+         return false;
+      break;
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_FLTNORM_AGX3:
+   case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_ICMP:
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
+      break;
+   default:
+      return false;
+   }
+
+   if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1 ||
+       I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index src = I->src[s];
+      if (src.type == AGX_INDEX_UNIFORM) {
+         if (uniforms_written)
+            return false;
+      } else if (src.type == AGX_INDEX_NORMAL) {
+         if (src.memory)
+            return false;
+      } else if (src.type != AGX_INDEX_IMMEDIATE &&
+                 src.type != AGX_INDEX_NULL) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+remat_is_imm_or_uniform(const agx_context *ctx, const agx_instr *I,
+                        bool uniforms_written)
+{
+   return I && (I->op == AGX_OPCODE_MOV_IMM ||
+                (!uniforms_written && agx_can_rematerialize_uniform(ctx, I)));
+}
+
+static bool
+remat_chain_is_const_def(const agx_context *ctx, const agx_instr *I,
+                         bool uniforms_written)
+{
+   return (I && I->op == AGX_OPCODE_GET_SR) ||
+          remat_is_imm_or_uniform(ctx, I, uniforms_written);
+}
+
+/* Return the single distinct non-constant SSA source of I, or ~0u if 0 or >= 2. */
+static unsigned
+remat_chain_single_ssa_src(const agx_context *ctx, const agx_instr *I,
+                           agx_instr *const *def_instr, unsigned orig_alloc,
+                           bool uniforms_written)
+{
+   unsigned found = ~0u;
+   agx_foreach_ssa_src(I, s) {
+      const unsigned v = I->src[s].value;
+      if (v < orig_alloc &&
+          remat_chain_is_const_def(ctx, def_instr[v], uniforms_written))
+         continue;
+      if (found == ~0u)
+         found = v;
+      else if (found != v)
+         return ~0u;
+   }
+   return found;
+}
+
+static agx_instr *
+remat_clone_instr(agx_builder *b, const agx_instr *orig, agx_index dst,
+                  unsigned old_src, agx_index new_src)
+{
+   agx_instr *I = agx_alloc_instr(b, orig->op, 1, orig->nr_srcs);
+   agx_index *dest = I->dest;
+   agx_index *src = I->src;
+   memcpy(I, orig, sizeof(*I));
+   I->dest = dest;
+   I->src = src;
+   I->nr_dests = 1;
+   memcpy(src, orig->src, sizeof(*src) * orig->nr_srcs);
+   dest[0] = dst;
+
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].value == old_src) {
+         I->src[s].value = new_src.value;
+         I->src[s].kill = false;
+      }
+   }
+
+   agx_builder_insert(&b->cursor, I);
+   return I;
+}
+
+/*
+ * Two extracts used together can carry one input across the region instead
+ * of carrying both results. Keep the first use, and repeat the extracts at
+ * the second collect. Require exactly two uses of each extract so shortening
+ * either live range cannot carry its result through a third use.
+ */
+static bool
+remat_extract_pair(agx_context *ctx, agx_instr *I, agx_block *block,
+                   agx_instr **defs, agx_block **def_blocks,
+                   const uint32_t *uses, unsigned nr_defs)
+{
+   if (I->op != AGX_OPCODE_COLLECT || I->nr_srcs != 2 ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[1].type != AGX_INDEX_NORMAL)
+      return false;
+
+   const unsigned x = I->src[0].value, y = I->src[1].value;
+   if (x >= nr_defs || y >= nr_defs || x == y || uses[x] != 2 || uses[y] != 2 ||
+       !defs[x] || !defs[y] || def_blocks[x] != def_blocks[y] ||
+       def_blocks[x] == block)
+      return false;
+
+   const agx_instr *a = defs[x], *b = defs[y];
+   if (a->op != AGX_OPCODE_BFEIL || b->op != AGX_OPCODE_BFEIL ||
+       !remat_chain_is_pure_alu(a, true) || !remat_chain_is_pure_alu(b, true))
+      return false;
+
+   const agx_index root = a->src[1];
+   if (root.type != AGX_INDEX_NORMAL || !agx_is_equiv(root, b->src[1]) ||
+       root.size != b->src[1].size ||
+       a->src[0].type != AGX_INDEX_IMMEDIATE ||
+       b->src[0].type != AGX_INDEX_IMMEDIATE ||
+       a->src[2].type != AGX_INDEX_IMMEDIATE ||
+       b->src[2].type != AGX_INDEX_IMMEDIATE ||
+       agx_index_size_16(root) >= agx_index_size_16(a->dest[0]) +
+                                agx_index_size_16(b->dest[0]))
+      return false;
+
+   /* The first uses are in the definition block. Every operand of either
+    * extract dominates I because that extract's SSA definition dominates I.
+    */
+   bool first_collect = false;
+   agx_foreach_instr_in_block(def_blocks[x], J) {
+      if (J->op == AGX_OPCODE_COLLECT && J->nr_srcs == 2 &&
+          agx_is_equiv(J->src[0], I->src[0]) &&
+          agx_is_equiv(J->src[1], I->src[1])) {
+         first_collect = true;
+         break;
+      }
+   }
+   if (!first_collect)
+      return false;
+
+   agx_builder builder = agx_init_builder(ctx, agx_before_instr(I));
+   agx_foreach_src(I, i) {
+      agx_instr *def = defs[I->src[i].value];
+      agx_index dst = agx_temp_like(ctx, def->dest[0]);
+      remat_clone_instr(&builder, def, dst, ~0u, agx_null());
+      I->src[i].value = dst.value;
+      I->src[i].kill = false;
+   }
+   return true;
+}
+
+/*
+ * Pre-RA live-range splitting by rematerialization of short pure single-root
+ * ALU chains across high-pressure regions in spilling blocks.
+ *
+ * When a block exceeds its active AGX3 register budget and an intra-block
+ * value y = f_k(...f_1(root)...) (1 <= k <= 4 pure scalar ops) is live across
+ * a high-pressure gap where `root` is also live (with size(root) <= size(y)),
+ * cloning the chain right before the post-gap uses kills y before the peak
+ * without increasing pressure anywhere in the block.
+ */
+bool
+agx_remat_high_pressure_chains(agx_context *ctx)
+{
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+       ctx->is_preamble || !ctx->alloc)
+      return false;
+
+   bool uniforms_written = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE) {
+         uniforms_written = true;
+         break;
+      }
+   }
+
+   const signed spill_budget = (signed)agx_ilp_effective_register_budget(ctx);
+   /* The local pressure excludes the register allocator's reserved halves.
+    * In a packed occupancy trial, use the target budget here as well. */
+   const signed local_budget = ctx->occupancy_remat_cap
+      ? MIN2(spill_budget, (signed)ctx->occupancy_remat_cap -
+                             (signed)agx_reserved_registers(ctx))
+      : spill_budget;
+   const signed hw_budget = (signed)agx3_register_budget(ctx);
+   const bool optional_sampled_cap =
+      spill_budget < hw_budget && !(ctx->out && ctx->out->uses_ray_traversal);
+   agx_compute_liveness(ctx);
+
+   const unsigned orig_alloc = ctx->alloc;
+   uint8_t *size16 = calloc(orig_alloc, sizeof(*size16));
+   agx_instr **def_instr = calloc(orig_alloc, sizeof(*def_instr));
+   agx_block **def_block = calloc(orig_alloc, sizeof(*def_block));
+   int32_t *def_pos = malloc(orig_alloc * sizeof(*def_pos));
+   int32_t *last_use = malloc(orig_alloc * sizeof(*last_use));
+   uint32_t *use_count = calloc(orig_alloc, sizeof(*use_count));
+   bool *locked_as_root = calloc(orig_alloc, sizeof(*locked_as_root));
+   BITSET_WORD *live = BITSET_CALLOC(orig_alloc);
+   BITSET_WORD *pinned_out = BITSET_CALLOC(orig_alloc);
+
+   if (!size16 || !def_instr || !def_block || !def_pos || !last_use ||
+       !use_count || !locked_as_root || !live || !pinned_out) {
+      free(size16);
+      free(def_instr);
+      free(def_block);
+      free(def_pos);
+      free(last_use);
+      free(use_count);
+      free(locked_as_root);
+      free(live);
+      free(pinned_out);
+      return false;
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            size16[v] = agx_index_size_16(I->dest[d]);
+            def_instr[v] = I;
+            def_block[v] = block;
+         }
+      }
+   }
+
+   bool progress = false;
+   const bool compute_trial = ctx->compute_split_remat && ilp_m5_compute(ctx);
+
+   if (compute_trial) {
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_src(I, i)
+            use_count[I->src[i].value]++;
+      }
+
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block(block, I)
+            progress |= remat_extract_pair(ctx, I, block, def_instr, def_block,
+                                           use_count, orig_alloc);
+      }
+      if (progress) {
+         agx_compute_liveness(ctx);
+         /* The original live-range analysis does not cover new SSA names. */
+         goto out;
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      unsigned nr_ins = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         nr_ins++;
+      }
+      if (nr_ins < 32)
+         continue;
+
+      agx_instr **ins_arr = malloc(nr_ins * sizeof(*ins_arr));
+      signed *pressure = malloc((nr_ins + 1) * sizeof(*pressure));
+      if (!ins_arr || !pressure) {
+         free(ins_arr);
+         free(pressure);
+         continue;
+      }
+
+      memset(live, 0, BITSET_BYTES(orig_alloc));
+      memset(pinned_out, 0, BITSET_BYTES(orig_alloc));
+
+      signed cur_pressure = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+         if (v < orig_alloc) {
+            BITSET_SET(live, v);
+            BITSET_SET(pinned_out, v);
+            cur_pressure += size16[v];
+         }
+      }
+
+      /* Account for trailing control flow / exports after logical end. */
+      bool past_end = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I)) {
+            past_end = true;
+            break;
+         }
+      }
+      if (past_end) {
+         agx_foreach_instr_in_block_rev(block, I) {
+            agx_foreach_ssa_src(I, s) {
+               const unsigned v = I->src[s].value;
+               if (v < orig_alloc) {
+                  BITSET_SET(pinned_out, v);
+                  if (!BITSET_TEST(live, v)) {
+                     BITSET_SET(live, v);
+                     cur_pressure += size16[v];
+                  }
+               }
+            }
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned v = I->dest[d].value;
+               if (v < orig_alloc && BITSET_TEST(live, v)) {
+                  BITSET_CLEAR(live, v);
+                  cur_pressure -= size16[v];
+               }
+            }
+            if (instr_after_logical_end(I)) {
+               agx_instr *prev = agx_prev_op(I);
+               if (!prev || !instr_after_logical_end(prev))
+                  break;
+            }
+         }
+      }
+
+      unsigned idx = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (idx == nr_ins)
+            break;
+         ins_arr[idx++] = I;
+      }
+
+      signed block_peak = cur_pressure;
+      pressure[nr_ins] = cur_pressure;
+      for (unsigned i = nr_ins; i-- > 0;) {
+         const agx_instr *I = ins_arr[i];
+         cur_pressure += calculate_pressure_delta_dense(I, live);
+         pressure[i] = cur_pressure;
+         block_peak = MAX2(block_peak, cur_pressure);
+         sched_liveness_update_dense(live, I);
+      }
+
+      if (block_peak <= local_budget) {
+         free(ins_arr);
+         free(pressure);
+         continue;
+      }
+
+      /* Reset and collect per-SSA def_pos, last_use, and use_count for all
+       * values defined or read in this block (including cross-block live-ins). */
+      for (unsigned i = 0; i < nr_ins; ++i) {
+         const agx_instr *I = ins_arr[i];
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (v >= orig_alloc)
+               continue;
+            def_pos[v] = (int32_t)i;
+            last_use[v] = -1;
+            use_count[v] = 0;
+            locked_as_root[v] = false;
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (v >= orig_alloc)
+               continue;
+            if (def_block[v] != block) {
+               def_pos[v] = -1;
+               last_use[v] = -1;
+               use_count[v] = 0;
+               locked_as_root[v] = false;
+            }
+         }
+      }
+      for (unsigned i = 0; i < nr_ins; ++i) {
+         const agx_instr *I = ins_arr[i];
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (v >= orig_alloc)
+               continue;
+            last_use[v] = (int32_t)i;
+            use_count[v]++;
+         }
+      }
+
+      /* Build per-SSA use position arrays only for candidate defs in this block. */
+      struct util_dynarray uses_pos = UTIL_DYNARRAY_INIT;
+
+      for (unsigned i = 0; i < nr_ins; ++i) {
+         agx_instr *I = ins_arr[i];
+         if (!remat_chain_is_pure_alu(I, uniforms_written))
+            continue;
+
+         const unsigned v = I->dest[0].value;
+         if (v >= orig_alloc || BITSET_TEST(pinned_out, v) ||
+             locked_as_root[v] || use_count[v] == 0)
+            continue;
+
+         const uint8_t sz_v = size16[v];
+         if (last_use[v] <= (int32_t)i + 16)
+            continue;
+
+         /* Walk pure single-SSA-root chain up to length 4. */
+         agx_instr *chain[4];
+         unsigned chain_len = 0;
+         unsigned cur = v;
+         unsigned root = ~0u;
+
+         while (chain_len < 4) {
+            agx_instr *J = def_instr[cur];
+            if (!J || def_block[cur] != block ||
+                !remat_chain_is_pure_alu(J, uniforms_written) ||
+                size16[cur] > sz_v) {
+               root = ~0u;
+               break;
+            }
+            const unsigned s = remat_chain_single_ssa_src(
+               ctx, J, def_instr, orig_alloc, uniforms_written);
+            if (s == ~0u || s >= orig_alloc) {
+               root = ~0u;
+               break;
+            }
+            chain[chain_len++] = J;
+
+            /* Stop if s is a valid root candidate (already live past def of v,
+             * or defined in another block, or has multiple uses, or is not a
+             * single-use pure ALU intermediate). */
+            const bool s_can_continue =
+               def_block[s] == block && !BITSET_TEST(pinned_out, s) &&
+               use_count[s] == 1 && def_instr[s] &&
+               remat_chain_is_pure_alu(def_instr[s], uniforms_written) &&
+               size16[s] <= sz_v && chain_len < 4;
+
+            if (!s_can_continue) {
+               root = s;
+               break;
+            }
+            cur = s;
+         }
+
+         if (root == ~0u || size16[root] > sz_v)
+            continue;
+
+         const bool root_pinned = BITSET_TEST(pinned_out, root);
+         const int32_t root_end = root_pinned ? (int32_t)nr_ins : last_use[root];
+         if (root_end <= (int32_t)i)
+            continue;
+
+         /* Gather sorted unique use instruction positions of v in [i+1 .. last_use[v]]. */
+         util_dynarray_clear(&uses_pos);
+         for (unsigned p = i + 1; p <= (unsigned)last_use[v]; ++p) {
+            const agx_instr *U = ins_arr[p];
+            bool reads_v = false;
+            agx_foreach_ssa_src(U, s) {
+               if (U->src[s].value == v) {
+                  reads_v = true;
+                  break;
+               }
+            }
+            if (reads_v)
+               util_dynarray_append(&uses_pos, p);
+         }
+
+         const unsigned nu = util_dynarray_num_elements(&uses_pos, unsigned);
+         if (nu == 0)
+            continue;
+         const unsigned *uarr = uses_pos.data;
+
+         /* Find best gap (gap_start, gap_end) where v and root overlap across a
+          * pressure peak > local_budget. */
+         unsigned best_gap_start = 0, best_gap_end = 0;
+         signed best_overlap_peak = local_budget;
+
+         for (unsigned g = 0; g < nu; ++g) {
+            const unsigned gs = (g == 0) ? i : uarr[g - 1];
+            const unsigned ge = uarr[g];
+            if (ge <= gs + 16)
+               continue;
+            if ((int32_t)gs >= root_end)
+               continue;
+
+            const unsigned overlap_hi = MIN2(ge, (unsigned)root_end);
+            signed overlap_peak = 0;
+            for (unsigned p = gs + 1; p < overlap_hi; ++p)
+               overlap_peak = MAX2(overlap_peak, pressure[p]);
+
+            if (overlap_peak <= best_overlap_peak)
+               continue;
+
+            /* v (size sz_v) is already live at `ge` (included in pressure[ge])
+             * and size16[root] <= sz_v, so cloning the chain right before `ge`
+             * only adds any dead auxiliary constant def cloned locally. */
+            signed aux_const_sz = 0;
+            for (unsigned step = 0; step < chain_len; ++step) {
+               const agx_instr *orig = chain[step];
+               agx_foreach_ssa_src(orig, cs) {
+                  const unsigned cv = orig->src[cs].value;
+                  if (cv >= orig_alloc)
+                     continue;
+                  if (remat_chain_is_const_def(ctx, def_instr[cv],
+                                               uniforms_written) &&
+                      !BITSET_TEST(pinned_out, cv) &&
+                      last_use[cv] < (int32_t)ge) {
+                     aux_const_sz = MAX2(aux_const_sz, (signed)size16[cv]);
+                  }
+               }
+            }
+            const bool allow_plateau =
+               !optional_sampled_cap || block_peak <= local_budget + 32;
+            const signed remat_peak =
+               allow_plateau ? (pressure[ge] + aux_const_sz)
+                             : (pressure[ge] + sz_v);
+            const signed allowed_peak =
+               (allow_plateau && (gs == i || (ge - gs >= 32 && aux_const_sz == 0)))
+                  ? MAX2(local_budget, overlap_peak)
+                  : MAX2(local_budget, overlap_peak - sz_v);
+            if (remat_peak > allowed_peak)
+               continue;
+
+            best_overlap_peak = overlap_peak;
+            best_gap_start = gs;
+            best_gap_end = ge;
+         }
+
+         if (best_overlap_peak <= local_budget)
+            continue;
+
+         /* Clone the chain right before ins_arr[best_gap_end]. */
+         agx_builder b =
+            agx_init_builder(ctx, agx_before_instr(ins_arr[best_gap_end]));
+         agx_index cur_val = agx_get_index(root, def_instr[root]
+                                              ? def_instr[root]->dest[0].size
+                                              : AGX_SIZE_32);
+         /* Match exact size/channels of the root operand in the innermost op. */
+         const agx_instr *inner = chain[chain_len - 1];
+         agx_foreach_ssa_src(inner, s) {
+            if (inner->src[s].value == root) {
+               cur_val = inner->src[s];
+               cur_val.abs = false;
+               cur_val.neg = false;
+               cur_val.kill = false;
+               break;
+            }
+         }
+         unsigned prev_orig = root;
+
+         for (unsigned step = chain_len; step-- > 0;) {
+            const agx_instr *orig = chain[step];
+            agx_index next_dst = agx_temp_like(ctx, orig->dest[0]);
+            agx_instr *cloned =
+               remat_clone_instr(&b, orig, next_dst, prev_orig, cur_val);
+            /* If an auxiliary constant source died before best_gap_end, clone
+             * it locally right before `cloned` so we never extend its live range. */
+            agx_foreach_ssa_src(cloned, cs) {
+               const unsigned cv = cloned->src[cs].value;
+               if (cv == cur_val.value || cv >= orig_alloc)
+                  continue;
+               if (remat_chain_is_const_def(ctx, def_instr[cv], uniforms_written) &&
+                   !BITSET_TEST(pinned_out, cv) &&
+                   last_use[cv] < (int32_t)best_gap_end) {
+                  agx_builder cb = agx_init_builder(ctx, agx_before_instr(cloned));
+                  agx_index ctmp = agx_temp_like(ctx, def_instr[cv]->dest[0]);
+                  remat_clone_instr(&cb, def_instr[cv], ctmp, ~0u, agx_null());
+                  cloned->src[cs].value = ctmp.value;
+               }
+            }
+            prev_orig = orig->dest[0].value;
+            cur_val = next_dst;
+         }
+
+         /* Rewrite all uses of v at or after best_gap_end to cur_val. */
+         for (unsigned p = best_gap_end; p < nr_ins; ++p) {
+            agx_instr *U = ins_arr[p];
+            agx_foreach_ssa_src(U, s) {
+               if (U->src[s].value == v) {
+                  U->src[s].value = cur_val.value;
+                  U->src[s].kill = false;
+               }
+            }
+         }
+
+         /* Update incremental pressure[] and root_end. */
+         const unsigned overlap_hi = MIN2(best_gap_end, (unsigned)root_end);
+         for (unsigned p = best_gap_start + 1; p < overlap_hi; ++p)
+            pressure[p] -= sz_v;
+         const signed tail_delta = (signed)size16[root] - (signed)sz_v;
+         if (tail_delta != 0) {
+            for (unsigned p = overlap_hi; p < best_gap_end; ++p)
+               pressure[p] += tail_delta;
+         }
+         if (!root_pinned && (int32_t)best_gap_end > last_use[root])
+            last_use[root] = (int32_t)best_gap_end;
+         last_use[v] = (best_gap_start == i) ? -1 : (int32_t)best_gap_start;
+
+         locked_as_root[root] = true;
+         progress = true;
+
+         /* When splitting a later gap on a hard-spilling or near-budget block,
+          * re-inspect this instruction with its shortened last_use[v] so a
+          * dead prefix gap [i .. first_use] can also sink cleanly. */
+         if ((!optional_sampled_cap || block_peak <= local_budget + 32) &&
+             best_gap_start > i && last_use[v] > (int32_t)i + 16)
+            i--;
+      }
+
+      util_dynarray_fini(&uses_pos);
+      free(ins_arr);
+      free(pressure);
+   }
+
+   /* Cross-block pure ALU live-range splitting on AGX3:
+    * When a pure scalar 1-op ALU value v = f(srcs...) is live-through one or
+    * more high-pressure bottleneck blocks H (spilling blocks > spill_budget,
+    * or all-or-nothing occupancy-cliff blocks above the next higher occupancy
+    * tier), and every block U reachable from H that uses v already has all of
+    * f's SSA sources live-in without entering a deeper loop or rewriting phis,
+    * clone f right before the first use of v in each such U. This kills v
+    * across H without raising register pressure in any block. */
+   const bool compute_split_trial =
+      ctx->compute_split_remat && ilp_m5_compute(ctx);
+   const bool fragment_trial =
+      ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d;
+   const bool extended_remat = compute_split_trial || fragment_trial;
+   const unsigned nr_blocks = ctx->num_blocks;
+   if (nr_blocks > 1) {
+      if (progress)
+         agx_compute_liveness(ctx);
+
+      void *cb_mem = ralloc_context(NULL);
+      uint8_t *ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+      uint8_t *remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
+      signed *ra_peaks = calloc(nr_blocks, sizeof(*ra_peaks));
+      signed *remat_peaks = calloc(nr_blocks, sizeof(*remat_peaks));
+      unsigned *loop_depth = calloc(nr_blocks, sizeof(*loop_depth));
+      agx_block **blk_by_idx = calloc(nr_blocks, sizeof(*blk_by_idx));
+      bool *cb_locked = calloc(orig_alloc, sizeof(*cb_locked));
+      bool *cb_split = calloc(orig_alloc, sizeof(*cb_split));
+      BITSET_WORD *reach = BITSET_CALLOC(nr_blocks);
+      unsigned *bfs_q = malloc(nr_blocks * sizeof(*bfs_q));
+
+      if (cb_mem && ra_size16 && remat_size16 && ra_peaks && remat_peaks &&
+          loop_depth && blk_by_idx && cb_locked && cb_split && reach && bfs_q) {
+         agx_foreach_block(ctx, block) {
+            if (block->index < nr_blocks)
+               blk_by_idx[block->index] = block;
+         }
+
+         bool has_loop = false;
+         agx_foreach_block(ctx, block) {
+            has_loop |= block->loop_header;
+            agx_foreach_successor(block, succ) {
+               if (succ->loop_header && succ->index <= block->index) {
+                  for (unsigned idx = succ->index;
+                       idx <= block->index && idx < nr_blocks; ++idx)
+                     loop_depth[idx]++;
+               }
+            }
+         }
+
+         agx_foreach_instr_global(ctx, I) {
+            const bool is_remat =
+               I->op == AGX_OPCODE_MOV_IMM ||
+               (!uniforms_written && agx_can_rematerialize_uniform(ctx, I));
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned dv = I->dest[d].value;
+               if (dv >= ctx->alloc)
+                  continue;
+               const uint8_t w =
+                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
+               ra_size16[dv] = w;
+               remat_size16[dv] = is_remat ? 0 : w;
+            }
+         }
+
+         signed prog_ra_peak = 0;
+         signed prog_remat_peak = 0;
+         agx_foreach_block(ctx, block) {
+            if (block->index >= nr_blocks)
+               continue;
+            ra_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, ra_size16, cb_mem);
+            remat_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, remat_size16, cb_mem);
+            prog_ra_peak = MAX2(prog_ra_peak, ra_peaks[block->index]);
+            prog_remat_peak = MAX2(prog_remat_peak, remat_peaks[block->index]);
+         }
+
+         const bool spill_mode = prog_ra_peak > spill_budget;
+         signed targets[2] = {0, 0};
+         unsigned nr_targets = 0;
+
+         if (extended_remat && ctx->occupancy_remat_cap &&
+             prog_ra_peak > ctx->occupancy_remat_cap) {
+            targets[nr_targets++] = ctx->occupancy_remat_cap;
+         } else if (spill_mode) {
+            if (!optional_sampled_cap || !has_loop ||
+                prog_ra_peak <= spill_budget + 32) {
+               targets[nr_targets++] = spill_budget;
+            }
+         } else if (prog_ra_peak > 104) {
+            const signed raw_target = agx_prev_occupancy_tier_max(prog_ra_peak);
+            const signed remat_slack =
+               4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
+            const bool ra_remat_already_reaches =
+               !has_loop && !ctx->key->is_helper &&
+               prog_remat_peak + remat_slack <= raw_target;
+            if (raw_target > 0 && !ra_remat_already_reaches &&
+                prog_ra_peak - raw_target <= 24) {
+               /* If ilp_block_ra_demand sits within 6 halves of raw_target,
+                * actual RA coloring may already be <= raw_target; try the next
+                * deeper occupancy tier first, falling back to raw_target. */
+               if (prog_ra_peak - raw_target <= 6 && raw_target > 104) {
+                  const signed deeper = agx_prev_occupancy_tier_max(raw_target);
+                  if (deeper > 0 && prog_ra_peak - deeper <= 24)
+                     targets[nr_targets++] = deeper;
+               }
+               targets[nr_targets++] = raw_target;
+            }
+         }
+
+         for (unsigned ti = 0; ti < nr_targets; ++ti) {
+            const signed target = targets[ti];
+            memset(cb_locked, 0, orig_alloc * sizeof(*cb_locked));
+            memset(cb_split, 0, orig_alloc * sizeof(*cb_split));
+
+            struct util_dynarray hot_blks = UTIL_DYNARRAY_INIT;
+            signed *rem_over = calloc(nr_blocks, sizeof(*rem_over));
+            agx_foreach_block(ctx, block) {
+               if (block->index < nr_blocks &&
+                   ra_peaks[block->index] > target) {
+                  util_dynarray_append(&hot_blks, block);
+                  rem_over[block->index] = ra_peaks[block->index] - target;
+               }
+            }
+
+            struct cb_cand {
+               unsigned v;
+               unsigned nr_use_blks;
+               agx_block *use_blks[4];
+            };
+            struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+            bool committed_this_target = false;
+
+            if (rem_over &&
+                util_dynarray_num_elements(&hot_blks, agx_block *) > 0) {
+               BITSET_WORD *cand_set = BITSET_CALLOC(orig_alloc);
+               if (cand_set) {
+                  util_dynarray_foreach(&hot_blks, agx_block *, hp) {
+                     agx_block *H = *hp;
+                     U_SPARSE_BITSET_FOREACH_SET(&H->live_in, v) {
+                        if (v < orig_alloc &&
+                            u_sparse_bitset_test(&H->live_out, v))
+                           BITSET_SET(cand_set, v);
+                     }
+                  }
+
+                  unsigned v;
+                  BITSET_FOREACH_SET(v, cand_set, orig_alloc) {
+                     if (cb_locked[v] || cb_split[v])
+                        continue;
+                     agx_instr *I = def_instr[v];
+                     agx_block *def_b = def_block[v];
+                     if (!I || !def_b || def_b->index >= nr_blocks)
+                        continue;
+                     if (!remat_chain_is_pure_alu(I, uniforms_written))
+                        continue;
+
+                     unsigned ssa_srcs[3];
+                     unsigned nr_ssa_srcs = 0;
+                     bool src_ok = true;
+                     agx_foreach_ssa_src(I, s) {
+                        const unsigned sv = I->src[s].value;
+                        if (sv >= orig_alloc || cb_split[sv]) {
+                           src_ok = false;
+                           break;
+                        }
+                        /* An immutable operand can be recreated at the use
+                         * without carrying it across the bottleneck. */
+                        if (extended_remat &&
+                            remat_is_imm_or_uniform(ctx, def_instr[sv],
+                                                    uniforms_written))
+                           continue;
+                        bool duplicate = false;
+                        for (unsigned k = 0; k < nr_ssa_srcs; ++k)
+                           duplicate |= sv == ssa_srcs[k];
+                        if (duplicate)
+                           continue;
+                        if (nr_ssa_srcs >= (extended_remat ? 3 : 2)) {
+                           src_ok = false;
+                           break;
+                        }
+                        ssa_srcs[nr_ssa_srcs++] = sv;
+                     }
+                     if (!src_ok || (!extended_remat && nr_ssa_srcs == 0))
+                        continue;
+
+                     memset(reach, 0, BITSET_BYTES(nr_blocks));
+                     unsigned qh = 0, qt = 0;
+                     unsigned hits_hot = 0;
+
+                     util_dynarray_foreach(&hot_blks, agx_block *, hp) {
+                        agx_block *H = *hp;
+                        if (rem_over[H->index] <= 0)
+                           continue;
+                        if (!u_sparse_bitset_test(&H->live_in, v) ||
+                            !u_sparse_bitset_test(&H->live_out, v))
+                           continue;
+
+                        bool used_in_H = false;
+                        agx_foreach_instr_in_block(H, HI) {
+                           agx_foreach_ssa_src(HI, s) {
+                              if (HI->src[s].value == v) {
+                                 used_in_H = true;
+                                 break;
+                              }
+                           }
+                           if (used_in_H)
+                              break;
+                        }
+                        if (used_in_H)
+                           continue;
+
+                        hits_hot++;
+                        agx_foreach_successor(H, succ) {
+                           if (succ->index < nr_blocks &&
+                               !BITSET_TEST(reach, succ->index)) {
+                              BITSET_SET(reach, succ->index);
+                              bfs_q[qt++] = succ->index;
+                           }
+                        }
+                     }
+                     if (!hits_hot)
+                        continue;
+
+                     bool reach_ok = true;
+                     while (qh < qt) {
+                        const unsigned bi = bfs_q[qh++];
+                        agx_block *B = blk_by_idx[bi];
+                        if (!B)
+                           continue;
+                        if (B == def_b) {
+                           reach_ok = false;
+                           break;
+                        }
+                        agx_foreach_successor(B, succ) {
+                           if (succ->index < nr_blocks &&
+                               !BITSET_TEST(reach, succ->index)) {
+                              BITSET_SET(reach, succ->index);
+                              bfs_q[qt++] = succ->index;
+                           }
+                        }
+                     }
+                     if (!reach_ok)
+                        continue;
+
+                     struct cb_cand cand = {.v = v, .nr_use_blks = 0};
+                     const unsigned def_depth = loop_depth[def_b->index];
+
+                     unsigned bi;
+                     BITSET_FOREACH_SET(bi, reach, nr_blocks) {
+                        agx_block *U = blk_by_idx[bi];
+                        if (!U)
+                           continue;
+
+                        bool phi_use = false;
+                        int32_t first_v_pos = -1;
+                        int32_t last_src_pos[3] = {-1, -1, -1};
+                        int32_t pos = 0;
+
+                        agx_foreach_instr_in_block(U, UI) {
+                           if (UI->op == AGX_OPCODE_PHI) {
+                              agx_foreach_ssa_src(UI, s) {
+                                 if (UI->src[s].value == v)
+                                    phi_use = true;
+                              }
+                           } else {
+                              agx_foreach_ssa_src(UI, s) {
+                                 const unsigned sv = UI->src[s].value;
+                                 if (sv == v && first_v_pos < 0)
+                                    first_v_pos = pos;
+                                 for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                                    if (sv == ssa_srcs[k])
+                                       last_src_pos[k] = pos;
+                                 }
+                              }
+                           }
+                           pos++;
+                        }
+
+                        if (phi_use) {
+                           reach_ok = false;
+                           break;
+                        }
+                        if (first_v_pos < 0)
+                           continue;
+
+                        if (loop_depth[bi] > def_depth ||
+                            cand.nr_use_blks >= ARRAY_SIZE(cand.use_blks) ||
+                            !u_sparse_bitset_test(&U->live_in, v)) {
+                           reach_ok = false;
+                           break;
+                        }
+
+                        for (unsigned k = 0; k < nr_ssa_srcs; ++k) {
+                           const unsigned sv = ssa_srcs[k];
+                           if (!u_sparse_bitset_test(&U->live_in, sv)) {
+                              reach_ok = false;
+                              break;
+                           }
+                           const bool sv_still_live =
+                              u_sparse_bitset_test(&U->live_out, sv) ||
+                              last_src_pos[k] >= first_v_pos;
+                           /* A live source overlaps the clone. A dead source
+                            * can be replaced only by one result that is no wider.
+                            */
+                           if (!sv_still_live &&
+                               !(nr_ssa_srcs == 1 &&
+                                 ra_size16[sv] <= ra_size16[v])) {
+                              reach_ok = false;
+                              break;
+                           }
+                        }
+                        if (!reach_ok)
+                           break;
+
+                        cand.use_blks[cand.nr_use_blks++] = U;
+                     }
+
+                     if (!reach_ok || cand.nr_use_blks == 0)
+                        continue;
+
+                     util_dynarray_append(&cands, cand);
+                     cb_split[v] = true;
+                     for (unsigned k = 0; k < nr_ssa_srcs; ++k)
+                        cb_locked[ssa_srcs[k]] = true;
+
+                     bool any_over_left = false;
+                     util_dynarray_foreach(&hot_blks, agx_block *, hp) {
+                        agx_block *H = *hp;
+                        if (rem_over[H->index] > 0 &&
+                            u_sparse_bitset_test(&H->live_in, v) &&
+                            u_sparse_bitset_test(&H->live_out, v)) {
+                           bool used_in_H = false;
+                           agx_foreach_instr_in_block(H, HI) {
+                              agx_foreach_ssa_src(HI, s) {
+                                 if (HI->src[s].value == v) {
+                                    used_in_H = true;
+                                    break;
+                                 }
+                              }
+                              if (used_in_H)
+                                 break;
+                           }
+                           if (!used_in_H)
+                              rem_over[H->index] -= (signed)ra_size16[v];
+                        }
+                        if (rem_over[H->index] > 0)
+                           any_over_left = true;
+                     }
+
+                     if (!any_over_left)
+                        break;
+                  }
+
+                  free(cand_set);
+               }
+
+               bool commit_cb =
+                  util_dynarray_num_elements(&cands, struct cb_cand) > 0;
+               if (!spill_mode && !extended_remat) {
+                  util_dynarray_foreach(&hot_blks, agx_block *, hp) {
+                     if (rem_over[(*hp)->index] > 0) {
+                        commit_cb = false;
+                        break;
+                     }
+                  }
+               }
+
+               if (commit_cb) {
+                  util_dynarray_foreach(&cands, struct cb_cand, cp) {
+                     const unsigned v = cp->v;
+                     const agx_instr *orig = def_instr[v];
+                     for (unsigned ui = 0; ui < cp->nr_use_blks; ++ui) {
+                        agx_block *U = cp->use_blks[ui];
+                        agx_instr *first_use = NULL;
+                        agx_foreach_instr_in_block(U, UI) {
+                           if (UI->op == AGX_OPCODE_PHI)
+                              continue;
+                           agx_foreach_ssa_src(UI, s) {
+                              if (UI->src[s].value == v) {
+                                 first_use = UI;
+                                 break;
+                              }
+                           }
+                           if (first_use)
+                              break;
+                        }
+                        if (!first_use)
+                           continue;
+
+                        agx_builder b =
+                           agx_init_builder(ctx, agx_before_instr(first_use));
+                        agx_index clone_dst = agx_temp_like(ctx, orig->dest[0]);
+                        agx_instr *clone =
+                           remat_clone_instr(&b, orig, clone_dst, ~0u, agx_null());
+
+                        if (extended_remat) {
+                           agx_foreach_ssa_src(clone, s) {
+                              unsigned sv = clone->src[s].value;
+                              agx_instr *def = def_instr[sv];
+                              if (!remat_is_imm_or_uniform(ctx, def,
+                                                          uniforms_written))
+                                 continue;
+                              agx_builder cb =
+                                 agx_init_builder(ctx, agx_before_instr(clone));
+                              agx_index tmp = agx_temp_like(ctx, def->dest[0]);
+                              remat_clone_instr(&cb, def, tmp, ~0u, agx_null());
+                              clone->src[s].value = tmp.value;
+                              clone->src[s].kill = false;
+                           }
+                        }
+
+                        agx_foreach_instr_in_block(U, UI) {
+                           if (UI->op == AGX_OPCODE_PHI)
+                              continue;
+                           agx_foreach_ssa_src(UI, s) {
+                              if (UI->src[s].value == v) {
+                                 UI->src[s].value = clone_dst.value;
+                                 UI->src[s].kill = false;
+                              }
+                           }
+                        }
+                     }
+                     progress = true;
+                  }
+                  committed_this_target = true;
+               }
+            }
+
+            util_dynarray_fini(&cands);
+            util_dynarray_fini(&hot_blks);
+            free(rem_over);
+            if (committed_this_target)
+               break;
+         }
+      }
+
+      ralloc_free(cb_mem);
+      free(ra_size16);
+      free(remat_size16);
+      free(ra_peaks);
+      free(remat_peaks);
+      free(loop_depth);
+      free(blk_by_idx);
+      free(cb_locked);
+      free(cb_split);
+      free(reach);
+      free(bfs_q);
+   }
+
+   /* Clear liveness kill flags as agx_pressure_schedule() does. */
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s)
+         I->src[s].kill = false;
+   }
+
+out:
+   free(size16);
+   free(def_instr);
+   free(def_block);
+   free(def_pos);
+   free(last_use);
+   free(use_count);
+   free(locked_as_root);
+   free(live);
+   free(pinned_out);
+   return progress;
 }

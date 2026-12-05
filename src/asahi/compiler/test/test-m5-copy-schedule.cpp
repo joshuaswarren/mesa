@@ -3291,3 +3291,86 @@ TEST(Agx3FragmentILP, StrictRaCapProtectsOccupancyCliff)
       ralloc_free(mem);
    }
 }
+
+TEST(M5CopySchedule, TrialCoalescesSplitGeneralizesToNonTraversalCompute)
+{
+   for (bool traversal : {false, true}) {
+      for (bool split_remat : {false, true}) {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         static struct agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->compute_split_remat = split_remat;
+         struct agx_shader_info info = {};
+         info.uses_ray_traversal = traversal;
+         b->shader->out = &info;
+
+         agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         vec.kill = true;
+         agx_instr *split = agx_split(b, 2, vec);
+         EXPECT_EQ(agx_trial_coalesces_split(b->shader, split), split_remat);
+         ralloc_free(mem);
+      }
+   }
+}
+
+TEST(M5CopySchedule, NonTraversalComputeSplitRematSplitsCrossBlockLiveAlu)
+{
+   for (bool split_remat : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      static struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->compute_split_remat = split_remat;
+      b->shader->occupancy_remat_cap = 16;
+      struct agx_shader_info info = {};
+      info.uses_ray_traversal = false;
+      b->shader->out = &info;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b2);
+
+      agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+      agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+      /* Pure 1-op ALU value defined in b0 and used only in b2, live-through b1,
+       * while its root x is also live-in at b2. */
+      agx_index derived = agx_iadd(&bld, x, agx_immediate(7), 0);
+      agx_index keep[14];
+      for (unsigned i = 0; i < 14; ++i)
+         keep[i] = agx_device_load(&bld, base, agx_immediate(i * 4),
+                                   AGX_FORMAT_I32, 1, 0, false);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index acc = keep[0];
+      for (unsigned i = 1; i < 14; ++i)
+         acc = agx_iadd(&bld, acc, keep[i], 0);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b2));
+      agx_index out = agx_iadd(&bld, acc, derived, 0);
+      out = agx_iadd(&bld, out, x, 0);
+      agx_device_store(&bld, out, base, agx_immediate(64), AGX_FORMAT_I32, 1, 0,
+                       false);
+      agx_stop(&bld);
+
+      agx_compute_liveness(b->shader);
+      /* Without extended_remat, cross-block splitting only fires above the
+       * spill budget; with compute_split_remat on non-traversal compute, it
+       * splits derived across b1 to fit occupancy_remat_cap = 16. */
+      EXPECT_EQ(agx_remat_high_pressure_chains(b->shader), split_remat);
+      unsigned iadds_in_b2 = 0;
+      agx_foreach_instr_in_block(b2, I) {
+         if (I->op == AGX_OPCODE_IADD)
+            iadds_in_b2++;
+      }
+      EXPECT_EQ(iadds_in_b2, split_remat ? 3u : 2u);
+      ralloc_free(mem);
+   }
+}
