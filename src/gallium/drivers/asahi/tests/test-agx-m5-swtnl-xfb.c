@@ -445,6 +445,46 @@ create_vs_layer_clip_simple_xfb(struct pipe_context *pipe)
    return vs;
 }
 
+static struct {
+   void (*orig_draw_vbo)(struct pipe_context *, const struct pipe_draw_info *,
+                         unsigned, const struct pipe_draw_indirect_info *,
+                         const struct pipe_draw_start_count_bias *, unsigned);
+   struct pipe_resource *ssbo;
+   struct pipe_stream_output_target *so;
+   const void *expected;
+   size_t size;
+   unsigned inner_calls;
+   bool saw_vs_writes;
+   uint32_t saw_so_offset;
+} swtnl_order_probe;
+
+static void
+probe_inner_draw_vbo(struct pipe_context *pipe,
+                     const struct pipe_draw_info *info, unsigned drawid_offset,
+                     const struct pipe_draw_indirect_info *indirect,
+                     const struct pipe_draw_start_count_bias *draws,
+                     unsigned num_draws)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   if (ctx->swtnl_inner) {
+      swtnl_order_probe.inner_calls++;
+      uint32_t *ssbo_bo = agx_bo_map(agx_resource(swtnl_order_probe.ssbo)->bo);
+      CHECK(ssbo_bo != NULL);
+      swtnl_order_probe.saw_vs_writes =
+         memcmp(ssbo_bo, swtnl_order_probe.expected, swtnl_order_probe.size) ==
+         0;
+      const uint32_t *off_bo = agx_bo_map(
+         agx_resource(agx_so_target(swtnl_order_probe.so)->offset)->bo);
+      CHECK(off_bo != NULL);
+      swtnl_order_probe.saw_so_offset = *off_bo;
+      /* Simulate a fragment-stage SSBO write to verify no late shadow
+       * writeback runs after agx_swtnl_flush(). */
+      ssbo_bo[0] = 0xdeadbeefu;
+   }
+   swtnl_order_probe.orig_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                                   num_draws);
+}
+
 int
 main(void)
 {
@@ -739,6 +779,48 @@ main(void)
       pipe->delete_fs_state(pipe, fs_const);
       pipe->bind_vs_state(pipe, vs);
       pipe->delete_vs_state(pipe, vs_simple);
+   }
+
+   /* Case 5: CPU vertex SSBO shadow writeback and XFB offset publication must
+    * complete before agx_swtnl_flush() submits the inner GPU render draw so
+    * fragment shaders observe VS SSBO writes and are not clobbered by a late
+    * shadow copy. */
+   {
+      pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+      pipe_buffer_write(pipe, xfb_buf, 0, sizeof(zeros), zeros);
+
+      struct pipe_stream_output_target *so_ord =
+         pipe->create_stream_output_target(pipe, xfb_buf, 0, sizeof(in_data));
+      CHECK(so_ord);
+      uint32_t off = 0;
+      pipe->set_stream_output_targets(pipe, 1, &so_ord, &off,
+                                      MESA_PRIM_TRIANGLES);
+
+      memset(&swtnl_order_probe, 0, sizeof(swtnl_order_probe));
+      swtnl_order_probe.orig_draw_vbo = pipe->draw_vbo;
+      swtnl_order_probe.ssbo = ssbo_buf;
+      swtnl_order_probe.so = so_ord;
+      swtnl_order_probe.expected = in_data;
+      swtnl_order_probe.size = sizeof(in_data);
+      pipe->draw_vbo = probe_inner_draw_vbo;
+
+      pipe->draw_vbo(pipe, &draw_info, 0, NULL, &range, 1);
+
+      pipe->draw_vbo = swtnl_order_probe.orig_draw_vbo;
+      pipe->flush(pipe, NULL, 0);
+
+      CHECK(swtnl_order_probe.inner_calls == 1);
+      CHECK(swtnl_order_probe.saw_vs_writes);
+      CHECK(swtnl_order_probe.saw_so_offset == sizeof(in_data));
+
+      uint32_t ssbo_words[3 * 8] = {0};
+      pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(ssbo_words), ssbo_words);
+      CHECK(ssbo_words[0] == 0xdeadbeefu);
+      CHECK(memcmp(&ssbo_words[1], (const uint32_t *)in_data + 1,
+                   sizeof(in_data) - sizeof(uint32_t)) == 0);
+
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so_ord, NULL);
    }
    struct pipe_framebuffer_state none = {0};
    pipe->set_framebuffer_state(pipe, &none);
