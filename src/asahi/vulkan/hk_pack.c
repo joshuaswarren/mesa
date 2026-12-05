@@ -154,7 +154,9 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
           cs->pack_dispatches == 1 && !cs->stream_linked &&
           !cs->calls_stream && !cs->sib_indirect &&
           !cs->uses_global_atomics && !cs->imm_writes.size &&
-          !cs->query_access && !cs->query_reset_pending &&
+          !cs->query_access && !cs->query_access_untracked &&
+          !cs->query_access_ranges.size && !cs->imm_write_query_untracked &&
+          !cs->imm_write_query_ranges.size && !cs->query_reset_pending &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
           !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
@@ -229,7 +231,9 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
 
    if ((cs->uses_global_atomics && !atomics) || cs->calls_stream ||
        cs->stream_linked || cs->sib_indirect ||
-       (cs->query_access && !query_reset) ||
+       ((cs->query_access || cs->query_access_untracked ||
+         cs->query_access_ranges.size) && !query_reset) ||
+       cs->imm_write_query_untracked || cs->imm_write_query_ranges.size ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle ||
        (cs->g17p_timestamp_query && !query_reset) ||
@@ -563,6 +567,20 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
    packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
+   cs->query_access |= item->query_access;
+   cs->query_access_untracked |= item->query_access_untracked;
+   if (item->query_access_ranges.size) {
+      if (!cs->query_access_ranges.data)
+         cs->query_access_ranges = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&cs->query_access_ranges, 1,
+                                           item->query_access_ranges.size);
+      if (dst) {
+         memcpy(dst, item->query_access_ranges.data,
+                item->query_access_ranges.size);
+      } else {
+         cs->query_access_untracked = true;
+      }
+   }
    *preceding_kinds |= item->sync.kind;
 }
 

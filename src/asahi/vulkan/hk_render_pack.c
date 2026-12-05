@@ -496,7 +496,9 @@ hk_render_pack_post_is_heap_reset(const struct hk_cs *post)
    return post && post->type == HK_CS_CDM && post->stats.calls == 0 &&
           post->sync.heap_slot != 0 &&
           post->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
-          !post->query_access && !post->query_access_ranges.size &&
+          !post->query_access && !post->query_access_untracked &&
+          !post->query_access_ranges.size &&
+          !post->imm_write_query_untracked &&
           !post->imm_write_query_ranges.size && !post->query_reset_pending &&
           !post->oq_pending_count && !post->oq_stamps.size;
 }
@@ -702,8 +704,9 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
       if (cs->oq_stamp[i].handle)
          return "aux occlusion query";
    }
-   if ((!is_post && cs->imm_writes.size) || cs->imm_write_query_ranges.size ||
-       cs->query_access || cs->query_access_ranges.size ||
+   if ((!is_post && cs->imm_writes.size) || cs->imm_write_query_untracked ||
+       cs->imm_write_query_ranges.size || cs->query_access ||
+       cs->query_access_untracked || cs->query_access_ranges.size ||
        cs->query_reset_pending)
       return "aux query";
    if (cs->calls_stream || cs->g18_dispatch_sealed)
@@ -788,7 +791,10 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
       if (cs->oq_stamp[i].handle)
          return "occlusion query";
    }
-   if (cs->imm_writes.size || cs->query_access || cs->query_reset_pending)
+   if (cs->imm_writes.size || cs->imm_write_query_untracked ||
+       cs->imm_write_query_ranges.size || cs->query_access ||
+       cs->query_access_untracked || cs->query_access_ranges.size ||
+       cs->query_reset_pending)
       return "query";
    if (cs->calls_stream)
       return "stream call";

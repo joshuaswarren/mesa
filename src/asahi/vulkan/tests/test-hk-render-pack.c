@@ -631,6 +631,32 @@ test_member(void)
    c = split(4);
    c->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
    T("a secondary command buffer is not", !hk_render_pack_member(c));
+
+   /* Render and auxiliary CDM streams carrying untracked or ranged query
+    * access must never be mistaken for query-free members or heap resets. */
+   c = split(4);
+   first_cs(c)->query_access_untracked = true;
+   T("render with query_access_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "query"));
+
+   c = split(4);
+   first_cs(c)->imm_write_query_untracked = true;
+   T("render with imm_write_query_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "query"));
+
+   c = split(4);
+   struct hk_cs *pre_q = add_stream(c, true);
+   list_del(&pre_q->node);
+   list_add(&pre_q->node, &c->control_streams);
+   pre_q->stats.cmds = 1;
+   pre_q->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   pre_q->query_access_untracked = true;
+   T("aux pre-graphics CDM with query_access_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux query"));
+   pre_q->query_access_untracked = false;
+   pre_q->imm_write_query_untracked = true;
+   T("aux pre-graphics CDM with imm_write_query_untracked refuses",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux query"));
 }
 
 /* hk_render_pack_boundary() for a run of A alone, as the submission starts
@@ -1680,6 +1706,16 @@ test_tail_cs_alive(void)
    T("tail_cs_alive: API compute post-graphics rejected",
      !hk_render_pack_tail_cs_alive(c, vdm));
    post->stats.calls = 0;
+
+   post->query_access_untracked = true;
+   T("tail_cs_alive: post-graphics with query_access_untracked rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->query_access_untracked = false;
+
+   post->imm_write_query_untracked = true;
+   T("tail_cs_alive: post-graphics with imm_write_query_untracked rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->imm_write_query_untracked = false;
 
    vdm->sync.heap_slot = 0;
    T("tail_cs_alive: render without heap slot rejected when post follows",

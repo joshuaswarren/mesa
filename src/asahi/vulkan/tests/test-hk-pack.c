@@ -1675,6 +1675,22 @@ test_compute_pair_stream_safety(void)
    cs = base; cs.query_access = true;
    T("compute_pair rejects query_access", !hk_compute_pair_stream_eligible(&cs));
 
+   cs = base; cs.query_access_untracked = true;
+   T("compute_pair rejects query_access_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.query_access_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects query_access_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_untracked = true;
+   T("compute_pair rejects imm_write_query_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects imm_write_query_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
+
    cs = base; cs.query_reset_pending = true;
    T("compute_pair rejects query_reset_pending", !hk_compute_pair_stream_eligible(&cs));
 
@@ -2349,11 +2365,59 @@ test_query_reset_packing(void)
       T(Q("adjacent query-reset and plain compute runs pack separately"),
         runs_are(runs, count, 2, (unsigned[]){0, 2}, (unsigned[]){2, 2}));
 
-      /* Packing folds has_gpu_query_reset and preserves HK_SYNC_ALL tail cuts. */
+      /* Packing folds has_gpu_query_reset, query_access, query_access_untracked,
+       * and query_access_ranges so packed query-reset packets keep accurate
+       * conflict detection against pending host retirement stamps. */
+      hk_cs_note_query_range(first_cs(six[0]), 41, 0, 16);
+      hk_cs_note_query_range(first_cs(six[1]), 42, 32, 8);
+      first_cs(six[4])->query_access_untracked = true;
       struct hk_cs *pcs = NULL;
       struct hk_cmd_buffer *pkt = pack(six, 6, &pcs);
       T(Q("packed query-reset packet propagates has_gpu_query_reset"),
         pkt->sync.has_gpu_query_reset);
+      T(Q("packed query-reset packet propagates query_access and untracked"),
+        pcs->query_access && pcs->query_access_untracked);
+      const unsigned n_ranges = util_dynarray_num_elements(
+         &pcs->query_access_ranges, struct hk_query_access_range);
+      const struct hk_query_access_range *r0 =
+         n_ranges >= 1 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 0)
+                       : NULL;
+      const struct hk_query_access_range *r1 =
+         n_ranges >= 2 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 1)
+                       : NULL;
+      T(Q("packed query-reset packet folds member query_access_ranges"),
+        n_ranges == 2 && r0->handle == 41 && r0->start_B == 0 && r0->end_B == 16 &&
+           r1->handle == 42 && r1->start_B == 32 && r1->end_B == 40);
+      util_dynarray_fini(&first_cs(six[0])->query_access_ranges);
+      util_dynarray_fini(&first_cs(six[1])->query_access_ranges);
+      util_dynarray_fini(&pcs->query_access_ranges);
+
+      /* Non-query-reset compute members carrying query access metadata must
+       * not be admitted into plain compute packs. */
+      struct hk_cmd_buffer *qplain = plain(1);
+      struct hk_cs *qs = first_cs(qplain);
+      qs->query_access_untracked = true;
+      T(Q("plain compute CB with query_access_untracked is rejected"),
+        !member(qplain, false));
+      qs->query_access_untracked = false;
+
+      hk_cs_note_query_range(qs, 55, 8, 8);
+      T(Q("plain compute CB with query_access_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->query_access_ranges);
+
+      qs->imm_write_query_untracked = true;
+      T(Q("plain compute CB with imm_write_query_untracked is rejected"),
+        !member(qplain, false));
+      qs->imm_write_query_untracked = false;
+
+      hk_cs_note_imm_write_query_range(qs, 56, 16, 8);
+      T(Q("plain compute CB with imm_write_query_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->imm_write_query_ranges);
+
       bool all_cuts = true;
       u_foreach_bit(k, HK_SYNC_ALL) {
          if (pkt->sync.req[k][HK_SYNC_CDM].cut != pcs)
