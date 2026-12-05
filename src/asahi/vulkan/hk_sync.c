@@ -629,11 +629,40 @@ qreset_dep(struct hk_cmd_buffer *cmd, struct hk_cs *self,
    hk_sync_src_dep(cmd, HK_SYNC_QRESET, self, dep);
 }
 
+/* Recompute the bounding VA range [xfer_min_lo, xfer_max_hi) and latest
+ * stream xfer_latest_cs from xfer_writes[0..xfer_write_count-1] and xfer_any. */
+static void
+xfer_recompute_bounds(struct hk_sync_state *st)
+{
+   uint64_t min_lo = UINT64_MAX;
+   uint64_t max_hi = 0;
+   struct hk_cs *latest = st->xfer_any;
+
+   for (unsigned i = 0; i < st->xfer_write_count; ++i) {
+      const struct hk_sync_xfer_write *w = &st->xfer_writes[i];
+      if (w->lo < min_lo)
+         min_lo = w->lo;
+      if (w->hi > max_hi)
+         max_hi = w->hi;
+      latest = hk_sync_later(latest, w->cs);
+   }
+
+   if (st->xfer_write_count == 0) {
+      st->xfer_min_lo = 0;
+      st->xfer_max_hi = 0;
+   } else {
+      st->xfer_min_lo = min_lo;
+      st->xfer_max_hi = max_hi;
+   }
+   st->xfer_latest_cs = latest;
+}
+
 /* G17P transfer writes: see hk_sync.h. Drop the notes of streams positioned
  * at or before seq on the compute subqueue: a dependency orders them. */
 static void
 xfer_forget_upto(struct hk_sync_state *st, uint32_t seq)
 {
+   bool changed = false;
    unsigned kept = 0;
    for (unsigned i = 0; i < st->xfer_write_count; ++i) {
       if (st->xfer_writes[i].cs->sync.seq > seq)
@@ -642,11 +671,15 @@ xfer_forget_upto(struct hk_sync_state *st, uint32_t seq)
    if (kept != st->xfer_write_count) {
       st->xfer_write_count = kept;
       st->xfer_version++;
+      changed = true;
    }
    if (st->xfer_any && st->xfer_any->sync.seq <= seq) {
       st->xfer_any = NULL;
       st->xfer_version++;
+      changed = true;
    }
+   if (changed)
+      xfer_recompute_bounds(st);
 }
 
 void
@@ -664,6 +697,8 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             if (dst->lo < w->lo || dst->hi > w->hi) {
                w->lo = MIN2(w->lo, dst->lo);
                w->hi = MAX2(w->hi, dst->hi);
+               st->xfer_min_lo = MIN2(st->xfer_min_lo, w->lo);
+               st->xfer_max_hi = MAX2(st->xfer_max_hi, w->hi);
                st->xfer_version++;
             }
             return;
@@ -671,11 +706,19 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
 
       if (st->xfer_write_count < HK_SYNC_XFER_WRITES) {
+         if (st->xfer_write_count == 0) {
+            st->xfer_min_lo = dst->lo;
+            st->xfer_max_hi = dst->hi;
+         } else {
+            st->xfer_min_lo = MIN2(st->xfer_min_lo, dst->lo);
+            st->xfer_max_hi = MAX2(st->xfer_max_hi, dst->hi);
+         }
          st->xfer_writes[st->xfer_write_count++] = (struct hk_sync_xfer_write){
             .lo = dst->lo,
             .hi = dst->hi,
             .cs = cs,
          };
+         st->xfer_latest_cs = hk_sync_later(st->xfer_latest_cs, cs);
          st->xfer_version++;
          return;
       }
@@ -686,29 +729,28 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_cs *any = hk_sync_later(st->xfer_any, cs);
    if (any != st->xfer_any) {
       st->xfer_any = any;
+      st->xfer_latest_cs = hk_sync_later(st->xfer_latest_cs, any);
       st->xfer_version++;
    }
 }
 
 struct hk_cs *
-hk_sync_xfer_match(const struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
-                   struct hk_cs *best)
+hk_sync_xfer_match_slow(const struct hk_cmd_buffer *cmd, uint64_t lo,
+                        uint64_t hi, struct hk_cs *best)
 {
    const struct hk_sync_state *st = &cmd->sync;
-   for (unsigned i = 0; i < st->xfer_write_count; ++i) {
-      const struct hk_sync_xfer_write *w = &st->xfer_writes[i];
-      if (lo < w->hi && w->lo < hi)
-         best = hk_sync_later(best, w->cs);
+   if (unlikely(lo >= hi)) {
+      if (lo == hi)
+         return hk_sync_later(best, st->xfer_any);
+      return hk_sync_later(best, st->xfer_latest_cs);
    }
-   return hk_sync_later(best, st->xfer_any);
-}
-
-struct hk_cs *
-hk_sync_xfer_match_all(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
-{
-   const struct hk_sync_state *st = &cmd->sync;
-   for (unsigned i = 0; i < st->xfer_write_count; ++i)
-      best = hk_sync_later(best, st->xfer_writes[i].cs);
+   if (lo < st->xfer_max_hi && st->xfer_min_lo < hi) {
+      for (unsigned i = 0; i < st->xfer_write_count; ++i) {
+         const struct hk_sync_xfer_write *w = &st->xfer_writes[i];
+         if (lo < w->hi && w->lo < hi)
+            best = hk_sync_later(best, w->cs);
+      }
+   }
    return hk_sync_later(best, st->xfer_any);
 }
 
@@ -1986,6 +2028,7 @@ xfer_replace_stream(struct hk_sync_state *st, struct hk_cs *from,
    st->xfer_write_count = kept;
    if (st->xfer_any == from)
       st->xfer_any = to;
+   xfer_recompute_bounds(st);
    st->xfer_version++;
 }
 

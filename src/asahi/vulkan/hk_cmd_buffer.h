@@ -1161,8 +1161,22 @@ struct hk_g17p_inline_push_loader;
  * range-selecting state (hk_g17p_launch_flags()) and, for a fragment shader,
  * admission inputs derives its ranges from it. Every BO the loader names was
  * retained when it was recorded. */
-#define HK_G17P_LAUNCH_SLOTS 8
+#define HK_G17P_LAUNCH_SLOTS 32
 #define HK_G17P_LAUNCH_ROOT_SET 0xff
+
+static inline unsigned
+hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
+                          const struct hk_shader *hw_vs)
+{
+   static_assert((HK_G17P_LAUNCH_SLOTS & (HK_G17P_LAUNCH_SLOTS - 1)) == 0,
+                 "HK_G17P_LAUNCH_SLOTS must be a power of two");
+   uint64_t h =
+      ((uint64_t)(uintptr_t)linked * UINT64_C(0x9e3779b97f4a7c15)) ^
+      ((uint64_t)(uintptr_t)hw_vs * UINT64_C(0xbf58476d1ce4e5b9));
+   h ^= h >> 29;
+   h *= UINT64_C(0x94d049bb133111eb);
+   return (unsigned)(h >> 59) & (HK_G17P_LAUNCH_SLOTS - 1);
+}
 
 struct hk_g17p_launch {
    const struct hk_shader *s;
@@ -3310,6 +3324,33 @@ hk_sync_xfer_end(struct hk_cmd_buffer *cmd)
    assert(cmd->sync.xfer_depth > 0);
    if (--cmd->sync.xfer_depth == 0)
       cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){0};
+}
+
+/* The latest stream of best and every noted stream: graphics work that may
+ * access memory this command buffer cannot see. */
+static inline struct hk_cs *
+hk_sync_xfer_match_all(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
+{
+   return hk_sync_later(best, cmd->sync.xfer_latest_cs);
+}
+
+/* The latest stream of best and the noted streams that write [lo, hi).
+ * Rejects ranges outside the [xfer_min_lo, xfer_max_hi) bounding box in O(1)
+ * without scanning xfer_writes[]. Empty ranges (lo == hi) never match a known
+ * write; wrapped ranges (lo > hi) conservatively match all pending transfers. */
+static inline struct hk_cs *
+hk_sync_xfer_match(const struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
+                   struct hk_cs *best)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   if (unlikely(lo >= hi)) {
+      if (lo == hi)
+         return st->xfer_any ? hk_sync_later(best, st->xfer_any) : best;
+      return hk_sync_xfer_match_all(cmd, best);
+   }
+   if (likely(lo >= st->xfer_max_hi || hi <= st->xfer_min_lo))
+      return st->xfer_any ? hk_sync_later(best, st->xfer_any) : best;
+   return hk_sync_xfer_match_slow(cmd, lo, hi, best);
 }
 
 /*

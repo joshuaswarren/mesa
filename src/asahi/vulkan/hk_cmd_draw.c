@@ -314,7 +314,6 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
     * primary's later commands, so keep every active query binding.
     */
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_rendering_state render_save = gfx->render;
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    memcpy(push, gfx->descriptors.push, sizeof(push));
    const uint64_t pipeline_stats = gfx->descriptors.root.draw.pipeline_stats;
@@ -331,9 +330,79 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    struct hk_query_pool *occlusion_pending_pool = gfx->occlusion.pending_pool;
    const uint32_t occlusion_pending_query = gfx->occlusion.pending_query;
 
-   memset(gfx, 0, sizeof(*gfx));
+   /* Invalidate all bound graphics state around:
+    * - gfx->render (preserved across vkCmdExecuteCommands inside a render pass)
+    * - gfx->descriptors (cleared via hk_descriptor_state_reset)
+    * - the contiguous guarded graphics caches [g17p_ioto, g17p_spilled_rt_descs],
+    *   preserving ONLY self-validating shader-keyed / pure memos
+    *   (g17p_launch[], g17p_ioto[].admit, vb_format_memo[]) while explicitly
+    *   clearing every draw/bind-dependent cache tag
+    * - direct_draw_fast at the tail (cleared via its valid/unsupported tags).
+    * Keep cmd->g17p_gfx_caches_used intact so command-buffer reset still clears
+    * the surviving g17p_launch[] and g17p_ioto[].admit entries. */
+   const size_t render_off = offsetof(struct hk_graphics_state, render);
+   const size_t desc_off = offsetof(struct hk_graphics_state, descriptors);
+   const size_t after_desc = desc_off + sizeof(gfx->descriptors);
+   const size_t caches_start = offsetof(struct hk_graphics_state, g17p_ioto);
+   const size_t caches_end =
+      offsetof(struct hk_graphics_state, g17p_spilled_rt_descs) +
+      sizeof(gfx->g17p_spilled_rt_descs);
+   const size_t direct_fast_off =
+      offsetof(struct hk_graphics_state, direct_draw_fast);
+   static_assert(offsetof(struct hk_graphics_state, render) +
+                       sizeof(((struct hk_graphics_state *)0)->render) <=
+                    offsetof(struct hk_graphics_state, descriptors) &&
+                 offsetof(struct hk_graphics_state, descriptors) +
+                       sizeof(((struct hk_graphics_state *)0)->descriptors) <=
+                    offsetof(struct hk_graphics_state, root_fragment_snapshot_cpu) &&
+                 offsetof(struct hk_graphics_state, root_fragment_snapshot_cpu) <
+                    offsetof(struct hk_graphics_state, g17p_ioto) &&
+                 offsetof(struct hk_graphics_state, fs_root_fragment_snapshot_cpu) <
+                    offsetof(struct hk_graphics_state, g17p_ioto),
+                 "render, descriptors, and snapshot guards must precede skipped caches");
+   static_assert(offsetof(struct hk_graphics_state, root_fragment_snapshot) >
+                    offsetof(struct hk_graphics_state, g17p_ioto) &&
+                 offsetof(struct hk_graphics_state, fast_link_fs) <
+                    offsetof(struct hk_graphics_state, g17p_spilled_rt_descs) &&
+                 offsetof(struct hk_graphics_state, _dynamic_vi) >
+                    offsetof(struct hk_graphics_state, g17p_spilled_rt_descs) &&
+                 offsetof(struct hk_graphics_state, _dynamic_sl) >
+                    offsetof(struct hk_graphics_state, _dynamic_vi) &&
+                 offsetof(struct hk_graphics_state, direct_draw_fast) >
+                    offsetof(struct hk_graphics_state, _dynamic_sl) &&
+                 offsetof(struct hk_graphics_state, direct_draw_fast) +
+                       sizeof(((struct hk_graphics_state *)0)->direct_draw_fast) ==
+                    sizeof(struct hk_graphics_state),
+                 "guarded caches and tail dynamic/direct_draw_fast layout mismatch");
+
+   memset(gfx, 0, render_off);
+   hk_descriptor_state_reset(&gfx->descriptors, false);
+   memset((char *)gfx + after_desc, 0, caches_start - after_desc);
+   memset((char *)gfx + caches_end, 0, direct_fast_off - caches_end);
+   gfx->direct_draw_fast.valid = false;
+   gfx->direct_draw_fast.unsupported_linked_vs = NULL;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   gfx->g17p_bind_tail_memo.viewport_valid = false;
+   gfx->g17p_vdm_update_memo.valid = false;
+   gfx->fast_link_vs.valid = false;
+   gfx->fast_link_fs.valid = false;
+   gfx->fast_link_fs.color_written = 0;
+   gfx->fast_link_fs.app_color_written = 0;
+   if (cmd->g17p_gfx_caches_used) {
+      for (unsigned stage = 0; stage < ARRAY_SIZE(gfx->g17p_ioto); ++stage) {
+         gfx->g17p_ioto[stage].loader = NULL;
+         gfx->g17p_ioto[stage].inline_push_loader = NULL;
+         gfx->g17p_ioto[stage].loader_linked = NULL;
+         gfx->g17p_ioto[stage].loader_program = 0;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(gfx->g17p_combined_sampler_pointers);
+           ++i)
+         gfx->g17p_combined_sampler_pointers[i].valid = false;
+      gfx->g17p_spilled_rt_descs.valid = false;
+   }
    memset(&cmd->sync.xfer_clean, 0, sizeof(cmd->sync.xfer_clean));
-   gfx->render = render_save;
    memcpy(gfx->descriptors.push, push, sizeof(push));
    for (unsigned i = 0; i < HK_MAX_SETS; i++) {
       if (gfx->descriptors.push[i])
@@ -4435,8 +4504,12 @@ static struct hk_cs *
 hk_xfer_match_descriptors(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   struct hk_cs *const latest = cmd->sync.xfer_latest_cs;
    const unsigned sampled_stride = hk_sampled_image_descriptor_layout(9).stride;
    unsigned budget = HK_XFER_MAX_DESCRIPTORS;
+
+   if (!latest || (best && best->sync.seq >= latest->sync.seq))
+      return best;
 
    if (desc->push_active || desc->buffer_active)
       return hk_sync_xfer_match_all(cmd, best);
@@ -4534,15 +4607,20 @@ hk_xfer_match_descriptors(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
             default:
                UNREACHABLE("filtered above");
             }
+            if (unlikely(best == latest))
+               return best;
          }
       }
    }
 
    for (unsigned i = 0; i < desc->dynamic_buffer_end; ++i) {
       const struct hk_buffer_address *addr = &desc->root.dynamic_buffers[i];
-      if (addr->size)
+      if (addr->size) {
          best = hk_sync_xfer_match(cmd, addr->base_addr,
                                    addr->base_addr + addr->size, best);
+         if (unlikely(best == latest))
+            return best;
+      }
    }
 
    return best;
@@ -4559,6 +4637,7 @@ hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
 {
    struct hk_sync_state *st = &cmd->sync;
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_cs *const latest = st->xfer_latest_cs;
    /* Transfers reachable via device addresses (including through push
     * constants) must always be ordered before graphics. */
    struct hk_cs *best = st->xfer_any;
@@ -4569,6 +4648,11 @@ hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
       best = hk_xfer_match_point(cmd, cmd->state.conditional.address, best);
    if (gfx->xfb_enabled)
       best = hk_sync_xfer_match_all(cmd, best);
+
+   if (best && best == latest) {
+      hk_xfer_order(cmd, best);
+      return;
+   }
 
    const bool desc_clean =
       st->xfer_clean.desc_valid &&
@@ -4583,6 +4667,10 @@ hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
       st->xfer_clean.desc_version = st->xfer_version;
       st->xfer_clean.descriptors = gfx->descriptors.non_push_generation;
       best = hk_sync_later(best, desc_match);
+      if (best && best == latest) {
+         hk_xfer_order(cmd, best);
+         return;
+      }
    }
 
    const bool vb_clean =
@@ -4596,11 +4684,17 @@ hk_xfer_check_draw_slow(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
          vb_match = hk_sync_xfer_match(cmd, gfx->vb[i].addr,
                                        gfx->vb[i].addr + gfx->vb[i].range,
                                        vb_match);
+         if (unlikely(vb_match == latest))
+            break;
       }
       st->xfer_clean.vb_valid = vb_match == NULL;
       st->xfer_clean.vb_version = st->xfer_version;
       st->xfer_clean.vertex_buffers = gfx->vertex_buffer_generation;
       best = hk_sync_later(best, vb_match);
+      if (best && best == latest) {
+         hk_xfer_order(cmd, best);
+         return;
+      }
    }
 
    const bool index_clean =

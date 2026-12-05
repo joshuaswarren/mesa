@@ -482,6 +482,12 @@ struct hk_sync_state {
    struct hk_sync_xfer_dst xfer_dst;
    uint8_t xfer_write_count;
    struct hk_cs *xfer_any;
+   /* Bounding VA range [xfer_min_lo, xfer_max_hi) across xfer_writes[] (0..0
+    * when xfer_write_count == 0) and the latest stream across all pending
+    * transfer writes (both xfer_writes[] and xfer_any). */
+   uint64_t xfer_min_lo;
+   uint64_t xfer_max_hi;
+   struct hk_cs *xfer_latest_cs;
    uint32_t xfer_version;
 
    /* Draw-state slices the last draw-time check found no noted write in:
@@ -979,14 +985,11 @@ hk_sync_xfer_pending(const struct hk_sync_state *st)
    return st->xfer_write_count || st->xfer_any;
 }
 
-/* The latest stream of best and the noted streams that write [lo, hi). */
-struct hk_cs *hk_sync_xfer_match(const struct hk_cmd_buffer *cmd,
-                                 uint64_t lo, uint64_t hi, struct hk_cs *best);
-
-/* The latest stream of best and every noted stream: graphics work that may
- * access memory this command buffer cannot see. */
-struct hk_cs *hk_sync_xfer_match_all(const struct hk_cmd_buffer *cmd,
-                                     struct hk_cs *best);
+/* Out-of-line scan of xfer_writes[]; callers use inline hk_sync_xfer_match()
+ * and hk_sync_xfer_match_all() in hk_cmd_buffer.h. */
+struct hk_cs *hk_sync_xfer_match_slow(const struct hk_cmd_buffer *cmd,
+                                      uint64_t lo, uint64_t hi,
+                                      struct hk_cs *best);
 
 /* Order the prefix of the compute subqueue up to cs before every graphics
  * stream from now on, including the open render and its pre-graphics stream.

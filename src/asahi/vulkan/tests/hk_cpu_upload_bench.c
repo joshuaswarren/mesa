@@ -705,13 +705,13 @@ push_descriptor_and_msaa_correctness(struct fixture *f)
          .sync = {.seq = 1},
       };
       memset(&cmd->sync, 0, sizeof(cmd->sync));
-      cmd->sync.xfer_writes[0] = (struct hk_sync_xfer_write){
+      cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){
          .lo = 0x900000,
          .hi = 0x901000,
-         .cs = &xfer_cs,
+         .valid = true,
+         .device_address = false,
       };
-      cmd->sync.xfer_write_count = 1;
-      cmd->sync.xfer_version = 1;
+      hk_sync_note_xfer_write(cmd, &xfer_cs);
       hk_xfer_check_draw_slow(cmd, 0, 0);
       CHECK(cmd->sync.xfer_clean.desc_valid && cmd->sync.xfer_write_count == 1);
       CHECK(cmd->sync.xfer_clean.descriptors == desc->non_push_generation);

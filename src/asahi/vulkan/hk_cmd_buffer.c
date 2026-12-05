@@ -4438,11 +4438,11 @@ hk_g17p_launch_flags(const struct hk_cmd_buffer *cmd, const struct hk_shader *s)
 
 static inline struct hk_g17p_launch *
 hk_g17p_launch_slot(struct hk_cmd_buffer *cmd, unsigned stage,
-                    const struct hk_linked_shader *linked)
+                    const struct hk_linked_shader *linked,
+                    const struct hk_shader *hw_vs)
 {
-   const uintptr_t key = (uintptr_t)linked;
-   return &cmd->state.gfx.g17p_launch[stage][((key >> 6) ^ (key >> 12)) &
-                                             (HK_G17P_LAUNCH_SLOTS - 1)];
+   return &cmd->state.gfx.g17p_launch[stage]
+      [hk_g17p_launch_slot_index(linked, stage ? hw_vs : NULL)];
 }
 
 /* Remember how ranges, just collected with sources and published with l,
@@ -5113,7 +5113,7 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
 
    /* No command was recorded between the records of one multi-draw, so
     * every range the previous record's launch replay derived from the root,
@@ -5154,7 +5154,7 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
 
    const uint8_t expected_flags =
       (gfx->root ? 1 : 0) | (uses_base_param ? 2 : 0) |
@@ -5276,7 +5276,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
 
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
    if (!launch->valid || !launch->root_bypass_ok ||
        !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, NULL))
@@ -5570,7 +5570,7 @@ hk_agx3_indirect_ioto_prepare(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
 
    if (!max_draw_count || s->info.stage != MESA_SHADER_VERTEX ||
        s->info.agx3_gen1_fragment_rq || !launch->valid || launch->s != s ||
@@ -6189,7 +6189,8 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    const struct hk_shader *hw_vs =
       stage ? hk_bound_hw_vs_or_null(agfx) : NULL;
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, stage, linked);
+   struct hk_g17p_launch *launch =
+      hk_g17p_launch_slot(cmd, stage, linked, hw_vs);
    if (likely(!s->info.agx3_gen1_fragment_rq &&
               hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags,
                                      hw_vs))) {
@@ -6235,7 +6236,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked);
+   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
    if (!launch->valid || !launch->root_bypass_ok || !launch->loader ||
        !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, NULL))
