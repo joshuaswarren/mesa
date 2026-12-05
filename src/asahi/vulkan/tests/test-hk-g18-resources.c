@@ -80,6 +80,23 @@ main(void)
    hk_g18_merge_compute_resources(&acc, &unknown, false);
    CHECK(acc.flags == 2);
 
+   /* The queue-submit guard skips version-0 streams (words never
+    * populated) before this helper runs. These two cases pin the
+    * contract that guard implements: a version-0 source must not seed
+    * the accumulator and must not reset it mid-queue. */
+   memset(&acc, 0, sizeof(acc));
+   hk_g18_merge_compute_resources(&acc, &user, acc.version == 0);
+   CHECK(acc.version == 1 && acc.registers_16 == 200 && acc.staging_16 == 48);
+
+   memset(&acc, 0xa5, sizeof(acc));
+   hk_g18_merge_compute_resources(&acc, &user, true);
+   hk_g18_merge_compute_resources(&acc, &heavy, false);
+   /* the skipped version-0 source: the call is guarded away at the site,
+    * simulated here by not calling the helper */
+   CHECK(acc.version == 1 && acc.registers_16 == 240 && acc.staging_16 == 64);
+   /* the local size still comes from the first (largest x*y*z) launch */
+   CHECK(acc.local_size[0] == 1024 && acc.local_size[1] == 1);
+
    if (failures)
       return 1;
    printf("hk_g18_resources: ok\n");

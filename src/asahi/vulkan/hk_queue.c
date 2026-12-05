@@ -1225,9 +1225,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                 * per-stream words differ on most submissions. Send the
                 * queue's high-water words instead, so the plan only grows
                 * and the pool is replaced a few times per queue. */
-               hk_g18_merge_compute_resources(&queue->g18_resources,
-                                              &cs->g18_compute_resources,
-                                              queue->g18_resources.version == 0);
+               /* A stream with never-populated words (version == 0)
+                * carries nothing to merge; merging it anyway would let
+                * first-semantics copy zeros into the accumulator and pin
+                * version == 0 there for the queue's whole lifetime,
+                * degrading the high-water to last-wins. Skip it. */
+               if (cs->g18_compute_resources.version != 0) {
+                  hk_g18_merge_compute_resources(&queue->g18_resources,
+                                                 &cs->g18_compute_resources,
+                                                 queue->g18_resources.version == 0);
+               }
                struct drm_asahi_cmd_compute_g18 g18 = {
                   .base = cmd.legacy,
                   .resources = queue->g18_resources,
