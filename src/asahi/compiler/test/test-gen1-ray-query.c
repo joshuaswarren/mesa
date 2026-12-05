@@ -635,6 +635,111 @@ candidate_field_pruning(void)
           ld_hw, node_hw, ld_noopaque, node_noopaque, ld_aabb, node_aabb);
 }
 
+static bool
+alu_uses_def(const nir_alu_instr *alu, const nir_def *def)
+{
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (alu->src[i].src.ssa == def)
+         return true;
+   }
+   return false;
+}
+
+/* gen1_rq_merge_hw_commit() must accept a hardware-committed opaque hit at
+ * exact distance == tmax when no hit is committed yet (inclusive initial
+ * interval [tmin, tmax]), while still requiring distance < best on refills
+ * once a hit is committed so a stale query+256 word cannot overwrite it. */
+static void
+hw_commit_merge_accepts_exact_tmax(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "Gen1 hw commit merge exact tmax");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_def *as = nir_load_global_constant(
+      &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+   nir_def *rq = &nir_build_deref_var(&b, query)->def;
+   /* rayFlags == 0: hardware commits opaque triangles (COMMIT_OPAQUE) and
+    * queues non-opaque candidates, exercising both initial and refill merges. */
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 0), nir_imm_int(&b, 255),
+                     nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                     nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   nir_def *cand_t = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_t, .committed = false);
+   nir_push_if(&b, nir_flt_imm(&b, cand_t, 5.0f));
+   nir_rq_confirm_intersection(&b, rq);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *type = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_type, .committed = true);
+   nir_def *dist = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_t, .committed = true);
+   nir_store_global(&b, nir_vec2(&b, type, dist),
+                    nir_imm_int64(&b, 0x10003070000ull),
+                    .align_mul = 8, .write_mask = 3);
+
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+
+   unsigned dist_loads = 0, bcsel_merges = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scs_uniform_agx ||
+             nir_intrinsic_base(intr) != 24)
+            continue;
+         dist_loads++;
+         bool has_fge = false, has_flt = false;
+         nir_foreach_use(use, &intr->def) {
+            nir_instr *u = nir_src_use_instr(use);
+            if (u->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(u);
+            if (alu->op == nir_op_fge && alu_uses_def(alu, &intr->def))
+               has_fge = true;
+            else if (alu->op == nir_op_flt && alu_uses_def(alu, &intr->def))
+               has_flt = true;
+         }
+         /* Both initial and refill merges inside the proceed loop must accept
+          * exact distance == tmax via fge(best, dist) when uncommitted while
+          * keeping strict flt(dist, best) once a hit is committed. */
+         CHECK(has_fge && has_flt);
+         bcsel_merges++;
+      }
+   }
+   CHECK(dist_loads == 2);
+   CHECK(bcsel_merges == 2);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   ralloc_free(b.shader);
+   printf("Gen1_HW_COMMIT_MERGE_EXACT_TMAX_PASS loads=%u bcsel=%u\n",
+          dist_loads, bcsel_merges);
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -652,6 +757,7 @@ int main(void) {
  opaque_fastpath_and_per_query_hw_fields();
  unused_proceed_keeps_candidate_step();
  candidate_field_pruning();
+ hw_commit_merge_accepts_exact_tmax();
  glsl_type_singleton_decref();
  return 0;
 }
