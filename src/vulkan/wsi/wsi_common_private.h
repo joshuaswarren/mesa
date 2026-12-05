@@ -32,6 +32,7 @@
 extern "C" {
 #endif
 
+struct vk_device;
 struct wsi_image;
 struct wsi_swapchain;
 
@@ -57,6 +58,9 @@ struct wsi_base_image_params {
 
 struct wsi_cpu_image_params {
    struct wsi_base_image_params base;
+
+   /* The backend does not consume the presented pixels. */
+   bool no_readback;
 
    /* size and the returned pointer are multiples of align */
    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size, uint64_t align);
@@ -580,6 +584,12 @@ wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device,
 VkResult wsi_headless_init_wsi(struct wsi_device *wsi_device,
                                const VkAllocationCallbacks *alloc,
                                VkPhysicalDevice physical_device);
+
+bool wsi_headless_async_enabled(const struct wsi_device *wsi,
+                               const struct vk_device *device);
+
+VkResult wsi_headless_queue_present_async(struct vk_queue *queue,
+                                         const VkPresentInfoKHR *info);
 
 void wsi_headless_finish_wsi(struct wsi_device *wsi_device,
                              const VkAllocationCallbacks *alloc);
