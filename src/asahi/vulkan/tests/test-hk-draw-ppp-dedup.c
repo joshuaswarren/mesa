@@ -305,7 +305,24 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    for (unsigned i = 1; i <= 4; ++i)
       CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) != NULL);
 
-   /* O(1) reset invalidation clears the pack memo. */
+   /* Command-buffer reset clears BO-backed PPP record cache while keeping the
+    * pure-function M5 pack memo warm across resets. */
+   list_delinit(&f->cs.node);
+   list_inithead(&f->cmd.alias_link);
+   f->cmd.vk.dynamic_graphics_state.vi = &f->cmd.state.gfx._dynamic_vi;
+   f->cmd.vk.dynamic_graphics_state.ms.sample_locations =
+      &f->cmd.state.gfx._dynamic_sl;
+   f->cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   hk_reset_cmd_buffer_quiesced(&f->cmd, 0, true);
+   CHECK(!f->cmd.used_ppp_record_cache);
+   CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[0]) == NULL);
+   for (unsigned i = 1; i <= 4; ++i) {
+      const struct agx_ppp_hal300_graphics_core *hit =
+         hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
+      CHECK(hit != NULL && memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+   }
+
+   /* Manual validity-mask clear drops all pack-memo entries. */
    f->cmd.m5_ppp_pack_memo_valid = 0;
    for (unsigned i = 0; i < 5; ++i)
       CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) == NULL);

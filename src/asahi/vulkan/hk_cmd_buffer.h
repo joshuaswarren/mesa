@@ -2867,8 +2867,9 @@ struct hk_cmd_buffer {
    bool used_ppp_record_cache;
 
    /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
-    * zero-initialized fields struct (a pure function of its inputs). Lives
-    * outside `state` so resets clear only the 4-bit validity mask. */
+    * zero-initialized fields struct (a pure function of its inputs and the
+    * immutable device chip). Lives outside `state` and stays warm across
+    * command-buffer resets. */
 #define HK_M5_PPP_PACK_MEMO_SIZE 4u
    struct hk_m5_ppp_pack_memo_entry {
       struct agx_ppp_hal300_graphics_fields fields;

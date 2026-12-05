@@ -706,8 +706,6 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->ppp_record_cache[i].valid = 0;
       cmd->used_ppp_record_cache = false;
    }
-   cmd->m5_ppp_pack_memo_valid = 0;
-   cmd->m5_ppp_pack_memo_next = 0;
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
    hk_render_pack_reset(&cmd->render_pack);

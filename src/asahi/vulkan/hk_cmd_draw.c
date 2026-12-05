@@ -2091,20 +2091,24 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
    const uint64_t hash = hk_g17p_bg_eot_cache_fingerprint(&cache_key, key_size);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_bg_eot_cache_entry *cached = NULL;
-   for (unsigned i = 0; i < HK_G17P_BG_EOT_CACHE_ENTRIES; ++i) {
-      struct hk_g17p_bg_eot_cache_entry *entry =
-         &cmd->g17p_bg_eot_cache[i];
-      if (!entry->valid) {
-         if (!cached)
-            cached = entry;
-         continue;
+   if (cmd->g17p_bg_eot_cache_used) {
+      for (unsigned i = 0; i < HK_G17P_BG_EOT_CACHE_ENTRIES; ++i) {
+         struct hk_g17p_bg_eot_cache_entry *entry =
+            &cmd->g17p_bg_eot_cache[i];
+         if (!entry->valid) {
+            if (!cached)
+               cached = entry;
+            continue;
+         }
+         if (entry->hash == hash && entry->key_size == key_size &&
+             !memcmp(entry->key, &cache_key, key_size)) {
+            gfx->render.g17p_direct_color_resolve |=
+               entry->direct_color_resolve_variants != 0;
+            return entry;
+         }
       }
-      if (entry->hash == hash && entry->key_size == key_size &&
-          !memcmp(entry->key, &cache_key, key_size)) {
-         gfx->render.g17p_direct_color_resolve |=
-            entry->direct_color_resolve_variants != 0;
-         return entry;
-      }
+   } else {
+      cached = &cmd->g17p_bg_eot_cache[0];
    }
 
    if (!cached)
@@ -3431,6 +3435,15 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const unsigned variant = (store ? 2 : 0) | (partial_render ? 1 : 0);
+
+   if (likely(!anatomy_ops) && cache &&
+       (cache->valid_variants & BITFIELD_BIT(variant))) {
+      assert(hk_bg_eot_cache_supported(dev->dev.chip));
+      render->g17p_direct_color_resolve |=
+         (cache->direct_color_resolve_variants & BITFIELD_BIT(variant)) != 0;
+      return cache->program[variant];
+   }
 
    /* Construct the key */
    /* Zero the padding too: the G17P device cache compares keys bytewise. */
@@ -3565,7 +3578,6 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                         AGX_CS_GENERATION_AGX2;
       const uint32_t prog_align = agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT;
-      const unsigned variant = (store ? 2 : 0) | (partial_render ? 1 : 0);
       if (cache && (cache->valid_variants & BITFIELD_BIT(variant))) {
          render->g17p_direct_color_resolve |=
             (cache->direct_color_resolve_variants &
@@ -5544,11 +5556,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    }
 
    if (any_resolve) {
-      uint32_t alias_gen = 0;
-      if (!cmd->sync.has_alias_image_render) {
-         alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      }
+      bool has_alias_bit = false;
       for (uint32_t i = 0; i < render->color_att_count; ++i) {
          const struct hk_image_view *res_iview =
             render->color_att[i].resolve_iview;
@@ -5558,18 +5566,43 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
          render->att_bloom |= hk_image_att_bloom(image);
-         if (hk_image_mem_may_alias_buffer(hk_img)) {
+         if (hk_img->swapchain_memory)
+            continue;
+         if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
+            has_alias_bit = true;
+         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+                    (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
-         } else if (!hk_img->swapchain_memory &&
-                    (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
-            render->m5_attachments_alias_image = true;
          }
       }
-      if (render->m5_attachments_alias_image &&
-          !render->m5_attachments_reach_memory &&
-          !cmd->sync.has_alias_image_render) {
-         cmd->sync.has_alias_image_render = true;
-         cmd->sync.buffer_alias_mem_gen = alias_gen;
+      if (unlikely(has_alias_bit)) {
+         uint32_t alias_gen = 0;
+         if (!cmd->sync.has_alias_image_render) {
+            alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         }
+         for (uint32_t i = 0; i < render->color_att_count; ++i) {
+            const struct hk_image_view *res_iview =
+               render->color_att[i].resolve_iview;
+            if (!res_iview)
+               continue;
+            const struct vk_image *image = res_iview->vk.image;
+            const struct hk_image *hk_img =
+               container_of(image, struct hk_image, vk);
+            if (!hk_img->swapchain_memory &&
+                (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
+               if (hk_image_mem_may_alias_buffer(hk_img))
+                  render->m5_attachments_reach_memory = true;
+               else
+                  render->m5_attachments_alias_image = true;
+            }
+         }
+         if (render->m5_attachments_alias_image &&
+             !render->m5_attachments_reach_memory &&
+             !cmd->sync.has_alias_image_render) {
+            cmd->sync.has_alias_image_render = true;
+            cmd->sync.buffer_alias_mem_gen = alias_gen;
+         }
       }
       if (render->m5_attachments_reach_memory) {
          cs->sync.kind |= HK_SYNC_GFX_MEM;
@@ -6670,28 +6703,41 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo,
                                incomplete_render_area);
 
-   render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        incomplete_render_area, bg_eot_cache);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
+   if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
+              !dev->frame_anatomy)) {
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
 
-   render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true,
-                      incomplete_render_area, bg_eot_cache);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
+      render->cr.bg.main = bg_eot_cache->program[0];
+      render->cr.bg.partial = bg_eot_cache->program[1];
+      render->cr.eot.main = bg_eot_cache->program[2];
+      render->cr.eot.partial = bg_eot_cache->program[3];
+      render->g17p_direct_color_resolve |=
+         bg_eot_cache->direct_color_resolve_variants != 0;
+   } else {
+      render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                           incomplete_render_area, bg_eot_cache);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
 
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false,
-                      incomplete_render_area, bg_eot_cache);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
+      render->cr.bg.partial =
+         hk_build_bg_eot(cmd, pRenderingInfo, false, true,
+                         incomplete_render_area, bg_eot_cache);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
 
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true,
-                      incomplete_render_area, bg_eot_cache);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
+      render->cr.eot.main =
+         hk_build_bg_eot(cmd, pRenderingInfo, true, false,
+                         incomplete_render_area, bg_eot_cache);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      render->cr.eot.partial =
+         hk_build_bg_eot(cmd, pRenderingInfo, true, true,
+                         incomplete_render_area, bg_eot_cache);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -6858,11 +6904,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    render->att_bloom = 0;
    render->m5_attachments_alias_image = false;
    {
-      uint32_t alias_gen = 0;
-      if (!cmd->sync.has_alias_image_render) {
-         alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      }
       const struct hk_image_view *views[2 * HK_MAX_RTS + 4] = {
          render->depth_att.iview, render->stencil_att.iview,
          render->depth_att.resolve_iview, render->stencil_att.resolve_iview};
@@ -6870,6 +6911,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          views[4 + 2 * i] = render->color_att[i].iview;
          views[5 + 2 * i] = render->color_att[i].resolve_iview;
       }
+      bool has_alias_bit = false;
       for (unsigned i = 0; i < 4 + 2 * render->color_att_count; ++i) {
          const struct vk_image *image = views[i] ? views[i]->vk.image : NULL;
          if (!image)
@@ -6877,18 +6919,41 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
          render->att_bloom |= hk_image_att_bloom(image);
-         if (hk_image_mem_may_alias_buffer(hk_img)) {
+         if (hk_img->swapchain_memory)
+            continue;
+         if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
+            has_alias_bit = true;
+         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+                    (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
-         } else if (!hk_img->swapchain_memory &&
-                    (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
-            render->m5_attachments_alias_image = true;
          }
       }
-      if (render->m5_attachments_alias_image &&
-          !render->m5_attachments_reach_memory &&
-          !cmd->sync.has_alias_image_render) {
-         cmd->sync.has_alias_image_render = true;
-         cmd->sync.buffer_alias_mem_gen = alias_gen;
+      if (unlikely(has_alias_bit)) {
+         uint32_t alias_gen = 0;
+         if (!cmd->sync.has_alias_image_render) {
+            alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         }
+         for (unsigned i = 0; i < 4 + 2 * render->color_att_count; ++i) {
+            const struct vk_image *image = views[i] ? views[i]->vk.image : NULL;
+            if (!image)
+               continue;
+            const struct hk_image *hk_img =
+               container_of(image, struct hk_image, vk);
+            if (!hk_img->swapchain_memory &&
+                (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
+               if (hk_image_mem_may_alias_buffer(hk_img))
+                  render->m5_attachments_reach_memory = true;
+               else
+                  render->m5_attachments_alias_image = true;
+            }
+         }
+         if (render->m5_attachments_alias_image &&
+             !render->m5_attachments_reach_memory &&
+             !cmd->sync.has_alias_image_render) {
+            cmd->sync.has_alias_image_render = true;
+            cmd->sync.buffer_alias_mem_gen = alias_gen;
+         }
       }
    }
    render->g17p_zls_elide_mask = 0;
