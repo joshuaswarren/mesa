@@ -846,6 +846,18 @@ static_assert(HK_AGX3_REFIT_TOP_GROUP_SIZE == HK_AGX3_REFIT_TOP_LANES &&
               "GEN1 refit top scheduling constants");
 
 const uint32_t *
+hk_gen1_agx3_plan_spirv(bool fused, bool pairs, size_t *size_B)
+{
+   if (fused) {
+      *size_B = pairs ? sizeof(agx3_plan_fused_pairs_spv)
+                      : sizeof(agx3_plan_fused_spv);
+      return pairs ? agx3_plan_fused_pairs_spv : agx3_plan_fused_spv;
+   }
+   *size_B = pairs ? sizeof(agx3_plan_pairs_spv) : sizeof(agx3_plan_spv);
+   return pairs ? agx3_plan_pairs_spv : agx3_plan_spv;
+}
+
+const uint32_t *
 hk_gen1_agx3_node_encoder_spirv(bool pairs, size_t *size_B)
 {
    *size_B = pairs ? sizeof(agx3_node_pairs_spv) : sizeof(agx3_node_spv);
@@ -1164,12 +1176,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
       }
       const bool last_phase = phase + 1 == plan_phases;
+      const bool need_indirect =
+         hk_agx3_plan_barrier_needs_indirect(last_phase, any_unfused);
       vk_common_CmdPipelineBarrier(
          command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         last_phase ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
-                    : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-         0, 1, last_phase ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
+         need_indirect ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                       : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+         0, 1, need_indirect ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
    }
 
    /* Large TLAS builds still rely on the envelope pass to clear the instance
@@ -1281,11 +1295,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
          }
       }
+      /* Step 0 runs TLAS envelopes (clearing the pointer table) and BLAS node
+       * encoding; neither writes the indirect dispatch buffer written during
+       * planning, so step 1 only needs compute-to-compute visibility. */
       if (step == 0 && any_need_step_barrier)
          vk_common_CmdPipelineBarrier(
             command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-            0, 1, &barrier, 0, NULL, 0, NULL);
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &compute_barrier, 0, NULL, 0, NULL);
    }
    return VK_SUCCESS;
 }

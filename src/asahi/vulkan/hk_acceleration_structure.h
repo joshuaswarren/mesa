@@ -40,6 +40,7 @@ VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
  * GEN1 also has a triangle-pair encoder, M5 a batched one. */
 const uint32_t *hk_agx3_node_encoder_spirv(enum agx_chip chip, size_t *size_B);
 const uint32_t *hk_agx3_refit_spirv(enum agx_chip chip, size_t *size_B);
+const uint32_t *hk_gen1_agx3_plan_spirv(bool fused, bool pairs, size_t *size_B);
 const uint32_t *hk_gen1_agx3_node_encoder_spirv(bool pairs, size_t *size_B);
 /* A GEN1 leaf or refit encoder program and its pipeline name. */
 struct hk_gen1_program {

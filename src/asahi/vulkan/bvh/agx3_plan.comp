@@ -388,41 +388,57 @@ count_fused(uint id)
 void
 classify_fused(uint id)
 {
-   uint parent = s_parent[id];
-   uint leaf_count = s_leaf_count[id];
    uint root = root_index();
    bool allow_update = (args.build_flags & 1u) != 0u;
-   if (id != root && parent == 0xffffffffu) {
-      if (allow_update)
+   bool selected = false;
+   uint depth = 0u;
+   if (id < args.node_bound) {
+      uint parent = s_parent[id];
+      uint leaf_count = s_leaf_count[id];
+      bool active_node = (id == root) || (parent != 0xffffffffu);
+      if (active_node && id != root && leaf_count <= 8u &&
+          s_leaf_count[parent] <= 8u)
+         active_node = false;
+      if (active_node) {
+         uint cursor = id;
+         while (cursor != root) {
+            if (depth++ >= args.node_bound) {
+               fail(HK_AGX3_PLAN_CYCLE);
+               active_node = false;
+               break;
+            }
+            cursor = s_parent[cursor];
+            if (cursor >= args.node_bound) {
+               fail(HK_AGX3_PLAN_INDEX);
+               active_node = false;
+               break;
+            }
+         }
+      }
+      if (active_node) {
+         selected = id == root || leaf_count <= 8u || depth % 3u == 0u;
+         if (!selected && allow_update) {
+            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
+            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
+         }
+      } else if (allow_update) {
          DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-      return; /* inactive IR leaf */
+      }
    }
-   if (id != root && leaf_count <= 8u && s_leaf_count[parent] <= 8u) {
-      if (allow_update)
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
+   uvec4 sel_ballot = subgroupBallot(selected);
+   uint sel_count = subgroupBallotBitCount(sel_ballot);
+   uint job_base = 0u;
+   if (sel_count != 0u) {
+      if (subgroupElect())
+         job_base = atomicAdd(s_job_count, sel_count);
+      job_base = subgroupBroadcastFirst(job_base);
+   }
+   uint max_d = subgroupMax(selected ? (depth + 2u) / 3u + 1u : 0u);
+   if (subgroupElect() && max_d != 0u)
+      atomicMax(s_depth, max_d);
+   if (!selected)
       return;
-   }
-   uint cursor = id, depth = 0;
-   while (cursor != root) {
-      if (depth++ >= args.node_bound) {
-         fail(HK_AGX3_PLAN_CYCLE);
-         return;
-      }
-      cursor = s_parent[cursor];
-      if (cursor >= args.node_bound) {
-         fail(HK_AGX3_PLAN_INDEX);
-         return;
-      }
-   }
-   bool selected = id == root || leaf_count <= 8u || depth % 3u == 0u;
-   if (!selected) {
-      if (allow_update) {
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-      }
-      return;
-   }
-   uint job = atomicAdd(s_job_count, 1u);
+   uint job = job_base + subgroupBallotExclusiveBitCount(sel_ballot);
    if (job >= args.node_bound) {
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
@@ -441,71 +457,95 @@ classify_fused(uint id)
 #endif
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = job;
    }
-   atomicMax(s_depth, (depth + 2u) / 3u + 1u);
 }
 
 void
 emit_fused(uint id)
 {
-   uint my_job = s_job[id] & HK_AGX3_FUSED_NO_JOB;
-   if (my_job == HK_AGX3_FUSED_NO_JOB)
-      return;
-   uint leaf_count = s_leaf_count[id];
-   bool leaf = leaf_count <= 8u;
-   uint stack[9], level[9], selected[8], sp = 1, count = 0, steps = 0;
-   stack[0] = id;
-   level[0] = 0;
-   while (sp != 0) {
-      if (++steps > args.node_bound * 2u) {
-         fail(HK_AGX3_PLAN_CYCLE);
-         return;
-      }
-      uint current = stack[--sp], d = level[sp];
+   bool active_emit = false;
+   bool leaf = false;
+   uint my_job = HK_AGX3_FUSED_NO_JOB;
+   uint selected[8];
+   uint count = 0u;
+   uint slots = 0u;
+   if (id < args.node_bound) {
+      my_job = s_job[id] & HK_AGX3_FUSED_NO_JOB;
+      if (my_job != HK_AGX3_FUSED_NO_JOB) {
+         uint leaf_count = s_leaf_count[id];
+         leaf = leaf_count <= 8u;
+         uint stack[9], level[9], sp = 1, steps = 0;
+         stack[0] = id;
+         level[0] = 0;
+         bool ok = true;
+         while (sp != 0) {
+            if (++steps > args.node_bound * 2u) {
+               fail(HK_AGX3_PLAN_CYCLE);
+               ok = false;
+               break;
+            }
+            uint current = stack[--sp], d = level[sp];
 #ifdef HK_AGX3_PLAN_PAIRS
-      bool end = leaf ? current < args.leaf_bound || is_pair(current)
-                      : current != id &&
+            bool end = leaf ? current < args.leaf_bound || is_pair(current)
+                            : current != id &&
 #else
-      bool end = leaf ? current < args.leaf_bound
-                      : current != id &&
+            bool end = leaf ? current < args.leaf_bound
+                            : current != id &&
 #endif
-                           (s_leaf_count[current] <= 8u || d == 3u);
-      if (end) {
-         if (count == 8) {
-            fail(HK_AGX3_PLAN_SHAPE);
-            return;
-         }
-         selected[count++] = current;
-      } else {
-         /* Stack is LIFO; visit the common builder's left child first. */
-         uint c1 = uint(s_child1[current]);
-         uint c0 = uint(s_child0[current]);
-         if (c1 != uint(HK_AGX3_FUSED_NO_CHILD)) {
-            if (sp == 9) {
-               fail(HK_AGX3_PLAN_SHAPE);
-               return;
+                                 (s_leaf_count[current] <= 8u || d == 3u);
+            if (end) {
+               if (count == 8) {
+                  fail(HK_AGX3_PLAN_SHAPE);
+                  ok = false;
+                  break;
+               }
+               selected[count++] = current;
+            } else {
+               /* Stack is LIFO; visit the common builder's left child first. */
+               uint c1 = uint(s_child1[current]);
+               uint c0 = uint(s_child0[current]);
+               if (c1 != uint(HK_AGX3_FUSED_NO_CHILD)) {
+                  if (sp == 9) {
+                     fail(HK_AGX3_PLAN_SHAPE);
+                     ok = false;
+                     break;
+                  }
+                  stack[sp] = c1;
+                  level[sp++] = d + 1;
+               }
+               if (c0 != uint(HK_AGX3_FUSED_NO_CHILD)) {
+                  if (sp == 9) {
+                     fail(HK_AGX3_PLAN_SHAPE);
+                     ok = false;
+                     break;
+                  }
+                  stack[sp] = c0;
+                  level[sp++] = d + 1;
+               }
             }
-            stack[sp] = c1;
-            level[sp++] = d + 1;
          }
-         if (c0 != uint(HK_AGX3_FUSED_NO_CHILD)) {
-            if (sp == 9) {
+         if (ok) {
+            if (count == 0 || (leaf && count != leaf_count)) {
                fail(HK_AGX3_PLAN_SHAPE);
-               return;
+            } else {
+               slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                                  ? 2u * count
+                                  : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                                     ? count : count + (count + 3u) / 4u) : count;
+               active_emit = true;
             }
-            stack[sp] = c0;
-            level[sp++] = d + 1;
          }
       }
    }
-   if (count == 0 || (leaf && count != leaf_count)) {
-      fail(HK_AGX3_PLAN_SHAPE);
-      return;
+   uint total_slots = subgroupAdd(slots);
+   uint slot_base = 0u;
+   if (total_slots != 0u) {
+      if (subgroupElect())
+         slot_base = atomicAdd(s_next_slot, total_slots);
+      slot_base = subgroupBroadcastFirst(slot_base);
    }
-   uint slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                           ? 2u * count
-                           : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                              ? count : count + (count + 3u) / 4u) : count;
-   uint first = atomicAdd(s_next_slot, slots);
+   uint first = slot_base + subgroupExclusiveAdd(slots);
+   if (!active_emit)
+      return;
    if (slots > args.slot_bound || first > args.slot_bound - slots) {
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
@@ -539,8 +579,6 @@ emit_fused(uint id)
          s_root_slot[child_job] = first + c;
       }
    }
-   for (uint c = count; c < 8u; c++)
-      DEREF(job).triangle_offsets[c] = 0u;
 }
 
 void
@@ -634,18 +672,18 @@ main()
    err |= s_error[2];
    error_phase = 3u;
    if (err == 0u) {
-      for (uint id = tid; id < args.node_bound;
-           id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
-         classify_fused(id);
+      for (uint base = 0u; base < args.node_bound;
+           base += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
+         classify_fused(base + tid);
    }
    barrier();
 
    err |= s_error[3];
    error_phase = 4u;
    if (err == 0u) {
-      for (uint id = tid; id < args.node_bound;
-           id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
-         emit_fused(id);
+      for (uint base = 0u; base < args.node_bound;
+           base += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
+         emit_fused(base + tid);
    }
    barrier();
 
