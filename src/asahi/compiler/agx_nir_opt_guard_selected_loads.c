@@ -71,6 +71,9 @@ static bool
 all_uses_in_slice(const nir_def *def, const BITSET_WORD *in_slice,
                   unsigned max_instr_idx)
 {
+   if (list_is_empty(&def->uses))
+      return false;
+
    nir_foreach_use_including_if(use, def) {
       if (nir_src_is_if(use))
          return false;
@@ -161,7 +164,7 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
          unsigned slice_loads = 0;
          unsigned slice_count = chain_len;
          nir_foreach_instr_reverse(cand, block) {
-            if (cand->index >= max_instr_idx)
+            if (cand->index >= max_instr_idx || cand->index >= root->instr.index)
                continue;
             if (BITSET_TEST(in_slice, cand->index))
                continue;

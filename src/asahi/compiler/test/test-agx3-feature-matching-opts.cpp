@@ -1358,3 +1358,97 @@ TEST(FeatureMatchingOpts, ComputeComputingPreambleSkipsUniformDma)
       ralloc_free(b.shader);
    }
 }
+
+/* Dead instructions after a guarded select root must not be pulled into the
+ * guarded `then` branch (where referencing `root` or post-root live defs
+ * violates SSA dominance). */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsIgnoresDeadUsesAfterRoot)
+{
+   nir_builder b = make_compute("guard-selected-loads-dead-after-root");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base_val = nir_iadd_imm(&b, x, 1);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   auto load_ro = [&](nir_def *idx) {
+      nir_def *d = nir_load_agx(&b, 1, 32, base, idx);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(d);
+      nir_intrinsic_set_base(intr, 0);
+      nir_intrinsic_set_format(intr, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_access(
+         intr, (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+      return d;
+   };
+
+   nir_def *ld1 = load_ro(x);
+   nir_def *ld2 = load_ro(nir_iadd_imm(&b, x, 1));
+   nir_def *c1 = nir_ult_imm(&b, ld1, 100);
+   nir_def *c2 = nir_ult_imm(&b, ld2, 100);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+
+   nir_def *after_live = nir_iadd_imm(&b, root, 7);
+   nir_store_agx(&b, after_live, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   /* Dead instructions after `root` referencing `root` and `after_live`. */
+   (void)nir_iadd_imm(&b, root, 11);
+   (void)nir_iadd_imm(&b, after_live, 13);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads dead_after_root");
+   EXPECT_TRUE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads dead_after_root");
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if)
+         ifs++;
+   }
+   EXPECT_EQ(ifs, 1u);
+   ralloc_free(b.shader);
+}
+
+/* Unrelated dead readonly loads in the same block must not inflate the slice
+ * load count and wrap a load-free select chain in a divergent guard branch. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsIgnoresUnrelatedDeadLoads)
+{
+   nir_builder b = make_compute("guard-selected-loads-dead-loads");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *base_val = nir_iadd_imm(&b, x, 1);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   auto load_ro = [&](nir_def *idx) {
+      nir_def *d = nir_load_agx(&b, 1, 32, base, idx);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(d);
+      nir_intrinsic_set_base(intr, 0);
+      nir_intrinsic_set_format(intr, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_access(
+         intr, (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+      return d;
+   };
+
+   /* Two unrelated dead readonly loads. */
+   (void)load_ro(x);
+   (void)load_ro(y);
+
+   /* Pure ALU select chain with zero live loads. */
+   nir_def *c1 = nir_ult_imm(&b, x, 16);
+   nir_def *c2 = nir_ult_imm(&b, y, 16);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+   nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads dead_loads");
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads dead_loads");
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if)
+         ifs++;
+   }
+   EXPECT_EQ(ifs, 0u);
+   ralloc_free(b.shader);
+}
