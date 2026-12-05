@@ -1106,6 +1106,13 @@ hk_mesh_clip_m1_1(bool enabled, const struct vk_graphics_pipeline_state *state)
            state->vp->depth_clip_negative_one_to_one);
 }
 
+static inline bool
+hk_lazy_border_min_lod_supported(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) ||
+          agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
+}
+
 static void
 hk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -1170,11 +1177,11 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &clip_m1_1, sizeof(clip_m1_1));
    }
 
-   /* Whether G17P and M5 shaders compile the custom-border emulation in
+   /* Whether shaders compile custom-border and image-view minLod emulation in
     * (hk_compile_shader_impl): a cached shader was compiled the same way. */
    struct hk_physical_device *pdev =
       container_of(device, struct hk_physical_device, vk);
-   if (agx_chip_native_or_m5(pdev->dev.chip)) {
+   if (hk_lazy_border_min_lod_supported(pdev->dev.chip)) {
       const uint32_t border = p_atomic_read(&pdev->border_emulation);
       _mesa_blake3_update(&blake3_ctx, &border, sizeof(border));
       const uint32_t min_lod = p_atomic_read(&pdev->min_lod_emulation);
@@ -7565,7 +7572,7 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
 {
    struct hk_instance *instance =
       hk_physical_device_instance(hk_device_physical(dev));
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return hk_lazy_border_min_lod_supported(dev->dev.chip) &&
           instance->drirc.misc.image_view_min_lod &&
           (features & HK_FEAT_IMAGE_VIEW_MIN_LOD) &&
           !nir->info.internal;
@@ -13896,15 +13903,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
 
-   /* G17P and M5 compile the custom-border emulation in only once the
-    * physical device has a sampler that needs it (hk_CreateSampler). Until
-    * then, drop its branches and keep this NIR to compile the emulating twin
-    * from. A shader whose emulation lost the shape it was built with keeps
-    * it. */
+   /* Compile the custom-border emulation in only once the physical device has
+    * a sampler that needs it (hk_CreateSampler). Until then, drop its branches
+    * and keep this NIR to compile the emulating twin from. A shader whose
+    * emulation lost the shape it was built with keeps it. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool border_emulating = false;
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (hk_lazy_border_min_lod_supported(dev->dev.chip)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
       util_dynarray_init(&ifs, NULL);
