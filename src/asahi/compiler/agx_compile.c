@@ -21442,6 +21442,242 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    return true;
 }
 
+static bool
+agx3_post_dma_alu_only_used_by_fadd(const nir_alu_instr *alu)
+{
+   nir_foreach_use_including_if(src, &alu->def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         return false;
+
+      nir_op op = nir_instr_as_alu(use)->op;
+      if (op != nir_op_fadd && op != nir_op_fsub)
+         return false;
+   }
+
+   return true;
+}
+
+/* Strict block eligibility check for late post-DMA select folding on the
+ * !form_preamble path. Unlike nir_opt_peephole_select:
+ * - nir_selection_control_flatten never overrides the 16-op or cheap-ALU caps;
+ * - execution-mask-sensitive, subgroup, convergent, derivative, discard, and
+ *   indirect-load intrinsics are never hoisted out of a branch.
+ */
+static bool
+agx3_post_dma_select_block_ok(nir_block *block, unsigned *count)
+{
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         break;
+
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+         switch (intrin->intrinsic) {
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_interpolated_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_input_vertex:
+            if (!nir_src_is_const(intrin->src[1]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_constant:
+            if (!nir_src_is_const(intrin->src[0]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_uniform:
+         case nir_intrinsic_load_preamble:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_view_index:
+         case nir_intrinsic_load_layer_id:
+         case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_load_pixel_coord:
+         case nir_intrinsic_load_frag_coord_xy:
+         case nir_intrinsic_load_frag_coord_z:
+         case nir_intrinsic_load_frag_coord_w:
+         case nir_intrinsic_load_frag_coord_w_rcp:
+         case nir_intrinsic_load_sample_pos:
+         case nir_intrinsic_load_sample_pos_or_center:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_vertex_id_zero_base:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_base_instance:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_draw_id:
+         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_is_helper_invocation:
+            break;
+
+         default:
+            /* Reject ballot, vote, shuffle, quad, elect, read_invocation,
+             * derivatives, discard/demote, stores, atomics, barriers, etc. */
+            return false;
+         }
+         break;
+      }
+
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         bool movelike = false;
+
+         switch (alu->op) {
+         case nir_op_mov:
+         case nir_op_fneg:
+         case nir_op_ineg:
+         case nir_op_fabs:
+         case nir_op_iabs:
+         case nir_op_vec2:
+         case nir_op_vec3:
+         case nir_op_vec4:
+         case nir_op_vec5:
+         case nir_op_vec8:
+         case nir_op_vec16:
+            movelike = true;
+            break;
+
+         case nir_op_fcos:
+         case nir_op_ftanh:
+         case nir_op_fdiv:
+         case nir_op_fexp2:
+         case nir_op_flog2:
+         case nir_op_fmod:
+         case nir_op_fpow:
+         case nir_op_frcp:
+         case nir_op_frem:
+         case nir_op_frsq:
+         case nir_op_fsin:
+         case nir_op_idiv:
+         case nir_op_imod:
+         case nir_op_irem:
+         case nir_op_udiv:
+         case nir_op_umod:
+            return false;
+
+         default:
+            break;
+         }
+
+         if (alu->op != nir_op_fsat && !movelike) {
+            if ((alu->op != nir_op_fmul && alu->op != nir_op_fmulz) ||
+                !agx3_post_dma_alu_only_used_by_fadd(alu)) {
+               (*count)++;
+               if (*count > 16)
+                  return false;
+            }
+         }
+         break;
+      }
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+agx3_nir_opt_post_dma_select(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block_safe(block, impl) {
+         if (nir_cf_node_is_first(&block->cf_node))
+            continue;
+
+         nir_cf_node *prev_node = nir_cf_node_prev(&block->cf_node);
+         if (prev_node->type != nir_cf_node_if)
+            continue;
+
+         nir_block *prev_block =
+            nir_cf_node_as_block(nir_cf_node_prev(prev_node));
+         if (nir_block_ends_in_return_or_halt(prev_block))
+            continue;
+
+         nir_if *if_stmt = nir_cf_node_as_if(prev_node);
+         if (if_stmt->control == nir_selection_control_dont_flatten)
+            continue;
+
+         nir_block *then_block = nir_if_first_then_block(if_stmt);
+         nir_block *else_block = nir_if_first_else_block(if_stmt);
+         if (nir_if_last_then_block(if_stmt) != then_block ||
+             nir_if_last_else_block(if_stmt) != else_block)
+            continue;
+
+         unsigned count = 0;
+         if (!agx3_post_dma_select_block_ok(then_block, &count) ||
+             !agx3_post_dma_select_block_ok(else_block, &count) ||
+             count > 16)
+            continue;
+
+         nir_foreach_instr_safe(instr, then_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_instr_safe(instr, else_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_phi_safe(phi, block) {
+            nir_alu_instr *sel = nir_alu_instr_create(nir, nir_op_bcsel);
+            sel->src[0].src = nir_src_for_ssa(if_stmt->condition.ssa);
+            memset(sel->src[0].swizzle, 0, sizeof(sel->src[0].swizzle));
+
+            assert(exec_list_length(&phi->srcs) == 2);
+            nir_foreach_phi_src(src, phi) {
+               assert(src->pred == then_block || src->pred == else_block);
+               unsigned idx = src->pred == then_block ? 1 : 2;
+               sel->src[idx].src = nir_src_for_ssa(src->src.ssa);
+            }
+
+            nir_def_init(&sel->instr, &sel->def, phi->def.num_components,
+                         phi->def.bit_size);
+            nir_def_rewrite_uses(&phi->def, &sel->def);
+            nir_instr_insert_before(&phi->instr, &sel->instr);
+            nir_instr_remove(&phi->instr);
+         }
+
+         nir_cf_node_remove(&if_stmt->cf_node);
+         impl_progress = true;
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
+}
+
 /* AGX_G17P_DISCARD_WORD.
  *
  * At one sample the AGX3B coverage update reads only bit 0 of TARGET and LIVE
@@ -22489,15 +22725,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        agx3_nir_lower_uniform_dma(nir, key, info)) {
       post_opt_progress = true;
       bool dma_folded = false;
-      if (!agx_nir_is_single_block(nir)) {
-         const nir_opt_peephole_select_options dma_select_options = {
-            .limit = 16,
-            .expensive_alu_ok = false,
-            .expensive_limit = 0,
-         };
-         NIR_PASS(dma_folded, nir, nir_opt_peephole_select,
-                  &dma_select_options);
-      }
+      if (!agx_nir_is_single_block(nir))
+         NIR_PASS(dma_folded, nir, agx3_nir_opt_post_dma_select);
       if (dma_folded) {
          if (is_agx3b)
             NIR_PASS(_, nir, agx_nir_scalarize_int64);
