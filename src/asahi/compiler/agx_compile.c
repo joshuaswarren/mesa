@@ -13798,6 +13798,111 @@ agx_nir_opt_redundant_shift_masks(nir_shader *shader)
 }
 
 static void
+agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
+                           bool agx3b, bool m5, bool g18_scans,
+                           bool agx3_compute_opts, bool late_single_block,
+                           bool late_progress)
+{
+   bool progress;
+
+   /* Do remaining lowering late, since this inserts &s for shifts so we want to
+    * do it after fusing constant shifts. Constant folding will clean up.
+    */
+   /* Share shifted high-half bitfield extracts before extract16_bfe folds
+    * them into separate IC-pipe bfeil ops. */
+   if (agx2_late || byte_indices || m5)
+      NIR_PASS(late_progress, nir, agx_nir_opt_half_bitfield_extract);
+
+   /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
+    * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
+   NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
+   NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
+   if (g18_scans)
+      NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
+   NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
+   if (agx3_compute_opts) {
+      bool fused_selects = false;
+      for (unsigned iter = 0; iter < 4; ++iter) {
+         bool p = false;
+         NIR_PASS(p, nir, agx_nir_fuse_selects);
+         fused_selects |= p;
+         late_progress |= p;
+         if (!p)
+            break;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      NIR_PASS(late_progress, nir, agx_nir_fold_const_select_alu);
+      if (fused_selects)
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+      NIR_PASS(_, nir, nir_opt_dce);
+      /* The packed form is emitted final: its byte extract has an in-range
+       * offset, so no shift lowering applies. Running the main
+       * nir_opt_algebraic here, after nir_opt_algebraic_late, would undo the
+       * late forms of the whole shader (every isub splits back into an ineg
+       * plus an iadd). */
+      bool packed_lut = false;
+      NIR_PASS(packed_lut, nir, agx_nir_opt_pack_byte_lut_select);
+      if (packed_lut) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      /* agx_nir_fuse_selects hoists negations out of select trees for a
+       * downstream add to absorb; nir_opt_algebraic_late, which forms isub,
+       * has already run, so make those adds subtracts here. */
+      NIR_PASS(late_progress, nir, agx_nir_fold_ineg_add);
+   } else {
+      NIR_PASS(late_progress, nir, agx_nir_fuse_selects);
+   }
+   if (late_progress) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
+   NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+
+   /* Cleanup optimizations */
+   nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
+                               nir_move_load_input | nir_move_load_frag_coord |
+                               nir_move_comparisons | nir_move_copies |
+                               nir_move_load_ssbo | nir_move_alu;
+   if (agx_has_derivative_in_control_flow(nir))
+      move_all &= ~(nir_move_load_input | nir_move_load_frag_coord |
+                    nir_move_alu);
+
+   /* Sinking an AGX3 buffer load into the arm that reads it saves the load when
+    * the arm is skipped. Sink leaves it at the top of that block; moving it on
+    * to its use would make each load wait alone instead of overlapping.
+    */
+   NIR_PASS(_, nir, nir_opt_sink,
+            (agx3b || m5) ? move_all : move_all & ~nir_move_load_ssbo);
+   if (!late_single_block && (agx3b || m5) && !g18_scans)
+      NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
+   /* Do not move inputs/UBOs down into the tilebuffer interlock critical
+    * section (load_local_pixel_agx / wait_pix #8 .. pixrel). */
+   nir_move_options move_late = move_all & ~nir_move_load_ssbo;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.uses_fbfetch_output)
+      move_late &= ~(nir_move_load_input | nir_move_load_frag_coord |
+                     nir_move_load_ubo);
+   NIR_PASS(_, nir, nir_opt_move, move_late);
+   NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
+
+   /* After lowering phis to scalar, we must copy prop/DCE for correctness. RA
+    * can't deal with dead phis.
+    */
+   do {
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      progress = false;
+   } while (progress);
+}
+
+static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  bool byte_indices, bool discard_word, bool m5,
                  bool g18_scans, bool g18_ftz, bool checked_offsets,
@@ -14629,101 +14734,9 @@ pre_preamble:
       nir_index_ssa_defs(impl);
    }
 
-   /* Do remaining lowering late, since this inserts &s for shifts so we want to
-    * do it after fusing constant shifts. Constant folding will clean up.
-    */
-   /* Share shifted high-half bitfield extracts before extract16_bfe folds
-    * them into separate IC-pipe bfeil ops. */
-   if (agx2_late || byte_indices || m5)
-      NIR_PASS(late_progress, nir, agx_nir_opt_half_bitfield_extract);
-
-   /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
-    * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
-   NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
-   NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
-   NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
-   if (g18_scans)
-      NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
-   NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
-   if (agx3_compute_opts) {
-      bool fused_selects = false;
-      for (unsigned iter = 0; iter < 4; ++iter) {
-         bool p = false;
-         NIR_PASS(p, nir, agx_nir_fuse_selects);
-         fused_selects |= p;
-         late_progress |= p;
-         if (!p)
-            break;
-         NIR_PASS(_, nir, nir_opt_dce);
-      }
-      NIR_PASS(late_progress, nir, agx_nir_fold_const_select_alu);
-      if (fused_selects)
-         NIR_PASS(_, nir, nir_opt_remove_phis);
-      NIR_PASS(_, nir, nir_opt_dce);
-      /* The packed form is emitted final: its byte extract has an in-range
-       * offset, so no shift lowering applies. Running the main
-       * nir_opt_algebraic here, after nir_opt_algebraic_late, would undo the
-       * late forms of the whole shader (every isub splits back into an ineg
-       * plus an iadd). */
-      bool packed_lut = false;
-      NIR_PASS(packed_lut, nir, agx_nir_opt_pack_byte_lut_select);
-      if (packed_lut) {
-         late_progress = true;
-         NIR_PASS(_, nir, nir_opt_copy_prop);
-         NIR_PASS(_, nir, nir_opt_dce);
-      }
-      /* agx_nir_fuse_selects hoists negations out of select trees for a
-       * downstream add to absorb; nir_opt_algebraic_late, which forms isub,
-       * has already run, so make those adds subtracts here. */
-      NIR_PASS(late_progress, nir, agx_nir_fold_ineg_add);
-   } else {
-      NIR_PASS(late_progress, nir, agx_nir_fuse_selects);
-   }
-   if (late_progress) {
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_dce);
-      NIR_PASS(_, nir, nir_opt_cse);
-   }
-   NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
-   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-
-   /* Cleanup optimizations */
-   nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
-                               nir_move_load_input | nir_move_load_frag_coord |
-                               nir_move_comparisons | nir_move_copies |
-                               nir_move_load_ssbo | nir_move_alu;
-   if (agx_has_derivative_in_control_flow(nir))
-      move_all &= ~(nir_move_load_input | nir_move_load_frag_coord |
-                    nir_move_alu);
-
-   /* Sinking an AGX3 buffer load into the arm that reads it saves the load when
-    * the arm is skipped. Sink leaves it at the top of that block; moving it on
-    * to its use would make each load wait alone instead of overlapping.
-    */
-   NIR_PASS(_, nir, nir_opt_sink,
-            (agx3b || m5) ? move_all : move_all & ~nir_move_load_ssbo);
-   if (!late_single_block && (agx3b || m5) && !g18_scans)
-      NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
-   /* Do not move inputs/UBOs down into the tilebuffer interlock critical
-    * section (load_local_pixel_agx / wait_pix #8 .. pixrel). */
-   nir_move_options move_late = move_all & ~nir_move_load_ssbo;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       nir->info.fs.uses_fbfetch_output)
-      move_late &= ~(nir_move_load_input | nir_move_load_frag_coord |
-                     nir_move_load_ubo);
-   NIR_PASS(_, nir, nir_opt_move, move_late);
-   NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
-
-   /* After lowering phis to scalar, we must copy prop/DCE for correctness. RA
-    * can't deal with dead phis.
-    */
-   do {
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      progress = false;
-   } while (progress);
+   agx_optimize_nir_late_tail(nir, agx2_late, byte_indices, agx3b, m5,
+                              g18_scans, agx3_compute_opts, late_single_block,
+                              late_progress);
 
    if ((agx2_late || byte_indices || m5) &&
        nir->info.stage == MESA_SHADER_COMPUTE) {
@@ -21430,6 +21443,242 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    return true;
 }
 
+static bool
+agx3_post_dma_alu_only_used_by_fadd(const nir_alu_instr *alu)
+{
+   nir_foreach_use_including_if(src, &alu->def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         return false;
+
+      nir_op op = nir_instr_as_alu(use)->op;
+      if (op != nir_op_fadd && op != nir_op_fsub)
+         return false;
+   }
+
+   return true;
+}
+
+/* Strict block eligibility check for late post-DMA select folding on the
+ * !form_preamble path. Unlike nir_opt_peephole_select:
+ * - nir_selection_control_flatten never overrides the 16-op or cheap-ALU caps;
+ * - execution-mask-sensitive, subgroup, convergent, derivative, discard, and
+ *   indirect-load intrinsics are never hoisted out of a branch.
+ */
+static bool
+agx3_post_dma_select_block_ok(nir_block *block, unsigned *count)
+{
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         break;
+
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+         switch (intrin->intrinsic) {
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_interpolated_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_input_vertex:
+            if (!nir_src_is_const(intrin->src[1]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_constant:
+            if (!nir_src_is_const(intrin->src[0]) ||
+                !nir_instr_can_speculate(&intrin->instr))
+               return false;
+            break;
+
+         case nir_intrinsic_load_uniform:
+         case nir_intrinsic_load_preamble:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_view_index:
+         case nir_intrinsic_load_layer_id:
+         case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_load_pixel_coord:
+         case nir_intrinsic_load_frag_coord_xy:
+         case nir_intrinsic_load_frag_coord_z:
+         case nir_intrinsic_load_frag_coord_w:
+         case nir_intrinsic_load_frag_coord_w_rcp:
+         case nir_intrinsic_load_sample_pos:
+         case nir_intrinsic_load_sample_pos_or_center:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_vertex_id_zero_base:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_base_instance:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_draw_id:
+         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_is_helper_invocation:
+            break;
+
+         default:
+            /* Reject ballot, vote, shuffle, quad, elect, read_invocation,
+             * derivatives, discard/demote, stores, atomics, barriers, etc. */
+            return false;
+         }
+         break;
+      }
+
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         bool movelike = false;
+
+         switch (alu->op) {
+         case nir_op_mov:
+         case nir_op_fneg:
+         case nir_op_ineg:
+         case nir_op_fabs:
+         case nir_op_iabs:
+         case nir_op_vec2:
+         case nir_op_vec3:
+         case nir_op_vec4:
+         case nir_op_vec5:
+         case nir_op_vec8:
+         case nir_op_vec16:
+            movelike = true;
+            break;
+
+         case nir_op_fcos:
+         case nir_op_ftanh:
+         case nir_op_fdiv:
+         case nir_op_fexp2:
+         case nir_op_flog2:
+         case nir_op_fmod:
+         case nir_op_fpow:
+         case nir_op_frcp:
+         case nir_op_frem:
+         case nir_op_frsq:
+         case nir_op_fsin:
+         case nir_op_idiv:
+         case nir_op_imod:
+         case nir_op_irem:
+         case nir_op_udiv:
+         case nir_op_umod:
+            return false;
+
+         default:
+            break;
+         }
+
+         if (alu->op != nir_op_fsat && !movelike) {
+            if ((alu->op != nir_op_fmul && alu->op != nir_op_fmulz) ||
+                !agx3_post_dma_alu_only_used_by_fadd(alu)) {
+               (*count)++;
+               if (*count > 16)
+                  return false;
+            }
+         }
+         break;
+      }
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+agx3_nir_opt_post_dma_select(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block_safe(block, impl) {
+         if (nir_cf_node_is_first(&block->cf_node))
+            continue;
+
+         nir_cf_node *prev_node = nir_cf_node_prev(&block->cf_node);
+         if (prev_node->type != nir_cf_node_if)
+            continue;
+
+         nir_block *prev_block =
+            nir_cf_node_as_block(nir_cf_node_prev(prev_node));
+         if (nir_block_ends_in_return_or_halt(prev_block))
+            continue;
+
+         nir_if *if_stmt = nir_cf_node_as_if(prev_node);
+         if (if_stmt->control == nir_selection_control_dont_flatten)
+            continue;
+
+         nir_block *then_block = nir_if_first_then_block(if_stmt);
+         nir_block *else_block = nir_if_first_else_block(if_stmt);
+         if (nir_if_last_then_block(if_stmt) != then_block ||
+             nir_if_last_else_block(if_stmt) != else_block)
+            continue;
+
+         unsigned count = 0;
+         if (!agx3_post_dma_select_block_ok(then_block, &count) ||
+             !agx3_post_dma_select_block_ok(else_block, &count) ||
+             count > 16)
+            continue;
+
+         nir_foreach_instr_safe(instr, then_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_instr_safe(instr, else_block) {
+            exec_node_remove(&instr->node);
+            instr->block = prev_block;
+            exec_list_push_tail(&prev_block->instr_list, &instr->node);
+         }
+
+         nir_foreach_phi_safe(phi, block) {
+            nir_alu_instr *sel = nir_alu_instr_create(nir, nir_op_bcsel);
+            sel->src[0].src = nir_src_for_ssa(if_stmt->condition.ssa);
+            memset(sel->src[0].swizzle, 0, sizeof(sel->src[0].swizzle));
+
+            assert(exec_list_length(&phi->srcs) == 2);
+            nir_foreach_phi_src(src, phi) {
+               assert(src->pred == then_block || src->pred == else_block);
+               unsigned idx = src->pred == then_block ? 1 : 2;
+               sel->src[idx].src = nir_src_for_ssa(src->src.ssa);
+            }
+
+            nir_def_init(&sel->instr, &sel->def, phi->def.num_components,
+                         phi->def.bit_size);
+            nir_def_rewrite_uses(&phi->def, &sel->def);
+            nir_instr_insert_before(&phi->instr, &sel->instr);
+            nir_instr_remove(&phi->instr);
+         }
+
+         nir_cf_node_remove(&if_stmt->cf_node);
+         impl_progress = true;
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
+}
+
 /* AGX_G17P_DISCARD_WORD.
  *
  * At one sample the AGX3B coverage update reads only bit 0 of TARGET and LIVE
@@ -22468,14 +22717,37 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(post_opt_progress, nir, agx_nir_lower_imul64,
                native_wide_product);
 
-   nir->options = original_options;
-
-   /* AGX_G17P_UNIFORM_DMA: only when no preamble is formed. */
+   /* AGX_G17P_UNIFORM_DMA: only when no preamble is formed. Turning UBO loads
+    * inside compact short-circuit branches into load_preamble makes those
+    * branches trivial; fold only small, cheap-ALU branches so large or
+    * expensive-ALU biased guards stay branched, while keeping agx3_options
+    * active for int64 lowering and restoring original_options below. */
    if (is_agx3 && key->g17p_uniform_dma && !form_preamble &&
        agx3_nir_lower_uniform_dma(nir, key, info)) {
       post_opt_progress = true;
-      NIR_PASS(_, nir, nir_opt_dce);
+      bool dma_folded = false;
+      if (!agx_nir_is_single_block(nir))
+         NIR_PASS(dma_folded, nir, agx3_nir_opt_post_dma_select);
+      if (dma_folded) {
+         if (is_agx3b)
+            NIR_PASS(_, nir, agx_nir_scalarize_int64);
+         NIR_PASS(_, nir, nir_lower_int64);
+         const bool post_dma_m5 =
+            key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+         const bool post_dma_compute_opts =
+            (is_agx3b || post_dma_m5) && !key->dev.emit_agx3d &&
+            mesa_shader_stage_is_compute(nir->info.stage);
+         agx_optimize_nir_late_tail(nir, false, is_agx3b, is_agx3b,
+                                    post_dma_m5, key->dev.emit_agx3d,
+                                    post_dma_compute_opts,
+                                    agx_nir_is_single_block(nir), true);
+         nir_divergence_analysis(nir);
+      } else {
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
+
+   nir->options = original_options;
 
    /* Late NIR cleanup can remove main-program uses of values exported by
     * preamble extraction. Preserve their SSA uses inside the CProg, while

@@ -3786,3 +3786,319 @@ TEST(AGX3VisionOpts, SingleArmLoopUnswitchNegativeControls)
       ralloc_free(b.shader);
    }
 }
+
+TEST(AGX3VisionOpts, UniformDmaNoPreambleFoldsShortCircuitIf)
+{
+   /* When !form_preamble lowers a uniform-DMA load inside a compact
+    * short-circuit branch into load_preamble, post-DMA peephole select must
+    * fold the now-trivial branch into a select rather than leaving control
+    * flow around load_preamble. */
+   auto compile_once = [](enum agx_chip chip, bool dont_flatten, bool biased) {
+      nir_builder b = make_compute_shader("uniform_dma_peephole");
+      nir_def *raw_gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *gid = biased ? nir_iadd_imm(&b, raw_gid, -128) : raw_gid;
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, gid, 0));
+      if (dont_flatten)
+         nif->control = nir_selection_control_dont_flatten;
+      nir_def *limit =
+         nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 8));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(limit), 4, 0);
+      nir_def *oob = nir_ige(&b, gid, limit);
+      nir_push_else(&b, nif);
+      nir_def *t = nir_imm_true(&b);
+      nir_pop_if(&b, nif);
+
+      nir_def *oob_phi = nir_if_phi(&b, oob, t);
+      nir_def *res = nir_bcsel(&b, oob_phi,
+                               nir_imm_int(&b, 0x11111111u),
+                               nir_imm_int(&b, 0x22222222u));
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, res,
+         nir_iadd(&b, out, nir_imul_imm(&b, nir_u2u64(&b, raw_gid), 4)));
+      nir_intrinsic_set_align(st, 4, 0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.agx3_uniform_dma_count, 0u);
+      std::vector<uint8_t> bin;
+      if (part.binary)
+         bin.assign((const uint8_t *)part.binary,
+                    (const uint8_t *)part.binary + part.info.binary_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      return bin;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G17P}) {
+      for (bool biased : {false, true}) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(biased);
+         const std::vector<uint8_t> folded = compile_once(chip, false, biased);
+         const std::vector<uint8_t> kept = compile_once(chip, true, biased);
+         EXPECT_FALSE(folded.empty());
+         EXPECT_FALSE(kept.empty());
+         EXPECT_NE(folded, kept);
+         EXPECT_LT(folded.size(), kept.size());
+      }
+   }
+}
+
+TEST(AGX3VisionOpts, UniformDmaNoPreamblePreservesScalarizedVecStore)
+{
+   /* Post-uniform-DMA peephole select and constant folding can introduce vector
+    * bcsel or re-fold vec4 load_const values after agx_optimize_nir's final
+    * scalarization pass. Ensure the !form_preamble uniform-DMA path re-runs
+    * scalarization so vector SSBO/global stores never hit missing allocated_vec
+    * entries in agx_recollect_vector. */
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = make_compute_shader("uniform_dma_vec4_store");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, gid, 0));
+      nir_def *limit =
+         nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 8));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(limit), 4, 0);
+      nir_def *v_then = nir_vec4(&b, limit, nir_imm_int(&b, 2),
+                                 nir_imm_int(&b, 3), nir_imm_int(&b, 4));
+      nir_push_else(&b, nif);
+      nir_def *v_else = nir_imm_ivec4(&b, 10, 20, 30, 40);
+      nir_pop_if(&b, nif);
+
+      nir_def *sel = nir_if_phi(&b, v_then, v_else);
+      nir_def *cvec = nir_imm_ivec4(&b, 1, 2, 3, 4);
+      nir_def *addr0 = nir_iadd(&b, out, nir_imul_imm(&b, nir_u2u64(&b, gid), 32));
+      nir_def *addr1 = nir_iadd_imm(&b, addr0, 16);
+      nir_intrinsic_instr *st0 = nir_store_global(&b, sel, addr0);
+      nir_intrinsic_set_align(st0, 16, 0);
+      nir_intrinsic_instr *st1 = nir_store_global(&b, cvec, addr1);
+      nir_intrinsic_set_align(st1, 16, 0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.agx3_uniform_dma_count, 0u);
+      EXPECT_GT(part.info.binary_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, UniformDmaNoPreambleKeepsExpensiveOrLargeBiasedGuard)
+{
+   /* Negative control for the narrowed post-DMA select fold: branches around
+    * a promoted UBO read that also contain expensive ALU (mode 0: udiv) or
+    * exceed the compact 16-op budget (mode 1) must stay branched. */
+   auto compile_once = [](unsigned mode, bool dont_flatten) {
+      nir_builder b = make_compute_shader("uniform_dma_narrow_neg");
+      nir_def *raw_gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *gid = nir_iadd_imm(&b, raw_gid, -128);
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, gid, 0));
+      if (dont_flatten)
+         nif->control = nir_selection_control_dont_flatten;
+      nir_def *limit =
+         nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 8));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(limit), 4, 0);
+      nir_def *then_val;
+      if (mode == 0) {
+         then_val = nir_udiv(&b, gid, nir_ior_imm(&b, limit, 1));
+      } else {
+         nir_def *v = nir_ixor(&b, gid, limit);
+         for (unsigned i = 0; i < 20; ++i)
+            v = nir_ixor(&b, nir_iadd_imm(&b, v, i + 1), nir_ishl_imm(&b, v, 1));
+         then_val = v;
+      }
+      nir_push_else(&b, nif);
+      nir_def *else_val = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *val = nir_if_phi(&b, then_val, else_val);
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, val,
+         nir_iadd(&b, out, nir_imul_imm(&b, nir_u2u64(&b, raw_gid), 4)));
+      nir_intrinsic_set_align(st, 4, 0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G15G;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.agx3_uniform_dma_count, 0u);
+      std::vector<uint8_t> bin;
+      if (part.binary)
+         bin.assign((const uint8_t *)part.binary,
+                    (const uint8_t *)part.binary + part.info.binary_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      return bin;
+   };
+
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      const std::vector<uint8_t> normal = compile_once(mode, false);
+      const std::vector<uint8_t> kept = compile_once(mode, true);
+      EXPECT_FALSE(normal.empty());
+      EXPECT_EQ(normal, kept);
+   }
+}
+
+TEST(AGX3VisionOpts, UniformDmaNoPreambleKeepsDivergentBallot)
+{
+   /* Late post-DMA select folding must never hoist execution-mask-sensitive
+    * subgroup intrinsics such as ballot out of a divergent branch, even when
+    * uniform DMA makes the guarded constant-buffer load trivial or the if
+    * carries nir_selection_control_flatten. */
+   auto compile_once = [](enum agx_chip chip, nir_selection_control control) {
+      nir_builder b = make_compute_shader("uniform_dma_ballot_neg");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, gid, 16));
+      nif->control = control;
+      nir_def *limit =
+         nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 8));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(limit), 4, 0);
+      nir_def *pred = nir_ult(&b, gid, limit);
+      nir_def *then_val = nir_ballot(&b, 1, 32, pred);
+      nir_push_else(&b, nif);
+      nir_def *else_val = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *val = nir_if_phi(&b, then_val, else_val);
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, val,
+         nir_iadd(&b, out, nir_imul_imm(&b, nir_u2u64(&b, gid), 4)));
+      nir_intrinsic_set_align(st, 4, 0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.agx3_uniform_dma_count, 0u);
+      std::vector<uint8_t> bin;
+      if (part.binary)
+         bin.assign((const uint8_t *)part.binary,
+                    (const uint8_t *)part.binary + part.info.binary_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      return bin;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      const std::vector<uint8_t> normal =
+         compile_once(chip, nir_selection_control_none);
+      const std::vector<uint8_t> flatten =
+         compile_once(chip, nir_selection_control_flatten);
+      const std::vector<uint8_t> kept =
+         compile_once(chip, nir_selection_control_dont_flatten);
+      EXPECT_FALSE(normal.empty());
+      EXPECT_EQ(normal, kept);
+      EXPECT_EQ(flatten, kept);
+   }
+}
+
+TEST(AGX3VisionOpts, UniformDmaNoPreambleKeepsFlattenHintedExpensiveOrLargeGuard)
+{
+   /* nir_selection_control_flatten must not override the late post-DMA pass's
+    * cheap-ALU (mode 0: udiv) or <= 16-op (mode 1) caps. */
+   auto compile_once = [](enum agx_chip chip, unsigned mode,
+                          nir_selection_control control) {
+      nir_builder b = make_compute_shader("uniform_dma_flatten_hint_neg");
+      nir_def *raw_gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *gid = nir_iadd_imm(&b, raw_gid, -128);
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, gid, 0));
+      nif->control = control;
+      nir_def *limit =
+         nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 8));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(limit), 4, 0);
+      nir_def *then_val;
+      if (mode == 0) {
+         then_val = nir_udiv(&b, gid, nir_ior_imm(&b, limit, 1));
+      } else {
+         nir_def *v = nir_ixor(&b, gid, limit);
+         for (unsigned i = 0; i < 20; ++i)
+            v = nir_ixor(&b, nir_iadd_imm(&b, v, i + 1), nir_ishl_imm(&b, v, 1));
+         then_val = v;
+      }
+      nir_push_else(&b, nif);
+      nir_def *else_val = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *val = nir_if_phi(&b, then_val, else_val);
+      nir_intrinsic_instr *st = nir_store_global(
+         &b, val,
+         nir_iadd(&b, out, nir_imul_imm(&b, nir_u2u64(&b, raw_gid), 4)));
+      nir_intrinsic_set_align(st, 4, 0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.agx3_uniform_dma_count, 0u);
+      std::vector<uint8_t> bin;
+      if (part.binary)
+         bin.assign((const uint8_t *)part.binary,
+                    (const uint8_t *)part.binary + part.info.binary_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      return bin;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G17P}) {
+      for (unsigned mode = 0; mode < 2; ++mode) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(mode);
+         const std::vector<uint8_t> flatten =
+            compile_once(chip, mode, nir_selection_control_flatten);
+         const std::vector<uint8_t> kept =
+            compile_once(chip, mode, nir_selection_control_dont_flatten);
+         EXPECT_FALSE(flatten.empty());
+         EXPECT_EQ(flatten, kept);
+      }
+   }
+}
