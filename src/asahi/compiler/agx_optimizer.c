@@ -750,6 +750,11 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16)
       return;
+   /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
+    * expects register/uniform sources on AGX_OPCODE_MOV and immediate values
+    * on AGX_OPCODE_MOV_IMM. Do not inline an immediate into a 64-bit move. */
+   if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_64)
+      return;
    agx_foreach_ssa_src(I, s) {
       agx_index src = I->src[s];
       if (I->op == AGX_OPCODE_INTERSECT_RAY_GEN1 ||
