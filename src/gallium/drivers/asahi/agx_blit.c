@@ -2413,7 +2413,7 @@ agx_g17p_block_buf2img_slot(enum pipe_format format,
       return -1;
 
    /* agx3_tile_store_explicit() admits 8-bit 1/4-channel stores (imgwblk
-    * lane_class 3 -> UNORM8 PBE) and 32-bit 1-channel stores (lane_class 2
+    * lane_class 0 -> UINT8 PBE) and 32-bit 1-channel stores (lane_class 2
     * -> R32_UINT PBE). The shader packs raw source bytes directly into the
     * imageblock with I8/I32 and partial tiles read untouched texels via UINT. */
    int slot = -1;
@@ -2422,12 +2422,12 @@ agx_g17p_block_buf2img_slot(enum pipe_format format,
    switch (ail_pixel_format[format].channels) {
    case AGX_CHANNELS_R8:
       slot = 0;
-      pbe = PIPE_FORMAT_R8_UNORM;
+      pbe = PIPE_FORMAT_R8_UINT;
       tex = PIPE_FORMAT_R8_UINT;
       break;
    case AGX_CHANNELS_R8G8B8A8:
       slot = 1;
-      pbe = PIPE_FORMAT_R8G8B8A8_UNORM;
+      pbe = PIPE_FORMAT_R8G8B8A8_UINT;
       tex = PIPE_FORMAT_R8G8B8A8_UINT;
       break;
    case AGX_CHANNELS_R32:

@@ -31,32 +31,44 @@
 static void
 check_block_buf2img_formats(void)
 {
-   /* Supported 8-bit 1/4-channel (UNORM8 PBE) and 32-bit 1-channel (R32_UINT
-    * PBE) formats map to their canonical PBE view format. */
+   /* Supported 8-bit 1/4-channel (UINT8 PBE matching imgwblk AGX_FORMAT_I8
+    * lane_class 0) and 32-bit 1-channel (R32_UINT PBE matching AGX_FORMAT_I32
+    * lane_class 2) formats map to their canonical integer PBE view format. */
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UNORM) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UINT) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_SNORM) ==
-         PIPE_FORMAT_R8_UNORM);
+         PIPE_FORMAT_R8_UINT);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_SINT) ==
+         PIPE_FORMAT_R8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SRGB) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_B8G8R8A8_UNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SNORM) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_SINT) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UINT) ==
-         PIPE_FORMAT_R8G8B8A8_UNORM);
+         PIPE_FORMAT_R8G8B8A8_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_FLOAT) ==
          PIPE_FORMAT_R32_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_SINT) ==
          PIPE_FORMAT_R32_UINT);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_UINT) ==
          PIPE_FORMAT_R32_UINT);
+
+   /* Every selected PBE format must carry the same ISA format class as the
+    * compute block store shader (I8 for 8-bit formats, I32 for 32-bit). */
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_UNORM)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I8);
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R8G8B8A8_UNORM)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I8);
+   CHECK(ail_pixel_format[agx_g17p_block_buf2img_format(PIPE_FORMAT_R32_FLOAT)]
+            .renderable == (enum pipe_format)AIL_ISA_FORMAT_I32);
 
    /* Formats without an AGX3B explicit tile-store encoding, depth/stencil,
     * block-compressed, 16-byte, and packed formats decline cleanly. */
@@ -216,11 +228,32 @@ check_shim_paths(void)
          CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
       } else {
          CHECK(agx_batch_is_compute(writer));
+         CHECK(!writer->native_rejected);
          CHECK(writer->cdm.current > cdm_after_full);
       }
       CHECK(agx_resource_valid(agx_resource(tex), 0));
       CHECK(agx_resource(tex)->layout.compressed);
       pctx->flush(pctx, NULL, 0);
+
+      /* Also verify 1-channel 8-bit compressed upload (R8_UNORM -> R8_UINT PBE). */
+      struct pipe_resource tex_r8_templ = tex_templ;
+      tex_r8_templ.format = PIPE_FORMAT_R8_UNORM;
+      struct pipe_resource *tex_r8 = screen->resource_create(screen, &tex_r8_templ);
+      CHECK(tex_r8 != NULL);
+      CHECK(agx_resource(tex_r8)->layout.compressed);
+      pctx->image_copy_buffer(pctx, tex_r8, pbo, 0, 256, 0, 0, &full);
+      writer = agx_writer_get(ctx, agx_resource(tex_r8)->bo->handle);
+      CHECK(writer != NULL);
+      if (staging) {
+         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
+      } else {
+         CHECK(agx_batch_is_compute(writer));
+         CHECK(!writer->native_rejected);
+         CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
+      }
+      CHECK(agx_resource_valid(agx_resource(tex_r8), 0));
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&tex_r8, NULL);
 
       /* A 3D texture also bound as a shader image stays uncompressed and
        * GPU-tiled, so it takes the Morton compute path. */
