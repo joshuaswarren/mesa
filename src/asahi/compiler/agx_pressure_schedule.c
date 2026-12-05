@@ -502,6 +502,39 @@ choose_instr(struct sched_ctx *s, bool lifo_collect)
 }
 
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
+static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
+                                  const uint8_t *ra_size16, void *memctx);
+static signed agx_prev_occupancy_tier_max(signed peak);
+
+static agx_instr **
+save_block_order(const agx_block *block, unsigned *out_count)
+{
+   unsigned n = 0;
+   agx_foreach_instr_in_block(block, I)
+      n++;
+   *out_count = n;
+   if (!n)
+      return NULL;
+
+   agx_instr **arr = malloc(n * sizeof(*arr));
+   if (!arr) {
+      *out_count = 0;
+      return NULL;
+   }
+   unsigned i = 0;
+   agx_foreach_instr_in_block(block, I)
+      arr[i++] = I;
+   return arr;
+}
+
+static void
+restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
+{
+   for (unsigned i = 0; i < n; ++i)
+      agx_remove_instruction(arr[i]);
+   for (unsigned i = 0; i < n; ++i)
+      list_addtail(&arr[i]->link, &block->instructions);
+}
 
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
@@ -685,6 +718,12 @@ agx_pressure_schedule(agx_context *ctx)
    const signed spill_budget =
       is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx) : 0;
 
+   const unsigned nr_blocks = ctx->num_blocks;
+   bool *block_has_matmad = is_agx3 && !ctx->is_preamble && nr_blocks
+                               ? calloc(nr_blocks, sizeof(*block_has_matmad))
+                               : NULL;
+   signed program_peak = 0;
+
    agx_foreach_block(ctx, block) {
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
@@ -700,6 +739,8 @@ agx_pressure_schedule(agx_context *ctx)
             }
          }
       }
+      if (block_has_matmad && block->index < nr_blocks)
+         block_has_matmad[block->index] = has_matmad;
 
       util_dynarray_clear(&all_nodes);
       sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
@@ -741,7 +782,187 @@ agx_pressure_schedule(agx_context *ctx)
                                        spill_budget, true, &block_peak);
          }
       }
+
+      program_peak = MAX2(program_peak, block_peak);
    }
+
+   /* Occupancy-cliff retry on AGX3: measure exact allocator-compatible demand
+    * (including vector power-of-two rounding and rematerializable constants).
+    * When the whole shader fits in its active budget but sits above a higher
+    * occupancy tier, retry every bottleneck block above that tier. Commit
+    * all-or-nothing only when EVERY bottleneck block drops to <= target_tier
+    * in exact RA demand without raising non-rematerializable demand. */
+   if (block_has_matmad && program_peak <= spill_budget) {
+      uint8_t *ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+      uint8_t *remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
+      signed *ra_peaks = calloc(nr_blocks, sizeof(*ra_peaks));
+      signed *remat_peaks = calloc(nr_blocks, sizeof(*remat_peaks));
+
+      if (ra_size16 && remat_size16 && ra_peaks && remat_peaks) {
+         agx_foreach_instr_global(ctx, I) {
+            const bool is_remat =
+               I->op == AGX_OPCODE_MOV_IMM ||
+               (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned v = I->dest[d].value;
+               const uint8_t w =
+                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
+               ra_size16[v] = w;
+               remat_size16[v] = is_remat ? 0 : w;
+            }
+         }
+
+         bool has_loop = false;
+         signed prog_ra_peak = 0;
+         signed prog_remat_peak = 0;
+         agx_foreach_block(ctx, block) {
+            has_loop |= block->loop_header;
+            if (block->index >= nr_blocks)
+               continue;
+            ra_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            remat_peaks[block->index] =
+               ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+            prog_ra_peak = MAX2(prog_ra_peak, ra_peaks[block->index]);
+            prog_remat_peak = MAX2(prog_remat_peak, remat_peaks[block->index]);
+         }
+
+         const signed raw_target_tier =
+            (prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
+               ? agx_prev_occupancy_tier_max(prog_ra_peak)
+               : 0;
+         /* Leave 4 halves of RA/ILP headroom below the tier top so
+          * agx_ilp_schedule keeps its strict step clamp armed instead of
+          * falling back to uncapped dynamic growth. */
+         const signed target_tier =
+            (ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
+               ? raw_target_tier - 4
+               : raw_target_tier;
+
+         /* Skip when RA's own remat-only occupancy pass already reaches
+          * target_tier or better on a loop-free shader. */
+         const signed remat_slack =
+            4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
+         const bool ra_remat_already_reaches =
+            !has_loop && !ctx->key->is_helper &&
+            prog_remat_peak + remat_slack <= target_tier;
+
+         if (target_tier > 0 && !ra_remat_already_reaches) {
+            struct saved_blk {
+               agx_block *block;
+               agx_instr **orig;
+               unsigned nr_orig;
+            };
+            struct util_dynarray saved = UTIL_DYNARRAY_INIT;
+            bool all_promoted = true;
+
+            agx_foreach_block(ctx, block) {
+               if (block->index >= nr_blocks ||
+                   ra_peaks[block->index] <= target_tier)
+                  continue;
+
+               const bool has_matmad = block_has_matmad[block->index];
+               /* Uncapped dynamic compute sample hoisting in agx_ilp_schedule()
+                * rewrites texture-sample-only compute blocks immediately after
+                * pressure scheduling; avoid perturbing their pre-ILP order. */
+               if (ctx->stage == MESA_SHADER_COMPUTE) {
+                  unsigned nr_tex = 0, nr_dev = 0;
+                  agx_foreach_instr_in_block(block, I) {
+                     if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                         I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                         I->op == AGX_OPCODE_IMAGE_LOAD)
+                        nr_tex++;
+                     else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
+                              I->op == AGX_OPCODE_LOCAL_LOAD)
+                        nr_dev++;
+                  }
+                  if (nr_tex >= 4 && nr_dev == 0) {
+                     all_promoted = false;
+                     break;
+                  }
+               }
+               const signed orig_ra = ra_peaks[block->index];
+               const signed orig_remat = remat_peaks[block->index];
+
+               unsigned nr_orig = 0;
+               agx_instr **orig_order = save_block_order(block, &nr_orig);
+               if (!orig_order) {
+                  all_promoted = false;
+                  break;
+               }
+
+               agx_instr **best_order = NULL;
+               unsigned best_nr = 0;
+               signed best_ra = orig_ra;
+               signed best_remat = orig_remat;
+
+               const struct {
+                  bool reorder_loads;
+                  bool lifo_collect;
+               } modes[3] = {
+                  {has_matmad, true},
+                  {true, false},
+                  {true, true},
+               };
+
+               for (unsigned m = 0; m < 3; ++m) {
+                  if (m > 0 && has_matmad)
+                     break;
+                  restore_block_order(block, orig_order, nr_orig);
+                  util_dynarray_clear(&all_nodes);
+                  sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                        &all_nodes, &dag_state, false,
+                                        modes[m].reorder_loads);
+                  if (!sctx.dag)
+                     continue;
+
+                  signed tmp_peak = 0;
+                  pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                          target_tier, modes[m].lifo_collect,
+                                          &tmp_peak);
+                  const signed cand_ra =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  const signed cand_remat =
+                     ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+
+                  if (cand_ra <= target_tier && cand_remat <= orig_remat &&
+                      (cand_ra < best_ra ||
+                       (cand_ra == best_ra && cand_remat < best_remat))) {
+                     free(best_order);
+                     best_order = save_block_order(block, &best_nr);
+                     best_ra = cand_ra;
+                     best_remat = cand_remat;
+                  }
+               }
+
+               if (!best_order) {
+                  restore_block_order(block, orig_order, nr_orig);
+                  free(orig_order);
+                  all_promoted = false;
+                  break;
+               }
+
+               restore_block_order(block, best_order, best_nr);
+               free(best_order);
+               struct saved_blk sb = {block, orig_order, nr_orig};
+               util_dynarray_append(&saved, sb);
+            }
+
+            util_dynarray_foreach(&saved, struct saved_blk, sb) {
+               if (!all_promoted)
+                  restore_block_order(sb->block, sb->orig, sb->nr_orig);
+               free(sb->orig);
+            }
+            util_dynarray_fini(&saved);
+         }
+      }
+
+      free(ra_size16);
+      free(remat_size16);
+      free(ra_peaks);
+      free(remat_peaks);
+   }
+   free(block_has_matmad);
 
    /* Clean up after liveness analysis */
    agx_foreach_instr_global(ctx, I) {
