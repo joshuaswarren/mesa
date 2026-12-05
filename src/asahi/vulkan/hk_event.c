@@ -249,6 +249,7 @@ hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
+   cs->query_access = true;
    if (src_kinds) {
       /* A host observer polling vkGetEventStatus() may read query results
        * once this event is set; withhold NO_QUERY_ACCESS so pending
@@ -522,9 +523,15 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          /* Later work of the destination kinds runs after the poll. The
           * poll stream is ended so it cannot absorb that work. */
          cs = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
-         if (cs && event->ts_handle) {
-            hk_cmd_note_query_range(cmd, cs, event->ts_handle,
-                                    event->ts_offset_B, HK_EVENT_SLOT_SIZE);
+         if (cs) {
+            /* A polling wait can spin for an external vkSetEvent(), so
+             * deferred occlusion availability must never fold into or stamp
+             * past it even when the event carries no timestamp binding. */
+            cs->query_access = true;
+            if (event->ts_handle) {
+               hk_cmd_note_query_range(cmd, cs, event->ts_handle,
+                                       event->ts_offset_B, HK_EVENT_SLOT_SIZE);
+            }
          }
          hk_sync_after_stream(cmd, cs, dst_kinds);
          hk_cmd_buffer_end_compute(cmd);

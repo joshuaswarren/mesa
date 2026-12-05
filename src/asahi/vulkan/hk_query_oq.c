@@ -103,6 +103,15 @@ hk_dep_reaches(const struct hk_sync_dep *dep, const struct hk_cs *cs)
    return dep->cut && dep->cut->sync.seq >= cs->sync.seq;
 }
 
+static bool
+hk_cs_touches_query_or_event(const struct hk_cs *cs)
+{
+   return cs->query_access || cs->query_access_untracked ||
+          cs->query_access_ranges.size > 0 ||
+          cs->imm_write_query_untracked ||
+          cs->imm_write_query_ranges.size > 0;
+}
+
 enum hk_oq_resolution {
    /* Emit the store in place. */
    HK_OQ_KEEP,
@@ -158,8 +167,7 @@ hk_stamp_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *post)
 
          /* Keep the GPU store before any in-CB query-accessing or event
           * compute stream that waits on this render or availability stream. */
-         if (it->type == HK_CS_CDM &&
-             (it->query_access || it->query_access_untracked)) {
+         if (it->type == HK_CS_CDM && hk_cs_touches_query_or_event(it)) {
             if (waits_post || waits_render)
                return HK_OQ_KEEP;
          } else {
@@ -371,7 +379,7 @@ hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
       const bool waits_post =
          hk_dep_reaches(&it->sync.dep[HK_SYNC_CDM], post) ||
          hk_dep_reaches(&it->sync.dep_ta[HK_SYNC_CDM], post);
-      if (waits_post || it->query_access || it->query_access_untracked ||
+      if (waits_post || hk_cs_touches_query_or_event(it) ||
           it->timestamp.start.handle || it->timestamp.end.handle)
          return false;
 
