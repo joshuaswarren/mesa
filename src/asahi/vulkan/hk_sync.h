@@ -521,6 +521,13 @@ struct hk_sync_state {
     * carrier (hk_sync_flush_lead_timestamp()). */
    struct agx_timestamp_req lead_ts;
    uint8_t lead_scope;
+   /* A first render stream that took a graphics-scoped leading timestamp
+    * (lead_scope & HK_SYNC_GFX): its vertex-half wait is deferred until the
+    * render closes (hk_sync_resolve_lead_ts()), when a heavy geometry render
+    * detaches lead_ts onto a preceding timestamp-only compute carrier so TA
+    * can overlap earlier fragment work while FRAG remains ordered after it. */
+   struct hk_cs *lead_ts_vdm;
+   struct hk_sync_dep lead_ts_dep[HK_SYNC_NUM_SQ];
    bool has_unordered_start_ts;
    bool has_gpu_query_reset;
 
