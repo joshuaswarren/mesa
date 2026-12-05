@@ -1091,6 +1091,135 @@ TEST(M5FoldOffsets, GroupIndexedByFoldedLoad)
    }
 }
 
+/* Folding an earlier indexed descriptor load (ACCESS_BUFFER_BINDING_AGX) turns
+ * it into load_constant_agx; a later sibling group whose base came from that
+ * descriptor must skip cleanly instead of aborting assert(still_matches). */
+TEST(M5FoldOffsets, FoldedDescriptorLoadDoesNotAbort)
+{
+   nir_builder b = compute_shader("folded-descriptor-base");
+   nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+   nir_def *j = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+
+   nir_def *desc = nir_load_global_constant(
+      &b, 4, 32,
+      buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+      .access = ACCESS_BUFFER_BINDING_AGX,
+      .align_mul = 16);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *v0 = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_amul_imm(&b, j, 4))),
+      .align_mul = 4);
+   nir_def *v1 = nir_load_global(
+      &b, 1, 32,
+      nir_iadd(&b, base,
+               nir_u2u64(&b, nir_amul_imm(&b, nir_iadd_imm(&b, j, 3), 4))),
+      .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, v0, v1),
+                    buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+
+   EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+   nir_validate_shader(b.shader, "folded-descriptor-base");
+   ralloc_free(b.shader);
+}
+
+/* store_agx has no write_mask and unconditionally writes every component;
+ * partial-mask store_global instructions must not be folded. */
+TEST(M5FoldOffsets, PartialWriteMaskStoreRefused)
+{
+   for (unsigned sibling = 0; sibling < 2; ++sibling) {
+      nir_builder b = compute_shader("partial-wrmask-store");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *val = nir_imm_ivec4(&b, 1, 2, 3, 4);
+      nir_store_global(
+         &b, val,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+         .write_mask = 0x5, .align_mul = 16);
+      if (sibling) {
+         nir_store_global(
+            &b, val,
+            buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 2), 16)),
+            .write_mask = 0x5, .align_mul = 16);
+      }
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false))
+         << "sibling=" << sibling;
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_store_agx, 0), nullptr)
+         << "sibling=" << sibling;
+      nir_validate_shader(b.shader, "partial-wrmask-store");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Native load_agx/store_agx only carry 8/16/32-bit formats with 1..4
+ * components; 64-bit and >4-component global accesses must not be folded
+ * (previously format_for(64) silently emitted PIPE_FORMAT_R32_UINT). */
+TEST(M5FoldOffsets, UnsupportedBitSizeAndWidthRefused)
+{
+   /* 64-bit load (lone and sibling). */
+   for (unsigned sibling = 0; sibling < 2; ++sibling) {
+      nir_builder b = compute_shader("fold-u64-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 64,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 8)),
+         .align_mul = 8);
+      nir_def *out = v0;
+      if (sibling) {
+         nir_def *v1 = nir_load_global(
+            &b, 1, 64,
+            buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 2), 8)),
+            .align_mul = 8);
+         out = nir_iadd(&b, v0, v1);
+      }
+      nir_store_global(&b, out, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 8);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false))
+         << "u64 load sibling=" << sibling;
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u64-load");
+      ralloc_free(b.shader);
+   }
+
+   /* 64-bit store. */
+   {
+      nir_builder b = compute_shader("fold-u64-store");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_store_global(
+         &b, nir_imm_int64(&b, 0x123456789abcdef0ull),
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 8)),
+         .align_mul = 8);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_store_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u64-store");
+      ralloc_free(b.shader);
+   }
+
+   /* 8-component u8 load. */
+   {
+      nir_builder b = compute_shader("fold-u8x8-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(
+         &b, 8, 8,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 4)),
+         .align_mul = 8);
+      nir_store_global(&b, nir_u2u32(&b, nir_channel(&b, v, 0)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u8x8-load");
+      ralloc_free(b.shader);
+   }
+}
+
 /* |a - b| of unsigned bytes in 16-bit arithmetic: evaluate the rewritten
  * expression for every operand pair. */
 static uint32_t
