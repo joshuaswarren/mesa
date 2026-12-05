@@ -194,6 +194,10 @@ bool
 hk_nir_layout_has_descriptors(const nir_shader *nir, uint32_t set_layout_count,
                               struct vk_descriptor_set_layout *const *set_layouts)
 {
+   if (set_layout_count > HK_MAX_SETS ||
+       (set_layout_count > 0 && set_layouts == NULL))
+      return false;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
