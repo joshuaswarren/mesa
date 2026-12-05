@@ -128,6 +128,7 @@ fixture_fini(struct test_fixture *f)
    util_dynarray_fini(&f->cmd.oq_ends);
    util_dynarray_fini(&f->cmd.meta_push_saves);
    util_dynarray_fini(&f->cmd.large_bos);
+   free(f->cmd.retained_set);
 }
 
 static int
@@ -779,6 +780,90 @@ test_agx2_vs_usc_template_matches_upload(void)
    return 0;
 }
 
+/* Attachmentless vertex-only / rasterizer-discard passes leave
+ * render.tilebuffer.nr_samples == 0. Every HAL300 chip (M5 and G18G) must
+ * publish the inert fragment program using the single-sample empty imageblock
+ * form without mutating the render state's deferred sample count. */
+static int
+test_hal300_attachmentless_fragment_upload(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct test_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f != NULL);
+      fixture_init(f, chips[c], true);
+
+      uint8_t ioto_pool[0x4000];
+      memset(ioto_pool, 0, sizeof(ioto_pool));
+      f->dev.dev.params.num_clusters_total = 1;
+      f->dev.dev.shader_base = UINT64_C(0x1000000000);
+      struct agx_va ioto_va = {
+         .addr = f->dev.dev.shader_base + 0x10000,
+         .size_B = sizeof(ioto_pool),
+      };
+      struct agx_bo ioto_bo = {
+         .dev = &f->dev.dev,
+         .va = &ioto_va,
+         .size = sizeof(ioto_pool),
+         ._map = ioto_pool,
+         .refcnt = 1,
+      };
+      f->cmd.ioto.bo = &ioto_bo;
+      f->cmd.ioto.map = ioto_pool;
+      f->cmd.ioto.base = ioto_va.addr;
+      f->cmd.ioto.capacity = sizeof(ioto_pool);
+      f->cmd.ioto.cursor = 0;
+      f->cmd.state.gfx.root = UINT64_C(0x10000000);
+      f->cmd.state.gfx.render.tilebuffer = (struct agx_tilebuffer_layout){
+         .sample_size_B = 0,
+         .nr_samples = 0,
+         .tile_size = 32 * 32,
+      };
+      f->cmd.state.gfx.render.g17p_rt0_layout_supported = true;
+
+      struct agx_va shader_va = {
+         .addr = f->dev.dev.shader_base + 0x40000,
+         .size_B = 0x1000,
+      };
+      struct agx_bo shader_bo = {
+         .dev = &f->dev.dev,
+         .va = &shader_va,
+         .size = 0x1000,
+         .refcnt = 1,
+      };
+      struct hk_shader fs = {
+         .info.stage = MESA_SHADER_FRAGMENT,
+         .b.info.stage = MESA_SHADER_FRAGMENT,
+      };
+      struct hk_linked_shader linked = {
+         .b.bo = &shader_bo,
+         .b.size = 64,
+         .b.nr_gprs = 2,
+         .b.g17p_compiler_d_valid = true,
+         .b.g17p_compiler_d = 2,
+      };
+
+      const uint64_t published = hk_upload_usc_words(&f->cmd, &fs, &linked);
+      CHECK(published != 0);
+      CHECK((published & 0x3f) == 0);
+      CHECK(published < (UINT64_C(1) << 48));
+      CHECK(f->cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f->cmd.state.gfx.render.tilebuffer.nr_samples == 0);
+
+      hk_g17p_linked_graphics_cache_finish(&f->dev, &linked);
+      fixture_fini(f);
+      free(f);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -795,6 +880,8 @@ main(void)
    if (test_push_descriptor_noop_elision(false) != 0)
       return 1;
    if (test_agx2_vs_usc_template_matches_upload() != 0)
+      return 1;
+   if (test_hal300_attachmentless_fragment_upload() != 0)
       return 1;
 
    printf("hk draw/ppp dedup: PASS (%u checks)\n", checks);

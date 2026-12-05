@@ -4591,8 +4591,8 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
    const struct agx_ioto_g17p_imageblock imageblock = {
       .sample_size_B = tib->sample_size_B,
-      /* Empty M5 fragment programs use the single-sample loader form. */
-      .nr_samples = agx_chip_g17_m5(dev->dev.chip) &&
+      /* Empty HAL300 fragment programs use the single-sample loader form. */
+      .nr_samples = agx_chip_hal300_path(dev->dev.chip) &&
                        s->info.stage == MESA_SHADER_FRAGMENT &&
                        !tib->sample_size_B && !tib->nr_samples
                        ? 1 : tib->nr_samples,
@@ -4731,7 +4731,7 @@ hk_g17p_graphics_program_desc_init(
    /* Attachmentless discard never resolves a raster sample count. Its inert
     * fragment loader uses the native empty single-sample imageblock without
     * changing the render state's deferred sample count. */
-   if (agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) && fragment &&
+   if (agx_chip_hal300_path(hk_cmd_buffer_device(cmd)->dev.chip) && fragment &&
        desc->imageblock.nr_samples == 0 && desc->imageblock.sample_size_B == 0)
       desc->imageblock.nr_samples = 1;
 
