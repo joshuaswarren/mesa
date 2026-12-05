@@ -7345,9 +7345,82 @@ TEST(NativeForms, Agx3bF16Matmad8x8Fields)
    EXPECT_EQ(agx3b_table.forms[f32_form].mnemonic, AGX3_MN_f32matmad8x8);
    d.f16_accumulate = true;
 
-   EXPECT_FALSE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, out, &length));
    d.input_type = AGX3_MATRIX_INPUT_BF16;
    EXPECT_FALSE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
+   EXPECT_FALSE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, out, &length));
+}
+
+/*
+ * M5 (AGX3C) 14-byte f16matmad8x8: checks both the C-in-register form with high
+ * registers (>190) and 8-bit wait mask, and the c_zero form against the
+ * witnessed compose corpus vector by752.
+ */
+TEST(NativeForms, Agx3cF16Matmad8x8Fields)
+{
+   enum {
+      DEST = 2, DEST_KIND = 9, DEST_SIZE = 10, DEST_CACHE = 11,
+      A = 17, A_KIND = 24, A_SIZE = 25, A_CACHE = 26, A_DISCARD = 28,
+      B = 34, B_KIND = 41, B_SIZE = 42, B_CACHE = 43, B_DISCARD = 45,
+      C_IMM = 50, C = 51, C_KIND = 58, C_SIZE = 59, C_CACHE = 60, C_DISCARD = 62,
+      SEL0 = 66, SEL1 = 67, WAIT = 68, /* slots 0..7 in 68..75 */
+      KIND_IMM = 1, KIND_REGISTER = 2, SIZE_HALF = 1,
+   };
+   struct agx3_matrix_mma8_desc d = {
+      .dest = 240, .a = 248, .b = 254, .c = 244,
+      .cache = {false, false, true}, .discard = {true, false, false},
+      .wait_mask = 0xa1,
+      .input_type = AGX3_MATRIX_INPUT_F16, .f16_accumulate = true,
+   };
+   uint8_t out[14], length = 0;
+   ASSERT_TRUE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &d, out, &length));
+   EXPECT_EQ(length, 14u);
+
+   uint64_t f[AGX3_MAX_FIELDS];
+   const int32_t form =
+      agx3_decode(&agx3c_table, out, length, AGX3_MN_NONE, f);
+   ASSERT_GE(form, 0);
+   EXPECT_EQ(agx3c_table.forms[form].mnemonic, AGX3_MN_f16matmad8x8);
+   EXPECT_EQ(agx3c_table.forms[form].size, length);
+
+   EXPECT_EQ(f[DEST], 240u);
+   EXPECT_EQ(f[DEST_KIND], (uint64_t)KIND_REGISTER);
+   EXPECT_EQ(f[DEST_SIZE], (uint64_t)SIZE_HALF);
+   EXPECT_EQ(f[DEST_CACHE], 0u);
+   EXPECT_EQ(f[A], 248u);
+   EXPECT_EQ(f[A_KIND], (uint64_t)KIND_REGISTER);
+   EXPECT_EQ(f[A_SIZE], (uint64_t)SIZE_HALF);
+   EXPECT_EQ(f[A_CACHE], 0u);
+   EXPECT_EQ(f[A_DISCARD], 1u);
+   EXPECT_EQ(f[B], 254u);
+   EXPECT_EQ(f[B_KIND], (uint64_t)KIND_REGISTER);
+   EXPECT_EQ(f[B_SIZE], (uint64_t)SIZE_HALF);
+   EXPECT_EQ(f[B_CACHE], 0u);
+   EXPECT_EQ(f[B_DISCARD], 0u);
+   EXPECT_EQ(f[C], 244u);
+   EXPECT_EQ(f[C_KIND], (uint64_t)KIND_REGISTER);
+   EXPECT_EQ(f[C_SIZE], (uint64_t)SIZE_HALF);
+   EXPECT_EQ(f[C_CACHE], 1u);
+   EXPECT_EQ(f[C_DISCARD], 0u);
+   EXPECT_EQ(f[SEL0], 3u);
+   EXPECT_EQ(f[SEL1], 46u);
+   for (unsigned i = 0; i < 8; ++i)
+      EXPECT_EQ(f[WAIT + i], (uint64_t)((0xa1 >> i) & 1)) << "wait slot " << i;
+
+   /* Exact byte match against hardware-witnessed AGX3C corpus vector by752 */
+   struct agx3_matrix_mma8_desc z = {
+      .dest = 4, .a = 8, .b = 4, .c = 0, .c_zero = true,
+      .discard = {true, true, false}, .wait_mask = 0x80,
+      .input_type = AGX3_MATRIX_INPUT_F16, .f16_accumulate = true,
+   };
+   static const uint8_t by752[14] = {47, 0, 5, 50, 32, 32, 171, 10, 4, 2, 0, 0, 0, 1};
+   ASSERT_TRUE(agx3_matrix_encode_mma8(AGX_ISA_ENCODING_AGX3C, &z, out, &length));
+   EXPECT_EQ(length, 14u);
+   EXPECT_EQ(memcmp(out, by752, sizeof(by752)), 0);
+   const int32_t zform =
+      agx3_decode(&agx3c_table, out, length, AGX3_MN_NONE, f);
+   ASSERT_GE(zform, 0);
+   EXPECT_EQ(f[C_KIND], (uint64_t)KIND_IMM);
+   EXPECT_EQ(f[C_IMM], 0u);
 }
 
 /*
