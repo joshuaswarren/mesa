@@ -71,12 +71,19 @@ agx_upload_vbos(struct agx_batch *batch)
 
       if (vb.buffer.resource) {
          struct agx_resource *rsrc = agx_resource(vb.buffer.resource);
+         const uint64_t total_B =
+            rsrc->layout.size_B > rsrc->layout.level_offsets_B[0]
+               ? rsrc->layout.size_B - rsrc->layout.level_offsets_B[0]
+               : 0;
+         if (vb.buffer_offset >= total_B)
+            continue;
+
          agx_batch_reads(batch, rsrc);
          agx_batch_note_vtx_read(batch, rsrc);
 
          buffers[vbo] = agx_map_gpu(rsrc) + vb.buffer_offset;
-         buf_sizes[vbo] = rsrc->layout.size_B - vb.buffer_offset -
-                          rsrc->layout.level_offsets_B[0];
+         buf_sizes[vbo] =
+            MIN2(total_B - vb.buffer_offset, (uint64_t)UINT32_MAX);
       }
    }
 
