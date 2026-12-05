@@ -3819,3 +3819,38 @@ TEST_F(Optimizer, SaturatingIaddDoesNotNegateImmediate)
       agx_unit_test(b, out);
    });
 }
+
+TEST_F(Optimizer, Mov64DoesNotInlineImmediate)
+{
+   /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
+    * requires register or uniform sources on AGX_OPCODE_MOV and immediate
+    * values on AGX_OPCODE_MOV_IMM. Regression test for #1603. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+
+      struct agx_shader_info out_info = {};
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         b->shader->out = &out_info;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+         agx_index imm = agx_mov_imm(b, 64, 16);
+         agx_index copy = agx_temp(b->shader, AGX_SIZE_64);
+         agx_mov_to(b, copy, imm);
+         agx_uniform_store(b, copy, agx_immediate(40), 1);
+      }
+
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+
+      agx_ra(actual->shader);
+      ASSERT_FALSE(actual->shader->ra_failed);
+      agx_lower_64bit_postra(actual->shader);
+   }
+}
