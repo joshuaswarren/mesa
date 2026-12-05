@@ -615,9 +615,26 @@ max_commands_per_submit(struct hk_device *dev)
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
 
+/* With DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED, the kernel answers ENOMEM
+ * (host or memory cgroup) or ENOSPC (GPU capacity) only when it queued none
+ * of a SUBMIT and left every output syncobj untouched. Without the feature it
+ * fences the outputs with an error instead; hk_queue_point_published() tells
+ * the two apart either way. Returns the Vulkan error for such a refusal, or
+ * VK_SUCCESS for any other errno, which loses the device. EAGAIN and EINTR
+ * never get here: drmIoctl() retries them. */
+static VkResult
+hk_drm_submit_refusal(int err)
+{
+   return err == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+        : err == ENOSPC ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                        : VK_SUCCESS;
+}
+
+/* With refused, a refusal (hk_drm_submit_refusal()) is returned to the caller,
+ * which checks the outputs and decides; any other failure loses the device. */
 static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
-                    unsigned ring_idx)
+                    unsigned ring_idx, bool *refused)
 {
    struct agx_submit_virt virt = {.ring_idx = ring_idx};
 
@@ -634,11 +651,18 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    }
 
    int ret = dev->dev.ops.submit(&dev->dev, submit, &virt);
+   const int err = errno;
 
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
+   if (ret && refused && hk_drm_submit_refusal(err) != VK_SUCCESS) {
+      *refused = true;
+      return hk_drm_submit_refusal(err);
+   }
+
    if (ret) {
+      errno = err;
       /* ASAHI_MESA_DEBUG=trace decodes every command stream before it is
        * submitted, including one the kernel rejects. */
       return vk_device_set_lost(&dev->vk,
@@ -661,7 +685,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     const uint64_t prior_base[2], bool chunk_timelines,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
-                    struct hk_cmd_pending *pending)
+                    struct hk_cmd_pending *pending, bool *refused)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
@@ -817,7 +841,11 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
 
       if (chunk_timelines)
          last_attempted_point = chunk_signal->timeline_value;
-      VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx);
+      /* Only the first ioctl can be refused as a whole: later ones follow
+       * chunks the kernel took. It needs its outputs, the queue's point among
+       * them, to show whether the kernel kept its promise. */
+      VkResult result = queue_submit_single(
+         dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL);
       if (restore_slot)
          *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
@@ -1957,6 +1985,18 @@ hk_host_flush_names_earlier(const uint16_t barrier[HK_SYNC_NUM_SQ],
    return false;
 }
 
+/* Whether the kernel installed a fence for point on the queue's timeline,
+ * without waiting for it to signal. Unknown counts as yes. */
+static bool
+hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
+                         uint64_t point)
+{
+   int ret = drmSyncobjTimelineWait(dev->dev.fd, &queue->drm.syncobj, &point, 1,
+                                    0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                    NULL);
+   return ret != -ETIME;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -2311,6 +2351,19 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t replaced_point = queue->drm.timeline_value;
    if (replaced)
       hk_queue_restart_sync(queue);
+
+   /* What a refused submission must undo (hk_drm_submit_refusal()): the
+    * queue's synchronization state, its timeline cursor and its sibling
+    * rotation. Only where the kernel can refuse without touching the outputs:
+    * saving the state costs about 0.5 us per submission. Sparse binds are
+    * already done by now, and virtio's host answers for its own kernel. */
+   const bool may_refuse =
+      !bound && !dev->dev.is_virtio &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+   const uint64_t undo_timeline_value = queue->drm.timeline_value;
+   const uint32_t undo_sib_next = queue->sib.next;
+   if (may_refuse)
+      memcpy(&queue->sync_undo, &queue->sync, sizeof(queue->sync));
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -3200,6 +3253,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                                   submit->signals);
 
    VkResult result;
+   bool refused = false;
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
@@ -3214,12 +3268,35 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             };
          submit_ioctl.out_sync_count++;
       }
-      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx);
+      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx,
+                                   may_refuse ? &refused : NULL);
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
                                    command_count, queue->drm.virt_ring_idx,
                                    kq_base, chunk_timelines, first_chunk_point,
-                                   anatomy, pending);
+                                   anatomy, pending, may_refuse ? &refused : NULL);
+   }
+   if (refused) {
+      if (hk_queue_point_published(dev, queue, first_chunk_point)) {
+         /* An older kernel fenced the outputs with its error. */
+         result = vk_device_set_lost(&dev->vk,
+                                     "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
+                                     vk_Result_to_str(result));
+      } else {
+         memcpy(&queue->sync, &queue->sync_undo, sizeof(queue->sync));
+         queue->drm.timeline_value = undo_timeline_value;
+         queue->sib.next = undo_sib_next;
+         for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+            hk_query_forget_submit(
+               (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+               first_chunk_point + point_count - 1);
+         }
+         /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
+          * a stale entry only keeps later commands conservative about query
+          * access until its point completes. */
+         hk_cmd_pending_untried(pending);
+         *untouched = true;
+      }
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
@@ -3248,7 +3325,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          queue->sib.packed_atomic_point = queue->drm.timeline_value;
       }
    }
-   if (forward_signals) {
+   /* After an untouched refusal the queue point does not exist: nothing to
+    * forward, and the outputs keep their payloads. */
+   if (forward_signals && !*untouched) {
       result = hk_queue_finish_submit_signals(
          dev, queue, submit, 0, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0,

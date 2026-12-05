@@ -1807,6 +1807,16 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_refused_submit = executable(
+    'hk-vulkan-refused-submit',
+    files('tests/hk_vulkan_refused_submit.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_libdrm, dep_dl],
+    c_args : [c_msvc_compat_args],
+    link_args : ['-rdynamic'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_heap_overflow = executable(
     'hk-vulkan-heap-overflow',
     files('tests/hk_vulkan_heap_overflow.c'),
