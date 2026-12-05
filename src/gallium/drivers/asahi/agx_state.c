@@ -11899,6 +11899,20 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
    if (has_clear)
       key->reserved_preamble = clear_base + 8 * slot_count;
 
+   if (!store && has_load &&
+       (!agx_chip_g17_m5(dev->chip) || key->tib.nr_samples <= 1)) {
+      for (unsigned rt = 0; rt < slot_count; ++rt) {
+         if (key->op[rt] != AGX_BG_LOAD)
+            continue;
+         const struct pipe_surface *target = &batch->key.cbufs[rt];
+         if (target->texture &&
+             !ail_is_level_logically_compressed(
+                &agx_resource(target->texture)->layout, target->level) &&
+             agx_raw_f16_uint_format(target->format) != PIPE_FORMAT_NONE)
+            key->raw16_load_mask |= BITFIELD_BIT(rt);
+      }
+   }
+
    struct agx_bg_eot_key shader_key = *key;
    if (store && mrt_mask) {
       /* The native specialized EOT addresses dense PBEs. Compact its key
@@ -11969,10 +11983,20 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
       u_foreach_bit(rt, target_mask) {
          struct pipe_image_view view = image_view_for_surface(
             resolve_store ? &resolve_surf : &batch->key.cbufs[rt]);
-         view.format = dev->chip == AGX_CHIP_G18G && !native_mixed &&
-                             view.format == PIPE_FORMAT_R11G11B10_FLOAT
-                          ? PIPE_FORMAT_R32_UINT
-                          : util_format_linear(view.format);
+         const enum pipe_format raw_f16 =
+            !resolve_store && view.resource &&
+            !ail_is_level_logically_compressed(
+               &agx_resource(view.resource)->layout, view.u.tex.level)
+               ? agx_raw_f16_uint_format(view.format)
+               : PIPE_FORMAT_NONE;
+         if (raw_f16 != PIPE_FORMAT_NONE) {
+            view.format = raw_f16;
+         } else {
+            view.format = dev->chip == AGX_CHIP_G18G && !native_mixed &&
+                                view.format == PIPE_FORMAT_R11G11B10_FLOAT
+                             ? PIPE_FORMAT_R32_UINT
+                             : util_format_linear(view.format);
+         }
          if (!agx_batch_upload_pbe(
                 batch, (struct agx_gallium_pbe_descriptor *)pbe.cpu + pbe_index,
                 &view, true, true, false,
@@ -12012,11 +12036,15 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
             const struct pipe_surface *target = &batch->key.cbufs[rt];
             struct pipe_sampler_view sampler_view =
                sampler_view_for_surface(target);
+            const enum pipe_format reload_format =
+               (key->raw16_load_mask & BITFIELD_BIT(rt))
+                  ? agx_raw_f16_uint_format(target->format)
+                  : target->format;
             if (!agx_pack_texture(
                    AGX_DESCRIPTOR_GENERATION_10,
                    (struct agx_gallium_texture_descriptor *)texture.cpu +
                       2 * rt,
-                   agx_resource(target->texture), target->format,
+                   agx_resource(target->texture), reload_format,
                    &sampler_view))
                return agx_reject_g17g_tile(batch, "M5 reload texture");
          }

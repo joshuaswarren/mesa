@@ -533,13 +533,25 @@ agx_compile_background_shader(const struct agx_device *dev,
       }
 
       enum pipe_format phys = agx_tilebuffer_physical_format(&key->tib, rt);
+      /* Bit-exact raw reload of uncompressed F16 targets: fetch through a
+       * matching R16*_UINT texture descriptor into 32-bit integer registers and
+       * extract the low 16 bits via u2u16 so neither the texture unit nor the
+       * tile store performs F16<->F32 conversion or NaN canonicalization. */
+      const bool raw16_load =
+         key->op[rt] == AGX_BG_LOAD &&
+         (key->raw16_load_mask & BITFIELD_BIT(rt)) &&
+         (!agx_chip_g17_m5(dev->chip) || !msaa) &&
+         !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         phys == PIPE_FORMAT_R16_FLOAT &&
+         agx_raw_f16_uint_format(key->tib.logical_format[rt]) != PIPE_FORMAT_NONE;
       /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
        * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
        * fltnorm has no f16 register source operand, so restrict W16 reloads to
        * F16 tile formats (which store directly without fltnorm) and keep 8-bit
        * normalized W16 reloads M5 (AGX3c)-only. */
       const bool load_f16 =
-         agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+         !raw16_load && agx_chip_native_or_m5(dev->chip) &&
+         key->op[rt] == AGX_BG_LOAD &&
          !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
           (agx_chip_g17_m5(dev->chip) &&
@@ -564,10 +576,16 @@ agx_compile_background_shader(const struct agx_device *dev,
          color = nir_bcsel(&b, inside, color, saved);
       }
 
+      nir_alu_type store_type = op_type;
+      if (raw16_load) {
+         color = nir_u2u16(&b, color);
+         store_type = nir_type_uint16;
+      }
+
       nir_store_output(
          &b, color,
          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
-         .src_type = op_type,
+         .src_type = store_type,
          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
          .io_semantics.num_slots = 1);
 
