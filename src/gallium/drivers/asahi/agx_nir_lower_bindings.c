@@ -779,9 +779,11 @@ lower_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex)
       nir_def *raw_zero = &zero->def;
 
       nir_def *ref = tex->src[comparator].src.ssa;
-      nir_def *border = nir_channel(b, query_custom_border(b, tex), 0);
-      if (border->bit_size != ref->bit_size)
-         border = nir_f2fN(b, border, ref->bit_size);
+      nir_def *border = nir_channel(
+         b,
+         nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                 nir_type_float | ref->bit_size, false, false),
+         0);
       nir_def *shifted_ref = nir_fadd(b, ref, nir_fsub_imm(b, 1.0, border));
 
       nir_tex_instr *shifted_tex = clone_tex(b, tex, true);
