@@ -738,3 +738,104 @@ TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
    EXPECT_GE(n.stores, 1u);
    EXPECT_GE(n.fills, 1u);
 }
+
+TEST_F(SpillRepeatPair, RepeatsRematAluTreeOnAgx3)
+{
+   /* A small pure-ALU DAG rooted solely in rematerializable ops (get_sr +
+    * uniforms) can be evicted under pressure and recomputed on reload without
+    * spilling to scratch. */
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index u1 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index u2 = agx_mov(b, agx_uniform(2, AGX_SIZE_16));
+   agx_index base = agx_iadd(b, sr, agx_uniform(4, AGX_SIZE_32), 0);
+   agx_index shifted = agx_temp(b->shader, AGX_SIZE_32);
+   agx_iadd_to(b, shifted, agx_immediate(0), base, 1);
+   agx_index combined = agx_or(b, u1, shifted);
+   agx_index tree_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmpsel_to(b, tree_val, u2, agx_immediate(0), base, combined,
+                  AGX_ICOND_UEQ);
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   /* tree_val(2) + q[0..6](14) + peak(2) = 18h > 16h. q[6] is used after
+    * tree_val, so evicting tree_val avoids spilling q[6] to scratch. */
+   agx_unit_test(b, tree_val);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, tree_val);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsSourceFreeCollectOfDeviceLoadOnAgx3)
+{
+   /* A 64-bit descriptor pair built from a source-free reorderable device_load
+    * zero-extended with a rematerializable zero half can be evicted and
+    * reloaded by repeating the load + mov + collect with zero scratch. */
+   agx_index ld_h = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *ld = agx_device_load_to(b, ld_h, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(4), AGX_FORMAT_I16, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   agx_index lo = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, lo, ld_h);
+   agx_index hi = agx_mov_imm(b, 32, 0);
+   agx_index pair = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, pair, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+
+   agx_index q[5];
+   for (unsigned i = 0; i < 5; ++i)
+      q[i] = leaf(4 + i);
+
+   /* pair(4) + q[0..4](10) + peak[0..1](4) = 18h > 16h. Evicting pair(4)
+    * leaves room for q and peak; pair is then reloaded by repeating the load
+    * and collect after q[0..2] die so reload room >= 4h. */
+   agx_local_store(b, pair, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+   agx_index peak0 = leaf(30), peak1 = leaf(31);
+   agx_unit_test(b, peak0);
+   agx_unit_test(b, peak1);
+   for (unsigned i = 0; i < 3; ++i)
+      agx_unit_test(b, q[i]);
+   agx_local_store(b, pair, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+   agx_unit_test(b, q[3]);
+   agx_unit_test(b, q[4]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, DeepAluDagBoundsRematTreeSearch)
+{
+   /* A deep binary-ALU DAG rooted in non-rematerializable leaves must stop
+    * recursing once depth reaches AGX_REMAT_TREE_MAX_ALU instead of exploring
+    * exponential paths before returning false. */
+   agx_index vals[40];
+   vals[0] = leaf(0);
+   vals[1] = leaf(1);
+   for (unsigned i = 2; i < ARRAY_SIZE(vals); ++i)
+      vals[i] = agx_fadd(b, vals[i - 1], vals[i - 2]);
+   for (unsigned i = ARRAY_SIZE(vals); i-- > 0;)
+      agx_unit_test(b, vals[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GT(n.stores, 0u);
+   EXPECT_GT(n.fills, 0u);
+}
