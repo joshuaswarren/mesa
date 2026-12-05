@@ -1986,7 +1986,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    bool any_prepare = false;
    bool any_place = false;
    bool any_unfused = false;
-   bool any_multi_geom_direct = false;
+   bool any_non_single_direct = false;
    unsigned max_unfused_levels = 0;
    uint32_t update_count = 0;
    uint32_t prepare_count = 0;
@@ -2036,6 +2036,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          hk_agx3_refit_uses_direct_multi_triangles(
             it->skips_leaves, in_place, non_empty_geoms,
             (uint32_t)total_prims, state->leaf_node_count);
+      assert(!it->direct_single || it->direct_multi);
       update_count++;
       if (it->direct_multi) {
          direct_count++;
@@ -2043,7 +2044,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          direct_total_groups +=
             hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
             HK_AGX3_GEN1_NODE_GROUP_LANES;
-         any_multi_geom_direct |= non_empty_geoms > 1;
+         any_non_single_direct |= !it->direct_single;
       } else {
          any_prepare = true;
          any_place |= it->skips_leaves;
@@ -2096,7 +2097,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       ALIGN_POT(direct_tasks_bytes + direct_geoms_bytes + direct_ends_bytes, UINT64_C(16));
    const uint64_t direct_upload_bytes = direct_dispatch_off + 16u;
    const bool batch_direct =
-      direct_count > 1 || (direct_count == 1 && any_multi_geom_direct);
+      hk_agx3_refit_uses_batch_direct(direct_count, any_non_single_direct);
    const bool batch_direct_grid = direct_count > 1;
    if (batch_direct &&
        (direct_total_groups > max_wg_x || direct_upload_bytes > UINT32_MAX)) {

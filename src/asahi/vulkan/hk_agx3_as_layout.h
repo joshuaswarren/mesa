@@ -182,4 +182,14 @@ hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
           leaf_node_count > 0u && total_primitives == leaf_node_count &&
           hk_agx3_refit_fused_all(leaf_node_count);
 }
+
+/* Use the batched direct triangle encoder whenever multiple direct updates are
+ * present or a single direct update cannot use the single-geometry fast path
+ * (e.g. multiple raw geometries, even if only one is non-empty). */
+static inline bool
+hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
+                                bool any_non_single_direct)
+{
+   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
+}
 #endif

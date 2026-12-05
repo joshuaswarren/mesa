@@ -734,6 +734,26 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   /* Single update with two raw geometries [0, 128] (one non-empty):
+    * direct_single is false (raw geometryCount == 2) while direct_multi is
+    * true, so batch_direct must run to avoid falling through to the ordinary
+    * leaf encoder with skipped prepare/place scratch state. */
+   {
+      const bool single_0_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);
+      const bool multi_0_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(!single_0_128 && multi_0_128);
+      assert(hk_agx3_refit_uses_batch_direct(1, !single_0_128));
+      const bool single_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 1, 128, 128);
+      const bool multi_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(single_128 && multi_128);
+      assert(!hk_agx3_refit_uses_batch_direct(1, !single_128));
+      assert(hk_agx3_refit_uses_batch_direct(2, false));
+      assert(!hk_agx3_refit_uses_batch_direct(0, false));
+   }
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
