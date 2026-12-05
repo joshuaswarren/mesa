@@ -803,6 +803,8 @@ typedef struct {
     * how many loop entries kept results in flight, and how many wait
     * carriers it emitted inside loops (agx3_pack_program()). */
    bool agx3_loop_entry_drain_all;
+   /* Try keeping the state carried out of a proven all-break footer. */
+   bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
    /* Pack with an if's arms draining at their ends instead of joining, and
@@ -1779,6 +1781,9 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
+                                                  unsigned exports_end,
+                                                  unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,

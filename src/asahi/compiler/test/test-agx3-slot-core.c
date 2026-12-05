@@ -828,7 +828,7 @@ int main(void)
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
       CHECK(r[2].wait_mask == 0);
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(r[2].wait_mask == 0);
       CHECK(!drained[0] && drained[1] && !drained[2]);
    }
@@ -840,7 +840,7 @@ int main(void)
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
       CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(!drained[1] && r[2].wait_mask == 0);
    }
    /* A non-draining boundary (a forward if) keeps the load in flight: its
@@ -850,7 +850,7 @@ int main(void)
       struct agx3_slot_instr p[] = { ld(10), branch, alu(12, 10, 10) };
       bool drained[3] = {0};
       CHECK(agx3_slot_assign(p, 3, 6, r));
-      agx3_slot_retire_at_cf(p, 3, 0, r, drained);
+      agx3_slot_cf_drains(p, 3, r, drained);
       CHECK(r[2].wait_mask == (1u << (r[0].slot - 1)));
       CHECK(!drained[1]);
    }
@@ -863,7 +863,6 @@ int main(void)
       struct agx3_slot_instr p[] = { ld(10), branch, ld(12), alu(14, 12, 10) };
       CHECK(agx3_slot_assign(p, 4, 6, r));
       CHECK(r[2].wait_mask == 0 && r[2].slot != 0);
-      agx3_slot_retire_at_cf(p, 4, 0, r, NULL);
       CHECK(r[3].wait_mask == (1u << (r[2].slot - 1)));
    }
    /* Six loads fill every AGX3B slot; after a drain, six more need no
@@ -1113,7 +1112,7 @@ int main(void)
       CHECK(r[2].wait_mask == 0);
       CHECK(r[3].wait_mask == (1u << (r[1].slot - 1)));
       CHECK(r[6].wait_mask == (1u << (r[1].slot - 1)));
-      agx3_slot_retire_at_cf(p, 7, 0, r, drained);
+      agx3_slot_cf_drains(p, 7, r, drained);
       for (unsigned i = 0; i < 7; ++i)
          CHECK(!drained[i]);
    }

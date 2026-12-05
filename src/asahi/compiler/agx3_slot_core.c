@@ -256,6 +256,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
            (I->transient_slots & (1u << (I->preferred_slot - 1)))))
          goto out_free;
 
+      out[i].pending_before = pending;
       uint16_t wait_mask = 0;
       if (I->drain) {
          wait_mask = pending;
@@ -798,57 +799,11 @@ agx3_slot_assign(const struct agx3_slot_instr *instrs, unsigned n,
 }
 
 void
-agx3_slot_retire_at_cf(const struct agx3_slot_instr *instrs, unsigned n,
-                       uint16_t entry_wait, struct agx3_slot_result *res,
-                       bool *drained)
+agx3_slot_cf_drains(const struct agx3_slot_instr *instrs, unsigned n,
+                    const struct agx3_slot_result *res, bool *drained)
 {
-   /* Assignment already starts from the state each drain leaves, so no
-    * wait names a generation a drain retired; only report the drains,
-    * following the same arm joins. */
-   struct level {
-      bool arm, has_else, loop;
-      uint16_t at_if, then_end, breaks;
-   };
-   struct level stack_levels[64];
-   struct level *levels = n <= ARRAY_SIZE(stack_levels)
-                             ? stack_levels
-                             : calloc(n ? n : 1, sizeof(*levels));
-   if (levels == stack_levels && n)
-      memset(stack_levels, 0, n * sizeof(*levels));
-   uint16_t live = entry_wait;
-   unsigned depth = 0;
    for (unsigned i = 0; i < n; ++i) {
-      live &= (uint16_t)~res[i].wait_mask;
-      if (res[i].slot)
-         live |= (uint16_t)(1u << (res[i].slot - 1));
-
-      if (instrs[i].cf != AGX3_SLOT_CF_NONE) {
-         if (drained)
-            drained[i] = live != 0;
-         live = 0;
-      }
-      if (!levels)
-         continue;
-      if (instrs[i].cf_break && instrs[i].cf_break <= depth)
-         levels[depth - instrs[i].cf_break].breaks |= live;
-      if (instrs[i].cf_else && depth && levels[depth - 1].arm) {
-         levels[depth - 1].then_end = live;
-         levels[depth - 1].has_else = true;
-         live |= levels[depth - 1].at_if;
-      }
-      for (unsigned p = 0; p < instrs[i].cf_pop && depth; ++p) {
-         const struct level *L = &levels[--depth];
-         if (L->arm)
-            live |= L->has_else ? L->then_end : L->at_if;
-         if (L->loop)
-            live |= L->breaks;
-      }
-      for (unsigned p = 0; p < instrs[i].cf_push && depth < n; ++p) {
-         levels[depth++] = (struct level){
-            .arm = instrs[i].cf_arm, .loop = instrs[i].cf_loop, .at_if = live,
-         };
-      }
+      drained[i] = instrs[i].cf == AGX3_SLOT_CF_DRAIN &&
+                   (res[i].pending_before & ~res[i].wait_mask);
    }
-   if (levels != stack_levels)
-      free(levels);
 }
