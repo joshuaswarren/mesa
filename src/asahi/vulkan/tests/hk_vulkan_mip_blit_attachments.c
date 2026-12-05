@@ -47,6 +47,8 @@ struct submit_log_summary {
    unsigned compute_cmds;
    unsigned render_cmds;
    unsigned att_cmds;
+   unsigned empty_att_cmds;
+   unsigned min_att_per_cmd;
    unsigned max_att_per_cmd;
    unsigned last_att_size;
    unsigned range_count;
@@ -230,6 +232,10 @@ parse_submit_log(const char *log_path, struct submit_log_summary *out)
             out->att_cmds++;
             out->last_att_size = size;
             const unsigned count = size / ATTACHMENT_BYTES;
+            if (count == 0)
+               out->empty_att_cmds++;
+            if (out->att_cmds == 1 || count < out->min_att_per_cmd)
+               out->min_att_per_cmd = count;
             if (count > out->max_att_per_cmd)
                out->max_att_per_cmd = count;
          }
@@ -786,9 +792,204 @@ test_multi_blit_attachment_limit(const char *log_path,
       destroy_blit_pair(&pairs[i]);
 }
 
-int
-main(void)
+static VkImage
+image_create_ex(VkFormat format, uint32_t w, uint32_t h, uint32_t levels,
+                uint32_t layers, VkImageUsageFlags usage,
+                VkDeviceMemory *mem_out)
 {
+   const VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = {w, h, 1},
+      .mipLevels = levels,
+      .arrayLayers = layers,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage image;
+   CHECK(vkCreateImage(dev, &info, NULL, &image));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, image, &req);
+   const VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex =
+         memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   };
+   CHECK(vkAllocateMemory(dev, &alloc, NULL, mem_out));
+   CHECK(vkBindImageMemory(dev, image, *mem_out, 0));
+   return image;
+}
+
+static void
+verify_every_compute_has_attachments(const char *name, const char *log_path,
+                                     unsigned min_compute_cmds,
+                                     unsigned min_att_per_cmd)
+{
+   struct submit_log_summary log;
+   parse_submit_log(log_path, &log);
+
+   if (log.compute_cmds < min_compute_cmds || log.render_cmds != 0 ||
+       log.att_cmds < min_compute_cmds || log.empty_att_cmds != 0 ||
+       log.min_att_per_cmd < min_att_per_cmd) {
+      fprintf(stderr,
+              "FAIL: %s: compute=%u (want >=%u) render=%u (want 0) "
+              "set-compute-attachments=%u empty=%u min_att=%u (want >=%u)\n",
+              name, log.compute_cmds, min_compute_cmds, log.render_cmds,
+              log.att_cmds, log.empty_att_cmds, log.min_att_per_cmd,
+              min_att_per_cmd);
+      exit(1);
+   }
+   printf("PASS: %s (compute=%u, set-compute-attachments=%u, min_att=%u)\n",
+          name, log.compute_cmds, log.att_cmds, log.min_att_per_cmd);
+}
+
+static void
+test_g18g_meta_loop_split(const char *log_path)
+{
+   const VkCommandBufferAllocateInfo cai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   const VkImageUsageFlags plain_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT;
+
+   /* 1. 65 layers crosses HK_G18_BATCH_LAUNCHES (64), rotating the compute
+    *    stream inside hk_g17p_copy_uncompressed_buffer_to_image()'s tiled
+    *    slice loop. Every emitted compute stream must carry the destination
+    *    image in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
+   {
+      const uint32_t layers = 65;
+      VkDeviceMemory img_mem, buf_mem;
+      VkImage img = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, layers,
+                                    plain_usage, &img_mem);
+      uint64_t buf_addr = 0;
+      VkBuffer buf = buffer_create_bda((VkDeviceSize)layers * 64 * 64 * 4,
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       &buf_mem, &buf_addr);
+      transition_images_to_general(&img, 1);
+
+      truncate_log(log_path);
+      VkCommandBuffer cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+      CHECK(vkBeginCommandBuffer(cmd, &bi));
+      const VkBufferImageCopy region = {
+         .bufferOffset = 0,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+         .imageExtent = {64, 64, 1},
+      };
+      vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
+                             &region);
+      CHECK(vkEndCommandBuffer(cmd));
+
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+      verify_every_compute_has_attachments("g18g-tiled-upload-65-layers-split",
+                                           log_path, 2, 1);
+
+      vkDestroyBuffer(dev, buf, NULL);
+      vkFreeMemory(dev, buf_mem, NULL);
+      vkDestroyImage(dev, img, NULL);
+      vkFreeMemory(dev, img_mem, NULL);
+   }
+
+   /* 2. 63-layer tiled upload to img_a followed by a 2-layer tiled upload to
+    *    img_b in the same command buffer: img_b's slice 0 is launch 64 and
+    *    seals stream 1, while slice 1 rotates to stream 2. Stream 1 must carry
+    *    both img_a and img_b (2 attachments) and stream 2 must carry img_b (1).
+    *    Without per-dispatch recording, stream 1 only carries img_a. */
+   {
+      VkDeviceMemory a_mem, b_mem, buf_mem;
+      VkImage img_a = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 63,
+                                      plain_usage, &a_mem);
+      VkImage img_b = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 2,
+                                      plain_usage, &b_mem);
+      uint64_t buf_addr = 0;
+      VkBuffer buf = buffer_create_bda((VkDeviceSize)63 * 64 * 64 * 4,
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       &buf_mem, &buf_addr);
+      const VkImage imgs[2] = {img_a, img_b};
+      transition_images_to_general(imgs, 2);
+
+      truncate_log(log_path);
+      VkCommandBuffer cmd;
+      CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+      CHECK(vkBeginCommandBuffer(cmd, &bi));
+      const VkBufferImageCopy reg_a = {
+         .bufferOffset = 0,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 63},
+         .imageExtent = {64, 64, 1},
+      };
+      const VkBufferImageCopy reg_b = {
+         .bufferOffset = 0,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
+         .imageExtent = {64, 64, 1},
+      };
+      vkCmdCopyBufferToImage(cmd, buf, img_a, VK_IMAGE_LAYOUT_GENERAL, 1,
+                             &reg_a);
+      vkCmdCopyBufferToImage(cmd, buf, img_b, VK_IMAGE_LAYOUT_GENERAL, 1,
+                             &reg_b);
+      CHECK(vkEndCommandBuffer(cmd));
+
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      };
+      CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      CHECK(vkQueueWaitIdle(queue));
+      vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+      struct submit_log_summary log;
+      parse_submit_log(log_path, &log);
+      if (log.compute_cmds != 2 || log.render_cmds != 0 || log.att_cmds != 2 ||
+          log.empty_att_cmds != 0 || log.min_att_per_cmd != 1 ||
+          log.max_att_per_cmd != 2 || log.range_count != 3) {
+         fprintf(stderr,
+                 "FAIL: g18g-tiled-upload-straddle-boundary: compute=%u "
+                 "(want 2) render=%u (want 0) att_cmds=%u empty=%u "
+                 "min_att=%u (want 1) max_att=%u (want 2) ranges=%u (want 3)\n",
+                 log.compute_cmds, log.render_cmds, log.att_cmds,
+                 log.empty_att_cmds, log.min_att_per_cmd, log.max_att_per_cmd,
+                 log.range_count);
+         exit(1);
+      }
+      printf("PASS: g18g-tiled-upload-straddle-boundary (compute=%u, "
+             "min_att=%u, max_att=%u, ranges=%u)\n",
+             log.compute_cmds, log.min_att_per_cmd, log.max_att_per_cmd,
+             log.range_count);
+
+      vkDestroyBuffer(dev, buf, NULL);
+      vkFreeMemory(dev, buf_mem, NULL);
+      vkDestroyImage(dev, img_a, NULL);
+      vkDestroyImage(dev, img_b, NULL);
+      vkFreeMemory(dev, a_mem, NULL);
+      vkFreeMemory(dev, b_mem, NULL);
+   }
+}
+
+int
+main(int argc, char **argv)
+{
+   const bool mode_g18g_loop =
+      argc > 1 && strcmp(argv[1], "--g18g-loop-split") == 0;
    const char *tmpdir = getenv("TMPDIR");
    if (!tmpdir || !*tmpdir)
       tmpdir = "/tmp";
@@ -838,6 +1039,15 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
    };
    CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
+
+   if (mode_g18g_loop) {
+      test_g18g_meta_loop_split(log_path);
+      vkDestroyCommandPool(dev, pool, NULL);
+      vkDestroyDevice(dev, NULL);
+      vkDestroyInstance(instance, NULL);
+      unlink(log_path);
+      return 0;
+   }
 
    const VkImageUsageFlags comp_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
