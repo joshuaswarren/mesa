@@ -2491,7 +2491,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
    };
 
    assert(set_layout_count <= HK_MAX_SETS);
-   for (uint32_t s = 0; s < set_layout_count; s++) {
+   for (uint32_t s = 0; set_layouts && s < MIN2(set_layout_count, HK_MAX_SETS); s++) {
       if (set_layouts[s] != NULL) {
          ctx.set_layouts[s] = vk_to_hk_descriptor_set_layout(set_layouts[s]);
          const unsigned generation =

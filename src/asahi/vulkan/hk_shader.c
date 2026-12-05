@@ -14147,6 +14147,20 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    bool has_ia = has_ia_in;
    if (lr_info_in)
       lr_info = *lr_info_in;
+   /* We consume the NIR, regardless of success or failure */
+   nir_shader *nir = info->nir;
+
+   if (!twin_of && !nir->info.io_lowered &&
+       !hk_nir_layout_has_descriptors(nir, info->set_layout_count,
+                                      info->set_layouts)) {
+      const mesa_shader_stage stage = nir->info.stage;
+      ralloc_free(lr_nir);
+      ralloc_free(nir);
+      return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                       "%s shader uses a descriptor missing from its pipeline "
+                       "layout", mesa_shader_stage_name(stage));
+   }
+
    /* hk_vs_covers_clip_square() needs the system values hk_lower_nir()
     * lowers: vs_covers is its result when the caller lowered the shader
     * already, else -1; a shader this function does not lower itself below
@@ -14170,9 +14184,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * be unrolled. Dynamic sample-rate shaders use native variants below.
     */
    bool g17p_collapsed_sample_shading = false;
-
-   /* We consume the NIR, regardless of success or failure */
-   nir_shader *nir = info->nir;
 
    /* hk_lower_nir turns these into draw-root loads. Scan for them first
     * (after compute system-value lowering, which can introduce
