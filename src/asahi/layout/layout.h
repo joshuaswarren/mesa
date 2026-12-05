@@ -146,7 +146,7 @@ struct ail_layout {
    uint32_t mip_tail_stride;
 
    /* Offset of the start of the compression metadata buffer */
-   uint32_t metadata_offset_B;
+   uint64_t metadata_offset_B;
 
    /* Stride between subsequent layers in the compression metadata buffer */
    uint64_t compression_layer_stride_B;
@@ -235,7 +235,7 @@ ail_get_layer_offset_B(const struct ail_layout *layout, unsigned z_px)
    return z_px * layout->layer_stride_B;
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_level_offset_B(const struct ail_layout *layout, unsigned level)
 {
    return layout->level_offsets_B[level];
@@ -249,7 +249,7 @@ ail_get_layer_level_B(const struct ail_layout *layout, unsigned z_px,
           ail_get_level_offset_B(layout, level);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_level_size_B(const struct ail_layout *layout, unsigned level)
 {
    if (layout->tiling == AIL_TILING_LINEAR) {
@@ -262,7 +262,7 @@ ail_get_level_size_B(const struct ail_layout *layout, unsigned level)
    }
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_linear_pixel_B(const struct ail_layout *layout, ASSERTED unsigned level,
                        uint32_t x_px, uint32_t y_px, uint32_t z_px)
 {
@@ -275,8 +275,8 @@ ail_get_linear_pixel_B(const struct ail_layout *layout, ASSERTED unsigned level,
           "Strided linear multisampling unsupported");
 
    return ail_get_layer_offset_B(layout, z_px) +
-          (y_px * ail_get_linear_stride_B(layout, level)) +
-          (x_px * util_format_get_blocksize(layout->format));
+          ((uint64_t)y_px * ail_get_linear_stride_B(layout, level)) +
+          ((uint64_t)x_px * util_format_get_blocksize(layout->format));
 }
 
 static inline uint32_t
@@ -304,7 +304,7 @@ ail_get_blocksize_B(const struct ail_layout *layout)
    return util_format_get_blocksize(layout->format);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
                          uint32_t x_px, uint32_t y_px, uint32_t z_px)
 {
@@ -326,15 +326,15 @@ ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
    unsigned y_tile = y_rowtile * tiles_per_row;
 
    unsigned tile_idx = y_tile + (x_el / tile_size.width_el);
-   unsigned tile_offset_el = tile_idx * tile_area_el;
-   unsigned tile_offset_B = tile_offset_el * ail_get_blocksize_B(layout);
+   uint64_t tile_offset_el = (uint64_t)tile_idx * tile_area_el;
+   uint64_t tile_offset_B = tile_offset_el * ail_get_blocksize_B(layout);
 
    return ail_get_layer_level_B(layout, z_px, level) + tile_offset_B;
 }
 
 /* Byte offset of one element in a GPU-tiled image. Coordinates are in format
  * elements (compressed blocks for block formats), not pixels. */
-static inline uint32_t
+static inline uint64_t
 ail_get_tiled_element_B(const struct ail_layout *layout, unsigned level,
                         uint32_t x_el, uint32_t y_el, uint32_t z_px)
 {
@@ -351,7 +351,7 @@ ail_get_tiled_element_B(const struct ail_layout *layout, unsigned level,
       (ail_space_bits(MOD_POT(y_el, tile.height_el)) << 1);
 
    return ail_get_layer_level_B(layout, z_px, level) +
-          (tile_idx * tile.width_el * tile.height_el + in_tile) *
+          ((uint64_t)tile_idx * tile.width_el * tile.height_el + in_tile) *
              ail_get_blocksize_B(layout);
 }
 
@@ -671,7 +671,7 @@ ail_page_to_sparse_index_el(const struct ail_layout *layout, unsigned z,
    unsigned index_in_folio = page % AIL_PAGES_PER_FOLIO;
    unsigned idx = ((z_base + folio) * AIL_FOLIO_SIZE_EL) + index_in_folio;
 
-   assert((idx * AIL_SPARSE_ELSIZE_B) < layout->sparse_table_size_B);
+   assert(((uint64_t)idx * AIL_SPARSE_ELSIZE_B) < layout->sparse_table_size_B);
    return idx;
 }
 
