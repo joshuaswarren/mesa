@@ -5,6 +5,7 @@
 /* Exercise the real Gallium batch/BO lifetime and submit builder, replacing
  * only the kernel submit operation. The shim supplies device setup, not GPU
  * execution. Inspect barriers and fence placement at the ioctl boundary. */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -1052,6 +1053,110 @@ run_sibling_checks(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+/* A SUBMIT the kernel refuses with ENOMEM or ENOSPC, injected here. With
+ * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED the driver gives back its BO
+ * cache and sends the same submission again; refused twice, it drops the batch
+ * and the context stays usable: no reset, the next batch submits and a fence
+ * still exports. Without the bit, or with another errno, the context is reset
+ * as before. */
+static struct {
+   unsigned calls, refuse;
+   int error;
+   uint32_t sizes[2], hashes[2];
+} refusal;
+static unsigned refusal_resets;
+
+static int
+refusing_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                struct agx_submit_virt *virt)
+{
+   if (refusal.calls < ARRAY_SIZE(refusal.sizes)) {
+      const uint8_t *data = (const void *)(uintptr_t)submit->cmdbuf;
+      uint32_t hash = 2166136261u;
+      for (uint32_t i = 0; i < submit->cmdbuf_size; ++i)
+         hash = (hash ^ data[i]) * 16777619u;
+      refusal.sizes[refusal.calls] = submit->cmdbuf_size;
+      refusal.hashes[refusal.calls] = hash;
+   }
+   refusal.calls++;
+   if (refusal.refuse) {
+      refusal.refuse--;
+      return -refusal.error;
+   }
+   return 0;
+}
+
+static void
+count_reset(void *data, enum pipe_reset_status status)
+{
+   CHECK(status == PIPE_GUILTY_CONTEXT_RESET);
+   refusal_resets++;
+}
+
+static void
+refusal_case(struct pipe_screen *screen, bool feature, int error,
+             unsigned refuse, unsigned expect_calls, bool expect_reset)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   pctx->set_device_reset_callback(
+      pctx, &(struct pipe_device_reset_callback){.reset = count_reset});
+   const uint64_t saved = dev->params.features;
+   if (feature)
+      dev->params.features |= DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+   else
+      dev->params.features &= ~DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+   memset(&refusal, 0, sizeof(refusal));
+   refusal_resets = 0;
+   refusal.refuse = refuse;
+   refusal.error = error;
+
+   struct drm_asahi_cmd_compute c = {0};
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
+   CHECK(refusal.calls == expect_calls);
+   if (expect_calls == 2)
+      CHECK(refusal.sizes[1] == refusal.sizes[0] &&
+            refusal.hashes[1] == refusal.hashes[0]);
+   CHECK(ctx->any_faults == expect_reset);
+   CHECK(refusal_resets == expect_reset);
+
+   if (!expect_reset) {
+      agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
+      CHECK(refusal.calls == expect_calls + 1 && !ctx->any_faults);
+      struct pipe_fence_handle *fence = NULL;
+      pctx->flush(pctx, &fence, 0);
+      CHECK(fence);
+      screen->fence_reference(screen, &fence, NULL);
+   }
+
+   agx_sync_all(ctx, "refusal test retirement");
+   dev->params.features = saved;
+   pctx->destroy(pctx);
+}
+
+static void
+run_refusal_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   int (*saved)(struct agx_device *, struct drm_asahi_submit *,
+                struct agx_submit_virt *) = dev->ops.submit;
+   const uint32_t saved_max = dev->params.max_commands_per_submission;
+   dev->params.max_commands_per_submission = 64;
+   dev->ops.submit = refusing_submit;
+
+   refusal_case(screen, true, ENOSPC, 1, 2, false);  /* retried, accepted */
+   refusal_case(screen, true, ENOMEM, 2, 2, false);  /* retried, dropped */
+   refusal_case(screen, false, ENOSPC, 1, 1, true);  /* no contract */
+   refusal_case(screen, true, EIO, 1, 1, true);      /* not a refusal */
+
+   dev->ops.submit = saved;
+   dev->params.max_commands_per_submission = saved_max;
+}
+
 static struct {
    bool acquire, unordered;
    uint32_t queue_id;
@@ -1317,6 +1422,7 @@ main(int argc, char **argv)
    run_coalesced_tests(screen);
    dev->params.features = saved_features;
    run_fragment_barrier_checks(screen);
+   run_refusal_checks(screen);
    run_sibling_checks(screen);
 done:
    screen->destroy(screen);
