@@ -53,6 +53,10 @@ hk_cmd_span_bucket_for_size(uint32_t size)
  * How many free spans a pool keeps. Spans only exist where command memory is
  * cached (hk_g17p_cached_cmd_memory()), so the chip is not checked here; this
  * does not change the whole-BO recycle cap (max_free in hk_cmd_pool.c).
+ * Every native span is 16 KiB (or 64 KiB for stream spans), so keeping up to
+ * HK_G17P_CMD_POOL_MAIN_BO_MAX USC spans costs at most 4 MiB of low VA (one
+ * HK_CMD_SLAB_MAX_SIZE slab, matching hk_cmd_pool_ioto_span_cache_max()) while
+ * avoiding per-reset dev->vdm.lock churn on multi-buffer command pools.
  */
 /*
  * How many free whole BOs a pool keeps. Under virtio every BO is an external
@@ -72,9 +76,11 @@ hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
 
 static inline unsigned
 hk_cmd_pool_span_cache_max(const struct agx_device *dev,
-                           enum hk_cmd_bo_type type)
+                           UNUSED enum hk_cmd_bo_type type)
 {
-   return hk_cmd_pool_bo_cache_max(dev, type);
+   return !dev->is_virtio
+             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+             : HK_CMD_POOL_BO_MAX;
 }
 
 static inline unsigned
