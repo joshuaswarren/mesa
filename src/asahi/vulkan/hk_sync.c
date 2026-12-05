@@ -3411,6 +3411,12 @@ struct submit_state {
    const struct hk_queue *queue;
    /* Base of the current simultaneous-use command buffer's occurrence. */
    struct hk_sync_resolved *resolved;
+   /* Active carried-requirement ordinals: points directly at queue->sync.tail
+    * for single-CB exact-prior submissions, or carry_absolute[] for multi-CB. */
+   uint64_t (*carry_abs)[HK_SYNC_NUM_SQ];
+   /* Bitmasks of populated entries in last[][] and last_heap_slot[][]. */
+   uint8_t last_mask[HK_SYNC_NUM_SQ];
+   uint8_t heap_mask[HK_SYNC_NUM_SQ];
    /* Global index of the last stream of each kind on each subqueue among the
     * command buffers already processed. */
    hk_sync_value last[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
@@ -3420,6 +3426,9 @@ struct submit_state {
    uint64_t carry_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint32_t count[HK_SYNC_NUM_SQ];
 };
+
+static_assert(HK_SYNC_NUM_KINDS <= 8 && HK_HEAP_SLOTS <= 8,
+              "submit_state bitmasks assume <= 8 kinds and <= 8 heap slots");
 
 static inline struct hk_sync_resolved *
 submit_sync(const struct submit_state *ss, struct hk_cs *cs)
@@ -3433,9 +3442,9 @@ resolve_prior(const struct submit_state *ss, uint8_t kinds, unsigned sq)
 {
    hk_sync_value v = HK_SYNC_NONE;
    u_foreach_bit(k, kinds) {
-      if (ss->last[k][sq] > 0)
+      if (ss->last_mask[sq] & BITFIELD_BIT(k))
          v = value_max(v, ss->last[k][sq]);
-      else if (ss->queue->sync.ever[sq] & (1u << k))
+      else if (ss->queue->sync.ever[sq] & BITFIELD_BIT(k))
          v = value_max(v, 0);
    }
    return v;
@@ -3459,7 +3468,7 @@ resolve_absolute(const struct submit_state *ss, const struct hk_sync_dep *dep,
    const uint64_t base = ss->queue->sync.submitted[sq];
    uint64_t value = dep->cut ? base + submit_sync(ss, dep->cut)->index : 0;
    u_foreach_bit(k, dep->prior) {
-      const uint64_t earlier = ss->last[k][sq] > 0
+      const uint64_t earlier = (ss->last_mask[sq] & BITFIELD_BIT(k))
          ? base + ss->last[k][sq]
          : ss->queue->sync.last_absolute[k][sq];
       value = MAX2(value, earlier);
@@ -3941,12 +3950,12 @@ resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
 
    uint64_t v_base = resolve_absolute(ss, t, HK_SYNC_VDM);
    u_foreach_bit(k, kind)
-      v_base = MAX2(v_base, ss->carry_absolute[k][HK_SYNC_VDM]);
+      v_base = MAX2(v_base, ss->carry_abs[k][HK_SYNC_VDM]);
 
    uint64_t v_img_cap =
-      ss->carry_absolute[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM];
+      ss->carry_abs[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM];
    u_foreach_bit(k, cs->sync.dep_ta_img_prior) {
-      const uint64_t earlier = ss->last[k][HK_SYNC_VDM] > 0
+      const uint64_t earlier = (ss->last_mask[HK_SYNC_VDM] & BITFIELD_BIT(k))
                                   ? base + ss->last[k][HK_SYNC_VDM]
                                   : q->last_absolute[k][HK_SYNC_VDM];
       v_img_cap = MAX2(v_img_cap, earlier);
@@ -3979,7 +3988,7 @@ resolve_one(const struct submit_state *ss, unsigned sq,
    if (ss->queue->sync.exact_prior) {
       uint64_t v = resolve_absolute(ss, dep, sq);
       u_foreach_bit(k, kinds)
-         v = MAX2(v, ss->carry_absolute[k][sq]);
+         v = MAX2(v, ss->carry_abs[k][sq]);
       v = MAX2(v, ss->queue->sync.wait_floor[sq]);
       const uint64_t base = ss->queue->sync.submitted[sq];
       /* A command too far back for the 16-bit field is in an earlier ioctl
@@ -4034,15 +4043,174 @@ stamp_tail(const struct hk_sync_queue *q, unsigned sq)
                q->tail[util_logbase2(HK_SYNC_XFER)][sq]);
 }
 
-bool
-hk_sync_resolve_submit_ex(struct hk_queue *queue,
-                          struct hk_cmd_buffer *const *cmdbufs, unsigned count,
-                          bool first_cdm_is_flush, bool chain_first,
-                          uint64_t completed, struct hk_sync_resolved *out,
-                          bool *tail_raised_out)
+static inline void
+resolve_one_single_exact(const struct hk_sync_queue *q, unsigned sq,
+                         const struct hk_sync_dep *dep, uint8_t kinds,
+                         uint16_t *barrier, uint64_t *prior)
 {
-   if (tail_raised_out)
-      *tail_raised_out = false;
+   const uint64_t base = q->submitted[sq];
+   uint64_t v = dep->cut ? base + 1 : 0;
+   u_foreach_bit(k, dep->prior)
+      v = MAX2(v, q->last_absolute[k][sq]);
+   u_foreach_bit(k, kinds)
+      v = MAX2(v, q->tail[k][sq]);
+   v = MAX2(v, q->wait_floor[sq]);
+   if (v > base && v - base < DRM_ASAHI_BARRIER_NONE) {
+      *barrier = (uint16_t)(v - base);
+      *prior = 0;
+   } else {
+      *barrier = DRM_ASAHI_BARRIER_NONE;
+      *prior = v;
+   }
+}
+
+/* Fast path for the common exact-prior single-CB, single-stream submission
+ * without simultaneous-use, heap slots, vertex-image bloom scans, or active
+ * preserving tile hazards. Avoids the ~2.5 KiB general resolver stack frame,
+ * multi-pass control-stream walks, and submit_state initialization while
+ * preserving exact equivalence with the general path. */
+static bool
+resolve_submit_single_stream(struct hk_queue *queue,
+                             struct hk_cmd_buffer *cmd,
+                             uint64_t completed,
+                             struct hk_sync_resolved *out,
+                             bool *tail_raised_out)
+{
+   if (unlikely(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       unlikely(cmd->sync.has_alias_image_render) ||
+       list_is_empty(&cmd->control_streams) ||
+       !list_is_singular(&cmd->control_streams))
+      return false;
+
+   struct hk_cs *cs = list_first_entry(&cmd->control_streams, struct hk_cs, node);
+   const unsigned sq = hk_sync_sq(cs);
+   struct hk_sync_queue *q = &queue->sync;
+   if (unlikely(q->submitted[sq] == UINT64_MAX) ||
+       unlikely(cs->sync.heap_slot > 0) ||
+       unlikely(cs->type == HK_CS_VDM && !cs->sync.brl_transition &&
+                cs->sync.vtx_images && !cs->sync.vtx_img_unsafe))
+      return false;
+
+   const unsigned nr_rec = util_dynarray_num_elements(
+      &cmd->sync_pass_records, struct hk_sync_pass_record);
+   if (nr_rec > 1)
+      return false;
+
+   const struct hk_sync_pass_record *rec =
+      nr_rec ? util_dynarray_element(&cmd->sync_pass_records,
+                                     struct hk_sync_pass_record, 0)
+             : NULL;
+   if (rec && rec->first && rec->last && recent_may_run(q, completed) &&
+       (!q->precise_tile_evictions || rec->fp.preserve || q->last_preserve))
+      return false;
+
+   if (completed)
+      sync_advance_retired(q, completed);
+
+   struct hk_sync_resolved *r = &cs->sync.resolved;
+   r->index = 1;
+   const uint8_t kind = cs->sync.kind;
+   const uint8_t carry = hk_sync_stream_carry(&cs->sync, kind);
+   const uint8_t ta_carry =
+      cs->sync.brl_transition
+         ? cs->sync.brl_carry
+         : kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
+
+   for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+      const struct hk_sync_dep dep = cs->sync.dep[d];
+      resolve_one_single_exact(q, d, &dep, carry, &r->barrier[d], &r->prior[d]);
+
+      struct hk_sync_dep t = cs->sync.dep_ta[d];
+      if (d == HK_SYNC_VDM && cs->sync.dep_ta_img_prior)
+         t.prior |= cs->sync.dep_ta_img_prior;
+      if (ta_carry == carry && t.cut == dep.cut && t.prior == dep.prior) {
+         r->barrier_ta[d] = r->barrier[d];
+         r->prior_ta[d] = r->prior[d];
+      } else {
+         resolve_one_single_exact(q, d, &t, ta_carry, &r->barrier_ta[d],
+                                  &r->prior_ta[d]);
+      }
+
+      const uint64_t ret = q->retired_ord[d];
+      if (ret) {
+         if (r->prior[d] <= ret)
+            r->prior[d] = 0;
+         if (r->prior_ta[d] <= ret)
+            r->prior_ta[d] = 0;
+      }
+   }
+
+   r->ta_split = false;
+   if (cs->type != HK_CS_CDM) {
+      if (cs->m5_vertex_tps) {
+         r->barrier_ta[HK_SYNC_VDM] = r->barrier[HK_SYNC_VDM];
+         r->prior_ta[HK_SYNC_VDM] = r->prior[HK_SYNC_VDM];
+      }
+      for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+         r->ta_split |= r->barrier_ta[d] != r->barrier[d] ||
+                        r->prior_ta[d] != r->prior[d];
+      }
+      if (cs->type == HK_CS_VDM) {
+         const uint64_t bloom =
+            (kind & HK_SYNC_GFX_MEM) ? UINT64_MAX : cs->sync.att_bloom;
+         vdm_att_ring_add(q, q->submitted[HK_SYNC_VDM] + 1, bloom);
+      }
+   }
+
+   if (out)
+      *out = *r;
+
+   if (rec && rec->last && (!q->serialize || q->stage_overlap))
+      recent_add(q, &rec->fp, queue->drm.timeline_value, hk_sync_sq(rec->last));
+
+   uint64_t stamp_before[HK_SYNC_NUM_SQ];
+   bool tail_changed = false;
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+         const struct hk_sync_dep *req = &cmd->sync.req[k][d];
+         if (!req->cut && !req->prior)
+            continue;
+         const uint64_t dbase = q->submitted[d];
+         uint64_t v = req->cut ? dbase + 1 : 0;
+         u_foreach_bit(j, req->prior)
+            v = MAX2(v, q->last_absolute[j][d]);
+         if (v > q->tail[k][d]) {
+            if (!tail_changed && tail_raised_out) {
+               for (unsigned s = 0; s < HK_SYNC_NUM_SQ; ++s)
+                  stamp_before[s] = stamp_tail(q, s);
+            }
+            tail_changed = true;
+            q->tail[k][d] = v;
+         }
+      }
+   }
+   if (tail_changed && tail_raised_out) {
+      bool tail_raised = false;
+      for (unsigned s = 0; s < HK_SYNC_NUM_SQ; ++s)
+         tail_raised |= stamp_tail(q, s) != stamp_before[s];
+      *tail_raised_out = tail_raised;
+   }
+
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+         if (cmd->sync.last[k][d])
+            q->last_absolute[k][d] = q->submitted[d] + 1;
+      }
+   }
+
+   q->submitted[sq] += 1;
+   sync_record_retired(q, queue->drm.timeline_value);
+   q->ever[sq] |= kind;
+   return true;
+}
+
+static ATTRIBUTE_NOINLINE bool
+resolve_submit_general(struct hk_queue *queue,
+                       struct hk_cmd_buffer *const *cmdbufs, unsigned count,
+                       bool first_cdm_is_flush, bool chain_first,
+                       uint64_t completed, struct hk_sync_resolved *out,
+                       bool *tail_raised_out)
+{
    /* Validate all ordinal arithmetic before mutating command or queue state.
     * Historical ordinals use zero for absence, so wrapping them is invalid.
     * Positions past the 16-bit relative fields become ordinals (resolve_one).
@@ -4141,27 +4309,42 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
       }
    }
 
-   struct submit_state ss = {.queue = queue};
-   struct util_dynarray submitted;
-   util_dynarray_init(&submitted, NULL);
-
-   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-         ss.last[k][sq] = HK_SYNC_NONE;
-         ss.carry[k][sq] = HK_SYNC_NONE;
-         ss.carry_absolute[k][sq] = queue->sync.tail[k][sq];
+   struct submit_state ss;
+   ss.queue = queue;
+   ss.resolved = NULL;
+   ss.count[HK_SYNC_VDM] = 0;
+   ss.count[HK_SYNC_CDM] = 0;
+   ss.last_mask[HK_SYNC_VDM] = 0;
+   ss.last_mask[HK_SYNC_CDM] = 0;
+   ss.heap_mask[HK_SYNC_VDM] = 0;
+   ss.heap_mask[HK_SYNC_CDM] = 0;
+   const bool tail_in_place = queue->sync.exact_prior && count == 1;
+   bool tail_changed = false;
+   uint64_t stamp_before[HK_SYNC_NUM_SQ];
+   if (queue->sync.exact_prior) {
+      if (tail_in_place) {
+         ss.carry_abs = queue->sync.tail;
+      } else {
+         memcpy(ss.carry_absolute, queue->sync.tail, sizeof(ss.carry_absolute));
+         ss.carry_abs = ss.carry_absolute;
+      }
+   } else {
+      ss.carry_abs = NULL;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            ss.carry[k][sq] = HK_SYNC_NONE;
       }
    }
-   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-         ss.last_heap_slot[hs][sq] = HK_SYNC_NONE;
-   }
+
+   struct util_dynarray submitted;
+   util_dynarray_init(&submitted, NULL);
 
    if (first_cdm_is_flush) {
       /* A sparse-binding flush opens the payload; it is a compute command
        * everything must follow, handled by the chain below. */
       ss.count[HK_SYNC_CDM] = 1;
       if (queue->sync.exact_prior) {
+         ss.last_mask[HK_SYNC_CDM] = BITFIELD_MASK(HK_SYNC_NUM_KINDS);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
             ss.last[k][HK_SYNC_CDM] = 1;
       }
@@ -4275,7 +4458,7 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
             }
             if (cs->sync.heap_slot > 0) {
                const unsigned hs = cs->sync.heap_slot - 1;
-               if (ss.last_heap_slot[hs][sq] > 0) {
+               if (ss.heap_mask[sq] & BITFIELD_BIT(hs)) {
                   const hk_sync_value hv = ss.last_heap_slot[hs][sq];
                   barrier_at_least(queue, sq, &r->barrier[sq],
                                    &r->prior[sq], hv);
@@ -4410,20 +4593,38 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
        * against the streams before this command buffer. */
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            ss.carry[k][sq] = value_max(
-               ss.carry[k][sq], resolve_dep(&ss, &cmd->sync.req[k][sq], sq));
-            if (queue->sync.exact_prior)
-               ss.carry_absolute[k][sq] = MAX2(ss.carry_absolute[k][sq],
-                  resolve_absolute(&ss, &cmd->sync.req[k][sq], sq));
+            const struct hk_sync_dep *req = &cmd->sync.req[k][sq];
+            if (!req->cut && !req->prior)
+               continue;
+            if (queue->sync.exact_prior) {
+               const uint64_t v = resolve_absolute(&ss, req, sq);
+               if (v > ss.carry_abs[k][sq]) {
+                  if (!tail_changed && tail_raised_out) {
+                     for (unsigned s = 0; s < HK_SYNC_NUM_SQ; ++s)
+                        stamp_before[s] = stamp_tail(&queue->sync, s);
+                  }
+                  tail_changed = true;
+                  ss.carry_abs[k][sq] = v;
+               }
+            } else {
+               ss.carry[k][sq] = value_max(
+                  ss.carry[k][sq], resolve_dep(&ss, req, sq));
+            }
          }
       }
 
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             struct hk_cs *last = cmd->sync.last[k][sq];
-            if (last)
-               ss.last[k][sq] =
-                  value_max(ss.last[k][sq], submit_sync(&ss, last)->index);
+            if (last) {
+               const hk_sync_value idx = (hk_sync_value)submit_sync(&ss, last)->index;
+               if (ss.last_mask[sq] & BITFIELD_BIT(k)) {
+                  ss.last[k][sq] = value_max(ss.last[k][sq], idx);
+               } else {
+                  ss.last[k][sq] = idx;
+                  ss.last_mask[sq] |= BITFIELD_BIT(k);
+               }
+            }
          }
       }
 
@@ -4437,11 +4638,23 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
 
          if (cs->sync.heap_slot > 0) {
             const unsigned hs = cs->sync.heap_slot - 1;
-            ss.last_heap_slot[hs][sq] =
-               value_max(ss.last_heap_slot[hs][sq], r->index);
+            const hk_sync_value idx = (hk_sync_value)r->index;
+            if (ss.heap_mask[sq] & BITFIELD_BIT(hs)) {
+               ss.last_heap_slot[hs][sq] =
+                  value_max(ss.last_heap_slot[hs][sq], idx);
+            } else {
+               ss.last_heap_slot[hs][sq] = idx;
+               ss.heap_mask[sq] |= BITFIELD_BIT(hs);
+            }
          }
          if (unlikely(alias_mem_stale) && cs->sync.alias_image_render) {
-            ss.last[mem_k][sq] = value_max(ss.last[mem_k][sq], r->index);
+            const hk_sync_value idx = (hk_sync_value)r->index;
+            if (ss.last_mask[sq] & BITFIELD_BIT(mem_k)) {
+               ss.last[mem_k][sq] = value_max(ss.last[mem_k][sq], idx);
+            } else {
+               ss.last[mem_k][sq] = idx;
+               ss.last_mask[sq] |= BITFIELD_BIT(mem_k);
+            }
          }
          if (queue->sync.exact_prior && cs->type == HK_CS_VDM) {
             const uint64_t bloom =
@@ -4544,39 +4757,39 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
    util_dynarray_fini(&submitted);
 
    if (queue->sync.exact_prior) {
-      uint64_t stamp_before[HK_SYNC_NUM_SQ];
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-         stamp_before[sq] = stamp_tail(&queue->sync, sq);
-      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            queue->sync.tail[k][sq] = ss.carry_absolute[k][sq];
-            if (ss.last[k][sq] > 0)
-               queue->sync.last_absolute[k][sq] =
-                  queue->sync.submitted[sq] + ss.last[k][sq];
+      if (tail_changed) {
+         if (!tail_in_place) {
+            memcpy(queue->sync.tail, ss.carry_absolute,
+                   sizeof(queue->sync.tail));
+         }
+         if (tail_raised_out) {
+            bool tail_raised = false;
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+               tail_raised |= stamp_tail(&queue->sync, sq) != stamp_before[sq];
+            *tail_raised_out = tail_raised;
          }
       }
-      bool tail_raised = false;
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-         tail_raised |= stamp_tail(&queue->sync, sq) != stamp_before[sq];
-      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         const uint64_t base = queue->sync.submitted[sq];
+         u_foreach_bit(k, ss.last_mask[sq])
+            queue->sync.last_absolute[k][sq] = base + ss.last[k][sq];
+      }
+      if (unlikely(ss.heap_mask[HK_SYNC_VDM] | ss.heap_mask[HK_SYNC_CDM])) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            if (ss.last_heap_slot[hs][sq] > 0)
+            const uint64_t base = queue->sync.submitted[sq];
+            u_foreach_bit(hs, ss.heap_mask[sq])
                queue->sync.last_heap_slot[hs][sq] =
-                  queue->sync.submitted[sq] + ss.last_heap_slot[hs][sq];
+                  base + ss.last_heap_slot[hs][sq];
          }
       }
-      if (tail_raised_out)
-         *tail_raised_out = tail_raised;
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
          queue->sync.submitted[sq] += ss.count[sq];
       if (ss.count[HK_SYNC_VDM] || ss.count[HK_SYNC_CDM])
          sync_record_retired(&queue->sync, queue->drm.timeline_value);
    }
-   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-         if (ss.last_heap_slot[hs][sq] > 0)
-            queue->sync.heap_slot_ever[sq] |= BITFIELD_BIT(hs);
-      }
+   if (unlikely(ss.heap_mask[HK_SYNC_VDM] | ss.heap_mask[HK_SYNC_CDM])) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         queue->sync.heap_slot_ever[sq] |= ss.heap_mask[sq];
    }
 
    /* This queue has now run these kinds. */
@@ -4585,6 +4798,24 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
    if (first_cdm_is_flush)
       queue->sync.ever[HK_SYNC_CDM] |= HK_SYNC_ALL;
    return true;
+}
+
+bool
+hk_sync_resolve_submit_ex(struct hk_queue *queue,
+                          struct hk_cmd_buffer *const *cmdbufs, unsigned count,
+                          bool first_cdm_is_flush, bool chain_first,
+                          uint64_t completed, struct hk_sync_resolved *out,
+                          bool *tail_raised_out)
+{
+   if (tail_raised_out)
+      *tail_raised_out = false;
+   if (count == 1 && queue->sync.exact_prior && !first_cdm_is_flush &&
+       !chain_first &&
+       resolve_submit_single_stream(queue, cmdbufs[0], completed, out,
+                                    tail_raised_out))
+      return true;
+   return resolve_submit_general(queue, cmdbufs, count, first_cdm_is_flush,
+                                 chain_first, completed, out, tail_raised_out);
 }
 
 bool

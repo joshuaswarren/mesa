@@ -4378,6 +4378,154 @@ main(void)
       T("undo nonmono rollback byte-identical",
         memcmp(&uq->sync, &before, sizeof(before)) == 0);
    }
+   /* Differential check: single-stream exact-prior fast path (count == 1)
+    * matches the general resolver (count == 2 with a leading empty CB)
+    * bit-for-bit across compute, render (ta_split, m5_vertex_tps,
+    * dep_ta_img_prior, retired pruning, wait_floor, tail_raised_out, out),
+    * undo rollback, overflow refusal, and general-path heap_slot / legacy. */
+   {
+      struct hk_queue *qf = new_queue(true);
+      struct hk_queue *qg = new_queue(true);
+      qf->sync.precise_tile_evictions = true;
+      qf->sync.direct_single_footprints = true;
+      qf->sync.wait_floor[HK_SYNC_CDM] = 1;
+      *qg = *qf;
+
+      struct hk_cmd_buffer *empty = new_cmd();
+
+      /* 1. Compute stream with tail barrier raising COMPUTE only (tail_raised=false). */
+      struct hk_cmd_buffer *c1f = new_cmd(), *c1g = new_cmd();
+      struct hk_cs *s1f = add(c1f, true), *s1g = add(c1g, true);
+      hk_sync_barrier(c1f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      hk_sync_barrier(c1g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      qf->drm.timeline_value = qg->drm.timeline_value = 1;
+      struct hk_sync_resolved out1f = {0}, out1g = {0};
+      bool tr1f = true, tr1g = true;
+      struct hk_cmd_buffer *g1[] = {empty, c1g};
+      T("single-fast step 1 compute resolve",
+        hk_sync_resolve_submit_ex(qf, &c1f, 1, false, false, 0, &out1f, &tr1f) &&
+        hk_sync_resolve_submit_ex(qg, g1, 2, false, false, 0, &out1g, &tr1g));
+      T("single-fast step 1 exact parity",
+        tr1f == false && tr1f == tr1g &&
+        memcmp(&out1f, &out1g, sizeof(out1f)) == 0 &&
+        memcmp(&s1f->sync.resolved, &s1g->sync.resolved, sizeof(out1f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 2. Compute stream raising BOTH COMPUTE & XFER tails (tail_raised=true)
+       *    and consuming carried prior from step 1. */
+      struct hk_cmd_buffer *c2f = new_cmd(), *c2g = new_cmd();
+      struct hk_cs *s2f = add(c2f, true), *s2g = add(c2g, true);
+      hk_sync_barrier(c2f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      hk_sync_barrier(c2g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      qf->drm.timeline_value = qg->drm.timeline_value = 2;
+      struct hk_sync_resolved out2f = {0}, out2g = {0};
+      bool tr2f = false, tr2g = false;
+      struct hk_cmd_buffer *g2[] = {empty, c2g};
+      T("single-fast step 2 compute tail raise",
+        hk_sync_resolve_submit_ex(qf, &c2f, 1, false, false, 0, &out2f, &tr2f) &&
+        hk_sync_resolve_submit_ex(qg, g2, 2, false, false, 0, &out2g, &tr2g));
+      T("single-fast step 2 exact parity",
+        tr2f == true && tr2f == tr2g &&
+        s2f->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        memcmp(&out2f, &out2g, sizeof(out2f)) == 0 &&
+        memcmp(&s2f->sync.resolved, &s2g->sync.resolved, sizeof(out2f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 3. Render pass (non-preserving) with fragment-only end-of-render tail
+       *    and att_bloom recording, plus completed=1 retiring step 1 priors. */
+      const void *img_r = (const void *)0xbeef0100;
+      struct hk_cmd_buffer *r1f = new_cmd(), *r1g = new_cmd();
+      struct hk_cs *rs1f = render_pass(r1f, img_r, 1, false);
+      struct hk_cs *rs1g = render_pass(r1g, img_r, 1, false);
+      rs1f->sync.att_bloom = rs1g->sync.att_bloom = 0x55aaULL;
+      hk_sync_barrier(r1f, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      hk_sync_barrier(r1g, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      qf->drm.timeline_value = qg->drm.timeline_value = 3;
+      struct hk_sync_resolved out3f = {0}, out3g = {0};
+      bool tr3f = true, tr3g = true;
+      struct hk_cmd_buffer *g3[] = {empty, r1g};
+      T("single-fast step 3 render pass",
+        hk_sync_resolve_submit_ex(qf, &r1f, 1, false, false, 1, &out3f, &tr3f) &&
+        hk_sync_resolve_submit_ex(qg, g3, 2, false, false, 1, &out3g, &tr3g));
+      T("single-fast step 3 exact parity",
+        tr3f == tr3g &&
+        memcmp(&out3f, &out3g, sizeof(out3f)) == 0 &&
+        memcmp(&rs1f->sync.resolved, &rs1g->sync.resolved, sizeof(out3f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 4. Next render pass sees GFX_FRAG tail -> ta_split == true;
+       *    test both normal (ta_split=true) and m5_vertex_tps (ta_split=false). */
+      for (unsigned tps = 0; tps < 2; ++tps) {
+         struct hk_queue qf_copy = *qf, qg_copy = *qg;
+         struct hk_cmd_buffer *r2f = new_cmd(), *r2g = new_cmd();
+         struct hk_cs *rs2f = render_pass(r2f, img_r, 1, false);
+         struct hk_cs *rs2g = render_pass(r2g, img_r, 1, false);
+         rs2f->m5_vertex_tps = rs2g->m5_vertex_tps = (tps != 0);
+         if (!tps) {
+            rs2f->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+            rs2g->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+         }
+         qf_copy.drm.timeline_value = qg_copy.drm.timeline_value = 4;
+         struct hk_sync_resolved out4f = {0}, out4g = {0};
+         bool tr4f = true, tr4g = true;
+         struct hk_cmd_buffer *g4[] = {empty, r2g};
+         T("single-fast step 4 render ta_split",
+           hk_sync_resolve_submit_ex(&qf_copy, &r2f, 1, false, false, 1, &out4f, &tr4f) &&
+           hk_sync_resolve_submit_ex(&qg_copy, g4, 2, false, false, 1, &out4g, &tr4g));
+         T("single-fast step 4 exact parity",
+           rs2f->sync.resolved.ta_split == !tps &&
+           tr4f == tr4g &&
+           memcmp(&out4f, &out4g, sizeof(out4f)) == 0 &&
+           memcmp(&rs2f->sync.resolved, &rs2g->sync.resolved, sizeof(out4f)) == 0 &&
+           memcmp(&qf_copy.sync, &qg_copy.sync, sizeof(qf_copy.sync)) == 0);
+      }
+
+      /* 5. Overflow refusal on single-stream path returns false cleanly. */
+      struct hk_queue q_ovf = *qf;
+      q_ovf.sync.submitted[HK_SYNC_CDM] = UINT64_MAX;
+      struct hk_cmd_buffer *ovf_cb = new_cmd();
+      add(ovf_cb, true);
+      T("single-fast overflow refusal",
+        !hk_sync_resolve_submit_ex(&q_ovf, &ovf_cb, 1, false, false, 0, NULL, NULL));
+
+      /* 6. General-path heap_slot bitmask tracking across exact & legacy queues. */
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_queue *hq = new_queue(exact != 0);
+         struct hk_cmd_buffer *ha = new_cmd(), *hb = new_cmd();
+         struct hk_cs *hsa = add(ha, true), *hsb = add(hb, true);
+         hsa->sync.heap_slot = 2;
+         hsb->sync.heap_slot = 2;
+         struct hk_cmd_buffer *pair[] = {ha, hb};
+         hq->drm.timeline_value = 1;
+         T("heap_mask multi-CB resolve",
+           hk_sync_resolve_submit(hq, pair, 2, false, false, 0, NULL));
+         T("heap_mask orders second CB on same slot",
+           hsb->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           (hq->sync.heap_slot_ever[HK_SYNC_CDM] & BITFIELD_BIT(1)) &&
+           (!exact || hq->sync.last_heap_slot[1][HK_SYNC_CDM] == 2));
+      }
+      /* 7. Single-stream fast path integrates cleanly with per-slot sync_undo. */
+      {
+         struct hk_sync_queue before;
+         memcpy(&before, &qf->sync, sizeof(before));
+         hk_sync_queue_undo_begin(&qf->sync, &qf->sync_undo);
+         qf->drm.timeline_value = 9;
+         struct hk_cmd_buffer *ru = new_cmd();
+         struct hk_cs *rsu = render_pass(ru, img_r, 1, false);
+         rsu->sync.att_bloom = 0x1234ULL;
+         hk_sync_barrier(ru, HK_SYNC_GFX, HK_SYNC_ALL);
+         T("single-fast undo resolve",
+           hk_sync_resolve_submit_ex(qf, &ru, 1, false, false, 1, NULL, NULL));
+         hk_sync_queue_undo_end(&qf->sync);
+         T("single-fast undo logged inline slots",
+           !qf->sync_undo.recent_full_saved && !qf->sync_undo.vdm_att_full_saved &&
+           !qf->sync_undo.retired_full_saved && qf->sync_undo.recent_count == 1 &&
+           qf->sync_undo.vdm_att_count == 1 && qf->sync_undo.retired_count == 1);
+         hk_sync_queue_undo_rollback(&qf->sync, &qf->sync_undo);
+         T("single-fast undo rollback byte-identical",
+           memcmp(&qf->sync, &before, sizeof(before)) == 0);
+      }
+   }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
