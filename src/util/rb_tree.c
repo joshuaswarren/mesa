@@ -356,7 +356,7 @@ rb_augmented_tree_remove(struct rb_tree *T, struct rb_node *z,
 }
 
 struct rb_node *
-rb_tree_first(struct rb_tree *T)
+rb_tree_first(const struct rb_tree *T)
 {
     return T->root ? rb_node_minimum(T->root) : NULL;
 }
