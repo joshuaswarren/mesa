@@ -586,6 +586,155 @@ keep_half_loop_operand_in_registers(const nir_instr *instr, const void *data)
    return false;
 }
 
+/* On AGX3C, texture_sample reads handles directly from uniforms only when
+ * both texture and sampler handles are uniform 64-bit values placed in the
+ * low uniform file (<= 252). A zero-extended 64-bit pack
+ * `pack_64_2x32_split(lo32, 0)` that has no eligible direct-uniform consumer
+ * (such as a sampler handle paired only with dynamic bindless texture handles)
+ * would waste 2 uniform halves on literal 0x0 and still be copied into a GPR
+ * pair in the main shader. Keep the pack out of the preamble so only the
+ * 32-bit index is exported.
+ */
+static bool
+agx3c_is_zero_hi_pack64(const nir_alu_instr *alu)
+{
+   if (alu->def.bit_size != 64 || alu->def.num_components != 1)
+      return false;
+
+   if (alu->op == nir_op_pack_64_2x32_split) {
+      return nir_src_is_const(alu->src[1].src) &&
+             nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) == 0;
+   }
+
+   return alu->op == nir_op_u2u64 && alu->src[0].src.ssa->bit_size == 32;
+}
+
+/* Conservative check for whether a texture/sampler partner handle can itself
+ * be hoisted into the preamble. A load inside control flow without
+ * ACCESS_CAN_SPECULATE cannot move to the preamble even when its result is
+ * convergent, so a sampler handle paired only with such a texture handle will
+ * never be consumed as a direct uniform pair on AGX3C.
+ */
+static bool
+agx3c_in_divergent_if(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_if &&
+          nir_cf_node_as_if(n)->condition.ssa->divergent)
+         return true;
+   }
+   return false;
+}
+
+/* Exact check for whether a texture/sampler partner handle can be hoisted into
+ * the preamble: nir_opt_preamble can clone uniform ifs, so only a non-speculatable
+ * load under a divergent if (or a divergent/constant expression) is guaranteed
+ * to stay in the main shader.
+ */
+static bool
+agx3c_handle_expr_can_move_to_preamble(nir_def *def, unsigned depth)
+{
+   if (!def || def->divergent || depth > 4)
+      return false;
+
+   nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return false;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (agx3c_is_zero_hi_pack64(alu) || alu->op == nir_op_mov ||
+          alu->op == nir_op_u2u32)
+         return agx3c_handle_expr_can_move_to_preamble(alu->src[0].src.ssa,
+                                                       depth + 1);
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_preamble)
+         return true;
+      if (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+          intr->intrinsic == nir_intrinsic_load_agx ||
+          intr->intrinsic == nir_intrinsic_load_global_constant) {
+         if (agx3c_in_divergent_if(instr->block) &&
+             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            return false;
+         return true;
+      }
+      return true;
+   }
+   default:
+      return true;
+   }
+}
+
+static bool
+agx3c_zero_hi_pack_has_direct_uniform_use(const nir_def *def,
+                                          mesa_shader_stage stage)
+{
+   const bool sample_uniform_stage =
+      stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE;
+
+   nir_foreach_use(use, def) {
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_bindless_image_agx:
+         case nir_intrinsic_bindless_sampler_agx:
+         case nir_intrinsic_load_agx:
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_store_agx:
+         case nir_intrinsic_global_atomic_agx:
+         case nir_intrinsic_global_atomic_swap_agx:
+            return true;
+         default:
+            break;
+         }
+         continue;
+      }
+
+      if (parent->type != nir_instr_type_tex)
+         continue;
+
+      nir_tex_instr *tex = nir_instr_as_tex(parent);
+      const unsigned s = (const nir_tex_src *)use - tex->src;
+      const nir_tex_src_type st = tex->src[s].src_type;
+      if (st == nir_tex_src_texture_offset &&
+          (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms))
+         return true;
+
+      if (sample_uniform_stage &&
+          (st == nir_tex_src_texture_offset ||
+           st == nir_tex_src_sampler_handle)) {
+         const nir_tex_src_type partner_type =
+            st == nir_tex_src_texture_offset ? nir_tex_src_sampler_handle
+                                             : nir_tex_src_texture_offset;
+         const int p = nir_tex_instr_src_index(tex, partner_type);
+         if (p >= 0 &&
+             agx3c_handle_expr_can_move_to_preamble(tex->src[p].src.ssa, 0))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!agx3c_is_zero_hi_pack64(alu))
+      return false;
+
+   const nir_function_impl *impl = nir_cf_node_get_function(&instr->block->cf_node);
+   return !agx3c_zero_hi_pack_has_direct_uniform_use(&alu->def,
+                                                     impl->function->shader->info.stage);
+}
+
 static const nir_opt_preamble_options preamble_options = {
    .drawid_uniform = true,
    .subgroup_size_uniform = true,
@@ -1112,6 +1261,9 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
       options.avoid_instr_cb = keep_half_loop_operand_in_registers;
       branches = surviving_branches(nir, &options, sizes, flatten);
       options.cb_data = branches;
+   } else if (agx3c) {
+      nir_divergence_analysis(nir);
+      options.avoid_instr_cb = agx3c_avoid_zero_hi_pack;
    }
    bool speculative = false;
    struct set *promoted_speculative = NULL;
@@ -2148,5 +2300,311 @@ agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
       nir_progress(true, impl, nir_metadata_all);
    }
 
+   return true;
+}
+
+/* Shrink any AGX3C 64-bit `pack_64_2x32_split(lo32, 0)` preamble export placed
+ * at or above AGX3_FLAG_LOW_FILE_END (256) down to a 32-bit export and compact
+ * the high-file exports, since AGX3C SMP cannot read uniform handles above 252.
+ */
+bool
+agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *nir, unsigned reserved,
+                                             unsigned exports_end,
+                                             unsigned *allocated_inout)
+{
+   bool progress = false;
+
+   const unsigned allocated = *allocated_inout;
+   const unsigned high_start = MAX2(reserved, (unsigned)AGX3_FLAG_LOW_FILE_END);
+   if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
+       exports_end > allocated || high_start >= exports_end)
+      return progress;
+
+   nir_function_impl *pre = nir_shader_get_preamble(nir);
+   nir_function_impl *main = nir_shader_get_entrypoint(nir);
+
+   /* Map every single-write 64-bit zero-hi store_preamble at base >= high_start. */
+   nir_intrinsic_instr *zero_store[512] = {NULL};
+   uint8_t writes[512] = {0};
+   bool bad_slot[512] = {false};
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_preamble ||
+                nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+               continue;
+            const unsigned base = nir_intrinsic_base(intr);
+            const nir_def *v = intr->src[0].ssa;
+            const unsigned size = MAX2(v->bit_size, 16) * v->num_components / 16;
+            if (base >= 512 || size > 512 - base)
+               return progress;
+            for (unsigned h = base; h < base + size; ++h)
+               writes[h] = impl == pre ? MIN2(writes[h] + 1, 2) : 2;
+            if (impl == pre && base >= high_start && base + 4 <= exports_end &&
+                v->bit_size == 64 && v->num_components == 1) {
+               nir_alu_instr *alu = nir_def_as_alu_or_null(v);
+               if (alu && agx3c_is_zero_hi_pack64(alu))
+                  zero_store[base] = intr;
+            }
+         }
+      }
+   }
+
+   /* Track the full 4-half extent [base, base + 4) of each single-write
+    * candidate so partial or differently-shaped overlapping reads are caught. */
+   int16_t cand_owner[512];
+   for (unsigned h = 0; h < 512; ++h)
+      cand_owner[h] = -1;
+
+   bool any_candidate = false;
+   for (unsigned base = high_start; base + 4 <= exports_end; ++base) {
+      if (!zero_store[base])
+         continue;
+      if (writes[base] != 1 || writes[base + 1] != 1 ||
+          writes[base + 2] != 1 || writes[base + 3] != 1) {
+         zero_store[base] = NULL;
+         continue;
+      }
+      for (unsigned off = 0; off < 4; ++off)
+         cand_owner[base + off] = (int16_t)base;
+      any_candidate = true;
+   }
+
+   if (!any_candidate)
+      return progress;
+
+   /* Reject any candidate with an overlapping read outside main (the only
+    * function whose loads are rewritten), at a non-base offset, with a
+    * non-scalar-64-bit shape, or referenced by bindless_image_agx /
+    * bindless_sampler_agx. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble &&
+                nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+               const unsigned base = nir_intrinsic_base(intr);
+               const unsigned size =
+                  MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
+               const unsigned end =
+                  base < 512 ? base + MIN2(512u - base, size) : 512u;
+               for (unsigned h = base; h < end; ++h) {
+                  const int16_t owner = cand_owner[h];
+                  if (owner < 0)
+                     continue;
+                  if (impl != main || base != (unsigned)owner ||
+                      intr->def.num_components != 1 ||
+                      intr->def.bit_size != 64) {
+                     bad_slot[owner] = true;
+                  }
+               }
+            } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                       intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+               const unsigned base = nir_intrinsic_desc_set(intr);
+               const unsigned end =
+                  base < 512 ? base + MIN2(512u - base, 4u) : 512u;
+               for (unsigned h = base; h < end; ++h) {
+                  if (cand_owner[h] >= 0)
+                     bad_slot[cand_owner[h]] = true;
+               }
+            }
+         }
+      }
+   }
+
+   bool any_shrunk = false;
+   bool shrunk_base[512] = {false};
+   for (unsigned base = high_start; base + 4 <= exports_end; ++base) {
+      if (!zero_store[base] || bad_slot[base])
+         continue;
+      nir_intrinsic_instr *st = zero_store[base];
+      nir_alu_instr *alu = nir_def_as_alu(st->src[0].ssa);
+      nir_builder b = nir_builder_at(nir_before_instr(&st->instr));
+      nir_def *lo = nir_mov_alu(&b, alu->src[0], 1);
+      nir_src_rewrite(&st->src[0], lo);
+      shrunk_base[base] = true;
+      any_shrunk = true;
+   }
+
+   if (!any_shrunk)
+      return progress;
+
+   /* Rewrite main loads of shrunk bases to 32-bit load + pack_64_2x32_split(lo, 0). */
+   nir_foreach_block(block, main) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         if (base >= 512 || !shrunk_base[base])
+            continue;
+         assert(intr->def.num_components == 1 && intr->def.bit_size == 64);
+         nir_builder b = nir_builder_at(nir_after_instr(instr));
+         nir_def *lo = nir_load_preamble(&b, 1, 32, .base = base,
+                                         .preamble_class = nir_preamble_class_general);
+         nir_def *packed = nir_pack_64_2x32_split(&b, lo, nir_imm_int(&b, 0));
+         nir_def_rewrite_uses(&intr->def, packed);
+         nir_instr_remove(instr);
+      }
+   }
+
+   /* Compact slots in [high_start, exports_end) to reclaim the freed 2-half
+    * holes when exports_end == allocated (no trailing DMA). */
+   if (exports_end == allocated) {
+      struct preamble_slot slots[512];
+      unsigned n = 0;
+      bool can_compact = true;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_preamble ||
+                   nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+                  continue;
+               const unsigned base = nir_intrinsic_base(intr);
+               const nir_def *v = intr->src[0].ssa;
+               const unsigned align = MAX2(v->bit_size, 16) / 16;
+               const unsigned size = align * v->num_components;
+               if (base + size <= high_start || base >= exports_end)
+                  continue;
+               if (impl != pre || base < high_start || base + size > exports_end) {
+                  can_compact = false;
+                  continue;
+               }
+               const unsigned slot_align = MAX2(align, 2);
+               const unsigned slot_size = ALIGN_POT(size, 2);
+               const int s = find_slot(slots, n, base);
+               if (s >= 0) {
+                  if (slots[s].base != base || slots[s].size != size)
+                     can_compact = false;
+                  continue;
+               }
+               for (unsigned h = base; h < base + size; ++h) {
+                  if (find_slot(slots, n, h) >= 0)
+                     can_compact = false;
+               }
+               if (n >= ARRAY_SIZE(slots)) {
+                  can_compact = false;
+                  continue;
+               }
+               slots[n++] = (struct preamble_slot){
+                  .base = base, .size = size, .align = slot_align,
+                  .pad_size = slot_size,
+               };
+            }
+         }
+      }
+      if (can_compact && n > 0) {
+         /* Ensure every read overlapping [high_start, exports_end) falls inside
+          * a single slot before relocating any high-file slot. */
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  unsigned base, size;
+                  bool is_bindless = false;
+                  if (intr->intrinsic == nir_intrinsic_load_preamble &&
+                      nir_intrinsic_preamble_class(intr) ==
+                         nir_preamble_class_general) {
+                     base = nir_intrinsic_base(intr);
+                     size = MAX2(intr->def.bit_size, 16) *
+                            intr->def.num_components / 16;
+                  } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                             intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+                     base = nir_intrinsic_desc_set(intr);
+                     size = 4;
+                     is_bindless = true;
+                  } else {
+                     continue;
+                  }
+                  if (base >= exports_end ||
+                      (base < high_start && size <= high_start - base))
+                     continue;
+                  if (base < high_start || size > exports_end - base) {
+                     can_compact = false;
+                     continue;
+                  }
+                  const int s = find_slot(slots, n, base);
+                  if (s < 0 || base + size > slots[s].base + slots[s].size) {
+                     can_compact = false;
+                     continue;
+                  }
+                  if (is_bindless) {
+                     if (base != slots[s].base || slots[s].size != 4)
+                        can_compact = false;
+                     else
+                        slots[s].align = MAX2(slots[s].align, 4);
+                  }
+               }
+            }
+         }
+      }
+      if (can_compact && n > 0) {
+         /* Sort by descending alignment so 4-half slots stay compact. */
+         for (unsigned i = 1; i < n; ++i) {
+            struct preamble_slot tmp = slots[i];
+            unsigned j = i;
+            while (j > 0 && slots[j - 1].align < tmp.align) {
+               slots[j] = slots[j - 1];
+               --j;
+            }
+            slots[j] = tmp;
+         }
+         unsigned next = high_start;
+         for (unsigned i = 0; i < n; ++i) {
+            next = ALIGN_POT(next, slots[i].align);
+            slots[i].new_base = next;
+            next += slots[i].pad_size;
+         }
+         if (next < exports_end) {
+            nir_foreach_function_impl(impl, nir) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if ((intr->intrinsic == nir_intrinsic_load_preamble ||
+                          intr->intrinsic == nir_intrinsic_store_preamble) &&
+                         nir_intrinsic_preamble_class(intr) ==
+                            nir_preamble_class_general) {
+                        const unsigned base = nir_intrinsic_base(intr);
+                        if (base < high_start || base >= exports_end)
+                           continue;
+                        const int s = find_slot(slots, n, base);
+                        assert(s >= 0);
+                        nir_intrinsic_set_base(
+                           intr, slots[s].new_base + (base - slots[s].base));
+                     } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                                intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+                        const unsigned base = nir_intrinsic_desc_set(intr);
+                        if (base < high_start || base >= exports_end)
+                           continue;
+                        const int s = find_slot(slots, n, base);
+                        assert(s >= 0);
+                        nir_intrinsic_set_desc_set(intr, slots[s].new_base);
+                     }
+                  }
+               }
+            }
+            *allocated_inout = next;
+         }
+      }
+   }
+
+   nir_foreach_function_impl(impl, nir)
+      nir_progress(true, impl, nir_metadata_control_flow);
    return true;
 }

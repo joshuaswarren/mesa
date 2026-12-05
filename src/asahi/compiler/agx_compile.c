@@ -22788,6 +22788,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                &push_count, place_load_bases_low, place_branch_flags_low,
                is_agx3b);
       info->push_count = push_count;
+      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !key->dev.emit_agx3d) {
+         NIR_PASS(post_opt_progress, nir,
+                  agx_nir_shrink_high_zero_hi_preamble_exports,
+                  key->reserved_preamble,
+                  info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
+                                               : push_count,
+                  &push_count);
+         info->push_count = push_count;
+      }
    } else if (!is_agx3 &&
               agx_should_place_preamble_bases_low(nir, key, form_preamble,
                                                   info->push_count)) {
