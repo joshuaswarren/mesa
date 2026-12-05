@@ -2226,13 +2226,12 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (mapped) {
       draw_vbo(draw, info, 0, NULL, draw_info, 1, ctx->patch_vertices);
       draw_flush(draw);
-      agx_swtnl_flush(r);
    } else {
       mesa_loge_once("asahi: CPU vertex stages: a buffer or texture could "
                      "not be mapped, draw skipped");
    }
 
-   for (unsigned i = 0; i < num_targets; ++i) {
+   for (unsigned i = 0; mapped && i < num_targets; ++i) {
       if (!target_ptrs[i])
          continue;
 
@@ -2283,7 +2282,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
       for (unsigned i = 0; i < PIPE_MAX_SHADER_BUFFERS; ++i) {
          if (ssbo_shadow[s][i]) {
-            memcpy(ssbo_mapped[s][i], ssbo_shadow[s][i], ssbo_size[s][i]);
+            if (mapped)
+               memcpy(ssbo_mapped[s][i], ssbo_shadow[s][i], ssbo_size[s][i]);
             free(ssbo_shadow[s][i]);
          }
          if (ssbo_transfers[s][i]) {
@@ -2302,6 +2302,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
    if (ib_transfer)
       pipe_buffer_unmap(&ctx->base, ib_transfer);
+
+   /* Flush the accumulated primitives to the GPU only after CPU SSBO shadow
+    * writeback, streamout offset publication, and all buffer unmaps complete,
+    * so the fragment stage observes vertex/geometry memory writes and no late
+    * shadow writeback can overwrite GPU updates. */
+   if (mapped)
+      agx_swtnl_flush(r);
 
    if (ctx->active_queries) {
       agx_query_increment_cpu(ctx, ctx->prims_generated[0], r->generated[0]);
