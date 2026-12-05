@@ -14,9 +14,7 @@ The numeric argument is the number of simulated command buffers, each with
 16 draws. The fixture enables the perf counters itself. Three workloads keep
 descriptor offsets, draw parameters and draw IDs identical, change them every
 four draws, or change them every draw. Both shader constant payloads stay
-fixed. The fixture checks changed dynamic-layout indexing, push-descriptor
-replacement, direct/indirect transitions, immutable earlier uploads, shader
-payload identity, conservative descriptor paths and cache reset.
+fixed. The correctness cases live in the `hk_cpu_upload` test.
 
 Preallocated host storage replaces the command-buffer uploader's mapped BOs.
 Small batches avoid its allocation slow path. This measures the targeted
