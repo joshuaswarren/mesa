@@ -7099,7 +7099,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
       }
 
       /* HMUL encodes register/minifloat (unsat, plain) and register/register
-       * (optional abs when unsat; no neg, no sat+abs). */
+       * (optional abs on M5 including saturating, unsat-only abs on G18G;
+       * no neg). */
       if (I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 &&
           I->dest[0].size == AGX_SIZE_16) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -7126,7 +7127,7 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16)
                continue;
-            if (I->src[s].neg || (I->saturate && I->src[s].abs)) {
+            if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
                I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
                progress = true;
             }

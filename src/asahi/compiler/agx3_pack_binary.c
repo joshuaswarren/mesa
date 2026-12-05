@@ -3534,6 +3534,28 @@ agx3_g18g_colour_sample(const agx_instr *I)
           !agx_texture_resource(I);
 }
 
+/* Return the staging span (in halves) of a G18G vertex texture sample whose
+ * block sits at 8 * (slot - 1) and depends on its coordinate register, or 0
+ * when its span is bounded by a small fixed block that always fits below the
+ * vertex output staging region. */
+static unsigned
+agx3_g18g_vertex_staged_sample_span(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       !agx3_g17g_staged_block(I, true) ||
+       agx_texture_resource(I) != 0 ||
+       I->agx3_tex_coords_staged ||
+       I->query_lod || I->shadow || (I->offset && I->offset_xyz == 0) ||
+       I->gather != AGX_GATHER_NONE ||
+       I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
+       I->src[1].type != AGX_INDEX_IMMEDIATE ||
+       I->src[0].type != AGX_INDEX_REGISTER ||
+       agx3_g18g_colour_sample(I) || agx3_g18g_binding_sample(I))
+      return 0;
+
+   return I->src[0].value + 4u;
+}
+
 static bool
 agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                          enum agx_isa_encoding enc, const agx_instr *I,
@@ -14383,6 +14405,31 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * 6 instead and are unaffected. */
          if (enc == AGX_ISA_ENCODING_AGX3C && agx3_tex_cube_groups_result_slot(I))
             e->max_slot = 7;
+
+         /* On G18G, a vertex shader's texture reads share the staging file
+          * with its vertex outputs (and any storage-image writes). A sample
+          * whose staged block sits at 8 * (slot - 1) and reaches its
+          * coordinate register plus 4 can push past AGX3_STAGED_WRITE_LIMIT
+          * minus the output (and image-write) reservation when round-robin
+          * assigns a high scoreboard slot. Cap its slot so
+          * 8 * (slot - 1) + span stays within that ceiling; samples whose
+          * natural slot already fits keep it unchanged, and spans that exceed
+          * the ceiling even on slot 1 stay refused by the extent check below. */
+         if (enc == AGX_ISA_ENCODING_AGX3C && g18g_output_staging_base != 0 &&
+             !e->preferred_slot) {
+            const unsigned span = agx3_g18g_vertex_staged_sample_span(I);
+            const unsigned output_span =
+               AGX3_G18G_OUTPUT_STAGING_LIMIT + (image_writes_left ? 16u : 0u);
+            const unsigned max_read_end =
+               AGX3_STAGED_WRITE_LIMIT - output_span;
+            if (span && span <= max_read_end) {
+               const unsigned slot_cap = 1u + (max_read_end - span) / 8u;
+               if (slot_cap < nslots)
+                  e->max_slot =
+                     e->max_slot ? MIN2(e->max_slot, (uint8_t)slot_cap)
+                                 : (uint8_t)slot_cap;
+            }
+         }
 
          unsigned nd = 0, ns = 0;
          if (!I->agx3_tex_coord_stage) {

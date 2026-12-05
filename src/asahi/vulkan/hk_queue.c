@@ -3330,10 +3330,8 @@ hk_pack_runs_enabled(const struct hk_device *dev)
 static uint32_t
 hk_pack_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
-       !dev->dev.params.max_attachments)
-      return UINT32_MAX;
-   return dev->dev.params.max_attachments;
+   const uint32_t limit = hk_compute_attachment_limit(dev);
+   return limit ? limit : UINT32_MAX;
 }
 
 /* Streams with global atomics are packed only where no other kernel queue
@@ -5527,6 +5525,8 @@ hk_pack_shader_overlap_safe(const struct hk_shader *s)
 static bool
 hk_cdm_downgrade_strong_to_weak(struct hk_device *dev, struct hk_cs *cs)
 {
+   if (!hk_cdm_flush_recorded(dev))
+      return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
       .flags = 0,
@@ -5945,8 +5945,14 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, done_cache);
+   const bool non_m5_hal300 =
+      !agx_chip_g17_m5(dev->dev.chip) &&
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+         AGX_CS_GENERATION_HAL300;
    const struct hk_pack_limits limits = {
       .max_attachments = hk_pack_attachment_limit(dev),
+      .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
+                                      : HK_PACK_MAX_DISPATCHES,
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
       .max_static_work = hk_pack_max_static_work(dev),

@@ -573,4 +573,8 @@
    DRI_CONF_OPT_B(asahi_no_fp16, def, \
                   "Disable 16-bit float support")
 
+#define DRI_CONF_ASAHI_HIDE_APPLE_RENDERER(def) \
+   DRI_CONF_OPT_B(asahi_hide_apple_renderer, def, \
+                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation")
+
 #endif

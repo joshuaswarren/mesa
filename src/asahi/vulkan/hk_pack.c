@@ -36,12 +36,14 @@
  *   (agx_chip_cdm_wide_visibility()) and AGX3's 4-byte terminate; boundaries
  *   upgrade the trailing barrier in place, subject to the same planner work
  *   and max_attachments caps.
- * - G16 and G17P (HAL200) streams pack where the caches are qualified
- *   (!hk_cdm_caches_pending()). On G17P, whose caches are tagged by virtual
- *   address, hk_pack_runs() passes hk_cdm_alias_scope(dev) to the boundary
- *   and tail flushes so aliased mappings get the memory-scoped form. G17A,
- *   whose caches are still pending (hk_cdm_caches_pending()), keeps no
- *   boundary.
+ * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack where the
+ *   caches are qualified (!hk_cdm_caches_pending()). On G17P, whose caches
+ *   are tagged by virtual address, hk_pack_runs() passes hk_cdm_alias_scope(dev)
+ *   to the boundary and tail flushes so aliased mappings get the memory-scoped
+ *   form. G18G launches each end in an inline flags=5 strong flush and
+ *   hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES while combining
+ *   g18_compute_resources. G17A, whose caches are still pending
+ *   (hk_cdm_caches_pending()), keeps no boundary.
  */
 static size_t
 hk_pack_cdm_terminate_size(enum agx_chip chip)
@@ -105,6 +107,7 @@ hk_pack_boundary(const struct hk_device *dev)
    case AGX_CS_GENERATION_G15:
       return HK_PACK_BOUNDARY_STRONG_FLUSH;
    case AGX_CS_GENERATION_HAL200:
+   case AGX_CS_GENERATION_HAL300:
       return !hk_cdm_caches_pending(dev) ? HK_PACK_BOUNDARY_STRONG_FLUSH
                                          : HK_PACK_BOUNDARY_NONE;
    default:
@@ -154,7 +157,8 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
           !cs->query_access && !cs->query_reset_pending &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
-          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed;
+          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
+          !cs->cdm_barrier_split;
 }
 
 /* Conservative instruction count per query thread for libagx_reset_query_struct
@@ -229,7 +233,8 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle ||
        (cs->g17p_timestamp_query && !query_reset) ||
-       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size)
+       cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
+       cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
@@ -354,12 +359,13 @@ hk_pack_tail(const uint8_t tails[HK_SYNC_NUM_KINDS], uint8_t kinds)
 /* Whether `m` may start a run on its own. */
 static bool
 hk_pack_within_bounds(const struct hk_pack_member *m,
-                      const struct hk_pack_limits *limits, uint64_t max_work)
+                      const struct hk_pack_limits *limits, uint64_t max_work,
+                      uint32_t max_dispatches)
 {
    const struct hk_cs *cs = m->cs;
    const uint64_t m_threads = hk_pack_member_threads(cs, m->query_reset);
    const uint64_t m_work = hk_pack_member_static_work(cs, m->query_reset);
-   return cs->stats.cmds <= HK_PACK_MAX_DISPATCHES &&
+   return cs->stats.cmds <= max_dispatches &&
           m_threads <= HK_PACK_MAX_THREADS &&
           m_work <= max_work &&
           (!cs->pack_loops || m->obs_ns <= HK_PACK_MAX_OBS_NS) &&
@@ -395,6 +401,9 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
    const uint64_t max_work =
       limits->max_static_work ? limits->max_static_work
                               : HK_PACK_MAX_STATIC_WORK;
+   const uint32_t max_dispatches =
+      limits->max_dispatches ? limits->max_dispatches
+                             : HK_PACK_MAX_DISPATCHES;
    size_t resources = 0;
    uint32_t attachments = 0;
    uint8_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
@@ -426,7 +435,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          !(unbounded_loops && cs->pack_loops) &&
          !(m_unbounded && obs_ns > 0) &&
          m_obs <= HK_PACK_MAX_OBS_NS - obs_ns &&
-         dispatches + cs->stats.cmds <= HK_PACK_MAX_DISPATCHES &&
+         dispatches + cs->stats.cmds <= max_dispatches &&
          m_threads <= HK_PACK_MAX_THREADS - threads &&
          m_work <= max_work - work &&
          m->bytes <= UINT32_MAX - limits->overhead - run.bytes &&
@@ -475,7 +484,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       obs_ns = 0;
 
       /* Start a new run with this member when it is within the bounds. */
-      if (cs && hk_pack_within_bounds(m, limits, max_work)) {
+      if (cs && hk_pack_within_bounds(m, limits, max_work, max_dispatches)) {
          run = (struct hk_pack_run){.first = i, .count = 1, .bytes = m->bytes};
          dispatches = cs->stats.cmds;
          threads = m_threads;

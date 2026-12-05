@@ -687,8 +687,33 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       .set_available = set_available && !publish_available,
       .availability_shift = pool->avail_shift,
    };
-   struct hk_cs *cs = cmd->current_cs.cs;
-   assert(set_available || cs);
+   struct drm_asahi_attachment reset_spans[2];
+   uint32_t reset_span_count = 0;
+   if (hk_has_available(pool)) {
+      reset_spans[reset_span_count++] = (struct drm_asahi_attachment){
+         .pointer = hk_query_available_addr(pool, first_index),
+         .size = (uint64_t)num_queries * hk_query_available_size(pool),
+      };
+   }
+   if (pool->oq_queries) {
+      reset_spans[reset_span_count++] = (struct drm_asahi_attachment){
+         .pointer = dev->occlusion_queries.bo->va->addr,
+         .size = (uint64_t)AGX_MAX_OCCLUSION_QUERIES * sizeof(uint64_t),
+      };
+   } else {
+      reset_spans[reset_span_count++] = (struct drm_asahi_attachment){
+         .pointer = hk_query_report_addr(dev, pool, first_index),
+         .size = (uint64_t)num_queries * pool->query_stride,
+      };
+   }
+   hk_cmd_reserve_compute_attachments(cmd, reset_spans, reset_span_count);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   struct hk_cs *cs =
+      set_available ? cmd->current_cs.cs : hk_cmd_buffer_get_cs(cmd, true);
+   if (!set_available && !cs)
+      return;
    if (!set_available && !cs->query_reset_pending && cs->stats.cmds) {
       /* Earlier copies may still be reading this pool. Only consecutive
        * resets can omit this dependency. */
@@ -2248,7 +2273,15 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          .availability_shift = pool->avail_shift,
       };
 
-      struct hk_cs *cs = cmd->current_cs.cs;
+      const uint64_t dst_span_size =
+         (uint64_t)(queryCount - 1) * stride + tuple_size;
+      hk_cmd_reserve_compute_attachment(cmd, info.dst_addr, dst_span_size);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs)
+         return;
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       hk_cdm_cache_flush(dev, cs);
       const unsigned variant = libagx_query_layout_variant(
@@ -2262,7 +2295,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
 
       cs = cmd->current_cs.cs;
       hk_drm_attachment_set_add(&cs->compute_attachments, info.dst_addr,
-         (uint64_t)(queryCount - 1) * stride + tuple_size);
+         dst_span_size);
       cs->stats.query_copy_dispatches++;
       cs->stats.query_copy_queries += queryCount;
       cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
