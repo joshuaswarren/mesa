@@ -1266,7 +1266,7 @@ hk_vertex_table_layout(const struct hk_device *dev,
    return true;
 }
 
-static VkDeviceSize
+VkDeviceSize
 hk_get_as_size(VkDevice _device,
                const struct vk_acceleration_structure_build_state *state)
 {
@@ -1281,7 +1281,7 @@ hk_get_as_size(VkDevice _device,
                      state->leaf_node_count);
 }
 
-static VkDeviceSize
+VkDeviceSize
 hk_get_encode_scratch_size(VkDevice _device,
                            const struct vk_acceleration_structure_build_state *state)
 {
@@ -2061,7 +2061,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    return VK_SUCCESS;
 }
 
-static void
+void
 hk_native_build_config(VkDevice device,
                        struct vk_acceleration_structure_build_state *state)
 {
@@ -2071,11 +2071,23 @@ hk_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
+   /* Top-level builds sort instances by 64-bit Morton keys instead of 8 bits
+    * per axis so world-spanning instances do not collapse into shared cells.
+    * Pack the Morton code and leaf index into 8 bytes while the leaf count
+    * fits in 16-bit indices (<= 65534, reserving 0xFFFF for
+    * VK_BVH_INVALID_NODE); larger TLAS builds use 12-byte 21-bit/axis keys. */
+   if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
+         state->config.packed_u64_keys = true;
+      else
+         state->config.u64_keys = true;
+   }
    state->config.updateable =
       (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 }
 
-static VkDeviceSize
+VkDeviceSize
 hk_update_scratch_size(VkDevice device,
                        const struct vk_acceleration_structure_build_state *state)
 {

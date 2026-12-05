@@ -61,7 +61,10 @@ shared uint s_root_slot[HK_AGX3_PLAN_FUSED_MAX_NODES];
 shared uint s_job_count;
 shared uint s_next_slot;
 shared uint s_depth;
-shared uint s_error;
+/* Each phase only writes its own error word, so lanes can read the previous
+ * phase's result as soon as they cross its completion barrier. */
+shared uint s_error[5];
+uint error_phase;
 #define HK_AGX3_FUSED_NO_JOB 0xffffu
 #define HK_AGX3_FUSED_NO_CHILD uint16_t(0xffffu)
 #define HK_AGX3_FUSED_PAIR 0x10000u
@@ -77,7 +80,7 @@ void
 fail(uint flag)
 {
 #ifdef HK_AGX3_PLAN_FUSED
-   atomicOr(s_error, flag);
+   atomicOr(s_error[error_phase], flag);
 #else
    atomicOr(DEREF(args.state).error, flag);
 #endif
@@ -346,7 +349,9 @@ initialize_fused(uint tid)
           uint64_t(args.slot_bound) * 64ul + 184ul > (1ul << 48) - args.output_bvh ||
           args.slot_bound < 5)
          err |= HK_AGX3_PLAN_INDEX;
-      s_error = err;
+      s_error[0] = err;
+      for (uint phase = 1u; phase < 5u; ++phase)
+         s_error[phase] = 0u;
    }
 }
 
@@ -537,9 +542,8 @@ emit_fused(uint id)
 }
 
 void
-finish_fused(uint tid)
+finish_fused(uint tid, uint err)
 {
-   uint err = s_error;
    uint next_slot = s_next_slot;
    uint raw_jobs = s_job_count;
    if (err == 0u) {
@@ -604,44 +608,46 @@ main()
    internal_count = DEREF(args.header).ir_internal_node_count;
 
    initialize_fused(tid);
-   memoryBarrierShared();
    barrier();
 
-   if (s_error == 0u) {
-      uint end_internal = args.leaf_bound + internal_count;
+   uint err = s_error[0];
+   error_phase = 1u;
+   uint end_internal = args.leaf_bound + internal_count;
+   if (err == 0u) {
       for (uint id = args.leaf_bound + tid; id < end_internal;
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          link_fused(id);
-      memoryBarrierShared();
-      barrier();
    }
+   barrier();
 
-   if (s_error == 0u) {
-      uint end_internal = args.leaf_bound + internal_count;
+   err |= s_error[1];
+   error_phase = 2u;
+   if (err == 0u) {
       for (uint id = args.leaf_bound + tid; id < end_internal;
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          count_fused(id);
-      memoryBarrierShared();
-      barrier();
    }
+   barrier();
 
-   if (s_error == 0u) {
+   err |= s_error[2];
+   error_phase = 3u;
+   if (err == 0u) {
       for (uint id = tid; id < args.node_bound;
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          classify_fused(id);
-      memoryBarrierShared();
-      barrier();
    }
+   barrier();
 
-   if (s_error == 0u) {
+   err |= s_error[3];
+   error_phase = 4u;
+   if (err == 0u) {
       for (uint id = tid; id < args.node_bound;
            id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          emit_fused(id);
-      memoryBarrierShared();
-      barrier();
    }
+   barrier();
 
-   finish_fused(tid);
+   finish_fused(tid, err | s_error[4]);
 }
 #else
 void
@@ -908,23 +914,25 @@ finish(uint id)
    if (id != 0)
       return;
    hk_agx3_envelope_job job;
-   uint root = DEREF(args.state).error == 0 ? root_index() : 0;
+   uint error = DEREF(args.state).error;
+   uint raw_jobs = DEREF(args.state).job_count;
+   uint root = error == 0 ? root_index() : 0;
    job.bounds =
       REF(vk_ir_node)(OFFSET(args.intermediate_bvh, source_offset(root)));
    job.output_bvh = args.output_bvh;
    job.end_slot = DEREF(args.state).next_slot;
    job.primitive_count =
-      DEREF(args.state).error == 0 ? DEREF(args.header).active_leaf_count : 0;
-   job.node_count = DEREF(args.state).job_count;
+      error == 0 ? DEREF(args.header).active_leaf_count : 0;
+   job.node_count = raw_jobs;
    job.depth = DEREF(args.state).depth;
-   job.opaque_build_word = DEREF(args.state).error == HK_AGX3_PLAN_EMPTY
+   job.opaque_build_word = error == HK_AGX3_PLAN_EMPTY
                              ? HK_AGX3_PLAN_EMPTY : 0;
    job.resource_id = args.resource_id;
    job.geometry_type = args.geometry_type;
    job.leaf_bound = args.leaf_bound;
    DEREF(args.envelope) = job;
-   uint jobs = DEREF(args.state).error != 0 ? 0u : DEREF(args.state).job_count;
-   if (DEREF(args.state).error != 0)
+   uint jobs = error != 0 ? 0u : raw_jobs;
+   if (error != 0)
       DEREF(args.state).job_count = 0;
    uint64_t dispatch = uint64_t(args.state) + uint64_t(HK_AGX3_PLAN_ENCODE_DISPATCH);
    DEREF(REF(uint32_t)(dispatch)) =

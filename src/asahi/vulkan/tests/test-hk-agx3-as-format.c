@@ -244,6 +244,21 @@ static const struct vk_acceleration_structure_build_ops probe_m5_build_ops = {
    .get_update_scratch_size = hk_m5_update_scratch_size,
 };
 
+static VkDeviceSize
+probe_gen1_as_size(VkDevice _device,
+                   const struct vk_acceleration_structure_build_state *state)
+{
+   m5_build_config_probe = state->config;
+   return hk_get_as_size(_device, state);
+}
+
+static const struct vk_acceleration_structure_build_ops probe_gen1_build_ops = {
+   .get_build_config = hk_native_build_config,
+   .get_as_size = probe_gen1_as_size,
+   .get_encode_scratch_size = hk_get_encode_scratch_size,
+   .get_update_scratch_size = hk_update_scratch_size,
+};
+
 static VkAccelerationStructureBuildSizesInfoKHR
 run_m5_build_config_probe(struct hk_device *dev,
                           VkAccelerationStructureTypeKHR type,
@@ -603,6 +618,64 @@ check_m5_direct_refit_batches(void)
       assert(grouped[HK_M5_DIRECT_REFIT_GENERIC][i] == i + 3);
 }
 
+static void
+check_gen1_tlas_morton64_config(void)
+{
+   struct hk_device dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_gen1_build_ops,
+      .dev.chip = AGX_CHIP_G16G,
+      .g17p_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 2,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+
+   const VkBuildAccelerationStructureFlagsKHR upd =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+   /* BLAS builds and updates keep 32-bit Morton keys. */
+   run_m5_build_config_probe(&dev, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                             0, 1024);
+   assert(!m5_build_config_probe.packed_u64_keys && !m5_build_config_probe.u64_keys);
+   assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC);
+
+   run_m5_build_config_probe(&dev, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+                             upd, 1024);
+   assert(!m5_build_config_probe.packed_u64_keys && !m5_build_config_probe.u64_keys);
+   assert(m5_build_config_probe.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE);
+
+   /* Gen1 TLAS builds select packed 64-bit Morton keys up to VK_PACKED64_MAX_LEAVES
+    * (with 17-bit/axis Morton up to VK_PACKED64_MORTON17_MAX_LEAVES) and 12-byte
+    * u64 keys above that. */
+   static const uint32_t tlas_leaves[] = {
+      1, 4, 272, 4096, 8191, 8192, 65534, 65535, 100000
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
+      const bool expect_packed = tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      const bool expect_m17 = tlas_leaves[i] <= VK_PACKED64_MORTON17_MAX_LEAVES;
+      run_m5_build_config_probe(&dev, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                                0, tlas_leaves[i]);
+      assert(m5_build_config_probe.packed_u64_keys == expect_packed);
+      assert(m5_build_config_probe.u64_keys == !expect_packed);
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0) == expect_packed);
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0) == expect_m17);
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_64BIT_KEYS) != 0) == !expect_packed);
+   }
+}
+
 int
 main(void)
 {
@@ -762,6 +835,7 @@ main(void)
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
    check_m5_updateable_hploc_config();
+   check_gen1_tlas_morton64_config();
 
    return 0;
 }
