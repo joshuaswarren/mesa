@@ -46,9 +46,9 @@ load_stage_array(nir_builder *b, nir_def *index, unsigned components,
    const unsigned table = AGX_SYSVAL_STAGE(stage_for_descriptors(b->shader));
    nir_scalar scalar = nir_scalar_resolved(index, 0);
 
+   assert(count > 0);
    if (nir_scalar_is_const(scalar)) {
-      const unsigned slot = nir_scalar_as_uint(scalar);
-      assert(slot < count);
+      const unsigned slot = MIN2(nir_scalar_as_uint(scalar), count - 1);
       return nir_load_sysval_agx(b, components, bit_size, .desc_set = table,
                                  .binding = binding + (slot * stride));
    }
@@ -258,16 +258,19 @@ lower(nir_builder *b, nir_instr *instr, void *data)
             return false;
 
          STATIC_ASSERT(PIPE_MAX_SHADER_IMAGES <= 64);
-         const unsigned count = b->shader->info.num_images;
-         assert(count > 0 && count <= PIPE_MAX_SHADER_IMAGES);
+         const unsigned count =
+            MIN2(b->shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
+         const unsigned max_slot = count ? count - 1 : 0;
          if (nir_scalar_is_const(index_scalar)) {
-            const unsigned slot = nir_scalar_as_uint(index_scalar);
-            assert(slot < count);
+            const unsigned slot =
+               MIN2(nir_scalar_as_uint(index_scalar), max_slot);
             *options->image_address_mask |= BITFIELD64_BIT(slot);
+            index = nir_imm_intN_t(b, slot, index->bit_size);
          } else {
-            *options->image_address_mask |= BITFIELD64_MASK(count);
-            index = nir_umin(b, index,
-                            nir_imm_intN_t(b, count - 1, index->bit_size));
+            *options->image_address_mask |=
+               count ? BITFIELD64_MASK(count) : BITFIELD64_BIT(0);
+            index =
+               nir_umin(b, index, nir_imm_intN_t(b, max_slot, index->bit_size));
          }
 
          struct agx_stage_uniforms *s = NULL;
@@ -331,6 +334,9 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
       /* Remap according to the driver layout */
       unsigned offset = BITSET_LAST_BIT(b->shader->info.textures_used);
+      const unsigned image_count =
+         MIN2(b->shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
+      const unsigned max_image_slot = image_count ? image_count - 1 : 0;
 
       /* For reads and queries, we use the texture descriptor which is first.
        * Writes and atomics use the PBE descriptor.
@@ -342,14 +348,13 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
          if (options->image_pbe_mask) {
             STATIC_ASSERT(PIPE_MAX_SHADER_IMAGES <= 64);
-            const unsigned count = b->shader->info.num_images;
-            assert(count > 0 && count <= PIPE_MAX_SHADER_IMAGES);
             if (nir_scalar_is_const(index_scalar)) {
-               const unsigned slot = nir_scalar_as_uint(index_scalar);
-               assert(slot < count);
+               const unsigned slot =
+                  MIN2(nir_scalar_as_uint(index_scalar), max_image_slot);
                *options->image_pbe_mask |= BITFIELD64_BIT(slot);
             } else {
-               *options->image_pbe_mask |= BITFIELD64_MASK(count);
+               *options->image_pbe_mask |=
+                  image_count ? BITFIELD64_MASK(image_count) : BITFIELD64_BIT(0);
             }
          }
       }
@@ -373,9 +378,9 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        * registers, avoid lowering to bindless access.
        */
       if (nir_scalar_is_const(index_scalar) && !force_bindless) {
-         unsigned idx =
-            (nir_scalar_as_uint(index_scalar) * options->image_records) +
-            offset;
+         const unsigned slot =
+            MIN2(nir_scalar_as_uint(index_scalar), max_image_slot);
+         unsigned idx = (slot * options->image_records) + offset;
 
          if (idx < AGX_NUM_TEXTURE_STATE_REGS) {
             nir_src_rewrite(&intr->src[0], nir_imm_intN_t(b, idx, 16));
@@ -392,9 +397,8 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        * The GL spec says out-of-bounds image indexing is undefined, but
        * faulting is not acceptable for robustness.
        */
-      index = nir_umin(
-         b, index,
-         nir_imm_intN_t(b, b->shader->info.num_images - 1, index->bit_size));
+      index =
+         nir_umin(b, index, nir_imm_intN_t(b, max_image_slot, index->bit_size));
 
       index = nir_iadd_imm(b, nir_imul_imm(b, index, options->image_records),
                            offset);
@@ -504,9 +508,11 @@ lower(nir_builder *b, nir_instr *instr, void *data)
          index = nir_imm_int(b, tex->texture_index);
 
       /* As above */
-      index = nir_umin(
-         b, index,
-         nir_imm_intN_t(b, b->shader->info.num_textures - 1, index->bit_size));
+      const unsigned tex_count =
+         MIN2(b->shader->info.num_textures, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+      const unsigned max_tex_slot = tex_count ? tex_count - 1 : 0;
+      index =
+         nir_umin(b, index, nir_imm_intN_t(b, max_tex_slot, index->bit_size));
 
       nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
                             nir_load_texture_handle_agx(b, index));
@@ -580,7 +586,8 @@ custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
    nir_def *fixed = nir_ine_imm(b, nir_iand_imm(b, packed, 8), 0);
    nir_def *ref = tex->src[nir_tex_instr_src_index(
       tex, nir_tex_src_comparator)].src.ssa;
-   nir_def *depth = nir_channel(b, query_custom_border(b, tex), 0);
+   nir_def *depth = nir_f2fN(b, nir_channel(b, query_custom_border(b, tex), 0),
+                             ref->bit_size);
 
    /* OpenGL 4.6 section 8.23 clamps both operands for fixed-point depth;
     * floating-point depth preserves their full range. */
@@ -592,7 +599,8 @@ custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
       compared = nir_bcsel(b, nir_ieq_imm(b, func, f), value, compared);
    }
    compared = nir_ior(b, compared, nir_ieq_imm(b, func, PIPE_FUNC_ALWAYS));
-   nir_def *border = nir_replicate(b, nir_b2f32(b, compared), 4);
+   nir_def *border = nir_replicate(b, nir_b2fN(b, compared, tex->def.bit_size),
+                                   tex->def.num_components);
    return nir_bcsel(b, interior, ordinary, border);
 }
 
@@ -978,37 +986,10 @@ static nir_def *
 load_g17p_texture_index(nir_builder *b, nir_def *index)
 {
    struct agx_stage_uniforms *s = NULL;
-   nir_scalar scalar = nir_scalar_resolved(index, 0);
-   mesa_shader_stage stage = b->shader->info.stage;
-
-   if (stage == MESA_SHADER_VERTEX && b->shader->info.vs.tes_poly)
-      stage = MESA_SHADER_TESS_EVAL;
-
-   assert(stage < MESA_SHADER_STAGES);
-   const unsigned table = AGX_SYSVAL_STAGE(stage);
-
-   if (nir_scalar_is_const(scalar)) {
-      const unsigned slot = nir_scalar_as_uint(scalar);
-      assert(slot < PIPE_MAX_SAMPLERS);
-      return nir_u2u64(
-         b, nir_load_sysval_agx(
-               b, 1, 16, .desc_set = table,
-               .binding = (uintptr_t)&s->texture_handle[slot]));
-   }
-
-   /* Dynamic Gallium sampler arrays select the matching texture table slot.
-    * Load the stage-table address from the root, then index the compact
-    * uint16_t identity table just like indirect sampler handles. */
-   struct agx_draw_uniforms *u = NULL;
-   nir_def *table_base = nir_load_sysval_agx(
-      b, 1, 64, .desc_set = AGX_SYSVAL_TABLE_ROOT,
-      .binding = (uintptr_t)&u->tables[table]);
-   nir_def *offset = nir_iadd_imm(
-      b, nir_imul_imm(b, index, sizeof(s->texture_handle[0])),
-      (uintptr_t)&s->texture_handle);
-   nir_def *address = nir_iadd(b, table_base, nir_u2u64(b, offset));
    return nir_u2u64(
-      b, nir_load_global_constant(b, 1, 16, address, .align_mul = 2));
+      b, load_stage_array(b, index, 1, 16, (uintptr_t)&s->texture_handle,
+                          sizeof(s->texture_handle[0]), 2,
+                          ARRAY_SIZE(s->texture_handle)));
 }
 
 /*
