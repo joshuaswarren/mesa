@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned
 count_loops_in_list(struct exec_list *cf_list)
@@ -394,17 +395,151 @@ test_guard_overflow_and_unsigned_limit(void)
    ralloc_free(b.shader);
 }
 
-int
-main(void)
+/* Regression: depth-11 uniform invariant chain multiplying the IV (`inv11 * k`)
+ * must not cause analyze_affine_cached() and emit_affine() to disagree and
+ * rematerialize the loop header phi `k` into the preheader. */
+static void
+test_deep_invariant_imul_factor(void)
 {
+   const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                  "unswitch_deep_imul");
+   nir_def *ox = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+   nir_def *base_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *k_var = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+   nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *k = nir_load_var(&b, k_var);
+      nir_push_if(&b, nir_ige(&b, k, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* Build a depth-11 pure uniform invariant chain inside the loop body. */
+      nir_def *inv = stride;
+      for (unsigned i = 0; i < 11; ++i)
+         inv = nir_iadd(&b, inv, stride);
+
+      nir_def *ix = nir_iadd(&b, ox, nir_imul(&b, inv, k));
+      nir_push_if(&b, nir_ult(&b, ix, w));
+      {
+         nir_def *addr = nir_iadd(&b, base_ptr, nir_u2u64(&b, nir_imul_imm(&b, ix, 4)));
+         nir_store_var(&b, acc_var, nir_fadd(&b, nir_load_var(&b, acc_var),
+                       nir_load_global(&b, 1, 32, addr, .align_mul = 4)), 1);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), base_ptr);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before deep_imul");
+
+   bool progress = agx_nir_opt_unswitch_affine_bounds(b.shader);
+   nir_validate_shader(b.shader, "after deep_imul");
+   if (progress || count_loops_in_list(&b.impl->body) != 1) {
+      fprintf(stderr, "FAIL deep_imul: expected safe bailout (progress=%d loops=%u)\n",
+              progress, count_loops_in_list(&b.impl->body));
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Regression: a depth-10 invariant node cached in `inv_cache` must not allow a
+ * depth-11 non-affine consumer (`iand(inv10, stride)`) to pass analysis and
+ * then fail fresh `safe_invariant(..., 10)` in `emit_affine()`, hitting
+ * UNREACHABLE("unexpected affine op"). */
+static void
+test_cached_invariant_depth_mismatch(void)
+{
+   const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                  "unswitch_cache_depth");
+   nir_def *ox = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+   nir_def *base_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *k_var = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+   nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *k = nir_load_var(&b, k_var);
+      nir_push_if(&b, nir_ige(&b, k, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* Depth-9 invariant chain inside the loop body, visited at remaining
+       * depth 9 (succeeds and is cached as invariant in inv_cache), then fed
+       * into a 2-level non-affine `iand` chain (true depth 11 > 10). */
+      nir_def *inv9 = stride;
+      for (unsigned i = 0; i < 9; ++i)
+         inv9 = nir_iadd(&b, inv9, stride);
+      nir_def *deep_and = nir_iand(&b, nir_iand(&b, inv9, stride), stride);
+
+      nir_def *ix = nir_iadd(&b, inv9, nir_iadd(&b, ox, nir_iadd(&b, deep_and, k)));
+      nir_push_if(&b, nir_ult(&b, ix, w));
+      {
+         nir_def *addr = nir_iadd(&b, base_ptr, nir_u2u64(&b, nir_imul_imm(&b, ix, 4)));
+         nir_store_var(&b, acc_var, nir_fadd(&b, nir_load_var(&b, acc_var),
+                       nir_load_global(&b, 1, 32, addr, .align_mul = 4)), 1);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), base_ptr);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before cache_depth");
+
+   bool progress = agx_nir_opt_unswitch_affine_bounds(b.shader);
+   nir_validate_shader(b.shader, "after cache_depth");
+   if (progress || count_loops_in_list(&b.impl->body) != 1) {
+      fprintf(stderr, "FAIL cache_depth: expected safe bailout (progress=%d loops=%u)\n",
+              progress, count_loops_in_list(&b.impl->body));
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+int
+main(int argc, char **argv)
+{
+   const char *only = argc > 1 ? argv[1] : NULL;
    glsl_type_singleton_init_or_ref();
-   test_basic_unswitch();
-   test_live_out_folded_check();
-   test_sibling_loops();
-   test_negative_shape("neg_init_nonzero", 1, 1, false);
-   test_negative_shape("neg_step_ne1", 0, 2, false);
-   test_negative_shape("neg_header_check", 0, 1, true);
-   test_guard_overflow_and_unsigned_limit();
+   if (!only || strcmp(only, "basic") == 0)
+      test_basic_unswitch();
+   if (!only || strcmp(only, "live_out") == 0)
+      test_live_out_folded_check();
+   if (!only || strcmp(only, "siblings") == 0)
+      test_sibling_loops();
+   if (!only || strcmp(only, "neg_init_nonzero") == 0)
+      test_negative_shape("neg_init_nonzero", 1, 1, false);
+   if (!only || strcmp(only, "neg_step_ne1") == 0)
+      test_negative_shape("neg_step_ne1", 0, 2, false);
+   if (!only || strcmp(only, "neg_header_check") == 0)
+      test_negative_shape("neg_header_check", 0, 1, true);
+   if (!only || strcmp(only, "guard_edge") == 0)
+      test_guard_overflow_and_unsigned_limit();
+   if (!only || strcmp(only, "deep_imul") == 0)
+      test_deep_invariant_imul_factor();
+   if (!only || strcmp(only, "cache_depth") == 0)
+      test_cached_invariant_depth_mismatch();
    glsl_type_singleton_decref();
    return 0;
 }
