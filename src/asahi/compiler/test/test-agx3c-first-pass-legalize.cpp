@@ -345,9 +345,13 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_index andc_ba = agx_temp(b->shader, AGX_SIZE_32);
       agx_bitop_to(b, andc_ba, r0, r1, 0x4);
 
-      /* 2. Half |a| * |b| packs natively via HMUL (and FMUL narrow). */
+      /* 2. Half |a| * |b| packs natively via HMUL (and FMUL narrow), and on M5
+       * saturating HMUL also keeps the native .abs source modifier. */
       agx_index hmul_abs = agx_temp(b->shader, AGX_SIZE_16);
       agx_hmul_to(b, hmul_abs, agx_abs(h0), agx_abs(h1));
+      agx_index hmul_sat_abs = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *sat_abs = agx_hmul_to(b, hmul_sat_abs, agx_abs(h0), h1);
+      sat_abs->saturate = true;
       agx_index fmul_abs_h = agx_temp(b->shader, AGX_SIZE_16);
       agx_fmul_to(b, fmul_abs_h, agx_abs(h0), agx_abs(h1));
 
@@ -383,6 +387,7 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_unit_test(b, andc_ab);
       agx_unit_test(b, andc_ba);
       agx_unit_test(b, hmul_abs);
+      agx_unit_test(b, hmul_sat_abs);
       agx_unit_test(b, fmul_abs_h);
       agx_unit_test(b, d_dfdx);
       agx_unit_test(b, d_dfdy);
@@ -398,7 +403,78 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_stop(b);
 
       EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name;
+      EXPECT_EQ(sat_abs->src[0].abs, !t.emit_agx3d) << t.name;
       ralloc_free(mem);
+   }
+}
+
+TEST(AGX3CFirstPassLegalize, M5SaturatingHmulPreservesAbsModifier)
+{
+   struct shape {
+      const char *name;
+      bool abs0, neg0;
+      bool abs1, neg1;
+      bool imm1;
+   };
+   const shape shapes[] = {
+      {"sat_abs_src0", true, false, false, false, false},
+      {"sat_abs_src1", false, false, true, false, false},
+      {"sat_abs_both", true, false, true, false, false},
+      {"sat_neg_src0", false, true, false, false, false},
+      {"sat_neg_abs_src0", true, true, false, false, false},
+      {"sat_abs_minifloat", true, false, false, false, true},
+   };
+
+   for (const auto &t : kTargets) {
+      for (const auto &s : shapes) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, t);
+
+         agx_index h0 = agx_preload(b, agx_register(4, AGX_SIZE_16));
+         agx_index h1 = agx_preload(b, agx_register(5, AGX_SIZE_16));
+         agx_index s0 = h0;
+         s0.abs = s.abs0;
+         s0.neg = s.neg0;
+
+         agx_index s1 = s.imm1 ? agx_immediate(0x3c) : h1;
+         if (!s.imm1) {
+            s1.abs = s.abs1;
+            s1.neg = s.neg1;
+         }
+
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *hmul = agx_hmul_to(b, dst, s0, s1);
+         hmul->saturate = true;
+         agx_unit_test(b, dst);
+         agx_stop(b);
+
+         agx_lower_agx3c_unsupported_operands(b->shader);
+
+         unsigned bitops = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_BITOP)
+               bitops++;
+         }
+
+         const bool keep_abs0 = !t.emit_agx3d && s.abs0 && !s.neg0;
+         const bool keep_abs1 = !t.emit_agx3d && !s.imm1 && s.abs1 && !s.neg1;
+         EXPECT_EQ(hmul->src[0].abs, keep_abs0) << t.name << " " << s.name;
+         EXPECT_EQ(hmul->src[1].abs, keep_abs1) << t.name << " " << s.name;
+         EXPECT_FALSE(hmul->src[0].neg) << t.name << " " << s.name;
+         EXPECT_FALSE(hmul->src[1].neg) << t.name << " " << s.name;
+         EXPECT_NE(hmul->src[1].type, AGX_INDEX_IMMEDIATE)
+            << t.name << " " << s.name;
+
+         if (!t.emit_agx3d && !s.neg0 && !s.neg1) {
+            EXPECT_EQ(bitops, 0u) << t.name << " " << s.name;
+         } else if (s.abs0 || s.neg0 || (!s.imm1 && (s.abs1 || s.neg1))) {
+            EXPECT_GT(bitops, 0u) << t.name << " " << s.name;
+         }
+
+         EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name << " " << s.name;
+         ralloc_free(mem);
+      }
    }
 }
 
