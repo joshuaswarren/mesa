@@ -116,6 +116,7 @@ struct wsi_device {
    bool force_swapchain_to_currentExtent;
 
    bool disable_unordered_submits;
+   bool supports_async_headless;
 
    struct {
       /* Override the minimum number of images on the swapchain.

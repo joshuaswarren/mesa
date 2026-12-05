@@ -519,6 +519,19 @@ static void
 wsi_surface_capabilities_add_present_stages(const struct wsi_device *wsi_device,
                                             VkPresentTimingSurfaceCapabilitiesEXT *present_timing);
 
+bool
+wsi_headless_async_enabled(const struct wsi_device *wsi,
+                           const struct vk_device *device)
+{
+   /* Pick the same path for every swapchain on this logical device.
+    * Present waits belong to the entire batch, and the timing path needs
+    * the common swapchain synchronization objects from creation onward. */
+   return wsi->supports_async_headless && wsi->force_headless_swapchain &&
+          wsi->sw && !device->enabled_extensions.EXT_present_timing &&
+          !device->enabled_extensions.GOOGLE_display_timing &&
+          !device->enabled_extensions.EXT_frame_boundary;
+}
+
 VkResult
 wsi_swapchain_init(const struct wsi_device *wsi,
                    struct wsi_swapchain *chain,
@@ -604,9 +617,13 @@ wsi_swapchain_init(const struct wsi_device *wsi,
       goto fail;
 
 #ifdef HAVE_LIBDRM
-   result = wsi_drm_init_swapchain_implicit_sync(chain);
-   if (result != VK_SUCCESS)
-      goto fail;
+   /* Forced software headless presents on the private, no-copy image.
+    * There is no dma-buf consumer to synchronize with on that path. */
+   if (!wsi_headless_async_enabled(wsi, device)) {
+      result = wsi_drm_init_swapchain_implicit_sync(chain);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
 #endif
 
    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
@@ -1498,16 +1515,19 @@ wsi_CreateSwapchainKHR(VkDevice _device,
    if (result != VK_SUCCESS)
       return result;
 
-   swapchain->fences = vk_zalloc(alloc,
-                                 sizeof (*swapchain->fences) * swapchain->image_count,
-                                 sizeof (*swapchain->fences),
-                                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!swapchain->fences) {
-      swapchain->destroy(swapchain, alloc);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   const bool async_headless = wsi_headless_async_enabled(wsi_device, device);
+   if (!async_headless) {
+      swapchain->fences = vk_zalloc(alloc,
+                                    sizeof (*swapchain->fences) * swapchain->image_count,
+                                    sizeof (*swapchain->fences),
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!swapchain->fences) {
+         swapchain->destroy(swapchain, alloc);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
    }
 
-   if (swapchain->present_wait_enabled) {
+   if (swapchain->present_wait_enabled && !async_headless) {
       assert(wsi_device->has_present_wait);
       const VkSemaphoreTypeCreateInfo type_info = {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -2579,6 +2599,19 @@ wsi_common_queue_present(const struct wsi_device *wsi,
    uint32_t current_frame = p_atomic_fetch_add(&dev->current_frame, 1);
    VkResult final_result = handle_trace(queue, dev, current_frame);
 
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+   if (wsi_headless_async_enabled(wsi, dev)) {
+      if (final_result == VK_SUCCESS)
+         return wsi_headless_queue_present_async(queue, pPresentInfo);
+
+      if (pPresentInfo->pResults) {
+         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++)
+            pPresentInfo->pResults[i] = final_result;
+      }
+      return final_result;
+   }
+#endif
+
    STACK_ARRAY(VkResult, results, pPresentInfo->swapchainCount);
    STACK_ARRAY(bool, throttle_fence_armed, pPresentInfo->swapchainCount);
    STACK_ARRAY(bool, throttle_fence_submitted, pPresentInfo->swapchainCount);
@@ -3350,6 +3383,31 @@ wsi_select_host_memory_type(const struct wsi_device *wsi,
    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
 }
 
+static VkResult
+wsi_allocate_image_memory(const struct wsi_swapchain *chain,
+                          const struct wsi_image_info *info,
+                          struct wsi_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+   VkMemoryRequirements reqs;
+   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
+
+   const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image->image,
+   };
+   const VkMemoryAllocateInfo memory_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &memory_dedicated_info,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex =
+         info->select_image_memory_type(wsi, reqs.memoryTypeBits),
+   };
+
+   return wsi->AllocateMemory(chain->device, &memory_info,
+                              &chain->alloc, &image->memory);
+}
+
 VkResult
 wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
                                const struct wsi_image_info *info,
@@ -3449,24 +3507,7 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
-   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
-
-   const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-      .pNext = NULL,
-      .image = image->image,
-      .buffer = VK_NULL_HANDLE,
-   };
-   const VkMemoryAllocateInfo memory_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &memory_dedicated_info,
-      .allocationSize = reqs.size,
-      .memoryTypeIndex =
-         info->select_image_memory_type(wsi, reqs.memoryTypeBits),
-   };
-
-   result = wsi->AllocateMemory(chain->device, &memory_info,
-                                &chain->alloc, &image->memory);
+   result = wsi_allocate_image_memory(chain, info, image);
    if (result != VK_SUCCESS)
       return result;
 
@@ -3738,6 +3779,14 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static void
+wsi_configure_blit_source(struct wsi_image_info *info)
+{
+   info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
+   info->wsi.blit_src = true;
+}
+
 void
 wsi_configure_buffer_image(UNUSED const struct wsi_swapchain *chain,
                            const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -3749,9 +3798,7 @@ wsi_configure_buffer_image(UNUSED const struct wsi_swapchain *chain,
    assert(util_is_power_of_two_nonzero(stride_align));
    assert(util_is_power_of_two_nonzero(size_align));
 
-   info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-   info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
-   info->wsi.blit_src = true;
+   wsi_configure_blit_source(info);
 
    const uint32_t cpp = vk_format_get_blocksize(pCreateInfo->imageFormat);
    info->linear_stride = pCreateInfo->imageExtent.width * cpp;
@@ -3870,17 +3917,17 @@ wsi_create_cpu_buffer_image_mem(const struct wsi_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static bool
+wsi_cpu_image_uses_linear(const struct wsi_device *wsi)
+{
+   return wsi->wants_linear && !(WSI_DEBUG & WSI_DEBUG_BUFFER);
+}
+
 bool
 wsi_cpu_image_needs_buffer_blit(const struct wsi_device *wsi,
                                 const struct wsi_cpu_image_params *params)
 {
-   if (WSI_DEBUG & WSI_DEBUG_BUFFER)
-      return true;
-
-   if (wsi->wants_linear)
-      return false;
-
-   return true;
+   return !params->no_readback && !wsi_cpu_image_uses_linear(wsi);
 }
 
 VkResult
@@ -3902,7 +3949,19 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
-   if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+   if (params->no_readback) {
+      if (wsi_cpu_image_uses_linear(chain->wsi)) {
+         info->create.tiling = VK_IMAGE_TILING_LINEAR;
+         info->select_image_memory_type = wsi_select_host_memory_type;
+      } else {
+         /* Keep the render image configured as a private intermediate.
+          * Drivers can use blit_src to distinguish it from a displayable image.
+          */
+         wsi_configure_blit_source(info);
+         info->select_image_memory_type = wsi_select_device_memory_type;
+      }
+      info->create_mem = wsi_allocate_image_memory;
+   } else if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
       wsi_configure_buffer_image(chain, pCreateInfo,
                                  1 /* stride_align */,
                                  1 /* size_align */,
