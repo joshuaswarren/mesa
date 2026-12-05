@@ -1008,3 +1008,44 @@ agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
    return ioto && transcode(binary, start, ioto, offsets, count, NULL, false,
                             why, fail_offset);
 }
+
+int
+agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
+                          uint16_t *out_offset)
+{
+   if (!code && len)
+      return -1;
+
+   int matches = 0;
+   uint16_t found_off = 0;
+   size_t off = 0;
+
+   while (off < len) {
+      const signed n = agx3d_instr_length(code + off, len - off, NULL);
+      if (n <= 0 || (size_t)n > len - off)
+         return -1;
+
+      if (n == 6 || n == 10) {
+         uint64_t fields[AGX3_MAX_FIELDS];
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)n, AGX3_MN_ldimm,
+                         fields) >= 0 &&
+             fields[14] == (uint64_t)want) {
+            const uint8_t op = code[off] & 0x7fu;
+            const bool verbatim_at_2 =
+               (n == 6 && op == 0x11u) || (n == 10 && op == 0x51u);
+            uint32_t imm = 0;
+            memcpy(&imm, code + off + 2, sizeof(imm));
+            if (!verbatim_at_2 || imm != want || off + 2 > UINT16_MAX)
+               return -1;
+            found_off = (uint16_t)(off + 2);
+            matches++;
+         }
+      }
+
+      off += (size_t)n;
+   }
+
+   if (matches == 1 && out_offset)
+      *out_offset = found_off;
+   return matches;
+}

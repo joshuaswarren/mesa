@@ -5689,19 +5689,8 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          bool ok_patch = true;
          for (unsigned r = 0; r < range_count; ++r) {
             uint32_t want = (uint32_t)ranges[r].address;
-            unsigned matches = 0;
-            for (unsigned o = 0; o + 6 <= published_size; o += 2) {
-               uint8_t op = cb[o] & 0x7fu;
-               if (op != 0x11u && op != 0x51u)
-                  continue;
-               uint32_t v;
-               memcpy(&v, cb + o + 2, 4);
-               if (v == want) {
-                  lo_off[r] = (uint16_t)(o + 2);
-                  matches++;
-               }
-            }
-            if (matches != 1) {
+            if (agx3d_ioto_find_ldimm_u32(cb, published_size, want,
+                                          &lo_off[r]) != 1) {
                ok_patch = false;
                break;
             }
