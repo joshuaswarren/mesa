@@ -373,6 +373,75 @@ main(void)
    mtx_destroy(&dummy_inst.debug_report.callbacks_mutex);
    mtx_destroy(&dummy_inst.debug_utils.callbacks_mutex);
 
+   /* Dispatched immediate writes must drain imm_write_query_ranges and
+    * imm_write_query_untracked after promoting them into query_access_*,
+    * so a later non-query immediate write that rotates to another stream
+    * does not inherit stale already-dispatched query ranges or untracked state. */
+   {
+      struct hk_cmd_buffer *imm_cmd = calloc(1, sizeof(*imm_cmd));
+      assert(imm_cmd);
+      imm_cmd->vk.base.device = &dev.vk;
+
+      struct hk_cs imm_a, imm_b, imm_c;
+      init_cdm_cs(&imm_a);
+      init_cdm_cs(&imm_b);
+      init_cdm_cs(&imm_c);
+      imm_a.sync.seq = 1;
+      imm_b.sync.seq = 2;
+      imm_c.sync.seq = 3;
+      hk_drm_attachment_set_init(&imm_a.compute_attachments);
+      hk_drm_attachment_set_init(&imm_b.compute_attachments);
+      hk_drm_attachment_set_init(&imm_c.compute_attachments);
+
+      struct util_dynarray writes = UTIL_DYNARRAY_INIT;
+      struct libagx_imm_write w = {
+         .address = 0x100000,
+         .value = 1,
+      };
+      util_dynarray_append(&writes, w);
+
+      /* Same-stream dispatch promotes the query range and clears pending
+       * imm_write_query_ranges so a later rotation stays query-free. */
+      hk_cs_note_imm_write_query_range(&imm_a, 8, 32, 8);
+      hk_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_a, &writes);
+      assert(imm_a.query_access_ranges.size > 0);
+      assert(hk_query_stamps_conflict(&dev, &q2, 24, &imm_a));
+      assert(imm_a.imm_write_query_ranges.size == 0);
+      assert(!imm_a.imm_write_query_untracked);
+
+      /* Later non-query write rotating imm_a -> imm_b must not copy imm_a's
+       * already-dispatched query range onto imm_b. */
+      hk_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_b, &writes);
+      assert(imm_b.query_access_ranges.size == 0);
+      assert(!imm_b.query_access_untracked);
+      assert(!hk_query_stamps_conflict(&dev, &q2, 24, &imm_b));
+      assert(imm_b.imm_write_query_ranges.size == 0);
+      assert(!imm_b.imm_write_query_untracked);
+
+      /* Untracked imm_write_query_untracked dispatched across a rotation
+       * imm_a -> imm_b must drain on imm_b too so a further rotation to imm_c
+       * does not mark imm_c untracked. */
+      imm_a.imm_write_query_untracked = true;
+      hk_finish_dispatched_imm_writes(imm_cmd, &imm_a, &imm_b, &writes);
+      assert(!imm_a.imm_write_query_untracked);
+      assert(imm_b.query_access_untracked);
+      assert(!imm_b.imm_write_query_untracked);
+
+      hk_finish_dispatched_imm_writes(imm_cmd, &imm_b, &imm_c, &writes);
+      assert(!imm_c.query_access_untracked);
+      assert(!imm_c.imm_write_query_untracked);
+      assert(!hk_query_stamps_conflict(&dev, &q2, 24, &imm_c));
+
+      util_dynarray_fini(&writes);
+      util_dynarray_fini(&imm_a.query_access_ranges);
+      util_dynarray_fini(&imm_a.imm_write_query_ranges);
+      util_dynarray_fini(&imm_b.query_access_ranges);
+      util_dynarray_fini(&imm_b.imm_write_query_ranges);
+      util_dynarray_fini(&imm_c.query_access_ranges);
+      util_dynarray_fini(&imm_c.imm_write_query_ranges);
+      free(imm_cmd);
+   }
+
    hk_query_stamps_finish(&dev);
    puts("hk_query_stamps: ok");
    return 0;

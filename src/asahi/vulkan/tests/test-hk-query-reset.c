@@ -262,12 +262,19 @@ main(void)
    assert(hk_query_reset_batch_supported(AGX_CHIP_G17C));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G17D));
 
-   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G17P));
-   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G16G));
-   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17G));
-   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17S));
-   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17C));
-   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17D));
+   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G15G, 0));
+   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G17P, 0));
+   assert(hk_query_reset_publish_meta_fill(AGX_CHIP_G16G, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G15G, 1));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17P, 1));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G16G, 1));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G13G, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G18G, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17G, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17S, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17C, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17D, 0));
+   assert(!hk_query_reset_publish_meta_fill(AGX_CHIP_G17S, 1));
 
    free(cmd);
    puts(
