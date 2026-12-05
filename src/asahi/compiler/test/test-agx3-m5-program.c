@@ -819,6 +819,26 @@ test_unused_vertex_outputs(void)
    return 0;
 }
 
+static int
+test_viewport_count_output(void)
+{
+   struct agx_ppp_hal300_graphics_fields fields = {
+      .fragment_program = 0x1000,
+      .line_width = 15,
+   };
+   struct agx_ppp_hal300_graphics_core state;
+   const unsigned counts[] = {1, 2, 16};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(counts); ++i) {
+      fields.viewport_count = counts[i];
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+      const uint8_t *output = state.bytes + state.offsets[3];
+      CHECK(agx_load_le32(output) == 0x0c280000);
+      CHECK(agx_load_le32(output + 12) == 0);
+   }
+   return 0;
+}
+
 /* Native mesh draws select their provoking vertex in the PPP cull word's
  * flat-shading field ((vertex + 1) << 7); vertex-stage draws keep 0 there
  * and select it through the VDM vertex program template. */
@@ -843,7 +863,8 @@ test_flat_shading_vertex(void)
 }
 
 int main(void) {
-   int r = test_unused_vertex_outputs() || test_flat_shading_vertex() || test_load_completion_wait(AGX_CHIP_G17G) ||
+   int r = test_unused_vertex_outputs() || test_viewport_count_output() ||
+           test_flat_shading_vertex() || test_load_completion_wait(AGX_CHIP_G17G) ||
            test_load_completion_wait(AGX_CHIP_G17S) ||
            test_load_completion_wait(AGX_CHIP_G17C) ||
            test_load_completion_wait(AGX_CHIP_G17D) ||
