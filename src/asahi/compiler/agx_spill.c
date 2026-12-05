@@ -1376,6 +1376,12 @@ min_algorithm(struct spill_ctx *ctx)
          dest_size += node_size(ctx, I->dest[d].value);
       }
 
+      /* RA can coalesce a killed split with its source. Keep the operand
+       * resident for reload planning without reserving its registers twice.
+       */
+      if (agx_trial_coalesces_split(ctx->shader, I))
+         dest_size -= MIN2(dest_size, node_size(ctx, I->src[0].value));
+
       /* Limit W to make space for the destinations. */
       limit(ctx, I, ctx->k - dest_size);
 
@@ -1567,6 +1573,16 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
                   count += node_size(ctx, v);
                }
             }
+         }
+
+         if (agx_trial_coalesces_split(ctx->shader, I) &&
+             I->src[0].value < ctx->n) {
+            unsigned split_dests = 0;
+            agx_foreach_ssa_dest(I, d) {
+               if (I->dest[d].value < ctx->n)
+                  split_dests += node_size(ctx, I->dest[d].value);
+            }
+            here -= MIN2(split_dests, node_size(ctx, I->src[0].value));
          }
 
          peak = MAX2(peak, here);
