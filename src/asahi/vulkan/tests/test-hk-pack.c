@@ -1488,8 +1488,10 @@ test_packet_reuse(bool negctl)
 
    /* Fill unused graphics tails with a sentinel to verify hk_pack_init_packet
     * does not touch them. */
+   const size_t cs_gfx_tail_len =
+      offsetof(struct hk_cs, compute_attachments) - offsetof(struct hk_cs, tib);
    memset(&cmd->state.gfx, 0x5a, sizeof(cmd->state.gfx));
-   memset(&cs->tib, 0x5a, sizeof(*cs) - offsetof(struct hk_cs, tib));
+   memset(&cs->tib, 0x5a, cs_gfx_tail_len);
 
    /* First submission populates CDM state, sync state, and both dynarrays. */
    hk_pack_init_packet(cmd, cs, dev, buf1, 0x10000, sizeof(buf1), false);
@@ -1554,7 +1556,7 @@ test_packet_reuse(bool negctl)
    }
    bool cs_tail_untouched = true;
    const uint8_t *tail_bytes = (const uint8_t *)&cs->tib;
-   for (size_t i = 0; i < sizeof(*cs) - offsetof(struct hk_cs, tib); ++i) {
+   for (size_t i = 0; i < cs_gfx_tail_len; ++i) {
       if (tail_bytes[i] != 0x5a) {
          cs_tail_untouched = false;
          break;

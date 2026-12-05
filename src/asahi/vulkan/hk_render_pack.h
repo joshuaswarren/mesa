@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "asahi/lib/agx_chip.h"
 #include "util/u_dynarray.h"
@@ -110,8 +111,9 @@ struct hk_render_pack_edges {
    /* Head, while recording: nothing but pipeline barriers since
     * vkBeginCommandBuffer, as of sync epoch head_epoch, and their class
     * (enum hk_m5_merge_dep). Their layout transitions are remembered until
-    * the first instance's attachments are known (transitions[]), and so is
-    * whether one would end a multisampled instance (head_msaa_end). */
+    * the first instance's attachments are known (transitions[] at the tail,
+    * bounded by transition_count), and so is whether one would end a
+    * multisampled instance (head_msaa_end). */
    bool head_open;
    bool head_msaa_end;
    bool head_non_local_src;
@@ -123,13 +125,11 @@ struct hk_render_pack_edges {
    uint8_t transition_count;
    uint8_t head_undef_alias_mask;
    uint32_t head_epoch;
-   const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 
    /* The first render pass instance began the first stream with nothing but
     * those barriers before it: head_pass is how it began, head_dep their
     * class against its attachments. */
    bool head;
-   struct hk_render_pack_pass head_pass;
    /* The stream that instance left when it ended, and its recording number
     * (streams are recycled, so an address alone could be a later one). */
    bool head_ended;
@@ -154,14 +154,12 @@ struct hk_render_pack_edges {
    /* The last instance ended the only stream with nothing but those
     * barriers after it: tail_pass is how it ended. */
    bool tail;
-   struct hk_render_pack_pass tail_pass;
 
    /* Empty suspend/resume fixup command buffer: no control streams, barriers,
     * events, timestamps, or queries, holding only an empty RESUMING (closing)
     * or empty SUSPENDING (opening) render pass. */
    bool empty_resume;
    bool empty_suspend;
-   struct hk_render_pack_pass empty_pass;
 
    /* Frame anatomy only: why the command buffer has no head or tail, and,
     * as of its latest submission with frame anatomy on, why its tail did
@@ -175,7 +173,39 @@ struct hk_render_pack_edges {
     * terminate is in place). */
    uint8_t *terminate;
    uint64_t linked;
+
+   /* Guarded tail payloads skipped by hk_render_pack_reset(): read only when
+    * head / tail / empty_resume / empty_suspend / transition_count are set,
+    * and fully initialized before their guard becomes true. */
+   struct hk_render_pack_pass head_pass;
+   struct hk_render_pack_pass tail_pass;
+   struct hk_render_pack_pass empty_pass;
+   const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
 };
+
+static inline void
+hk_render_pack_reset(struct hk_render_pack_edges *e)
+{
+   static_assert(offsetof(struct hk_render_pack_edges, head) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, tail) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_resume) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_suspend) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, transition_count) <
+                    offsetof(struct hk_render_pack_edges, head_pass),
+                 "guards must precede guarded render-pack payloads");
+   static_assert(offsetof(struct hk_render_pack_edges, tail_pass) >
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, empty_pass) >
+                    offsetof(struct hk_render_pack_edges, tail_pass) &&
+                 offsetof(struct hk_render_pack_edges, transitions) >
+                    offsetof(struct hk_render_pack_edges, empty_pass),
+                 "guarded render-pack payloads must stay at the tail");
+   memset(e, 0, offsetof(struct hk_render_pack_edges, head_pass));
+}
 
 /* Whether `b`, beginning, continues `a` as it ended, as two instances of one
  * command buffer continue (hk_m5_pass_merge_begin()). `ordered`: a recorded

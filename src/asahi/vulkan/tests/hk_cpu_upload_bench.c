@@ -2085,6 +2085,7 @@ graphics_launch_replay_correctness(struct fixture *f)
    cmd->retained_set = NULL;
    cmd->retained_set_capacity = 0;
    cmd->retained_set_count = 0;
+   cmd->retained_inline_count = 0;
    memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));
    memset(&cmd->ioto, 0, sizeof(cmd->ioto));
    *hw_vs = saved_vs;
@@ -3514,6 +3515,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
    cmd->retained_set = NULL;
    cmd->retained_set_capacity = 0;
    cmd->retained_set_count = 0;
+   cmd->retained_inline_count = 0;
    memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));
    memset(&cmd->ioto, 0, sizeof(cmd->ioto));
    *hw_vs = saved_vs;

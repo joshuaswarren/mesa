@@ -380,16 +380,54 @@ test_cmd_buffer_pristine_and_release_bos(void)
    assert(cmd->recent_retained_bos[0] == &sentinel);
    cmd->recent_retained_bos[0] = NULL;
 
-   /* Active retain + release clears both retained_set and recent_retained_bos. */
-   struct agx_bo retained = { .refcnt = 2 };
-   hk_cmd_buffer_retain_bo(cmd, &retained);
-   assert(cmd->retained_set_count == 1);
-   assert(p_atomic_read(&retained.refcnt) == 3);
+   /* Small recordings (<= HK_RETAINED_INLINE_MAX unique BOs) stay inline in
+    * recent_retained_bos[] without allocating retained_set. */
+   struct agx_bo bos[HK_RETAINED_INLINE_MAX + 2];
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+      bos[i] = (struct agx_bo){ .refcnt = 2 };
+
+   for (unsigned i = 0; i < HK_RETAINED_INLINE_MAX; ++i) {
+      hk_cmd_buffer_retain_bo(cmd, &bos[i]);
+      hk_cmd_buffer_retain_bo(cmd, &bos[i]); /* duplicate ignored */
+      assert(cmd->retained_inline_count == i + 1);
+      assert(cmd->retained_set_count == 0);
+      assert(cmd->retained_set == NULL);
+      assert(p_atomic_read(&bos[i].refcnt) == 3);
+   }
    hk_cmd_buffer_release_bos(cmd, &dev.dev);
+   assert(cmd->retained_inline_count == 0);
    assert(cmd->retained_set_count == 0);
-   assert(p_atomic_read(&retained.refcnt) == 2);
+   assert(cmd->retained_set == NULL);
+   for (unsigned i = 0; i < HK_RETAINED_INLINE_MAX; ++i)
+      assert(p_atomic_read(&bos[i].refcnt) == 2);
+
+   /* Exceeding HK_RETAINED_INLINE_MAX migrates all inline entries into
+    * retained_set and clears both tables on release. */
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+      hk_cmd_buffer_retain_bo(cmd, &bos[i]);
+   assert(cmd->retained_inline_count == 0);
+   assert(cmd->retained_set != NULL);
+   assert(cmd->retained_set_count == ARRAY_SIZE(bos));
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i) {
+      hk_cmd_buffer_retain_bo(cmd, &bos[i]); /* hash/cache dedup */
+      assert(p_atomic_read(&bos[i].refcnt) == 3);
+   }
+   hk_cmd_buffer_release_bos(cmd, &dev.dev);
+   assert(cmd->retained_inline_count == 0);
+   assert(cmd->retained_set_count == 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+      assert(p_atomic_read(&bos[i].refcnt) == 2);
    for (unsigned i = 0; i < ARRAY_SIZE(cmd->recent_retained_bos); ++i)
       assert(cmd->recent_retained_bos[i] == NULL);
+
+   /* After release, a small recording uses inline mode again without zeroing
+    * retained_set. */
+   hk_cmd_buffer_retain_bo(cmd, &bos[0]);
+   assert(cmd->retained_inline_count == 1);
+   assert(cmd->retained_set_count == 0);
+   hk_cmd_buffer_release_bos(cmd, &dev.dev);
+   assert(cmd->retained_inline_count == 0);
+   assert(p_atomic_read(&bos[0].refcnt) == 2);
 
    /* Push descriptor set pool recycling & dirty_size tracking: seed a push
     * set on the cmdbuf, reset it (which recycles into pool.free_push_sets),
@@ -832,12 +870,204 @@ test_compression_admission(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_partial_reset_and_cs_create_poisoning(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_cmd = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_cmd) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+
+   /* 1. hk_sync_reset() zeroes prefix & counts without zeroing tail arrays. */
+   memset(&cmd->sync, 0xaa, sizeof(cmd->sync));
+   hk_sync_reset(cmd);
+   assert(cmd->sync.next_seq == 0);
+   assert(cmd->sync.stamp_copy_count == 0);
+   assert(cmd->sync.pass_fp_count == 0);
+   assert(cmd->sync.xfer_write_count == 0);
+   assert(((const uint8_t *)&cmd->sync.stamp_copies[0])[0] == 0xaa);
+   assert(((const uint8_t *)&cmd->sync.pass_fp[0])[0] == 0xaa);
+   assert(((const uint8_t *)&cmd->sync.xfer_writes[0])[0] == 0xaa);
+
+   /* 2. hk_render_pack_reset() zeroes prefix & guards, leaves tail untouched. */
+   memset(&cmd->render_pack, 0xbb, sizeof(cmd->render_pack));
+   hk_render_pack_reset(&cmd->render_pack);
+   assert(!cmd->render_pack.head);
+   assert(!cmd->render_pack.tail);
+   assert(!cmd->render_pack.empty_resume);
+   assert(!cmd->render_pack.empty_suspend);
+   assert(cmd->render_pack.transition_count == 0);
+   assert(((const uint8_t *)&cmd->render_pack.head_pass)[0] == 0xbb);
+   assert(((const uint8_t *)&cmd->render_pack.tail_pass)[0] == 0xbb);
+   assert(((const uint8_t *)&cmd->render_pack.empty_pass)[0] == 0xbb);
+   assert(((const uint8_t *)&cmd->render_pack.transitions[0])[0] == 0xbb);
+
+   /* 3. hk_drm_attachment_set_init() + can_add() ignore poisoned tail slots. */
+   struct hk_drm_attachment_set att;
+   memset(&att, 0xcc, sizeof(att));
+   hk_drm_attachment_set_init(&att);
+   assert(att.count == 0 && att.complete);
+   assert(((const uint8_t *)&att.list[0])[0] == 0xcc);
+   assert(hk_drm_attachment_set_add(&att, 0x10000, 0x1000));
+   assert(att.count == 1 && att.list[0].pointer == 0x10000);
+   const struct drm_asahi_attachment extra = { .pointer = 0x20000, .size = 0x1000 };
+   assert(hk_drm_attachment_set_can_add(&att, &extra, 1, 2));
+   assert(!hk_drm_attachment_set_can_add(&att, &extra, 1, 1));
+
+   /* 4. hk_cmd_buffer reset skips guarded caches, dynbuf_ranges, deferred_clear,
+    * pending_msaa_resolve body, and unused state.cs while clearing guards. */
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   cmd->state.gfx.root_fragment_snapshot_cpu =
+      (const struct hk_root_descriptor_table *)(uintptr_t)0x1234;
+   cmd->state.gfx.fs_root_fragment_snapshot_cpu =
+      (const struct hk_root_descriptor_table *)(uintptr_t)0x5678;
+   memset(&cmd->state.gfx.root_fragment_snapshot, 0x55,
+          sizeof(cmd->state.gfx.root_fragment_snapshot));
+   cmd->state.gfx.vb_format_memo[0].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   cmd->state.gfx.vb_format_memo[0].interchange_align = 16;
+   cmd->state.gfx.g17p_bind_tail.valid = true;
+   cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = true;
+   cmd->state.gfx.g17p_bind_tail_memo.valid = true;
+   cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = true;
+   cmd->state.gfx.g17p_vdm_update_memo.valid = true;
+   cmd->state.gfx.fast_link_vs.valid = true;
+   cmd->state.gfx.fast_link_fs.valid = true;
+   cmd->state.gfx.fast_link_fs.color_written = 0x3;
+   cmd->state.gfx.fast_link_fs.app_color_written = 0x1;
+   memset(&cmd->state.gfx.direct_draw_fast.dynbuf_ranges, 0x66,
+          sizeof(cmd->state.gfx.direct_draw_fast.dynbuf_ranges));
+   cmd->state.gfx.direct_draw_fast.dynbuf_range_count = 3;
+   cmd->state.gfx.direct_draw_fast.valid = true;
+   cmd->state.deferred_clear_count = 2;
+   memset(&cmd->state.deferred_clear, 0x77, sizeof(cmd->state.deferred_clear));
+   cmd->state.pending_msaa_resolve.cs = (struct hk_cs *)(uintptr_t)0x100;
+   cmd->state.pending_msaa_resolve.src_mip_level = 7;
+   cmd->state.cs.cdm_barrier_pending = true;
+   cmd->state.cs.cdm_barrier_full_needed = true;
+   cmd->state.cs.cdm_stream_has_images = true;
+   cmd->state.cs.descriptors.generation = 42; /* untouched when !used_cs */
+   cmd->used_cs = false;
+
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(cmd->state.gfx.root_fragment_snapshot_cpu == NULL);
+   assert(cmd->state.gfx.fs_root_fragment_snapshot_cpu == NULL);
+   assert(cmd->state.gfx.root_fragment_snapshot.bytes[0] == 0x55);
+   assert(cmd->state.gfx.vb_format_memo[0].vk_format ==
+          VK_FORMAT_R32G32B32A32_SFLOAT);
+   assert(cmd->state.gfx.vb_format_memo[0].interchange_align == 16);
+   assert(!cmd->state.gfx.g17p_bind_tail.valid);
+   assert(!cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid);
+   assert(!cmd->state.gfx.g17p_bind_tail_memo.valid);
+   assert(!cmd->state.gfx.g17p_bind_tail_memo.viewport_valid);
+   assert(!cmd->state.gfx.g17p_vdm_update_memo.valid);
+   assert(!cmd->state.gfx.fast_link_vs.valid);
+   assert(!cmd->state.gfx.fast_link_fs.valid);
+   assert(cmd->state.gfx.fast_link_fs.color_written == 0);
+   assert(cmd->state.gfx.fast_link_fs.app_color_written == 0);
+   assert(cmd->state.gfx.direct_draw_fast.dynbuf_range_count == 0);
+   assert(!cmd->state.gfx.direct_draw_fast.valid);
+   assert(((const uint8_t *)&cmd->state.gfx.direct_draw_fast.dynbuf_ranges)[0] ==
+          0x66);
+   assert(cmd->state.deferred_clear_count == 0);
+   assert(((const uint8_t *)&cmd->state.deferred_clear[0])[0] == 0x77);
+   assert(cmd->state.pending_msaa_resolve.cs == NULL);
+   assert(cmd->state.pending_msaa_resolve.src_mip_level == 7);
+   assert(!cmd->state.cs.cdm_barrier_pending);
+   assert(!cmd->state.cs.cdm_barrier_full_needed);
+   assert(!cmd->state.cs.cdm_stream_has_images);
+   assert(cmd->state.cs.descriptors.generation == 42);
+
+   /* When used_cs is true, reset clears all of state.cs and clears used_cs. */
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   cmd->used_cs = true;
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(!cmd->used_cs);
+   assert(cmd->state.cs.descriptors.generation == 0);
+
+   /* 5. hk_cs_create_at() on recycled poisoned hk_cs zeroes only [0..tib) for
+    * CDM and [0..m5_ppp_emitted) for VDM, preserving warm dynarrays. */
+   uint8_t root_buf[4096];
+   struct agx_ptr root = { .cpu = root_buf, .gpu = 0x80000000ull };
+   struct hk_cs *cs = hk_cs_create_at(cmd, false, root);
+   assert(cs != NULL);
+   uint32_t dummy = 1;
+   util_dynarray_append(&cs->render_resources, dummy);
+   util_dynarray_append(&cs->compute_resources, dummy);
+   void *rr_data = cs->render_resources.data;
+   void *cr_data = cs->compute_resources.data;
+   hk_cs_recycle(&pool, cs);
+   assert(pool.num_free_cs == 1);
+
+   /* Poison sections 1..3 of the pooled hk_cs (leave node + section 4 intact). */
+   memset((uint8_t *)cs + sizeof(cs->node), 0xdd,
+          offsetof(struct hk_cs, compute_resources) - sizeof(cs->node));
+
+   /* Compute reuse: zeroes section 1, preserves sections 2, 3, and 4. */
+   struct hk_cs *cdm = hk_cs_create_at(cmd, true, root);
+   assert(cdm == cs);
+   assert(cdm->type == HK_CS_CDM);
+   assert(!cdm->m5_ppp_emitted_valid);
+   assert(!cdm->render_pack_has_full_programs);
+   assert(cdm->oq_pending_count == 0);
+   assert(cdm->m5_render_resources_last_size == 0);
+   assert(cdm->compute_attachments.count == 0 &&
+          !cdm->compute_attachments.complete);
+   assert(cdm->fragment_attachments.count == 0 &&
+          !cdm->fragment_attachments.complete);
+   assert(((const uint8_t *)&cdm->tib)[0] == 0xdd);
+   assert(((const uint8_t *)&cdm->m5_ppp_emitted)[0] == 0xdd);
+   assert(cdm->render_resources.data == rr_data &&
+          cdm->render_resources.size == 0);
+   assert(cdm->compute_resources.data == cr_data &&
+          cdm->compute_resources.size == 0);
+
+   /* Recycle, poison again, and reuse for graphics: zeroes sections 1 + 2,
+    * preserves sections 3 and 4. */
+   hk_cs_recycle(&pool, cdm);
+   memset((uint8_t *)cs + sizeof(cs->node), 0xee,
+          offsetof(struct hk_cs, compute_resources) - sizeof(cs->node));
+   struct hk_cs *vdm = hk_cs_create_at(cmd, false, root);
+   assert(vdm == cs);
+   assert(vdm->type == HK_CS_VDM);
+   assert(!vdm->m5_ppp_emitted_valid);
+   assert(vdm->area_x1 == 0 && !vdm->restart_index_set);
+   assert(!vdm->g17p_bind_tail.valid);
+   assert(((const uint8_t *)&vdm->tib)[0] == 0);
+   assert(((const uint8_t *)&vdm->m5_ppp_emitted)[0] == 0xee);
+   assert(vdm->compute_attachments.count == 0 &&
+          !vdm->compute_attachments.complete);
+   assert(vdm->fragment_attachments.count == 0 &&
+          !vdm->fragment_attachments.complete);
+   assert(vdm->render_resources.data == rr_data &&
+          vdm->render_resources.size == 0);
+   hk_cs_destroy(vdm);
+
+   hk_cmd_buffer_ops.destroy(vk_cmd);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
    test_cmd_pool_lifo_and_caps();
    test_hk_cs_warm_dynarrays();
    test_cmd_buffer_pristine_and_release_bos();
+   test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
    test_cmd_pending_pooling();
    test_compression_admission();

@@ -15947,17 +15947,19 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * an indexed and a non-indexed draw without any state becoming dirty. */
    const struct agx_vs_prolog_key *linked_prolog = &gfx->fast_link_vs.key.prolog;
    const bool sw_index_size_changed =
+      gfx->fast_link_vs.valid &&
       (linked_prolog->adjacency || !linked_prolog->hw) &&
       linked_prolog->sw_index_size_B !=
          (draw.indexed ? agx_index_size_to_B(draw.index_size) : 0);
    const bool vi_robustness_changed =
-      !native_mesh &&
+      gfx->fast_link_vs.valid && !native_mesh &&
       linked_prolog->robustness.level !=
          hk_vertex_robustness_level(dev, sw_vs, dyn->vertex_input_robustness);
    /* Nor does a vertex buffer bound at a new offset, which can make an
     * attribute unaligned (hk_vi_unaligned_slots()). */
    const bool vi_unaligned_changed =
-      !native_mesh && dev->vk.enabled_features.legacyVertexAttributes &&
+      gfx->fast_link_vs.valid && !native_mesh &&
+      dev->vk.enabled_features.legacyVertexAttributes &&
       sw_vs->info.vs.use_prolog && (gfx->dirty & HK_DIRTY_VB) &&
       hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
                             sw_vs->info.vs.attribs_read) !=

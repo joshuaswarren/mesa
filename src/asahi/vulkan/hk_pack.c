@@ -510,20 +510,21 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     struct hk_device *dev, uint8_t *start, uint64_t addr,
                     size_t bytes, bool visible_completion)
 {
-   /* Preserve dynarray backing allocations across submissions and reset only
-    * the CDM prefix of hk_cs and synchronization fields of hk_cmd_buffer,
+   /* Preserve dynarray backing allocations at the tail of hk_cs across
+    * submissions and reset only the CDM prefix and synchronization state,
     * avoiding per-submit heap traffic and zeroing unused graphics state. */
-   struct util_dynarray compute_resources = cs->compute_resources;
-   struct util_dynarray query_access_ranges = cs->query_access_ranges;
-   util_dynarray_clear(&compute_resources);
-   util_dynarray_clear(&query_access_ranges);
+   static_assert(offsetof(struct hk_cs, compute_resources) >
+                    offsetof(struct hk_cs, tib) &&
+                 offsetof(struct hk_cs, query_access_ranges) >
+                    offsetof(struct hk_cs, tib),
+                 "packet dynarrays must sit past the zeroed CDM prefix");
+   util_dynarray_clear(&cs->compute_resources);
+   util_dynarray_clear(&cs->query_access_ranges);
 
    memset(cs, 0, offsetof(struct hk_cs, tib));
-   cs->compute_resources = compute_resources;
-   cs->query_access_ranges = query_access_ranges;
 
-   memset(&cmd->sync, 0, sizeof(cmd->sync));
    assert(!cmd->sync_pass_records.size);
+   hk_sync_reset(cmd);
    cmd->vk.base.device = &dev->vk;
    list_inithead(&cmd->control_streams);
    list_addtail(&cs->node, &cmd->control_streams);

@@ -421,7 +421,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    cmd->g17p_vdm_last_allocation = NULL;
 
    hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
-   hk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+   if (cmd->used_cs)
+      hk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
    if (unlikely(cmd->used_rt))
       hk_descriptor_state_fini(cmd, &cmd->rt.descriptors);
 
@@ -576,10 +577,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
 
-   /* Reset the common state on either side of the four contiguous native
-    * graphics caches (g17p_ioto..g17p_spilled_rt_descs, ~8.5 KiB) without
-    * zeroing their whole payload on every reset. When populated, clear only
-    * their validity/identity tags. */
+   /* Reset the common state around the contiguous guarded graphics caches
+    * (g17p_ioto..g17p_spilled_rt_descs), the direct-draw fast-path payload
+    * arrays (ioto_bytes..dynbuf_ranges), and the guarded tail of `state`
+    * (deferred_clear, pending_msaa_resolve, cs). */
    const size_t first =
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) -
       offsetof(struct hk_cmd_buffer, state);
@@ -587,23 +588,58 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) +
       sizeof(cmd->state.gfx.g17p_spilled_rt_descs) -
       offsetof(struct hk_cmd_buffer, state);
-   /* The direct-draw fast path's payload arrays (ioto_bytes..push_inline_byte_off,
-    * ~7 KiB) are read only up to their own counts and lengths, which follow them
-    * and are zeroed with valid, so skip them as well. */
    const size_t fast_payload =
       offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) -
       offsetof(struct hk_cmd_buffer, state);
    const size_t fast_payload_end =
-      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.push_inline_byte_off) +
-      sizeof(cmd->state.gfx.direct_draw_fast.push_inline_byte_off) -
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.dynbuf_ranges) +
+      sizeof(cmd->state.gfx.direct_draw_fast.dynbuf_ranges) -
       offsetof(struct hk_cmd_buffer, state);
+   const size_t state_tail =
+      offsetof(struct hk_cmd_buffer, state.deferred_clear) -
+      offsetof(struct hk_cmd_buffer, state);
+   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.root_fragment_snapshot_cpu) <
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx.fs_root_fragment_snapshot_cpu) <
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto),
+                 "fragment root snapshot pointer guards must precede skipped caches");
+   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.root_fragment_snapshot) >
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx.fast_link_fs) <
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
+                 "guarded graphics caches must sit inside [g17p_ioto, g17p_spilled_rt_descs]");
    static_assert(offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) >
                     offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
                  "the fast-path payload follows the native graphics caches");
+   static_assert(offsetof(struct hk_cmd_buffer, state.deferred_clear_count) <
+                    offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
+                 offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) >
+                    offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
+                 offsetof(struct hk_cmd_buffer, state.cs) >
+                    offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve),
+                 "deferred_clear, pending_msaa_resolve, and cs must sit at the tail of state");
    memset(&cmd->state, 0, first);
    memset((char *)&cmd->state + end, 0, fast_payload - end);
    memset((char *)&cmd->state + fast_payload_end, 0,
-          sizeof(cmd->state) - fast_payload_end);
+          state_tail - fast_payload_end);
+   cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.gfx.g17p_bind_tail.valid = false;
+   cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+   cmd->state.gfx.g17p_bind_tail_memo.valid = false;
+   cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = false;
+   cmd->state.gfx.g17p_vdm_update_memo.valid = false;
+   cmd->state.gfx.fast_link_vs.valid = false;
+   cmd->state.gfx.fast_link_fs.valid = false;
+   cmd->state.gfx.fast_link_fs.color_written = 0;
+   cmd->state.gfx.fast_link_fs.app_color_written = 0;
+   if (cmd->used_cs) {
+      memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
+      cmd->used_cs = false;
+   } else {
+      cmd->state.cs.cdm_barrier_pending = false;
+      cmd->state.cs.cdm_barrier_full_needed = false;
+      cmd->state.cs.cdm_stream_has_images = false;
+   }
    if (cmd->g17p_gfx_caches_used) {
       for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_ioto);
            ++stage) {
@@ -664,7 +700,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->m5_ppp_pack_memo_next = 0;
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
-   memset(&cmd->render_pack, 0, sizeof(cmd->render_pack));
+   hk_render_pack_reset(&cmd->render_pack);
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -2182,6 +2218,7 @@ hk_CmdBindDescriptorSets2KHR(
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
                               pBindDescriptorSetsInfo);
    }
@@ -2289,9 +2326,11 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
       hk_push_constants_raw(cmd, &cmd->state.gfx.descriptors, offset, size,
                             pValues, false);
 
-   if (stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_push_constants_raw(cmd, &cmd->state.cs.descriptors, offset, size,
                             pValues, true);
+   }
 
    if (unlikely(stageFlags & HK_RT_SHADER_STAGES)) {
       cmd->used_rt = true;
@@ -2313,11 +2352,13 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                             pPushConstantsInfo->size,
                             pPushConstantsInfo->pValues, false);
 
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_push_constants_raw(cmd, &cmd->state.cs.descriptors,
                             pPushConstantsInfo->offset,
                             pPushConstantsInfo->size,
                             pPushConstantsInfo->pValues, true);
+   }
 
    if (unlikely(pPushConstantsInfo->stageFlags & HK_RT_SHADER_STAGES)) {
       cmd->used_rt = true;
@@ -2420,8 +2461,10 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
       hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
 
-   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_set_descriptor_buffer_offsets(cmd, &cmd->state.cs.descriptors, pInfo);
+   }
 
    if (pInfo->stageFlags & HK_RT_SHADER_STAGES) {
       cmd->used_rt = true;
@@ -2467,8 +2510,10 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
       hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
 
-   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_bind_embedded_samplers(cmd, &cmd->state.cs.descriptors, pInfo);
+   }
 
    if (pInfo->stageFlags & HK_RT_SHADER_STAGES) {
       cmd->used_rt = true;
@@ -2624,6 +2669,7 @@ hk_CmdPushDescriptorSet2KHR(
    }
 
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      cmd->used_cs = true;
       hk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
                              pPushDescriptorSetInfo);
    }
@@ -5967,6 +6013,7 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
+      cmd->used_cs = true;
       const uint64_t constant_data =
          hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
       if (s->data_size && !constant_data)
