@@ -13812,13 +13812,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
+   const bool agx2_compute =
+      !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
+      !nir->info.ray_queries;
+   const bool compute_opts =
+      ((agx3b || m5) && !g18_scans &&
+       mesa_shader_stage_is_compute(nir->info.stage)) ||
+      agx2_compute;
    const bool agx3_compute_opts = (agx3b || m5) && !g18_scans &&
                                   mesa_shader_stage_is_compute(nir->info.stage);
-   const bool runtime_loop_opts = (agx3b || m5) && !g18_scans;
+   const bool runtime_loop_opts =
+      ((agx3b || m5) && !g18_scans) || agx2_compute;
+   const bool loop_nir_opts = (agx3b || m5) || agx2_compute;
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 64,
       .expensive_alu_ok = true,
-      .expensive_limit = (agx3b || m5) ? AGX_EXPENSIVE_FLATTEN_LIMIT : 0,
+      .expensive_limit = loop_nir_opts ? AGX_EXPENSIVE_FLATTEN_LIMIT : 0,
    };
    bool progress = false;
    bool pre_fuse_dirty = false;
@@ -13844,7 +13853,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       if (preamble_size && (epilog_has_alu || preamble_newly_enabled)) {
          nir_opt_reassociate_loop(
             nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
-                    ((agx3b || m5) ? nir_reassociate_loop_invariant : 0));
+                    (loop_nir_opts ? nir_reassociate_loop_invariant : 0));
          agx_factor_loop_mac(nir);
       }
       if (epilog_has_alu)
@@ -13860,7 +13869,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
     */
 
-   agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+   agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts);
 
    /* Loops are unrolled now: a subgroup relative shuffle whose mask/delta is
     * still not a constant in 1..31 takes the general lowering
@@ -13870,7 +13879,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       bool lowered = false;
       NIR_PASS(lowered, nir, agx_nir_lower_dynamic_shuffle_xor);
       if (lowered)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
    }
 
    bool has_loops = agx_nir_has_loop(nir);
@@ -13889,7 +13899,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       if (agx3_compute_opts && !nir->info.internal && nir->info.shared_size > 0)
          NIR_PASS(shared_sort_opt, nir, agx_nir_opt_shared_index_sort);
       if (pre_unroll || shared_sort_opt) {
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
       }
@@ -13907,13 +13918,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * loops that full unrolling skipped due to body size, plus monotonic 32-bit
     * bit-pack accumulator strength reduction (zero runtime guard or dead tail
     * loop). */
-   if (has_loops && agx3_compute_opts && m5_unroll_factor >= 4 &&
+   if (has_loops && compute_opts && m5_unroll_factor >= 4 &&
        !nir->info.internal) {
       bool const_unrolled = false;
       NIR_PASS(const_unrolled, nir, agx_nir_opt_const_loop_unroll,
                m5_unroll_factor, m5_unroll_widest);
       if (const_unrolled) {
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
          bool reassoc = false;
          NIR_PASS(reassoc, nir, agx_nir_reassoc_const_offsets);
          if (reassoc) {
@@ -13928,21 +13940,21 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    /* Counted loops whose trip count is only known at run time: run several
-    * iterations per loop test where the bound allows it. On AGX3 the loop
+    * iterations per loop test where the bound allows it. On AGX2/AGX3 the loop
     * control of a short body costs about as much as the body, and the
     * unrolled body's loads issue together and vectorize below. Bodies of up
     * to 40 non-constant instructions run 8 iterations per test (Metal's
     * compiler unrolls such loops by 8 when the source asks for it, as
     * Geekbench's Hamming distance does; SPIR-V carries no such hint), up to
     * 80 run 4, up to 160 run 2. agx_compile_shader_nir compiles again with 4
-    * if 8 costs occupancy (AGX3C) or Dynamic Caching register pressure
+    * if 8 costs occupancy (AGX2/AGX3C) or Dynamic Caching register pressure
     * (AGX3B). */
    if (has_loops && runtime_loop_opts && m5_unroll_factor >= 2) {
       /* Hoist loop-invariant transcendental (SFU) and speculatable constant-
        * load chains from direct loop bodies before unrolling so body-size
        * budgets see the true per-iteration cost while staying strictly inside
        * the 64-half max-occupancy tier (56-half NIR cap leaves RA headroom). */
-      if (agx3_compute_opts) {
+      if (compute_opts) {
          NIR_PASS(_, nir, agx_nir_opt_licm_direct_sfu, 56);
          bool hoisted_const = false;
          NIR_PASS(hoisted_const, nir, agx_nir_opt_licm_direct_const_loads, 56);
@@ -13953,11 +13965,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
 
       bool jammed = false;
-      if (agx3_compute_opts)
+      if (compute_opts)
          NIR_PASS(jammed, nir, agx_nir_unroll_and_jam, m5_unroll_factor,
                   m5_unroll_widest);
       if (jammed)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
 
       bool unrolled = false;
       const bool rotate_main =
@@ -13965,8 +13978,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       NIR_PASS(unrolled, nir, agx_nir_unroll_runtime_loops_ex, m5_unroll_factor,
                320, m5_unroll_widest, rotate_main);
       if (unrolled)
-         agx_optimize_loop_nir(nir, agx3b || m5, agx3b || m5, agx3b || m5);
-      if (agx3_compute_opts && (jammed || unrolled)) {
+         agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
+                               loop_nir_opts);
+      if (compute_opts && (jammed || unrolled)) {
          bool reassoc = false;
          NIR_PASS(reassoc, nir, agx_nir_reassoc_const_offsets);
          if (reassoc) {
@@ -13988,7 +14002,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * reused across terms, followed by 16-bit integer narrowing for the rest. */
    if (runtime_loop_opts) {
       bool fp_absdiff = false;
-      if (agx3_compute_opts)
+      if (compute_opts)
          NIR_PASS(fp_absdiff, nir, agx_nir_opt_u8_absdiff_fp);
       if (fp_absdiff) {
          NIR_PASS(_, nir, nir_opt_cse);
@@ -14074,7 +14088,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * it, and peephole select reruns only then.
     * Not on G18G, which compiles as AGX3C with emit_agx3d (g18_scans). */
    bool any_flattened = false;
-   if (!single_block && (agx3b || m5) && !g18_scans) {
+   if (!single_block && runtime_loop_opts) {
       bool flattened, selected = false;
       do {
          flattened = false;
@@ -14100,7 +14114,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Fuse nested guards, hoist independent load/test prefixes across pure
     * ifs to overlap memory latency, and coalesce adjacent expensive
     * divergent ifs under a combined fast-path guard. Runs across AGX3B and
-    * AGX3C (excluding G18G). */
+    * AGX3C (excluding G18G). Not on AGX2: the combined guard adds divergent
+    * branches there (FAST-16 corner detector: 12 -> 16 if_icmp, 12 -> 21
+    * pop_exec, +10 instructions, 2% slower on G14G) and the dense ring
+    * kernel is smaller without it. */
    if (!single_block && (byte_indices || m5) && !g18_scans) {
       bool guarded = false;
       NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
@@ -14268,7 +14285,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (progress) {
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
-      if (agx3_compute_opts) {
+      if (compute_opts) {
          bool fp_absdiff = false;
          NIR_PASS(fp_absdiff, nir, agx_nir_opt_u8_absdiff_fp);
          if (fp_absdiff) {
@@ -14328,7 +14345,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Merge nested early-exit branches sharing an identical fallback arm and
     * fold redundant range-bound disjunctions before reassociation and preamble
     * formation so combined bounds hoist cleanly. */
-   if (!single_block && (byte_indices || m5)) {
+   if (!single_block && loop_nir_opts) {
       bool merged_exits = false;
       NIR_PASS(merged_exits, nir, agx_nir_opt_merge_nested_early_exits);
       if (merged_exits) {
@@ -14358,7 +14375,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    if (nir_opt_reassociate_loop(
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
-                  ((agx3b || m5) ? nir_reassociate_loop_invariant : 0)))
+                  (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
    if (has_loops)
@@ -22369,7 +22386,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * `cndlt; b` end the body). Rotate single-exit counted loops the same
        * way before the main optimization loop, so the copied test is optimized
        * with the rest. */
-      if (is_agx3 && agx_nir_has_loop(nir)) {
+      const bool rotate_loops =
+         is_agx3 || (mesa_shader_stage_is_compute(nir->info.stage) &&
+                     !nir->info.ray_queries);
+      if (rotate_loops && agx_nir_has_loop(nir)) {
          /* Uniform loops only (bw_copy regression, see nir_opt_loop.c). */
          nir_divergence_analysis(nir);
          bool rotated = false;
@@ -22382,11 +22402,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
       /* The rotation above copies a loop's
        * header test into a guard `if (exit) {} else { loop }`, and the earlier
-       * nir_opt_if runs happened before it. On AGX3 that shape costs a CNDST
-       * plus a CNDEF (else flip) per invocation; inverted it is one inverted
-       * CNDST, the empty else is removed by agx_opt_empty_else, and the guard
-       * matches Apple's (one inverted cndst, no else). */
-      if (is_agx3 && !agx_nir_is_single_block(nir))
+       * nir_opt_if runs happened before it. Inverted it is one compare and no
+       * empty else (removed by agx_opt_empty_else). */
+      if (rotate_loops && !agx_nir_is_single_block(nir))
          NIR_PASS(_, nir, nir_opt_if_empty_then);
    }
 
@@ -22606,12 +22624,16 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   agx_max_registers_for_occupancy(threads));
    }
 
-   if (is_agx3 && !key->dev.emit_agx3d && post_has_loops)
+   const bool agx2_compute_post =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.ray_queries;
+   if (((is_agx3 && !key->dev.emit_agx3d) || agx2_compute_post) &&
+       post_has_loops)
       NIR_PASS(post_opt_progress, nir, agx_nir_hoist_loop_invariant_guard_bits);
 
-   if (is_agx3) {
+   if (is_agx3 || agx2_compute_post) {
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_bitfield_slices);
-      if (nir->info.shared_size > 0)
+      if (is_agx3 && nir->info.shared_size > 0)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_shared_byte_offsets);
       bool cse_progress = false;
       NIR_PASS(cse_progress, nir, nir_opt_cse);
@@ -22643,9 +22665,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !key->dev.emit_agx3d) {
+   if (((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+        !key->dev.emit_agx3d) ||
+       agx2_compute_post) {
       bool forward_merged = false;
       NIR_PASS(forward_merged, nir, agx_nir_opt_forward_merge_loads);
       if (forward_merged)
@@ -22766,11 +22789,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !key->dev.emit_agx3d;
 
-   if (agx3_native_compute &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
-      if (nir->info.shared_size)
+      if (agx3_native_compute && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
@@ -22780,24 +22803,28 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (agx3_native_compute &&
+   if ((agx3_native_compute || agx2_compute_post) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        nir->info.shared_size && !key->secondary) {
       /* Match 32x32 FP32 shared-memory GEMM tiles whose K-chain ffmads carry
        * no float-math-control bits (no NoContraction, no FPFastMathMode
        * lacking AllowReassoc/AllowContract, and no float-controls execution
        * mode) and lower them to AGX3 f32matmad8x8 matrix operations. */
-      struct agx_gemm_match gemm;
-      if (agx_nir_match_gemm(nir, &gemm))
-         NIR_PASS(_, nir, agx_nir_lower_gemm, &gemm);
+      if (agx3_native_compute) {
+         struct agx_gemm_match gemm;
+         if (agx_nir_match_gemm(nir, &gemm))
+            NIR_PASS(_, nir, agx_nir_lower_gemm, &gemm);
+      }
 
       NIR_PASS(_, nir, agx_nir_opt_shared_flat_phase_cse);
 
-      bool packed = false;
-      NIR_PASS(packed, nir, agx_nir_opt_shared_vec2);
-      if (packed) {
-         NIR_PASS(_, nir, nir_opt_dce);
-         nir_divergence_analysis(nir);
+      if (agx3_native_compute) {
+         bool packed = false;
+         NIR_PASS(packed, nir, agx_nir_opt_shared_vec2);
+         if (packed) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
       }
    }
 
@@ -23204,14 +23231,17 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
    if (post_opt_nir_out)
       *post_opt_nir_out = NULL;
    const unsigned factor = 8;
-   const bool agx3_native =
-      (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-      !key->dev.emit_agx3d;
-   if (!agx3_native || !agx_nir_has_loop(nir)) {
+   const bool unroll_choice =
+      ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+       !key->dev.emit_agx3d) ||
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+       mesa_shader_stage_is_compute(nir->info.stage) &&
+       !nir->info.ray_queries);
+   if (!unroll_choice || !agx_nir_has_loop(nir)) {
       bool ok = agx_compile_shader_nir_internal(
          nir, key, out, pre_preamble_blob, post_opt_nir_out, false, false,
-         false, false, agx3_native ? factor : 4, NULL, opt_select_shifted_half,
+         false, false, unroll_choice ? factor : 4, NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired);
       if (!ok && post_opt_nir_out && *post_opt_nir_out) {
          ralloc_free(*post_opt_nir_out);
