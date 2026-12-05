@@ -1471,6 +1471,111 @@ run_g18_compute_resources(struct pipe_screen *screen)
          CHECK(recorded_computes.resources[1].registers_16 == 32);
       }
       agx_sync_all(ctx, "g18 compute resources retirement");
+
+      /* Zero-private-scratch textured dispatches: legacy kernels without
+       * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES cannot establish the bit-18
+       * texture-state contract and must refuse cleanly without emitting bit 18
+       * or partial prepass submits; kernels advertising bit 52 submit the
+       * 264-byte versioned payload carrying both flags. */
+      const struct agx_cdm_dispatch zero_scratch_buf = {
+         .start = 0,
+         .end = 32,
+         .trace_mode = AGX_CDM_MODE_DIRECT,
+         .texture_state = false,
+         .resources = {
+            .version = 2,
+            .flags = 1,
+            .registers_16 = 32,
+            .scratch_bytes = 0,
+            .spectpr_scratch_bytes = 0,
+            .local_bytes = 0,
+            .local_size = {32, 1, 1},
+         },
+      };
+      const struct agx_cdm_dispatch zero_scratch_tex = {
+         .start = 32,
+         .end = 64,
+         .trace_mode = AGX_CDM_MODE_DIRECT,
+         .texture_state = true,
+         .resources = {
+            .version = 2,
+            .flags = 1,
+            .registers_16 = 40,
+            .scratch_bytes = 0,
+            .spectpr_scratch_bytes = 0,
+            .local_bytes = 0,
+            .local_size = {32, 1, 1},
+         },
+      };
+
+      if (with_feat) {
+         calls = computes = renders = expected_inputs = 0;
+         expected_acquire = first_output = 0;
+         memset(&recorded_computes, 0, sizeof(recorded_computes));
+         ctx->any_faults = false;
+
+         struct agx_batch *tex_batch = agx_get_compute_batch(ctx);
+         struct agx_cdm_dispatch prepass_tex = zero_scratch_tex;
+         prepass_tex.start = 0;
+         prepass_tex.end = 32;
+         util_dynarray_append(&tex_batch->cdm_dispatch, prepass_tex);
+         util_dynarray_append(&tex_batch->cdm_dispatch, zero_scratch_tex);
+         ctx->batch = NULL;
+
+         struct drm_asahi_cmd_compute tc = {0};
+         agx_batch_submit(ctx, tex_batch, &tc, NULL);
+
+         CHECK(!ctx->any_faults);
+         CHECK(calls == 2 && computes == 2 && renders == 0);
+         CHECK(recorded_computes.count == 2);
+         for (unsigned i = 0; i < 2; ++i) {
+            CHECK(recorded_computes.size[i] ==
+                  sizeof(struct drm_asahi_cmd_compute_g18));
+            CHECK((recorded_computes.flags[i] &
+                   (DRM_ASAHI_COMPUTE_G18_RESOURCES |
+                    DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE)) ==
+                  (DRM_ASAHI_COMPUTE_G18_RESOURCES |
+                   DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE));
+            CHECK(recorded_computes.resources[i].version == 2);
+            CHECK(recorded_computes.resources[i].registers_16 == 40);
+            CHECK(recorded_computes.resources[i].scratch_bytes == 0);
+            CHECK(recorded_computes.resources[i].spectpr_scratch_bytes == 0);
+         }
+         agx_sync_all(ctx, "g18 textured compute retirement");
+      } else {
+         /* Exercise textured dispatch in prepass position, tail position after
+          * a buffer-only prepass, and single-dispatch tail position. */
+         for (unsigned pattern = 0; pattern < 3; ++pattern) {
+            calls = computes = renders = expected_inputs = 0;
+            expected_acquire = first_output = 0;
+            memset(&recorded_computes, 0, sizeof(recorded_computes));
+            ctx->any_faults = false;
+
+            struct agx_batch *tex_batch = agx_get_compute_batch(ctx);
+            if (pattern == 0) {
+               struct agx_cdm_dispatch prepass_tex = zero_scratch_tex;
+               prepass_tex.start = 0;
+               prepass_tex.end = 32;
+               util_dynarray_append(&tex_batch->cdm_dispatch, prepass_tex);
+               util_dynarray_append(&tex_batch->cdm_dispatch, zero_scratch_buf);
+            } else if (pattern == 1) {
+               util_dynarray_append(&tex_batch->cdm_dispatch, zero_scratch_buf);
+               util_dynarray_append(&tex_batch->cdm_dispatch, zero_scratch_tex);
+            } else {
+               util_dynarray_append(&tex_batch->cdm_dispatch, zero_scratch_tex);
+            }
+            ctx->batch = NULL;
+
+            struct drm_asahi_cmd_compute tc = {0};
+            agx_batch_submit(ctx, tex_batch, &tc, NULL);
+
+            CHECK(ctx->any_faults);
+            CHECK(calls == 0 && computes == 0 && renders == 0);
+            CHECK(recorded_computes.count == 0);
+            ctx->any_faults = false;
+            agx_sync_all(ctx, "g18 legacy textured compute refusal");
+         }
+      }
    }
 
    dev->params.features = saved_features;

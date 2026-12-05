@@ -827,10 +827,13 @@ agx_m5_compute_takes_scratch(const struct agx_device *dev)
 
 /*
  * Whether the kernel accepts the G18 compute resource suffix
- * (DRM_ASAHI_COMPUTE_G18_RESOURCES, struct drm_asahi_cmd_compute_g18).
+ * (DRM_ASAHI_COMPUTE_G18_RESOURCES, struct drm_asahi_cmd_compute_g18) and
+ * the paired command layout's G18 texture-state flag
+ * (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE, bit 18).
  * Only kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES parse
- * the 264-byte payload; without it, userspace sends the plain compute
- * command and refuses compute launches that need private scratch frames.
+ * the 264-byte payload and establish bit 18 for textured compute; without it,
+ * userspace sends the plain compute command and refuses compute launches that
+ * need private scratch frames or texture-state mode.
  */
 static inline bool
 agx_g18_compute_resources(const struct agx_device *dev)

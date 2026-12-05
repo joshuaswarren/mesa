@@ -352,6 +352,27 @@ test_g18_compute_resources_feature_gate(void)
           out.resources.local_size[1] == 4 &&
           out.resources.local_size[2] == 1);
 
+   /* Zero-private-scratch textured dispatch still requires bit 52. */
+   const struct drm_asahi_g18_compute_resources res_zero_scratch = {
+      .version = 2,
+      .flags = 1,
+      .registers_16 = 40,
+      .scratch_bytes = 0,
+      .spectpr_scratch_bytes = 0,
+      .local_size = {32, 1, 1},
+   };
+   assert(!hk_drm_compute_command_g18_pack(0, &base, &res_zero_scratch, &out,
+                                           &size));
+   assert(hk_drm_compute_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, &res_zero_scratch, &out,
+      &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.base.legacy.flags ==
+          (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE |
+           DRM_ASAHI_COMPUTE_G18_RESOURCES));
+   assert(out.resources.scratch_bytes == 0);
+   assert(out.resources.spectpr_scratch_bytes == 0);
+
    /* Uninitialized version defaults to 1. */
    const struct drm_asahi_g18_compute_resources res_v0 = {
       .version = 0,

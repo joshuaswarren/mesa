@@ -20292,7 +20292,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       const bool resource_pair = batch->texture_count[stage] != 0;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
+         if (!agx_g18_compute_resources(dev) ||
+             !cs->g17p_texture_resources ||
              !batch->stage_uniforms[stage].texture_base ||
              (!cs->g17p_storage_write &&
                (!batch->samplers[stage] ||
