@@ -149,6 +149,47 @@ check_policy(void)
       CHECK(!hk_allow_vs_cprog(other_chips[i], agx_chip_native_preamble(other_chips[i]), ep | v2, true,
                                MESA_SHADER_VERTEX, false));
    }
+
+   /* Native AGX3B compute constant programs admit ray-traversal shaders when
+    * native compute preambles are available, while continuing to reject
+    * resource-info queries and unqualified preambles. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G16S,
+      AGX_CHIP_G17P,
+   };
+   struct hk_shader_info hk_info = {0};
+   struct agx_shader_info rt_info = {
+      .has_preamble = true,
+      .preamble_size = 64,
+      .nr_preamble_gprs = 32,
+      .preamble_scratch_size = 64,
+      .agx3_staging_known = true,
+      .agx3_preamble_staging_known = true,
+      .agx3_preamble_tps_inputs = true,
+      .agx3_preamble_inputs = {.count = 4, .storage_bytes = 64},
+      .uses_ray_traversal = true,
+      .ray_traversal_depth_nonzero = true,
+   };
+   const unsigned max_spill_B = 16384u;
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_chips); ++i) {
+      const enum agx_chip chip = agx3b_chips[i];
+      CHECK(hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+
+      struct agx_shader_info res_info = rt_info;
+      res_info.uses_resource_info_query = true;
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+
+      struct agx_shader_info unqualified = rt_info;
+      unqualified.agx3_preamble_tps_inputs = false;
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &unqualified, max_spill_B));
+   }
 }
 
 static void
