@@ -126,7 +126,8 @@ sink_loop(nir_loop *loop)
     * that already moved. */
    bool progress = false;
    nir_foreach_block_in_cf_node_reverse_safe(block, &loop->cf_node) {
-      if (block->cf_node.parent != &loop->cf_node)
+      if (block->cf_node.parent != &loop->cf_node ||
+          nir_block_is_unreachable(block))
          continue;
       nir_foreach_instr_reverse_safe(instr, block) {
          if (instr->type != nir_instr_type_alu ||
@@ -134,14 +135,24 @@ sink_loop(nir_loop *loop)
             continue;
          nir_alu_instr *alu = nir_instr_as_alu(instr);
 
+         /* nir_dominance_lca ignores unreachable blocks; sinking past an
+          * unreachable use earlier in CF order would place the def after it. */
          nir_block *lca = NULL;
-         nir_foreach_use_including_if(use, &alu->def)
-            lca = nir_dominance_lca(lca, nir_src_get_block(use));
-         if (!lca)
+         bool has_unreachable_use = false;
+         nir_foreach_use_including_if(use, &alu->def) {
+            nir_block *use_block = nir_src_get_block(use);
+            if (nir_block_is_unreachable(use_block)) {
+               has_unreachable_use = true;
+               break;
+            }
+            lca = nir_dominance_lca(lca, use_block);
+         }
+         if (has_unreachable_use || !lca)
             continue;
 
          nir_block *target = loop_top_level_block(loop, lca);
-         if (!target || target->index <= block->index)
+         if (!target || target->index <= block->index ||
+             nir_block_is_unreachable(target))
             continue;
          assert(nir_block_dominates(block, target));
 
@@ -302,6 +313,8 @@ static bool
 hoist_def(nir_def *def, struct hoist_state *st)
 {
    nir_instr *instr = nir_def_instr(def);
+   if (nir_block_is_unreachable(st->target))
+      return false;
    if (nir_block_dominates(instr->block, st->target) ||
        (instr->pass_flags & HOIST_MOVE))
       return true;
@@ -352,6 +365,11 @@ hoist_sample(nir_loop *loop, nir_instr *tex)
    nir_cf_node *prev = nir_cf_node_prev(&tex->block->cf_node);
    while (cf_node_reorderable(prev)) {
       nir_block *candidate = nir_cf_node_as_block(nir_cf_node_prev(prev));
+      /* Appending after a jump aborts nir_instr_insert, and an unreachable
+       * candidate is dominated by every block (including tex->block). */
+      if (nir_block_ends_in_jump(candidate) ||
+          nir_block_is_unreachable(candidate))
+         break;
       struct hoist_state st = { .loop = loop, .target = candidate };
       const bool ok = nir_foreach_src(tex, hoist_src, &st);
       clear_moves(candidate, tex);
