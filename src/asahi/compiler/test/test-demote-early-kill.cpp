@@ -861,3 +861,176 @@ TEST_F(DemoteEarlyKill, M5KeepsUpdateLateWhereObservable)
       ralloc_free(nir);
    }
 }
+
+TEST_F(DemoteEarlyKill, CoalesceSampleMaskUpdatesVectorConstMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "coalesce");
+   nir_def *base = nir_load_shader_part_tests_zs_agx(&b);
+   nir_def *live = nir_imm_intN_t(&b, 0xffff, 16);
+
+   nir_const_value masks_lo[2] = {
+      nir_const_value_for_uint(0x0, 16),
+      nir_const_value_for_uint(0x3, 16),
+   };
+   nir_const_value masks_hi[2] = {
+      nir_const_value_for_uint(0x0, 16),
+      nir_const_value_for_uint(0xc, 16),
+   };
+   nir_def *vec_lo = nir_build_imm(&b, 2, 16, masks_lo);
+   nir_def *vec_hi = nir_build_imm(&b, 2, 16, masks_hi);
+
+   nir_alu_instr *and_lo = nir_alu_instr_create(b.shader, nir_op_iand);
+   nir_def_init(&and_lo->instr, &and_lo->def, 1, 16);
+   and_lo->src[0].src = nir_src_for_ssa(base);
+   and_lo->src[1].src = nir_src_for_ssa(vec_lo);
+   and_lo->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &and_lo->instr);
+   nir_sample_mask_agx(&b, &and_lo->def, live);
+
+   nir_alu_instr *and_hi = nir_alu_instr_create(b.shader, nir_op_iand);
+   nir_def_init(&and_hi->instr, &and_hi->def, 1, 16);
+   and_hi->src[0].src = nir_src_for_ssa(base);
+   and_hi->src[1].src = nir_src_for_ssa(vec_hi);
+   and_hi->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &and_hi->instr);
+   nir_sample_mask_agx(&b, &and_hi->def, live);
+
+   nir_validate_shader(b.shader, "before coalesce vector const");
+   EXPECT_TRUE(agx_nir_coalesce_sample_mask_updates(b.shader, 4));
+   nir_validate_shader(b.shader, "after coalesce vector const");
+
+   unsigned count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_sample_mask_agx) {
+            count++;
+            EXPECT_EQ(nir_instr_as_intrinsic(instr)->src[0].ssa, base);
+         }
+      }
+   }
+   EXPECT_EQ(count, 1u);
+   ralloc_free(b.shader);
+}
+
+TEST_F(DemoteEarlyKill, MarkG18SampleMaskTestsVectorConst)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "g18_vec");
+   nir_def *testing = nir_load_shader_part_tests_zs_agx(&b);
+   nir_def *killed = nir_u2u16(&b, nir_f2u32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0)));
+   nir_def *target_full = nir_ior(&b, testing, killed);
+
+   nir_const_value sub_vals[2] = {
+      nir_const_value_for_uint(0x0, 16),
+      nir_const_value_for_uint(0x3, 16),
+   };
+   nir_const_value all_vals[2] = {
+      nir_const_value_for_uint(0x0, 16),
+      nir_const_value_for_uint(0xff, 16),
+   };
+   nir_def *sub_vec = nir_build_imm(&b, 2, 16, sub_vals);
+   nir_def *all_vec = nir_build_imm(&b, 2, 16, all_vals);
+
+   nir_alu_instr *target = nir_alu_instr_create(b.shader, nir_op_iand);
+   nir_def_init(&target->instr, &target->def, 1, 16);
+   target->src[0].src = nir_src_for_ssa(target_full);
+   target->src[1].src = nir_src_for_ssa(sub_vec);
+   target->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &target->instr);
+
+   nir_alu_instr *live = nir_alu_instr_create(b.shader, nir_op_ixor);
+   nir_def_init(&live->instr, &live->def, 1, 16);
+   live->src[0].src = nir_src_for_ssa(killed);
+   live->src[1].src = nir_src_for_ssa(all_vec);
+   live->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &live->instr);
+
+   nir_intrinsic_instr *sm = nir_sample_mask_agx(&b, &target->def, &live->def);
+   nir_validate_shader(b.shader, "before mark_g18 vec");
+   EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+   nir_validate_shader(b.shader, "after mark_g18 vec");
+   EXPECT_EQ(nir_intrinsic_flags(sm), AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL);
+   ralloc_free(b.shader);
+}
+
+TEST_F(DemoteEarlyKill, MarkG18SampleMaskTestsSwizzleMismatch)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "g18_swiz");
+   nir_def *testing = nir_load_shader_part_tests_zs_agx(&b);
+   nir_def *xy = nir_load_frag_coord(&b);
+   nir_def *killed_vec = nir_u2u16(&b, nir_f2u32(&b, nir_trim_vector(&b, xy, 2)));
+
+   nir_alu_instr *target = nir_alu_instr_create(b.shader, nir_op_ior);
+   nir_def_init(&target->instr, &target->def, 1, 16);
+   target->src[0].src = nir_src_for_ssa(testing);
+   target->src[1].src = nir_src_for_ssa(killed_vec);
+   target->src[1].swizzle[0] = 0;
+   nir_builder_instr_insert(&b, &target->instr);
+
+   nir_alu_instr *live = nir_alu_instr_create(b.shader, nir_op_ixor);
+   nir_def_init(&live->instr, &live->def, 1, 16);
+   live->src[0].src = nir_src_for_ssa(killed_vec);
+   live->src[0].swizzle[0] = 1;
+   live->src[1].src = nir_src_for_ssa(nir_imm_intN_t(&b, 0xff, 16));
+   nir_builder_instr_insert(&b, &live->instr);
+
+   nir_intrinsic_instr *sm = nir_sample_mask_agx(&b, &target->def, &live->def);
+   nir_validate_shader(b.shader, "before mark_g18 swiz");
+   EXPECT_FALSE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+   nir_validate_shader(b.shader, "after mark_g18 swiz");
+   EXPECT_EQ(nir_intrinsic_flags(sm), 0u);
+   ralloc_free(b.shader);
+}
+
+TEST_F(DemoteEarlyKill, DeferredDemoteVectorConstBcselMask)
+{
+   for (bool false_arm_is_zero : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "demote_vec");
+      b.shader->info.fs.uses_discard = true;
+      b.shader->info.fs.needs_coarse_quad_helper_invocations = true;
+
+      nir_def *xy = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, xy, 0);
+      nir_def *y = nir_channel(&b, xy, 1);
+      nir_def *c = nir_flt(&b, x, y);
+
+      nir_def *one = nir_imm_float(&b, 1.0);
+
+      nir_const_value vals[2] = {
+         nir_const_value_for_uint(false_arm_is_zero ? 0xff : 0x0, 16),
+         nir_const_value_for_uint(false_arm_is_zero ? 0x0 : 0xff, 16),
+      };
+      nir_def *vec = nir_build_imm(&b, 2, 16, vals);
+
+      nir_alu_instr *sel = nir_alu_instr_create(b.shader, nir_op_bcsel);
+      nir_def_init(&sel->instr, &sel->def, 1, 16);
+      sel->src[0].src = nir_src_for_ssa(c);
+      sel->src[1].src = nir_src_for_ssa(nir_imm_intN_t(&b, 0xff, 16));
+      sel->src[2].src = nir_src_for_ssa(vec);
+      sel->src[2].swizzle[0] = 1;
+      nir_builder_instr_insert(&b, &sel->instr);
+
+      nir_demote_samples(&b, &sel->def);
+
+      nir_if *nif = nir_push_if(&b, nir_inot(&b, c));
+      nir_def *v = nir_ddy(&b, y);
+      nir_pop_if(&b, nif);
+      nir_def *out = nir_if_phi(&b, v, one);
+      out = lighting(&b, out);
+
+      nir_store_output(&b, out, nir_imm_int(&b, 0),
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+
+      nir_validate_shader(b.shader, "before deferred vector bcsel");
+      agx_nir_lower_sample_mask_deferred(b.shader);
+      nir_validate_shader(b.shader, "after deferred vector bcsel");
+
+      EXPECT_EQ(kill_is_early(b.shader), false_arm_is_zero);
+      ralloc_free(b.shader);
+   }
+}
