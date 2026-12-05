@@ -4636,6 +4636,23 @@ uint64_t hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd,
                                       bool task);
 uint64_t hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
+
+struct hk_agx2_vs_usc_template {
+   uint8_t *buf;
+   size_t size;
+   size_t draw_params_off;
+   size_t draw_id_off;
+   unsigned vbo_count;
+   bool has_draw_params;
+   bool has_draw_id;
+};
+
+bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
+                                   struct hk_shader *s,
+                                   struct hk_linked_shader *linked,
+                                   bool uses_base_param, bool uses_draw_id,
+                                   uint8_t *stack_buf, size_t stack_buf_size,
+                                   struct hk_agx2_vs_usc_template *out);
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);

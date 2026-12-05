@@ -5788,6 +5788,105 @@ hk_agx3_upload_graphics_program_slow(
    return 0;
 }
 
+static size_t
+hk_agx2_vs_usc_max_size(const struct hk_shader *s)
+{
+   unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
+   unsigned push_ranges = 2;
+   unsigned stage_ranges = 3;
+
+   return agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+}
+
+static size_t
+hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
+                         const struct hk_shader *s,
+                         const struct hk_linked_shader *linked,
+                         uint64_t root_ptr, uint64_t draw_params,
+                         uint64_t draw_id_ptr, size_t *draw_params_off_out,
+                         size_t *draw_id_off_out, unsigned *vbo_count_out)
+{
+   struct agx_usc_builder b = agx_usc_builder(dst, dst_size);
+   unsigned count =
+      DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
+
+   if (vbo_count_out)
+      *vbo_count_out = count;
+
+   if (count) {
+      /* One USC uniform record covers at most 64 halves: 16 attribute
+       * bases or 32 clamps. Beyond 16 attributes, split like
+       * agx_usc_immediates() does for rodata. */
+      hk_usc_uniform_split(
+         &b, AGX_ABI_VUNI_VBO_BASE(0), 4 * count,
+         root_ptr + hk_root_descriptor_offset(draw.attrib_base));
+
+      hk_usc_uniform_split(
+         &b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
+         root_ptr + hk_root_descriptor_offset(draw.attrib_clamps));
+   }
+
+   if (draw_params) {
+      if (draw_params_off_out)
+         *draw_params_off_out = (size_t)(b.head - dst);
+      agx_usc_uniform(&b, AGX_ABI_VUNI_FIRST_VERTEX(count), 4, draw_params);
+   }
+
+   if (draw_id_ptr) {
+      if (draw_id_off_out)
+         *draw_id_off_out = (size_t)(b.head - dst);
+      agx_usc_uniform(&b, AGX_ABI_VUNI_DRAW_ID(count), 1, draw_id_ptr);
+   }
+
+   if (linked->sw_indexing) {
+      agx_usc_uniform(&b, AGX_ABI_VUNI_VERTEX_PARAMS(count), 4,
+                      root_ptr + hk_root_descriptor_offset(draw.vertex_params));
+   }
+
+   unsigned root_unif = AGX_ABI_VUNI_COUNT_VK(count);
+   agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   return (size_t)(b.head - dst);
+}
+
+bool
+hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                              struct hk_linked_shader *linked,
+                              bool uses_base_param, bool uses_draw_id,
+                              uint8_t *stack_buf, size_t stack_buf_size,
+                              struct hk_agx2_vs_usc_template *out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_command_stream_generation(dev->dev.chip) !=
+       AGX_CS_GENERATION_AGX2) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+
+   assert(s->info.stage == MESA_SHADER_VERTEX);
+   const size_t max_size = hk_agx2_vs_usc_max_size(s);
+   uint8_t *buf = max_size <= stack_buf_size ? stack_buf : malloc(max_size);
+   if (!buf) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   *out = (struct hk_agx2_vs_usc_template){
+      .buf = buf,
+      .has_draw_params = uses_base_param,
+      .has_draw_id = uses_draw_id,
+   };
+
+   /* Non-zero aligned placeholders force emission of the per-draw uniform
+    * records at deterministic offsets; each draw overwrites them before
+    * copying to WC USC memory. */
+   out->size = hk_agx2_pack_vs_usc_into(
+      buf, max_size, s, linked, cmd->state.gfx.root,
+      uses_base_param ? 4 : 0, uses_draw_id ? 4 : 0,
+      &out->draw_params_off, &out->draw_id_off, &out->vbo_count);
+   return true;
+}
+
 static ATTRIBUTE_NOINLINE uint64_t
 hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
                          struct hk_shader *s, struct hk_linked_shader *linked)
@@ -5800,18 +5899,22 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
 
    mesa_shader_stage sw_stage = s->info.stage;
 
-   unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
-   unsigned push_ranges = 2;
-   unsigned stage_ranges = 3;
-
-   size_t usc_size =
-      agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+   size_t usc_size = hk_agx2_vs_usc_max_size(s);
    struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
    if (!t.cpu)
       return 0;
 
-   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+   static_assert(offsetof(struct hk_root_descriptor_table, root_desc_addr) == 0,
+                 "self-reflective");
 
+   if (sw_stage == MESA_SHADER_VERTEX) {
+      hk_agx2_pack_vs_usc_into(t.cpu, usc_size, s, linked, cmd->state.gfx.root,
+                               cmd->state.gfx.draw_params,
+                               cmd->state.gfx.draw_id_ptr, NULL, NULL, NULL);
+      return agx_usc_addr(&dev->dev, t.gpu);
+   }
+
+   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
@@ -5820,45 +5923,8 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       root_ptr = cmd->state.gfx.root;
    }
 
-   static_assert(offsetof(struct hk_root_descriptor_table, root_desc_addr) == 0,
-                 "self-reflective");
-
    unsigned root_unif = 0;
-   if (sw_stage == MESA_SHADER_VERTEX) {
-      unsigned count =
-         DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
-
-      if (count) {
-         /* One USC uniform record covers at most 64 halves: 16 attribute
-          * bases or 32 clamps. Beyond 16 attributes, split like
-          * agx_usc_immediates() does for rodata. */
-         hk_usc_uniform_split(
-            &b, AGX_ABI_VUNI_VBO_BASE(0), 4 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_base));
-
-         hk_usc_uniform_split(
-            &b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_clamps));
-      }
-
-      if (cmd->state.gfx.draw_params) {
-         agx_usc_uniform(&b, AGX_ABI_VUNI_FIRST_VERTEX(count), 4,
-                         cmd->state.gfx.draw_params);
-      }
-
-      if (cmd->state.gfx.draw_id_ptr) {
-         agx_usc_uniform(&b, AGX_ABI_VUNI_DRAW_ID(count), 1,
-                         cmd->state.gfx.draw_id_ptr);
-      }
-
-      if (linked->sw_indexing) {
-         agx_usc_uniform(
-            &b, AGX_ABI_VUNI_VERTEX_PARAMS(count), 4,
-            root_ptr + hk_root_descriptor_offset(draw.vertex_params));
-      }
-
-      root_unif = AGX_ABI_VUNI_COUNT_VK(count);
-   } else if (sw_stage == MESA_SHADER_FRAGMENT) {
+   if (sw_stage == MESA_SHADER_FRAGMENT) {
       if (agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer)) {
          hk_usc_upload_spilled_rt_descs(&b, cmd);
       }

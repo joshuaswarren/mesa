@@ -51,6 +51,7 @@ struct test_fixture {
    uint8_t stream[0x2000];
    uint8_t main_pool[0x10000];
    uint8_t root_pool[0x10000];
+   uint8_t usc_pool[0x4000];
 };
 
 static void
@@ -88,6 +89,11 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool cpu_cached)
    f->cmd.uploader.main.base = UINT64_C(0x10000000);
    f->cmd.uploader.main.capacity = sizeof(f->main_pool);
    f->cmd.uploader.main.offset = 0;
+
+   f->cmd.uploader.usc.map = f->usc_pool;
+   f->cmd.uploader.usc.base = UINT64_C(0x20000000);
+   f->cmd.uploader.usc.capacity = sizeof(f->usc_pool);
+   f->cmd.uploader.usc.offset = 0;
    f->cmd.uploader.main.cpu_cached = cpu_cached;
 
    f->cmd.uploader.root.map = f->root_pool;
@@ -692,6 +698,87 @@ test_push_descriptor_noop_elision(bool cpu_cached)
    return 0;
 }
 
+static int
+test_agx2_vs_usc_template_matches_upload(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   const uint8_t fake_linked_usc[32] = {
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+      0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+      0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+      0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x02,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct test_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f != NULL);
+      fixture_init(f, chips[ci], false);
+      f->cmd.state.gfx.root = UINT64_C(0x123456780);
+
+      struct hk_shader vs = {0};
+      vs.info.stage = MESA_SHADER_VERTEX;
+      vs.info.set_count = 2;
+      BITSET_SET(vs.info.vs.attrib_components_read, 7);
+
+      struct hk_linked_shader linked = {0};
+      memcpy(linked.usc.data, fake_linked_usc, sizeof(fake_linked_usc));
+      linked.usc.size = sizeof(fake_linked_usc);
+
+      for (unsigned sw_idx = 0; sw_idx < 2; ++sw_idx) {
+         linked.sw_indexing = sw_idx != 0;
+         for (unsigned mask = 0; mask < 4; ++mask) {
+            const bool uses_base = (mask & 1u) != 0;
+            const bool uses_id = (mask & 2u) != 0;
+
+            uint8_t stack_buf[512];
+            struct hk_agx2_vs_usc_template tmpl = {0};
+            CHECK(hk_agx2_build_vs_usc_template(&f->cmd, &vs, &linked,
+                                                uses_base, uses_id, stack_buf,
+                                                sizeof(stack_buf), &tmpl));
+            CHECK(tmpl.buf == stack_buf);
+            CHECK(tmpl.size > sizeof(fake_linked_usc));
+            CHECK(tmpl.vbo_count == 2);
+
+            for (uint32_t step = 0; step < 3; ++step) {
+               const uint64_t dp =
+                  uses_base ? UINT64_C(0x300000000) + step * 20u : 0;
+               const uint64_t di =
+                  uses_id ? UINT64_C(0x400000000) + step * 4u : 0;
+
+               if (uses_base) {
+                  struct agx_usc_builder pb = agx_usc_builder(
+                     tmpl.buf + tmpl.draw_params_off,
+                     tmpl.size - tmpl.draw_params_off);
+                  agx_usc_uniform(&pb, AGX_ABI_VUNI_FIRST_VERTEX(tmpl.vbo_count),
+                                  4, dp);
+               }
+               if (uses_id) {
+                  struct agx_usc_builder pb = agx_usc_builder(
+                     tmpl.buf + tmpl.draw_id_off,
+                     tmpl.size - tmpl.draw_id_off);
+                  agx_usc_uniform(&pb, AGX_ABI_VUNI_DRAW_ID(tmpl.vbo_count), 1,
+                                  di);
+               }
+
+               f->cmd.uploader.usc.offset = 0;
+               memset(f->usc_pool, 0xa5, 256);
+               f->cmd.state.gfx.draw_params = dp;
+               f->cmd.state.gfx.draw_id_ptr = di;
+               const uint64_t ref_prog =
+                  hk_upload_usc_words(&f->cmd, &vs, &linked);
+               CHECK(ref_prog == f->cmd.uploader.usc.base);
+               CHECK(memcmp(tmpl.buf, f->usc_pool, tmpl.size) == 0);
+            }
+         }
+      }
+
+      fixture_fini(f);
+      free(f);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -706,6 +793,8 @@ main(void)
    if (test_push_descriptor_noop_elision(true) != 0)
       return 1;
    if (test_push_descriptor_noop_elision(false) != 0)
+      return 1;
+   if (test_agx2_vs_usc_template_matches_upload() != 0)
       return 1;
 
    printf("hk draw/ppp dedup: PASS (%u checks)\n", checks);
