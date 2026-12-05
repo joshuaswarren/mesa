@@ -430,6 +430,7 @@ struct hk_m5_direct_refit_grid_args {
    uint32_t count;
    uint32_t max_groups;
    uint32_t grid_count;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */
