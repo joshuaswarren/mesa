@@ -10582,9 +10582,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
 
    struct agx3_cdm_direct_template_sources launch_sources;
    if (!agx3_cdm_direct_template_sources_compute(
-          info->uses_resource_info_query &&
-             (agx_chip_query_ti_spill(dev->chip) ||
-              agx_dev_g15_spill_launch(dev)),
+          info->uses_resource_info_query && agx_dev_query_ti_spill(dev),
           info->uses_ray_traversal, info->ray_traversal_depth_nonzero,
           &launch_sources))
       return agx_g17p_compute_failed("launch template");

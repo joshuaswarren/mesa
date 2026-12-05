@@ -1353,7 +1353,7 @@ hk_g17p_compute_uniform_ranges(
 
 /* The launch description of a linked compute-stage program. */
 static bool
-hk_g17p_linked_program_desc(struct hk_shader *s,
+hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
                             struct hk_linked_shader *linked,
                             enum agx_ioto_g17p_compute_ldshdr_f1 kind,
                             const struct agx3_ioto_uniform_range *ranges,
@@ -1362,7 +1362,9 @@ hk_g17p_linked_program_desc(struct hk_shader *s,
 {
    struct agx3_cdm_direct_template_sources launch_sources;
    if (!agx3_cdm_direct_template_sources_compute(
-          s->b.info.uses_resource_info_query, s->b.info.uses_ray_traversal,
+          s->b.info.uses_resource_info_query &&
+             agx_dev_query_ti_spill(&dev->dev),
+          s->b.info.uses_ray_traversal,
           s->b.info.ray_traversal_depth_nonzero, &launch_sources))
       return false;
 
@@ -1535,7 +1537,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->gen1_native_rq = true;
    }
    struct agx3_g17p_compute_program_desc desc;
-   if (!hk_g17p_linked_program_desc(s, linked, kind, ranges, range_count,
+   if (!hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -1620,7 +1622,7 @@ hk_g17p_prewarm_linked_compute_program_kind(
                                         &range_count, NULL);
    struct agx3_g17p_compute_program_desc desc;
    if (!ranges_ok ||
-       !hk_g17p_linked_program_desc(s, linked, kind, ranges, range_count,
+       !hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
                                     &desc))
       return;
 
@@ -4033,8 +4035,9 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    } else {
       struct agx3_g17p_compute_program_desc desc = {0};
       if (!agx3_cdm_direct_template_sources_compute(
-             s->b.info.uses_resource_info_query, false, false,
-             &desc.launch_sources))
+             s->b.info.uses_resource_info_query &&
+                agx_dev_query_ti_spill(&dev->dev),
+             false, false, &desc.launch_sources))
          return false;
       if (s->b.info.has_preamble) {
          if (!s->bo || !s->bo->va ||
