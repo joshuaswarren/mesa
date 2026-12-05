@@ -376,10 +376,11 @@ gen1_rq_hw_fields(const nir_intrinsic_instr *intr)
 }
 
 /* After each trace or refill, take the hardware's committed hit when it is
- * closer than the committed one, so candidate pruning and confirmation compare
- * against the closest hit so far. Traversal clears query word 256 first, so a
- * hit tag there is this query's. With TerminateOnFirstHit the merged hit ends
- * the query, as a software commit of an opaque triangle does. */
+ * closer than the committed one (or within the initial tmax before any hit is
+ * committed), so candidate pruning and confirmation compare against the
+ * closest hit so far. Traversal clears query word 256 first, so a hit tag
+ * there is this query's. With TerminateOnFirstHit the merged hit ends the
+ * query, as a software commit of an opaque triangle does. */
 static void
 gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                         nir_def *lane, nir_deref_instr *flags,
@@ -390,7 +391,9 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
    nir_def *distance = nir_load_scs_uniform_agx(b, 1, 32, nir_load_preamble(b, 1, 64, .base = 118),
       nir_ishl_imm(b, id, 5), .base = 24, .format = PIPE_FORMAT_R32_UINT, .component = 0);
    nir_def *hit = nir_load_scs_indexed_agx(b, 2, 32, query, lane, .base = 256, .component = 3);
-   nir_def *closer = nir_flt(b, distance, nir_channel(b, nir_load_deref(b, result[1]), 2));
+   nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
+   nir_def *committed = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
+   nir_def *closer = nir_bcsel(b, committed, nir_flt(b, distance, best), nir_fge(b, best, distance));
    nir_push_if(b, nir_iand(b, nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, hit, 0), 30), 0), closer));
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *node = (fields & GEN1_RQ_HW_NODE) ?
