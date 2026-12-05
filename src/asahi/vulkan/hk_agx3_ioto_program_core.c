@@ -5,11 +5,9 @@
 
 #include "hk_agx3_ioto_program_core.h"
 
-#include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx3_compute_program.h"
-#include "asahi/lib/agx_ioto_core.h"
+#include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/lib/agx_tilebuffer.h"
-#include "asahi/compiler/agx3_binder.h"
 #include "util/format/u_format.h"
 
 #include <string.h>
@@ -42,45 +40,6 @@ hk_agx3_g17p_constant_program_from_binary(
       .absolute_branch = true,
    };
    return true;
-}
-
-bool
-hk_agx3_ioto_program_generate(
-   enum agx_chip chip, const struct hk_agx3_ioto_program_desc *desc,
-   void *output, size_t capacity, size_t *written)
-{
-   if (!desc || !agx_ioto_target_supported(chip))
-      return false;
-
-   const struct agx_ioto_profile_control profile = {
-      .chip = chip,
-      .payload0 = desc->profile_payload0,
-      .payload1 = desc->profile_payload1,
-   };
-
-   return agx_ioto_straight_line_program_compose(
-      chip, desc->program_va, desc->body, desc->body_size, &desc->tail,
-      &profile, output, capacity, written);
-}
-
-bool
-hk_agx3_ioto_program_generate_no_pixrel(
-   enum agx_chip chip, const struct hk_agx3_ioto_program_desc *desc,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written)
-{
-   if (!desc || !agx_ioto_target_supported(chip))
-      return false;
-
-   const struct agx_ioto_profile_control profile = {
-      .chip = chip,
-      .payload0 = desc->profile_payload0,
-      .payload1 = desc->profile_payload1,
-   };
-
-   return agx_ioto_program_compose_no_pixrel(
-      chip, desc->program_va, desc->body, desc->body_size, &desc->tail,
-      &profile, preshader, output, capacity, written);
 }
 
 bool
@@ -299,19 +258,6 @@ hk_agx3_g17p_multisample_store_supported(struct agx_tilebuffer_layout *tib,
           hk_agx3_g17p_rt0_tile_layout_supported(tib);
 }
 
-bool
-hk_agx3_g17p_graphics_program_bound(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, size_t *size)
-{
-   /* The shared composer's range budget covers the GL collector. hk's
-    * collector and cache key hold at most HK_AGX3_G17P_GRAPHICS_MAX_RANGES,
-    * so a larger list is refused here, fail closed. */
-   if (range_count > HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
-      return false;
-   return agx3_g17p_graphics_program_bound(chip, ranges, range_count, size);
-}
-
 static struct agx3_g17p_graphics_program_desc
 hk_agx3_g17p_shared_graphics_desc(
    const struct hk_agx3_g17p_graphics_program_desc *desc)
@@ -372,25 +318,6 @@ hk_agx3_g17p_graphics_program_template_generate(
    return agx_chip_g17_m5(chip)
       ? agx3_g17g_graphics_program_template_generate(chip, &shared_desc, program)
       : agx3_g17p_graphics_program_template_generate(chip, &shared_desc, program);
-}
-
-bool
-hk_agx3_g17p_graphics_program_template_relocate(
-   enum agx_chip chip,
-   const struct hk_agx3_g17p_graphics_program_desc *template_desc,
-   const struct hk_agx3_g17p_graphics_program_desc *target_desc,
-   const struct agx3_g17p_graphics_program_template *program,
-   void *output, size_t capacity, uint16_t *written)
-{
-   if (!template_desc || !target_desc)
-      return false;
-   const struct agx3_g17p_graphics_program_desc shared_template =
-      hk_agx3_g17p_shared_graphics_desc(template_desc);
-   const struct agx3_g17p_graphics_program_desc shared_target =
-      hk_agx3_g17p_shared_graphics_desc(target_desc);
-   return agx3_g17p_graphics_program_template_relocate(
-      chip, &shared_template, &shared_target, program, output, capacity,
-      written);
 }
 
 bool
@@ -575,44 +502,6 @@ hk_agx3_g17p_native_indirect_compute_dispatch_append(
                                                              sink);
 }
 
-/* Build a dispatch-local Ioto program from dword-aligned root, descriptor and
- * constant ranges, then bind that exact allocation to the native A18 Pro CDM
- * launch state.  Spilling and indirect dispatch have separate contracts. */
-bool
-hk_agx3_g17p_compute_program_generate(
-   enum agx_chip chip, const struct hk_agx3_g17p_compute_program_desc *desc,
-   struct hk_agx3_g17p_compute_program *program)
-{
-   if (!program || !desc)
-      return false;
-   const struct agx3_g17p_compute_program_desc common_desc = {
-      .program_va = desc->program_va,
-      .shader_va = desc->shader_va,
-      .uniform_ranges = desc->uniform_ranges,
-      .uniform_range_count = desc->uniform_range_count,
-      .shader_binary_size = desc->shader_binary_size,
-      .scratch_size = desc->scratch_size,
-      .nr_gprs = desc->nr_gprs,
-      .compiler_d_valid = desc->compiler_d_valid,
-      .compiler_d = desc->compiler_d,
-      .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
-      .launch_sources = desc->launch_sources,
-      .ldshdr_f1 = desc->ldshdr_f1,
-      .constant_program = desc->constant_program,
-      .cprog_inputs = desc->cprog_inputs,
-   };
-   struct agx3_g17p_compute_program common;
-   if (!agx3_g17p_compute_program_generate(chip, &common_desc, &common))
-      return false;
-
-   struct hk_agx3_g17p_compute_program staged = {0};
-   memcpy(staged.bytes, common.bytes, common.length);
-   staged.length = common.length;
-   staged.launch = common.launch;
-   *program = staged;
-   return true;
-}
-
 bool
 hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
                                      uint32_t *upload_size_B,
@@ -632,19 +521,6 @@ hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
 }
 
 bool
-hk_agx3_g17p_native_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
-   struct agx3_compute_dispatch_sink *sink)
-{
-   if (!program)
-      return false;
-   struct agx3_compute_program launch = *program;
-   launch.g15_hal200_launch = g15_hal200_launch;
-   return agx3_g17p_native_compute_dispatch_append(&launch, grid, sink);
-}
-
-bool
 hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
@@ -656,51 +532,6 @@ hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    launch.g15_hal200_launch = g15_hal200_launch;
    return agx3_g17p_native_compute_dispatch_append_with_barrier(
       &launch, grid, barrier_flags, sink);
-}
-
-bool
-hk_agx3_g17s_minimal_compute_program_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc, void *output,
-   size_t capacity, size_t *written, struct agx3_compute_program *program)
-{
-   if (chip != AGX_CHIP_G17S)
-      return false;
-
-   return agx3_g17s_minimal_compute_program_prepare(
-      desc, output, capacity, written, program);
-}
-
-bool
-hk_agx3_g17s_minimal_compute_program_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program)
-{
-   return agx3_g17s_minimal_compute_program_upload_prepare(
-      chip, desc, upload, written, program);
-}
-
-bool
-hk_agx3_g17s_minimal_compute_program_live_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program)
-{
-   return agx3_g17s_minimal_compute_program_live_upload_prepare(
-      chip, desc, resources, upload, written, program);
-}
-
-bool
-hk_agx3_g17s_minimal_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   struct agx3_compute_dispatch_sink *sink)
-{
-   return agx3_g17s_minimal_compute_dispatch_append(program, grid, sink);
 }
 
 bool

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_cprog_input.h"
 #include "asahi/lib/agx3_cdm_direct_launch_semantic_core.h"
 #include "hk_agx3_ioto_program_core.h"
@@ -194,7 +195,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(hk_agx3_g17p_root_range(s.info.agx3_root_uniform, s.info.set_count,
                                  p.root_va, hk_shader_root_size(&s), &range));
 
-   struct hk_agx3_g17p_compute_program_desc expected_desc = {0};
+   struct agx3_g17p_compute_program_desc expected_desc = {0};
    CHECK(agx3_cdm_direct_template_sources_compute(
       false, false, false, &expected_desc.launch_sources));
    CHECK(hk_agx3_g17p_constant_program_from_binary(
@@ -225,17 +226,17 @@ test_g17p_fused_cprog_emit_matches_program(void)
    expected_desc.threadgroup_memory_size_B = 4096;
    expected_desc.ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3;
 
-   struct hk_agx3_g17p_compute_program *expected = calloc(1, sizeof(*expected));
+   struct agx3_g17p_compute_program *expected = calloc(1, sizeof(*expected));
    CHECK(expected);
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
-                                               expected));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
+                                            expected));
    CHECK(ioto_used == expected->length);
    CHECK(hk_fused_compute_ioto_bound(&dev, &s, &p) >= ioto_used);
    CHECK(memcmp(ioto_buf, expected->bytes, ioto_used) == 0);
 
    /* Confirm that omitting the constant program produces different bytes, so
     * the check above proves preamble wiring was actually applied. */
-   struct hk_agx3_g17p_compute_program_desc no_cprog_desc = expected_desc;
+   struct agx3_g17p_compute_program_desc no_cprog_desc = expected_desc;
    memset(&no_cprog_desc.constant_program, 0,
           sizeof(no_cprog_desc.constant_program));
    no_cprog_desc.cprog_inputs = NULL;
@@ -244,10 +245,10 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(agx3_cdm_direct_template_sources_compute(
       false, false, false, &no_cprog_desc.launch_sources));
 
-   struct hk_agx3_g17p_compute_program *no_cprog = calloc(1, sizeof(*no_cprog));
+   struct agx3_g17p_compute_program *no_cprog = calloc(1, sizeof(*no_cprog));
    CHECK(no_cprog);
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
-                                               no_cprog));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
+                                            no_cprog));
    CHECK(ioto_used != no_cprog->length ||
          memcmp(ioto_buf, no_cprog->bytes, ioto_used) != 0);
 
@@ -285,8 +286,8 @@ test_g17p_fused_cprog_emit_matches_program(void)
                                  p.root_va, hk_shader_root_size(&s), &range));
    no_cprog_desc.program_va = ioto_va2;
    no_cprog_desc.uniform_ranges = &range;
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
-                                               no_cprog));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
+                                            no_cprog));
    cs.current = cs_buf;
    ioto_used = 0;
    CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va2,
