@@ -612,7 +612,10 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * move, and nir_opt_large_constants only ever looks at function_temp
     * (nir_opt_large_constants.c:545-561).
     */
-   if (agx_chip_native_or_m5(((struct hk_physical_device *)vk_pdev)->dev.chip)) {
+   const enum agx_chip const_chip =
+      ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   if (agx_chip_isa_encoding(const_chip) == AGX_ISA_ENCODING_AGX2 ||
+       agx_chip_native_or_m5(const_chip)) {
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
@@ -16294,7 +16297,8 @@ hk_compile_identity_copy4(struct hk_device *dev,
 {
    *im2col_vec4_out = NULL;
    *fadd_dual_out = NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_copy_identity4_may_match(info->nir))
@@ -16357,7 +16361,8 @@ hk_compile_tensor_op(struct hk_device *dev,
                      struct hk_shader **secondary_out)
 {
    *secondary_out = NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_tensor_op_may_match(info->nir))
@@ -16593,7 +16598,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                                   &tensor_op_secondary);
 
       if (shader_count == 1 && info->stage == MESA_SHADER_COMPUTE &&
-          !nir->info.internal && agx_chip_native_or_m5(dev->dev.chip)) {
+          !nir->info.internal &&
+          (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
+           agx_chip_native_or_m5(dev->dev.chip))) {
+         const bool native_or_m5 = agx_chip_native_or_m5(dev->dev.chip);
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
          struct hk_compute_pair_info pair = {
@@ -16603,11 +16611,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              hk_nir_match_depthwise_output(nir, spirv.ssbo_addr_format,
                                            &pair.depthwise))
             pair.role = HK_COMPUTE_PAIR_DEPTHWISE;
-         else if ((nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
+         else if (native_or_m5 &&
+                  (nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
                   hk_nir_match_gemm_output(nir, spirv.ssbo_addr_format,
                                            &pair.gemm))
             pair.role = HK_COMPUTE_PAIR_GEMM;
-         else if (hk_nir_match_pointwise_clamp(nir, &pair.clamp))
+         else if (native_or_m5 &&
+                  hk_nir_match_pointwise_clamp(nir, &pair.clamp))
             pair.role = HK_COMPUTE_PAIR_CLAMP;
 
          if (pair.role) {
@@ -16617,8 +16627,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                  pair.role == HK_COMPUTE_PAIR_GEMM) &&
                 !hk_set_layouts_use_buffers(info->set_layout_count,
                                             info->set_layouts)) {
-               compute_pair_producer = hk_compute_pair_producer_create(
-                  dev, info, hk_features, &pair, nir);
+               if (native_or_m5)
+                  compute_pair_producer = hk_compute_pair_producer_create(
+                     dev, info, hk_features, &pair, nir);
                if (pair.role == HK_COMPUTE_PAIR_DEPTHWISE &&
                    pair.depthwise.vec4_valid) {
                   depthwise_vec4_nir =
@@ -17764,7 +17775,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        ((has_gemm_cmat16 || has_gemm_cmat32 || has_gemm_cmat64) &&
         (!has_compute_pair || !agx_chip_cooperative_matrix_supported(dev->dev.chip))) ||
        ((has_compute_pair || has_identity_copy4 || has_tensor_op) &&
-        (stage != MESA_SHADER_COMPUTE || !agx_chip_native_or_m5(dev->dev.chip))) ||
+        (stage != MESA_SHADER_COMPUTE ||
+         (!agx_chip_native_or_m5(dev->dev.chip) &&
+          agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))) ||
        (has_fbl_source && stage != MESA_SHADER_FRAGMENT) ||
        (has_static_tests_variant &&
         (stage != MESA_SHADER_FRAGMENT || !agx_chip_native_or_m5(dev->dev.chip))) ||

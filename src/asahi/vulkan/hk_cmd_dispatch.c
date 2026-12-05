@@ -4220,6 +4220,18 @@ struct hk_copy4_dispatch_cert {
    } extra;
 };
 
+static bool
+hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
+{
+   if (!s)
+      return false;
+   if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2)
+      return s->only_linked != NULL;
+   return agx_chip_native_or_m5(dev->dev.chip) &&
+          hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
+                                           1u << 16);
+}
+
 static struct hk_shader *
 hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
                       struct hk_shader *normal, struct agx_grid *grid,
@@ -4236,7 +4248,7 @@ hk_select_im2col_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (!alt || !info->im2col_vec4_ok ||
        info->push_bytes > HK_COMPUTE_OPT_PUSH_BYTES ||
        hk_im2col_push_offset(info->push_bytes) + sizeof(struct hk_im2col_push) > HK_MAX_PUSH_SIZE ||
-       !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
+       !hk_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -4443,7 +4455,9 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    const struct hk_tensor_op_info *info = &api->tensor_op_info;
 
-   if (!api->tensor_op_primary || !agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!api->tensor_op_primary ||
+       (agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        grid->mode != AGX_CDM_MODE_DIRECT ||
        !hk_nir_dispatch_zero_base(desc->root.cs.base_group) ||
@@ -4679,7 +4693,7 @@ hk_select_tensor_op(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       return normal;
    }
 
-   if (!alt || !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
+   if (!hk_compute_alt_supported(dev, alt) ||
        !new_grid[0] || new_grid[0] > 65535u ||
        !new_grid[1] || new_grid[1] > 65535u ||
        !new_grid[2] || new_grid[2] > 65535u)
@@ -4711,13 +4725,14 @@ hk_select_identity_copy4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!copy)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT || desc->root.cs.base_group[0] ||
        desc->root.cs.base_group[1] || desc->root.cs.base_group[2])
       return normal;
-   if (!hk_g17p_compute_shader_supported(&dev->dev, copy, copy->only_linked, 1u << 16))
+   if (!hk_compute_alt_supported(dev, copy))
       return normal;
 
    const struct hk_identity_copy4 *info = &api->identity_copy4_info;
@@ -4906,13 +4921,14 @@ hk_select_depthwise_vec4(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
    if (!alt || !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_DEPTHWISE)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
    if (grid->mode != AGX_CDM_MODE_DIRECT ||
        !hk_nir_dispatch_zero_base(desc->root.cs.base_group))
       return normal;
-   if (!hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16) ||
+   if (!hk_compute_alt_supported(dev, alt) ||
        alt->b.info.workgroup_size[0] == 0 || alt->b.info.workgroup_size[1] == 0 ||
        alt->b.info.workgroup_size[2] == 0)
       return normal;
@@ -5490,15 +5506,17 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       memcpy(desc->root.push + im2col_push_off, saved_im2col_push, sizeof(saved_im2col_push));
       hk_root_mark_dirty(desc);
    }
-   if (!in_threads && !invocation_stat && api && api->compute_pair &&
+   const bool native_or_m5 =
+      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+   if (native_or_m5 && !in_threads && !invocation_stat && api && api->compute_pair &&
        (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE))
       hk_record_compute_pair(cmd, cs, api, selected, selected_alt_kind,
                              pack_loop_params, orig_groups, grid);
-   else if (!in_threads && !invocation_stat &&
+   else if (native_or_m5 && !in_threads && !invocation_stat &&
             copy4_cert.role != HK_COMPUTE_PAIR_NONE)
       hk_record_copy4_pair(cmd, cs, api, selected, &copy4_cert, orig_groups,
                            grid);
-   else if (!in_threads && !invocation_stat && api && selected == s &&
+   else if (native_or_m5 && !in_threads && !invocation_stat && api && selected == s &&
             (api->stencil_2d || api->compute_opt))
       hk_record_canny_pair(cmd, cs, api, selected, orig_groups, grid,
                            local_size);

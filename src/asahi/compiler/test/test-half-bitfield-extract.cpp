@@ -455,7 +455,7 @@ TEST(HalfBitfieldExtract, VectorComponentsDoNotPairAcrossChannels)
  * keep their offsets within the local load's immediate); the byte unpack must
  * cost the same integer-pipe work either way. */
 static unsigned
-g16g_shared_unpack_ic(unsigned stride_B)
+shared_unpack_ic(enum agx_chip chip, unsigned stride_B)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "rgba8-shared-row");
@@ -493,11 +493,14 @@ g16g_shared_unpack_ic(unsigned stride_B)
                     .align_mul = 4);
 
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G16G;
-   key.dev.encoding = agx_chip_isa_encoding(AGX_CHIP_G16G);
+   key.dev.chip = chip;
+   key.dev.encoding = agx_chip_isa_encoding(chip);
    key.reserved_preamble = 4;
    key.no_preamble = true;
-   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+   if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(b.shader, chip);
+   else
+      agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
    struct agx_shader_part part = {};
    EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
    const unsigned ic = part.info.stats.ic;
@@ -508,8 +511,18 @@ g16g_shared_unpack_ic(unsigned stride_B)
 
 TEST(HalfBitfieldExtract, G16GVectorizedRowMatchesStridedRow)
 {
-   const unsigned vectorized = g16g_shared_unpack_ic(4);
-   const unsigned strided = g16g_shared_unpack_ic(32);
+   const unsigned vectorized = shared_unpack_ic(AGX_CHIP_G16G, 4);
+   const unsigned strided = shared_unpack_ic(AGX_CHIP_G16G, 32);
    EXPECT_GT(strided, 0u);
    EXPECT_EQ(vectorized, strided);
+}
+
+TEST(HalfBitfieldExtract, AGX2VectorizedRowMatchesStridedRow)
+{
+   const unsigned vectorized = shared_unpack_ic(AGX_CHIP_G13G, 4);
+   const unsigned strided = shared_unpack_ic(AGX_CHIP_G13G, 32);
+   EXPECT_GT(strided, 0u);
+   EXPECT_EQ(vectorized, strided);
+   /* Without agx_nir_opt_half_bitfield_extract each tap pays 3 IC ops instead of 1. */
+   EXPECT_LE(vectorized, 160u);
 }

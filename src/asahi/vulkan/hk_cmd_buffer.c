@@ -5941,6 +5941,14 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    uint64_t root_ptr;
 
    if (sw_stage == MESA_SHADER_COMPUTE) {
+      const uint64_t constant_data =
+         hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
+      if (s->data_size && !constant_data)
+         return 0;
+      if (cmd->state.cs.descriptors.root.cs.constant_data_addr != constant_data) {
+         cmd->state.cs.descriptors.root.cs.constant_data_addr = constant_data;
+         hk_root_mark_dirty(&cmd->state.cs.descriptors);
+      }
       root_ptr = hk_cmd_buffer_upload_compute_root(cmd, s);
    } else {
       root_ptr = cmd->state.gfx.root;

@@ -14236,10 +14236,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    progress = false;
    if (byte_indices)
       NIR_PASS(progress, nir, agx_nir_scalarize_int64);
-   /* AGX3: normalized 64-bit division instead of nir_lower_int64's fully
+   /* Normalized 64-bit division instead of nir_lower_int64's fully
     * unrolled 64-step division (agx_nir_lower_divmod64.c). M5 keeps the
     * loop's 64-bit add and subtract native. */
-   if (agx3b || m5)
+   const bool agx2 = !byte_indices && !m5 && !g18_scans;
+   if (agx2 || agx3b || m5)
       NIR_PASS(progress, nir, agx_nir_lower_divmod64, m5);
    NIR_PASS(progress, nir, nir_lower_int64);
 
@@ -14319,7 +14320,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate
     * should work on unlowered fmin/fmax.
     */
-   NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx3b || m5);
+   NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx2 || agx3b || m5);
 
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
@@ -14450,8 +14451,9 @@ pre_preamble:
    if (byte_indices && !m5)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_export_select_flags_as_halves, true);
 
+   const bool agx2_late = !byte_indices && !m5 && !g18_scans;
    /* After the selects of trivial if-else statements exist. */
-   if (byte_indices || m5) {
+   if (agx2_late || byte_indices || m5) {
       bool folded = false;
       NIR_PASS(folded, nir, agx_nir_m5_split_or_selects);
       if (folded) {
@@ -14467,7 +14469,7 @@ pre_preamble:
     */
    bool late_progress = false;
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx3b || m5);
+   NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
    /* G18G fp32 arithmetic preserves denorms and nothing in the encoding
     * flushes them, so DenormFlushToZero(32) shaders need the flush in
@@ -14532,7 +14534,7 @@ pre_preamble:
       if (agx3_compute_opts)
          NIR_PASS(progress, nir, agx_nir_opt_narrow_u8_fadd_tree);
       NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
-      if (byte_indices || m5)
+      if (agx2_late || byte_indices || m5)
          NIR_PASS(progress, nir, agx_nir_fuse_doubled_add);
       if (progress) {
          late_progress = true;
@@ -14564,9 +14566,9 @@ pre_preamble:
    /* Do remaining lowering late, since this inserts &s for shifts so we want to
     * do it after fusing constant shifts. Constant folding will clean up.
     */
-   /* Share shifted high-half bitfield extracts on AGX3 (both AGX3B and AGX3C)
-    * before extract16_bfe folds them into separate IC-pipe bfeil ops. */
-   if (byte_indices || m5)
+   /* Share shifted high-half bitfield extracts before extract16_bfe folds
+    * them into separate IC-pipe bfeil ops. */
+   if (agx2_late || byte_indices || m5)
       NIR_PASS(late_progress, nir, agx_nir_opt_half_bitfield_extract);
 
    /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
@@ -14657,7 +14659,8 @@ pre_preamble:
       progress = false;
    } while (progress);
 
-   if ((byte_indices || m5) && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if ((agx2_late || byte_indices || m5) &&
+       nir->info.stage == MESA_SHADER_COMPUTE) {
       bool conv_opt = false;
       NIR_PASS(conv_opt, nir, agx_nir_opt_dw_conv_3x3);
       if (conv_opt) {
@@ -17820,18 +17823,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
        ctx->stage == MESA_SHADER_VERTEX) ||
       (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble) ||
       (key->g17p_uniform_dma && out->agx3_uniform_dma_count);
-   const bool m5_bounded_cse =
-      !agx3_cse && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   const bool bounded_cse =
+      !agx3_cse &&
+      (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !ctx->is_preamble;
-   if ((agx3_cse || m5_bounded_cse) &&
+   if ((agx3_cse || bounded_cse) &&
        !(agx_compiler_debug & AGX_DBG_NOOPT)) {
-      /* AGX3B and AGX3C main programs use bounded pressure-aware CSE so
+      /* AGX2, AGX3B, and AGX3C main programs use bounded pressure-aware CSE so
        * uniform-source copies can merge without exceeding the shader's
        * existing peak register pressure. */
       if (((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
             key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
            !ctx->is_preamble && ctx->stage != MESA_SHADER_VERTEX) ||
-          m5_bounded_cse) {
+          bounded_cse) {
          AGX_PASS(ctx, agx_opt_cse_bounded);
       } else {
          AGX_PASS(ctx, agx_opt_cse);
@@ -17939,7 +17944,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    }
 
 
-   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+   if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+        agx_isa_is_agx3(ctx->key->dev.encoding)) &&
        agx_opt_collect_split(ctx)) {
       agx_validate(ctx, "collect/split folding");
       AGX_PASS(ctx, agx_dce, true);
