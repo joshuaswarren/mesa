@@ -67,8 +67,8 @@ POLICY_BRANCHES=${POLICY_BRANCHES:-${DEFAULT_BRANCH:-}}
 CANON_PATH=.github/aurora/AGENTS.md
 ALLOW_PATH=.github/aurora/agent-policy-allow
 COPIES=(AGENTS.md CLAUDE.md GEMINI.md .github/copilot-instructions.md)
-FILE_RE='^((agents?|claude|gemini|codex|copilot-instructions)\.md|\.(cursorrules|clinerules|windsurfrules))$'
-DIR_RE='^\.(claude|gemini|cursor|codex)$'
+FILE_RE='^((agent|agents(\.override)?|claude|gemini|codex|copilot-instructions)\.md|\.(cursorrules|clinerules|windsurfrules))$'
+DIR_RE='^\.(agents|claude|gemini|cursor|codex)$'
 BOT_NAME='github-actions[bot]'
 BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 ZERO=0000000000000000000000000000000000000000
@@ -151,8 +151,10 @@ scan_commit() {
 	done < <(git ls-tree -r -t --full-tree "$commit" | FRE=$FILE_RE DRE=$DIR_RE awk -F'\t' '
 		skip != "" && index($2, skip "/") == 1 { next }
 		{ skip = ""; n = split($2, parts, "/"); base = tolower(parts[n]); split($1, m, " ") }
-		m[2] == "tree" { if (base ~ ENVIRON["DRE"]) { print; skip = $2 } next }
-		base ~ ENVIRON["FRE"] { print }')
+		base ~ ENVIRON["DRE"] || tolower($2) == ".github/instructions" {
+			print; if (m[2] == "tree") skip = $2; next
+		}
+		m[2] != "tree" && base ~ ENVIRON["FRE"] { print }')
 	for c in "${COPIES[@]}"; do
 		[ -z "${seen[$c]:-}" ] && printf 'missing\t%s\n' "$c"
 	done
