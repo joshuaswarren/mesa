@@ -1098,6 +1098,178 @@ check_queries(struct pipe_context *pctx)
    return true;
 }
 
+static bool
+check_query_qbo_clamp(struct pipe_context *pctx)
+{
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   struct pipe_resource *buffer =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                         PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(pq && buffer && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+
+   struct agx_query *q = (void *)pq;
+   const uint64_t high_vals[] = {
+      (uint64_t)INT64_MAX + 1,
+      UINT64_MAX,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(high_vals); ++i) {
+      *(uint64_t *)q->ptr.cpu = high_vals[i];
+
+      /* I32 must saturate unsigned 64-bit results > INT64_MAX to INT32_MAX,
+       * not wrap negative and clamp to INT32_MIN. */
+      int32_t i32 = 0;
+      pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_I32, 0,
+                                      buffer, 0);
+      pipe_buffer_read(pctx, buffer, 0, sizeof(i32), &i32);
+      CHECK(i32 == INT32_MAX);
+
+      /* U32 must saturate to UINT32_MAX. */
+      uint32_t u32 = 0;
+      pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U32, 0,
+                                      buffer, 0);
+      pipe_buffer_read(pctx, buffer, 0, sizeof(u32), &u32);
+      CHECK(u32 == UINT32_MAX);
+
+      /* I64 must saturate unsigned 64-bit results > INT64_MAX to INT64_MAX. */
+      int64_t i64 = 0;
+      pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_I64, 0,
+                                      buffer, 0);
+      pipe_buffer_read(pctx, buffer, 0, sizeof(i64), &i64);
+      CHECK(i64 == INT64_MAX);
+
+      /* U64 must preserve the full unsigned 64-bit value. */
+      uint64_t u64 = 0;
+      pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U64, 0,
+                                      buffer, 0);
+      pipe_buffer_read(pctx, buffer, 0, sizeof(u64), &u64);
+      CHECK(u64 == high_vals[i]);
+   }
+
+   pipe_resource_reference(&buffer, NULL);
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_query_oob_index(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   const struct {
+      unsigned type;
+      unsigned oob_index;
+   } cases[] = {
+      {PIPE_QUERY_PRIMITIVES_GENERATED, ARRAY_SIZE(ctx->prims_generated)},
+      {PIPE_QUERY_PRIMITIVES_EMITTED, ARRAY_SIZE(ctx->tf_prims_generated)},
+      {PIPE_QUERY_SO_OVERFLOW_PREDICATE, ARRAY_SIZE(ctx->tf_overflow)},
+      {PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+       ARRAY_SIZE(ctx->pipeline_statistics)},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct pipe_query *pq =
+         pctx->create_query(pctx, cases[i].type, cases[i].oob_index);
+      if (pq)
+         pctx->destroy_query(pctx, pq);
+      CHECK(!pq);
+   }
+
+   return true;
+}
+
+static bool
+check_query_oob_buffer(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   struct pipe_resource *buffer =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                         PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(pq && buffer && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   *(uint64_t *)((struct agx_query *)pq)->ptr.cpu = 99;
+
+   const uint64_t sentinel = 0xdeadbeefcafebabeULL;
+   pipe_buffer_write(pctx, buffer, 0, sizeof(sentinel), &sentinel);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!ctx->batch);
+
+   /* Out-of-bounds offsets (including straddling the buffer end and 32-bit
+    * offset + size wraparound) must be rejected without touching the buffer or
+    * queueing a GPU copy batch. */
+   const struct {
+      enum pipe_query_flags flags;
+      enum pipe_query_value_type type;
+      unsigned offset;
+   } oob[] = {
+      {PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U32, 8},
+      {PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U32, 6},
+      {PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U64, 4},
+      {PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U32, UINT32_MAX - 2},
+      {0, PIPE_QUERY_TYPE_U32, 8},
+      {0, PIPE_QUERY_TYPE_U32, 6},
+      {0, PIPE_QUERY_TYPE_U64, 4},
+      {0, PIPE_QUERY_TYPE_U32, UINT32_MAX - 2},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(oob); ++i) {
+      pctx->get_query_result_resource(pctx, pq, oob[i].flags, oob[i].type, 0,
+                                      buffer, oob[i].offset);
+      CHECK(!ctx->batch);
+   }
+
+   uint64_t readback = 0;
+   pipe_buffer_read(pctx, buffer, 0, sizeof(readback), &readback);
+   CHECK(readback == sentinel);
+
+   pipe_resource_reference(&buffer, NULL);
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_query_destroy_active(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct draw_state s = {0};
+   CHECK(setup_draw(pctx, &s));
+
+   struct pipe_query *oq =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   struct pipe_query *pg =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   struct pipe_query *te =
+      pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+   struct pipe_query *ps =
+      pctx->create_query(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, 0);
+   CHECK(oq && pg && te && ps);
+
+   CHECK(pctx->begin_query(pctx, oq) && pctx->begin_query(pctx, pg) &&
+         pctx->begin_query(pctx, te) && pctx->begin_query(pctx, ps));
+   pctx->render_condition(pctx, oq, false, PIPE_RENDER_COND_WAIT);
+   CHECK(ctx->occlusion_query == (void *)oq &&
+         ctx->prims_generated[0] == (void *)pg &&
+         ctx->time_elapsed == (void *)te &&
+         ctx->pipeline_statistics[0] == (void *)ps &&
+         ctx->cond_query == oq);
+
+   /* Destroying active / render-condition queries must clear context pointers
+    * so subsequent draws cannot dereference freed query structs. */
+   pctx->destroy_query(pctx, oq);
+   pctx->destroy_query(pctx, pg);
+   pctx->destroy_query(pctx, te);
+   pctx->destroy_query(pctx, ps);
+   CHECK(!ctx->occlusion_query && !ctx->prims_generated[0] &&
+         !ctx->time_elapsed && !ctx->pipeline_statistics[0] &&
+         !ctx->cond_query);
+
+   draw(pctx);
+   pctx->flush(pctx, NULL, 0);
+   finish_draw(pctx, &s);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1118,8 +1290,24 @@ main(int argc, char **argv)
    if (!pctx)
       return 1;
    glsl_type_singleton_init_or_ref();
-   bool ok = argc == 2 && (strcmp(argv[1], "vs") == 0 ? check_vs(pctx)
-                                                      : check_queries(pctx));
+   bool ok = false;
+   if (argc == 2) {
+      if (strcmp(argv[1], "vs") == 0) {
+         ok = check_vs(pctx);
+      } else if (strcmp(argv[1], "query") == 0) {
+         ok = check_queries(pctx) && check_query_qbo_clamp(pctx) &&
+              check_query_oob_index(pctx) && check_query_oob_buffer(pctx) &&
+              check_query_destroy_active(pctx);
+      } else if (strcmp(argv[1], "query-qbo-clamp") == 0) {
+         ok = check_query_qbo_clamp(pctx);
+      } else if (strcmp(argv[1], "query-oob-index") == 0) {
+         ok = check_query_oob_index(pctx);
+      } else if (strcmp(argv[1], "query-oob-buffer") == 0) {
+         ok = check_query_oob_buffer(pctx);
+      } else if (strcmp(argv[1], "query-destroy-active") == 0) {
+         ok = check_query_destroy_active(pctx);
+      }
+   }
    busy = false;
    pctx->flush(pctx, NULL, 0);
    ok &= !agx_context(pctx)->any_faults;

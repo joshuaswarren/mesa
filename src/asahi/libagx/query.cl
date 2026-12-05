@@ -113,7 +113,10 @@ libagx_copy_query_gl(global uint64_t *query, global uint64_t *dest,
       global uint32_t *dest32 = (global uint32_t *)dest;
       bool u32 = (value_type == PIPE_QUERY_TYPE_U32);
 
-      *dest32 = u32 ? convert_uint_sat(value) : convert_int_sat((int64_t)value);
+      *dest32 =
+         (uint32_t)min(value, u32 ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX);
+   } else if (value_type == PIPE_QUERY_TYPE_I64) {
+      *dest = min(value, (uint64_t)INT64_MAX);
    } else {
       *dest = value;
    }

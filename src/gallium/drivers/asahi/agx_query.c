@@ -107,6 +107,12 @@ agx_alloc_oq(struct agx_context *ctx)
       return (struct agx_ptr){NULL, 0};
    }
 
+   uint8_t *map = agx_bo_map(heap->bo);
+   if (!map) {
+      simple_mtx_unlock(&ctx->oq_lock);
+      return (struct agx_ptr){NULL, 0};
+   }
+
    /* Find first available */
    int ffs = BITSET_FFS(heap->available);
    if (!ffs) {
@@ -120,7 +126,7 @@ agx_alloc_oq(struct agx_context *ctx)
 
    unsigned offset = index * sizeof(uint64_t);
    struct agx_ptr ptr = {
-      (uint8_t *)agx_bo_map(heap->bo) + offset,
+      map + offset,
       heap->bo->va->addr + offset,
    };
    simple_mtx_unlock(&ctx->oq_lock);
@@ -169,11 +175,35 @@ agx_get_occlusion_heap(struct agx_batch *batch)
 static struct pipe_query *
 agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
 {
+   struct agx_context *agx = agx_context(ctx);
    if ((query_type == PIPE_QUERY_TIMESTAMP && !ctx->screen->caps.query_timestamp) ||
        (query_type == PIPE_QUERY_TIME_ELAPSED && !ctx->screen->caps.query_time_elapsed))
       return NULL;
 
+   switch (query_type) {
+   case PIPE_QUERY_PRIMITIVES_GENERATED:
+      if (index >= ARRAY_SIZE(agx->prims_generated))
+         return NULL;
+      break;
+   case PIPE_QUERY_PRIMITIVES_EMITTED:
+      if (index >= ARRAY_SIZE(agx->tf_prims_generated))
+         return NULL;
+      break;
+   case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      if (index >= ARRAY_SIZE(agx->tf_overflow))
+         return NULL;
+      break;
+   case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
+      if (index >= ARRAY_SIZE(agx->pipeline_statistics))
+         return NULL;
+      break;
+   default:
+      break;
+   }
+
    struct agx_query *query = calloc(1, sizeof(struct agx_query));
+   if (!query)
+      return NULL;
 
    query->type = query_type;
    query->index = index;
@@ -187,7 +217,7 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
    }
 
    if (is_occlusion(query)) {
-      query->ptr = agx_alloc_oq(agx_context(ctx));
+      query->ptr = agx_alloc_oq(agx);
    } else {
       /* TODO: a BO for the query is wasteful, but we benefit from BO list
        * tracking / reference counting to deal with lifetimes.
@@ -205,7 +235,13 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
       };
    }
 
-   if (!query->ptr.gpu) {
+   if (!query->ptr.gpu || !query->ptr.cpu) {
+      if (is_occlusion(query)) {
+         if (query->ptr.gpu)
+            agx_free_oq(agx, query);
+      } else if (query->bo) {
+         agx_bo_unreference(agx_device(ctx->screen), query->bo);
+      }
       free(query);
       return NULL;
    }
@@ -293,6 +329,51 @@ agx_destroy_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_query *query = (struct agx_query *)pquery;
    struct agx_device *dev = agx_device(pctx->screen);
 
+   /* Clear any active context or conditional-render references to avoid UAF
+    * if a caller destroys a query before ending or unbinding it. */
+   if (ctx->cond_query == pquery)
+      ctx->cond_query = NULL;
+
+   bool was_active = false;
+   if (ctx->occlusion_query == query) {
+      ctx->occlusion_query = NULL;
+      was_active = true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->prims_generated); ++i) {
+      if (ctx->prims_generated[i] == query) {
+         ctx->prims_generated[i] = NULL;
+         was_active = true;
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_prims_generated); ++i) {
+      if (ctx->tf_prims_generated[i] == query) {
+         ctx->tf_prims_generated[i] = NULL;
+         was_active = true;
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_overflow); ++i) {
+      if (ctx->tf_overflow[i] == query) {
+         ctx->tf_overflow[i] = NULL;
+         was_active = true;
+      }
+   }
+   if (ctx->tf_any_overflow == query) {
+      ctx->tf_any_overflow = NULL;
+      was_active = true;
+   }
+   if (ctx->time_elapsed == query) {
+      ctx->time_elapsed = NULL;
+      was_active = true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+      if (ctx->pipeline_statistics[i] == query) {
+         ctx->pipeline_statistics[i] = NULL;
+         was_active = true;
+      }
+   }
+   if (was_active)
+      ctx->dirty |= AGX_DIRTY_QUERY;
+
    /* We don't reference count the occlusion query allocations, so we need to
     * sync writers when destroying so we can freely write from the CPU after
     * it's destroyed, since the driver will assume an available query is idle.
@@ -317,8 +398,6 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_query *query = (struct agx_query *)pquery;
 
-   ctx->dirty |= AGX_DIRTY_QUERY;
-
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
@@ -327,14 +406,20 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       break;
 
    case PIPE_QUERY_PRIMITIVES_GENERATED:
+      if (query->index >= ARRAY_SIZE(ctx->prims_generated))
+         return false;
       ctx->prims_generated[query->index] = query;
       break;
 
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+      if (query->index >= ARRAY_SIZE(ctx->tf_prims_generated))
+         return false;
       ctx->tf_prims_generated[query->index] = query;
       break;
 
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      if (query->index >= ARRAY_SIZE(ctx->tf_overflow))
+         return false;
       ctx->tf_overflow[query->index] = query;
       break;
 
@@ -351,13 +436,16 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       break;
 
    case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
-      assert(query->index < ARRAY_SIZE(ctx->pipeline_statistics));
+      if (query->index >= ARRAY_SIZE(ctx->pipeline_statistics))
+         return false;
       ctx->pipeline_statistics[query->index] = query;
       break;
 
    default:
       return false;
    }
+
+   ctx->dirty |= AGX_DIRTY_QUERY;
 
    /* begin_query zeroes, sync writers and readers so we can do that write
     * safely from the CPU. */
@@ -382,34 +470,47 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_device *dev = agx_device(pctx->screen);
    struct agx_query *query = (struct agx_query *)pquery;
 
-   ctx->dirty |= AGX_DIRTY_QUERY;
-
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
       ctx->occlusion_query = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_PRIMITIVES_GENERATED:
+      if (query->index >= ARRAY_SIZE(ctx->prims_generated))
+         return false;
       ctx->prims_generated[query->index] = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+      if (query->index >= ARRAY_SIZE(ctx->tf_prims_generated))
+         return false;
       ctx->tf_prims_generated[query->index] = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+      if (query->index >= ARRAY_SIZE(ctx->tf_overflow))
+         return false;
       ctx->tf_overflow[query->index] = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
       ctx->tf_any_overflow = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_TIME_ELAPSED:
       ctx->time_elapsed = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
-      assert(query->index < ARRAY_SIZE(ctx->pipeline_statistics));
+      if (query->index >= ARRAY_SIZE(ctx->pipeline_statistics))
+         return false;
       ctx->pipeline_statistics[query->index] = NULL;
+      ctx->dirty |= AGX_DIRTY_QUERY;
       return true;
    case PIPE_QUERY_TIMESTAMP: {
+      ctx->dirty |= AGX_DIRTY_QUERY;
       /* Sync any prior unretired writers/readers of this query before
        * overwriting the CPU timestamp and attaching current batches (matching
        * agx_begin_query()). */
@@ -669,17 +770,22 @@ agx_get_query_result_resource_cpu(struct agx_context *ctx,
          return;
    }
 
-   /* Clamp to type, arb_query_buffer_object-qbo tests */
+   /* Clamp to type, arb_query_buffer_object-qbo tests.
+    * Query results are non-negative unsigned 64-bit values; clamp to the
+    * maximum representable value of the destination type without wrapping
+    * values > INT64_MAX negative. */
    if (result_type == PIPE_QUERY_TYPE_U32) {
-      result.u32 = MIN2(result.u64, u_uintN_max(32));
+      result.u32 = MIN2(result.u64, (uint64_t)UINT32_MAX);
    } else if (result_type == PIPE_QUERY_TYPE_I32) {
-      int64_t x = result.u64;
-      x = MAX2(MIN2(x, u_intN_max(32)), u_intN_min(32));
-      result.u32 = x;
+      result.u32 = MIN2(result.u64, (uint64_t)INT32_MAX);
+   } else if (result_type == PIPE_QUERY_TYPE_I64) {
+      result.u64 = MIN2(result.u64, (uint64_t)INT64_MAX);
    }
 
-   tc_buffer_write(&ctx->base, resource, offset,
-                   result_type_size(result_type), &result.u64);
+   const unsigned size = result_type_size(result_type);
+   tc_buffer_write(&ctx->base, resource, offset, size,
+                   size == 4 ? (const void *)&result.u32
+                             : (const void *)&result.u64);
 }
 
 static void agx_add_query_reader_to_batch(struct agx_batch *batch,
@@ -734,6 +840,10 @@ agx_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *q,
 {
    struct agx_query *query = (struct agx_query *)q;
    struct agx_context *ctx = agx_context(pipe);
+   const unsigned size = result_type_size(result_type);
+
+   if (!resource || offset > resource->width0 || size > resource->width0 - offset)
+      return;
 
    /* Try to copy on the GPU */
    if (!agx_get_query_result_resource_gpu(ctx, query, flags, result_type, index,
