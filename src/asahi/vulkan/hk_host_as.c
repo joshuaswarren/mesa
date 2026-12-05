@@ -88,6 +88,18 @@ hk_host_as_stage_layout(const VkAccelerationStructureGeometryKHR *g,
       uint64_t vertex_bytes = 0;
       if (!stage_strided_span(vertex_count, t->vertexStride, fmt, &vertex_bytes))
          return false;
+      uint64_t first_vertex_bytes = 0;
+      uint64_t vertex_src_offset = 0;
+      uint64_t vertex_src_end = 0;
+      if (__builtin_mul_overflow((uint64_t)r->firstVertex, t->vertexStride,
+                                 &first_vertex_bytes) ||
+          __builtin_add_overflow(
+             first_vertex_bytes,
+             indexed ? UINT64_C(0) : (uint64_t)r->primitiveOffset,
+             &vertex_src_offset) ||
+          __builtin_add_overflow(vertex_src_offset, vertex_bytes,
+                                 &vertex_src_end))
+         return false;
       next_layout.vertex_count = vertex_count;
       next_layout.vertices = cur;
       if (!stage_advance(&cur, vertex_bytes))

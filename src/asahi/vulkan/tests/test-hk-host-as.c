@@ -165,9 +165,35 @@ static void check_triangle_overflow(void)
    g.geometry.triangles.indexData.hostAddress = indices;
    g.geometry.triangles.transformData.hostAddress = xform;
    g.geometry.triangles.maxVertex = 2;
-   bytes = UINT64_MAX - 511; /* 256B for vertices + 256B for indices overflows at transform */
+   bytes = UINT64_MAX - 767; /* 256B vertices + 256B indices leaves <256B, overflowing at transform */
    assert(!hk_host_as_stage_layout(&g, &r, &l, &bytes));
-   assert(bytes == UINT64_MAX - 511);
+   assert(bytes == UINT64_MAX - 767);
+
+   /* Indexed single-vertex range (firstVertex == maxVertex > 0) with overflowing
+    * firstVertex * vertexStride must be rejected even though (vertex_count - 1) == 0. */
+   g.geometry.triangles.maxVertex = 3;
+   g.geometry.triangles.vertexStride = (UINT64_C(1) << 63) + 16;
+   g.geometry.triangles.transformData.hostAddress = NULL;
+   r.firstVertex = 3;
+   bytes = 256;
+   assert(!hk_host_as_stage_layout(&g, &r, &l, &bytes));
+   assert(bytes == 256);
+
+   /* Wraparound to 0 on firstVertex * vertexStride (2 * (1 << 63)). */
+   g.geometry.triangles.maxVertex = 2;
+   g.geometry.triangles.vertexStride = UINT64_C(1) << 63;
+   r.firstVertex = 2;
+   assert(!hk_host_as_stage_layout(&g, &r, &l, &bytes));
+   assert(bytes == 256);
+
+   /* Overflow when adding primitiveOffset + vertex_bytes on non-indexed triangles. */
+   g.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+   g.geometry.triangles.indexData.hostAddress = NULL;
+   g.geometry.triangles.vertexStride = UINT64_MAX - 32;
+   r.firstVertex = 1;
+   r.primitiveOffset = 64;
+   assert(!hk_host_as_stage_layout(&g, &r, &l, &bytes));
+   assert(bytes == 256);
 }
 
 static void check_aabb_instance_overflow(void)
