@@ -143,7 +143,7 @@ struct ail_layout {
     * is not actually used for imageMipTailStride due to complications with
     * standard sparse block sizes.
     */
-   uint32_t mip_tail_stride;
+   uint64_t mip_tail_stride;
 
    /* Offset of the start of the compression metadata buffer */
    uint64_t metadata_offset_B;
@@ -662,16 +662,16 @@ ail_bytes_to_pages(uint64_t x_B)
  * Map a logical page of the image (i.e. page = logical address / page_size) to
  * a word-index into the sparse table.
  */
-static inline unsigned
-ail_page_to_sparse_index_el(const struct ail_layout *layout, unsigned z,
-                            unsigned page)
+static inline uint64_t
+ail_page_to_sparse_index_el(const struct ail_layout *layout, uint64_t z,
+                            uint64_t page)
 {
-   unsigned z_base = z * layout->sparse_folios_per_layer;
-   unsigned folio = page / AIL_PAGES_PER_FOLIO;
-   unsigned index_in_folio = page % AIL_PAGES_PER_FOLIO;
-   unsigned idx = ((z_base + folio) * AIL_FOLIO_SIZE_EL) + index_in_folio;
+   uint64_t z_base = z * layout->sparse_folios_per_layer;
+   uint64_t folio = page / AIL_PAGES_PER_FOLIO;
+   uint64_t index_in_folio = page % AIL_PAGES_PER_FOLIO;
+   uint64_t idx = ((z_base + folio) * AIL_FOLIO_SIZE_EL) + index_in_folio;
 
-   assert(((uint64_t)idx * AIL_SPARSE_ELSIZE_B) < layout->sparse_table_size_B);
+   assert((idx * AIL_SPARSE_ELSIZE_B) < layout->sparse_table_size_B);
    return idx;
 }
 

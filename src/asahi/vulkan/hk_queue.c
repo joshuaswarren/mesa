@@ -1032,7 +1032,7 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
             break;
 
          const uint64_t page_in_layer = target_page % layer_stride_page;
-         const unsigned idx =
+         const uint64_t idx =
             ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
          agx_pack(map + idx, SPARSE_BLOCK, cfg) {
@@ -1165,14 +1165,14 @@ hk_sparse_image_opaque_bind_memory(
                    "must bind whole miptail... maybe...");
 
             const struct ail_layout *layout = &plane->layout;
-            unsigned tail_offset_B =
+            uint64_t tail_offset_B =
                layout->level_offsets_B[layout->mip_tail_first_lod];
 
             for (unsigned z = 0; z < layout->depth_px; ++z) {
                uint64_t image_offs =
-                  tail_offset_B + (z * layout->layer_stride_B);
+                  tail_offset_B + ((uint64_t)z * layout->layer_stride_B);
                uint64_t mem_offs = bind->pBinds[i].memoryOffset +
-                                   (z * layout->mip_tail_stride);
+                                   ((uint64_t)z * layout->mip_tail_stride);
 
                hk_add_bind(&b, mem, image_offs, layout->mip_tail_stride,
                            mem_offs);

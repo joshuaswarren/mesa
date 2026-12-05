@@ -2472,7 +2472,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    src_height =
       DIV_ROUND_UP(src_height, util_format_get_blockheight(layout->format));
 
-   uint32_t src_pitch = src_width * blocksize_B;
+   uint64_t src_pitch = (uint64_t)src_width * blocksize_B;
 
    unsigned start_layer = (dst_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -2483,12 +2483,17 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
 
    unsigned level = info->imageSubresource.mipLevel;
    uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
-   uint32_t dst_layer_stride = layout->layer_stride_B;
-   uint32_t src_layer_stride = copy_memcpy
-                                  ? ail_get_level_size_B(layout, level)
-                                  : (src_width * src_height * blocksize_B);
+   uint64_t level_size = ail_get_level_size_B(layout, level);
+   uint64_t dst_layer_stride = layout->layer_stride_B;
+   uint64_t src_layer_stride = copy_memcpy
+                                  ? level_size
+                                  : (src_pitch * (uint64_t)src_height);
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
+
+   if ((tiled && !copy_memcpy && src_pitch > UINT32_MAX) ||
+       (copy_memcpy && (uint64_t)(size_t)level_size != level_size))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    char *dst = hk_image_plane_map(&dst_image->planes[plane]);
    if (!dst)
@@ -2499,17 +2504,19 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    for (unsigned layer = 0; layer < layers;
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
       if (copy_memcpy) {
-         memcpy(dst, src, ail_get_level_size_B(layout, level));
+         memcpy(dst, src, (size_t)level_size);
       } else if (!tiled) {
-         uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t dst_pitch = ail_get_linear_stride_B(layout, level);
          /*TODO:comp*/
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * (y + offset.y) + offset.x * blocksize_B,
-                   src + src_pitch * y, extent.width * blocksize_B);
+            memcpy(dst + dst_pitch * (uint64_t)(y + offset.y) +
+                      (uint64_t)offset.x * blocksize_B,
+                   src + src_pitch * (uint64_t)y,
+                   (size_t)extent.width * blocksize_B);
          }
       } else {
-         ail_tile(dst, (void *)src, layout, level, src_pitch, offset.x,
-                  offset.y, extent.width, extent.height);
+         ail_tile(dst, (void *)src, layout, level, (unsigned)src_pitch,
+                  offset.x, offset.y, extent.width, extent.height);
       }
    }
 
@@ -2560,7 +2567,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    dst_height =
       DIV_ROUND_UP(dst_height, util_format_get_blockheight(layout->format));
 
-   uint32_t dst_pitch = dst_width * blocksize_B;
+   uint64_t dst_pitch = (uint64_t)dst_width * blocksize_B;
 
    unsigned start_layer = (src_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -2571,13 +2578,18 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    unsigned level = info->imageSubresource.mipLevel;
 
    uint64_t image_offset = ail_get_layer_level_B(layout, start_layer, level);
-   uint32_t src_layer_stride = layout->layer_stride_B;
-   uint32_t dst_layer_stride = copy_memcpy
-                                  ? ail_get_level_size_B(layout, level)
-                                  : (dst_width * dst_height * blocksize_B);
+   uint64_t level_size = ail_get_level_size_B(layout, level);
+   uint64_t src_layer_stride = layout->layer_stride_B;
+   uint64_t dst_layer_stride = copy_memcpy
+                                  ? level_size
+                                  : (dst_pitch * (uint64_t)dst_height);
 
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
+
+   if ((tiled && !copy_memcpy && dst_pitch > UINT32_MAX) ||
+       (copy_memcpy && (uint64_t)(size_t)dst_layer_stride != dst_layer_stride))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const char *src = hk_image_plane_map(&src_image->planes[plane]);
    if (!src)
@@ -2589,18 +2601,20 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
 
       if (copy_memcpy) {
-         memcpy(dst, src, dst_layer_stride);
+         memcpy(dst, src, (size_t)dst_layer_stride);
       } else if (!tiled) {
          /* TODO: comp */
-         uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t src_pitch = ail_get_linear_stride_B(layout, level);
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * y,
-                   src + src_pitch * (y + offset.y) + offset.x * blocksize_B,
-                   extent.width * blocksize_B);
+            memcpy(dst + dst_pitch * (uint64_t)y,
+                   src + src_pitch * (uint64_t)(y + offset.y) +
+                      (uint64_t)offset.x * blocksize_B,
+                   (size_t)extent.width * blocksize_B);
          }
       } else {
          ail_detile((void *)src, dst, layout, info->imageSubresource.mipLevel,
-                    dst_pitch, offset.x, offset.y, extent.width, extent.height);
+                    (unsigned)dst_pitch, offset.x, offset.y, extent.width,
+                    extent.height);
       }
    }
 
@@ -2658,8 +2672,8 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                                  ? dst_offset.z
                                  : info->dstSubresource.baseArrayLayer;
 
-   uint32_t src_layer_stride = src_layout->layer_stride_B;
-   uint32_t dst_layer_stride = dst_layout->layer_stride_B;
+   uint64_t src_layer_stride = src_layout->layer_stride_B;
+   uint64_t dst_layer_stride = dst_layout->layer_stride_B;
 
    uint32_t dst_block_B = util_format_get_blocksize(dst_layout->format);
    uint32_t src_block_B = util_format_get_blocksize(src_layout->format);
@@ -2674,6 +2688,16 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    bool dst_tiled = ail_is_level_twiddled_uncompressed(
       dst_layout, info->dstSubresource.mipLevel);
 
+   if (copy_memcpy) {
+      uint64_t src_size =
+         ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
+      uint64_t dst_size =
+         ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
+      assert(src_size == dst_size);
+      if (src_size != dst_size || (uint64_t)(size_t)src_size != src_size)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    const char *src = hk_image_plane_map(&src_image->planes[src_plane]);
    char *dst = hk_image_plane_map(&dst_image->planes[dst_plane]);
    if (!src || !dst)
@@ -2685,27 +2709,23 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
 
       if (copy_memcpy) {
-         uint32_t src_size =
+         uint64_t src_size =
             ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
-         uint32_t dst_size =
-            ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
-
-         assert(src_size == dst_size);
-         memcpy(dst, src, src_size);
+         memcpy(dst, src, (size_t)src_size);
       } else if (!src_tiled && !dst_tiled) {
          /* TODO comp */
-         uint32_t src_pitch =
+         uint64_t src_pitch =
             ail_get_linear_stride_B(src_layout, info->srcSubresource.mipLevel);
 
-         uint32_t dst_pitch =
+         uint64_t dst_pitch =
             ail_get_linear_stride_B(dst_layout, info->dstSubresource.mipLevel);
 
          for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * (y + dst_offset.y) +
-                      dst_offset.x * dst_block_B,
-                   src + src_pitch * (y + src_offset.y) +
-                      src_offset.x * src_block_B,
-                   extent.width * src_block_B);
+            memcpy(dst + dst_pitch * (uint64_t)(y + dst_offset.y) +
+                      (uint64_t)dst_offset.x * dst_block_B,
+                   src + src_pitch * (uint64_t)(y + src_offset.y) +
+                      (uint64_t)src_offset.x * src_block_B,
+                   (size_t)extent.width * src_block_B);
          }
       } else if (!src_tiled) {
          UNREACHABLE("todo");
@@ -2738,13 +2758,18 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
             block_width = block_height = MIN2(block_width, 32);
          }
 
-         uint32_t temp_pitch = block_width * src_block_B;
-         size_t temp_tile_size = temp_pitch * (src_offset.y + extent.height);
+         uint64_t temp_pitch = (uint64_t)block_width * src_block_B;
+         if (temp_pitch == 0 || temp_pitch > UINT32_MAX ||
+             block_height > SIZE_MAX / temp_pitch)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         size_t temp_tile_size = (size_t)temp_pitch * block_height;
 
          /* Work tile-by-tile, holding the unswizzled tile in a temporary
           * buffer.
           */
          char *temp_tile = malloc(temp_tile_size);
+         if (!temp_tile)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
          for (unsigned by = src_offset.y / block_height;
               by * block_height < src_offset.y + extent.height; by++) {
@@ -2762,9 +2787,11 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                   src_x_start;
 
                ail_detile((void *)src, temp_tile, src_layout, src_level,
-                          temp_pitch, src_x_start, src_y_start, width, height);
-               ail_tile(dst, temp_tile, dst_layout, dst_level, temp_pitch,
-                        dst_x_start, dst_y_start, width, height);
+                          (unsigned)temp_pitch, src_x_start, src_y_start, width,
+                          height);
+               ail_tile(dst, temp_tile, dst_layout, dst_level,
+                        (unsigned)temp_pitch, dst_x_start, dst_y_start, width,
+                        height);
             }
          }
 
