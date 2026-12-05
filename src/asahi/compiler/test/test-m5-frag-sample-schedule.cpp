@@ -18,7 +18,7 @@ struct frag_schedule_shader {
 };
 
 static void
-frag_shader_init(frag_schedule_shader *s, bool loop)
+frag_shader_init(frag_schedule_shader *s, bool loop, bool split_entry = false)
 {
    s->mem = ralloc_context(NULL);
    s->key = {};
@@ -42,6 +42,9 @@ frag_shader_init(frag_schedule_shader *s, bool loop)
       agx_block_add_successor(s->body, latch);
       agx_block_add_successor(s->body, exit);
       agx_block_add_successor(latch, s->body);
+   } else if (split_entry) {
+      s->body = agx_test_block(s->b->shader);
+      agx_block_add_successor(s->entry, s->body);
    }
 }
 
@@ -132,7 +135,7 @@ TEST(M5FragSampleSchedule, LoopSamplesHoistInsideOccupancyCap)
 TEST(M5FragSampleSchedule, StepDownWindowFitsTightOccupancyCap)
 {
    frag_schedule_shader s;
-   frag_shader_init(&s, false);
+   frag_shader_init(&s, false, true);
    /* 26 live 32-bit values = 52 halves + coords(4) + reserved(12) = 68 halves.
     * Hoisting all 8 vec4 loads at once needs 68 + 64 = 132 > 96, while
     * bounded loads_in_flight step-down (window=2) fits strictly inside 1024T. */

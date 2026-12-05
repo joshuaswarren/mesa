@@ -3595,21 +3595,54 @@ agx_ilp_schedule(agx_context *ctx)
             const signed m5_eff_slack =
                m5_ra_cap > ra_peak ? MIN2(m5_strict_slack, m5_ra_cap - ra_peak) : 0;
             if (m5_frag_has_headroom && m5_eff_slack > 0 && ra_size16) {
-               static const unsigned windows[] = {6, 4, 2};
-               const uint8_t *step_sizes =
-                  frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
-               const signed step_ra_peak =
-                  ilp_block_ra_demand(ctx, block, step_sizes, memctx);
-               const signed m5_step_cap = m5_frag_step_cap;
-               const signed m5_step_slack =
-                  m5_step_cap > step_ra_peak
-                     ? MIN2(m5_eff_slack, m5_step_cap - step_ra_peak)
-                     : 0;
-               if (m5_step_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM) {
-                  unsigned pbr_device_loads = 0;
-                  if (!m5_fragment_loop_samples)
-                     ilp_block_compute_loads(block, &pbr_device_loads);
+               unsigned pbr_device_loads = 0;
+               if (!m5_fragment_loop_samples)
+                  ilp_block_compute_loads(block, &pbr_device_loads);
+               if (!m5_fragment_loop_samples) {
                   if (pbr_device_loads >= 2) {
+                     scheduled = ilp_schedule_block(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        16 * alu_latency, m5_eff_slack, m5_ra_cap, ra_size16,
+                        false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                        AGX_ILP_FS_HOIST_SAMPLES, false, true, false, false,
+                        false, true, false, false, false, true, false,
+                        &dag_state);
+                  }
+                  if (!scheduled) {
+                     scheduled = ilp_schedule_block(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        16 * alu_latency, m5_eff_slack, m5_ra_cap, ra_size16,
+                        false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                        AGX_ILP_FS_HOIST_SAMPLES, false, false, false, false,
+                        false, true, false, false, false, true, false,
+                        &dag_state);
+                  }
+               }
+               if (!scheduled) {
+                  static const unsigned windows[] = {6, 4, 2};
+                  const uint8_t *step_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  const signed step_ra_peak =
+                     ilp_block_ra_demand(ctx, block, step_sizes, memctx);
+                  const signed m5_step_cap = m5_frag_step_cap;
+                  const signed m5_step_slack =
+                     m5_step_cap > step_ra_peak
+                        ? MIN2(m5_eff_slack, m5_step_cap - step_ra_peak)
+                        : 0;
+                  if (m5_step_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM) {
+                     if (pbr_device_loads >= 2) {
+                        for (unsigned w = 0;
+                             w < ARRAY_SIZE(windows) && !scheduled;
+                             ++w) {
+                           scheduled = ilp_schedule_block(
+                              ctx, block, memctx, native_uniforms, alu_latency,
+                              16 * alu_latency, m5_step_slack, m5_step_cap,
+                              step_sizes, false, true, AGX_ILP_FS_SAMPLE_HALVES,
+                              windows[w], false, true, true, false, false, true,
+                              false, false, false, true, false, &dag_state);
+                        }
+                     }
+
                      for (unsigned w = 0;
                           w < ARRAY_SIZE(windows) && !scheduled;
                           ++w) {
@@ -3617,20 +3650,9 @@ agx_ilp_schedule(agx_context *ctx)
                            ctx, block, memctx, native_uniforms, alu_latency,
                            16 * alu_latency, m5_step_slack, m5_step_cap,
                            step_sizes, false, true, AGX_ILP_FS_SAMPLE_HALVES,
-                           windows[w], false, true, true, false, false, true,
+                           windows[w], false, false, true, false, false, true,
                            false, false, false, true, false, &dag_state);
                      }
-                  }
-
-                  for (unsigned w = 0;
-                       w < ARRAY_SIZE(windows) && !scheduled;
-                       ++w) {
-                     scheduled = ilp_schedule_block(
-                        ctx, block, memctx, native_uniforms, alu_latency,
-                        16 * alu_latency, m5_step_slack, m5_step_cap,
-                        step_sizes, false, true, AGX_ILP_FS_SAMPLE_HALVES,
-                        windows[w], false, false, true, false, false, true,
-                        false, false, false, true, false, &dag_state);
                   }
                }
             }
@@ -3704,26 +3726,37 @@ agx_ilp_schedule(agx_context *ctx)
                 (fallback_sizes && fallback_cap > 0 && fallback_slack > 0)) {
                if (m5_fragment_ilp) {
                   if (m5_frag_has_headroom) {
-                     const uint8_t *fb_step_sizes =
-                        frag_step_ra_size16 ? frag_step_ra_size16 : fallback_sizes;
-                     const signed fb_step_peak =
-                        ilp_block_ra_demand(ctx, block, fb_step_sizes, memctx);
-                     const signed fb_cap = m5_frag_step_cap;
-                     const signed fb_slack =
-                        fb_cap > fb_step_peak
-                           ? MIN2(fallback_slack, fb_cap - fb_step_peak)
-                           : 0;
-                     static const unsigned windows[] = {6, 4, 2};
-                     for (unsigned w = 0;
-                          w < ARRAY_SIZE(windows) && !scheduled &&
-                          fb_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
-                          ++w) {
+                     if (!m5_fragment_loop_samples) {
                         scheduled = ilp_schedule_block(
                            ctx, block, memctx, native_uniforms, alu_latency,
-                           16 * alu_latency, fb_slack, fb_cap, fb_step_sizes,
-                           false, true, AGX_ILP_FS_SAMPLE_HALVES, windows[w],
-                           false, false, true, false, false, false, false,
+                           16 * alu_latency, fallback_slack, fallback_cap,
+                           fallback_sizes, false, true,
+                           AGX_ILP_FS_SAMPLE_HALVES, AGX_ILP_FS_HOIST_SAMPLES,
+                           false, false, false, false, false, false, false,
                            false, false, true, false, &dag_state);
+                     }
+                     if (!scheduled) {
+                        const uint8_t *fb_step_sizes =
+                           frag_step_ra_size16 ? frag_step_ra_size16 : fallback_sizes;
+                        const signed fb_step_peak =
+                           ilp_block_ra_demand(ctx, block, fb_step_sizes, memctx);
+                        const signed fb_cap = m5_frag_step_cap;
+                        const signed fb_slack =
+                           fb_cap > fb_step_peak
+                              ? MIN2(fallback_slack, fb_cap - fb_step_peak)
+                              : 0;
+                        static const unsigned windows[] = {6, 4, 2};
+                        for (unsigned w = 0;
+                             w < ARRAY_SIZE(windows) && !scheduled &&
+                             fb_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
+                             ++w) {
+                           scheduled = ilp_schedule_block(
+                              ctx, block, memctx, native_uniforms, alu_latency,
+                              16 * alu_latency, fb_slack, fb_cap, fb_step_sizes,
+                              false, true, AGX_ILP_FS_SAMPLE_HALVES, windows[w],
+                              false, false, true, false, false, false, false,
+                              false, false, true, false, &dag_state);
+                        }
                      }
                   }
                } else {
