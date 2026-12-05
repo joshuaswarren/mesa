@@ -1,0 +1,767 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+/* Under the no-op DRM shim with the M5 kernel's submission checks
+ * (ASAHI_SHIM_M5_EXPECT_VALID=1): when transform feedback runs through a
+ * passthrough geometry shader on M5 (because the vertex shader writes an SSBO,
+ * so agx_xfb_cpu_draw() does not apply and agx_swtnl_draw() handles the stage
+ * on the CPU), the passthrough GS must retain pipe_stream_output_info so the
+ * draw module captures the transform feedback buffer alongside the SSBO
+ * writes, and the inner flat-shaded render must compile and validate cleanly.
+ */
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "asahi/compiler/agx_compile.h"
+#include "compiler/nir/nir_builder.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "util/driconf.h"
+#include "util/u_inlines.h"
+#include "util/xmlconfig.h"
+#include "agx_public.h"
+#include "agx_state.h"
+
+#define CHECK(expr)                                                            \
+   do {                                                                        \
+      if (!(expr)) {                                                           \
+         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);            \
+         exit(1);                                                              \
+      }                                                                        \
+   } while (0)
+
+#define SIZE 64
+
+static void *
+create_vs_ssbo_xfb(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl xfb + ssbo VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *in_col = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_color");
+   in_col->data.location = VERT_ATTRIB_GENERIC1;
+   in_col->data.driver_location = 1;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+   out_pos->data.explicit_xfb_buffer = 1;
+   out_pos->data.xfb.buffer = 0;
+   out_pos->data.xfb.stride = 32;
+   out_pos->data.explicit_offset = 1;
+   out_pos->data.offset = 0;
+
+   nir_variable *out_col = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+   out_col->data.location = VARYING_SLOT_VAR0;
+   out_col->data.driver_location = 1;
+   out_col->data.interpolation = INTERP_MODE_FLAT;
+   out_col->data.explicit_xfb_buffer = 1;
+   out_col->data.xfb.buffer = 0;
+   out_col->data.xfb.stride = 32;
+   out_col->data.explicit_offset = 1;
+   out_col->data.offset = 16;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_def *col = nir_load_var(&b, in_col);
+   nir_store_var(&b, out_pos, pos, 0xf);
+   nir_store_var(&b, out_col, col, 0xf);
+
+   b.shader->info.num_ssbos = 1;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *base = nir_imul_imm(&b, vid, 32);
+   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), base,
+                  .write_mask = 0xf, .align_mul = 16);
+   nir_store_ssbo(&b, col, nir_imm_int(&b, 0), nir_iadd_imm(&b, base, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 8;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+      .stream_output = {
+         .num_outputs = 2,
+         .stride = {8, 0, 0, 0},
+         .output = {
+            {
+               .register_index = 0,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 0,
+               .stream = 0,
+            },
+            {
+               .register_index = 1,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 4,
+               .stream = 0,
+            },
+         },
+      },
+   };
+
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_fs_flat(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 flat FS");
+
+   nir_variable *in_col = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "color");
+   in_col->data.location = VARYING_SLOT_VAR0;
+   in_col->data.driver_location = 0;
+   in_col->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_variable *out_col = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "g_color");
+   out_col->data.location = FRAG_RESULT_DATA0;
+   out_col->data.driver_location = 0;
+
+   nir_store_var(&b, out_col, nir_load_var(&b, in_col), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *fs = pipe->create_fs_state(pipe, &state);
+   CHECK(fs);
+   return fs;
+}
+
+static void *
+create_fs_const(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 const FS");
+
+   nir_variable *out_col = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "g_color");
+   out_col->data.location = FRAG_RESULT_DATA0;
+   out_col->data.driver_location = 0;
+
+   nir_store_var(&b, out_col, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *fs = pipe->create_fs_state(pipe, &state);
+   CHECK(fs);
+   return fs;
+}
+
+static void *
+create_vs_clip8_viewport_ssbo_xfb(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl clip8 + viewport VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_variable *out_clip = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_float_type(), 8, 0), "gl_ClipDistance");
+   out_clip->data.location = VARYING_SLOT_CLIP_DIST0;
+   out_clip->data.driver_location = 1;
+   out_clip->data.compact = 1;
+   out_clip->data.explicit_xfb_buffer = 1;
+   out_clip->data.xfb.buffer = 0;
+   out_clip->data.xfb.stride = 36;
+   out_clip->data.explicit_offset = 1;
+   out_clip->data.offset = 0;
+
+   nir_variable *out_vp = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_int_type(), "gl_ViewportIndex");
+   out_vp->data.location = VARYING_SLOT_VIEWPORT;
+   out_vp->data.driver_location = 3;
+   out_vp->data.interpolation = INTERP_MODE_FLAT;
+   out_vp->data.explicit_xfb_buffer = 1;
+   out_vp->data.xfb.buffer = 0;
+   out_vp->data.xfb.stride = 36;
+   out_vp->data.explicit_offset = 1;
+   out_vp->data.offset = 32;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_deref_instr *elem =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, out_clip), i);
+      nir_store_deref(&b, elem, nir_imm_float(&b, (float)(i + 1)), 0x1);
+   }
+   nir_store_var(&b, out_vp, nir_imm_int(&b, 7), 0x1);
+
+   b.shader->info.num_ssbos = 1;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 9;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+      .stream_output = {
+         .num_outputs = 3,
+         .stride = {9, 0, 0, 0},
+         .output = {
+            {
+               .register_index = 1,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 0,
+               .stream = 0,
+            },
+            {
+               .register_index = 2,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 4,
+               .stream = 0,
+            },
+            {
+               .register_index = 3,
+               .start_component = 0,
+               .num_components = 1,
+               .output_buffer = 0,
+               .dst_offset = 8,
+               .stream = 0,
+            },
+         },
+      },
+   };
+
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_vs_layer_user_ssbo_xfb(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl layer + var0 VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_variable *out_layer = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_int_type(), "gl_Layer");
+   out_layer->data.location = VARYING_SLOT_LAYER;
+   out_layer->data.driver_location = 1;
+   out_layer->data.interpolation = INTERP_MODE_FLAT;
+   out_layer->data.explicit_xfb_buffer = 1;
+   out_layer->data.xfb.buffer = 0;
+   out_layer->data.xfb.stride = 20;
+   out_layer->data.explicit_offset = 1;
+   out_layer->data.offset = 0;
+
+   nir_variable *out_user = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "user_val");
+   out_user->data.location = VARYING_SLOT_VAR0;
+   out_user->data.driver_location = 2;
+   out_user->data.interpolation = INTERP_MODE_FLAT;
+   out_user->data.explicit_xfb_buffer = 1;
+   out_user->data.xfb.buffer = 0;
+   out_user->data.xfb.stride = 20;
+   out_user->data.explicit_offset = 1;
+   out_user->data.offset = 4;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+   nir_store_var(&b, out_layer, nir_imm_int(&b, 5), 0x1);
+   nir_store_var(&b, out_user,
+                 nir_imm_vec4(&b, 11.0f, 22.0f, 33.0f, 44.0f), 0xf);
+
+   b.shader->info.num_ssbos = 1;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 5;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+      .stream_output = {
+         .num_outputs = 2,
+         .stride = {5, 0, 0, 0},
+         .output = {
+            {
+               .register_index = 1,
+               .start_component = 0,
+               .num_components = 1,
+               .output_buffer = 0,
+               .dst_offset = 0,
+               .stream = 0,
+            },
+            {
+               .register_index = 2,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 1,
+               .stream = 0,
+            },
+         },
+      },
+   };
+
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_vs_layer_clip_simple_xfb(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 simple layer + clip0 VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_variable *out_layer = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_int_type(), "gl_Layer");
+   out_layer->data.location = VARYING_SLOT_LAYER;
+   out_layer->data.driver_location = 1;
+   out_layer->data.interpolation = INTERP_MODE_FLAT;
+   out_layer->data.explicit_xfb_buffer = 1;
+   out_layer->data.xfb.buffer = 0;
+   out_layer->data.xfb.stride = 8;
+   out_layer->data.explicit_offset = 1;
+   out_layer->data.offset = 0;
+
+   nir_variable *out_clip = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      glsl_array_type(glsl_float_type(), 1, 0), "gl_ClipDistance");
+   out_clip->data.location = VARYING_SLOT_CLIP_DIST0;
+   out_clip->data.driver_location = 2;
+   out_clip->data.compact = 1;
+   out_clip->data.explicit_xfb_buffer = 1;
+   out_clip->data.xfb.buffer = 0;
+   out_clip->data.xfb.stride = 8;
+   out_clip->data.explicit_offset = 1;
+   out_clip->data.offset = 4;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+   nir_store_var(&b, out_layer, nir_imm_int(&b, 3), 0x1);
+   nir_deref_instr *clip0 =
+      nir_build_deref_array_imm(&b, nir_build_deref_var(&b, out_clip), 0);
+   nir_store_deref(&b, clip0, nir_imm_float(&b, -1.0f), 0x1);
+
+   b.shader->info.clip_distance_array_size = 1;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 2;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+      .stream_output = {
+         .num_outputs = 2,
+         .stride = {2, 0, 0, 0},
+         .output = {
+            {
+               .register_index = 1,
+               .start_component = 0,
+               .num_components = 1,
+               .output_buffer = 0,
+               .dst_offset = 0,
+               .stream = 0,
+            },
+            {
+               .register_index = 2,
+               .start_component = 0,
+               .num_components = 1,
+               .output_buffer = 0,
+               .dst_offset = 1,
+               .stream = 0,
+            },
+         },
+      },
+   };
+
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+int
+main(void)
+{
+   const char *chip = getenv("ASAHI_SHIM_CHIP");
+   CHECK(chip);
+
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   CHECK(fd >= 0);
+   static const driOptionDescription descriptions[] = {
+#include "driinfo_asahi.h"
+   };
+   driOptionCache info, options;
+   driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
+   struct pipe_screen_config config = {
+      .options = &options,
+      .options_info = &info,
+   };
+   struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
+   CHECK(screen);
+   CHECK(agx_chip_g17_m5(agx_device(screen)->chip));
+   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   CHECK(pipe);
+
+   void *vs = create_vs_ssbo_xfb(pipe);
+   void *fs = create_fs_flat(pipe);
+   pipe->bind_vs_state(pipe, vs);
+   pipe->bind_fs_state(pipe, fs);
+
+   struct pipe_vertex_element ve[2] = {
+      {
+         .src_offset = 0,
+         .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_stride = 32,
+         .vertex_buffer_index = 0,
+      },
+      {
+         .src_offset = 16,
+         .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_stride = 32,
+         .vertex_buffer_index = 0,
+      },
+   };
+   void *elements = pipe->create_vertex_elements_state(pipe, 2, ve);
+   struct pipe_blend_state blend = {.rt[0].colormask = PIPE_MASK_RGBA};
+   void *blend_state = pipe->create_blend_state(pipe, &blend);
+   struct pipe_depth_stencil_alpha_state zsa = {0};
+   void *zsa_state = pipe->create_depth_stencil_alpha_state(pipe, &zsa);
+   struct pipe_rasterizer_state raster = {
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .clip_halfz = true,
+   };
+   void *raster_state = pipe->create_rasterizer_state(pipe, &raster);
+   CHECK(elements && blend_state && zsa_state && raster_state);
+
+   pipe->bind_vertex_elements_state(pipe, elements);
+   pipe->bind_blend_state(pipe, blend_state);
+   pipe->bind_depth_stencil_alpha_state(pipe, zsa_state);
+   pipe->bind_rasterizer_state(pipe, raster_state);
+   pipe->set_sample_mask(pipe, ~0);
+   struct pipe_viewport_state viewport = {
+      .scale = {SIZE / 2, SIZE / 2, 1},
+      .translate = {SIZE / 2, SIZE / 2, 0},
+   };
+   pipe->set_viewport_states(pipe, 0, 1, &viewport);
+
+   const float in_data[3 * 8] = {
+      -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+       3.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+      -1.0f,  3.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+   };
+   struct pipe_resource *vbo = pipe_buffer_create(
+      screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(in_data));
+   struct pipe_resource *ssbo_buf = pipe_buffer_create(
+      screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, sizeof(in_data));
+   struct pipe_resource *xfb_buf = pipe_buffer_create(
+      screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, sizeof(in_data));
+   CHECK(vbo && ssbo_buf && xfb_buf);
+
+   pipe_buffer_write(pipe, vbo, 0, sizeof(in_data), in_data);
+   const float zeros[3 * 8] = {0};
+   pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+   pipe_buffer_write(pipe, xfb_buf, 0, sizeof(zeros), zeros);
+
+   struct pipe_vertex_buffer vb = {.buffer.resource = vbo};
+   pipe->set_vertex_buffers(pipe, 1, &vb);
+
+   struct pipe_shader_buffer ssbo = {
+      .buffer = ssbo_buf,
+      .buffer_size = sizeof(in_data),
+   };
+   pipe->set_shader_buffers(pipe, MESA_SHADER_VERTEX, 0, 1, &ssbo, 0x1);
+
+   struct pipe_stream_output_target *so =
+      pipe->create_stream_output_target(pipe, xfb_buf, 0, sizeof(in_data));
+   CHECK(so);
+   uint32_t offset = 0;
+   pipe->set_stream_output_targets(pipe, 1, &so, &offset, MESA_PRIM_TRIANGLES);
+
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = SIZE,
+      .height0 = SIZE,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *colour = screen->resource_create(screen, &templ);
+   CHECK(colour);
+   struct pipe_framebuffer_state fb = {
+      .width = SIZE,
+      .height = SIZE,
+      .layers = 1,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = colour, .format = colour->format},
+   };
+   pipe->set_framebuffer_state(pipe, &fb);
+
+   struct pipe_draw_info draw_info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.count = 3};
+   pipe->draw_vbo(pipe, &draw_info, 0, NULL, &range, 1);
+
+   struct agx_context *ctx = agx_context(pipe);
+   CHECK(ctx->batch && ctx->batch->draws == 1 && !ctx->batch->draws_refused);
+   pipe->flush(pipe, NULL, 0);
+
+   float ssbo_out[3 * 8] = {0};
+   float xfb_out[3 * 8] = {0};
+   pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(ssbo_out), ssbo_out);
+   pipe_buffer_read(pipe, xfb_buf, 0, sizeof(xfb_out), xfb_out);
+   CHECK(memcmp(ssbo_out, in_data, sizeof(in_data)) == 0);
+   CHECK(memcmp(xfb_out, in_data, sizeof(in_data)) == 0);
+
+   uint32_t so_offset_B = 0;
+   pipe_buffer_read(pipe, agx_so_target(so)->offset, 0, sizeof(so_offset_B),
+                    &so_offset_B);
+   CHECK(so_offset_B == sizeof(in_data));
+
+   pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+   pipe_so_target_reference(&so, NULL);
+
+   /* Case 2: compact gl_ClipDistance[8] (2 slots) + gl_ViewportIndex in XFB. */
+   {
+      void *vs_clip = create_vs_clip8_viewport_ssbo_xfb(pipe);
+      pipe->bind_vs_state(pipe, vs_clip);
+
+      const uint32_t stride_B = 9 * sizeof(uint32_t);
+      struct pipe_resource *xfb_clip = pipe_buffer_create(
+         screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 3 * stride_B);
+      CHECK(xfb_clip);
+      uint32_t zeros_clip[3 * 9] = {0};
+      pipe_buffer_write(pipe, xfb_clip, 0, sizeof(zeros_clip), zeros_clip);
+      pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+
+      struct pipe_stream_output_target *so_clip =
+         pipe->create_stream_output_target(pipe, xfb_clip, 0, 3 * stride_B);
+      CHECK(so_clip);
+      uint32_t off = 0;
+      pipe->set_stream_output_targets(pipe, 1, &so_clip, &off,
+                                      MESA_PRIM_TRIANGLES);
+      pipe->draw_vbo(pipe, &draw_info, 0, NULL, &range, 1);
+      pipe->flush(pipe, NULL, 0);
+
+      uint32_t out_words[3 * 9] = {0};
+      pipe_buffer_read(pipe, xfb_clip, 0, sizeof(out_words), out_words);
+      for (unsigned v = 0; v < 3; ++v) {
+         const float *clips = (const float *)&out_words[v * 9];
+         for (unsigned c = 0; c < 8; ++c)
+            CHECK(clips[c] == (float)(c + 1));
+         CHECK(out_words[v * 9 + 8] == 7u);
+      }
+
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so_clip, NULL);
+      pipe_resource_reference(&xfb_clip, NULL);
+      pipe->bind_vs_state(pipe, vs);
+      pipe->delete_vs_state(pipe, vs_clip);
+   }
+
+   /* Case 3: distinct gl_Layer (5) + user varying captured alongside VS SSBO. */
+   {
+      void *vs_layer = create_vs_layer_user_ssbo_xfb(pipe);
+      pipe->bind_vs_state(pipe, vs_layer);
+
+      const uint32_t stride_B = 5 * sizeof(uint32_t);
+      struct pipe_resource *xfb_layer = pipe_buffer_create(
+         screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 3 * stride_B);
+      CHECK(xfb_layer);
+      uint32_t zeros_layer[3 * 5] = {0};
+      pipe_buffer_write(pipe, xfb_layer, 0, sizeof(zeros_layer), zeros_layer);
+      pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+
+      struct pipe_stream_output_target *so_layer =
+         pipe->create_stream_output_target(pipe, xfb_layer, 0, 3 * stride_B);
+      CHECK(so_layer);
+      uint32_t off = 0;
+      pipe->set_stream_output_targets(pipe, 1, &so_layer, &off,
+                                      MESA_PRIM_TRIANGLES);
+      pipe->draw_vbo(pipe, &draw_info, 0, NULL, &range, 1);
+      pipe->flush(pipe, NULL, 0);
+
+      uint32_t out_words[3 * 5] = {0};
+      pipe_buffer_read(pipe, xfb_layer, 0, sizeof(out_words), out_words);
+      for (unsigned v = 0; v < 3; ++v) {
+         CHECK(out_words[v * 5 + 0] == 5u);
+         const float *user = (const float *)&out_words[v * 5 + 1];
+         CHECK(user[0] == 11.0f && user[1] == 22.0f && user[2] == 33.0f &&
+               user[3] == 44.0f);
+      }
+
+      float ssbo_pos[3 * 4] = {0};
+      pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(ssbo_pos), ssbo_pos);
+      for (unsigned v = 0; v < 3; ++v)
+         CHECK(memcmp(&ssbo_pos[v * 4], &in_data[v * 8], 4 * sizeof(float)) == 0);
+
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so_layer, NULL);
+      pipe_resource_reference(&xfb_layer, NULL);
+      pipe->bind_vs_state(pipe, vs);
+      pipe->delete_vs_state(pipe, vs_layer);
+   }
+
+   /* Case 4: simple VS (no SSBO, vs->xfb_cpu_vs != NULL) writing gl_Layer +
+    * gl_ClipDistance[0] on a single-layer FB with rasterization and user clip
+    * plane 0 enabled must stay on the capture-only CPU path (preserving the
+    * original GPU VS with clip-distance rasterization) and capture both. */
+   {
+      void *vs_simple = create_vs_layer_clip_simple_xfb(pipe);
+      void *fs_const = create_fs_const(pipe);
+      struct agx_uncompiled_shader *vs_simple_so = vs_simple;
+      CHECK(vs_simple_so->xfb_cpu_vs != NULL);
+      pipe->bind_vs_state(pipe, vs_simple);
+      pipe->bind_fs_state(pipe, fs_const);
+
+      struct pipe_rasterizer_state raster_clip = {
+         .depth_clip_near = true,
+         .depth_clip_far = true,
+         .clip_halfz = true,
+         .clip_plane_enable = 0x1,
+         .rasterizer_discard = false,
+      };
+      void *raster_clip_state = pipe->create_rasterizer_state(pipe, &raster_clip);
+      CHECK(raster_clip_state);
+      pipe->bind_rasterizer_state(pipe, raster_clip_state);
+
+      const uint32_t stride_B = 2 * sizeof(uint32_t);
+      struct pipe_resource *xfb_simple = pipe_buffer_create(
+         screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 3 * stride_B);
+      CHECK(xfb_simple);
+      uint32_t zeros_simple[3 * 2] = {0};
+      pipe_buffer_write(pipe, xfb_simple, 0, sizeof(zeros_simple), zeros_simple);
+
+      struct pipe_stream_output_target *so_simple =
+         pipe->create_stream_output_target(pipe, xfb_simple, 0, 3 * stride_B);
+      CHECK(so_simple);
+      uint32_t off = 0;
+      pipe->set_stream_output_targets(pipe, 1, &so_simple, &off,
+                                      MESA_PRIM_TRIANGLES);
+
+      CHECK(!agx_swtnl_applies(ctx));
+      pipe->draw_vbo(pipe, &draw_info, 0, NULL, &range, 1);
+      CHECK(ctx->batch && ctx->batch->draws == 1 && !ctx->batch->draws_refused);
+      CHECK(ctx->vs &&
+            ctx->vs->uvs.size > ctx->vs->uvs.group_offs[UVS_CLIP_DIST] &&
+            (ctx->vs->uvs.osel.opaque[0] & 0x1) != 0);
+      pipe->flush(pipe, NULL, 0);
+
+      uint32_t out_words[3 * 2] = {0};
+      pipe_buffer_read(pipe, xfb_simple, 0, sizeof(out_words), out_words);
+      for (unsigned v = 0; v < 3; ++v) {
+         CHECK(out_words[v * 2 + 0] == 3u);
+         float clip0 = 0.0f;
+         memcpy(&clip0, &out_words[v * 2 + 1], sizeof(clip0));
+         CHECK(clip0 == -1.0f);
+      }
+
+      uint32_t simple_offset_B = 0;
+      pipe_buffer_read(pipe, agx_so_target(so_simple)->offset, 0,
+                       sizeof(simple_offset_B), &simple_offset_B);
+      CHECK(simple_offset_B == 3 * stride_B);
+
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so_simple, NULL);
+      pipe_resource_reference(&xfb_simple, NULL);
+      pipe->bind_rasterizer_state(pipe, raster_state);
+      pipe->delete_rasterizer_state(pipe, raster_clip_state);
+      pipe->bind_fs_state(pipe, fs);
+      pipe->delete_fs_state(pipe, fs_const);
+      pipe->bind_vs_state(pipe, vs);
+      pipe->delete_vs_state(pipe, vs_simple);
+   }
+   struct pipe_framebuffer_state none = {0};
+   pipe->set_framebuffer_state(pipe, &none);
+   pipe->set_shader_buffers(pipe, MESA_SHADER_VERTEX, 0, 1, NULL, 0);
+   pipe->set_vertex_buffers(pipe, 0, NULL);
+   pipe->bind_vs_state(pipe, NULL);
+   pipe->bind_fs_state(pipe, NULL);
+   pipe->delete_vs_state(pipe, vs);
+   pipe->delete_fs_state(pipe, fs);
+   pipe->bind_blend_state(pipe, NULL);
+   pipe->delete_blend_state(pipe, blend_state);
+   pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+   pipe->delete_depth_stencil_alpha_state(pipe, zsa_state);
+   pipe->bind_rasterizer_state(pipe, NULL);
+   pipe->delete_rasterizer_state(pipe, raster_state);
+   pipe->bind_vertex_elements_state(pipe, NULL);
+   pipe->delete_vertex_elements_state(pipe, elements);
+   pipe_resource_reference(&vbo, NULL);
+   pipe_resource_reference(&ssbo_buf, NULL);
+   pipe_resource_reference(&xfb_buf, NULL);
+   pipe_resource_reference(&colour, NULL);
+   pipe->destroy(pipe);
+   screen->destroy(screen);
+   printf("%s: M5 passthrough GS swtnl xfb + ssbo ok\n", chip);
+   return 0;
+}

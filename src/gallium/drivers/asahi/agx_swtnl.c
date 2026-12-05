@@ -1731,6 +1731,14 @@ agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *s
  * subsets drawn here. Without this, every primitive of such a draw (layered
  * clears and blits through u_blitter, layered PBO transfers in st/mesa,
  * gl_Layer from a vertex shader) lands in layer 0.
+ *
+ * When transform feedback is active on a vertex shader that writes gl_Layer
+ * and cannot use the capture-only CPU pass (vs->xfb_cpu_vs == NULL, e.g. due
+ * to SSBO or texture access), run the vertex shader directly here instead of
+ * synthesizing a passthrough geometry shader (which drops VARYING_SLOT_LAYER).
+ * Simple vertex shaders with vs->xfb_cpu_vs keep the capture-only pass so the
+ * original GPU vertex shader (clip distances, viewport index) stays intact for
+ * rasterization.
  */
 bool
 agx_swtnl_applies(struct agx_context *ctx)
@@ -1743,7 +1751,8 @@ agx_swtnl_applies(struct agx_context *ctx)
       ctx->stage[MESA_SHADER_VERTEX].shader;
    const bool vs_layer =
       vs && vs->info.writes_layer &&
-      util_framebuffer_get_num_layers(&ctx->framebuffer) > 1;
+      (util_framebuffer_get_num_layers(&ctx->framebuffer) > 1 ||
+       (ctx->streamout.num_targets && vs->has_xfb_info && !vs->xfb_cpu_vs));
    if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
