@@ -21756,32 +21756,209 @@ hk_vdm_spans_append_range(struct hk_cmd_buffer *cmd,
  * parameters or DrawID can move. Keep the complete VDM vertex update when
  * they do, including the vertex counts and output state.
  */
+static inline uint32_t
+hk_uploader_room(const struct hk_uploader *u, uint32_t alignment)
+{
+   if (!u->map)
+      return 0;
+   const uint32_t off = align(u->offset, alignment);
+   return off < u->capacity ? u->capacity - off : 0;
+}
+
 static bool
 hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   struct agx_draw draw, uint32_t first,
                                   uint32_t count, uint32_t stride,
                                   struct hk_agx2_vertex_state *vertex)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *vs = hk_bound_hw_vs(gfx);
    struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_VERTEX];
-   const enum agx_chip records =
-      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip);
+   const enum agx_chip records = agx_vdm_index_list_record_chip(dev->dev.chip);
    const uint32_t restart = hk_draw_restart_index(cmd, draw);
    uint8_t *out = cs->current;
 
-   for (uint32_t i = 0; i < count; ++i, draw.b.ptr += stride) {
-      if (vertex) {
-         hk_flush_draw_params_and_id(cmd, vs, linked, first + i, draw);
-         const uint64_t program = hk_upload_usc_words(cmd, vs, linked);
-         if (vk_command_buffer_has_error(&cmd->vk) ||
-             !hk_agx2_publish_vertex_state(cmd, cs, &out, vertex, program))
-            return false;
+   /* Pre-pack the AGX2 VDM indirect draw record once; only the 8-byte
+    * INDEX_LIST_INDIRECT_BUFFER address changes between consecutive draws. */
+   uint32_t draw_tmpl[8];
+   uint32_t *draw_end =
+      agx_vdm_draw(draw_tmpl, records, draw, gfx->topology, restart);
+   const size_t draw_bytes = (size_t)((uint8_t *)draw_end - (uint8_t *)draw_tmpl);
+   const unsigned indirect_word_idx = draw.indexed ? 2u : 1u;
+   assert(!agx_vdm_index_list_direct_target_supported_inline(records));
+   assert(draw_bytes >= (indirect_word_idx + 2u) * sizeof(uint32_t));
+
+   if (!vertex) {
+      for (uint32_t i = 0; i < count; ++i, draw.b.ptr += stride) {
+         agx_pack(&draw_tmpl[indirect_word_idx], INDEX_LIST_INDIRECT_BUFFER,
+                  cfg) {
+            cfg.address_hi = draw.b.ptr >> 32;
+            cfg.address_lo = draw.b.ptr & BITFIELD_MASK(32);
+         }
+         memcpy(out, draw_tmpl, draw_bytes);
+         out += draw_bytes;
+      }
+   } else {
+      const bool uses_base_param = linked->b.uses_base_param;
+      const bool uses_draw_id = vs->b.info.uses_draw_id;
+      const uint64_t base_param_off =
+         draw.indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
+                      : offsetof(VkDrawIndirectCommand, firstVertex);
+
+      uint8_t stack_usc[512];
+      struct hk_agx2_vs_usc_template usc_tmpl;
+      if (!hk_agx2_build_vs_usc_template(cmd, vs, linked, uses_base_param,
+                                         uses_draw_id, stack_usc,
+                                         sizeof(stack_usc), &usc_tmpl))
+         return false;
+
+      const size_t usc_stride = ALIGN_POT(usc_tmpl.size, 64);
+      const bool copy_padded_usc = usc_stride <= sizeof(stack_usc) &&
+                                   usc_tmpl.buf == stack_usc;
+      if (copy_padded_usc && usc_stride > usc_tmpl.size)
+         memset(usc_tmpl.buf + usc_tmpl.size, 0, usc_stride - usc_tmpl.size);
+      const size_t rec_bytes = sizeof(*vertex) + draw_bytes;
+      uint8_t rec_tmpl[sizeof(*vertex) + sizeof(draw_tmpl)];
+      memcpy(rec_tmpl, vertex, sizeof(*vertex));
+      memcpy(rec_tmpl + sizeof(*vertex), draw_tmpl, draw_bytes);
+      uint32_t *rec_shader_word =
+         (uint32_t *)(rec_tmpl + offsetof(struct hk_agx2_vertex_state, shader));
+      uint32_t *rec_indirect_words =
+         (uint32_t *)(rec_tmpl + sizeof(*vertex)) + indirect_word_idx;
+
+      uint64_t last_draw_params = 0;
+      uint64_t last_draw_id_ptr = 0;
+      bool ok = true;
+
+      for (uint32_t emitted = 0; emitted < count;) {
+         uint32_t batch_n = count - emitted;
+         const uint32_t usc_room = hk_uploader_room(&cmd->uploader.usc, 64);
+         const uint32_t usc_fit = usc_room >= usc_stride
+                                     ? usc_room / (uint32_t)usc_stride
+                                     : HK_CMD_BO_SIZE / (uint32_t)usc_stride;
+         batch_n = MIN2(batch_n, MAX2(1u, usc_fit));
+         if (uses_draw_id) {
+            const uint32_t id_room = hk_uploader_room(&cmd->uploader.main, 4);
+            const uint32_t id_fit = id_room >= sizeof(uint32_t)
+                                       ? id_room / (uint32_t)sizeof(uint32_t)
+                                       : HK_CMD_BO_SIZE / (uint32_t)sizeof(uint32_t);
+            batch_n = MIN2(batch_n, MAX2(1u, id_fit));
+         }
+
+         struct agx_ptr ids = {0};
+         if (uses_draw_id) {
+            ids = hk_pool_alloc(cmd, batch_n * sizeof(uint32_t), 4);
+            if (!ids.cpu) {
+               ok = false;
+               break;
+            }
+            uint32_t *dst_ids = ids.cpu;
+            const uint32_t base_id = first + emitted;
+            for (uint32_t k = 0; k < batch_n; ++k)
+               dst_ids[k] = base_id + k;
+         }
+
+         struct agx_ptr usc =
+            hk_pool_usc_alloc(cmd, batch_n * usc_stride, 64);
+         if (!usc.cpu) {
+            ok = false;
+            break;
+         }
+
+         const uint64_t last_program = agx_usc_addr(
+            &dev->dev, usc.gpu + (uint64_t)(batch_n - 1u) * usc_stride);
+         if (unlikely(last_program > UINT32_MAX)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            ok = false;
+            break;
+         }
+
+         uint8_t *usc_dst = usc.cpu;
+         uint64_t usc_gpu = usc.gpu;
+         uint64_t id_gpu = ids.gpu;
+
+         for (uint32_t k = 0; k < batch_n;
+              ++k, draw.b.ptr += stride, usc_dst += usc_stride,
+              usc_gpu += usc_stride, id_gpu += sizeof(uint32_t)) {
+            if (uses_base_param) {
+               last_draw_params = draw.b.ptr + base_param_off;
+               struct agx_usc_builder pb = agx_usc_builder(
+                  usc_tmpl.buf + usc_tmpl.draw_params_off,
+                  usc_tmpl.size - usc_tmpl.draw_params_off);
+               agx_usc_uniform(&pb,
+                               AGX_ABI_VUNI_FIRST_VERTEX(usc_tmpl.vbo_count),
+                               4, last_draw_params);
+            }
+            if (uses_draw_id) {
+               last_draw_id_ptr = id_gpu;
+               struct agx_usc_builder pb = agx_usc_builder(
+                  usc_tmpl.buf + usc_tmpl.draw_id_off,
+                  usc_tmpl.size - usc_tmpl.draw_id_off);
+               agx_usc_uniform(&pb, AGX_ABI_VUNI_DRAW_ID(usc_tmpl.vbo_count),
+                               1, last_draw_id_ptr);
+            }
+
+            if (likely(copy_padded_usc)) {
+               for (size_t off = 0; off < usc_stride; off += 64)
+                  memcpy(usc_dst + off, usc_tmpl.buf + off, 64);
+            } else {
+               memcpy(usc_dst, usc_tmpl.buf, usc_tmpl.size);
+            }
+
+            agx_pack(rec_shader_word, VDM_STATE_VERTEX_SHADER_WORD_1, cfg)
+               cfg.pipeline = agx_usc_addr(&dev->dev, usc_gpu);
+            agx_pack(rec_indirect_words, INDEX_LIST_INDIRECT_BUFFER, cfg) {
+               cfg.address_hi = draw.b.ptr >> 32;
+               cfg.address_lo = draw.b.ptr & BITFIELD_MASK(32);
+            }
+            if (likely(rec_bytes == 40))
+               memcpy(out, rec_tmpl, 40);
+            else if (likely(rec_bytes == 48))
+               memcpy(out, rec_tmpl, 48);
+            else
+               memcpy(out, rec_tmpl, rec_bytes);
+            out += rec_bytes;
+         }
+
+         emitted += batch_n;
       }
 
-      out = (uint8_t *)agx_vdm_draw((uint32_t *)out, records, draw,
-                                    gfx->topology, restart);
+      if (usc_tmpl.buf != stack_usc)
+         free(usc_tmpl.buf);
+
+      if (!ok)
+         return false;
+
+      memcpy(vertex, rec_tmpl, sizeof(*vertex));
+      memcpy(cs->agx2_vdm_vs_emitted, vertex, sizeof(*vertex));
+      cs->agx2_vdm_vs_emitted_valid = true;
+
+      gfx->draw_params = last_draw_params;
+      gfx->g17p_draw_params_host_valid = false;
+      if (uses_draw_id) {
+         gfx->draw_id_ptr = last_draw_id_ptr;
+         gfx->g17p_draw_id_value = first + count - 1u;
+         gfx->g17p_draw_id_host_valid = true;
+         hk_upload_stat(cmd, draw_id_uploads, count);
+         hk_upload_stat(cmd, draw_id_bytes, count * sizeof(uint32_t));
+      } else {
+         gfx->draw_id_ptr = 0;
+         gfx->g17p_draw_id_host_valid = false;
+      }
    }
+
+#ifndef NDEBUG
+   {
+      struct agx_draw last_draw = draw;
+      last_draw.b.ptr -= stride;
+      uint32_t ref[8];
+      uint32_t *ref_end =
+         agx_vdm_draw(ref, records, last_draw, gfx->topology, restart);
+      assert((size_t)((uint8_t *)ref_end - (uint8_t *)ref) == draw_bytes);
+      assert(memcmp(out - draw_bytes, ref, draw_bytes) == 0);
+   }
+#endif
 
    cs->current = out;
    cs->stats.calls += count;
