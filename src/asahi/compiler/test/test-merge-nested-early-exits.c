@@ -513,6 +513,188 @@ test_empty_arm_no_crash(void)
    ralloc_free(b.shader);
 }
 
+/*
+ * Regression test: a scalar disjunction reading swizzled components of a
+ * multi-component 1-bit vector def (e.g. vec2 feq consumed via .x and .y) must
+ * keep scalar 1-component conditions and preserve every channel swizzle when
+ * fold_if_condition_disjunction() re-emits the folded disjunction.
+ */
+static void
+test_vector_swizzled_disjunction_leaf(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "vec2_disj");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *v0 = nir_load_preamble(&b, 2, 32, .base = 4);
+   nir_def *v1 = nir_load_preamble(&b, 2, 32, .base = 8);
+
+   /* 2-component float comparison (leaves CMP_NONE in classify_leaf). */
+   nir_def *vec_cmp = nir_feq(&b, v0, v1);
+   nir_alu_instr *or_vec = nir_alu_instr_create(b.shader, nir_op_ior);
+   nir_def_init(&or_vec->instr, &or_vec->def, 1, 1);
+   or_vec->src[0].src = nir_src_for_ssa(vec_cmp);
+   or_vec->src[0].swizzle[0] = 0;
+   or_vec->src[1].src = nir_src_for_ssa(vec_cmp);
+   or_vec->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &or_vec->instr);
+
+   nir_if *if1 = nir_push_if(&b, nir_ilt(&b, x, nir_imm_int(&b, 20)));
+   {
+      nir_store_agx(&b, nir_imm_int(&b, 0), out_ptr, x,
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_push_else(&b, if1);
+   {
+      nir_def *inner_cond =
+         nir_ior(&b, &or_vec->def, nir_ilt(&b, x, nir_imm_int(&b, 10)));
+      nir_if *if2 = nir_push_if(&b, inner_cond);
+      {
+         nir_store_agx(&b, nir_imm_int(&b, 0), out_ptr, x,
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_push_else(&b, if2);
+      {
+         nir_store_agx(&b, nir_imm_int(&b, 1), out_ptr, x,
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_pop_if(&b, if2);
+   }
+   nir_pop_if(&b, if1);
+
+   nir_validate_shader(b.shader, "vec2_disj before");
+   CHECK(agx_nir_opt_merge_nested_early_exits(b.shader));
+   nir_validate_shader(b.shader, "vec2_disj after");
+
+   CHECK(if1->condition.ssa->num_components == 1);
+   CHECK(if1->condition.ssa->bit_size == 1);
+
+   /* Verify both .x and .y of vec_cmp remain referenced by the rewritten guard. */
+   unsigned seen_mask = 0;
+   nir_foreach_use_including_if(u, vec_cmp) {
+      if (nir_src_is_if(u))
+         continue;
+      nir_instr *ui = nir_src_use_instr(u);
+      if (ui->type != nir_instr_type_alu || ui == &or_vec->instr)
+         continue;
+      nir_alu_instr *ualu = nir_instr_as_alu(ui);
+      unsigned nsrc = nir_op_infos[ualu->op].num_inputs;
+      for (unsigned i = 0; i < nsrc; i++) {
+         if (ualu->src[i].src.ssa == vec_cmp)
+            seen_mask |= 1u << ualu->src[i].swizzle[0];
+      }
+   }
+   CHECK(seen_mask == 0x3u);
+   ralloc_free(b.shader);
+}
+
+/*
+ * Regression test: a loop whose preheader ends in a jump must not have guard
+ * instructions inserted after the jump by agx_nir_hoist_loop_invariant_guard_bits.
+ */
+static void
+test_preheader_ends_in_jump_no_crash(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "pre_jump");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_jump(&b, nir_jump_return);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *lo = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *hi = nir_load_preamble(&b, 1, 32, .base = 6);
+      nir_def *inv = nir_ior(&b, nir_ilt(&b, y, lo), nir_ige(&b, y, hi));
+      nir_def *cond = nir_ior(&b, nir_ilt(&b, x, lo), inv);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      {
+         nir_store_agx(&b, nir_imm_int(&b, 1), out_ptr, x,
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_pop_if(&b, nif);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "pre_jump before");
+   CHECK(!agx_nir_hoist_loop_invariant_guard_bits(b.shader));
+   nir_validate_shader(b.shader, "pre_jump after");
+   ralloc_free(b.shader);
+}
+
+/*
+ * Regression test: an unreachable non-jump loop preheader (empty merge block
+ * after if (c) break; else break; inside an outer loop) must not trick
+ * nir_block_dominates() into hoisting in-loop SSA defs into the preheader
+ * before the inner loop.
+ */
+static void
+test_unreachable_nonjump_preheader_no_dominance_abort(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "unreach_pre");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_if *dead_if = nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_push_else(&b, dead_if);
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, dead_if);
+
+      /* Merge block here is unreachable and does NOT end in a jump. */
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *b0 = nir_iadd_imm(&b, x, 4);
+         nir_def *b1 = nir_iadd_imm(&b, x, 8);
+         nir_def *c0 = nir_ilt(&b, x, b0);
+         nir_def *c1 = nir_ilt(&b, x, b1);
+
+         nir_if *if1 = nir_push_if(&b, c0);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 0), out_ptr, x,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_push_else(&b, if1);
+         {
+            nir_if *if2 = nir_push_if(&b, c1);
+            {
+               nir_store_agx(&b, nir_imm_int(&b, 0), out_ptr, x,
+                             .format = PIPE_FORMAT_R32_UINT);
+            }
+            nir_push_else(&b, if2);
+            {
+               nir_store_agx(&b, nir_imm_int(&b, 42), out_ptr, x,
+                             .format = PIPE_FORMAT_R32_UINT);
+            }
+            nir_pop_if(&b, if2);
+         }
+         nir_pop_if(&b, if1);
+      }
+      nir_pop_loop(&b, loop);
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_validate_shader(b.shader, "unreach_pre before");
+   agx_nir_opt_merge_nested_early_exits(b.shader);
+   nir_validate_shader(b.shader, "unreach_pre after merge");
+   agx_nir_hoist_loop_invariant_guard_bits(b.shader);
+   nir_validate_shader(b.shader, "unreach_pre after hoist");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -524,6 +706,9 @@ main(void)
    test_negative_int32_max_no_wrap();
    test_multi_impl_metadata_hygiene();
    test_empty_arm_no_crash();
+   test_vector_swizzled_disjunction_leaf();
+   test_preheader_ends_in_jump_no_crash();
+   test_unreachable_nonjump_preheader_no_dominance_abort();
 
    if (failures) {
       fprintf(stderr, "FAILED: %u checks\n", failures);

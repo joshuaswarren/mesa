@@ -339,6 +339,11 @@ struct phi_rewire {
 static bool
 try_merge_outer_if(nir_if *outer_if, bool arm_a_is_then)
 {
+   nir_block *prev_blk =
+      nir_cf_node_as_block(nir_cf_node_prev(&outer_if->cf_node));
+   if (nir_block_ends_in_jump(prev_blk))
+      return false;
+
    struct exec_list *arm_a_list =
       arm_a_is_then ? &outer_if->then_list : &outer_if->else_list;
    struct exec_list *other_list =
@@ -567,7 +572,7 @@ enum cmp_kind {
 };
 
 struct or_leaf {
-   nir_def *def;
+   nir_scalar src;
    bool negated;
    enum cmp_kind kind;
    nir_scalar var;
@@ -578,54 +583,57 @@ struct or_leaf {
 };
 
 static bool
-collect_or_leaves(nir_def *def, bool negated, struct util_dynarray *leaves)
+collect_or_leaves(nir_scalar s, bool negated, struct util_dynarray *leaves)
 {
    if (util_dynarray_num_elements(leaves, struct or_leaf) >= MAX_OR_LEAVES)
       return false;
 
-   nir_instr *instr = nir_def_instr(def);
-   if (instr->type == nir_instr_type_alu) {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (alu->op == nir_op_inot && alu->def.num_components == 1)
-         return collect_or_leaves(alu->src[0].src.ssa, !negated, leaves);
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_inot)
+         return collect_or_leaves(nir_scalar_chase_alu_src(s, 0), !negated,
+                                  leaves);
 
-      if (!negated && alu->op == nir_op_ior && alu->def.num_components == 1) {
-         return collect_or_leaves(alu->src[0].src.ssa, false, leaves) &&
-                collect_or_leaves(alu->src[1].src.ssa, false, leaves);
+      if (!negated && op == nir_op_ior) {
+         return collect_or_leaves(nir_scalar_chase_alu_src(s, 0), false,
+                                  leaves) &&
+                collect_or_leaves(nir_scalar_chase_alu_src(s, 1), false,
+                                  leaves);
       }
 
-      if (negated && alu->op == nir_op_iand && alu->def.num_components == 1) {
-         return collect_or_leaves(alu->src[0].src.ssa, true, leaves) &&
-                collect_or_leaves(alu->src[1].src.ssa, true, leaves);
+      if (negated && op == nir_op_iand) {
+         return collect_or_leaves(nir_scalar_chase_alu_src(s, 0), true,
+                                  leaves) &&
+                collect_or_leaves(nir_scalar_chase_alu_src(s, 1), true,
+                                  leaves);
       }
 
-      if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
-          alu->def.bit_size == 1) {
-         nir_scalar s1 =
-            nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
-         nir_scalar s2 =
-            nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+      if (op == nir_op_bcsel && s.def->bit_size == 1) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+         nir_scalar s2 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
          if (!negated && nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 1) {
-            return collect_or_leaves(alu->src[0].src.ssa, false, leaves) &&
-                   collect_or_leaves(alu->src[2].src.ssa, false, leaves);
+            return collect_or_leaves(s0, false, leaves) &&
+                   collect_or_leaves(s2, false, leaves);
          }
          if (!negated && nir_scalar_is_const(s2) && nir_scalar_as_uint(s2) == 1) {
-            return collect_or_leaves(alu->src[0].src.ssa, true, leaves) &&
-                   collect_or_leaves(alu->src[1].src.ssa, false, leaves);
+            return collect_or_leaves(s0, true, leaves) &&
+                   collect_or_leaves(s1, false, leaves);
          }
          if (negated && nir_scalar_is_const(s2) && nir_scalar_as_uint(s2) == 0) {
-            return collect_or_leaves(alu->src[0].src.ssa, true, leaves) &&
-                   collect_or_leaves(alu->src[1].src.ssa, true, leaves);
+            return collect_or_leaves(s0, true, leaves) &&
+                   collect_or_leaves(s1, true, leaves);
          }
          if (negated && nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0) {
-            return collect_or_leaves(alu->src[0].src.ssa, false, leaves) &&
-                   collect_or_leaves(alu->src[2].src.ssa, true, leaves);
+            return collect_or_leaves(s0, false, leaves) &&
+                   collect_or_leaves(s2, true, leaves);
          }
       }
    }
 
    struct or_leaf leaf = {
-      .def = def,
+      .src = s,
       .negated = negated,
       .kind = CMP_NONE,
    };
@@ -639,6 +647,8 @@ def_dominates_loop(nir_def *def, nir_loop *loop)
    if (!loop)
       return false;
    nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_is_unreachable(pre))
+      return false;
    return nir_block_dominates(nir_def_block(def), pre);
 }
 
@@ -664,7 +674,7 @@ leaf_can_hoist_to_preheader(const struct or_leaf *leaf, nir_loop *loop)
          return false;
       return true;
    }
-   return def_dominates_loop(leaf->def, loop);
+   return scalar_dominates_loop(leaf->src, loop);
 }
 
 static bool
@@ -692,23 +702,18 @@ prefer_as_bound(nir_scalar a, nir_scalar b, nir_loop *loop)
 static void
 classify_leaf(struct or_leaf *leaf, nir_loop *loop)
 {
-   nir_instr *instr = nir_def_instr(leaf->def);
-   if (instr->type != nir_instr_type_alu)
+   if (!nir_scalar_is_alu(leaf->src))
       return;
 
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->def.num_components != 1)
-      return;
-
-   nir_op op = alu->op;
+   nir_op op = nir_scalar_alu_op(leaf->src);
    if (op != nir_op_ilt && op != nir_op_ige &&
        op != nir_op_ult && op != nir_op_uge)
       return;
 
    nir_scalar s0 =
-      nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar_chase_movs(nir_scalar_chase_alu_src(leaf->src, 0));
    nir_scalar s1 =
-      nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      nir_scalar_chase_movs(nir_scalar_chase_alu_src(leaf->src, 1));
    if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
       return;
 
@@ -805,8 +810,10 @@ materialize_bound(nir_builder *b, const struct or_leaf *leaf)
 static nir_def *
 emit_leaf(nir_builder *b, const struct or_leaf *leaf)
 {
-   if (leaf->kind == CMP_NONE)
-      return leaf->negated ? nir_inot(b, leaf->def) : leaf->def;
+   if (leaf->kind == CMP_NONE) {
+      nir_def *v = materialize_scalar(b, leaf->src);
+      return leaf->negated ? nir_inot(b, v) : v;
+   }
 
    nir_def *var = materialize_scalar(b, leaf->var);
    nir_def *bound = materialize_bound(b, leaf);
@@ -860,7 +867,8 @@ fold_if_condition_disjunction(nir_if *nif)
    struct util_dynarray leaves;
    util_dynarray_init(&leaves, NULL);
 
-   if (!collect_or_leaves(nif->condition.ssa, false, &leaves)) {
+   if (!collect_or_leaves(nir_get_scalar(nif->condition.ssa, 0), false,
+                          &leaves)) {
       util_dynarray_fini(&leaves);
       return false;
    }
@@ -896,14 +904,24 @@ fold_if_condition_disjunction(nir_if *nif)
       }
    }
 
-   if (!has_fold && !(loop && inv_count >= 1 && var_count >= 1)) {
+   nir_block *if_prev = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   if (nir_block_ends_in_jump(if_prev)) {
+      util_dynarray_fini(&leaves);
+      return false;
+   }
+
+   nir_block *loop_pre = loop ? nir_loop_predecessor_block(loop) : NULL;
+   bool can_hoist_pre = loop_pre != NULL &&
+                        !nir_block_ends_in_jump(loop_pre) &&
+                        !nir_block_is_unreachable(loop_pre);
+
+   if (!has_fold && !(can_hoist_pre && inv_count >= 1 && var_count >= 1)) {
       util_dynarray_fini(&leaves);
       return false;
    }
 
    nir_builder b_if = nir_builder_at(nir_before_cf_node(&nif->cf_node));
    nir_builder b_pre;
-   bool can_hoist_pre = loop != NULL;
    if (can_hoist_pre)
       b_pre = nir_builder_at(nir_before_cf_node(&loop->cf_node));
 
@@ -945,7 +963,7 @@ fold_if_condition_disjunction(nir_if *nif)
             }
             cur.bound = nir_get_scalar(bound, 0);
             cur.bound_is_const = false;
-            cur.def = NULL;
+            cur.src = (nir_scalar){0};
             cur.is_loop_inv = leaf_can_hoist_to_preheader(&cur, loop);
          }
       }
@@ -1130,6 +1148,8 @@ hoist_guard_bit_in_loop(nir_loop *loop)
       return false;
 
    nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
+      return false;
    bool progress = false;
 
    /* Walk top-level ifs directly inside the loop body (exit-dominating
