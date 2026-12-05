@@ -369,6 +369,27 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Multi-dispatch compute meta upload and copy loops record compute attachments
+  # on every emitted compute stream when G18G's per-stream launch cap rotates
+  # mid-loop.
+  test(
+    'brl-g18g-meta-loop-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+      '--g18g-loop-split',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g18g',
+      'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
   # Aliased compressed attachments over host-filled memory; recorded and
   # submitted, not executed (the hardware run needs the GPU).
   test(
