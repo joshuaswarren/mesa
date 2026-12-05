@@ -2748,6 +2748,10 @@ struct hk_uploader {
    /** List of hk_cmd_bo */
    struct list_head bos;
 
+   /* Current backing object (BO for main/usc/root/streams, allocation for vdm). */
+   struct hk_cmd_bo *current_bo;
+   struct hk_vdm_allocation *current_vdm;
+
    /* Current addresses */
    uint8_t *map;
    uint64_t base;
@@ -4371,6 +4375,7 @@ hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 void hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                                   VkCommandBufferResetFlags flags,
                                   bool already_reaped);
+bool hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd);
 
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd);

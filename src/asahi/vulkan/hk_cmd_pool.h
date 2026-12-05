@@ -106,6 +106,14 @@ struct hk_cmd_bo {
    /* What this object owns: all of bo, or span of a device slab. */
    uint64_t addr;
    uint32_t size;
+   /* High-water written byte extent in this recording (<= size). Recorded when
+    * an uploader switches away from or burns this BO so cache publication does
+    * not clean unwritten tail bytes of retired BOs. */
+   uint32_t used_size;
+   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
+    * inside HK_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
+   uint32_t dirty_start;
+   uint32_t dirty_end;
    struct hk_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */
@@ -113,6 +121,11 @@ struct hk_cmd_bo {
 
    /* This recording allocated the BO only through uploader.streams. */
    bool stream_only;
+
+   /* At least one control stream referencing this BO was linked (chained or
+    * indirect jump), so hk_cmd_bo_clean_unlinked_streams() cannot derive its
+    * live written range solely from unlinked control_streams entries. */
+   bool stream_linked;
 
    /** Link in a matching command-pool or command-buffer BO list. */
    struct list_head link;
@@ -126,6 +139,8 @@ struct hk_vdm_allocation {
    uint64_t addr;
    uint64_t alias;
    uint64_t size;
+   /* High-water written byte extent in this recording (<= size). */
+   uint32_t used_size;
 };
 
 struct agx_device;

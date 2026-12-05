@@ -14,6 +14,41 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
+static inline struct hk_cmd_bo *
+hk_uploader_find_bo(const struct hk_uploader *uploader, const void *cpu)
+{
+   const uintptr_t p = (uintptr_t)cpu;
+   if (uploader->current_bo) {
+      struct hk_cmd_bo *bo = uploader->current_bo;
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   if (!list_is_empty(&uploader->bos)) {
+      struct hk_cmd_bo *bo =
+         list_last_entry(&uploader->bos, struct hk_cmd_bo, link);
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   return NULL;
+}
+
+static inline void
+hk_cmd_bo_mark_dirty(struct hk_cmd_bo *bo, uint32_t start, uint32_t size)
+{
+   if (!size)
+      return;
+   const uint32_t end = MIN2(bo->size, start + size);
+   if (bo->dirty_start == bo->dirty_end) {
+      bo->dirty_start = start;
+      bo->dirty_end = end;
+   } else {
+      bo->dirty_start = MIN2(bo->dirty_start, start);
+      bo->dirty_end = MAX2(bo->dirty_end, end);
+   }
+}
+
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -141,7 +176,17 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
     * upload. Uploads with a hole still clean only the written head/tail. */
    if (root_cached && util_has_cache_ops()) {
       if (tail_B >= root_size) {
-         cmd->uploader.root.needs_clean = true;
+         struct hk_cmd_bo *root_bo =
+            hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
+         if (likely(root_bo != NULL)) {
+            const uint32_t rel_off =
+               (uint32_t)((const uint8_t *)root_ptr.cpu -
+                          (const uint8_t *)root_bo->map);
+            hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)root_size);
+            cmd->uploader.root.needs_clean = true;
+         } else {
+            util_flush_range_no_fence(root_ptr.cpu, root_size);
+         }
       } else {
          util_flush_range_no_fence(root_ptr.cpu, head_B);
          util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,

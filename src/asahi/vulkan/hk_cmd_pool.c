@@ -322,6 +322,7 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
       .addr = addr,
       .alias = owner->alias ? owner->alias + (addr - owner->bo->va->addr) : 0,
       .size = size,
+      .used_size = 0,
    };
    *ptr = (struct agx_ptr){
       .gpu = addr,
@@ -343,6 +344,11 @@ hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
       if (bo->size == size) {
          list_del(&bo->link);
          pool->num_free_spans[type][bucket]--;
+         bo->used_size = 0;
+         bo->dirty_start = 0;
+         bo->dirty_end = 0;
+         bo->stream_only = false;
+         bo->stream_linked = false;
          *bo_out = bo;
          return VK_SUCCESS;
       }
@@ -424,6 +430,7 @@ hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
          &pool->free_vdm_spans, struct hk_vdm_allocation, link);
       list_del(&span->link);
       pool->num_free_vdm_spans--;
+      span->used_size = 0;
       *ptr = (struct agx_ptr){
          .gpu = span->addr,
          .cpu = span->slab->map
@@ -451,6 +458,7 @@ hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
    if (allocation->slab->class == HK_CMD_SLAB_VDM &&
        allocation->size == HK_G17P_VDM_UPLOAD_CHUNK_SIZE &&
        pool->num_free_vdm_spans < max_free) {
+      allocation->used_size = 0;
       list_add(&allocation->link, &pool->free_vdm_spans);
       pool->num_free_vdm_spans++;
       return;
@@ -599,6 +607,11 @@ hk_cmd_pool_alloc_bo(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 
    if (bo) {
       list_del(&bo->link);
+      bo->used_size = 0;
+      bo->dirty_start = 0;
+      bo->dirty_end = 0;
+      bo->stream_only = false;
+      bo->stream_linked = false;
       *bo_out = bo;
       return VK_SUCCESS;
    }
@@ -617,6 +630,11 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 
    list_for_each_entry_safe(struct hk_cmd_bo, bo, bos, link) {
       list_del(&bo->link);
+      bo->used_size = 0;
+      bo->dirty_start = 0;
+      bo->dirty_end = 0;
+      bo->stream_only = false;
+      bo->stream_linked = false;
       if (bo->span) {
          const enum hk_cmd_span_bucket bucket =
             hk_cmd_span_bucket_for_size(bo->size);

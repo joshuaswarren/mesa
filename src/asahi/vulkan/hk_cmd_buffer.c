@@ -532,28 +532,33 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
 
+   cmd->uploader.main.current_bo = NULL;
    cmd->uploader.main.map = NULL;
    cmd->uploader.main.base = 0;
    cmd->uploader.main.offset = 0;
    cmd->uploader.main.capacity = 0;
    cmd->uploader.main.cpu_cached = false;
+   cmd->uploader.usc.current_bo = NULL;
    cmd->uploader.usc.map = NULL;
    cmd->uploader.usc.base = 0;
    cmd->uploader.usc.offset = 0;
    cmd->uploader.usc.capacity = 0;
    cmd->uploader.usc.cpu_cached = false;
+   cmd->uploader.root.current_bo = NULL;
    cmd->uploader.root.map = NULL;
    cmd->uploader.root.base = 0;
    cmd->uploader.root.offset = 0;
    cmd->uploader.root.capacity = 0;
    cmd->uploader.root.cpu_cached = false;
    cmd->uploader.root.needs_clean = false;
+   cmd->uploader.vdm.current_vdm = NULL;
    cmd->uploader.vdm.map = NULL;
    cmd->uploader.vdm.base = 0;
    cmd->uploader.vdm.offset = 0;
    cmd->uploader.vdm.capacity = 0;
    cmd->uploader.vdm.vdm_alias = 0;
    cmd->uploader.vdm.cpu_cached = false;
+   cmd->uploader.streams.current_bo = NULL;
    cmd->uploader.streams.map = NULL;
    cmd->uploader.streams.base = 0;
    cmd->uploader.streams.offset = 0;
@@ -907,11 +912,21 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
     */
    if (uploader->map == NULL ||
        bo->size - size > uploader->capacity - uploader->offset) {
+      if (uploader->current_bo) {
+         uploader->current_bo->used_size =
+            MAX2(uploader->current_bo->used_size, uploader->offset);
+      }
+      uploader->current_bo = bo;
       uploader->map = bo->map;
       uploader->base = bo->addr;
       uploader->offset = size;
       uploader->capacity = bo->size;
       uploader->cpu_cached = bo_cpu_cached;
+      bo->used_size = size;
+   } else {
+      /* Burned BO for a single allocation [0, size): record its exact written
+       * extent so cache publication does not clean unwritten tail bytes. */
+      bo->used_size = size;
    }
 
    if (cpu_cached_out)
@@ -1013,13 +1028,19 @@ hk_pool_vdm_primary_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
       return (struct agx_ptr){0};
    }
 
+   if (uploader->current_vdm) {
+      uploader->current_vdm->used_size =
+         MAX2(uploader->current_vdm->used_size, uploader->offset);
+   }
    list_addtail(&allocation->link, &cmd->vdm_allocations);
    cmd->g17p_vdm_last_allocation = allocation;
+   uploader->current_vdm = allocation;
    uploader->map = chunk.cpu;
    uploader->base = chunk.gpu;
    uploader->offset = size;
    uploader->capacity = chunk_size;
    uploader->vdm_alias = allocation->alias + (chunk.gpu - allocation->addr);
+   allocation->used_size = size;
    return chunk;
 }
 
@@ -1063,11 +1084,45 @@ hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
    return T.gpu;
 }
 
+static void
+hk_cmd_buffer_mark_stream_linked_cpu(struct hk_cmd_buffer *cmd, const void *ptr)
+{
+   if (!ptr || !cmd->uploader.main.bos.next)
+      return;
+   const uintptr_t p = (uintptr_t)ptr;
+   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
+      if (!bo->stream_only || bo->stream_linked)
+         continue;
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size) {
+         bo->stream_linked = true;
+         return;
+      }
+   }
+}
+
+static void
+hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
+{
+   if (!gpu || !cmd->uploader.main.bos.next)
+      return;
+   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
+      if (!bo->stream_only || bo->stream_linked)
+         continue;
+      if (bo->size <= UINT64_MAX - bo->addr && gpu >= bo->addr &&
+          gpu < bo->addr + bo->size) {
+         bo->stream_linked = true;
+         return;
+      }
+   }
+}
+
 void *
 hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
                            uint64_t target, bool vdm)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint64_t raw_target = target;
 
    if (vdm && hk_g17p_vdm_low_window_enabled(&dev->dev))
       target = hk_g17p_vdm_compact(cmd, target);
@@ -1078,9 +1133,11 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
       }
    }
 
+   void *next = NULL;
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
-      return agx_cs_jump(current, target, vdm);
+      next = agx_cs_jump(current, target, vdm);
+      break;
 
    case AGX_CS_GENERATION_G15:
    case AGX_CS_GENERATION_HAL200:
@@ -1089,7 +1146,7 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
          struct agx_vdm_stream_link_core link;
          if (agx_vdm_stream_link_core_pack(dev->dev.chip, target, &link)) {
             memcpy(current, link.bytes, link.length);
-            return (uint8_t *)current + link.length;
+            next = (uint8_t *)current + link.length;
          }
       } else {
          const struct agx3_cdm_stream_link_info info = {
@@ -1100,7 +1157,7 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
          uint8_t link[AGX3_CDM_STREAM_LINK_SIZE];
          if (agx3_cdm_stream_link_pack(&info, link)) {
             memcpy(current, link, sizeof(link));
-            return (uint8_t *)current + sizeof(link);
+            next = (uint8_t *)current + sizeof(link);
          }
       }
       break;
@@ -1108,6 +1165,14 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    case AGX_CS_GENERATION_UNKNOWN:
    default:
       break;
+   }
+
+   if (next) {
+      if (next != current) {
+         hk_cmd_buffer_mark_stream_linked_cpu(cmd, current);
+         hk_cmd_buffer_mark_stream_linked_gpu(cmd, raw_target);
+      }
+      return next;
    }
 
    mesa_loge("no grounded %s stream link for %s", vdm ? "VDM" : "CDM",
@@ -1325,6 +1390,8 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
       const uintptr_t start = (uintptr_t)cs->start;
       if (start < base || start >= limit)
          continue;
+      if (cs->stream_linked)
+         return false;
       const uintptr_t current = (uintptr_t)cs->current;
       const uintptr_t end = (uintptr_t)cs->end;
       if (current < start || current > end || end > limit)
@@ -1342,20 +1409,27 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
 /* Clean everything recording wrote to CPU-cached command memory (see
  * hk_g17p_cached_cmd_memory()) and issue one completion fence covering both
  * these cleans and any per-upload root cleans. */
-static bool
+bool
 hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!hk_g17p_cached_cmd_memory(&dev->dev))
       return false;
 
-   bool linked_stream = false;
-   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
-      linked_stream |= cs->stream_linked;
+   /* Mark any stream_only BO that hosts a linked control stream (including
+    * streams linked directly without hk_cmd_buffer_emit_cs_jump) so only that
+    * BO falls back from exact unlinked-stream cleaning. */
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->stream_linked) {
+         hk_cmd_buffer_mark_stream_linked_cpu(cmd, cs->start);
+         hk_cmd_buffer_mark_stream_linked_cpu(cmd, cs->current);
+      }
+   }
 
-   /* An uploader's current BO is written up to its offset; a BO it moved
-    * on from may have been written anywhere. Dedicated unlinked stream BOs
-    * instead have exact written extents, independent of reserved capacity. */
+   /* Each BO tracks its high-water written extent (used_size) when retired or
+    * burned; an uploader's current BO extends up to its live offset. Dedicated
+    * unlinked stream BOs instead have exact written extents, independent of
+    * reserved capacity. */
    const struct hk_uploader *current[] = {
       &cmd->uploader.main, &cmd->uploader.streams, &cmd->uploader.usc,
    };
@@ -1364,13 +1438,15 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       struct list_head *bos =
          l == 0 ? &cmd->uploader.main.bos : &cmd->uploader.usc.bos;
       list_for_each_entry(struct hk_cmd_bo, bo, bos, link) {
-         if (bo->stream_only && !linked_stream &&
+         if (bo->stream_only && !bo->stream_linked &&
              hk_cmd_bo_clean_unlinked_streams(cmd, bo, &cleaned))
             continue;
-         size_t size = bo->size;
+         size_t size = MIN2(bo->used_size, bo->size);
          for (unsigned u = 0; u < ARRAY_SIZE(current); ++u) {
-            if (current[u]->map == bo->map)
-               size = MIN2(size, current[u]->offset);
+            if (current[u]->current_bo == bo ||
+                (current[u]->map && current[u]->map == bo->map))
+               size = MIN2((size_t)bo->size,
+                           MAX2(size, (size_t)current[u]->offset));
          }
          if (size) {
             util_flush_range_no_fence(bo->map, size);
@@ -1380,10 +1456,11 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    }
    list_for_each_entry(struct hk_vdm_allocation, allocation,
                        &cmd->vdm_allocations, link) {
-      size_t size = allocation->size;
-      if (allocation == cmd->g17p_vdm_last_allocation &&
-          cmd->uploader.vdm.base == allocation->addr)
-         size = MIN2(size, (size_t)cmd->uploader.vdm.offset);
+      size_t size = MIN2((size_t)allocation->used_size, (size_t)allocation->size);
+      if (allocation == cmd->uploader.vdm.current_vdm ||
+          (cmd->uploader.vdm.map && cmd->uploader.vdm.base == allocation->addr))
+         size = MIN2((size_t)allocation->size,
+                     MAX2(size, (size_t)cmd->uploader.vdm.offset));
       if (size) {
          hk_cmd_pool_clean_vdm_range(allocation, size);
          cleaned = true;
@@ -1392,12 +1469,15 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    cleaned |= hk_ioto_arena_clean(cmd);
    if (cmd->uploader.root.needs_clean) {
       list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
-         size_t size = bo->size;
-         if (cmd->uploader.root.map == bo->map)
-            size = MIN2(size, cmd->uploader.root.offset);
-         if (size) {
-            util_flush_range_no_fence(bo->map, size);
-            cleaned = true;
+         if (bo->dirty_end > bo->dirty_start) {
+            const uint32_t end = MIN2(bo->dirty_end, bo->size);
+            if (end > bo->dirty_start) {
+               util_flush_range_no_fence((uint8_t *)bo->map + bo->dirty_start,
+                                         end - bo->dirty_start);
+               cleaned = true;
+            }
+            bo->dirty_start = 0;
+            bo->dirty_end = 0;
          }
       }
       cmd->uploader.root.needs_clean = false;
