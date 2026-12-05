@@ -489,6 +489,44 @@ check_set_oob(void)
 
    CHECK(!hk_nir_layout_has_descriptors(b.shader, HK_MAX_SETS + 1, layouts));
    ralloc_free(b.shader);
+
+   /* set_layout_count > HK_MAX_SETS must also be rejected when the shader only
+    * references set = 0 (otherwise hk_nir_lower_descriptors_ex() overflows
+    * ctx.set_layouts[HK_MAX_SETS]). */
+   layouts[0] = &layout->vk;
+   {
+      nir_builder b0 = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-set-count-oob-set0");
+      nir_def *idx0 = nir_vulkan_resource_index(
+         &b0, 4, 32, nir_imm_int(&b0, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *desc0 = nir_load_vulkan_descriptor(
+         &b0, 4, 32, idx0, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *root0 = nir_build_deref_cast(
+         &b0, desc0, nir_var_mem_ubo, glsl_uint_type(), 4);
+      nir_store_global(&b0, nir_load_deref(&b0, root0),
+                       nir_imm_int64(&b0, 0x100000), .align_mul = 4);
+
+      CHECK(!hk_nir_layout_has_descriptors(b0.shader, HK_MAX_SETS + 1, layouts));
+      CHECK(!hk_nir_layout_has_descriptors(b0.shader, 1, NULL));
+      ralloc_free(b0.shader);
+   }
+
+   /* Even a descriptor-free shader must reject set_layout_count > HK_MAX_SETS
+    * or NULL set_layouts with set_layout_count > 0. */
+   {
+      nir_builder be = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hk-set-count-oob-empty");
+      nir_store_global(&be, nir_imm_int(&be, 1), nir_imm_int64(&be, 0x100000),
+                       .align_mul = 4);
+
+      CHECK(!hk_nir_layout_has_descriptors(be.shader, HK_MAX_SETS + 1, layouts));
+      CHECK(!hk_nir_layout_has_descriptors(be.shader, 1, NULL));
+      CHECK(hk_nir_layout_has_descriptors(be.shader, 0, NULL));
+      ralloc_free(be.shader);
+   }
+
    free(layout);
 }
 
