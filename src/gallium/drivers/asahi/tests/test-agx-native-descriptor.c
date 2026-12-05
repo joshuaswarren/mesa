@@ -240,6 +240,43 @@ test_native_sampler_generations(void)
    CHECK(memcmp(&gen4, expected, sizeof(expected)) == 0);
    CHECK(memcmp(&gen4, &hal200, sizeof(gen4)) != 0);
 
+   /* With comparison disabled, the shared packer leaves bits 42:39 at zero
+    * on both Gen9/HAL200 and Gen4 regardless of state.compare_func. */
+   struct agx_gallium_native_sampler noncompare = state;
+   noncompare.compare_enable = false;
+   noncompare.compare_func = AGX_COMPARE_FUNC_ALWAYS;
+
+   memset(expected, 0, sizeof(expected));
+   CHECK(agx_gallium_pack_native_sampler(AGX_CHIP_G17P, &hal200, &noncompare));
+   agx_pack(expected, SAMPLER_HAL200, cfg) {
+      cfg.minimum_lod = 1.0f;
+      cfg.maximum_lod = 100.0f;
+      cfg.lod_bias = -1.015625f;
+      cfg.maximum_anisotropy = 8;
+      cfg.magnify = AGX_FILTER_LINEAR;
+      cfg.mip_filter = AGX_MIP_FILTER_LINEAR;
+      cfg.wrap_s = AGX_WRAP_REPEAT;
+      cfg.border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE;
+      cfg.seamful_cube_maps = true;
+   }
+   CHECK(memcmp(&hal200, expected, sizeof(expected)) == 0);
+   CHECK(((hal200.opaque[1] >> 7) & 0xf) == 0);
+
+   memset(expected, 0, sizeof(expected));
+   CHECK(agx_gallium_pack_native_sampler(AGX_CHIP_G15S, &gen4, &noncompare));
+   agx_pack(expected, SAMPLER, cfg) {
+      cfg.minimum_lod = 1.0f;
+      cfg.maximum_lod = 100.0f;
+      cfg.maximum_anisotropy = 8;
+      cfg.magnify = AGX_FILTER_LINEAR;
+      cfg.mip_filter = AGX_MIP_FILTER_LINEAR;
+      cfg.wrap_s = AGX_WRAP_REPEAT;
+      cfg.border_colour = AGX_BORDER_COLOUR_OPAQUE_WHITE;
+      cfg.seamful_cube_maps = true;
+   }
+   CHECK(memcmp(&gen4, expected, sizeof(expected)) == 0);
+   CHECK(((gen4.opaque[1] >> 7) & 0xf) == 0);
+
    CHECK(!agx_gallium_pack_native_sampler(AGX_CHIP_G13G, &gen4, &state));
    CHECK(!agx_gallium_pack_native_sampler(AGX_CHIP_G17P, &gen4, NULL));
 }
