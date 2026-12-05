@@ -81,6 +81,14 @@ access_bit_size(nir_intrinsic_instr *intr)
              : intr->def.bit_size;
 }
 
+static unsigned
+access_num_components(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_store_global
+             ? nir_src_num_components(intr->src[0])
+             : intr->def.num_components;
+}
+
 static nir_src *
 address_src(nir_intrinsic_instr *intr)
 {
@@ -96,8 +104,10 @@ format_for(unsigned bit_size)
       return PIPE_FORMAT_R8_UINT;
    case 16:
       return PIPE_FORMAT_R16_UINT;
-   default:
+   case 32:
       return PIPE_FORMAT_R32_UINT;
+   default:
+      UNREACHABLE("unsupported bit size");
    }
 }
 
@@ -262,6 +272,17 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
           intr->intrinsic != nir_intrinsic_store_global)
          continue;
 
+      /* Native load_agx/store_agx only support 8/16/32-bit formats with 1..4
+       * components and full-width stores (no write_mask). */
+      const unsigned bit_size = access_bit_size(intr);
+      const unsigned num_components = access_num_components(intr);
+      if ((bit_size != 8 && bit_size != 16 && bit_size != 32) ||
+          num_components == 0 || num_components > 4)
+         continue;
+      if (intr->intrinsic == nir_intrinsic_store_global &&
+          nir_intrinsic_write_mask(intr) != nir_component_mask(num_components))
+         continue;
+
       /* Without soft faults, a speculatable access may have been hoisted out
        * of the code that guarded it, so its offset need not be one the
        * program accesses. With soft faults (and unchecked offsets),
@@ -323,6 +344,15 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       for (unsigned k = 0; k < m; ++k)
          done[members[k]] = true;
 
+      /* Replacing an earlier access of the block also replaced its result,
+       * which may be what indexes this group (idx = a[i + 1]; b[idx] + b[idx + 3])
+       * or a binding descriptor load that produced its base. Re-read the live
+       * address and skip if the base or pattern no longer matches. */
+      if (!split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
+                         &acc[i].offset) ||
+          (acc[i].array && !match_array(&acc[i])))
+         continue;
+
       bool distinct = false;
       for (unsigned k = 1; k < m; ++k)
          distinct |= acc[members[k]].lin.constant != acc[members[0]].lin.constant;
@@ -332,15 +362,6 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
             progress = true;
          continue;
       }
-
-      /* Replacing an earlier access of the block also replaced its result,
-       * which may be what indexes this group: idx = a[i + 1]; b[idx] + b[idx + 3].
-       * The address still names the current value; read it again. */
-      ASSERTED bool still_matches =
-         split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
-                       &acc[i].offset) &&
-         (!acc[i].array || match_array(&acc[i]));
-      assert(still_matches);
 
       if (acc[i].array) {
          /* Array elements X + c of one array, as unrolled iterations read
@@ -363,7 +384,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
             const unsigned fs = util_logbase2(access_bit_size(a->intr) / 8);
             if (off < INT16_MIN || off > INT16_MAX)
                continue;
-            emit_native(b, a->intr, a->base, index, a->log_stride - fs,
+            emit_native(b, a->intr, acc[i].base, index, a->log_stride - fs,
                         (int32_t)off, true);
          }
          progress = true;
@@ -390,7 +411,7 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                                     (uint32_t)(cmin - acc[i].lin.constant));
       for (unsigned k = 0; k < m; ++k) {
          struct access *a = &acc[members[k]];
-         emit_native(b, a->intr, a->base, index,
+         emit_native(b, a->intr, acc[i].base, index,
                      access_bit_size(a->intr) == 8 ? 0
                                                    : AGX_NIR_MEMORY_INDEX_BYTES,
                      (int32_t)(a->lin.constant - cmin), any_speculative);
