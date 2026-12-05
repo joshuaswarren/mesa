@@ -3680,6 +3680,92 @@ sync_advance_retired(struct hk_sync_queue *q, uint64_t completed)
 }
 
 static void
+undo_save_recent(struct hk_sync_queue *q, uint32_t idx)
+{
+   struct hk_sync_queue_undo *u = q->undo;
+   if (!u || u->recent_full_saved)
+      return;
+   if (u->recent_count < HK_SYNC_UNDO_RECENT_INLINE) {
+      struct hk_sync_undo_recent *e = &u->recent_saved[u->recent_count++];
+      e->idx = idx;
+      memcpy(&e->val, &q->recent[idx], sizeof(e->val));
+      return;
+   }
+   memcpy(u->recent_full, q->recent, sizeof(q->recent));
+   for (unsigned i = u->recent_count; i-- > 0;)
+      memcpy(&u->recent_full[u->recent_saved[i].idx], &u->recent_saved[i].val,
+             sizeof(u->recent_full[0]));
+   u->recent_full_saved = true;
+}
+
+static void
+undo_save_vdm_att(struct hk_sync_queue *q, uint32_t idx)
+{
+   struct hk_sync_queue_undo *u = q->undo;
+   if (!u || u->vdm_att_full_saved)
+      return;
+   if (u->vdm_att_count < HK_SYNC_UNDO_VDM_ATT_INLINE) {
+      struct hk_sync_undo_vdm_att *e = &u->vdm_att_saved[u->vdm_att_count++];
+      e->idx = idx;
+      memcpy(&e->val, &q->recent_vdm_att[idx], sizeof(e->val));
+      return;
+   }
+   memcpy(u->vdm_att_full, q->recent_vdm_att, sizeof(q->recent_vdm_att));
+   for (unsigned i = u->vdm_att_count; i-- > 0;)
+      memcpy(&u->vdm_att_full[u->vdm_att_saved[i].idx],
+             &u->vdm_att_saved[i].val, sizeof(u->vdm_att_full[0]));
+   u->vdm_att_full_saved = true;
+}
+
+static void
+undo_save_retired(struct hk_sync_queue *q, uint32_t idx)
+{
+   struct hk_sync_queue_undo *u = q->undo;
+   if (!u || u->retired_full_saved)
+      return;
+   if (u->retired_count < HK_SYNC_UNDO_RETIRED_INLINE) {
+      struct hk_sync_undo_retired *e = &u->retired_saved[u->retired_count++];
+      e->idx = idx;
+      memcpy(&e->val, &q->retired[idx], sizeof(e->val));
+      return;
+   }
+   memcpy(u->retired_full, q->retired, sizeof(q->retired));
+   for (unsigned i = u->retired_count; i-- > 0;)
+      memcpy(&u->retired_full[u->retired_saved[i].idx],
+             &u->retired_saved[i].val, sizeof(u->retired_full[0]));
+   u->retired_full_saved = true;
+}
+
+void
+hk_sync_queue_undo_rollback(struct hk_sync_queue *q,
+                            const struct hk_sync_queue_undo *u)
+{
+   q->undo = NULL;
+   memcpy(q, u->scalars, offsetof(struct hk_sync_queue, undo));
+   if (u->recent_full_saved) {
+      memcpy(q->recent, u->recent_full, sizeof(q->recent));
+   } else {
+      for (unsigned i = u->recent_count; i-- > 0;)
+         memcpy(&q->recent[u->recent_saved[i].idx], &u->recent_saved[i].val,
+                sizeof(q->recent[0]));
+   }
+   if (u->vdm_att_full_saved) {
+      memcpy(q->recent_vdm_att, u->vdm_att_full, sizeof(q->recent_vdm_att));
+   } else {
+      for (unsigned i = u->vdm_att_count; i-- > 0;)
+         memcpy(&q->recent_vdm_att[u->vdm_att_saved[i].idx],
+                &u->vdm_att_saved[i].val, sizeof(q->recent_vdm_att[0]));
+   }
+   if (u->retired_full_saved) {
+      memcpy(q->retired, u->retired_full, sizeof(q->retired));
+   } else {
+      for (unsigned i = u->retired_count; i-- > 0;)
+         memcpy(&q->retired[u->retired_saved[i].idx], &u->retired_saved[i].val,
+                sizeof(q->retired[0]));
+   }
+}
+
+static void
 sync_record_retired(struct hk_sync_queue *q, uint64_t point)
 {
    if (!point)
@@ -3698,6 +3784,7 @@ sync_record_retired(struct hk_sync_queue *q, uint64_t point)
       q->retired_next = prev;
       q->retired_count--;
    }
+   undo_save_retired(q, q->retired_next);
    q->retired[q->retired_next].point = point;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       q->retired[q->retired_next].ord[sq] = q->submitted[sq];
@@ -3795,6 +3882,7 @@ recent_add(struct hk_sync_queue *q, const struct hk_sync_footprint *fp,
    }
    if (q->precise_tile_evictions && fp->preserve)
       q->last_preserve = MAX2(q->last_preserve, point);
+   undo_save_recent(q, q->recent_next);
    *slot = (struct hk_sync_recent){.fp = *fp, .point = point, .sq = sq};
    q->recent_next = (q->recent_next + 1) % HK_SYNC_RECENT_FOOTPRINTS;
    q->recent_count = MIN2(q->recent_count + 1, HK_SYNC_RECENT_FOOTPRINTS);
@@ -3832,6 +3920,7 @@ vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal, uint64_t att_bloom)
    if (q->recent_vdm_att_count >= HK_SYNC_RECENT_VDM_ATT)
       q->recent_vdm_att_evicted =
          MAX2(q->recent_vdm_att_evicted, slot->ordinal);
+   undo_save_vdm_att(q, q->recent_vdm_att_next);
    *slot = (struct hk_sync_vdm_att){
       .ordinal = ordinal,
       .att_bloom = att_bloom,

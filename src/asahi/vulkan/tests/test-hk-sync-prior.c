@@ -4285,6 +4285,99 @@ main(void)
       T("agx2 stage_overlap r2 vertex barrier blocks tiling",
         r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
    }
+   {
+      /* Per-slot sync_undo rollback restores hk_sync_queue byte-for-byte
+       * across inline ring writes with wraparound, inline-cap overflow
+       * fallback, non-monotonic retired-ring pops, and scalar mutations. */
+      struct hk_queue *uq = new_queue(true);
+      uq->sync.precise_tile_evictions = true;
+      uq->sync.direct_single_footprints = true;
+
+      /* Pre-fill all three rings so recent[] is 2 slots shy of wrapping. */
+      for (unsigned i = 0; i < HK_SYNC_RECENT_FOOTPRINTS - 2; ++i) {
+         uq->drm.timeline_value = 10 + i;
+         struct hk_cmd_buffer *c = new_cmd();
+         render_pass(c, (const void *)(uintptr_t)(0x80000 + i * 0x100), 1,
+                     (i & 3) == 0);
+         T("undo seed",
+           hk_sync_resolve_submit(uq, &c, 1, false, false, 0, NULL));
+      }
+
+      /* 1. Inline undo log across recent[] wraparound + host flush + ta_cover. */
+      struct hk_sync_queue before;
+      memcpy(&before, &uq->sync, sizeof(before));
+      T("undo detached before submit", uq->sync.undo == NULL);
+
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 400;
+      struct hk_cmd_buffer *small = new_cmd();
+      for (unsigned i = 0; i < 4; ++i)
+         render_pass(small, (const void *)(uintptr_t)(0x90000 + i * 0x100), 1,
+                     true);
+      add(small, true);
+      add(small, true);
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+         uq->sync.submitted[HK_SYNC_VDM], uq->sync.submitted[HK_SYNC_CDM],
+      };
+      const uint32_t sq_count[HK_SYNC_NUM_SQ] = {4, 2};
+      T("undo small resolve",
+        hk_sync_resolve_submit(uq, &small, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      uint16_t fb[HK_SYNC_NUM_SQ];
+      uint64_t fp[HK_SYNC_NUM_SQ];
+      T("undo small host flush",
+        hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
+                                  fb, fp));
+      uq->sync.ta_cover = 999;
+
+      T("undo detached after resolve", uq->sync.undo == NULL);
+      T("undo small stays inline",
+        !uq->sync_undo.recent_full_saved && !uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved && uq->sync_undo.recent_count == 4 &&
+        uq->sync_undo.vdm_att_count == 4 && uq->sync_undo.retired_count == 1);
+      T("undo small mutated queue state",
+        memcmp(&uq->sync, &before, sizeof(before)) != 0);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo small rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 2. Inline-cap overflow fallback (> 32 footprints and > 64 VDM renders,
+       * wrapping recent_vdm_att[] past a full ring). */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 401;
+      struct hk_cmd_buffer *giant = new_cmd();
+      for (unsigned i = 0; i < HK_SYNC_RECENT_VDM_ATT + 10; ++i)
+         render_pass(giant, (const void *)(uintptr_t)(0xa0000 + i * 0x100), 1,
+                     (i & 1) == 0);
+      T("undo giant resolve",
+        hk_sync_resolve_submit(uq, &giant, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+
+      T("undo giant triggers full fallback for recent and vdm_att",
+        uq->sync_undo.recent_full_saved && uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved);
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo giant rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 3. Non-monotonic retired-ring pop + overwrite rolls back cleanly. */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 250;
+      struct hk_cmd_buffer *nonmono = new_cmd();
+      render_pass(nonmono, (const void *)0xb0000, 1, true);
+      T("undo nonmono resolve",
+        hk_sync_resolve_submit(uq, &nonmono, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      T("undo nonmono popped retired entries",
+        uq->sync.retired_count < before.retired_count);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo nonmono rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+   }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

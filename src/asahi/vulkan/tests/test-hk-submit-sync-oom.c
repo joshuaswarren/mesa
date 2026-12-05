@@ -171,6 +171,8 @@ __wrap_drmSyncobjTimelineSignal(int fd, const uint32_t *handles,
    return 0;
 }
 
+static int mock_timeline_wait_ret;
+
 int
 __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
                               unsigned num_handles, int64_t timeout_nsec,
@@ -183,7 +185,7 @@ __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
    (void)timeout_nsec;
    (void)flags;
    (void)first_signaled;
-   return 0;
+   return mock_timeline_wait_ret;
 }
 
 int
@@ -283,6 +285,7 @@ static unsigned recorded_count;
 static unsigned queue_create_calls;
 static unsigned queue_destroy_calls;
 static uint32_t next_queue_id = 50;
+static int mock_submit_err;
 
 static int
 mock_ioctl(struct agx_device *dev, unsigned request, void *arg)
@@ -308,6 +311,10 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 {
    (void)dev;
    (void)virt;
+   if (mock_submit_err) {
+      errno = mock_submit_err;
+      return -1;
+   }
    CHECK(recorded_count < ARRAY_SIZE(recorded));
    struct recorded_submit *r = &recorded[recorded_count++];
    memset(r, 0, sizeof(*r));
@@ -717,10 +724,65 @@ run_split_submit_case(const char *name, enum agx_chip chip, uint64_t features,
    printf("split submit sync reuse (%s): PASS\n", name);
 }
 
+static void
+test_submit_refusal_restores_sync_state(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb;
+   struct hk_cs cs;
+   init_vdm_cmd(&f.dev, &pool, &cb, &cs, false);
+
+   struct vk_command_buffer *cmd = &cb.vk;
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd,
+   };
+
+   /* First submit succeeds so sync rings and ordinals are non-empty. */
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(f.queue->sync.undo == NULL);
+   CHECK(f.queue->sync.submitted[HK_SYNC_VDM] == 6);
+   CHECK(f.queue->drm.timeline_value == 11);
+
+   struct hk_sync_queue before;
+   memcpy(&before, &f.queue->sync, sizeof(before));
+
+   /* Refused submit (ENOMEM) with SUBMIT_REFUSAL_UNTOUCHED rolls back
+    * queue->sync byte-for-byte without losing the device. */
+   mock_submit_err = ENOMEM;
+   mock_timeline_wait_ret = -ETIME;
+   VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+   mock_submit_err = 0;
+   mock_timeline_wait_ret = 0;
+
+   CHECK(res == VK_ERROR_OUT_OF_HOST_MEMORY);
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+   CHECK(f.queue->sync.undo == NULL);
+   CHECK(f.queue->drm.timeline_value == 11);
+   CHECK(memcmp(&f.queue->sync, &before, sizeof(before)) == 0);
+
+   /* Retry succeeds and advances ordinals cleanly from the restored state. */
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(f.queue->sync.undo == NULL);
+   CHECK(f.queue->sync.submitted[HK_SYNC_VDM] == 7);
+   CHECK(f.queue->drm.timeline_value == 12);
+
+   vk_object_base_finish(&cb.vk.base);
+   fixture_finish(&f);
+   printf("submit refusal restores sync state: PASS\n");
+}
+
 int
 main(void)
 {
    test_preflight_sync_oom_preserves_retryable_state();
+   test_submit_refusal_restores_sync_state();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
     *    chunk 1 (neither in nor out -> pending only),

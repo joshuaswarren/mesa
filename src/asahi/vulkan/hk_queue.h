@@ -131,9 +131,10 @@ struct hk_queue {
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
 
-   /* sync as it was before the submission being built, restored when the
-    * kernel refuses it without taking any of it (hk_drm_submit_refusal()). */
-   struct hk_sync_queue sync_undo;
+   /* Rollback log for queue->sync before the submission being built, restored
+    * when the kernel refuses it without taking any of it
+    * (hk_drm_submit_refusal()). */
+   struct hk_sync_queue_undo sync_undo;
    /* Reusable command payload buffer for DRM_IOCTL_ASAHI_SUBMIT. */
    struct util_dynarray submit_payload;
 

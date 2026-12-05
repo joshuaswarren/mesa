@@ -1499,15 +1499,21 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
 static void
 hk_queue_restart_sync(struct hk_queue *queue)
 {
-   const struct hk_sync_queue old = queue->sync;
+   const bool exact_prior = queue->sync.exact_prior;
+   const bool serialize = queue->sync.serialize;
+   const bool stage_overlap = queue->sync.stage_overlap;
+   const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
+   const bool direct_single_footprints = queue->sync.direct_single_footprints;
+   const bool load_hazard_frag = queue->sync.load_hazard_frag;
+
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
-   queue->sync.exact_prior = old.exact_prior;
-   queue->sync.serialize = old.serialize;
-   queue->sync.stage_overlap = old.stage_overlap;
-   queue->sync.precise_tile_evictions = old.precise_tile_evictions;
-   queue->sync.direct_single_footprints = old.direct_single_footprints;
-   queue->sync.load_hazard_frag = old.load_hazard_frag;
+   queue->sync.exact_prior = exact_prior;
+   queue->sync.serialize = serialize;
+   queue->sync.stage_overlap = stage_overlap;
+   queue->sync.precise_tile_evictions = precise_tile_evictions;
+   queue->sync.direct_single_footprints = direct_single_footprints;
+   queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    queue->sib.used = false;
@@ -2354,16 +2360,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    /* What a refused submission must undo (hk_drm_submit_refusal()): the
     * queue's synchronization state, its timeline cursor and its sibling
-    * rotation. Only where the kernel can refuse without touching the outputs:
-    * saving the state costs about 0.5 us per submission. Sparse binds are
-    * already done by now, and virtio's host answers for its own kernel. */
+    * rotation. Only where the kernel can refuse without touching the outputs.
+    * Sparse binds are already done by now, and virtio's host answers for its
+    * own kernel. */
    const bool may_refuse =
       !bound && !dev->dev.is_virtio &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
-   if (may_refuse)
-      memcpy(&queue->sync_undo, &queue->sync, sizeof(queue->sync));
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -2579,6 +2583,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
    bool tail_raised = false;
+   if (may_refuse)
+      hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    const bool sync_ok = !resolve || hk_sync_resolve_submit_ex(queue,
                           (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -2586,6 +2592,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                           chain_first, completed,
                           need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
+   if (may_refuse)
+      hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
       memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
@@ -3283,7 +3291,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                      "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
                                      vk_Result_to_str(result));
       } else {
-         memcpy(&queue->sync, &queue->sync_undo, sizeof(queue->sync));
+         hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
