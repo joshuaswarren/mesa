@@ -647,6 +647,8 @@ def_dominates_loop(nir_def *def, nir_loop *loop)
    if (!loop)
       return false;
    nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_is_unreachable(pre))
+      return false;
    return nir_block_dominates(nir_def_block(def), pre);
 }
 
@@ -908,8 +910,10 @@ fold_if_condition_disjunction(nir_if *nif)
       return false;
    }
 
-   bool can_hoist_pre =
-      loop != NULL && !nir_block_ends_in_jump(nir_loop_predecessor_block(loop));
+   nir_block *loop_pre = loop ? nir_loop_predecessor_block(loop) : NULL;
+   bool can_hoist_pre = loop_pre != NULL &&
+                        !nir_block_ends_in_jump(loop_pre) &&
+                        !nir_block_is_unreachable(loop_pre);
 
    if (!has_fold && !(can_hoist_pre && inv_count >= 1 && var_count >= 1)) {
       util_dynarray_fini(&leaves);
@@ -1144,7 +1148,7 @@ hoist_guard_bit_in_loop(nir_loop *loop)
       return false;
 
    nir_block *pre = nir_loop_predecessor_block(loop);
-   if (nir_block_ends_in_jump(pre))
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
       return false;
    bool progress = false;
 

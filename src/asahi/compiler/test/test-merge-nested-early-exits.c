@@ -627,6 +627,68 @@ test_preheader_ends_in_jump_no_crash(void)
    ralloc_free(b.shader);
 }
 
+/*
+ * Regression test: an unreachable non-jump loop preheader (empty merge block
+ * after if (c) return; else return;) must not trick nir_block_dominates()
+ * into hoisting in-loop SSA defs into the preheader before the loop.
+ */
+static void
+test_unreachable_nonjump_preheader_no_dominance_abort(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "unreach_pre");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_if *dead_if = nir_push_if(&b, nir_ine_imm(&b, x, 0));
+   {
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_push_else(&b, dead_if);
+   {
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_pop_if(&b, dead_if);
+
+   /* Merge block here is unreachable and does NOT end in a jump. */
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *b0 = nir_iadd_imm(&b, x, 4);
+      nir_def *b1 = nir_iadd_imm(&b, x, 8);
+      nir_def *c0 = nir_ilt(&b, x, b0);
+      nir_def *c1 = nir_ilt(&b, x, b1);
+
+      nir_if *if1 = nir_push_if(&b, c0);
+      {
+         nir_jump(&b, nir_jump_continue);
+      }
+      nir_push_else(&b, if1);
+      {
+         nir_if *if2 = nir_push_if(&b, c1);
+         {
+            nir_jump(&b, nir_jump_continue);
+         }
+         nir_push_else(&b, if2);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 1), out_ptr, x,
+                          .format = PIPE_FORMAT_R32_UINT);
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, if2);
+      }
+      nir_pop_if(&b, if1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "unreach_pre before");
+   agx_nir_opt_merge_nested_early_exits(b.shader);
+   nir_validate_shader(b.shader, "unreach_pre after merge");
+   agx_nir_hoist_loop_invariant_guard_bits(b.shader);
+   nir_validate_shader(b.shader, "unreach_pre after hoist");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -640,6 +702,7 @@ main(void)
    test_empty_arm_no_crash();
    test_vector_swizzled_disjunction_leaf();
    test_preheader_ends_in_jump_no_crash();
+   test_unreachable_nonjump_preheader_no_dominance_abort();
 
    if (failures) {
       fprintf(stderr, "FAILED: %u checks\n", failures);
