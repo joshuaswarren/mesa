@@ -41,6 +41,7 @@
 #define MAX_NEST 2
 #define MAX_CHECKS 8
 #define MAX_LOOP_INSTRS 160
+#define MAX_INV_DEPTH 10
 
 struct simple_loop {
    nir_loop *loop;
@@ -113,27 +114,46 @@ enclosing_loop(nir_block *block)
    return NULL;
 }
 
-/* Safe to recompute before outer without introducing any fault or side
- * effect: definitions outside outer, constants, preamble/push-constant
- * loads, speculatable reorderable reads, pure ALU trees, and reorderable
- * loads in the outer header block. */
-static bool
-safe_invariant_def_cached(nir_def *def, nir_loop *outer, unsigned depth,
-                          struct hash_table *cache)
+/* Return the exact height (0..rem) of a safe loop-invariant expression DAG
+ * inside `outer`, or -1 if non-invariant or deeper than `rem`.
+ *
+ * Cache entries are order-independent:
+ *   - 1: permanently non-invariant (or height > MAX_INV_DEPTH)
+ *   - 2 + h: exact invariant height `h` (0 <= h <= MAX_INV_DEPTH)
+ * Truncations due to `rem < MAX_INV_DEPTH` are not cached as permanent
+ * failures, and cached heights are checked against `rem` so cached and fresh
+ * queries always agree. */
+static int
+safe_invariant_height(nir_def *def, nir_loop *outer, unsigned rem,
+                      struct hash_table *cache, bool *truncated_out)
 {
    if (def_outside_loop(def, outer))
-      return true;
+      return 0;
    if (cache) {
       struct hash_entry *he = _mesa_hash_table_search(cache, def);
-      if (he)
-         return (uintptr_t)he->data == 2;
+      if (he) {
+         uintptr_t tag = (uintptr_t)he->data;
+         if (tag == 1)
+            return -1;
+         unsigned h = (unsigned)(tag - 2);
+         if (h <= rem)
+            return (int)h;
+         if (truncated_out)
+            *truncated_out = true;
+         return -1;
+      }
    }
-   if (depth == 0)
-      return false;
+   if (rem == 0) {
+      if (truncated_out)
+         *truncated_out = true;
+      return -1;
+   }
    if (cache)
       _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)1);
 
    bool ok = false;
+   bool truncated = false;
+   int max_child = 0;
    nir_instr *instr = nir_def_instr(def);
    switch (instr->type) {
    case nir_instr_type_load_const:
@@ -144,9 +164,16 @@ safe_invariant_def_cached(nir_def *def, nir_loop *outer, unsigned depth,
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       ok = true;
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
-         if (!safe_invariant_def_cached(alu->src[i].src.ssa, outer, depth - 1, cache)) {
+         bool child_trunc = false;
+         int ch = safe_invariant_height(alu->src[i].src.ssa, outer, rem - 1,
+                                        cache, &child_trunc);
+         if (ch < 0) {
             ok = false;
-            break;
+            truncated |= child_trunc;
+            if (!child_trunc)
+               break;
+         } else if (ch > max_child) {
+            max_child = ch;
          }
       }
       break;
@@ -171,9 +198,16 @@ safe_invariant_def_cached(nir_def *def, nir_loop *outer, unsigned depth,
          break;
       ok = true;
       for (unsigned i = 0; i < info->num_srcs; ++i) {
-         if (!safe_invariant_def_cached(intr->src[i].ssa, outer, depth - 1, cache)) {
+         bool child_trunc = false;
+         int ch = safe_invariant_height(intr->src[i].ssa, outer, rem - 1,
+                                        cache, &child_trunc);
+         if (ch < 0) {
             ok = false;
-            break;
+            truncated |= child_trunc;
+            if (!child_trunc)
+               break;
+         } else if (ch > max_child) {
+            max_child = ch;
          }
       }
       break;
@@ -183,9 +217,27 @@ safe_invariant_def_cached(nir_def *def, nir_loop *outer, unsigned depth,
       break;
    }
 
-   if (cache)
-      _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)(ok ? 2 : 1));
-   return ok;
+   if (ok) {
+      int h = max_child + 1;
+      if (cache)
+         _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)(2 + h));
+      return h;
+   }
+
+   if (truncated && rem < MAX_INV_DEPTH) {
+      if (cache)
+         _mesa_hash_table_remove_key(cache, def);
+      if (truncated_out)
+         *truncated_out = true;
+   }
+   return -1;
+}
+
+static bool
+safe_invariant_def_cached(nir_def *def, nir_loop *outer, unsigned depth,
+                          struct hash_table *cache)
+{
+   return safe_invariant_height(def, outer, depth, cache, NULL) >= 0;
 }
 
 static bool
@@ -493,7 +545,7 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
       }
    }
 
-   if (safe_invariant_def_cached(s.def, outer, 10, inv_cache)) {
+   if (safe_invariant_def_cached(s.def, outer, MAX_INV_DEPTH, inv_cache)) {
       if (s.comp == 0)
          _mesa_hash_table_insert(aff_cache, s.def, (void *)(intptr_t)(-1 + 4));
       return -1;
@@ -508,6 +560,9 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
    if (s.comp == 0)
       _mesa_hash_table_insert(aff_cache, s.def, (void *)(intptr_t)(-2 + 4));
 
+   /* Because safe_invariant_def_cached(s.def, outer, MAX_INV_DEPTH) returned
+    * false above, never synthesize `-1` here: emit_affine() relies on `-1`
+    * matching safe_invariant(..., MAX_INV_DEPTH) exactly. */
    int res = -2;
    switch (nir_scalar_alu_op(s)) {
    case nir_op_iadd:
@@ -516,7 +571,7 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
                                      outer, depth - 1, aff_cache, inv_cache);
       int l1 = analyze_affine_cached(nir_scalar_chase_alu_src(s, 1), loops, nloops,
                                      outer, depth - 1, aff_cache, inv_cache);
-      if (l0 == -2 || l1 == -2)
+      if (l0 == -2 || l1 == -2 || (l0 == -1 && l1 == -1))
          res = -2;
       else if (l0 == -1)
          res = l1;
@@ -524,10 +579,12 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
          res = l0;
       break;
    }
-   case nir_op_ineg:
-      res = analyze_affine_cached(nir_scalar_chase_alu_src(s, 0), loops, nloops,
-                                  outer, depth - 1, aff_cache, inv_cache);
+   case nir_op_ineg: {
+      int l0 = analyze_affine_cached(nir_scalar_chase_alu_src(s, 0), loops, nloops,
+                                     outer, depth - 1, aff_cache, inv_cache);
+      res = l0 >= 0 ? l0 : -2;
       break;
+   }
    case nir_op_imul: {
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
@@ -535,10 +592,8 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
                                      aff_cache, inv_cache);
       int l1 = analyze_affine_cached(b, loops, nloops, outer, depth - 1,
                                      aff_cache, inv_cache);
-      if (l0 == -2 || l1 == -2)
+      if (l0 == -2 || l1 == -2 || (l0 == -1 && l1 == -1))
          res = -2;
-      else if (l0 == -1 && l1 == -1)
-         res = -1;
       else if (l0 == -1 && !a.def->divergent)
          res = l1;
       else if (l1 == -1 && !b.def->divergent)
@@ -548,11 +603,13 @@ analyze_affine_cached(nir_scalar s, const struct simple_loop *loops, unsigned nl
    case nir_op_ishl: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-      if (!nir_scalar_is_const(sh) || nir_scalar_as_uint(sh) >= 31)
+      if (!nir_scalar_is_const(sh) || nir_scalar_as_uint(sh) >= 31) {
          res = -2;
-      else
-         res = analyze_affine_cached(a, loops, nloops, outer, depth - 1,
-                                     aff_cache, inv_cache);
+      } else {
+         int l0 = analyze_affine_cached(a, loops, nloops, outer, depth - 1,
+                                        aff_cache, inv_cache);
+         res = l0 >= 0 ? l0 : -2;
+      }
       break;
    }
    default:
@@ -588,7 +645,7 @@ emit_affine(nir_builder *b, nir_scalar s, const struct simple_loop *loops,
       *out_step = nir_imm_int(b, 1);
       return;
    }
-   if (safe_invariant(s, outer, 10)) {
+   if (safe_invariant(s, outer, MAX_INV_DEPTH)) {
       *out_base = rematerialize_scalar(b, s, outer, remap);
       *out_step = nir_imm_int(b, 0);
       return;
@@ -620,7 +677,7 @@ emit_affine(nir_builder *b, nir_scalar s, const struct simple_loop *loops,
    case nir_op_imul: {
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-      if (safe_invariant(a, outer, 10) && !a.def->divergent) {
+      if (safe_invariant(a, outer, MAX_INV_DEPTH) && !a.def->divergent) {
          nir_def *k = rematerialize_scalar(b, a, outer, remap);
          nir_def *b1, *s1;
          emit_affine(b, c, loops, loop_idx, outer, remap, &b1, &s1);
