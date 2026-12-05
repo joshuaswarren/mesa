@@ -5476,12 +5476,17 @@ agx3_g18_msaa4_tile_shader(const agx_context *ctx)
 /* Bind the witnessed tile subset: the 1x whole-pixel form and the 2x/4x
  * register-sourced sample mask. Explicit pixel coordinates stay closed. */
 /* Native454/513/567 cover register-sample reloads at each of these tuple
- * widths. Keep format and alignment checks shared by encoding and ordering. */
+ * widths. RGB565 (B5G6R5_UNORM) widens its MSAA tile load to four F16 lanes
+ * (mask 15) and stores three F16 lanes (mask 7) in the same 8-byte sample
+ * slot. Keep format and alignment checks shared by encoding and ordering. */
 static unsigned
 agx3_g18_msaa_tile_stride(const agx_instr *I)
 {
    if (I->format == AGX_FORMAT_I32)
       return I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0;
+   if (I->format == AGX_FORMAT_F16 && I->mask == 7 &&
+       I->op == AGX_OPCODE_ST_TILE)
+      return 8;
    if (I->mask != 15)
       return 0;
    return I->format == AGX_FORMAT_U8NORM ? 4

@@ -15975,11 +15975,18 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    agx_foreach_instr_global(ctx, I) {
       if (I->op != AGX_OPCODE_ST_TILE && I->op != AGX_OPCODE_LD_TILE)
          continue;
-      const unsigned stride = I->format == AGX_FORMAT_I32
-                                 ? (I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0)
-                                 : I->mask != 15 ? 0
-                                 : I->format == AGX_FORMAT_U8NORM ? 4
-                                 : I->format == AGX_FORMAT_F16 ? 8 : 0;
+      /* RGB565 (B5G6R5_UNORM) stores three 16-bit float lanes (mask 7) inside
+       * an 8-byte sample slot while its widened MSAA tile load reads four
+       * 16-bit lanes (mask 15); both share the 8-byte tile stride. */
+      const unsigned stride =
+         I->format == AGX_FORMAT_I32
+            ? (I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0)
+            : I->format == AGX_FORMAT_F16 && I->mask == 7 &&
+                 I->op == AGX_OPCODE_ST_TILE
+                 ? 8
+            : I->mask != 15 ? 0
+            : I->format == AGX_FORMAT_U8NORM ? 4
+            : I->format == AGX_FORMAT_F16 ? 8 : 0;
       if (!stride ||
           (tile_stride && tile_stride != stride) ||
           I->explicit_coords || (I->pixel_offset % stride) ||

@@ -7,6 +7,7 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
+#include "agx3_transcode.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
 }
@@ -511,6 +512,120 @@ TEST(AGX3CFirstPassLegalize, ThreeChannelF16TileLoadAtEverySampleCount)
          const bool widened = t.emit_agx3d && samples > 1;
          EXPECT_EQ(ld->mask, widened ? 0xfu : 0x7u)
             << t.name << " " << samples << "x";
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* G18G 2x/4x RGB565 blend epilogs widen LD_TILE(F16, mask=7) to mask=15 while
+ * keeping ST_TILE(F16, mask=7) in the same 8-byte sample slot. Verify that:
+ *  - paired widened loads and 3-channel F16 stores pack and transcode to AGX3D
+ *    at 2x and 4x;
+ *  - an unwidened 3-channel F16 LD_TILE directly at pack time stays refused;
+ *  - an unaligned 3-channel F16 ST_TILE (offset 6, e.g. second B5G6R5 target)
+ *    stays refused. */
+TEST(AGX3CFirstPassLegalize, G18GRGB565MultisampleBlendStrideGuards)
+{
+   const agx3c_target g18g = {"G18G", AGX_CHIP_G18G, true};
+   for (unsigned samples : {2u, 4u}) {
+      /* 1. Positive: widened mask=15 F16 loads + mask=7 F16 stores at offset 0
+       * pack and transcode to AGX3D. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index loaded = agx_register(0, AGX_SIZE_16);
+            loaded.channels_m1 = 3;
+            agx_ld_tile_to(b, loaded, mask_reg, agx_null(), AGX_FORMAT_F16,
+                           0xf, 0, false, 0);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        0, false, 0);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << samples << "x: " << agx3_last_pack_refusal();
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << samples << "x transcode failed: " << (why ? why : "?");
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+
+      /* 2. Negative guard: unwidened mask=7 F16 LD_TILE stays refused. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index loaded = agx_register(0, AGX_SIZE_16);
+            loaded.channels_m1 = 2;
+            agx_ld_tile_to(b, loaded, mask_reg, agx_null(), AGX_FORMAT_F16,
+                           0x7, 0, false, 0);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        0, false, 0);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin)) << samples << "x";
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+
+      /* 3. Negative guard: unaligned offset-6 mask=7 F16 ST_TILE stays refused. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         b->shader->agx3_mrt_tile_ops_ordered = true;
+         key.secondary = true;
+         key.fs.nr_samples = samples;
+
+         for (unsigned s = 0; s < samples; ++s) {
+            agx_index mask_reg = agx_register(16 + s, AGX_SIZE_16);
+            agx_index stored = agx_register(0, AGX_SIZE_16);
+            stored.channels_m1 = 2;
+            stored.discard = true;
+            agx_st_tile(b, stored, mask_reg, agx_null(), AGX_FORMAT_F16, 0x7,
+                        6, false, 1);
+         }
+         agx_stop(b);
+
+         struct agx_shader_info info = {};
+         b->shader->out = &info;
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         EXPECT_FALSE(agx3_pack_binary(b->shader, &bin)) << samples << "x";
+         util_dynarray_fini(&bin);
          ralloc_free(mem);
       }
    }
