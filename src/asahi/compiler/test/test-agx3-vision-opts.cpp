@@ -3547,3 +3547,242 @@ TEST(AGX3VisionOpts, MergeGlobalWordsStoresAndHazards)
       ralloc_free(b.shader);
    }
 }
+
+static unsigned
+count_loops_in_cf_list(struct exec_list *list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         n++;
+         n += count_loops_in_cf_list(&nir_cf_node_as_loop(node)->body);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += count_loops_in_cf_list(&nif->then_list);
+         n += count_loops_in_cf_list(&nif->else_list);
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_nested_inner_loops(struct exec_list *list, unsigned depth = 0)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         if (depth > 0)
+            n++;
+         n += count_nested_inner_loops(&nir_cf_node_as_loop(node)->body,
+                                       depth + 1);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += count_nested_inner_loops(&nif->then_list, depth);
+         n += count_nested_inner_loops(&nif->else_list, depth);
+      }
+   }
+   return n;
+}
+
+TEST(AGX3VisionOpts, SingleArmLoopUnswitchNeverDuplicatesInnerLoop)
+{
+   /* Test both arm polarities: one arm is a compact border fast-path (<= 16
+    * ops) and the opposite arm contains the sole nested inner loop (>= 8 ops).
+    * Use a data-dependent inner loop step so runtime loop unrolling leaves
+    * the inner loop intact, proving unswitch_uniform_ifs() never duplicates
+    * the inner loop and immediately eliminates its dead copy. */
+   for (bool inner_in_else : {true, false}) {
+      SCOPED_TRACE(inner_in_else);
+      nir_builder b = make_compute_shader("single_arm_unswitch_nodup");
+      nir_def *border = nir_ieq_imm(&b, load_push_word(&b, 0, 16), 0);
+      nir_def *w = load_push_word(&b, 4, 16);
+      nir_def *ksize = load_push_word(&b, 8, 16);
+      nir_def *src = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 6);
+
+      nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, xv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_loop *outer = nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, w));
+         auto emit_small = [&]() {
+            nir_store_var(&b, acc, nir_iadd_imm(&b, nir_load_var(&b, acc), 1), 1);
+         };
+         auto emit_inner = [&]() {
+            nir_variable *kv = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+            nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
+            nir_loop *inner = nir_push_loop(&b);
+            {
+               nir_def *k = nir_load_var(&b, kv);
+               nir_break_if(&b, nir_uge(&b, k, ksize));
+               nir_def *t1 = nir_imul_imm(&b, k, 3);
+               nir_def *t2 = nir_iadd(&b, t1, x);
+               nir_def *t3 = nir_ixor(&b, t2, ksize);
+               nir_def *v = load_u32_agx(&b, src, t3);
+               nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+               /* Data-dependent step keeps analyze_loop from unrolling inner. */
+               nir_def *step = nir_iadd_imm(&b, nir_iand_imm(&b, v, 3), 1);
+               nir_store_var(&b, kv, nir_iadd(&b, k, step), 1);
+            }
+            nir_pop_loop(&b, inner);
+         };
+
+         nir_if *nif = nir_push_if(&b, border);
+         if (inner_in_else)
+            emit_small();
+         else
+            emit_inner();
+         nir_push_else(&b, nif);
+         if (inner_in_else)
+            emit_inner();
+         else
+            emit_small();
+         nir_pop_if(&b, nif);
+
+         /* Data-dependent outer step keeps the outer loop un-unrolled too. */
+         nir_def *xstep = nir_iadd_imm(&b, nir_iand_imm(&b, nir_load_var(&b, acc), 1), 1);
+         nir_store_var(&b, xv, nir_iadd(&b, x, xstep), 1);
+      }
+      nir_pop_loop(&b, outer);
+      store_u32_agx(&b, nir_load_var(&b, acc), dst, nir_imm_int(&b, 0));
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      nir_shader *ref = nir_shader_clone(NULL, b.shader);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL));
+      nir_validate_shader(b.shader, "single-arm unswitch no-dup");
+
+      nir_if *top_if = NULL;
+      unsigned top_ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if) {
+            top_if = nir_cf_node_as_if(node);
+            top_ifs++;
+         }
+      }
+      ASSERT_EQ(top_ifs, 1u);
+      ASSERT_NE(top_if, nullptr);
+
+      /* Exactly 3 loops total (two outer copies + ONE single inner loop),
+       * with 0 inner loops in the fast-path arm and 1 in the loop arm. */
+      struct exec_list *fast_list =
+         inner_in_else ? &top_if->then_list : &top_if->else_list;
+      struct exec_list *loop_list =
+         inner_in_else ? &top_if->else_list : &top_if->then_list;
+      EXPECT_EQ(count_loops_in_cf_list(fast_list), 1u);
+      EXPECT_EQ(count_nested_inner_loops(fast_list), 0u);
+      EXPECT_EQ(count_loops_in_cf_list(loop_list), 2u);
+      EXPECT_EQ(count_nested_inner_loops(loop_list), 1u);
+
+      /* Both arms must produce bit-identical results to baseline. */
+      for (uint32_t border_val : {0u, 1u}) {
+         for (uint32_t w_val : {0u, 1u, 5u, 12u}) {
+            for (uint32_t k_val : {0u, 1u, 6u}) {
+               auto r_ref = exec_loop_nir(ref, border_val, w_val, 2048, k_val);
+               auto r_opt = exec_loop_nir(b.shader, border_val, w_val, 2048, k_val);
+               EXPECT_FALSE(r_ref.hit_step_limit);
+               EXPECT_FALSE(r_opt.hit_step_limit);
+               EXPECT_EQ(r_opt.out_sum, r_ref.out_sum)
+                  << "inner_in_else=" << inner_in_else
+                  << " border=" << border_val << " w=" << w_val << " k=" << k_val;
+            }
+         }
+      }
+
+      ralloc_free(ref);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, SingleArmLoopUnswitchNegativeControls)
+{
+   /* 0: both arms contain nested loops
+    * 1: sibling nested loop outside the candidate `if`
+    * 2: loop-free arm exceeds 16 ops
+    * 3: outer `break` inside the candidate `if`
+    * 4: divergent condition */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = make_compute_shader("single_arm_unswitch_neg");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *cond =
+         mode == 4 ? nir_ieq_imm(&b, gid, 0)
+                   : nir_ieq_imm(&b, load_push_word(&b, 0, 16), 0);
+      nir_def *w = load_push_word(&b, 4, 16);
+      nir_def *ksize = load_push_word(&b, 8, 16);
+      nir_def *src = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 6);
+
+      nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, xv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      auto emit_inner = [&](nir_def *x) {
+         nir_variable *kv = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+         nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
+         nir_loop *inner = nir_push_loop(&b);
+         {
+            nir_def *k = nir_load_var(&b, kv);
+            nir_break_if(&b, nir_uge(&b, k, ksize));
+            nir_def *t1 = nir_imul_imm(&b, k, 3);
+            nir_def *t2 = nir_iadd(&b, t1, x);
+            nir_def *t3 = nir_ixor(&b, t2, ksize);
+            nir_def *v = load_u32_agx(&b, src, t3);
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+            nir_def *step = nir_iadd_imm(&b, nir_iand_imm(&b, v, 3), 1);
+            nir_store_var(&b, kv, nir_iadd(&b, k, step), 1);
+         }
+         nir_pop_loop(&b, inner);
+      };
+
+      nir_loop *outer = nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, w));
+         nir_if *nif = nir_push_if(&b, cond);
+         {
+            if (mode == 0) {
+               emit_inner(x);
+            } else if (mode == 2) {
+               nir_def *v = nir_load_var(&b, acc);
+               for (unsigned i = 0; i < 20; ++i)
+                  v = nir_ixor(&b, nir_iadd_imm(&b, v, i + 1), x);
+               nir_store_var(&b, acc, v, 1);
+            } else if (mode == 3) {
+               nir_store_var(&b, acc, nir_iadd_imm(&b, nir_load_var(&b, acc), 1), 1);
+               nir_jump(&b, nir_jump_break);
+            } else {
+               nir_store_var(&b, acc, nir_iadd_imm(&b, nir_load_var(&b, acc), 1), 1);
+            }
+         }
+         nir_push_else(&b, nif);
+         {
+            emit_inner(x);
+         }
+         nir_pop_if(&b, nif);
+
+         if (mode == 1)
+            emit_inner(x);
+
+         nir_def *xstep = nir_iadd_imm(&b, nir_iand_imm(&b, nir_load_var(&b, acc), 1), 1);
+         nir_store_var(&b, xv, nir_iadd(&b, x, xstep), 1);
+      }
+      nir_pop_loop(&b, outer);
+      store_u32_agx(&b, nir_load_var(&b, acc), dst, nir_imm_int(&b, 0));
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL));
+      nir_validate_shader(b.shader, "single-arm unswitch neg");
+      ralloc_free(b.shader);
+   }
+}

@@ -3029,6 +3029,34 @@ loop_or_ancestor_in_set(nir_loop *loop, struct set *s)
 }
 
 static bool
+cf_list_has_outer_jump(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_outer_jump(&nif->then_list) ||
+             cf_list_has_outer_jump(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         /* Breaks and continues inside a nested loop stay within that loop;
+          * only returns or halts escape the enclosing `if`. */
+         nir_foreach_block_in_cf_node(block, node) {
+            if (!nir_block_ends_in_jump(block))
+               continue;
+            nir_jump_instr *jump =
+               nir_instr_as_jump(nir_block_last_instr(block));
+            if (jump->type != nir_jump_break && jump->type != nir_jump_continue)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 loop_can_unswitch_uniform(nir_loop *loop)
 {
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
@@ -3042,11 +3070,16 @@ loop_can_unswitch_uniform(nir_loop *loop)
 }
 
 /*
- * Unswitch a loop-invariant uniform `if (cond)` whose both arms perform
- * substantial work out of its enclosing loop(s) (for example a mode flag
- * selecting between bilinear resampling and direct copy inside a 2D image
- * loop). Substituting `cond = true` / `cond = false` in the two copies lets
- * dead-CF elimination merge the surviving arm into the loop body, exposing
+ * Unswitch a loop-invariant uniform `if (cond)` out of its enclosing loop(s)
+ * in two cases:
+ *  - Both arms are loop-free and perform substantial work (for example a mode
+ *    flag selecting between bilinear resampling and direct copy inside a 2D
+ *    image loop).
+ *  - Exactly one arm contains all nested loops of the enclosing loop and the
+ *    opposite loop-free arm is compact (<= 16 ops, e.g. a border copy or
+ *    zero-fill), so the inner loop is never duplicated.
+ * Substituting `cond = true` / `cond = false` in the two copies and running
+ * dead-CF elimination merges the surviving arm into each loop copy, exposing
  * loop-invariant address/coordinate arithmetic to LICM and store-to-load
  * forwarding.
  */
@@ -3077,20 +3110,60 @@ unswitch_uniform_ifs(nir_function_impl *impl)
       if (loop_or_ancestor_in_set(inner, done))
          continue;
 
+      const bool has_inner_loop = loop_has_nested_loop(&inner->body);
       nir_def *cond = NULL;
+      bool single_arm_loop = false;
       foreach_list_typed(nir_cf_node, node, node, &inner->body) {
          if (node->type != nir_cf_node_if)
             continue;
          nir_if *cand = nir_cf_node_as_if(node);
-         if (cf_node_has_jump(&cand->cf_node))
-            continue;
-         if (count_cf_list_instrs(&cand->then_list) < 4 ||
-             count_cf_list_instrs(&cand->else_list) < 4)
+         if (cf_list_has_outer_jump(&cand->then_list) ||
+             cf_list_has_outer_jump(&cand->else_list))
             continue;
          nir_def *c = cand->condition.ssa;
          if (c->divergent || nir_def_is_const(c) ||
              !is_loop_invariant_pure(c, inner, 8))
             continue;
+
+         const unsigned t_cnt = count_cf_list_instrs(&cand->then_list);
+         const unsigned e_cnt = count_cf_list_instrs(&cand->else_list);
+         if (has_inner_loop) {
+            /* Never duplicate an inner loop: only unswitch around `cand` when
+             * all nested loops in `inner` live inside a single arm of `cand`
+             * and the loop-free arm is compact (<= 16 ops). */
+            const bool t_loop = loop_has_nested_loop(&cand->then_list);
+            const bool e_loop = loop_has_nested_loop(&cand->else_list);
+            if (t_loop == e_loop)
+               continue;
+            bool other_loop = false;
+            foreach_list_typed(nir_cf_node, sib, node, &inner->body) {
+               if (sib == &cand->cf_node)
+                  continue;
+               if (sib->type == nir_cf_node_loop) {
+                  other_loop = true;
+                  break;
+               }
+               if (sib->type == nir_cf_node_if) {
+                  nir_if *snif = nir_cf_node_as_if(sib);
+                  if (loop_has_nested_loop(&snif->then_list) ||
+                      loop_has_nested_loop(&snif->else_list)) {
+                     other_loop = true;
+                     break;
+                  }
+               }
+            }
+            if (other_loop)
+               continue;
+            const unsigned small_tot = t_loop ? e_cnt : t_cnt;
+            const unsigned big_tot = t_loop ? t_cnt : e_cnt;
+            if (small_tot > 16 || big_tot < 8)
+               continue;
+            single_arm_loop = true;
+         } else {
+            if (t_cnt < 4 || e_cnt < 4)
+               continue;
+            single_arm_loop = false;
+         }
          cond = c;
          break;
       }
@@ -3098,9 +3171,11 @@ unswitch_uniform_ifs(nir_function_impl *impl)
          continue;
 
       /* Hoist out of the outermost enclosing loop where `cond` is still
-       * invariant and splitting stays within the instruction budget. */
+       * invariant and splitting stays within the instruction budget. Keep a
+       * single-arm nested-loop unswitch at `inner` so no enclosing loop
+       * duplicates any inner loop. */
       nir_loop *target = inner;
-      while (true) {
+      while (!single_arm_loop) {
          nir_loop *parent = enclosing_loop(&target->cf_node);
          if (!parent || !is_loop_invariant_pure(cond, parent, 8) ||
              !loop_can_unswitch_uniform(parent))
@@ -3191,6 +3266,7 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
       if (unswitch_uniform_ifs(impl)) {
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
+         nir_opt_dead_cf(shader);
          nir_metadata_require(impl, nir_metadata_block_index);
          nir_index_ssa_defs(impl);
          unswitched = true;
