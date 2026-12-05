@@ -2101,6 +2101,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (compute && !batch->native_rejected && dev->chip == AGX_CHIP_G18G &&
        !cdm_dispatch_count) {
       compute = NULL;
+      batch->compute_dropped = true;
       if (!render) {
          mesa_loge("asahi: a G18G compute batch without a dispatch carries "
                    "no work");
@@ -2139,32 +2140,13 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          batch->native_rejected = true;
    }
 
-   /* Nothing from a batch that requested state without a proven native
-    * encoding may reach the hardware. Retire it here without a context
-    * reset: the draws simply never executed, which the application (and a
-    * conformance run) observes as wrong output for exactly those commands.
+   /* M5 (G17G/G17S/G17C/G17D) records each dispatch as its own command, so a
+    * compute batch with none (its shader was empty) has no work, and the G17
+    * runtime refuses a submission without a command. Leave compute out; a
+    * render still goes. With no render, retire the batch: nothing waits on its
+    * fences (it took no timeline point and is neither ctx->syncobj nor a BO's
+    * writer), and a pending server wait stays queued for the next submission.
     */
-   /* A compute batch on AGX3c is submitted one dispatch at a time (see the
-    * prepass loop below). A batch that carries compute work with no recorded
-    * dispatches has nothing the profile covers, so drop it rather than send a
-    * stream firmware will link and never retire -- which times out after
-    * forty seconds and quarantines the VM, taking the session with it. */
-   if (compute && !batch->native_rejected &&
-       dev->chip == AGX_CHIP_G17G &&
-       !cdm_dispatch_count) {
-      mesa_loge("asahi: a compute batch with %u single-dispatch commands and "
-                "%s render has no proven native encoding on %s",
-                cdm_dispatch_count, render ? "a" : "no",
-                agx_chip_name(dev->chip));
-      batch->native_rejected = true;
-   }
-
-   /* M5 records each dispatch as its own command, so a compute batch with
-    * none (its shader was empty) has no work, and the G17 runtime refuses a
-    * submission without a command. Leave compute out; a render still goes.
-    * With no render, retire the batch: nothing waits on its fences (it took
-    * no timeline point and is neither ctx->syncobj nor a BO's writer), and a
-    * pending server wait stays queued for the next submission. */
    if (compute && !batch->native_rejected && agx_chip_g17_m5(dev->chip) &&
        !cdm_dispatch_count) {
       compute = NULL;
