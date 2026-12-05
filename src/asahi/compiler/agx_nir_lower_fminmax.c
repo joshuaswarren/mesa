@@ -405,3 +405,159 @@ agx_nir_opt_canonical_minmax(nir_shader *s)
    return nir_shader_alu_pass(s, remove_canonical_minmax,
                               nir_metadata_control_flow, &state);
 }
+
+/* On AGX3C (M5), compare-select (fmin_agx / fmax_agx) has no source negate
+ * modifier on its comparands, so fmax_agx(fneg(x), c) materializes an fmov
+ * for -x. Push the negation out when the other operand is a non-NaN constant
+ * and every use either cancels the sign (squaring, fneg, fabs) or folds .neg
+ * natively on AGX3C:
+ *
+ *    fmax_agx(fneg(x), c) -> fneg(fmin_agx(x, -c))
+ *    fmin_agx(fneg(x), c) -> fneg(fmax_agx(x, -c))
+ *
+ * Preserving operand order makes this bit-exact for all IEEE-754 inputs,
+ * including ties (+0 == -0 and FTZ denormals return the second operand on
+ * both fmin_agx and fmax_agx), ±inf, and NaN (since c is not NaN, NaN always
+ * returns c = fneg(-c)). When c == +0.0 and every use is insensitive to the
+ * sign of zero (fmul(y, y), ffma(y, y, z), fabs(y), fexp2(y)), keep +0.0 so
+ * M5 encodes the zero comparand inline without materializing -0.0.
+ */
+static bool
+push_out_fminmax_neg(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_fmax_agx && alu->op != nir_op_fmin_agx) ||
+       alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   if (list_is_empty(&alu->def.uses))
+      return false;
+
+   nir_scalar self = nir_get_scalar(&alu->def, 0);
+   int neg_idx = -1;
+   nir_scalar neg_src = {0}, const_src = {0};
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar s = nir_scalar_chase_alu_src(self, i);
+      nir_scalar o = nir_scalar_chase_alu_src(self, 1 - i);
+      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fneg &&
+          nir_scalar_is_const(o)) {
+         neg_idx = (int)i;
+         neg_src = s;
+         const_src = o;
+         break;
+      }
+   }
+   if (neg_idx < 0)
+      return false;
+
+   const uint32_t c_bits = nir_scalar_as_uint(const_src);
+   if ((c_bits & 0x7f800000u) == 0x7f800000u && (c_bits & 0x007fffffu) != 0)
+      return false; /* NaN constant */
+
+   bool all_sign_insensitive = true;
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *user = nir_instr_as_alu(parent);
+      if (user->def.bit_size != 32 || user->def.num_components != 1)
+         return false;
+
+      switch (user->op) {
+      case nir_op_fmul:
+         if (user->src[0].src.ssa != &alu->def ||
+             user->src[1].src.ssa != &alu->def)
+            all_sign_insensitive = false;
+         break;
+      case nir_op_ffma:
+         if (user->src[0].src.ssa != &alu->def ||
+             user->src[1].src.ssa != &alu->def ||
+             user->src[2].src.ssa == &alu->def)
+            all_sign_insensitive = false;
+         break;
+      case nir_op_fabs:
+      case nir_op_fexp2:
+         break;
+      case nir_op_fneg:
+      case nir_op_fadd:
+      case nir_op_frcp:
+      case nir_op_ffloor:
+      case nir_op_fround_even:
+      case nir_op_ftrunc:
+         all_sign_insensitive = false;
+         break;
+      default:
+         return false;
+      }
+   }
+
+   /* Turning +0.0 into -0.0 requires materializing -0.0 on M5; only do so
+    * when it actually kills the fneg instruction (single use). */
+   if (c_bits == 0x00000000u && !all_sign_insensitive &&
+       !list_is_singular(&neg_src.def->uses))
+      return false;
+
+   const uint32_t neg_c_bits =
+      (c_bits == 0x00000000u && all_sign_insensitive) ? 0x00000000u
+                                                      : (c_bits ^ 0x80000000u);
+
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+   nir_scalar x = nir_scalar_chase_alu_src(neg_src, 0);
+   nir_def *x_def = nir_channel(b, x.def, x.comp);
+   nir_def *neg_c = nir_imm_int(b, neg_c_bits);
+   nir_def *s0 = neg_idx == 0 ? x_def : neg_c;
+   nir_def *s1 = neg_idx == 0 ? neg_c : x_def;
+   nir_def *flipped = (alu->op == nir_op_fmax_agx) ? nir_fmin_agx(b, s0, s1)
+                                                   : nir_fmax_agx(b, s0, s1);
+
+   nir_def *neg_flipped = NULL;
+   while (!list_is_empty(&alu->def.uses)) {
+      nir_src *use = list_first_entry(&alu->def.uses, nir_src, use_link);
+      nir_alu_instr *user = nir_instr_as_alu(nir_src_use_instr(use));
+      if (user->op == nir_op_fmul &&
+          user->src[0].src.ssa == &alu->def &&
+          user->src[1].src.ssa == &alu->def) {
+         nir_src_rewrite(&user->src[0].src, flipped);
+         nir_src_rewrite(&user->src[1].src, flipped);
+      } else if (user->op == nir_op_ffma &&
+                 user->src[0].src.ssa == &alu->def &&
+                 user->src[1].src.ssa == &alu->def) {
+         nir_src_rewrite(&user->src[0].src, flipped);
+         nir_src_rewrite(&user->src[1].src, flipped);
+         if (user->src[2].src.ssa == &alu->def) {
+            if (!neg_flipped)
+               neg_flipped = nir_fneg(b, flipped);
+            nir_src_rewrite(&user->src[2].src, neg_flipped);
+         }
+      } else if (user->op == nir_op_fneg) {
+         nir_def_rewrite_uses(&user->def, flipped);
+         /* Detach from alu->def without unlinking user so nir_shader_alu_pass's
+          * cached next pointer stays valid; nir_opt_dce removes the dead fneg. */
+         nir_src_rewrite(&user->src[0].src, flipped);
+      } else if (user->op == nir_op_fabs) {
+         nir_src_rewrite(&user->src[0].src, flipped);
+      } else {
+         if (!neg_flipped)
+            neg_flipped = nir_fneg(b, flipped);
+         nir_src_rewrite(use, neg_flipped);
+      }
+   }
+
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+bool
+agx_nir_opt_fminmax_neg(nir_shader *s)
+{
+   /* Canceling fneg around fmin_agx/fmax_agx can expose an unflushed subnormal
+    * input when FP32 flush-to-zero is requested. */
+   if (s->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32)
+      return false;
+
+   return nir_shader_alu_pass(s, push_out_fminmax_neg,
+                              nir_metadata_control_flow, NULL);
+}

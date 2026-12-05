@@ -14,6 +14,7 @@
 #include "agx3_stage_core.h"
 #include "agx3_isel_core.h"
 #include "agx3_tex_core.h"
+#include "agx3_pack.h"
 #include "agx_test.h"
 extern "C" {
 #include "agx_nir.h"
@@ -1144,7 +1145,13 @@ check_fetch_group(unsigned mode)
       if (mode == 3 && i == 1)
          agx_mov_imm_to(b, agx_register(24, AGX_SIZE_32), 0);
       else if (mode == 4 && i == 1)
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
+      else if (mode == 5 && i == 1)
          agx_device_load_to(b, agx_register(24, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      else if (mode == 6 && i == 1)
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
                             agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
                             AGX_FORMAT_I32, 1, 0, false);
       agx_index coords = agx_register(mode == 1 && i ? 4 : 0, AGX_SIZE_32);
@@ -1172,7 +1179,7 @@ check_fetch_group(unsigned mode)
       }
    }
    ASSERT_EQ(found, 3u);
-   const bool shares_01 = mode == 0 || mode == 3;
+   const bool shares_01 = mode == 0 || mode == 3 || mode == 5;
    EXPECT_EQ(fetches[0].coord_kill, !shares_01);
    EXPECT_FALSE(fetches[1].coord_kill);
    EXPECT_TRUE(fetches[2].coord_kill);
@@ -1191,6 +1198,8 @@ TEST(AGX3FetchGroups, ChangedCoordinates) { check_fetch_group(1); }
 TEST(AGX3FetchGroups, OverwrittenCoordinates) { check_fetch_group(2); }
 TEST(AGX3FetchGroups, InterveningInstruction) { check_fetch_group(3); }
 TEST(AGX3FetchGroups, InterveningBarrier) { check_fetch_group(4); }
+TEST(AGX3FetchGroups, InterveningDeviceLoad) { check_fetch_group(5); }
+TEST(AGX3FetchGroups, InterveningClobberingDeviceLoad) { check_fetch_group(6); }
 
 TEST(AGX3FetchBanks, EightIndependentCoordinates)
 {

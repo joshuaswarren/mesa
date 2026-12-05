@@ -1395,6 +1395,10 @@ const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved);
+const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
+                                          const agx_instr *sample,
+                                          bool allow_interleaved,
+                                          bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);

@@ -1794,6 +1794,7 @@ struct agx3_fetch_group {
 struct agx3_m5_stage_entry {
    bool valid;
    bool is_sample;
+   bool reuse_grad;
    uint16_t bank;
    uint16_t span;
    const agx_instr *next_consumer;
@@ -4433,7 +4434,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                          bool compute_stage, uint16_t array_scratch,
                          uint16_t bank_base, uint16_t g17g_lod_relay, bool g18g,
                          bool publication_last, uint16_t heap_uniform_base,
-                         bool own_staging_slot, bool reuse_xy, bool keep_xy)
+                         bool own_staging_slot, bool reuse_xy, bool reuse_grad,
+                         bool keep_xy)
 {
    /* G18G (agx3d) keeps j873's G17G-family sampler, whose forms its agx3d
     * re-encode is grounded on. */
@@ -5212,7 +5214,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * (ddx.x, ddy.x, ddx.y, ddy.y) the native kernels stage them in. The
     * collect that produced them is laid out the same way, so the run is
     * copied straight through. */
-   if (gradient_lod) {
+   if (gradient_lod && !reuse_grad) {
       static const uint16_t bank[6] = {
          AGX3_TEX_GRADIENT_BANK_DDX_X, AGX3_TEX_GRADIENT_BANK_DDY_X,
          AGX3_TEX_GRADIENT_BANK_DDX_Y, AGX3_TEX_GRADIENT_BANK_DDY_Y,
@@ -5222,9 +5224,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       for (unsigned i = 0; i < gradient_channels; ++i) {
          if (!agx3_tex_stage_copy_hints(enc, bank_base + bank[i],
                                         I->src[1].value + (2 * i), stage_slot,
-                                        0, enc == AGX_ISA_ENCODING_AGX3C
-                                              ? !I->src[1].discard
-                                              : I->src[1].cache,
+                                        (reuse_xy && i == 0) ? wait_mask : 0,
+                                        enc == AGX_ISA_ENCODING_AGX3C
+                                           ? !I->src[1].discard
+                                           : I->src[1].cache,
                                         I->src[1].discard, bytes, &len) ||
              !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
@@ -5285,10 +5288,13 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       .three_d = three_d,
       .cube = cube,
       .slot = slot,
-      /* The first sampler already waited for the COPYs. A reused pair
-       * has no new staging producer on this sample's result slot. */
-      .wait_mask = (published || reuse_xy) ? wait_mask
-                                           : (uint16_t)(1u << (stage_slot - 1)),
+      /* The first sampler already waited for the COPYs. Only a sample that
+       * reused every staged operand has no new staging producer on this
+       * sample's result slot; a gradient sample that reused XY but restaged
+       * new gradients still waits for its gradient COPYs. */
+      .wait_mask = (published || (reuse_xy && (!gradient_lod || reuse_grad)))
+                      ? wait_mask
+                      : (uint16_t)(1u << (stage_slot - 1)),
       /* CEM consumes and discards the source XYZ before SMP. Apple's cube
        * and cube-array samples consequently set SMP f27 even though the
        * sampler reads CEM's private coordinate bank rather than the original
@@ -16724,6 +16730,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                        g18g_colour_level_sample || g18g_query_lod_sample) ? 4
                                                    : I->src[0].value + 4);
             bool reuse_xy = false;
+            bool reuse_grad = false;
             bool keep_sample_xy = false;
             uint16_t sample_xy_bank = 0;
             if (use_stage_cache) {
@@ -16731,6 +16738,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   if (stage_cache[ci].valid && stage_cache[ci].is_sample &&
                       stage_cache[ci].next_consumer == I) {
                      reuse_xy = true;
+                     reuse_grad = stage_cache[ci].reuse_grad;
                      sample_xy_bank = stage_cache[ci].bank;
                      stage_cache_halves &=
                         ~(BITFIELD64_MASK(stage_cache[ci].span)
@@ -16750,8 +16758,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_staging_release(&staging_banks, outstanding_here);
                uint16_t staging_wait = 0;
                if (reuse_xy) {
-                  assert(relocatable_coordinates && staged_sample);
+                  assert((relocatable_coordinates ||
+                          I->lod_mode == AGX_LOD_MODE_LOD_GRAD) &&
+                         staged_sample);
                   bank_base = sample_xy_bank;
+                  if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD && !reuse_grad) {
+                     /* XY stays live in [bank_base, bank_base + 4); new
+                      * gradients overwrite [bank_base + 8, bank_base + 16),
+                      * so retire any in-flight reader of those halves first. */
+                     staging_wait = agx3_staging_conflicts(
+                        &staging_banks,
+                        bank_base + AGX3_TEX_GRADIENT_BANK_DDX_X, 8);
+                  }
                } else if (relocatable_coordinates) {
                   assert(staged_sample);
                   /* Register-indexed array staging reissues slot 6. Plan
@@ -16795,19 +16813,29 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                }
             }
             if (use_stage_cache) {
-               if (relocatable_coordinates && staged_sample && !published &&
-                   !native_staged_coords && !open_pixel &&
-                   bank_base + sample_span <= 64 &&
+               if (staged_sample && !published && !native_staged_coords &&
+                   !open_pixel && bank_base + sample_span <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
-                  const agx_instr *next_sample = agx3_m5_next_sample_xy(
-                     block, I,
-                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open);
+                  const agx_instr *next_sample = NULL;
+                  bool next_reuse_grad = false;
+                  const bool allow_interleaved =
+                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open;
+                  if (relocatable_coordinates) {
+                     next_sample = agx3_m5_next_sample_xy(block, I,
+                                                          allow_interleaved);
+                  } else if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
+                             I->dim == AGX_DIM_2D && bank_base == 0 &&
+                             sample_span == 16) {
+                     next_sample = agx3_m5_next_grad_sample(
+                        block, I, allow_interleaved, &next_reuse_grad);
+                  }
                   if (next_sample) {
                      for (unsigned ci = 0; ci < ARRAY_SIZE(stage_cache); ++ci) {
                         if (!stage_cache[ci].valid) {
                            stage_cache[ci] = (struct agx3_m5_stage_entry){
                               .valid = true,
                               .is_sample = true,
+                              .reuse_grad = next_reuse_grad,
                               .bank = bank_base,
                               .span = sample_span,
                               .next_consumer = next_sample,
@@ -16926,7 +16954,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                              agx3_sample_stages_on_own_slot(
                                                 enc, ctx->key->dev.emit_agx3d,
                                                 ctx->stage, I),
-                                          reuse_xy, keep_sample_xy))
+                                          reuse_xy, reuse_grad,
+                                          keep_sample_xy))
                AGX3_REFUSE(I);
             /* Keep this fixed sampler block owned until its consumer has
              * retired, so later samples, fetches or image writes cannot

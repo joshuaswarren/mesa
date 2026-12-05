@@ -290,7 +290,8 @@ TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
 
                   const bool keep = part.encoding == AGX_ISA_ENCODING_AGX3B
                                        ? (dest_size == 32 && !modified)
-                                       : (part.keeps && !modified && readers == 1);
+                                       : (part.keeps && !modified &&
+                                          (dest_size == 32 || readers == 1));
                   unsigned count = 0;
                   agx_foreach_instr_global(b->shader, K)
                      count++;
@@ -315,14 +316,67 @@ TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
    }
 }
 
-/* An FFMA that takes one half value in several slots reads it once: alone it
- * is widened, while two such FFMAs keep it in its half register. */
+/* An FFMA that takes one half value in several slots reads it once: for
+ * 16-bit destinations (where the all-scalar F32 fast path does not apply),
+ * alone it is widened while two such FFMAs keep it in its half register; for
+ * unmodified all-scalar 32-bit FFMAs, AGX3C keeps half GPRs native even for
+ * a single FFMA. */
 TEST(SignedZeroFMA, AGX3CCountsEachFFMAOnce)
 {
-   for (unsigned slots : {3u, 5u, 6u, 7u}) {
-      for (unsigned nr_ffma : {1u, 2u}) {
-         SCOPED_TRACE(slots);
-         SCOPED_TRACE(nr_ffma);
+   for (unsigned dest_size : {16u, 32u}) {
+      for (unsigned slots : {3u, 5u, 6u, 7u}) {
+         for (unsigned nr_ffma : {1u, 2u}) {
+            SCOPED_TRACE(dest_size);
+            SCOPED_TRACE(slots);
+            SCOPED_TRACE(nr_ffma);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            key.dev.chip = AGX_CHIP_G17C;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            b->shader->key = &key;
+            agx_index h = agx_temp(b->shader, AGX_SIZE_16);
+            const enum agx_size dsize =
+               dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            agx_instr *F[2] = {NULL, NULL};
+            for (unsigned f = 0; f < nr_ffma; ++f) {
+               agx_index src[3];
+               for (unsigned s = 0; s < 3; ++s) {
+                  src[s] = (slots & BITFIELD_BIT(s))
+                              ? h
+                              : agx_temp(b->shader, AGX_SIZE_32);
+               }
+               F[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), src[0], src[1],
+                                  src[2]);
+            }
+            agx_lower_agx3_fma_sources(b->shader);
+            const bool expect_half = dest_size == 32 || nr_ffma == 2;
+            for (unsigned f = 0; f < nr_ffma; ++f) {
+               for (unsigned s = 0; s < 3; ++s) {
+                  if (slots & BITFIELD_BIT(s)) {
+                     EXPECT_EQ(F[f]->src[s].size,
+                               expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
+                        << f << "/" << s;
+                  }
+               }
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+/* Legalization runs twice. A reader whose full register operand is modified
+ * widens the half value, so on the second run it no longer counts: for 16-bit
+ * destinations, one remaining reader is widened too while two keep the half
+ * register; for unmodified all-scalar 32-bit FFMAs, plain readers keep the
+ * half register even when only one remains. */
+TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
+{
+   for (unsigned dest_size : {16u, 32u}) {
+      for (unsigned plain_readers : {1u, 2u}) {
+         SCOPED_TRACE(dest_size);
+         SCOPED_TRACE(plain_readers);
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
@@ -330,71 +384,34 @@ TEST(SignedZeroFMA, AGX3CCountsEachFFMAOnce)
          key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
          b->shader->key = &key;
          agx_index h = agx_temp(b->shader, AGX_SIZE_16);
-         agx_instr *F[2] = {NULL, NULL};
-         for (unsigned f = 0; f < nr_ffma; ++f) {
-            agx_index src[3];
-            for (unsigned s = 0; s < 3; ++s) {
-               src[s] = (slots & BITFIELD_BIT(s))
-                           ? h
-                           : agx_temp(b->shader, AGX_SIZE_32);
-            }
-            F[f] = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), src[0],
-                               src[1], src[2]);
+         const enum agx_size dsize =
+            dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+         agx_instr *plain[2] = {NULL, NULL};
+         for (unsigned f = 0; f < plain_readers; ++f) {
+            plain[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), h,
+                                   agx_temp(b->shader, AGX_SIZE_32),
+                                   agx_temp(b->shader, AGX_SIZE_32));
          }
+         agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *modified =
+            agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h, agx_neg(x),
+                        agx_temp(b->shader, AGX_SIZE_32));
+
          agx_lower_agx3_fma_sources(b->shader);
-         for (unsigned f = 0; f < nr_ffma; ++f) {
-            for (unsigned s = 0; s < 3; ++s) {
-               if (slots & BITFIELD_BIT(s)) {
-                  EXPECT_EQ(F[f]->src[s].size,
-                            nr_ffma == 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-                     << f << "/" << s;
-               }
-            }
+         agx_lower_agx3_fma_sources(b->shader);
+
+         EXPECT_EQ(modified->src[0].size, AGX_SIZE_32);
+         EXPECT_TRUE(modified->src[1].neg);
+         const bool expect_half = dest_size == 32 || plain_readers == 2;
+         for (unsigned f = 0; f < plain_readers; ++f) {
+            EXPECT_EQ(plain[f]->src[0].size,
+                      expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
+               << f;
+            if (expect_half)
+               EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
          }
          ralloc_free(mem);
       }
-   }
-}
-
-/* Legalization runs twice. A reader whose full register operand is modified
- * widens the half value, so on the second run it no longer counts: with one
- * other reader, that reader is widened too; with two, they keep the half
- * register beside the modified reader's widened copy. */
-TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
-{
-   for (unsigned plain_readers : {1u, 2u}) {
-      SCOPED_TRACE(plain_readers);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_shader_key key = {};
-      key.dev.chip = AGX_CHIP_G17C;
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      b->shader->key = &key;
-      agx_index h = agx_temp(b->shader, AGX_SIZE_16);
-      agx_instr *plain[2] = {NULL, NULL};
-      for (unsigned f = 0; f < plain_readers; ++f) {
-         plain[f] = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h,
-                                agx_temp(b->shader, AGX_SIZE_32),
-                                agx_temp(b->shader, AGX_SIZE_32));
-      }
-      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
-      agx_instr *modified =
-         agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h, agx_neg(x),
-                     agx_temp(b->shader, AGX_SIZE_32));
-
-      agx_lower_agx3_fma_sources(b->shader);
-      agx_lower_agx3_fma_sources(b->shader);
-
-      EXPECT_EQ(modified->src[0].size, AGX_SIZE_32);
-      EXPECT_TRUE(modified->src[1].neg);
-      for (unsigned f = 0; f < plain_readers; ++f) {
-         EXPECT_EQ(plain[f]->src[0].size,
-                   plain_readers == 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-            << f;
-         if (plain_readers == 2)
-            EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
-      }
-      ralloc_free(mem);
    }
 }
 
