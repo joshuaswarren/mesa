@@ -376,7 +376,7 @@ write_sampled_image_view_desc_agx3_single(
          immutable_samplers
             ? immutable_samplers[elem]
             : hk_sampler_from_handle(info->sampler);
-      if (sampler->has_border || sampler->plane_count != 1)
+      if (!sampler || sampler->has_border || sampler->plane_count != 1)
          return false;
       assert(sampler->planes[0].hw->index < (1 << 12));
 
@@ -413,7 +413,7 @@ write_sampled_image_view_desc_agx3_single(
       sampler = immutable_samplers
                    ? immutable_samplers[elem]
                    : hk_sampler_from_handle(info->sampler);
-      if (sampler->has_border || sampler->plane_count != 1)
+      if (!sampler || sampler->has_border || sampler->plane_count != 1)
          return false;
       assert(sampler->planes[0].hw->index < (1 << 12));
    }
@@ -540,74 +540,78 @@ write_sampled_image_view_desc_general(
 
    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
        descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-      struct hk_sampler *sampler;
+      struct hk_sampler *sampler = NULL;
       if (binding_layout->immutable_samplers) {
          sampler = binding_layout->immutable_samplers[elem];
-      } else {
+      } else if (info) {
          sampler = hk_sampler_from_handle(info->sampler);
       }
 
-      if (sampler->has_border)
-         assert(plane_count == 1);
-      else
-         plane_count = MAX2(plane_count, sampler->plane_count);
-
-      /* A null converted image and a standalone sampler each have a single
-       * output record in vkGetDescriptorEXT, even with two filter modes.
-       * Any converted sample of the null image stops at its first plane.
-       */
-      if (view_planes == 0 && sampler->vk.ycbcr_conversion)
-         plane_count = MIN2(plane_count, binding_layout->stride / native.stride);
-
-      for (uint8_t plane = 0; plane < plane_count; plane++) {
-         /* We need to replicate the last sampler plane out to all image
-          * planes due to sampler table entry limitations. See
-          * hk_CreateSampler in hk_sampler.c for more details.
-          */
-         uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
-         assert(sampler->planes[sampler_plane].hw->index < (1 << 12));
-
-         /* Publish the device's sampler-index ABI, including every replicated
-          * image plane. G17P consumes the native heap index directly. */
-         desc[plane].sw.sampler_index = hk_sampler_descriptor_index(
-            layout, sampler->planes[sampler_plane].hw->index);
-         if (generation == 9 || generation == 10)
-            write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
+      if (sampler) {
+         if (sampler->has_border)
+            assert(plane_count == 1);
          else
-            desc[plane].sw.sampler = sampler->planes[sampler_plane].hw->key;
-         desc[plane].sw.lod_bias_fp16 = sampler->lod_bias_fp16;
-         desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
-      }
+            plane_count = MAX2(plane_count, sampler->plane_count);
 
-      if (sampler->has_border) {
-         assert(sampler->plane_count == 2);
-         desc[0].sw.clamp_0_sampler_index_or_negative =
-            hk_sampler_descriptor_index(layout, sampler->planes[1].hw->index) |
-            (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0);
+         /* A null converted image and a standalone sampler each have a single
+          * output record in vkGetDescriptorEXT, even with two filter modes.
+          * Any converted sample of the null image stops at its first plane.
+          */
+         if (view_planes == 0 && sampler->vk.ycbcr_conversion)
+            plane_count =
+               MIN2(plane_count, binding_layout->stride / native.stride);
 
-         assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
-                "we have a border colour");
+         for (uint8_t plane = 0; plane < plane_count; plane++) {
+            /* We need to replicate the last sampler plane out to all image
+             * planes due to sampler table entry limitations. See
+             * hk_CreateSampler in hk_sampler.c for more details.
+             */
+            uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
+            assert(sampler->planes[sampler_plane].hw->index < (1 << 12));
 
-         static_assert(sizeof(desc[0].sw.border) ==
-                          sizeof(sampler->custom_border),
-                       "fixed format");
+            /* Publish the device's sampler-index ABI, including every replicated
+             * image plane. G17P consumes the native heap index directly. */
+            desc[plane].sw.sampler_index = hk_sampler_descriptor_index(
+               layout, sampler->planes[sampler_plane].hw->index);
+            if (generation == 9 || generation == 10)
+               write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
+            else
+               desc[plane].sw.sampler = sampler->planes[sampler_plane].hw->key;
+            desc[plane].sw.lod_bias_fp16 = sampler->lod_bias_fp16;
+            desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
+         }
 
-         memcpy(desc[0].sw.border, sampler->custom_border.uint32,
-                sizeof(sampler->custom_border));
+         if (sampler->has_border) {
+            assert(sampler->plane_count == 2);
+            desc[0].sw.clamp_0_sampler_index_or_negative =
+               hk_sampler_descriptor_index(layout,
+                                           sampler->planes[1].hw->index) |
+               (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0);
 
-         if (generation == 9 &&
-             descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-             info && info->imageView != VK_NULL_HANDLE) {
-            VK_FROM_HANDLE(hk_image_view, view, info->imageView);
-            const uint32_t word = hk_border_swizzle_word(view);
+            assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
+                   "we have a border colour");
 
-            for (unsigned c = 0; c < 4; ++c) {
-               const unsigned code = (word >> (3 * c)) & 7;
-               desc[0].sw.border[c] =
-                  code < 4
-                     ? sampler->custom_border.uint32[code]
-                     : code == 4 ? 0
-                     : sampler->border_is_int ? 1 : fui(1.0f);
+            static_assert(sizeof(desc[0].sw.border) ==
+                             sizeof(sampler->custom_border),
+                          "fixed format");
+
+            memcpy(desc[0].sw.border, sampler->custom_border.uint32,
+                   sizeof(sampler->custom_border));
+
+            if (generation == 9 &&
+                descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                info && info->imageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(hk_image_view, view, info->imageView);
+               const uint32_t word = hk_border_swizzle_word(view);
+
+               for (unsigned c = 0; c < 4; ++c) {
+                  const unsigned code = (word >> (3 * c)) & 7;
+                  desc[0].sw.border[c] =
+                     code < 4
+                        ? sampler->custom_border.uint32[code]
+                        : code == 4 ? 0
+                        : sampler->border_is_int ? 1 : fui(1.0f);
+               }
             }
          }
       }
@@ -2306,7 +2310,9 @@ hk_GetDescriptorEXT(VkDevice _device,
       const VkDescriptorImageInfo *info;
       if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
          sampler_info = (VkDescriptorImageInfo){
-            .sampler = *pDescriptorInfo->data.pSampler,
+            .sampler = pDescriptorInfo->data.pSampler
+                          ? *pDescriptorInfo->data.pSampler
+                          : VK_NULL_HANDLE,
          };
          info = &sampler_info;
       } else if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {

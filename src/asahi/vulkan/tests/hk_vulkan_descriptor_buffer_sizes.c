@@ -364,6 +364,11 @@ main(void)
       } nulls[] = {
          {"null sampled image", VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
           props.sampledImageDescriptorSize},
+         {"null combined image sampler",
+          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          props.combinedImageSamplerDescriptorSize},
+         {"null input attachment", VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+          props.inputAttachmentDescriptorSize},
          {"null storage image", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
           props.storageImageDescriptorSize},
          {"null uniform texel buffer", VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -384,6 +389,133 @@ main(void)
                        },
                        nulls[i].size);
       }
+
+      const VkSampler null_sampler = VK_NULL_HANDLE;
+      check_defined("null sampler pointer",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+                    },
+                    props.samplerDescriptorSize);
+      check_defined("null sampler handle",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+                       .data.pSampler = &null_sampler,
+                    },
+                    props.samplerDescriptorSize);
+
+      const VkDescriptorImageInfo null_combined = {
+         .sampler = VK_NULL_HANDLE,
+         .imageView = VK_NULL_HANDLE,
+         .imageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      check_defined("combined null view and sampler",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       .data.pCombinedImageSampler = &null_combined,
+                    },
+                    props.combinedImageSamplerDescriptorSize);
+
+      const VkDescriptorImageInfo null_view_with_sampler = {
+         .sampler = sampler,
+         .imageView = VK_NULL_HANDLE,
+         .imageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      check_defined("combined null view with sampler",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       .data.pCombinedImageSampler = &null_view_with_sampler,
+                    },
+                    props.combinedImageSamplerDescriptorSize);
+
+      /* Combined image sampler with a valid view and VK_NULL_HANDLE sampler,
+       * as used for descriptor buffer layouts with immutable samplers
+       * (VUID-VkDescriptorImageInfo-sampler-08034). */
+      VkImage image;
+      CHECK(vkCreateImage(
+         dev,
+         &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {16, 16, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         },
+         NULL, &image));
+      VkMemoryRequirements req;
+      vkGetImageMemoryRequirements(dev, image, &req);
+      VkPhysicalDeviceMemoryProperties mem_props;
+      vkGetPhysicalDeviceMemoryProperties(pdev, &mem_props);
+      uint32_t mem_type = UINT32_MAX;
+      for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+         if (req.memoryTypeBits & (1u << i)) {
+            mem_type = i;
+            break;
+         }
+      }
+      if (mem_type == UINT32_MAX) {
+         fprintf(stderr, "no image memory type\n");
+         return 2;
+      }
+      VkDeviceMemory memory;
+      CHECK(vkAllocateMemory(
+         dev,
+         &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type,
+         },
+         NULL, &memory));
+      CHECK(vkBindImageMemory(dev, image, memory, 0));
+      VkImageView image_view;
+      CHECK(vkCreateImageView(
+         dev,
+         &(VkImageViewCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+         NULL, &image_view));
+
+      const VkDescriptorImageInfo view_null_sampler = {
+         .sampler = VK_NULL_HANDLE,
+         .imageView = image_view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      check_defined("combined view with null sampler",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       .data.pCombinedImageSampler = &view_null_sampler,
+                    },
+                    props.combinedImageSamplerDescriptorSize);
+
+      const VkDescriptorImageInfo view_with_sampler = {
+         .sampler = sampler,
+         .imageView = image_view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      check_defined("combined view with sampler",
+                    &(VkDescriptorGetInfoEXT){
+                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                       .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       .data.pCombinedImageSampler = &view_with_sampler,
+                    },
+                    props.combinedImageSamplerDescriptorSize);
+
+      vkDestroyImageView(dev, image_view, NULL);
+      vkDestroyImage(dev, image, NULL);
+      vkFreeMemory(dev, memory, NULL);
    } else {
       printf("no nullDescriptor, null descriptor checks skipped\n");
    }
