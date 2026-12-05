@@ -295,7 +295,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       ploc_scratch_space = DIV_ROUND_UP(leaf_count, PLOC_WORKGROUP_SIZE) * sizeof(struct vk_prefix_scan_partition);
    else if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC)
-      hploc_scratch_space = sizeof(uint32_t) * state->internal_node_count;
+      hploc_scratch_space = ALIGN_POT(sizeof(uint32_t) * state->internal_node_count, 16);
    else
       lbvh_node_space = sizeof(struct lbvh_node_info) * state->internal_node_count;
 
@@ -313,6 +313,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
 
    /* The encode passes should not need node sorting state. Reuse the space reserved for node sorting. */
    uint32_t encode_scratch_end = offset + encode_scratch_size;
+   offset = ALIGN_POT(offset, 16);
 
    state->scratch.sort_buffer_offset[0] = offset;
    offset += leaf_count * keyval_size;
@@ -327,6 +328,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
    state->scratch.lbvh_node_offset = offset;
    offset += MAX4(morton_sort_internal_size, ploc_scratch_space, lbvh_node_space, late_pair_compression_scratch_space);
 
+   offset = ALIGN_POT(offset, 16);
    state->scratch.hploc_ranges_offset = offset;
    offset += hploc_scratch_space;
 
@@ -1660,7 +1662,7 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
             if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
                 states[i].leaf_node_count > 1) {
                device->cmd_fill_buffer_addr(commandBuffer, pInfos[i].scratchData.deviceAddress + states[i].scratch.hploc_ranges_offset,
-                                            sizeof(uint32_t) * states[i].internal_node_count, 0xffffffff);
+                                            ALIGN_POT(sizeof(uint32_t) * states[i].internal_node_count, 16), 0xffffffff);
                any_fill = true;
             }
          }
