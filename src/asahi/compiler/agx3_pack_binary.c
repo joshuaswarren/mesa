@@ -1857,30 +1857,34 @@ agx3_fetch_coordinates_match(const agx_instr *a, const agx_instr *b)
    return true;
 }
 
-/* Split coordinate word c: x and y use the wide scalar COPY, which reads the
- * whole register file; a sample index or layer keeps PACK_SMPIR's seven-bit
- * source. */
+/* Split coordinate word c: M5 x and y use the wide scalar COPY, which reads
+ * the whole register file; AGX3B x and y use seven-bit COPY, and a sample
+ * index or layer keeps PACK_SMPIR's seven-bit source on both encodings. */
 static bool
-agx3_split_coord_ok(agx_index coord, unsigned c)
+agx3_split_coord_ok(agx_index coord, unsigned c, enum agx_isa_encoding enc)
 {
+   const unsigned limit =
+      (enc == AGX_ISA_ENCODING_AGX3C && c < 2) ? 256 : 128;
    return agx3_tex_plain_reg(coord) && coord.size == AGX_SIZE_32 &&
           agx_channels(coord) == 1 && !(coord.value & 1) &&
-          coord.value + 2 <= (c == 2 ? 128 : 256);
+          coord.value + 2 <= limit;
 }
 
 /* The coordinate operands of a texel fetch: a vector of `count` words, or,
- * for a staged M5 2D or multisampled read, `count` independent scalars. */
+ * for a staged AGX3 2D/MS/array read, `count` independent scalars. */
 static bool
-agx3_fetch_coords_ok(const agx_instr *I, bool m5, bool staged, unsigned count)
+agx3_fetch_coords_ok(const agx_instr *I, enum agx_isa_encoding enc,
+                     bool staged, unsigned count)
 {
    if (I->agx3_split_coords) {
-      if (!m5 || !staged ||
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          !staged ||
           (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_MS &&
            I->dim != AGX_DIM_2D_ARRAY) ||
           (count == 2) != agx_is_null(I->src[7]))
          return false;
       for (unsigned c = 0; c < count; ++c) {
-         if (!agx3_split_coord_ok(agx3_tex_coord(I, c), c))
+         if (!agx3_split_coord_ok(agx3_tex_coord(I, c), c, enc))
             return false;
       }
       return true;
@@ -2375,7 +2379,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        I->dest[0].value >= (m5 ? 256 : 128) ||
        I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
        (I->dest[0].size == AGX_SIZE_32 && (I->dest[0].value & 1)) ||
-       !agx3_fetch_coords_ok(I, m5, stage_coordinates, coord_count) ||
+       !agx3_fetch_coords_ok(I, enc, stage_coordinates, coord_count) ||
        ((ms_array || ms_2d)
            ? !agx3_tex_imm(I->src[1], 0)
            : (!(I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
@@ -2606,9 +2610,10 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
          const agx_index coord = agx3_tex_coord(I, i);
          const bool last =
             agx3_tex_coord_discard(I, i, coord_count) && rep + 1 == reps;
-         /* Split coordinates may live anywhere in the register file: stage
-          * them with the wide scalar COPY, as scalar publications do. */
-         const bool copied = I->agx3_split_coords
+         /* Split coordinates on M5 may live anywhere in the register file:
+          * stage them with the wide scalar COPY; on AGX3B they sit below half
+          * 128 and stage with the ordinary seven-bit COPY. */
+         const bool copied = (m5 && I->agx3_split_coords)
             ? agx3_tex_stage_copy_scalar_m5(staging_coord + 2 * i, coord.value,
                                             staging_slot, wait_bit, !last, last,
                                             copy, &copy_len)
@@ -4629,17 +4634,19 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       }
    }
    if (split) {
-      /* Split x and y stage through the wide scalar COPY. No other operand
-       * names their registers (agx3_split_texture_coordinates() keeps such a
-       * component in the vector): a level, bias or offset staged before them
-       * could otherwise discard one first. */
-      if (enc != AGX_ISA_ENCODING_AGX3C || I->nr_srcs != 8 ||
+      /* Split x and y stage through scalar COPY (wide on M5, seven-bit on
+       * AGX3B). No other operand names their registers
+       * (agx3_split_texture_coordinates() keeps such a component in the
+       * vector): a level, bias or offset staged before them could otherwise
+       * discard one first. */
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          I->nr_srcs != 8 ||
           I->dim != AGX_DIM_2D || published || query_lod ||
           native_coord_slot || !agx_is_null(I->src[7]))
          return agx3_tex_decline(I, __LINE__);
       for (unsigned c = 0; c < 2; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
-         if (!agx3_split_coord_ok(coord, c))
+         if (!agx3_split_coord_ok(coord, c, enc))
             return agx3_tex_decline(I, __LINE__);
          for (unsigned s = 1; s < 6; ++s) {
             const agx_index other = I->src[s];
@@ -5041,17 +5048,20 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
             return agx3_tex_decline(I, __LINE__);
       }
    } else if (split && !reuse_xy) {
-      /* Split coordinates may live anywhere in the register file: stage
-       * them with the wide scalar COPY, as split texel fetches do. Nothing
-       * after them reads their registers, so the later read of a shared
-       * register discards it. */
+      /* Split coordinates stage with the wide scalar COPY on M5 and the
+       * seven-bit scalar COPY on AGX3B. Nothing after them reads their
+       * registers, so the later read of a shared register discards it. */
       for (unsigned c = 0; c < 2; ++c) {
+         const agx_index c_idx = agx3_tex_coord(I, c);
          const bool last = agx3_tex_coord_discard(I, c, 2);
-         if (!agx3_tex_stage_copy_scalar_m5(coord + 2 * c,
-                                            agx3_tex_coord(I, c).value,
+         const bool copied = enc == AGX_ISA_ENCODING_AGX3C
+            ? agx3_tex_stage_copy_scalar_m5(coord + 2 * c, c_idx.value,
                                             stage_slot, c ? 0 : wait_mask,
-                                            !last, last, bytes, &len) ||
-             !agx3_append(emission, bytes, len))
+                                            !last, last, bytes, &len)
+            : agx3_tex_stage_copy_hints(enc, coord + 2 * c, c_idx.value,
+                                        stage_slot, c ? 0 : wait_mask,
+                                        c_idx.cache, last, bytes, &len);
+         if (!copied || !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
       }
    } else if (!native_staged_coords && !published && !reuse_xy) {

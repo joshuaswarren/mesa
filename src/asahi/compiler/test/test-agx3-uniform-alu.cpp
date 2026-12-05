@@ -299,12 +299,14 @@ split_test_registers(agx_builder *b, agx_instr *I, unsigned x, unsigned y,
 
 static std::vector<uint8_t>
 split_test_pack(enum agx_dim dim, int split_x, unsigned y, unsigned sample,
-                bool register_lod = false)
+                bool register_lod = false,
+                enum agx_isa_encoding encoding = AGX_ISA_ENCODING_AGX3C)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = encoding;
+   key.dev.chip = encoding == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                     : AGX_CHIP_G16G;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
@@ -415,9 +417,58 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
    EXPECT_EQ(vector, 1u);
 
    /* Other encodings keep their coordinate vectors. */
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    EXPECT_FALSE(agx3_split_texture_coordinates(b->shader));
    ralloc_free(mem);
+}
+
+TEST(AGX3FetchBanks, SplitCoordinatesAGX3B)
+{
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_MS, AGX_DIM_2D_ARRAY}) {
+      SCOPED_TRACE(dim);
+      const std::vector<uint8_t> vector =
+         split_test_pack(dim, -1, 0, 0, false, AGX_ISA_ENCODING_AGX3B);
+      ASSERT_FALSE(vector.empty());
+      const std::vector<uint8_t> scattered =
+         split_test_pack(dim, 40, 20, 60, false, AGX_ISA_ENCODING_AGX3B);
+      ASSERT_FALSE(scattered.empty());
+      EXPECT_NE(scattered, vector);
+      EXPECT_FALSE(
+         split_test_pack(dim, 40, 40, 40, false, AGX_ISA_ENCODING_AGX3B).empty());
+      /* AGX3B stages split coordinates with seven-bit COPY: >= 128 refuses. */
+      EXPECT_TRUE(
+         split_test_pack(dim, 128, 20, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      EXPECT_TRUE(
+         split_test_pack(dim, 20, 128, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      if (dim != AGX_DIM_2D) {
+         EXPECT_TRUE(
+            split_test_pack(dim, 20, 22, 128, false, AGX_ISA_ENCODING_AGX3B)
+               .empty());
+      }
+   }
+
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_TASK}) {
+      SCOPED_TRACE(stage);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G16G;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = stage;
+      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *collect = agx_collect_to(b, coords, 2);
+      collect->src[0] = x;
+      collect->src[1] = y;
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords,
+                       AGX_DIM_2D);
+
+      const bool changed = agx3_split_texture_coordinates(b->shader);
+      EXPECT_EQ(changed, stage != MESA_SHADER_TASK);
+      ralloc_free(mem);
+   }
 }
 
 static agx_instr *
@@ -436,12 +487,14 @@ split_test_sample(agx_builder *b, agx_index dest, agx_index coords,
  * r<reference> when that is not negative. */
 static std::vector<uint8_t>
 split_test_pack_sample(int split_x, unsigned y, int reference,
-                       bool discard = false)
+                       bool discard = false,
+                       enum agx_isa_encoding encoding = AGX_ISA_ENCODING_AGX3C)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = encoding;
+   key.dev.chip = encoding == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                     : AGX_CHIP_G16G;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
@@ -496,6 +549,26 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesStageLikeVector)
    /* A coordinate in the reference's register is refused, not staged after
     * the reference may have discarded it. */
    EXPECT_TRUE(split_test_pack_sample(30, 11, 30).empty());
+
+   /* AGX3B split 2D samples stage with seven-bit COPY and refuse >= 128. */
+   for (int reference : {-1, 30}) {
+      SCOPED_TRACE(reference);
+      const std::vector<uint8_t> vector =
+         split_test_pack_sample(-1, 0, reference, false, AGX_ISA_ENCODING_AGX3B);
+      ASSERT_FALSE(vector.empty());
+      const std::vector<uint8_t> scattered =
+         split_test_pack_sample(21, 9, reference, false, AGX_ISA_ENCODING_AGX3B);
+      ASSERT_FALSE(scattered.empty());
+      EXPECT_NE(scattered, vector);
+      EXPECT_FALSE(
+         split_test_pack_sample(21, 21, reference, true, AGX_ISA_ENCODING_AGX3B)
+            .empty());
+      EXPECT_TRUE(
+         split_test_pack_sample(64, 11, reference, false, AGX_ISA_ENCODING_AGX3B)
+            .empty());
+   }
+   EXPECT_TRUE(
+      split_test_pack_sample(30, 11, 30, false, AGX_ISA_ENCODING_AGX3B).empty());
 }
 
 /* x and y in one register: only the second COPY may discard it. */

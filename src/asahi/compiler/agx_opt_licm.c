@@ -300,7 +300,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
             cap_ssa_limit(limits, flags, alloc, I->src[0], 64u,
                           SSA_BANK_TEX_GPR, &any);
          if (is_agx3b || is_agx3c) {
-            if (I->nr_srcs >= 1 && !I->agx3_split_coords)
+            if (I->nr_srcs >= 1 && (!I->agx3_split_coords || is_agx3b))
                cap_ssa_limit(limits, flags, alloc, I->src[0], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
             if (I->agx3_cube_scalar_coords) {
@@ -308,6 +308,9 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                   cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                                 SSA_BANK_TEX_GPR, &any);
             }
+            if (I->agx3_split_coords && is_agx3b && I->nr_srcs > 6)
+               cap_ssa_limit(limits, flags, alloc, I->src[6], tex_limit,
+                             SSA_BANK_TEX_GPR, &any);
             if (I->agx3_split_coords && I->nr_srcs > 7)
                cap_ssa_limit(limits, flags, alloc, I->src[7], tex_limit,
                              SSA_BANK_TEX_GPR, &any);

@@ -4889,9 +4889,12 @@ agx_ra(agx_context *ctx)
            I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
          /* Split M5 fetch and sample coordinates stage x and y through the
-          * wide scalar COPY, which reads the whole register file; the sample
-          * index or layer keeps PACK_SMPIR's seven-bit source. */
-         if (I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
+          * wide scalar COPY, which reads the whole register file; AGX3B stages
+          * x and y through seven-bit COPY, and a sample index or layer keeps
+          * PACK_SMPIR's seven-bit source on both encodings. */
+         if (I->src[0].type == AGX_INDEX_NORMAL &&
+             (!I->agx3_split_coords ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B))
             BITSET_SET(texture_gpr, I->src[0].value);
          if (I->agx3_cube_scalar_coords) {
             for (unsigned s = 6; s < 8; ++s) {
@@ -4899,6 +4902,10 @@ agx_ra(agx_context *ctx)
                   BITSET_SET(texture_gpr, I->src[s].value);
             }
          }
+         if (I->agx3_split_coords &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             I->src[6].type == AGX_INDEX_NORMAL)
+            BITSET_SET(texture_gpr, I->src[6].value);
          if (I->agx3_split_coords && I->src[7].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[7].value);
 
