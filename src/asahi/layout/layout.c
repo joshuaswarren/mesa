@@ -48,7 +48,7 @@ ail_get_block_size_B(struct ail_layout *layout)
 static void
 ail_initialize_gpu_tiled(struct ail_layout *layout)
 {
-   unsigned offset_B = 0;
+   uint64_t offset_B = 0;
    unsigned blocksize_B = ail_get_block_size_B(layout);
    unsigned w_el = util_format_get_nblocksx(layout->format, layout->width_px);
    unsigned h_el = util_format_get_nblocksy(layout->format, layout->height_px);
@@ -100,9 +100,11 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
       if (pad_corner)
          tiles += 1;
 
-      unsigned size_el = tiles * tilesize_el.width_el * tilesize_el.height_el;
+      uint64_t size_el =
+         (uint64_t)tiles * tilesize_el.width_el * tilesize_el.height_el;
       layout->level_offsets_B[l] = offset_B;
-      offset_B = ALIGN_POT(offset_B + (blocksize_B * size_el), AIL_CACHELINE);
+      offset_B =
+         align64(offset_B + ((uint64_t)blocksize_B * size_el), AIL_CACHELINE);
 
       layout->stride_el[l] = util_format_get_nblocksx(
          layout->format, u_minify(layout->width_px, l));
@@ -134,9 +136,10 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
     * level uses the largest power-of-two tile that fits the level.
     */
    for (unsigned l = pot_level; l < layout->levels; ++l) {
-      unsigned size_el = potw_el * poth_el;
+      uint64_t size_el = (uint64_t)potw_el * poth_el;
       layout->level_offsets_B[l] = offset_B;
-      offset_B = ALIGN_POT(offset_B + (blocksize_B * size_el), AIL_CACHELINE);
+      offset_B =
+         align64(offset_B + ((uint64_t)blocksize_B * size_el), AIL_CACHELINE);
 
       /* On M5 (AIL_LAYOUT_POLICY_M5), hardware places compressed mip levels
        * on a 2 KiB boundary (observed after a 32x32 1-byte level, which is
@@ -145,7 +148,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
       if (layout->policy == AIL_LAYOUT_POLICY_M5 && !layout->mipmapped_z &&
           layout->compressed && l + 1 < layout->levels &&
           ail_is_level_logically_compressed(layout, l + 1))
-         offset_B = ALIGN_POT(offset_B, AIL_M5_COMPRESSED_LEVEL_ALIGN_B);
+         offset_B = align64(offset_B, AIL_M5_COMPRESSED_LEVEL_ALIGN_B);
 
       /* The tilesize is based on the true mipmap level size, not the POT
        * rounded size, except for compressed textures */
@@ -174,8 +177,8 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
    /* Determine the stride of the miptail. Sparse arrayed images inherently
     * require page-aligned layers to be able to bind individual layers.
     */
-   unsigned tail_offset_B = layout->level_offsets_B[layout->mip_tail_first_lod];
-   layout->mip_tail_stride = align(offset_B - tail_offset_B, AIL_PAGESIZE);
+   uint64_t tail_offset_B = layout->level_offsets_B[layout->mip_tail_first_lod];
+   layout->mip_tail_stride = align64(offset_B - tail_offset_B, AIL_PAGESIZE);
 
    if (layout->policy == AIL_LAYOUT_POLICY_M5 && !layout->mipmapped_z) {
       /* Live M5 allocation corpus: single layers are never padded; small
@@ -198,7 +201,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
       if (!layout->g18g && layout->depth_px > 1 && layout->renderable &&
           util_format_is_depth_or_stencil(layout->format)) {
          layout->page_aligned_layers = true;
-         layout->layer_stride_B = ALIGN_POT(offset_B, AIL_PAGESIZE);
+         layout->layer_stride_B = align64(offset_B, AIL_PAGESIZE);
       }
       /* The exception to the above: mipmapped arrays the GPU can write. A
        * store to a layer of an array is described as a 3D store on the chips
@@ -218,7 +221,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
       if (layout->writeable_image && layout->depth_px > 1 &&
           layout->levels > 1) {
          layout->page_aligned_layers = true;
-         layout->layer_stride_B = ALIGN_POT(offset_B, AIL_PAGESIZE);
+         layout->layer_stride_B = align64(offset_B, AIL_PAGESIZE);
       }
    } else {
       /* Align layer size if we have mipmaps and one miptree is larger than one
@@ -238,7 +241,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
       layout->page_aligned_layers |= layout->renderable && layout->depth_px > 1;
 
       if (layout->page_aligned_layers)
-         layout->layer_stride_B = ALIGN_POT(offset_B, AIL_PAGESIZE);
+         layout->layer_stride_B = align64(offset_B, AIL_PAGESIZE);
       else
          layout->layer_stride_B = offset_B;
    }
@@ -247,7 +250,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
     * final page so mip-tail entries cannot be mistaken for the next layer. */
    if (layout->sparse_residency) {
       layout->page_aligned_layers = true;
-      layout->layer_stride_B = ALIGN_POT(layout->layer_stride_B, AIL_PAGESIZE);
+      layout->layer_stride_B = align64(layout->layer_stride_B, AIL_PAGESIZE);
    }
 
    layout->size_B = (uint64_t)layout->layer_stride_B * layout->depth_px;
@@ -256,7 +259,7 @@ ail_initialize_gpu_tiled(struct ail_layout *layout)
 static void
 ail_initialize_twiddled(struct ail_layout *layout)
 {
-   unsigned offset_B = 0;
+   uint64_t offset_B = 0;
    unsigned blocksize_B = ail_get_block_size_B(layout);
    unsigned w_el = util_format_get_nblocksx(layout->format, layout->width_px);
    unsigned h_el = util_format_get_nblocksy(layout->format, layout->height_px);
@@ -274,9 +277,10 @@ ail_initialize_twiddled(struct ail_layout *layout)
          logical_h_el = alloc_h_el;
       }
 
-      unsigned size_el = alloc_w_el * alloc_h_el;
+      uint64_t size_el = (uint64_t)alloc_w_el * alloc_h_el;
       layout->level_offsets_B[l] = offset_B;
-      offset_B = ALIGN_POT(offset_B + (blocksize_B * size_el), AIL_CACHELINE);
+      offset_B =
+         align64(offset_B + ((uint64_t)blocksize_B * size_el), AIL_CACHELINE);
 
       unsigned minor_el = MIN2(logical_w_el, logical_h_el);
       layout->stride_el[l] = logical_w_el;
@@ -296,11 +300,11 @@ ail_initialize_twiddled(struct ail_layout *layout)
    /* Determine the stride of the miptail. Sparse arrayed images inherently
     * require page-aligned layers to be able to bind individual layers.
     */
-   unsigned tail_offset_B = layout->level_offsets_B[layout->mip_tail_first_lod];
-   layout->mip_tail_stride = align(offset_B - tail_offset_B, AIL_PAGESIZE);
+   uint64_t tail_offset_B = layout->level_offsets_B[layout->mip_tail_first_lod];
+   layout->mip_tail_stride = align64(offset_B - tail_offset_B, AIL_PAGESIZE);
 
    layout->page_aligned_layers = true;
-   layout->layer_stride_B = ALIGN_POT(offset_B, AIL_PAGESIZE);
+   layout->layer_stride_B = align64(offset_B, AIL_PAGESIZE);
    layout->size_B = (uint64_t)layout->layer_stride_B * layout->depth_px;
 }
 
@@ -360,7 +364,7 @@ ail_initialize_compression(struct ail_layout *layout)
    width_sa = ALIGN_POT(width_sa, metadata_tile.width_el);
    height_sa = ALIGN_POT(height_sa, metadata_tile.height_el);
 
-   unsigned compbuf_B = 0;
+   uint64_t compbuf_B = 0;
 
    for (unsigned l = 0;
         l < layout->levels && ail_is_level_allocated_compressed(layout, l);
@@ -378,7 +382,8 @@ ail_initialize_compression(struct ail_layout *layout)
                                    metadata_tile.height_el);
       unsigned B_per_tl_2 = 8;
 
-      compbuf_B += ALIGN_POT(w_tl * h_tl * B_per_tl_2, AIL_CACHELINE);
+      compbuf_B +=
+         align64((uint64_t)w_tl * h_tl * B_per_tl_2, AIL_CACHELINE);
 
       width_sa = DIV_ROUND_UP(width_sa, 2);
       height_sa = DIV_ROUND_UP(height_sa, 2);
@@ -395,7 +400,8 @@ ail_initialize_sparse_table(struct ail_layout *layout)
    layout->sparse_folios_per_layer =
       DIV_ROUND_UP(layout->layer_stride_B, AIL_IMAGE_SIZE_PER_FOLIO_B);
 
-   unsigned folios = layout->sparse_folios_per_layer * layout->depth_px;
+   uint64_t folios =
+      (uint64_t)layout->sparse_folios_per_layer * layout->depth_px;
    layout->sparse_table_size_B = folios * AIL_FOLIO_SIZE_B;
 }
 
@@ -465,6 +471,6 @@ ail_make_miptree(struct ail_layout *layout)
 
    ail_initialize_sparse_table(layout);
 
-   layout->size_B = ALIGN_POT(layout->size_B, AIL_CACHELINE);
+   layout->size_B = align64(layout->size_B, AIL_CACHELINE);
    assert(layout->size_B > 0 && "Invalid dimensions");
 }
