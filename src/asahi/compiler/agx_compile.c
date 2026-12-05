@@ -21225,8 +21225,12 @@ bool
 agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
                            struct agx_shader_info *info)
 {
-   /* A vertex constant program that computes keeps its loads. */
-   if (nir->info.stage == MESA_SHADER_VERTEX &&
+   /* A vertex or compute constant program that computes keeps its loads:
+    * copying its raw inputs into uniform DMA inflates declared uniforms and
+    * preamble TPS imports (which can push compute constant programs over their
+    * no-spill TPS limit and bloat per-dispatch Ioto programs). */
+   if ((nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_COMPUTE) &&
        !agx3_vertex_preamble_only_forwards(nir, key))
       return false;
 
