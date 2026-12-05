@@ -653,6 +653,46 @@ hk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+                    VkCommandPoolResetFlags flags)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   VK_FROM_HANDLE(hk_cmd_pool, pool, commandPool);
+
+   const bool release_resources =
+      (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
+   const VkCommandBufferResetFlags cb_flags =
+      release_resources ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
+
+   hk_device_quiesce_lost_submissions(dev);
+
+   bool reaped = false;
+   list_for_each_entry_safe(struct vk_command_buffer, vk_cmd,
+                            &pool->vk.command_buffers, pool_link) {
+      struct hk_cmd_buffer *cmd =
+         container_of(vk_cmd, struct hk_cmd_buffer, vk);
+
+      if (cmd->g17p_pristine &&
+          vk_cmd->state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
+          !release_resources)
+         continue;
+
+      if (!reaped) {
+         hk_cmd_pending_reap(dev);
+         reaped = true;
+      }
+      hk_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
+   }
+
+   if (release_resources) {
+      vk_command_pool_trim(&pool->vk, 0);
+      hk_cmd_pool_destroy_bos(pool);
+   }
+
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
                    VkCommandPoolTrimFlags flags)

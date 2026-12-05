@@ -58,26 +58,6 @@
 /* The G18G image-write state record (AGX_G18G_WRITE_STATE1_INIT). */
 static const uint8_t hk_g18g_write_state1[32] = AGX_G18G_WRITE_STATE1_INIT;
 
-/* G18G: most dependent compute launches that share one CDM stream (one
- * submit, one fence; hk_dispatch_g17g_native).
- *
- * 64 is where decode throughput stops rising, measured on one G18G with
- * llama-bench (7B Q4_0, -fa off -p 0 -n 32 -r 3) in 07a390b08a9: 1.83
- * (batch 8), 2.76 (16), 3.14 (32), 3.44 (64), 3.43 (128) and 3.40 (256)
- * tokens per second, with identical generated text and no G18 failure
- * lines. Prefill (pp512, pp2048 at -ub 512 and 2048) does not regress at
- * 64. The earlier ceiling of 8 (ba6b26abb75) came from a firmware stall
- * above 9 launches per stream on large flat grids (G18_RECOVERY_PB
- * restart loop -> G18_APP_JOB_FAILED EIO); it did not reproduce at batch
- * 10 to 256 on decode or at 64 on prefill, but its cause is not known.
- */
-#define HK_G18_BATCH_LAUNCHES 64
-
-/* The stream must stay under the kernel's g18_compute_stream_max (64 KiB
- * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
-static_assert(HK_G18_BATCH_LAUNCHES <= 1400,
-              "G18G CDM stream exceeds the kernel's stream size limit");
-
 /* EXP-G1b's native access::write argument is a PBE pointer followed by a
  * pointer to this control descriptor, including when it follows a sampled
  * texture in the argument table. It is not the read_write clamp scalar. */
@@ -658,7 +638,7 @@ bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)
 {
-   if (cs->stats.cmds == 0)
+   if (cs->stats.cmds == 0 || cs->g18_dispatch_sealed)
       return false;
    if (cs->current != cs->strong_flush_end)
       return true;
@@ -932,10 +912,10 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
                                const VkDependencyInfo *dep)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool track =
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-         AGX_CS_GENERATION_AGX2 &&
-      !HK_PERF(dev, FULLCDMBARRIER);
+   const enum agx_command_stream_generation cs_gen =
+      agx_chip_command_stream_generation(dev->dev.chip);
+   const bool track = cs_gen == AGX_CS_GENERATION_AGX2 &&
+                      !HK_PERF(dev, FULLCDMBARRIER);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
@@ -951,6 +931,29 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !hk_dependency_is_pure_compute_ssbo(dep)) {
          cmd->state.cs.cdm_barrier_full_needed = true;
       }
+   }
+
+   /* Non-M5 HAL300 native compute launches (G18G) each end in an inline
+    * flags=5 strong cache flush and maintain running-max
+    * g18_compute_resources up to HK_G18_BATCH_LAUNCHES. Keep an open unsealed
+    * compute stream alive across barriers outside render passes when no
+    * graphics batch is open, no pending immediate writes, query resets or end
+    * timestamps require a stream boundary, and no host access requires a
+    * submit boundary; hk_sync_check_cs() still splits the stream if a later
+    * dependency orders it after later work. */
+   struct hk_cs *cs = cmd->current_cs.cs;
+   const bool host_barrier = hk_sync_dependency_has_host_access(dep);
+   const bool full_cdm_barrier = HK_PERF(dev, FULLCDMBARRIER);
+   if (cs_gen == AGX_CS_GENERATION_HAL300) {
+      if (cs && cs->stats.cmds > 0 && (host_barrier || full_cdm_barrier)) {
+         cs->cdm_barrier_split = true;
+         return true;
+      }
+      if (!full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
+          !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
+          !cs->query_reset_pending && !cs->timestamp.end.handle &&
+          !host_barrier)
+         return false;
    }
 
    return !track || gfx_open;
@@ -3478,7 +3481,13 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
    if (g18) {
+      /* Every G18G native launch ends in an inline flags=5 strong cache
+       * flush. Record strong_flush_end so submit packing and visibility-flush
+       * checks see the trailing strong barrier. */
+      cs->strong_flush_end = after_launch;
+      cs->weak_barrier_end = NULL;
       /* Dependent dispatches share one stream (the strong barrier between
        * launches orders them) and hk_EndCommandBuffer appends the final
        * terminate: N dispatches become 1 submit + 1 fence. The stream is
@@ -3495,49 +3504,20 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * scalar field takes the running max; local dims come from the launch
        * with the LARGEST x*y*z product (a per-axis max can exceed the
        * validator's 1024-thread bound, w7P check c). */
-      const uint32_t prod =
-         local_size.x * local_size.y * local_size.z;
-      const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
-                                 cs->g18_compute_resources.local_size[1] *
-                                 cs->g18_compute_resources.local_size[2];
-      const uint32_t regs = MAX2(cs->g18_compute_resources.registers_16,
-                                 linked->b.nr_gprs);
-      const uint32_t staging =
-         MAX2(cs->g18_compute_resources.staging_16,
-              s->b.info.agx3_staging_halfs);
-      const uint32_t stride =
-         MAX2(cs->g18_compute_resources.imageblock_stride,
-              s->b.info.imageblock_stride);
-      const uint32_t local_bytes =
-         MAX2(cs->g18_compute_resources.local_bytes, s->b.info.local_size);
-      const uint32_t main_scratch =
-         MAX2(cs->g18_compute_resources.scratch_bytes,
-              MAX2(s->b.info.scratch_size, linked->b.scratch_size));
-      const uint32_t spectpr_scratch =
-         MAX2(cs->g18_compute_resources.spectpr_scratch_bytes,
-              MAX2(s->b.info.agx3_spectpr_scratch_size,
-                   linked->b.agx3_spectpr_scratch_size));
-      if (prod >= prev_prod || cs->stats.cmds == 0) {
-         cs->g18_compute_resources = (struct drm_asahi_g18_compute_resources){
-            .version = 2,
-            .flags = 1u,
-            .registers_16 = regs,
-            .scratch_bytes = main_scratch,
-            .spectpr_scratch_bytes = spectpr_scratch,
-            .staging_16 = staging,
-            .local_bytes = local_bytes,
-            .imageblock_stride = stride,
-            .local_size = {local_size.x, local_size.y, local_size.z},
-         };
-      } else {
-         cs->g18_compute_resources.version = 2;
-         cs->g18_compute_resources.registers_16 = regs;
-         cs->g18_compute_resources.scratch_bytes = main_scratch;
-         cs->g18_compute_resources.spectpr_scratch_bytes = spectpr_scratch;
-         cs->g18_compute_resources.staging_16 = staging;
-         cs->g18_compute_resources.local_bytes = local_bytes;
-         cs->g18_compute_resources.imageblock_stride = stride;
-      }
+      const struct drm_asahi_g18_compute_resources launch_res = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = linked->b.nr_gprs,
+         .scratch_bytes = MAX2(s->b.info.scratch_size, linked->b.scratch_size),
+         .spectpr_scratch_bytes =
+            MAX2(s->b.info.agx3_spectpr_scratch_size,
+                 linked->b.agx3_spectpr_scratch_size),
+         .staging_16 = s->b.info.agx3_staging_halfs,
+         .local_bytes = s->b.info.local_size,
+         .imageblock_stride = s->b.info.imageblock_stride,
+         .local_size = {local_size.x, local_size.y, local_size.z},
+      };
+      hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary). */
       if (cs->stats.cmds + 1 >= batch_limit) {

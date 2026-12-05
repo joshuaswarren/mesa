@@ -214,6 +214,45 @@ test_fragment_attachment_ranges(void)
 }
 
 static void
+test_attachment_set_can_add_limit(void)
+{
+   struct hk_drm_attachment_set set;
+   hk_drm_attachment_set_init(&set);
+   for (unsigned i = 0; i < 15; ++i)
+      assert(hk_drm_attachment_set_add(&set, 0x10000 + i * 0x4000, 0x1000));
+   assert(set.count == 15);
+
+   const struct drm_asahi_attachment one_new = {0x90000, 0x1000};
+   const struct drm_asahi_attachment two_new[2] = {
+      {0x90000, 0x1000},
+      {0xa0000, 0x1000},
+   };
+   const struct drm_asahi_attachment one_existing_one_new[2] = {
+      {0x10000, 0x1000},
+      {0x90000, 0x1000},
+   };
+   const struct drm_asahi_attachment bridge_and_two[3] = {
+      {0x11000, 0x3000},
+      {0x90000, 0x1000},
+      {0xa0000, 0x1000},
+   };
+
+   assert(hk_drm_attachment_set_can_add(&set, &one_new, 1, 16));
+   assert(!hk_drm_attachment_set_can_add(&set, two_new, 2, 16));
+   assert(hk_drm_attachment_set_can_add(&set, one_existing_one_new, 2, 16));
+   assert(hk_drm_attachment_set_can_add(&set, bridge_and_two, 3, 16));
+   assert(set.count == 15);
+
+   /* Fill to the 16-entry kernel limit: adding a disjoint range must fail,
+    * while re-adding an existing range still fits. */
+   assert(hk_drm_attachment_set_add(&set, 0x90000, 0x1000));
+   assert(set.count == 16);
+   const struct drm_asahi_attachment another_new = {0xa0000, 0x1000};
+   assert(!hk_drm_attachment_set_can_add(&set, &another_new, 1, 16));
+   assert(hk_drm_attachment_set_can_add(&set, &one_new, 1, 16));
+}
+
+static void
 append_command(uint8_t *buffer, size_t *size, uint16_t type,
                uint16_t payload_size)
 {
@@ -310,6 +349,7 @@ main(void)
    test_g17p_zls_pixels_follow_backing_storage();
    test_g17p_inactive_zls_uses_neutral_depth();
    test_fragment_attachment_ranges();
+   test_attachment_set_can_add_limit();
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();
    puts("Honeykrisp DRM render resource specs: all checks passed");
