@@ -1906,6 +1906,10 @@ struct hk_cs {
     * application dispatch overwrites it, so consecutive application dispatches
     * carry no barrier between them; any other record still follows it. */
    void *app_dispatch_end;
+   /* AGX3 CDM: weak_barrier_end when that barrier ends a disjoint
+    * AGX_BARRIER_OVERLAP precompiled launch, allowing consecutive disjoint
+    * launches (such as batched query resets) to overlap. */
+   void *overlap_precomp_end;
 
    /* Whether there is more than just the root chunk */
    bool stream_linked;
@@ -2584,6 +2588,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          : (a_memory && b_skip && a->current == dst) ? dst
                                                      : NULL;
       a->app_dispatch_end = NULL;
+      a->overlap_precomp_end = NULL;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -2597,6 +2602,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->memory_flush_end = b->memory_flush_end;
       a->alias_pin = b->alias_pin;
       a->app_dispatch_end = NULL;
+      a->overlap_precomp_end = NULL;
    }
 
    a->alias_sites += b->alias_sites;

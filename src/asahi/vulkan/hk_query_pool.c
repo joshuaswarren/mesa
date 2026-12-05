@@ -676,7 +676,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
     * Publishing availability is a separate operation when synthesizing
     * multiview results: the helper's strong barrier makes every zero report
     * visible before the following availability store. */
-   const bool publish_available = set_available && hk_has_available(pool);
+   const bool publish_available =
+      set_available && hk_has_available(pool) &&
+      hk_query_reset_publish_meta_fill(dev->dev.chip);
    struct libagx_reset_query_args info = {
       .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
       .results = pool->oq_queries ? dev->occlusion_queries.bo->va->addr
@@ -721,9 +723,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       hk_cdm_cache_flush(dev, cs);
    }
 
-   hk_dispatch_query_reset(cmd, num_queries,
-                           set_available ? AGX_BARRIER_ALL : AGX_BARRIER_NONE,
-                           info);
+   hk_dispatch_query_reset(
+      cmd, num_queries,
+      set_available ? AGX_BARRIER_ALL : AGX_BARRIER_OVERLAP, info);
    hk_note_query_access(cmd, pool, first_index, num_queries);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -772,7 +774,7 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Query pool zero");
 
-   if (agx_chip_native_agx3(dev->dev.chip)) {
+   if (hk_query_reset_batch_supported(dev->dev.chip)) {
       emit_zero_queries_g17p(cmd, pool, first_index, num_queries,
                              set_available);
       return;

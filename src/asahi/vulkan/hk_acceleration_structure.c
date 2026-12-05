@@ -3699,8 +3699,10 @@ hk_cmd_build_acceleration_structures(
    cmd->state.as_build_recording = agx_chip_gen1_rt(dev->dev.chip);
    /* Launches of separate build calls, or of a build and the application's
     * work before it, never overlap (hk_dispatch_g17p_native()). */
-   if (cmd->current_cs.cs)
+   if (cmd->current_cs.cs) {
       cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
 
    /* A build binds its own compute pipelines and push constants, so the
     * application's compute state has to survive it. */
@@ -3745,8 +3747,10 @@ hk_cmd_build_acceleration_structures(
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
-   if (cmd->current_cs.cs)
+   if (cmd->current_cs.cs) {
       cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
    hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);

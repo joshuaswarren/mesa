@@ -855,6 +855,7 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          /* A following launch must not drop the record (application
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          cs->alias_pin = cs->current;
          return;
       }
@@ -1950,6 +1951,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
        * the G17P stream oracle rejects. */
       cs->weak_barrier_end = cs->current;
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       /* The direct path below ends an AGX_BARRIER_ALL launch in the strong
        * flush its consumer relies on. Give the indirect launch the same:
        * strengthen its weak tail in place. */
@@ -1981,6 +1983,16 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
     * all-memory barrier; HAL200 encodes Apple's witnessed strong value 5 in
     * the four-byte tail of this dispatch. */
    const uint8_t barrier_flags = (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
+   const bool overlap =
+      (barrier & AGX_BARRIER_OVERLAP) && barrier_flags == 0 &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   if (overlap && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end &&
+       cs->current == cs->weak_barrier_end) {
+      cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+   }
    if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
           &program.launch, &direct, barrier_flags,
              agx_dev_g15_spill_launch(&dev->dev), &sink)) {
@@ -1994,6 +2006,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    } else {
       cs->weak_barrier_end = cs->current;
    }
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = overlap ? cs->current : NULL;
    if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy))
       hk_frame_anatomy_note_precomp(cs, idx, grid);
    cs->stats.cmds++;
@@ -2155,6 +2169,16 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       .dimensions = grid.count[2] != 1 || local[2] != 1 ? 3
                   : grid.count[1] != 1 || local[1] != 1 ? 2 : 1,
    };
+   const bool overlap =
+      !agx_is_indirect(grid) && (barrier & AGX_BARRIER_OVERLAP) && flags == 0 &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   if (overlap && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end &&
+       cs->current == cs->weak_barrier_end) {
+      cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+   }
    const bool appended = agx_is_indirect(grid)
       ? agx3_m5_native_indirect_dispatch_append(
            &launch, grid.ptr,
@@ -2173,6 +2197,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    } else {
       cs->weak_barrier_end = cs->current;
    }
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = overlap ? cs->current : NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0, desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    if (unlikely(dev->frame_anatomy))
@@ -2589,6 +2615,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
@@ -3050,6 +3077,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * the G17P stream oracle rejects. */
       cs->weak_barrier_end = cs->current;
       cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       cs->stats.cmds++;
       return;
    }
@@ -3131,6 +3159,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->weak_barrier_end = cs->current;
    }
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
 }
 
@@ -4098,6 +4127,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->strong_flush_end = NULL;
    cs->memory_flush_end = NULL;
    cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
    cs->stats.cmds++;
    cs->stats.calls++;
    cs->pack_dispatches++;

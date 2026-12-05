@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "asahi/lib/agx_chip.h"
 #include "hk_private.h"
 #include "vk_query_pool.h"
 
@@ -49,6 +50,23 @@ struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
 struct hk_queue;
+
+/* Whether vkCmdResetQueryPool batches consecutive resets into one trailing
+ * CDM cache flush (emit_zero_queries_g17p() + hk_flush_query_resets()). */
+static inline bool
+hk_query_reset_batch_supported(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip);
+}
+
+/* Whether multiview set_available query zeroing publishes availability through
+ * hk_g17p_meta_fill_addr() (HAL200/G15 native AGX3 only; M5 publishes inline
+ * through libagx_reset_query_struct()). */
+static inline bool
+hk_query_reset_publish_meta_fill(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
 
 struct hk_oq_end {
    struct hk_query_pool *pool;
