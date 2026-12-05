@@ -2732,6 +2732,158 @@ TEST(AGX3VisionOpts, SharedIndexSortJumpInInitHeader)
    ralloc_free(s);
 }
 
+TEST(AGX3VisionOpts, SharedIndexSortSwizzledWgIdAndInot)
+{
+   /* inot(ieq(wg_id, 0).y) checks wg_id.y != 0, not wg_id.x != 0; stripping
+    * inot across a swizzled vector must be rejected. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_builder b = nir_builder_at(nir_before_cf_node(&wg0_if->cf_node));
+   nir_def *wg3 = nir_load_workgroup_id(&b);
+   nir_def *vne = nir_ine_imm(&b, wg3, 0);
+   nir_alu_instr *inv = nir_alu_instr_create(s, nir_op_inot);
+   nir_def_init(&inv->instr, &inv->def, 1, 1);
+   inv->src[0].src = nir_src_for_ssa(vne);
+   inv->src[0].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &inv->instr);
+   nir_src_rewrite(&wg0_if->condition, &inv->def);
+   nir_validate_shader(s, "shared_index_sort_wg_y_inot_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_wg_y_inot_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortSwizzledWgIdMovY)
+{
+   /* ieq(mov(wg_id.xy).y, 0) checks wg_id.y == 0; match_sysval_alu_src must
+    * resolve asrc->swizzle[0] instead of matching component 0. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_builder b = nir_builder_at(nir_before_cf_node(&wg0_if->cf_node));
+   nir_def *wg3 = nir_load_workgroup_id(&b);
+   nir_alu_instr *mxy = nir_alu_instr_create(s, nir_op_mov);
+   nir_def_init(&mxy->instr, &mxy->def, 2, 32);
+   mxy->src[0].src = nir_src_for_ssa(wg3);
+   mxy->src[0].swizzle[0] = 0;
+   mxy->src[0].swizzle[1] = 1;
+   nir_builder_instr_insert(&b, &mxy->instr);
+
+   nir_alu_instr *eq = nir_alu_instr_create(s, nir_op_ieq);
+   nir_def_init(&eq->instr, &eq->def, 1, 1);
+   eq->src[0].src = nir_src_for_ssa(&mxy->def);
+   eq->src[0].swizzle[0] = 1;
+   eq->src[1].src = nir_src_for_ssa(nir_imm_int(&b, 0));
+   nir_builder_instr_insert(&b, &eq->instr);
+   nir_src_rewrite(&wg0_if->condition, &eq->def);
+   nir_validate_shader(s, "shared_index_sort_wg_mov_y_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_wg_mov_y_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortPack64SwizzleMismatch)
+{
+   /* exprs_isomorphic_in_idx() must compare all input components of
+    * pack_64_2x32 (2 components) rather than aa->def.num_components (1). */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_intrinsic_instr *loads[2] = {NULL, NULL};
+   unsigned nloads = 0;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global &&
+             nloads < 2)
+            loads[nloads++] = nir_instr_as_intrinsic(instr);
+      }
+   }
+   ASSERT_EQ(nloads, 2u);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *vec3 = nir_load_push_constant(&b, 3, 32, nir_imm_int(&b, 0), .range = 24);
+   for (unsigned k = 0; k < 2; k++) {
+      b.cursor = nir_before_instr(&loads[k]->instr);
+      nir_alu_instr *pk = nir_alu_instr_create(s, nir_op_pack_64_2x32);
+      nir_def_init(&pk->instr, &pk->def, 1, 64);
+      pk->src[0].src = nir_src_for_ssa(vec3);
+      pk->src[0].swizzle[0] = 0;
+      pk->src[0].swizzle[1] = k == 0 ? 1 : 2;
+      nir_builder_instr_insert(&b, &pk->instr);
+      nir_src_rewrite(&loads[k]->src[0],
+                      nir_iadd(&b, loads[k]->src[0].ssa, &pk->def));
+   }
+   nir_validate_shader(s, "shared_index_sort_pack64_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_pack64_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortSplatMovInAddressClone)
+{
+   /* strip_mov() must not strip a multi-component splat mov(%a.xx) -> u32x2
+    * feeding pack_64_2x32, which would fail nir_validate_shader on clone. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_intrinsic_instr *loads[2] = {NULL, NULL};
+   unsigned nloads = 0;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global &&
+             nloads < 2)
+            loads[nloads++] = nir_instr_as_intrinsic(instr);
+      }
+   }
+   ASSERT_EQ(nloads, 2u);
+   for (unsigned k = 0; k < 2; k++) {
+      /* Extract scalar index from load_global address (key_base + (u2u64(idx) << 2)). */
+      nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(loads[k]->src[0].ssa));
+      nir_alu_instr *shl = nir_instr_as_alu(nir_def_instr(add->src[1].src.ssa));
+      nir_alu_instr *u2u = nir_instr_as_alu(nir_def_instr(shl->src[0].src.ssa));
+      nir_def *idx = u2u->src[0].src.ssa;
+      nir_builder b = nir_builder_at(nir_before_instr(&loads[k]->instr));
+      nir_alu_instr *splat = nir_alu_instr_create(s, nir_op_mov);
+      nir_def_init(&splat->instr, &splat->def, 2, 32);
+      splat->src[0].src = nir_src_for_ssa(idx);
+      splat->src[0].swizzle[0] = 0;
+      splat->src[0].swizzle[1] = 0;
+      nir_builder_instr_insert(&b, &splat->instr);
+      nir_alu_instr *pk = nir_alu_instr_create(s, nir_op_pack_64_2x32);
+      nir_def_init(&pk->instr, &pk->def, 1, 64);
+      pk->src[0].src = nir_src_for_ssa(&splat->def);
+      pk->src[0].swizzle[0] = 0;
+      pk->src[0].swizzle[1] = 1;
+      nir_builder_instr_insert(&b, &pk->instr);
+      nir_src_rewrite(&loads[k]->src[0],
+                      nir_iadd(&b, loads[k]->src[0].ssa, &pk->def));
+   }
+   nir_validate_shader(s, "shared_index_sort_splat_mov_before");
+
+   EXPECT_TRUE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_splat_mov_after");
+   ralloc_free(s);
+}
+
 TEST(AGX3VisionOpts, FoldAlignedLowMaskAndDisjointMaskSum)
 {
    /* Collapse ((row * 100 + cx) & ~3) + ((row * 100 + cx) & 3) and the
