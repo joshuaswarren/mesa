@@ -432,10 +432,14 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
  * hoisting sample_mask.
  */
 static struct sched_node *
-choose_instr(struct sched_ctx *s)
+choose_instr(struct sched_ctx *s, bool lifo_collect)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
+   int32_t min_collect_delta = 1;
+   struct sched_node *best_collect = NULL;
+   int32_t min_load_delta = INT32_MAX;
+   struct sched_node *best_load = NULL;
 
    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
       /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
@@ -467,12 +471,33 @@ choose_instr(struct sched_ctx *s)
       assert(n->delta == calculate_pressure_delta_dense(n->instr, s->live));
       int32_t delta = n->delta;
 
-      if (delta < min_delta) {
+      if (lifo_collect && n->instr->op == AGX_OPCODE_COLLECT &&
+          delta <= 0 && delta <= min_collect_delta) {
+         best_collect = n;
+         min_collect_delta = delta;
+      }
+
+      if (lifo_collect &&
+          (n->instr->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           n->instr->op == AGX_OPCODE_TEXTURE_LOAD ||
+           n->instr->op == AGX_OPCODE_IMAGE_LOAD) &&
+          n->instr->nr_dests == 1 &&
+          agx_index_size_16(n->instr->dest[0]) >= 4 &&
+          delta <= min_load_delta) {
+         best_load = n;
+         min_load_delta = delta;
+      }
+
+      if (lifo_collect ? (delta <= min_delta) : (delta < min_delta)) {
          best = n;
          min_delta = delta;
       }
    }
 
+   if (best_collect)
+      return best_collect;
+   if (best_load && min_delta > 0)
+      return best_load;
    return best;
 }
 
@@ -481,7 +506,7 @@ static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
-                        signed spill_budget, signed *out_peak)
+                        signed spill_budget, bool lifo_collect, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -581,7 +606,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    unsigned nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s);
+      struct sched_node *node = choose_instr(s, lifo_collect);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -602,7 +627,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
     * other ranges. */
    const bool improved =
       max_pressure < orig_max_pressure ||
-      (break_peak_ties && max_pressure == orig_max_pressure &&
+      (!lifo_collect && break_peak_ties && max_pressure == orig_max_pressure &&
        sched_excess < orig_excess);
    if (!improved) {
       free(schedule);
@@ -686,19 +711,35 @@ agx_pressure_schedule(agx_context *ctx)
 
       signed block_peak = 0;
       pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
-                              spill_budget, &block_peak);
+                              spill_budget, false, &block_peak);
 
-      /* If an AGX3B/AGX3C non-matmad block still exceeds the active register
-       * budget and would spill, retry with independent non-coherent load
-       * reordering so pressure scheduling can shrink live load ranges before
-       * RA. */
+      /* If an AGX3 block still exceeds the active register budget and would
+       * spill, retry with LIFO collect/texture-sample draining and independent
+       * non-coherent load reordering so pressure scheduling can shrink live
+       * load ranges before RA. */
+      if (is_agx3 && block_peak > spill_budget) {
+         util_dynarray_clear(&all_nodes);
+         sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                               &dag_state, false, has_matmad);
+         if (sctx.dag)
+            pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                    spill_budget, true, &block_peak);
+      }
       if (is_agx3 && !has_matmad && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, &block_peak);
+                                    spill_budget, false, &block_peak);
+         if (block_peak > spill_budget) {
+            util_dynarray_clear(&all_nodes);
+            sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                                  &dag_state, false, true);
+            if (sctx.dag)
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       spill_budget, true, &block_peak);
+         }
       }
    }
 
