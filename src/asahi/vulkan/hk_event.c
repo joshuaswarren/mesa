@@ -244,6 +244,24 @@ hk_ResetEvent(VkDevice device, VkEvent _event)
  * write.
  */
 static void
+hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     uint8_t src_kinds, const struct hk_event *event)
+{
+   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+      return;
+   if (src_kinds) {
+      /* A host observer polling vkGetEventStatus() may read query results
+       * once this event is set; withhold NO_QUERY_ACCESS so pending
+       * host-published stamps in the first scope land before the write. */
+      cs->query_access_untracked = true;
+   }
+   if (event->ts_handle) {
+      hk_cmd_note_query_range(cmd, cs, event->ts_handle, event->ts_offset_B,
+                              HK_EVENT_SLOT_SIZE);
+   }
+}
+
+static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                uint8_t src_kinds, bool set)
 {
@@ -263,20 +281,14 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER))
+   if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
-   if (cs) {
+      cs = cmd->current_cs.cs;
+      if (!cs && !vk_command_buffer_has_error(&cmd->vk))
+         cs = hk_sync_get_cs_after(cmd, dep);
+   }
+   if (cs && !vk_command_buffer_has_error(&cmd->vk)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      if (src_kinds) {
-         /* A host observer polling vkGetEventStatus() may read query results
-          * once this event is set; withhold NO_QUERY_ACCESS so pending
-          * host-published stamps in the first scope land before the write. */
-         cs->query_access_untracked = true;
-      }
-      if (event->ts_handle) {
-         hk_cmd_note_query_range(cmd, cs, event->ts_handle, event->ts_offset_B,
-                                 HK_EVENT_SLOT_SIZE);
-      }
       if (host_kinds) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
@@ -288,15 +300,26 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
             hk_cdm_cache_flush(dev, cs);
             hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, event->addr,
                                    HK_EVENT_SLOT_SIZE, set ? 1 : 0);
+            struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+            hk_event_note_stream(cmd, dst, src_kinds, event);
          } else {
             /* Write the upper 32-bit half first on reset so a host poll never
              * observes a cleared lower word while upper timestamp bits remain. */
-            if (!set)
+            struct hk_cs *noted = NULL;
+            if (!set) {
                hk_queue_write(cmd, event->addr + sizeof(uint32_t), 0, false);
+               noted = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+               hk_event_note_stream(cmd, noted, src_kinds, event);
+            }
             hk_queue_write(cmd, event->addr, set ? 1 : 0, false);
+            struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+            if (dst != noted)
+               hk_event_note_stream(cmd, dst, src_kinds, event);
          }
       } else {
          hk_queue_write(cmd, event->addr, set ? 1 : 0, false);
+         struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+         hk_event_note_stream(cmd, dst, src_kinds, event);
       }
    } else {
       cmd->sync.host_flush_kinds |= host_kinds;
@@ -490,13 +513,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (hk_event_wait_polls(dev)) {
          cmd->sync.kind_override = HK_SYNC_ALL;
          struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-         if (cs) {
-            if (event->ts_handle) {
-               hk_cmd_note_query_range(cmd, cs, event->ts_handle,
-                                       event->ts_offset_B, HK_EVENT_SLOT_SIZE);
-            }
+         if (cs)
             hk_g17p_meta_wait_addr(cmd, event->addr, 1);
-         }
          cmd->sync.kind_override = 0;
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
@@ -504,6 +522,10 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          /* Later work of the destination kinds runs after the poll. The
           * poll stream is ended so it cannot absorb that work. */
          cs = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+         if (cs && event->ts_handle) {
+            hk_cmd_note_query_range(cmd, cs, event->ts_handle,
+                                    event->ts_offset_B, HK_EVENT_SLOT_SIZE);
+         }
          hk_sync_after_stream(cmd, cs, dst_kinds);
          hk_cmd_buffer_end_compute(cmd);
          brl_sync_event_poll(cmd, cs);

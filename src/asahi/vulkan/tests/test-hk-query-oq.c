@@ -36,6 +36,11 @@ static struct {
 } dispatched[MAX_DISPATCH];
 static unsigned ndispatched;
 static unsigned cs_allocs;
+static bool rotate_on_fill;
+static unsigned rotate_on_queue_write_call;
+static bool rotate_on_wait;
+
+static struct hk_cs *add(struct hk_cmd_buffer *c, bool compute);
 
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -110,9 +115,13 @@ void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
 {
-   (void)cmd; (void)address; (void)size; (void)value;
+   (void)address; (void)size; (void)value;
    if (!target || !*target)
       abort();
+   if (rotate_on_fill) {
+      rotate_on_fill = false;
+      *target = add(cmd, true);
+   }
    (*target)->stats.cmds++;
 }
 
@@ -162,6 +171,8 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    (void)value;
    if (after_gfx || !cmd->current_cs.cs)
       abort();
+   if (rotate_on_queue_write_call && --rotate_on_queue_write_call == 0)
+      cmd->current_cs.cs = add(cmd, true);
    cmd->current_cs.cs->stats.cmds++;
 }
 
@@ -169,6 +180,10 @@ void
 hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
                       uint32_t value)
 {
+   if (rotate_on_wait) {
+      rotate_on_wait = false;
+      cmd->current_cs.cs = add(cmd, true);
+   }
    hk_queue_write(cmd, address, value, false);
 }
 
@@ -268,6 +283,9 @@ new_cmd(void)
    util_dynarray_init(&c->sync_pass_records, NULL);
    ndispatched = 0;
    cs_allocs = 0;
+   rotate_on_fill = false;
+   rotate_on_queue_write_call = 0;
+   rotate_on_wait = false;
    return c;
 }
 
@@ -1797,6 +1815,146 @@ test_oq_narrow_sync_and_compute_fold(void)
    }
 }
 
+static bool
+cs_has_query_range(const struct hk_cs *cs, uint32_t handle, uint64_t start_B,
+                   uint64_t size_B)
+{
+   util_dynarray_foreach(&cs->query_access_ranges, struct hk_query_access_range,
+                         r) {
+      if (r->handle == handle && r->start_B == start_B &&
+          r->end_B == start_B + size_B)
+         return true;
+   }
+   return false;
+}
+
+static void
+test_event_stream_rotation_tracking(void)
+{
+   /* 1. Native AGX3 event fill rotating cmd->current_cs.cs (e.g. attachment
+    *    cap or M5 SCS window split) records untracked query access and the
+    *    event slot range on the rotated stream. */
+   {
+      test_chip = AGX_CHIP_G16G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb1000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 89, 40);
+
+      rotate_on_fill = true;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("native AGX3 event fill rotation notes query tracking on rotated stream",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           c2->query_access_untracked &&
+           cs_has_query_range(c2, 89, 40, sizeof(uint64_t)) &&
+           !c1->query_access_untracked && !c1->query_access_ranges.size);
+   }
+
+   /* 2. Non-native-AGX3 64-bit stamped event reset (upper word then lower
+    *    word, as on G18G where the first precomp write seals the stream)
+    *    rotating between the two hk_queue_write() calls records query
+    *    tracking on both streams that wrote the event slot. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb2000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 90, 48);
+
+      rotate_on_queue_write_call = 2;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("two-word event reset rotation notes query tracking on both streams",
+        c2 != NULL && c2 != c1 && c1->stats.cmds == 2 && c2->stats.cmds == 1 &&
+           c1->query_access_untracked &&
+           cs_has_query_range(c1, 90, 48, sizeof(uint64_t)) &&
+           c2->query_access_untracked &&
+           cs_has_query_range(c2, 90, 48, sizeof(uint64_t)));
+   }
+
+   /* 3. Unstamped event write rotating inside hk_queue_write() with a
+    *    non-empty source scope sets query_access_untracked on the rotated
+    *    stream rather than only the pre-rotation stream. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb2800};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+
+      rotate_on_queue_write_call = 1;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T("unstamped event write rotation marks rotated stream untracked",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           c2->query_access_untracked && !c1->query_access_untracked);
+   }
+
+   /* 4. Polling WaitEvents2 rotating cmd->current_cs.cs inside
+    *    hk_g17p_meta_wait_addr() notes the event query range on the rotated
+    *    poll stream rather than only the pre-dispatch stream. */
+   {
+      test_chip = AGX_CHIP_G17P;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb3000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 91, 56);
+      const VkMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar,
+      };
+      const VkEvent eh = hk_event_to_handle(&event);
+
+      rotate_on_wait = true;
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
+      struct hk_cs *c2 = last_cs(cmd);
+      T("polling WaitEvents2 rotation notes query range on rotated poll stream",
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+           cs_has_query_range(c2, 91, 56, sizeof(uint64_t)) &&
+           !c1->query_access_ranges.size);
+   }
+
+   test_chip = AGX_CHIP_G17P;
+}
+
 int
 main(void)
 {
@@ -1825,6 +1983,7 @@ main(void)
    test_event_after_render_query();
    test_event_carrier_keeps_prior_submission();
    test_oq_narrow_sync_and_compute_fold();
+   test_event_stream_rotation_tracking();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
