@@ -254,15 +254,18 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
 static void
 hk_note_dispatched_imm_write_queries(struct hk_cs *cs)
 {
-   if (cs->imm_write_query_untracked)
+   if (cs->imm_write_query_untracked) {
       cs->query_access_untracked = true;
+      cs->imm_write_query_untracked = false;
+   }
    util_dynarray_foreach(&cs->imm_write_query_ranges,
                          struct hk_query_access_range, r) {
       hk_cs_note_query_range(cs, r->handle, r->start_B, r->end_B - r->start_B);
    }
+   util_dynarray_clear(&cs->imm_write_query_ranges);
 }
 
-static void
+void
 hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 struct hk_cs *dst,
                                 struct util_dynarray *writes)
@@ -678,7 +681,7 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
     * visible before the following availability store. */
    const bool publish_available =
       set_available && hk_has_available(pool) &&
-      hk_query_reset_publish_meta_fill(dev->dev.chip);
+      hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift);
    struct libagx_reset_query_args info = {
       .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
       .results = pool->oq_queries ? dev->occlusion_queries.bo->va->addr
