@@ -1116,7 +1116,7 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
           tex_sampler_ok &&
           (agx_chip_g17_m5(chip) ||
            (hk_g17p_native_cprog_qualified(info) &&
-            !info->uses_ray_traversal && !info->uses_resource_info_query));
+            !info->uses_resource_info_query));
 }
 
 /* Whether a hardware vertex shader should attempt a native vertex constant
