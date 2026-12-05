@@ -402,7 +402,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          (buffer->vk.create_flags &
           VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT);
 
-      enum agx_va_flags flags = 0;
+      enum agx_va_flags flags = AGX_VA_SPARSE_ALIAS;
       uint64_t bda_fixed_addr = 0;
       uint64_t sparse_map_fixed_addr = 0;
       if (bda_capture_replay) {

@@ -721,7 +721,8 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 int
 agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 {
-   assert(bo != NULL && bo->va != NULL && !(bo->va->flags & AGX_VA_USC));
+   assert(bo != NULL && bo->va != NULL &&
+          !(bo->va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
 
    if (likely(p_atomic_read(&bo->ro_shadow_bound)))
       return 0;
@@ -854,14 +855,15 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          const uint64_t usc_free = dev->usc_heap.free_size;
          simple_mtx_unlock(&dev->usc_vma_lock);
          simple_mtx_lock(&dev->vma_lock);
-         const uint64_t main_free = dev->main_heap.free_size;
+         const uint64_t main_free = dev->main_heap.free_size +
+            (dev->extra_heap_initialized ? dev->extra_heap.free_size : 0);
          simple_mtx_unlock(&dev->vma_lock);
 
          fprintf(stderr,
                  "; free USC window %#" PRIx64 " of %#" PRIx64
                  ", free user heap %#" PRIx64 " of %#" PRIx64,
                  usc_free, AGX_USC_WINDOW_SIZE, main_free,
-                 dev->main_heap_size);
+                 dev->main_heap_size + dev->extra_heap_size);
       }
 
       fputc('\n', stderr);

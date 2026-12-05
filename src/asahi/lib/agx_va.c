@@ -15,6 +15,10 @@ agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags,
       return &dev->usc_heap;
    }
    *lock_out = &dev->vma_lock;
+   if (flags & AGX_VA_EXTRA) {
+      assert(dev->extra_heap_initialized);
+      return &dev->extra_heap;
+   }
    if (flags & AGX_VA_CAPTURE_REPLAY) {
       assert(dev->replay_heap_initialized);
       return &dev->replay_heap;
@@ -26,6 +30,7 @@ struct agx_va *
 agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
              enum agx_va_flags flags, uint64_t fixed_va)
 {
+   assert(!(flags & AGX_VA_EXTRA));
    assert((fixed_va != 0) == !!(flags & AGX_VA_FIXED));
    assert((fixed_va % align_B) == 0);
 
@@ -42,6 +47,10 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return NULL;
 
    uint64_t addr = 0;
+   const bool allow_extra =
+      dev->extra_heap_initialized &&
+      !(flags & (AGX_VA_USC | AGX_VA_CAPTURE_REPLAY | AGX_VA_FIXED |
+                 AGX_VA_LOW | AGX_VA_SPARSE_ALIAS));
 
    {
       simple_mtx_t *lock;
@@ -56,6 +65,11 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
             heap->alloc_high = false;
          addr = util_vma_heap_alloc(heap, size_B, align_B);
          heap->alloc_high = high;
+         if (addr == 0 && allow_extra) {
+            addr = util_vma_heap_alloc(&dev->extra_heap, size_B, align_B);
+            if (addr != 0)
+               flags |= AGX_VA_EXTRA;
+         }
       }
       simple_mtx_unlock(lock);
    }
@@ -83,7 +97,7 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
       /* Sparse/capture-replay VAs may contain a lower read-write mapping and
        * its upper read-only shadow. Clear both, including unbound holes, in
        * one VM_BIND transaction so neither half can survive VA reuse. */
-      assert(!(va->flags & AGX_VA_USC));
+      assert(!(va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
       assert(va->size_B >= dev->guard_size);
       const uint64_t bound_size_B = va->size_B - dev->guard_size;
       struct drm_asahi_gem_bind_op ops[2] = {

@@ -16,6 +16,7 @@
 #include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_va_runtime_hole.h"
 #include "pool.h"
 #include "agx_scratch.h"
 
@@ -892,6 +893,76 @@ test_usc_vma_lock_independent_of_main_vma_lock(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_extra_user_heap_spill_and_sparse_isolation(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_finish(&dev.main_heap);
+
+   /* Reproduce 96 GiB M2 Max user VA geometry. */
+   const uint64_t raw_start = UINT64_C(0x1200000000);
+   const uint64_t user_limit = UINT64_C(0x77ffff8000);
+   const uint64_t main_start = UINT64_C(0x2000000000);
+   const uint64_t main_size = UINT64_C(0x1000000000); /* 64 GiB */
+   dev.main_heap_base = main_start;
+   dev.main_heap_size = main_size;
+   dev.sparse_ro_offset = main_size;
+   util_vma_heap_init(&dev.main_heap, main_start, main_size);
+   dev.extra_heap_initialized = agx_extra_user_heap_init(
+      AGX_CHIP_G14X, &dev.extra_heap, raw_start, user_limit, main_start,
+      main_size);
+   assert(dev.extra_heap_initialized);
+   dev.extra_heap_size = dev.extra_heap.free_size;
+
+   /* Single process allocates 100 GiB of ordinary non-sparse VAs (past the
+    * 64 GiB main_heap cap): first fills main_heap, then spills cleanly into
+    * extra_heap without ever touching [main_start + main_size, main_start +
+    * 2 * main_size). */
+   const uint64_t chunk = (UINT64_C(1) << 30) - dev.guard_size;
+   struct agx_va *vas[100];
+   unsigned in_main = 0, in_extra = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(vas); ++i) {
+      vas[i] = agx_va_alloc(&dev, chunk, AIL_PAGESIZE, 0, 0);
+      assert(vas[i] != NULL);
+      if (vas[i]->flags & AGX_VA_EXTRA) {
+         assert(vas[i]->addr < main_start ||
+                vas[i]->addr >= main_start + 2 * main_size);
+         in_extra++;
+      } else {
+         assert(vas[i]->addr >= main_start &&
+                vas[i]->addr + vas[i]->size_B <= main_start + main_size);
+         in_main++;
+      }
+   }
+   assert(in_main == 64 && in_extra == 36);
+
+   /* Negative control: with main_heap exhausted, a sparse-alias VA must refuse
+    * rather than spilling into extra_heap where +sparse_ro_offset is invalid. */
+   assert(agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_SPARSE_ALIAS,
+                       0) == NULL);
+
+   /* Free one main_heap VA: sparse-alias allocation succeeds in main_heap and
+    * carries a valid lower-half address (!agx_addr_is_ro). */
+   agx_va_free(&dev, vas[0], false);
+   vas[0] = NULL;
+   struct agx_va *sparse = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_SPARSE_ALIAS, 0);
+   assert(sparse != NULL);
+   assert(!(sparse->flags & AGX_VA_EXTRA));
+   assert(!agx_addr_is_ro(&dev, sparse->addr));
+   agx_va_free(&dev, sparse, false);
+
+   for (unsigned i = 1; i < ARRAY_SIZE(vas); ++i)
+      agx_va_free(&dev, vas[i], false);
+   assert(dev.main_heap.free_size == main_size);
+   assert(dev.extra_heap.free_size == dev.extra_heap_size);
+
+   util_vma_heap_finish(&dev.extra_heap);
+   dev.extra_heap_initialized = false;
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -909,6 +980,7 @@ main(void)
    test_scratch_map_failure();
    test_willneed_runs_outside_bo_cache_lock();
    test_usc_vma_lock_independent_of_main_vma_lock();
+   test_extra_user_heap_spill_and_sparse_isolation();
 
    printf("agx bo cache: ok\n");
    return 0;

@@ -164,6 +164,10 @@ bool agx_g17p_vdm_alias_heap_init(struct util_vma_heap *heap);
 bool agx_capture_replay_heap_init(struct util_vma_heap *main_heap,
                                   struct util_vma_heap *replay_heap,
                                   uint64_t user_size);
+bool agx_extra_user_heap_init(enum agx_chip chip,
+                              struct util_vma_heap *extra_heap,
+                              uint64_t raw_start, uint64_t user_limit,
+                              uint64_t main_start, uint64_t main_size);
 bool agx_g17p_vdm_alias_range_valid(uint64_t addr, uint64_t size);
 /* True if [addr, addr + size) touches a kernel-reserved client-root range. */
 bool agx_g17p_vdm_alias_kernel_reserved(uint64_t addr, uint64_t size);

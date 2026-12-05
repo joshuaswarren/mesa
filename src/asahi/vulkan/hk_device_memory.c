@@ -656,17 +656,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
    }
 
-   /* Shadow map in case this is used for a sparse resident buffer. The mapping
-    * persists with the BO across userspace cache reuse, so cached allocations
-    * skip the redundant VM_BIND ioctl. */
-   int ret = agx_bo_ensure_ro_shadow(&dev->dev, mem->bo);
-   if (ret) {
-      /* The bind fails once the VM carries a sticky error. */
-      agx_bo_unreference(&dev->dev, mem->bo);
-      mem->bo = NULL;
-      vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
-      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   }
+   /* Sparse buffers/images and capture/replay buffers own their own VA and
+    * bind mem->bo directly into both halves (+sparse_ro_offset). Ordinary
+    * VkDeviceMemory allocations never read through a shadow mapping, so skip
+    * binding a read-only shadow here and allow non-sparse BOs to use the full
+    * user VA window. */
 
    if (host_info && host_info->handleType) {
       result = hk_host_import_track(dev, mem, host_info->pHostPointer,

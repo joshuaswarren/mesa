@@ -1054,6 +1054,8 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
 
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
+   if (dev->extra_heap_initialized)
+      util_vma_heap_finish(&dev->extra_heap);
    if (initialized & AGX_INIT_ALIAS_HEAP)
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    if (initialized & AGX_INIT_HEAPS) {
@@ -1367,6 +1369,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     */
    uint64_t low_floor =
       ALIGN_POT(MAX2(dev->params.vm_start, reservation), 0x100000000ull);
+   uint64_t raw_user_start;
    uint64_t user_start;
    if (heap_below_usc) {
       /* Bound by the NARROWER of the two G17P pointers, not by the USC
@@ -1376,9 +1379,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * allows -- it needs size < start, and the sparse alias needs a second
        * window of the same size -- and lands the alias exactly on the limit.
        */
+      raw_user_start = low_floor;
       user_start = MAX2(low_floor, AGX_G17P_USER_LIMIT / 2);
    } else {
-      user_start = dev->shader_base + shader_size;
+      raw_user_start = dev->shader_base + shader_size;
+      user_start = raw_user_start;
    }
 
    /* Checked rather than asserted: the base is settable at runtime and these
@@ -1419,6 +1424,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
       }
       vm_create.kernel_start = layout.driver_start;
       vm_create.kernel_end = layout.driver_end;
+      raw_user_start = layout.data_start;
       user_start = layout.data_start;
    }
    const uint64_t user_limit =
@@ -1546,6 +1552,15 @@ agx_open_device(void *memctx, struct agx_device *dev)
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
       }
+
+      /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
+       * expose the remaining user VA outside [user_start, user_start + 2 *
+       * user_size) as an overflow heap once main_heap is exhausted. */
+      dev->extra_heap_initialized = agx_extra_user_heap_init(
+         dev->chip, &dev->extra_heap, raw_user_start, user_limit, user_start,
+         user_size);
+      dev->extra_heap_size =
+         dev->extra_heap_initialized ? dev->extra_heap.free_size : 0;
    }
 
    dev->vm_id = vm_create.vm_id;
@@ -1756,6 +1771,8 @@ agx_close_device(struct agx_device *dev)
 
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
+   if (dev->extra_heap_initialized)
+      util_vma_heap_finish(&dev->extra_heap);
    util_vma_heap_finish(&dev->main_heap);
    util_vma_heap_finish(&dev->usc_heap);
    if (agx_chip_native_agx3(dev->chip))

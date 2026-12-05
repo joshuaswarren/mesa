@@ -64,6 +64,14 @@ enum agx_va_flags {
 
    /* Take the lowest free address instead of the heap's default end. */
    AGX_VA_LOW = (1 << 3),
+
+   /* Allocation requires a sparse read-only shadow at +sparse_ro_offset; must
+    * stay in the sparse-capable lower window (main_heap or replay_heap). */
+   AGX_VA_SPARSE_ALIAS = (1 << 4),
+
+   /* Internal: allocation came from dev->extra_heap (outside main_heap and
+    * its sparse read-only alias window). */
+   AGX_VA_EXTRA = (1 << 5),
 };
 
 struct agx_va {

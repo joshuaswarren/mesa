@@ -1687,9 +1687,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxSamplerDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       .maxResourceDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       /* Descriptor buffers may live anywhere in the application's VA. */
-      .samplerDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .resourceDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .descriptorBufferAddressSpaceSize = dev->main_heap_size,
+      .samplerDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .resourceDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .descriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,

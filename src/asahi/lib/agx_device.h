@@ -218,15 +218,18 @@ struct agx_device {
    struct agx_bo *usc_base_bo;
    struct agx_bo *g17p_render_context_bo;
    struct util_vma_heap main_heap;
+   struct util_vma_heap extra_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
    /* Heap selection must stay stable when replay_heap.free_size reaches 0. */
    bool replay_heap_initialized;
+   bool extra_heap_initialized;
    /* Native command-pool BO aliases with representable 32-bit context offsets.
     * Protected by vma_lock like the other heaps. */
    struct util_vma_heap g17p_vdm_alias_heap;
    uint64_t main_heap_base;
    uint64_t main_heap_size;
+   uint64_t extra_heap_size;
    uint64_t guard_size;
 
    /* To emulate sparse-resident buffers, we map buffers in both the bottom half

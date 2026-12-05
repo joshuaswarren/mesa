@@ -302,3 +302,53 @@ agx_va_reserve_runtime_graph_hole(
 
    return reserve_intervals(usc_heap, usc_intervals, usc_count);
 }
+
+/*
+ * Initialize an overflow VMA heap covering the usable non-sparse user VA
+ * outside [main_start, main_start + 2 * main_size): both below main_start
+ * (from raw_start) and above the sparse read-only alias window (up to
+ * user_limit), minus any chip-specific kernel-reserved holes.
+ *
+ * Returns true if extra_heap was initialized with non-zero free space;
+ * returns false (with extra_heap uninitialized) if no usable VA lies outside
+ * the sparse pair or if the arguments are invalid.
+ */
+bool
+agx_extra_user_heap_init(enum agx_chip chip, struct util_vma_heap *extra_heap,
+                         uint64_t raw_start, uint64_t user_limit,
+                         uint64_t main_start, uint64_t main_size)
+{
+   if (!extra_heap || main_size == 0 || main_size > UINT64_MAX / 2 ||
+       main_start > UINT64_MAX - 2 * main_size)
+      return false;
+
+   const uint64_t alias_end = main_start + 2 * main_size;
+   if (raw_start > main_start || alias_end > user_limit)
+      return false;
+
+   if (raw_start == main_start && alias_end == user_limit)
+      return false;
+
+   util_vma_heap_init(extra_heap, raw_start, user_limit - raw_start);
+
+   struct agx_va_interval intervals[1 + ARRAY_SIZE(g17p_kernel_reserved)];
+   unsigned count = 0;
+   add_intersection(intervals, &count, raw_start, user_limit, main_start,
+                    alias_end);
+
+   if (agx_chip_native_agx3(chip)) {
+      for (unsigned i = 0; i < ARRAY_SIZE(g17p_kernel_reserved); ++i) {
+         add_intersection(intervals, &count, raw_start, user_limit,
+                          g17p_kernel_reserved[i].start,
+                          g17p_kernel_reserved[i].end);
+      }
+   }
+
+   if (!reserve_intervals(extra_heap, intervals, count) ||
+       extra_heap->free_size == 0) {
+      util_vma_heap_finish(extra_heap);
+      return false;
+   }
+
+   return true;
+}

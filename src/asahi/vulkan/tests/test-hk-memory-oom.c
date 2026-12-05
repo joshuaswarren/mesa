@@ -660,12 +660,15 @@ main(void)
    assert(peak == 1024 * MIB);
    assert(trims && bo_calls && successes);
 
-   /* Preserve the current error paths after backing was allocated. */
+   /* Preserve the current error paths after backing was allocated. Ordinary
+    * VkDeviceMemory allocations do not bind a sparse read-only shadow, so
+    * bind_fails does not fail swapchain allocation. */
    passing = 1024;
    bind_fails = true;
    unsigned before = bo_calls;
+   unsigned binds_before_swap = bind_calls;
    swapchain_attempt(dev, 256 * MIB);
-   assert(bo_calls == before + 1);
+   assert(bo_calls == before + 4 && bind_calls == binds_before_swap);
    bind_fails = false;
    bo_fails = true;
    passing = 1024;
@@ -814,13 +817,14 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    meminfo_readable = true;
 
-   /* A BO served from the BO cache allocates nothing and reuses its read-only
-    * shadow mapping with zero VM_BIND calls, so it passes at the reserve. A
-    * different size that misses the cache is refused. */
+   /* A BO served from the BO cache allocates nothing and issues zero VM_BIND
+    * calls (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
+    * so it passes at the reserve. A different size that misses the cache is
+    * refused. */
    fake_available = 64 * 1024 * MIB;
    unsigned binds_before = bind_calls;
    assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
-   assert(bind_calls == binds_before + 1);
+   assert(bind_calls == binds_before);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    fake_available = 1024 * MIB;
    before = bo_calls;
@@ -919,9 +923,9 @@ main(void)
    assert(alloc_capture_replay(dev, 512 * MIB, &memory) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs,
-    * isolate memory types by BO flags, retry after a bind failure, and reset
-    * cleanly on cache eviction. */
+   /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs
+    * (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
+    * isolate memory types by BO flags, and reset cleanly on cache eviction. */
    fake_available = 64 * 1024 * MIB;
    pdev->mem_types[1].heapIndex = 0;
    pdev->mem_types[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -932,15 +936,15 @@ main(void)
       before = bo_calls;
       binds_before = bind_calls;
       assert(alloc(dev, reuse_sizes[i], &memory) == VK_SUCCESS);
-      assert(bo_calls == before + 1 && bind_calls == binds_before + 1);
+      assert(bo_calls == before + 1 && bind_calls == binds_before);
       struct agx_bo *first_bo = hk_device_memory_from_handle(memory)->bo;
-      assert(first_bo->ro_shadow_bound);
+      assert(!first_bo->ro_shadow_bound);
       hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 
       for (unsigned iter = 0; iter < 3; ++iter) {
          assert(alloc(dev, reuse_sizes[i], &memory) == VK_SUCCESS);
          assert(hk_device_memory_from_handle(memory)->bo == first_bo);
-         assert(bo_calls == before + 1 && bind_calls == binds_before + 1);
+         assert(bo_calls == before + 1 && bind_calls == binds_before);
          hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
       }
    }
@@ -949,33 +953,33 @@ main(void)
    before = bo_calls;
    binds_before = bind_calls;
    assert(alloc_type(dev, 16 * MIB, 1, &memory) == VK_SUCCESS);
-   assert(bo_calls == before + 1 && bind_calls == binds_before + 1);
+   assert(bo_calls == before + 1 && bind_calls == binds_before);
    struct agx_bo *wb_bo = hk_device_memory_from_handle(memory)->bo;
    assert(wb_bo->flags & AGX_BO_WRITEBACK);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(alloc_type(dev, 16 * MIB, 1, &memory) == VK_SUCCESS);
    assert(hk_device_memory_from_handle(memory)->bo == wb_bo);
-   assert(bo_calls == before + 1 && bind_calls == binds_before + 1);
+   assert(bo_calls == before + 1 && bind_calls == binds_before);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 
-   /* A failed RO shadow bind must not mark the BO bound; the next allocation
-    * retries and succeeds. */
+   /* Ordinary vkAllocateMemory does not issue an eager RO shadow VM_BIND, so
+    * bind_fails does not disturb it. */
    bind_fails = true;
    binds_before = bind_calls;
-   assert(alloc(dev, 2 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   assert(bind_calls == binds_before + 1);
-   bind_fails = false;
    assert(alloc(dev, 2 * MIB, &memory) == VK_SUCCESS);
-   assert(bind_calls == binds_before + 2);
+   assert(bind_calls == binds_before);
+   assert(!hk_device_memory_from_handle(memory)->bo->ro_shadow_bound);
+   bind_fails = false;
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 
-   /* Evicting the cache closes every handle; a fresh allocation binds again. */
+   /* Evicting the cache closes every handle; a fresh allocation creates a new
+    * BO without an eager RO shadow bind. */
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);
    before = bo_calls;
    binds_before = bind_calls;
    assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
-   assert(bo_calls == before + 1 && bind_calls == binds_before + 1);
+   assert(bo_calls == before + 1 && bind_calls == binds_before);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);

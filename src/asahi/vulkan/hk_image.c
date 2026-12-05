@@ -1794,7 +1794,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 static struct agx_va *
 hk_image_replay_va(struct hk_device *dev, uint64_t size_B, uint64_t fixed_addr)
 {
-   enum agx_va_flags flags = fixed_addr ? AGX_VA_FIXED : 0;
+   enum agx_va_flags flags = AGX_VA_SPARSE_ALIAS | (fixed_addr ? AGX_VA_FIXED : 0);
    if (dev->dev.replay_heap_initialized)
       flags |= AGX_VA_CAPTURE_REPLAY;
    return agx_va_alloc(&dev->dev, size_B, AIL_PAGESIZE, flags, fixed_addr);
@@ -1818,7 +1818,8 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       plane->va = capture_replay
                      ? hk_image_replay_va(dev, size,
                                           replay ? replay->plane_va[p] : 0)
-                     : agx_va_alloc(&dev->dev, size, AIL_PAGESIZE, 0, 0);
+                     : agx_va_alloc(&dev->dev, size, AIL_PAGESIZE,
+                                    AGX_VA_SPARSE_ALIAS, 0);
       if (!plane->va) {
          if (replay && replay->plane_va[p])
             return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
