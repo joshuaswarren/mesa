@@ -48,11 +48,19 @@ desc_ubo_data(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
       &set->layout->binding[binding];
 
    /* An element at or past the end of the set has no bytes: the callers
-    * that write refuse it, in every build. */
-   uint32_t offset = binding_layout->offset + elem * binding_layout->stride;
+    * that write refuse it, in every build. Compute the byte offset in 64
+    * bits so large element indices cannot wrap below set->size. */
+   const uint64_t offset =
+      (uint64_t)binding_layout->offset + (uint64_t)elem * binding_layout->stride;
+
+   if (offset >= set->size) {
+      if (size_out != NULL)
+         *size_out = 0;
+      return NULL;
+   }
 
    if (size_out != NULL)
-      *size_out = offset < set->size ? set->size - offset : 0;
+      *size_out = set->size - (uint32_t)offset;
 
    return (char *)set->mapped_ptr + offset;
 }
@@ -154,7 +162,7 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
 {
    uint32_t dst_size;
    void *dst = desc_ubo_data(set, binding, elem, &dst_size);
-   if (desc_size > dst_size)
+   if (desc_size == 0 || desc_size > dst_size)
       return;
 
    memcpy(dst, desc_data, desc_size);
@@ -1342,13 +1350,14 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const size_t size =
             (size_t)copy->descriptorCount * dst_binding_layout->stride;
          /* A range past the end of either set is not copied. */
-         if (size <= dst_max_size && size <= src_max_size) {
+         if (copy->descriptorCount > 0 && size <= dst_max_size &&
+             size <= src_max_size) {
             if (size == sizeof(struct hk_buffer_address))
                memcpy(dst_map, src_map, sizeof(struct hk_buffer_address));
             else
                memcpy(dst_map, src_map, size);
             hk_desc_publish_batch_add(&batch, dst, dst_map, size);
-            updated = copy->descriptorCount > 0;
+            updated = true;
          }
       } else if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
          const uint32_t dst_stride = dst_binding_layout->stride;
@@ -1620,6 +1629,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
+      if (write->descriptorCount == 0)
+         continue;
+
       uint32_t span_off = 0, span_len = 0;
       uint8_t prev[256];
       const bool track_span =
@@ -1685,6 +1697,16 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
             &set, write_accel->pAccelerationStructures,
             sizeof(*write_accel->pAccelerationStructures), write->dstBinding,
             write->dstArrayElement, write->descriptorCount, NULL);
+         break;
+      }
+
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: {
+         const VkWriteDescriptorSetInlineUniformBlock *write_inline =
+            vk_find_struct_const(write->pNext,
+                                 WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+         assert(write_inline->dataSize == write->descriptorCount);
+         write_inline_uniform_data(&set, write_inline, write->dstBinding,
+                                   write->dstArrayElement, NULL);
          break;
       }
 
@@ -1789,8 +1811,14 @@ hk_CreateDescriptorPool(VkDevice _device,
       uint32_t stride, alignment;
       hk_descriptor_stride_align_for_type(pdev, pCreateInfo->pPoolSizes[i].type,
                                           type_list, &stride, &alignment);
-      bo_size +=
-         MAX2(stride, max_align) * pCreateInfo->pPoolSizes[i].descriptorCount;
+      const uint64_t entry_size =
+         (uint64_t)MAX2(stride, max_align) *
+         pCreateInfo->pPoolSizes[i].descriptorCount;
+      if (entry_size > UINT64_MAX - bo_size) {
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+      bo_size += entry_size;
    }
 
    /* Individual descriptor sets are aligned to the min UBO alignment to
@@ -1801,7 +1829,13 @@ hk_CreateDescriptorPool(VkDevice _device,
     * conservative here.)  Allocate enough extra space that we can chop it
     * into maxSets pieces and align each one of them to 32B.
     */
-   bo_size += HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
+   const uint64_t set_align_pad =
+      (uint64_t)HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
+   if (set_align_pad > UINT64_MAX - bo_size) {
+      hk_destroy_descriptor_pool(dev, pAllocator, pool);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+   bo_size += set_align_pad;
 
    if (bo_size) {
       /* Descriptor-set memory is never fully written: a binding the
@@ -1896,7 +1930,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    if (!set)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   set->size = layout->non_variable_descriptor_buffer_size;
+   uint64_t set_size = layout->non_variable_descriptor_buffer_size;
 
    if (layout->binding_count > 0 &&
        (layout->binding[layout->binding_count - 1].flags &
@@ -1906,10 +1940,15 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       /* Off by one so we don't underallocate the end. Otherwise vkd3d-proton
        * descriptor-performance underallocates.
        */
-      set->size += stride * (variable_count + 1);
+      set_size += (uint64_t)stride * ((uint64_t)variable_count + 1);
    }
 
-   set->size = align64(set->size, HK_MIN_UBO_ALIGNMENT);
+   set_size = align64(set_size, HK_MIN_UBO_ALIGNMENT);
+   if (set_size > UINT32_MAX) {
+      vk_object_free(&dev->vk, NULL, set);
+      return VK_ERROR_OUT_OF_POOL_MEMORY;
+   }
+   set->size = set_size;
 
    if (set->size > 0) {
       result = hk_descriptor_pool_alloc(pool, set->size, HK_MIN_UBO_ALIGNMENT,
