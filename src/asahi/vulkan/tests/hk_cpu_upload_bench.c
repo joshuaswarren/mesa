@@ -892,8 +892,8 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Native AGX3B (including M3 G15G/G15S) trims graphics root uploads too;
-    * AGX2 and G18G keep full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S) and AGX2 (M1/M2) trim graphics
+    * root uploads too; G18G keeps full graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
@@ -903,6 +903,12 @@ reuse_correctness(struct fixture *f)
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == gfx_small_B);
    f->dev.dev.chip = AGX_CHIP_G13G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G14G;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
+   f->dev.dev.chip = AGX_CHIP_G18G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
    CHECK(desc->uploaded_root_size == sizeof(desc->root));
 
@@ -965,8 +971,8 @@ reuse_correctness(struct fixture *f)
    f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
 
    const enum agx_chip upload_reuse_chips[] = {
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
-      AGX_CHIP_G17C,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1014,8 +1020,8 @@ reuse_correctness(struct fixture *f)
       f->vs.constant_data_id = 1;
    }
 
-   /* Non-AGX3 chips (G13G, G14G) do not use the native upload reuse caches. */
-   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   /* G18G keeps uncached upload allocations. */
+   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G18G};
    for (unsigned i = 0; i < ARRAY_SIZE(non_reuse_chips); ++i) {
       f->dev.dev.chip = non_reuse_chips[i];
       reset(f);
@@ -3522,6 +3528,93 @@ direct_draw_fast_path_correctness(struct fixture *f)
    reset(f);
 }
 
+static void
+agx2_indirect_multi_null_index_correctness(struct fixture *f)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   uint8_t *vdm_buf = aligned_alloc(64, 16384);
+   CHECK(vdm_buf != NULL);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      reset(f);
+      struct hk_cmd_buffer *cmd = &f->cmd;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      f->dev.dev.chip = chips[ci];
+
+      struct hk_cs cs = {0};
+      cs.type = HK_CS_VDM;
+      cs.cmd = cmd;
+      cs.start = vdm_buf;
+      cs.current = vdm_buf;
+      cs.end = vdm_buf + 16384;
+      cs.chunk.cpu = vdm_buf;
+      cs.chunk.gpu = 0x900000;
+      cmd->current_cs.gfx = &cs;
+
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+      gfx->index.size = AGX_INDEX_SIZE_U32;
+      gfx->index.buffer.addr = AGX_ZERO_PAGE_ADDRESS;
+      gfx->index.buffer.range = 0;
+      gfx->dirty = 0;
+      gfx->shaders_dirty = 0;
+      gfx->linked_dirty = 0;
+      gfx->render.color_att_count = 1;
+      gfx->render.tilebuffer.nr_samples = 1;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      dyn->ia.primitive_restart_enable = false;
+      dyn->rs.rasterizer_discard_enable = false;
+      dyn->ms.rasterization_samples = 1;
+      vk_dynamic_graphics_state_clear_dirty(dyn);
+      hk_root_mark_clean(&gfx->descriptors);
+
+      struct hk_buffer indirect_buf = {0};
+      indirect_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      indirect_buf.vk.size = 1024;
+      indirect_buf.vk.device_address = 0x500000;
+
+      const uint32_t stride = 20;
+      const uint32_t draw_count = 3;
+      hk_CmdDrawIndexedIndirect(cb, hk_buffer_to_handle(&indirect_buf), 0,
+                                draw_count, stride);
+      CHECK(cmd->vk.record_result == VK_SUCCESS);
+      CHECK(cs.stats.calls == draw_count);
+
+      /* Draw 0 went through hk_draw_impl(), draws 1..2 through
+       * hk_agx2_emit_indirect_multi(). Verify every emitted VDM draw record
+       * encodes the normalized 4-byte zero-page index range, never 0 bytes. */
+      struct agx_draw ref_draw = agx_draw_indexed_indirect(
+         indirect_buf.vk.device_address, AGX_ZERO_PAGE_ADDRESS, 4,
+         AGX_INDEX_SIZE_U32, false);
+      const enum agx_chip records = agx_vdm_index_list_record_chip(chips[ci]);
+      const uint32_t rec_size = agx_vdm_draw_size(records, ref_draw);
+      uint32_t ref_words[16];
+      uint32_t bad_words[16];
+      CHECK(rec_size <= sizeof(ref_words));
+      struct agx_draw bad_draw = agx_draw_indexed_indirect(
+         indirect_buf.vk.device_address, AGX_ZERO_PAGE_ADDRESS, 0,
+         AGX_INDEX_SIZE_U32, false);
+
+      const uint8_t *tail = (const uint8_t *)cs.current;
+      CHECK((size_t)(tail - vdm_buf) >= (size_t)rec_size * 2);
+      for (uint32_t d = 1; d < draw_count; ++d) {
+         ref_draw.b.ptr = indirect_buf.vk.device_address + (uint64_t)d * stride;
+         bad_draw.b.ptr = ref_draw.b.ptr;
+         agx_vdm_draw(ref_words, records, ref_draw, AGX_PRIMITIVE_TRIANGLES, 0);
+         agx_vdm_draw(bad_words, records, bad_draw, AGX_PRIMITIVE_TRIANGLES, 0);
+         CHECK(memcmp(ref_words, bad_words, rec_size) != 0);
+         const uint8_t *got = tail - (size_t)(draw_count - d) * rec_size;
+         CHECK(memcmp(got, ref_words, rec_size) == 0);
+      }
+      cmd->current_cs.gfx = NULL;
+   }
+
+   f->dev.dev.chip = AGX_CHIP_G17P;
+   free(vdm_buf);
+   reset(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3537,6 +3630,7 @@ main(int argc, char **argv)
    combined_sampler_retention_correctness(f);
    cached_root_snapshot_elision_correctness(f);
    direct_draw_fast_path_correctness(f);
+   agx2_indirect_multi_null_index_correctness(f);
    run(f, "identical", 16, batches);
    run(f, "change_every_4", 4, batches);
    run(f, "change_every_draw", 1, batches);

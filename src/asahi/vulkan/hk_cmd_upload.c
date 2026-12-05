@@ -7,6 +7,13 @@
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 
+static inline bool
+hk_upload_caches_enabled(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -31,14 +38,14 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
 
-   /* A compute shader's measured root prefix (hk_compile_nir()), or a native
-    * HAL200/M5 graphics pipeline's measured prefix; zero for an unmeasured
+   /* A compute shader's measured root prefix (hk_compile_nir()), or an
+    * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
     * shader, which takes the whole table. */
    size_t root_size = sizeof(*root);
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       if (cs_shader)
          root_size = hk_shader_root_size(cs_shader);
-   } else if (agx_chip_native_or_m5(dev->dev.chip) &&
+   } else if (hk_upload_caches_enabled(dev->dev.chip) &&
               bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       root_size = MIN2(root_size, hk_gfx_root_descriptor_size(cmd));
    }
@@ -181,7 +188,7 @@ hk_cmd_upload_constants(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    assert(stage < MESA_SHADER_STAGES);
    if (s->constant_data_id &&
        cmd->state.constant_data[stage].id == s->constant_data_id &&
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip)) {
+       hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip)) {
       hk_upload_stat(cmd, constant_reuses, 1);
       return cmd->state.constant_data[stage].addr;
    }
@@ -205,7 +212,7 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool reuse_enabled =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+      hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip);
    uint32_t params[] = {first, first_instance};
    const uint32_t hash =
       ((first * 2654435761u) ^ (first_instance * 2246822519u)) >> 28;
@@ -251,7 +258,7 @@ hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool reuse_enabled =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+      hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip);
    struct hk_draw_id_cache_entry *entry =
       &cmd->draw_id_cache[draw_id & (ARRAY_SIZE(cmd->draw_id_cache) - 1u)];
 
