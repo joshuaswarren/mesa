@@ -6219,8 +6219,13 @@ hk_render_pack_tail_moved(const struct hk_cmd_buffer *cmd,
    if (cmd->sync.next_seq != e->tail_next_seq ||
        cmd->sync.epoch != e->tail_epoch)
       return "dependency";
+   /* A fragment-end timestamp rides on the merged render's fragment-end stamp
+    * (latching no earlier than this member), matching
+    * hk_render_pack_member_refusal_streams() and hk_render_pack_add();
+    * hk_render_pack_stamps_compatible() enforces slot uniqueness and
+    * monotonicity across the run. */
    if (cs->current != e->tail_current || cs->end != e->tail_end ||
-       cs->timestamp.start.handle || cs->timestamp.end.handle)
+       cs->timestamp.start.handle)
       return "stream";
    return NULL;
 }

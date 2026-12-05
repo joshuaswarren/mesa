@@ -3053,11 +3053,20 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       if (tail == cmd->current_cs.cs) {
          stamp_carrier_launch(cmd);
          hk_cmd_buffer_end_compute(cmd);
-      } else if (pass_merge_tail(cmd, tail)) {
-         /* Attaching an end timestamp to the open pass-merge candidate
-          * preserves candidacy: a merged render latches it when the merged
-          * pass finishes, still after every prior command. */
-         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+      } else {
+         if (pass_merge_tail(cmd, tail)) {
+            /* Attaching an end timestamp to the open pass-merge candidate
+             * preserves candidacy: a merged render latches it when the merged
+             * pass finishes, still after every prior command. */
+            cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+         }
+         if (cmd->render_pack.tail_open &&
+             cmd->render_pack.tail_stream == tail &&
+             cmd->render_pack.tail_seq == tail->sync.seq &&
+             cmd->render_pack.tail_next_seq == cmd->sync.next_seq &&
+             cmd->render_pack.tail_epoch + 1 == cmd->sync.epoch) {
+            cmd->render_pack.tail_epoch = cmd->sync.epoch;
+         }
       }
       return;
    }

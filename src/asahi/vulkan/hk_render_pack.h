@@ -323,6 +323,18 @@ const struct hk_cs *hk_render_pack_member(const struct hk_cmd_buffer *cmd);
  * fragment end): a run holds at most one member timestamp of each. */
 unsigned hk_render_pack_stamp_slots(const struct hk_cs *cs);
 
+/* Whether appending a member carrying `next_stamps` (from
+ * hk_render_pack_stamp_slots()) to a packed run already carrying `run_stamps`
+ * fits without slot collision and preserves timestamp monotonicity: a
+ * fragment-end stamp (bit 1) on an earlier member must not precede a
+ * vertex-end stamp (bit 0) on a later member, since the merged render latches
+ * vertex-end before fragment-end. */
+static inline bool
+hk_render_pack_stamps_compatible(unsigned run_stamps, unsigned next_stamps)
+{
+   return !(run_stamps & next_stamps) && !((run_stamps & 2u) && next_stamps);
+}
+
 /* Why `cmd` is no member (hk_render_pack_member()), or NULL. */
 const char *hk_render_pack_member_refusal(const struct hk_cmd_buffer *cmd);
 const char *hk_render_pack_member_refusal_for(const struct hk_cmd_buffer *cmd,

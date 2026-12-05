@@ -8591,7 +8591,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && resources + bs->render_resources.size >
                         UINT16_MAX - sizeof(struct drm_asahi_render_program_v2))
             why = "render resources";
-         if (!why && (stamps & hk_render_pack_stamp_slots(bs)))
+         if (!why && !hk_render_pack_stamps_compatible(
+                        stamps, hk_render_pack_stamp_slots(bs)))
             why = "timestamp slot";
          const uint64_t target =
             why ? 0 : hk_render_pack_link_target(dev, cmds[b], bs);

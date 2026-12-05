@@ -1588,6 +1588,33 @@ test_vtx_img_bloom(void)
 }
 
 static void
+test_stamp_compatibility(void)
+{
+   T("stamps_compatible: empty run accepts any slot",
+     hk_render_pack_stamps_compatible(0, 0) &&
+     hk_render_pack_stamps_compatible(0, 1) &&
+     hk_render_pack_stamps_compatible(0, 2) &&
+     hk_render_pack_stamps_compatible(0, 3));
+   T("stamps_compatible: vtx_end followed by none or frag_end allowed",
+     hk_render_pack_stamps_compatible(1, 0) &&
+     hk_render_pack_stamps_compatible(1, 2));
+   T("stamps_compatible: duplicate vtx_end rejected",
+     !hk_render_pack_stamps_compatible(1, 1) &&
+     !hk_render_pack_stamps_compatible(1, 3));
+   T("stamps_compatible: frag_end followed by none allowed",
+     hk_render_pack_stamps_compatible(2, 0));
+   T("stamps_compatible: frag_end followed by vtx_end or frag_end rejected",
+     !hk_render_pack_stamps_compatible(2, 1) &&
+     !hk_render_pack_stamps_compatible(2, 2) &&
+     !hk_render_pack_stamps_compatible(2, 3));
+   T("stamps_compatible: both slots taken only allows unstamped tail",
+     hk_render_pack_stamps_compatible(3, 0) &&
+     !hk_render_pack_stamps_compatible(3, 1) &&
+     !hk_render_pack_stamps_compatible(3, 2) &&
+     !hk_render_pack_stamps_compatible(3, 3));
+}
+
+static void
 test_tail_cs_alive(void)
 {
    struct hk_cmd_buffer *c = new_cmd();
@@ -1677,6 +1704,7 @@ main(void)
       AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
    };
    test_tail_cs_alive();
+   test_stamp_compatibility();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

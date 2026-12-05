@@ -1647,11 +1647,30 @@ test_pass_merge_end_stamp(void)
          cmd->pass_merge.cs = r;
          cmd->pass_merge.next_seq = cmd->sync.next_seq;
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+         cmd->render_pack.tail_open = true;
+         cmd->render_pack.tail_stream = r;
+         cmd->render_pack.tail_seq = r->sync.seq;
+         cmd->render_pack.tail_next_seq = cmd->sync.next_seq;
+         cmd->render_pack.tail_epoch = cmd->sync.epoch;
 
          stamp_all(cmd, 0);
-         T("post-pass end stamp preserves pass_merge epoch",
+         T("post-pass end stamp preserves pass_merge and render_pack tail epoch",
            is_end(r, 0) && list_length(&cmd->control_streams) == 1 &&
-           cmd->pass_merge.sync_epoch == cmd->sync.epoch);
+           cmd->pass_merge.sync_epoch == cmd->sync.epoch &&
+           cmd->render_pack.tail_epoch == cmd->sync.epoch);
+
+         /* A dirty tail_epoch must not be overwritten by a later end stamp. */
+         struct hk_cmd_buffer *dirty = new_cmd(merge_chips[c], exact);
+         struct hk_cs *dr = render(dirty);
+         dirty->render_pack.tail_open = true;
+         dirty->render_pack.tail_stream = dr;
+         dirty->render_pack.tail_seq = dr->sync.seq;
+         dirty->render_pack.tail_next_seq = dirty->sync.next_seq;
+         dirty->render_pack.tail_epoch = dirty->sync.epoch;
+         dirty->sync.epoch++;
+         stamp_all(dirty, 0);
+         T("dirty render_pack tail_epoch is not clobbered by post-pass stamp",
+           is_end(dr, 0) && dirty->render_pack.tail_epoch != dirty->sync.epoch);
 
          stamp_all(cmd, 1);
          T("covered copy after end stamp preserves pass_merge epoch",
