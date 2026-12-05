@@ -178,11 +178,12 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
    query->type = query_type;
    query->index = index;
 
-   /* Set all writer generations to a sentinel that will always compare as
-    * false, since nothing writes to no queries.
+   /* Set all writer/reader generations to a sentinel that will always compare
+    * as false, since nothing writes to or reads from fresh queries.
     */
    for (unsigned i = 0; i < ARRAY_SIZE(query->writer_generation); ++i) {
       query->writer_generation[i] = UINT64_MAX;
+      query->reader_generation[i] = UINT64_MAX;
    }
 
    if (is_occlusion(query)) {
@@ -227,17 +228,32 @@ flush_query_writers(struct agx_context *ctx, struct agx_query *query,
 }
 
 static void
-sync_query_writers(struct agx_context *ctx, struct agx_query *query,
-                   const char *reason)
+sync_query_generations(struct agx_context *ctx,
+                       uint64_t generations[AGX_MAX_BATCHES],
+                       const char *reason)
 {
    for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
-      if (query->writer_generation[i] == ctx->batches.generation[i] &&
+      if (generations[i] == ctx->batches.generation[i] &&
           !agx_poll_batch(ctx, &ctx->batches.slots[i])) {
          if (unlikely(agx_device(ctx->base.screen)->debug & AGX_DBG_PERF))
             ctx->perf.query_waits++;
          agx_sync_batch_for_reason(ctx, &ctx->batches.slots[i], reason);
       }
    }
+}
+
+static void
+sync_query_writers(struct agx_context *ctx, struct agx_query *query,
+                   const char *reason)
+{
+   sync_query_generations(ctx, query->writer_generation, reason);
+}
+
+static void
+sync_query_readers(struct agx_context *ctx, struct agx_query *query,
+                   const char *reason)
+{
+   sync_query_generations(ctx, query->reader_generation, reason);
 }
 
 static bool
@@ -286,6 +302,7 @@ agx_destroy_query(struct pipe_context *pctx, struct pipe_query *pquery)
     */
    if (is_occlusion(query)) {
       sync_query_writers(ctx, query, "Occlusion query destroy");
+      sync_query_readers(ctx, query, "Occlusion query destroy");
       agx_free_oq(ctx, query);
    } else {
       agx_bo_unreference(dev, query->bo);
@@ -342,8 +359,10 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       return false;
    }
 
-   /* begin_query zeroes, sync so we can do that write from the CPU */
+   /* begin_query zeroes, sync writers and readers so we can do that write
+    * safely from the CPU. */
    sync_query_writers(ctx, query, "Query overwritten");
+   sync_query_readers(ctx, query, "Query overwritten");
 
    uint64_t *ptr = query->ptr.cpu;
    ptr[0] = 0;
@@ -391,10 +410,11 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       ctx->pipeline_statistics[query->index] = NULL;
       return true;
    case PIPE_QUERY_TIMESTAMP: {
-      /* Sync any prior unretired writers of this query before overwriting
-       * the CPU timestamp and attaching current batches (matching
+      /* Sync any prior unretired writers/readers of this query before
+       * overwriting the CPU timestamp and attaching current batches (matching
        * agx_begin_query()). */
       sync_query_writers(ctx, query, "Timestamp query overwritten");
+      sync_query_readers(ctx, query, "Timestamp query overwritten");
 
       /* Timestamp logically written now, set up batches to MAX their finish
        * time in. If there are no batches, it's just the current time stamp.
@@ -662,8 +682,8 @@ agx_get_query_result_resource_cpu(struct agx_context *ctx,
                    result_type_size(result_type), &result.u64);
 }
 
-static void agx_add_query_to_batch(struct agx_batch *batch,
-                                   struct agx_query *query);
+static void agx_add_query_reader_to_batch(struct agx_batch *batch,
+                                          struct agx_query *query);
 
 static bool
 agx_get_query_result_resource_gpu(struct agx_context *ctx,
@@ -691,7 +711,7 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    batch->query_access = true;
    agx_batch_init_state(batch);
-   agx_add_query_to_batch(batch, query);
+   agx_add_query_reader_to_batch(batch, query);
    agx_dirty_all(ctx);
 
    /* Set params */
@@ -743,6 +763,17 @@ agx_add_query_to_batch(struct agx_batch *batch, struct agx_query *query)
    agx_batch_add_bo(batch, bo);
    batch->barrier_untracked = true;
    query->writer_generation[idx] = batch->ctx->batches.generation[idx];
+}
+
+static void
+agx_add_query_reader_to_batch(struct agx_batch *batch, struct agx_query *query)
+{
+   unsigned idx = agx_batch_idx(batch);
+   struct agx_bo *bo = is_occlusion(query) ? batch->ctx->oq->bo : query->bo;
+
+   agx_batch_add_bo(batch, bo);
+   batch->barrier_untracked = true;
+   query->reader_generation[idx] = batch->ctx->batches.generation[idx];
 }
 
 void
@@ -812,6 +843,7 @@ agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
       return;
 
    sync_query_writers(ctx, query, "CPU query increment");
+   sync_query_readers(ctx, query, "CPU query increment");
 
    uint64_t *value = query->ptr.cpu;
    *value += increment;

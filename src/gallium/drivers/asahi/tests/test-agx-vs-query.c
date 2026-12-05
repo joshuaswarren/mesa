@@ -997,15 +997,23 @@ check_queries(struct pipe_context *pctx)
    pctx->destroy_query(pctx, pq);
 
    /* GPU get_query_result_resource(PIPE_QUERY_WAIT) must pin the query BO on
-    * the compute copy batch and record the copy batch on the query so
-    * destroying or reusing the query syncs the copy before unmapping or
-    * zeroing the query buffer. */
+    * the compute copy batch and track the copy as a reader (not writer) so
+    * completed queries remain immediately available for availability checks
+    * and no-wait reads while the copy is in flight, yet reusing or destroying
+    * the query still syncs the copy before mutating or freeing storage. */
    pq = pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
    buffer = pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
                                PIPE_USAGE_DEFAULT, sizeof(uint64_t));
-   CHECK(pq && buffer);
+   struct pipe_resource *avail_buf = pipe_buffer_create(
+      pctx->screen, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT,
+      sizeof(uint64_t));
+   struct pipe_resource *nowait_buf = pipe_buffer_create(
+      pctx->screen, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT,
+      sizeof(uint64_t));
+   CHECK(pq && buffer && avail_buf && nowait_buf);
    q = (void *)pq;
    CHECK(q->bo && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   *(uint64_t *)q->ptr.cpu = 777;
    pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
                                    PIPE_QUERY_TYPE_U64, 0, buffer, 0);
    struct agx_batch *copy_batch = ctx->batch;
@@ -1013,15 +1021,57 @@ check_queries(struct pipe_context *pctx)
    CHECK(agx_batch_uses_bo(copy_batch, q->bo));
    unsigned copy_slot = agx_batch_idx(copy_batch);
    uint64_t copy_gen = ctx->batches.generation[copy_slot];
-   CHECK(q->writer_generation[copy_slot] == copy_gen);
+   CHECK(q->reader_generation[copy_slot] == copy_gen);
+   CHECK(q->writer_generation[copy_slot] != copy_gen);
    busy = true;
    old_waits = waits;
+   /* Availability and no-wait retrieval must succeed while copy_batch is busy. */
+   result.u64 = 0;
+   CHECK(pctx->get_query_result(pctx, pq, false, &result) && result.u64 == 777);
+   CHECK(waits == old_waits);
+   copied = 0xdeadbeefULL;
+   pipe_buffer_write(pctx, avail_buf, 0, sizeof(copied), &copied);
+   pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U64, -1,
+                                   avail_buf, 0);
+   pipe_buffer_read(pctx, avail_buf, 0, sizeof(copied), &copied);
+   CHECK(copied == 1 && waits == old_waits);
+   copied = 0xdeadbeefULL;
+   pipe_buffer_write(pctx, nowait_buf, 0, sizeof(copied), &copied);
+   pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U64, 0,
+                                   nowait_buf, 0);
+   pipe_buffer_read(pctx, nowait_buf, 0, sizeof(copied), &copied);
+   CHECK(copied == 777 && waits == old_waits);
+   /* Reusing the query must still sync the pending copy batch before zeroing. */
    CHECK(pctx->begin_query(pctx, pq));
    CHECK(waits == old_waits + 1 &&
          ctx->batches.generation[copy_slot] != copy_gen);
    CHECK(pctx->end_query(pctx, pq));
+   pipe_resource_reference(&nowait_buf, NULL);
+   pipe_resource_reference(&avail_buf, NULL);
    pipe_resource_reference(&buffer, NULL);
    pctx->destroy_query(pctx, pq);
+
+   /* Destroying an occlusion query with an in-flight GPU result copy must also
+    * sync the reader copy batch before freeing its slot back to ctx->oq. */
+   pq = pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   buffer = pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                               PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(pq && buffer && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   q = (void *)pq;
+   busy = false;
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U64, 0, buffer, 0);
+   copy_batch = ctx->batch;
+   CHECK(copy_batch && agx_batch_is_compute(copy_batch));
+   copy_slot = agx_batch_idx(copy_batch);
+   copy_gen = ctx->batches.generation[copy_slot];
+   CHECK(q->reader_generation[copy_slot] == copy_gen);
+   busy = true;
+   old_waits = waits;
+   pctx->destroy_query(pctx, pq);
+   CHECK(waits == old_waits + 1 &&
+         ctx->batches.generation[copy_slot] != copy_gen);
+   pipe_resource_reference(&buffer, NULL);
 
    /* Reusing a PIPE_QUERY_TIMESTAMP query via end_query() while an earlier
     * writer batch is still unretired must sync that writer before overwriting

@@ -1590,6 +1590,7 @@ struct agx_query {
    unsigned index;
 
    uint64_t writer_generation[AGX_MAX_BATCHES];
+   uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
 };
