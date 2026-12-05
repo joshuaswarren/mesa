@@ -1196,7 +1196,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
       assert(query < pool->oq_queries);
-      if (agx_chip_g17_m5(dev->dev.chip)) {
+      if (agx_chip_native_or_m5(dev->dev.chip)) {
          /* A reset precedes each legal query use and zeros any assigned
           * counter at execution time. An empty Begin/End pair therefore
           * only needs to publish availability, without reserving a counter. */

@@ -897,8 +897,8 @@ test_stamp_chips(void)
       T("legacy G15 keeps the queued store",
         !hk_oq_render_stamps_supported(dev));
       dev->params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-      T("only G15S with bit 30 uses retirement stamps",
-        hk_oq_render_stamps_supported(dev) == (dev->chip == AGX_CHIP_G15S));
+      T("native G15 with bit 30 uses retirement stamps",
+        hk_oq_render_stamps_supported(dev));
    }
 
    dev->chip = AGX_CHIP_G14G;

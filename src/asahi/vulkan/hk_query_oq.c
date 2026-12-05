@@ -477,17 +477,14 @@ hk_oq_render_stamps_supported(const struct agx_device *dev)
     * (including end-of-render maintenance) before signalling the fence
     * (g16/poll.rs, g17/queue/render/retirement.rs, g17/completion.rs).
     *
-    * On G15S, COMPUTE_NO_QUERY_ACCESS (bit 30) identifies aurora-g16,
-    * whose g16/poll.rs::publish_timestamps copies retirement stamps before
-    * completion. Legacy aurora-g15 omits the bit and its firmware writes
+    * On G15 (G15G/G15S/G15C), COMPUTE_NO_QUERY_ACCESS (bit 30) identifies
+    * aurora-g16, whose g16/poll.rs::publish_timestamps copies retirement stamps
+    * before completion. Legacy aurora-g15 omits the bit and its firmware writes
     * vertex-end when tiling ends, before occlusion counts are ready.
-    * Bit 30 describes compute query access. Verify depth-only occlusion
-    * visibility on J516s because cross_engine_hold reflects that firmware
-    * completion alone may precede visibility.
     */
    return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
           chip == AGX_CHIP_G18G ||
-          (chip == AGX_CHIP_G15S &&
+          (agx_chip_native_agx3(chip) &&
            (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
 }
 
