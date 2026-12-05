@@ -770,6 +770,49 @@ test_large_image_clears_and_host_copies(void)
       assert(fill_dispatches[l].args.layer_stride_uint4 == 0);
    }
 
+   /* 2b. Synthetic single-layer clear with exactly 2^32 uint4s (64 GiB):
+    * final element index is UINT32_MAX, so hk_stride_span_fits_u32() is true,
+    * yet size_uint4 itself overflows uint32_t and would dispatch grid.x == 0
+    * if passed to the unsplit path. Must split into UINT32_MAX + 1 chunks. */
+   struct hk_image boundary_img = clear_img;
+   boundary_img.vk.array_layers = 1;
+   boundary_img.planes[0].layout = (struct ail_layout){
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&boundary_img.planes[0].layout);
+   boundary_img.planes[0].layout.size_B = UINT64_C(1) << 36;
+   boundary_img.planes[0].layout.layer_stride_B = UINT64_C(1) << 36;
+   boundary_img.planes[0].layout.level_offsets_B[0] = 0;
+   boundary_img.planes[0].layout.level_offsets_B[1] = UINT64_C(1) << 36;
+   assert(ail_get_level_size_B(&boundary_img.planes[0].layout, 0) ==
+          (UINT64_C(1) << 36));
+   VkImageSubresourceRange boundary_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   reset_counters();
+   hk_clear_image(cmd, &boundary_img, PIPE_FORMAT_NONE, clear_color,
+                  &boundary_range, true);
+   assert(fill_dispatch_count == 2);
+   assert(fill_dispatches[0].grid.count[0] == UINT32_MAX);
+   assert(fill_dispatches[0].grid.count[1] == 1);
+   assert(fill_dispatches[0].args.address == boundary_img.planes[0].addr);
+   assert(fill_dispatches[0].args.layer_stride_uint4 == 0);
+   assert(fill_dispatches[1].grid.count[0] == 1);
+   assert(fill_dispatches[1].grid.count[1] == 1);
+   assert(fill_dispatches[1].args.address ==
+          boundary_img.planes[0].addr + (uint64_t)UINT32_MAX * 16);
+   assert(fill_dispatches[1].args.layer_stride_uint4 == 0);
+
    /* 3. Compressed 20-layer array clear past 64 GiB body span:
     * libagx_fast_clear indexes body in 32-bit uint4 units, so hk_clear_image()
     * must split per-layer with 64-bit body and metadata addresses. */

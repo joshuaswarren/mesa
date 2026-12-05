@@ -213,7 +213,8 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     samples_log2, c[0], c[1], c[2], c[3], word);
                }
             }
-         } else if (hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
+         } else if (size_uint4 <= UINT32_MAX &&
+                    hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
                                             layer_count)) {
             const uint32_t layer_stride_uint4 =
                layer_stride_uint4_64 <= UINT32_MAX
