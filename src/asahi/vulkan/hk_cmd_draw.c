@@ -260,6 +260,8 @@ hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
                                                              pBeginInfo);
          assert(inheritance_info);
 
+         hk_cmd_mark_gfx_used(cmd);
+
          struct hk_rendering_state *render = &cmd->state.gfx.render;
          render->flags = inheritance_info->flags;
          render->area = (VkRect2D){};
@@ -291,19 +293,13 @@ hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
          hk_cmd_buffer_dirty_render_pass(cmd);
       }
    }
-
-   hk_cmd_buffer_dirty_all(cmd);
-
-   /* If multiview is disabled, always read 0. If multiview is enabled,
-    * hk_set_view_index will dirty the root each draw.
-    */
-   cmd->state.gfx.descriptors.root.draw.view_index = 0;
-   hk_root_mark_dirty(&cmd->state.gfx.descriptors);
 }
 
 void
 hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
 {
+   if (!cmd->used_gfx)
+      return;
    /* From the Vulkan 1.3.275 spec:
     *
     *    "...There is one exception to this rule - if the primary command
@@ -7407,6 +7403,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
+   hk_cmd_mark_gfx_used(cmd);
    cmd->state.pending_msaa_resolve.cs = NULL;
    hk_take_pending_z_store(cmd, pRenderingInfo);
 
@@ -9266,6 +9263,8 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   hk_cmd_mark_gfx_used(cmd);
 
    /* Null fragment shaders are annoying to handle, because we may still need an
     * actual fragment shader to attach a prolog to. Rather than adding special
@@ -17747,6 +17746,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 
    vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
 
+   hk_cmd_mark_gfx_used(cmd);
    cmd->state.gfx.index = (struct hk_index_buffer_state){
       .buffer = hk_buffer_addr_range(buffer, offset, size, true),
       .size = agx_translate_index_size(vk_index_type_to_bytes(indexType)),
@@ -17766,6 +17766,7 @@ hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
        cmd->state.gfx.vb[vb_idx].range == addr_range.range)
       return;
 
+   hk_cmd_mark_gfx_used(cmd);
    cmd->state.gfx.vb[vb_idx] = addr_range;
    if (addr_range.range)
       cmd->state.gfx.bound_vb_mask |= BITFIELD_BIT(vb_idx);
@@ -22720,6 +22721,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
+   hk_cmd_mark_gfx_used(cmd);
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       uint32_t idx = firstBinding + i;
@@ -22740,6 +22742,7 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
+   hk_cmd_mark_gfx_used(cmd);
    /* The counter copies write application buffers ahead of the render. */
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
    gfx->xfb_enabled = begin;
@@ -22891,6 +22894,7 @@ hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
 
    vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
 
+   hk_cmd_mark_gfx_used(cmd);
    cmd->state.gfx.index = (struct hk_index_buffer_state){
       .buffer = hk_address_command_range(dev, &pInfo->addressRange,
                                          pInfo->addressFlags, true),
@@ -23050,6 +23054,7 @@ hk_CmdBindTransformFeedbackBuffers2EXT(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
+   hk_cmd_mark_gfx_used(cmd);
    for (uint32_t i = 0; i < bindingCount; i++) {
       gfx->xfb[firstBinding + i] =
          hk_address_command_range(dev, &pBindingInfos[i].addressRange,

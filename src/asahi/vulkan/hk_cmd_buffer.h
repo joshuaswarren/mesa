@@ -676,6 +676,56 @@ struct hk_descriptor_state {
    uint64_t push_written_dwords;
 };
 
+/* Reset a descriptor state whose unwritten regions are still zero:
+ * - root.dynamic_buffers[dynamic_buffer_end..] (dynamic_buffer_end is monotonic)
+ * - root.push[] when push_written_dwords == 0
+ * - the root.draw union tail past root.cs for compute / ray-tracing bind points. */
+static inline void
+hk_descriptor_state_reset(struct hk_descriptor_state *desc, bool compute_only)
+{
+   static_assert(sizeof(desc->root.push) == 64 * sizeof(uint32_t),
+                 "push_written_dwords must cover every dword of root.push");
+   static_assert(offsetof(struct hk_descriptor_state, root.cs) +
+                    sizeof(desc->root.cs) <=
+                 offsetof(struct hk_descriptor_state, root.push),
+                 "root.cs must precede root.push");
+   static_assert(offsetof(struct hk_descriptor_state, root.push) +
+                    sizeof(desc->root.push) ==
+                 offsetof(struct hk_descriptor_state, root.dynamic_buffers),
+                 "root.dynamic_buffers must immediately follow root.push");
+   static_assert(offsetof(struct hk_descriptor_state, root.dynamic_buffers) +
+                    sizeof(desc->root.dynamic_buffers) ==
+                 offsetof(struct hk_descriptor_state,
+                          root.set_dynamic_buffer_start),
+                 "root.set_dynamic_buffer_start must follow root.dynamic_buffers");
+
+   const bool has_push = desc->push_written_dwords != 0;
+   const size_t dyn_bytes =
+      (size_t)desc->dynamic_buffer_end * sizeof(desc->root.dynamic_buffers[0]);
+   const size_t tail_off =
+      offsetof(struct hk_descriptor_state, root.set_dynamic_buffer_start);
+
+   if (compute_only) {
+      const size_t cs_end =
+         offsetof(struct hk_descriptor_state, root.cs) + sizeof(desc->root.cs);
+      memset(desc, 0, cs_end);
+      if (has_push)
+         memset(desc->root.push, 0, sizeof(desc->root.push));
+      if (dyn_bytes)
+         memset(desc->root.dynamic_buffers, 0, dyn_bytes);
+   } else {
+      const size_t head_end =
+         has_push
+            ? offsetof(struct hk_descriptor_state, root.dynamic_buffers) +
+                 dyn_bytes
+            : offsetof(struct hk_descriptor_state, root.push);
+      memset(desc, 0, head_end);
+      if (!has_push && dyn_bytes)
+         memset(desc->root.dynamic_buffers, 0, dyn_bytes);
+   }
+   memset((char *)desc + tail_off, 0, sizeof(*desc) - tail_off);
+}
+
 /* Whether root differs from the last uploaded root. */
 static inline bool
 hk_root_dirty(const struct hk_descriptor_state *desc)
@@ -2791,6 +2841,9 @@ struct hk_cmd_buffer {
    /* Set when compute bind-point state (state.cs.shader or descriptors) is
     * touched so graphics-only recordings skip clearing and tearing it down. */
    bool used_cs;
+   /* Set when graphics bind-point state (state.gfx) is touched so compute-only
+    * recordings skip clearing and tearing it down. */
+   bool used_gfx;
 
    /* M5: the render pass instance that ended last, while the next one may
     * continue in its render stream instead of storing and reloading the
@@ -2889,7 +2942,6 @@ struct hk_cmd_buffer {
       } constant_data[MESA_SHADER_STAGES];
       /* vkCmdBindDescriptorBuffersEXT() */
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
-      struct hk_graphics_state gfx;
       struct hk_conditional_render_state conditional;
 
       uint8_t deferred_clear_count;
@@ -2955,7 +3007,8 @@ struct hk_cmd_buffer {
        * - deferred_clear[]: guarded by deferred_clear_count above
        * - pending_msaa_resolve: guarded by .cs (cleared explicitly on reset)
        * - cs: guarded by cmd->used_cs (cleared on reset only when used; the
-       *   3 cdm_barrier/stream bools are cleared explicitly otherwise). */
+       *   3 cdm_barrier/stream bools are cleared explicitly otherwise)
+       * - gfx: guarded by cmd->used_gfx (cleared on reset only when used). */
       struct hk_deferred_clear {
          struct hk_image *image;
          VkImageAspectFlags aspects;
@@ -2991,6 +3044,7 @@ struct hk_cmd_buffer {
       } pending_msaa_resolve;
 
       struct hk_compute_state cs;
+      struct hk_graphics_state gfx;
    } state;
 
    struct {
@@ -4067,6 +4121,18 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Mark graphics bind-point state as used on the first graphics command of a
+ * recording, deferring hk_cmd_buffer_dirty_all() off compute-only recordings. */
+static inline void
+hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
+{
+   if (likely(cmd->used_gfx))
+      return;
+
+   cmd->used_gfx = true;
+   hk_cmd_buffer_dirty_all(cmd);
+}
+
 static inline struct hk_api_shader *
 hk_bound_fs_obj(struct hk_graphics_state *gfx)
 {
@@ -4522,8 +4588,10 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    }
 
    cmd->current_cs.gfx = NULL;
-   hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
-   cmd->state.gfx.render.kept_local_read_barrier = false;
+   if (cmd->used_gfx) {
+      hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
+      cmd->state.gfx.render.kept_local_read_barrier = false;
+   }
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -4704,6 +4772,7 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 {
    switch (bind_point) {
    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      hk_cmd_mark_gfx_used(cmd);
       return &cmd->state.gfx.descriptors;
    case VK_PIPELINE_BIND_POINT_COMPUTE:
       cmd->used_cs = true;
