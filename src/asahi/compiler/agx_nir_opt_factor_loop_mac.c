@@ -197,7 +197,7 @@ is_scalar_iadd32_or_imad0(const nir_instr *instr, nir_alu_instr **out_alu)
    }
    if (alu->op == nir_op_imadshl_agx &&
        nir_src_is_const(alu->src[3].src) &&
-       nir_src_as_uint(alu->src[3].src) == 0) {
+       nir_src_comp_as_uint(alu->src[3].src, alu->src[3].swizzle[0]) == 0) {
       *out_alu = alu;
       return true;
    }
@@ -294,6 +294,8 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
       return false;
 
    nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_ends_in_jump(pre))
+      return false;
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
    struct hash_table *remap = _mesa_pointer_hash_table_create(mem_ctx);
@@ -534,7 +536,7 @@ match_mac_update(nir_def *acc_next, nir_def *acc_phi, nir_block *body,
 
    if (alu->op == nir_op_imadshl_agx &&
        nir_src_is_const(alu->src[3].src) &&
-       nir_src_as_uint(alu->src[3].src) == 0 &&
+       nir_src_comp_as_uint(alu->src[3].src, alu->src[3].swizzle[0]) == 0 &&
        alu->src[2].src.ssa == acc_phi &&
        alu->src[2].swizzle[0] == 0 &&
        alu->src[0].swizzle[0] == 0 &&
@@ -667,6 +669,15 @@ add_phi_latch_src(nir_phi_instr *phi, nir_block *body, nir_def *val)
    list_addtail(&ps->src.use_link, &val->uses);
 }
 
+static void
+invalidate_sum_phi(struct util_dynarray *sums, const nir_phi_instr *phi)
+{
+   util_dynarray_foreach(sums, struct sum_rec, rec) {
+      if (rec->sum_phi == phi)
+         rec->sum_phi = NULL;
+   }
+}
+
 static bool
 factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
 {
@@ -743,7 +754,8 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
       /* Reuse an existing sum_phi for `val` if available, else create one. */
       nir_phi_instr *sum_phi = NULL;
       util_dynarray_foreach(&sums, struct sum_rec, rec) {
-         if (rec->val == val && rec->sum_phi->def.bit_size == acc_phi->def.bit_size) {
+         if (rec->sum_phi && rec->val == val &&
+             rec->sum_phi->def.bit_size == acc_phi->def.bit_size) {
             sum_phi = rec->sum_phi;
             break;
          }
@@ -768,6 +780,7 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          nir_src_rewrite(u, acc_out);
       }
 
+      invalidate_sum_phi(&sums, acc_phi);
       nir_instr_remove(nir_def_instr(acc_next));
       nir_instr_remove(&acc_phi->instr);
       progress = true;
@@ -814,7 +827,8 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
 
          nir_phi_instr *sum_phi = NULL;
          util_dynarray_foreach(&sums, struct sum_rec, rec) {
-            if (rec->val == val && rec->sum_phi->def.bit_size == 32) {
+            if (rec->sum_phi && rec->val == val &&
+                rec->sum_phi->def.bit_size == 32) {
                sum_phi = rec->sum_phi;
                break;
             }
@@ -844,6 +858,7 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
             nir_src_rewrite(u, m_out);
          }
 
+         invalidate_sum_phi(&sums, m_phi);
          nir_instr_remove(nir_def_instr(m_next));
          nir_instr_remove(&m_phi->instr);
          progress = true;
@@ -867,8 +882,8 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
  * `s` and 2 adds on `w` (using single-instruction shifted adds on AGX/AGX3).
  */
 static bool
-is_scalar_iadd32_in_block(nir_def *def, nir_block *blk, nir_def **s0,
-                          nir_def **s1)
+is_scalar_iadd32_in_block(nir_def *def, nir_block *blk, nir_scalar *s0,
+                          nir_scalar *s1)
 {
    nir_instr *instr = nir_def_instr(def);
    if (instr->block != blk || instr->type != nir_instr_type_alu)
@@ -877,10 +892,8 @@ is_scalar_iadd32_in_block(nir_def *def, nir_block *blk, nir_def **s0,
    if (alu->op != nir_op_iadd || alu->def.num_components != 1 ||
        alu->def.bit_size != 32)
       return false;
-   if (alu->src[0].swizzle[0] != 0 || alu->src[1].swizzle[0] != 0)
-      return false;
-   *s0 = alu->src[0].src.ssa;
-   *s1 = alu->src[1].src.ssa;
+   *s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+   *s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
    return true;
 }
 
@@ -945,7 +958,7 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
       if (blk != latch)
          continue;
 
-      nir_def *wa = NULL, *wb = NULL;
+      nir_scalar wa, wb;
       if (!is_scalar_iadd32_in_block(w_back, blk, &wa, &wb))
          continue;
 
@@ -953,7 +966,7 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
        * `w_back`. */
       nir_phi_instr *matched_s = NULL;
       nir_def *s_back = NULL;
-      nir_def *vals[8];
+      nir_scalar vals[8];
       unsigned steps = 0;
 
       nir_foreach_phi(s_phi, header) {
@@ -969,32 +982,32 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 
          nir_def *cur_w = w_back;
          nir_def *cur_s = sb;
-         nir_def *rev_vals[8];
+         nir_scalar rev_vals[8];
          unsigned n = 0;
          bool ok = true;
 
          while (n < 8 && (cur_w != &w_phi->def || cur_s != &s_phi->def)) {
-            nir_def *w0 = NULL, *w1 = NULL, *s0 = NULL, *s1 = NULL;
+            nir_scalar w0, w1, s0, s1;
             if (!is_scalar_iadd32_in_block(cur_w, blk, &w0, &w1) ||
                 !is_scalar_iadd32_in_block(cur_s, blk, &s0, &s1)) {
                ok = false;
                break;
             }
             /* Identify the shared `prev_s` operand between cur_w and cur_s. */
-            nir_def *prev_w = NULL, *prev_s = NULL, *v = NULL;
-            if (w1 == s0) {
+            nir_scalar prev_w, prev_s, v;
+            if (nir_scalar_equal(w1, s0)) {
                prev_w = w0;
                prev_s = s0;
                v = s1;
-            } else if (w1 == s1) {
+            } else if (nir_scalar_equal(w1, s1)) {
                prev_w = w0;
                prev_s = s1;
                v = s0;
-            } else if (w0 == s0) {
+            } else if (nir_scalar_equal(w0, s0)) {
                prev_w = w1;
                prev_s = s0;
                v = s1;
-            } else if (w0 == s1) {
+            } else if (nir_scalar_equal(w0, s1)) {
                prev_w = w1;
                prev_s = s1;
                v = s0;
@@ -1003,23 +1016,29 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
                break;
             }
 
-            /* Intermediate `prev_w` and `prev_s` must not escape unless they
-             * are the header phis themselves. */
-            if (prev_w != &w_phi->def &&
-                !def_used_only_by(prev_w, nir_def_instr(cur_w), NULL)) {
+            if (prev_w.def->num_components != 1 || prev_w.comp != 0 ||
+                prev_s.def->num_components != 1 || prev_s.comp != 0) {
                ok = false;
                break;
             }
-            if (prev_s != &s_phi->def &&
-                !def_used_only_by(prev_s, nir_def_instr(cur_w),
+
+            /* Intermediate `prev_w` and `prev_s` must not escape unless they
+             * are the header phis themselves. */
+            if (prev_w.def != &w_phi->def &&
+                !def_used_only_by(prev_w.def, nir_def_instr(cur_w), NULL)) {
+               ok = false;
+               break;
+            }
+            if (prev_s.def != &s_phi->def &&
+                !def_used_only_by(prev_s.def, nir_def_instr(cur_w),
                                   nir_def_instr(cur_s))) {
                ok = false;
                break;
             }
 
             rev_vals[n++] = v;
-            cur_w = prev_w;
-            cur_s = prev_s;
+            cur_w = prev_w.def;
+            cur_s = prev_s.def;
          }
 
          if (ok && (n == 4 || n == 8) && cur_w == &w_phi->def &&
@@ -1041,11 +1060,15 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
       /* Place balanced tree at the end of `blk` (dominated by all vals[]). */
       b.cursor = nir_after_block_before_jump(blk);
 
-      nir_def *a01 = nir_iadd(&b, vals[0], vals[1]);
-      nir_def *a23 = nir_iadd(&b, vals[2], vals[3]);
+      nir_def *v[8];
+      for (unsigned k = 0; k < steps; ++k)
+         v[k] = nir_channel(&b, vals[k].def, vals[k].comp);
+
+      nir_def *a01 = nir_iadd(&b, v[0], v[1]);
+      nir_def *a23 = nir_iadd(&b, v[2], v[3]);
       nir_def *sa = nir_iadd(&b, a01, a23);
       nir_def *w_a =
-         nir_iadd(&b, nir_iadd(&b, vals[0], vals[2]), nir_ishl_imm(&b, a01, 1));
+         nir_iadd(&b, nir_iadd(&b, v[0], v[2]), nir_ishl_imm(&b, a01, 1));
 
       nir_def *s_chunk, *w_chunk;
       unsigned shift;
@@ -1054,10 +1077,10 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
          w_chunk = w_a;
          shift = 2;
       } else {
-         nir_def *b45 = nir_iadd(&b, vals[4], vals[5]);
-         nir_def *b67 = nir_iadd(&b, vals[6], vals[7]);
+         nir_def *b45 = nir_iadd(&b, v[4], v[5]);
+         nir_def *b67 = nir_iadd(&b, v[6], v[7]);
          nir_def *sb = nir_iadd(&b, b45, b67);
-         nir_def *w_b = nir_iadd(&b, nir_iadd(&b, vals[4], vals[6]),
+         nir_def *w_b = nir_iadd(&b, nir_iadd(&b, v[4], v[6]),
                                  nir_ishl_imm(&b, b45, 1));
          s_chunk = nir_iadd(&b, sa, sb);
          w_chunk =
