@@ -192,4 +192,14 @@ hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
 {
    return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
 }
+
+/* Fused small-build planning dispatches node encoding directly with a host
+ * grid size, so DRAW_INDIRECT visibility is only needed after the final
+ * planning phase when at least one unfused build in the batch dispatches
+ * indirectly. */
+static inline bool
+hk_agx3_plan_barrier_needs_indirect(bool last_phase, bool any_unfused)
+{
+   return last_phase && any_unfused;
+}
 #endif

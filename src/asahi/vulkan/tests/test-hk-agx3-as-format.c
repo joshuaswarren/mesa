@@ -673,6 +673,31 @@ main(void)
    assert(spirv_local_size_x(refit_direct, refit_direct_B) ==
           HK_AGX3_GEN1_NODE_GROUP_LANES);
 
+   /* GEN1 planner variants: fused single-workgroup builds run 256-lane
+    * workgroups and omit DRAW_INDIRECT barriers when no unfused build is
+    * present in the batch. */
+   size_t plan_B, plan_pairs_B, plan_fused_B, plan_fused_pairs_B;
+   const uint32_t *plan = hk_gen1_agx3_plan_spirv(false, false, &plan_B);
+   const uint32_t *plan_pairs =
+      hk_gen1_agx3_plan_spirv(false, true, &plan_pairs_B);
+   const uint32_t *plan_fused =
+      hk_gen1_agx3_plan_spirv(true, false, &plan_fused_B);
+   const uint32_t *plan_fused_pairs =
+      hk_gen1_agx3_plan_spirv(true, true, &plan_fused_pairs_B);
+   assert(plan && plan_pairs && plan_fused && plan_fused_pairs);
+   assert(plan != plan_pairs && plan_fused != plan_fused_pairs &&
+          plan != plan_fused);
+   assert(spirv_local_size_x(plan, plan_B) == 64u);
+   assert(spirv_local_size_x(plan_pairs, plan_pairs_B) == 64u);
+   assert(spirv_local_size_x(plan_fused, plan_fused_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(spirv_local_size_x(plan_fused_pairs, plan_fused_pairs_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(true, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, true));
+   assert(hk_agx3_plan_barrier_needs_indirect(true, true));
+
    /* GEN1 refit scheduling policy: small/medium updates fuse every inner level
     * and envelope into one direct workgroup; larger updates fuse the top three
     * levels plus envelope and keep aligned prepare grids. */
