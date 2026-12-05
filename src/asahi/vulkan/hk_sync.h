@@ -682,8 +682,6 @@ struct hk_sync_queue {
    struct hk_sync_retired retired[HK_SYNC_RETIRED_RING];
 };
 
-static_assert(offsetof(struct hk_sync_queue, undo) % sizeof(uint64_t) == 0,
-              "hk_sync_queue scalar prefix must be 8-byte aligned");
 static_assert(
    offsetof(struct hk_sync_queue, undo) +
          sizeof(((struct hk_sync_queue *)0)->undo) ==
@@ -725,7 +723,12 @@ struct hk_sync_undo_retired {
  * reconstruct a full-ring backup in the embedded fallback buffers without
  * allocating. */
 struct hk_sync_queue_undo {
-   uint64_t scalars[offsetof(struct hk_sync_queue, undo) / sizeof(uint64_t)];
+   /* Rounded up to whole uint64_t slots so ABIs where alignof(uint64_t) == 4
+    * (e.g. 32-bit x86 FEX guest builds) still cover the entire scalar prefix
+    * when offsetof(struct hk_sync_queue, undo) is 4 mod 8. */
+   uint64_t scalars[(offsetof(struct hk_sync_queue, undo) +
+                     sizeof(uint64_t) - 1) /
+                    sizeof(uint64_t)];
 
    uint8_t recent_count;
    uint8_t vdm_att_count;
@@ -742,6 +745,10 @@ struct hk_sync_queue_undo {
    struct hk_sync_vdm_att vdm_att_full[HK_SYNC_RECENT_VDM_ATT];
    struct hk_sync_retired retired_full[HK_SYNC_RETIRED_RING];
 };
+
+static_assert(sizeof(((struct hk_sync_queue_undo *)0)->scalars) >=
+                 offsetof(struct hk_sync_queue, undo),
+              "hk_sync_queue_undo scalar buffer must cover the scalar prefix");
 
 static inline void
 hk_sync_queue_undo_begin(struct hk_sync_queue *q, struct hk_sync_queue_undo *u)
