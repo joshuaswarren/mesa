@@ -508,15 +508,346 @@ check_rebind_and_draw(struct pipe_screen *screen)
    no_bias->destroy(no_bias);
 }
 
+static bool
+def_depends_on_offset(const nir_def *def, unsigned target_offset, unsigned depth)
+{
+   if (!def || depth > 16)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_sysval_agx &&
+          nir_intrinsic_binding(intr) == target_offset)
+         return true;
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i) {
+         if (def_depends_on_offset(intr->src[i].ssa, target_offset, depth + 1))
+            return true;
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_iadd) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar s = nir_scalar_resolved(alu->src[i].src.ssa, 0);
+            if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == target_offset)
+               return true;
+         }
+      }
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (def_depends_on_offset(alu->src[i].src.ssa, target_offset, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+def_has_umin_bound(const nir_def *def, uint64_t bound, unsigned depth)
+{
+   if (!def || depth > 16)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_umin) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar s = nir_scalar_resolved(alu->src[i].src.ssa, 0);
+            if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == bound)
+               return true;
+         }
+      }
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (def_has_umin_bound(alu->src[i].src.ssa, bound, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Verify that AGX2 dynamic sampler arrays (both inside and past the bindful
+ * sampler bank) lower nir_texop_lod_bias to an indirect clamped load from
+ * s->lod_bias[], rather than falling back to constant s->lod_bias[0] after
+ * agx_nir_lower_bindings() steals nir_tex_src_texture_offset. */
+static void
+check_dynamic_lod_bias_sysvals_agx2(void)
+{
+   const struct agx_stage_uniforms *s = NULL;
+   const unsigned lod_bias_base = (uintptr_t)&s->lod_bias[0];
+   const unsigned lod_bias_end =
+      lod_bias_base + sizeof(s->lod_bias);
+
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool exceed_bindful = pass == 1;
+      const unsigned num_samplers = exceed_bindful ? 18 : 4;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         exceed_bindful ? "agx2 dyn lod_bias bindless" : "agx2 dyn lod_bias bindful");
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *coord = nir_trim_vector(&b, fc, 2);
+      nir_def *dyn_idx = nir_iand_imm(&b, nir_f2u32(&b, nir_channel(&b, fc, 0)), 1);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->texture_index = 1;
+      tex->sampler_index = 1;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, dyn_idx);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_offset, dyn_idx);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      for (unsigned i = 0; i < num_samplers; ++i) {
+         BITSET_SET(b.shader->info.textures_used, i);
+         BITSET_SET(b.shader->info.samplers_used, i);
+      }
+      b.shader->info.num_textures = num_samplers;
+
+      agx_nir_lower_texture_early(b.shader, true);
+      bool uses_bindless_samplers = false;
+      struct agx_lower_bindings_options opts = {
+         .uses_bindless_samplers = &uses_bindless_samplers,
+         .image_records = 2,
+         .bindful_sampler_count = 16,
+      };
+      agx_nir_lower_bindings(b.shader, &opts);
+      agx_nir_lower_sysvals(b.shader, MESA_SHADER_FRAGMENT, true,
+                            AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "agx2 dynamic lod_bias sysvals");
+
+      CHECK(count_tex_op(b.shader, nir_texop_lod_bias) == 0);
+
+      unsigned direct_lod_bias_loads = 0;
+      unsigned indirect_lod_bias_loads = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_sysval_agx &&
+                   nir_intrinsic_desc_set(intr) == AGX_SYSVAL_STAGE(MESA_SHADER_FRAGMENT) &&
+                   nir_intrinsic_binding(intr) >= lod_bias_base &&
+                   nir_intrinsic_binding(intr) < lod_bias_end) {
+                  direct_lod_bias_loads++;
+               } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                          intr->def.bit_size == 16 &&
+                          def_depends_on_offset(intr->src[0].ssa, lod_bias_base, 0)) {
+                  CHECK(def_has_umin_bound(intr->src[0].ssa,
+                                           PIPE_MAX_SAMPLERS - 1, 0));
+                  indirect_lod_bias_loads++;
+               }
+            }
+         }
+      }
+      CHECK(direct_lod_bias_loads == 0);
+      CHECK(indirect_lod_bias_loads == 1);
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* Verify that AGX3 dynamic lod_bias sysval lowering uses the sampler index
+ * rather than the rebound 64-bit texture handle in nir_tex_src_texture_offset,
+ * even when texture and sampler indices differ. */
+static void
+check_dynamic_lod_bias_sysvals_agx3(void)
+{
+   const struct agx_stage_uniforms *s = NULL;
+   const unsigned lod_bias_base = (uintptr_t)&s->lod_bias[0];
+   const unsigned tex_handle_base = (uintptr_t)&s->texture_handle[0];
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3 separate tex/sampler lod_bias");
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *coord = nir_trim_vector(&b, fc, 2);
+   nir_def *dyn_tex = nir_iand_imm(&b, nir_f2u32(&b, nir_channel(&b, fc, 0)), 1);
+   nir_def *dyn_samp = nir_iand_imm(&b, nir_f2u32(&b, nir_channel(&b, fc, 1)), 1);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 0;
+   tex->sampler_index = 3;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, dyn_tex);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_offset, dyn_samp);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .base = 0,
+                    .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   for (unsigned i = 0; i < 18; ++i) {
+      BITSET_SET(b.shader->info.textures_used, i);
+      BITSET_SET(b.shader->info.samplers_used, i);
+   }
+   b.shader->info.num_textures = 18;
+
+   agx_nir_lower_g17p_texture_early(b.shader, true, false);
+   bool uses_bindless_samplers = false;
+   struct agx_lower_bindings_options opts = {
+      .uses_bindless_samplers = &uses_bindless_samplers,
+      .g17p_plain_txf_crawl = true,
+      .g17p_native_sampler_handles = true,
+      .g17p_bindless_storage = true,
+      .image_records = 3,
+      .bindful_sampler_count = AGX_GALLIUM_G17P_IMMEDIATE_API_SAMPLERS,
+   };
+   agx_nir_lower_bindings(b.shader, &opts);
+   agx_nir_rebind_g17p_texture_crawls(b.shader);
+   agx_nir_lower_sysvals(b.shader, MESA_SHADER_FRAGMENT, true,
+                         AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "agx3 dynamic lod_bias sysvals");
+
+   CHECK(count_tex_op(b.shader, nir_texop_lod_bias) == 0);
+
+   unsigned indirect_lod_bias_loads = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                intr->def.bit_size == 16 &&
+                def_depends_on_offset(intr->src[0].ssa, lod_bias_base, 0)) {
+               /* Must not index lod_bias[] via texture_handle[]. */
+               CHECK(!def_depends_on_offset(intr->src[0].ssa, tex_handle_base, 0));
+               CHECK(def_has_umin_bound(intr->src[0].ssa,
+                                        PIPE_MAX_SAMPLERS - 1, 0));
+               indirect_lod_bias_loads++;
+            }
+         }
+      }
+   }
+   CHECK(indirect_lod_bias_loads == 1);
+
+   ralloc_free(b.shader);
+}
+
+/* Verify that out-of-range direct lod_bias slots and load_sampler_handle_agx
+ * indices clamp to PIPE_MAX_SAMPLERS - 1 rather than reading past the fixed
+ * stage-uniform arrays. */
+static void
+check_oob_sampler_sysval_clamp(void)
+{
+   const struct agx_stage_uniforms *s = NULL;
+   const unsigned lod_bias_max =
+      (uintptr_t)&s->lod_bias[PIPE_MAX_SAMPLERS - 1];
+   const unsigned sampler_handle_base = (uintptr_t)&s->sampler_handle[0];
+   const unsigned sampler_handle_max =
+      (uintptr_t)&s->sampler_handle[PIPE_MAX_SAMPLERS - 1];
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "oob sampler sysval clamp");
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *dyn_idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+
+   nir_tex_instr *oob_bias =
+      emit_lod_bias_query(&b, PIPE_MAX_SAMPLERS + 4, false, 0, NULL);
+   nir_def *oob_const_handle =
+      nir_load_sampler_handle_agx(&b, nir_imm_int(&b, PIPE_MAX_SAMPLERS + 2));
+   nir_def *dyn_handle = nir_load_sampler_handle_agx(&b, dyn_idx);
+
+   nir_def *sum = nir_fadd(
+      &b, nir_f2f32(&b, &oob_bias->def),
+      nir_u2f32(&b, nir_u2u32(&b, nir_iadd(&b, oob_const_handle, dyn_handle))));
+   nir_store_output(&b, nir_replicate(&b, sum, 4), nir_imm_int(&b, 0), .base = 0,
+                    .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   agx_nir_lower_sysvals(b.shader, MESA_SHADER_FRAGMENT, true,
+                         AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "oob sampler sysval clamp");
+
+   bool saw_clamped_bias = false;
+   bool saw_clamped_const_handle = false;
+   bool saw_clamped_dyn_handle = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sysval_agx &&
+                nir_intrinsic_desc_set(intr) ==
+                   AGX_SYSVAL_STAGE(MESA_SHADER_FRAGMENT)) {
+               const unsigned off = nir_intrinsic_binding(intr);
+               if (off == lod_bias_max)
+                  saw_clamped_bias = true;
+               else if (off == sampler_handle_max)
+                  saw_clamped_const_handle = true;
+               else {
+                  /* Must not emit an out-of-range offset past either array. */
+                  CHECK(off != (uintptr_t)&s->lod_bias[PIPE_MAX_SAMPLERS + 4]);
+                  CHECK(off !=
+                        (uintptr_t)&s->sampler_handle[PIPE_MAX_SAMPLERS + 2]);
+               }
+            } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                       intr->def.bit_size == 16 &&
+                       def_depends_on_offset(intr->src[0].ssa,
+                                             sampler_handle_base, 0)) {
+               CHECK(def_has_umin_bound(intr->src[0].ssa,
+                                        PIPE_MAX_SAMPLERS - 1, 0));
+               saw_clamped_dyn_handle = true;
+            }
+         }
+      }
+   }
+   CHECK(saw_clamped_bias);
+   CHECK(saw_clamped_const_handle);
+   CHECK(saw_clamped_dyn_handle);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
    bool nir_only = argc > 1 && strcmp(argv[1], "--nir-only") == 0;
+   const char *single = (argc > 1 && !nir_only) ? argv[1] : NULL;
 
    glsl_type_singleton_init_or_ref();
+   if (single) {
+      if (strcmp(single, "--check-dynamic-agx2") == 0) {
+         check_dynamic_lod_bias_sysvals_agx2();
+      } else if (strcmp(single, "--check-dynamic-agx3") == 0) {
+         check_dynamic_lod_bias_sysvals_agx3();
+      } else if (strcmp(single, "--check-oob-clamp") == 0) {
+         check_oob_sampler_sysval_clamp();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", single);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
+
    check_direct_and_nondirect_pair();
    check_post_binding_lowering(false);
    check_post_binding_lowering(true);
+   check_dynamic_lod_bias_sysvals_agx2();
+   check_dynamic_lod_bias_sysvals_agx3();
+   check_oob_sampler_sysval_clamp();
 
    if (nir_only) {
       glsl_type_singleton_decref();
