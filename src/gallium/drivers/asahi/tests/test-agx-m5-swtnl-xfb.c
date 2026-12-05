@@ -485,6 +485,52 @@ probe_inner_draw_vbo(struct pipe_context *pipe,
                                    num_draws);
 }
 
+static struct {
+   void (*orig_draw_vbo)(struct pipe_context *, const struct pipe_draw_info *,
+                         unsigned, const struct pipe_draw_indirect_info *,
+                         const struct pipe_draw_start_count_bias *, unsigned);
+   unsigned resolved_calls;
+   unsigned last_count;
+} draw_auto_probe;
+
+static void
+probe_draw_auto_vbo(struct pipe_context *pipe,
+                    const struct pipe_draw_info *info, unsigned drawid_offset,
+                    const struct pipe_draw_indirect_info *indirect,
+                    const struct pipe_draw_start_count_bias *draws,
+                    unsigned num_draws)
+{
+   if (!indirect && draws && num_draws == 1) {
+      draw_auto_probe.resolved_calls++;
+      draw_auto_probe.last_count = draws[0].count;
+   }
+   draw_auto_probe.orig_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                                 num_draws);
+}
+
+static unsigned
+run_draw_auto_count(struct pipe_context *pipe,
+                    struct pipe_stream_output_target *so)
+{
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_indirect_info indirect = {
+      .count_from_stream_output = so,
+   };
+   struct pipe_draw_start_count_bias empty = {0};
+
+   memset(&draw_auto_probe, 0, sizeof(draw_auto_probe));
+   draw_auto_probe.orig_draw_vbo = pipe->draw_vbo;
+   pipe->draw_vbo = probe_draw_auto_vbo;
+   pipe->draw_vbo(pipe, &info, 0, &indirect, &empty, 1);
+   pipe->draw_vbo = draw_auto_probe.orig_draw_vbo;
+   pipe->flush(pipe, NULL, 0);
+   CHECK(draw_auto_probe.resolved_calls == 1);
+   return draw_auto_probe.last_count;
+}
+
 int
 main(void)
 {
@@ -769,8 +815,10 @@ main(void)
       pipe_buffer_read(pipe, agx_so_target(so_simple)->offset, 0,
                        sizeof(simple_offset_B), &simple_offset_B);
       CHECK(simple_offset_B == 3 * stride_B);
+      CHECK(agx_so_target(so_simple)->stride == stride_B);
 
       pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      CHECK(run_draw_auto_count(pipe, so_simple) == 3);
       pipe_so_target_reference(&so_simple, NULL);
       pipe_resource_reference(&xfb_simple, NULL);
       pipe->bind_rasterizer_state(pipe, raster_state);
@@ -812,6 +860,7 @@ main(void)
       CHECK(swtnl_order_probe.inner_calls == 1);
       CHECK(swtnl_order_probe.saw_vs_writes);
       CHECK(swtnl_order_probe.saw_so_offset == sizeof(in_data));
+      CHECK(agx_so_target(so_ord)->stride == 32);
 
       uint32_t ssbo_words[3 * 8] = {0};
       pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(ssbo_words), ssbo_words);
@@ -820,7 +869,51 @@ main(void)
                    sizeof(in_data) - sizeof(uint32_t)) == 0);
 
       pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      CHECK(run_draw_auto_count(pipe, so_ord) == 3);
       pipe_so_target_reference(&so_ord, NULL);
+   }
+
+   /* Case 6: DrawAuto on an untouched streamout target (stride == 0) must
+    * resolve to 0 vertices instead of dividing by zero (SIGFPE). */
+   {
+      struct pipe_stream_output_target *so_empty =
+         pipe->create_stream_output_target(pipe, xfb_buf, 0, sizeof(in_data));
+      CHECK(so_empty);
+      CHECK(agx_so_target(so_empty)->stride == 0);
+      CHECK(run_draw_auto_count(pipe, so_empty) == 0);
+      pipe_so_target_reference(&so_empty, NULL);
+   }
+
+   /* Case 7: Direct instanced draws with PRIMITIVES_GENERATED active must
+    * scale the generated primitive count by info->instance_count. */
+   {
+      void *vs_simple = create_vs_layer_clip_simple_xfb(pipe);
+      void *fs_const = create_fs_const(pipe);
+      pipe->bind_vs_state(pipe, vs_simple);
+      pipe->bind_fs_state(pipe, fs_const);
+
+      struct pipe_query *pq =
+         pipe->create_query(pipe, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+      CHECK(pq);
+      CHECK(pipe->begin_query(pipe, pq));
+
+      struct pipe_draw_info inst_info = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .instance_count = 4,
+      };
+      pipe->draw_vbo(pipe, &inst_info, 0, NULL, &range, 1);
+
+      CHECK(pipe->end_query(pipe, pq));
+      union pipe_query_result res = {0};
+      CHECK(pipe->get_query_result(pipe, pq, true, &res));
+      CHECK(res.u64 == 4);
+
+      pipe->destroy_query(pipe, pq);
+      pipe->flush(pipe, NULL, 0);
+      pipe->bind_fs_state(pipe, fs);
+      pipe->delete_fs_state(pipe, fs_const);
+      pipe->bind_vs_state(pipe, vs);
+      pipe->delete_vs_state(pipe, vs_simple);
    }
    struct pipe_framebuffer_state none = {0};
    pipe->set_framebuffer_state(pipe, &none);

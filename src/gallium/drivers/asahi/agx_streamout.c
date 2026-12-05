@@ -147,7 +147,7 @@ agx_draw_vbo_from_xfb(struct pipe_context *pctx,
    unsigned offset_B = 0;
    pipe_buffer_read(pctx, so->offset, 0, 4, &offset_B);
 
-   unsigned count = offset_B / so->stride;
+   unsigned count = so->stride ? (offset_B / so->stride) : 0;
 
    struct pipe_draw_start_count_bias draw = {
       .start = 0,
@@ -185,8 +185,10 @@ agx_primitives_update_direct(struct agx_context *ctx,
    assert(!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
           "Geometry shaders use their own counting");
 
-   agx_query_increment_cpu(ctx, ctx->prims_generated[0],
-                           xfb_prims_for_vertices(info->mode, draw->count));
+   agx_query_increment_cpu(
+      ctx, ctx->prims_generated[0],
+      (uint64_t)xfb_prims_for_vertices(info->mode, draw->count) *
+         info->instance_count);
 }
 
 void
