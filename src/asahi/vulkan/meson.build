@@ -1083,7 +1083,8 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
-      '-Wl,--wrap=util_flush_range_no_fence']), suite : ['asahi'])
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence']), suite : ['asahi'])
   test('hk_shader_loop_bound_cache', executable('hk_shader_loop_bound_cache_test',
     files('tests/test-hk-shader-loop-bound-cache.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

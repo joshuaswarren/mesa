@@ -61,16 +61,21 @@ struct hk_desc_publish_batch {
    const struct hk_descriptor_set *set;
    uint8_t *start;
    size_t size;
+   bool cleaned;
 };
 
-/* Make a CPU write to descriptor-set memory visible to the GPU (see
- * hk_descriptor_pool::cpu_cached); the fence is queue submission's. */
-static inline void
+/* Clean a CPU write to descriptor-set memory (see
+ * hk_descriptor_pool::cpu_cached). Returns true if a cache clean was issued
+ * and the caller must complete it with util_post_flush_fence() on this PE. */
+static inline bool
 hk_descriptor_set_publish(const struct hk_descriptor_set *set, void *data,
                           size_t size)
 {
-   if (set->cpu_cached && size > 0)
+   if (set->cpu_cached && size > 0) {
       util_flush_range_no_fence(data, size);
+      return true;
+   }
+   return false;
 }
 
 static inline void
@@ -79,18 +84,37 @@ hk_desc_publish_batch_flush(struct hk_desc_publish_batch *batch)
    if (batch->size > 0) {
       util_flush_range_no_fence(batch->start, batch->size);
       batch->size = 0;
+      batch->cleaned = true;
    }
 }
 
-/* Bump set's update_seq once its writes are published, so a reader that sees
- * the new value finds the descriptors clean. The batch holds at most one
- * set's span; another set's span stays batched. */
+/* Complete any pending cache cleans on the writing PE before the descriptors
+ * become visible to the GPU or to another thread via update_seq. On AArch64 a
+ * DSB only guarantees completion of DC CVAC executed by the same PE, so the
+ * fence belongs at descriptor publication rather than at queue submission. */
+static inline void
+hk_desc_publish_batch_finish(struct hk_desc_publish_batch *batch)
+{
+   hk_desc_publish_batch_flush(batch);
+   if (batch->cleaned) {
+      util_post_flush_fence();
+      batch->cleaned = false;
+   }
+}
+
+/* Bump set's update_seq once its writes are cleaned and fenced, so a reader
+ * that sees the new value finds the descriptors visible to the GPU. The batch
+ * holds at most one set's span; another set's span stays batched. */
 static inline void
 hk_desc_publish_batch_bump(struct hk_desc_publish_batch *batch,
                            struct hk_descriptor_set *set)
 {
    if (batch->set == set)
       hk_desc_publish_batch_flush(batch);
+   if (batch->cleaned) {
+      util_post_flush_fence();
+      batch->cleaned = false;
+   }
    p_atomic_inc(&set->update_seq);
 }
 
@@ -116,6 +140,7 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
       batch->size += size;
    } else {
       util_flush_range_no_fence(batch->start, batch->size);
+      batch->cleaned = true;
       batch->set = set;
       batch->start = ptr;
       batch->size = size;
@@ -1387,7 +1412,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       }
    }
 
-   hk_desc_publish_batch_flush(&batch);
+   hk_desc_publish_batch_finish(&batch);
    if (last_dst != NULL)
       p_atomic_inc(&last_dst->update_seq);
 }
@@ -1495,7 +1520,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
       last_set = set;
    }
-   hk_desc_publish_batch_flush(&batch);
+   hk_desc_publish_batch_finish(&batch);
    if (last_set != NULL)
       p_atomic_inc(&last_set->update_seq);
 
@@ -1852,7 +1877,7 @@ static VkResult
 hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
                          struct hk_descriptor_set_layout *layout,
                          uint32_t variable_count,
-                         struct hk_descriptor_set **out_set)
+                         struct hk_descriptor_set **out_set, bool *cleaned_out)
 {
    struct hk_descriptor_set *set;
    VkResult result;
@@ -1941,10 +1966,14 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
          zero_whole_set ? NULL : &batch);
    }
 
-   if (zero_whole_set)
-      hk_descriptor_set_publish(set, set->mapped_ptr, set->size);
-   else
+   if (zero_whole_set) {
+      if (hk_descriptor_set_publish(set, set->mapped_ptr, set->size))
+         *cleaned_out = true;
+   } else {
       hk_desc_publish_batch_flush(&batch);
+      if (batch.cleaned)
+         *cleaned_out = true;
+   }
 
    list_addtail(&set->link, &pool->sets);
    *out_set = set;
@@ -1961,6 +1990,7 @@ hk_AllocateDescriptorSets(VkDevice device,
    VK_FROM_HANDLE(hk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
 
    VkResult result = VK_SUCCESS;
+   bool cleaned = false;
    uint32_t i;
 
    struct hk_descriptor_set *set = NULL;
@@ -1982,8 +2012,8 @@ hk_AllocateDescriptorSets(VkDevice device,
             ? var_desc_count->pDescriptorCounts[i]
             : 0;
 
-      result =
-         hk_descriptor_set_create(dev, pool, layout, variable_count, &set);
+      result = hk_descriptor_set_create(dev, pool, layout, variable_count, &set,
+                                        &cleaned);
       if (result != VK_SUCCESS)
          break;
 
@@ -1996,6 +2026,8 @@ hk_AllocateDescriptorSets(VkDevice device,
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
+   } else if (cleaned) {
+      util_post_flush_fence();
    }
    return result;
 }
@@ -2128,7 +2160,7 @@ hk_descriptor_set_write_template(
       updated = true;
    }
 
-   hk_desc_publish_batch_flush(&batch);
+   hk_desc_publish_batch_finish(&batch);
    return updated;
 }
 

@@ -35,8 +35,15 @@ struct flush_record {
    uint32_t seq;
 };
 
+struct fence_record {
+   unsigned flushes_seen;
+   uint32_t seq[2];
+};
+
 static struct flush_record flushes[MAX_FLUSH_RECORDS];
 static unsigned flush_count;
+static struct fence_record fences[MAX_FLUSH_RECORDS];
+static unsigned fence_count;
 static struct hk_descriptor_set *seq_sets[2];
 
 static uint32_t
@@ -63,11 +70,25 @@ __wrap_util_flush_range_no_fence(void *start, size_t size)
    flush_count++;
 }
 
+void __wrap_util_post_flush_fence(void);
+void
+__wrap_util_post_flush_fence(void)
+{
+   if (fence_count < MAX_FLUSH_RECORDS) {
+      fences[fence_count].flushes_seen = flush_count;
+      for (unsigned i = 0; i < ARRAY_SIZE(seq_sets); ++i)
+         fences[fence_count].seq[i] = seq_sets[i] ? seq_sets[i]->update_seq : UINT32_MAX;
+   }
+   fence_count++;
+}
+
 static void
 reset_flushes(void)
 {
    flush_count = 0;
+   fence_count = 0;
    memset(flushes, 0, sizeof(flushes));
+   memset(fences, 0, sizeof(fences));
 }
 
 struct test_env {
@@ -813,10 +834,43 @@ test_allocate_immutable_samplers_single_flush(void)
    assert(hk_AllocateDescriptorSets(dev, &alloc_info, &set_handle) == VK_SUCCESS);
    struct hk_descriptor_set *set = hk_descriptor_set_from_handle(set_handle);
 
-   /* Zeroing + 16 immutable samplers must publish in one whole-set clean. */
+   /* Zeroing + 16 immutable samplers must publish in one whole-set clean
+    * followed by a single post-flush fence. */
    assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(fences[0].flushes_seen == 1);
    assert(flushes[0].start == set->mapped_ptr);
    assert(flushes[0].size == set->size);
+
+   /* Allocating multiple sets in one call cleans each set and fences once. */
+   VkDescriptorSetLayout two_layouts[2] = {layout_handle, layout_handle};
+   const VkDescriptorSetAllocateInfo two_alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = hk_descriptor_pool_to_handle(&pool),
+      .descriptorSetCount = 2,
+      .pSetLayouts = two_layouts,
+   };
+   VkDescriptorSet two_handles[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &two_alloc_info, two_handles) ==
+          VK_SUCCESS);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(fences[0].flushes_seen == 2);
+   hk_FreeDescriptorSets(dev, hk_descriptor_pool_to_handle(&pool), 2,
+                         two_handles);
+
+   /* An uncached pool issues neither cleans nor fences on allocation. */
+   pool.cpu_cached = false;
+   VkDescriptorSet uncached_handle = VK_NULL_HANDLE;
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &alloc_info, &uncached_handle) ==
+          VK_SUCCESS);
+   assert(flush_count == 0);
+   assert(fence_count == 0);
+   hk_FreeDescriptorSets(dev, hk_descriptor_pool_to_handle(&pool), 1,
+                         &uncached_handle);
+   pool.cpu_cached = true;
 
    /* Verify the initialized sampler bytes match a direct SAMPLER write. */
    const uint32_t stride = layout->binding[0].stride;
@@ -1286,8 +1340,12 @@ test_update_seq_after_publish(void)
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 2, w, 0, NULL);
    assert(flush_count == 2);
+   assert(fence_count == 2);
    for (unsigned i = 0; i < flush_count; ++i)
       assert(flushes[i].seq == 0);
+   assert(fences[0].flushes_seen == 1 && fences[0].seq[0] == 0);
+   assert(fences[1].flushes_seen == 2 && fences[1].seq[0] == 1 &&
+          fences[1].seq[1] == 0);
    assert(sets[0]->update_seq == 1 && sets[1]->update_seq == 1);
 
    /* sets[2] is the copy source. */
@@ -1314,7 +1372,56 @@ test_update_seq_after_publish(void)
    assert(flush_count == 1 &&
           flushes[0].start == bufs[0] + layout->binding[0].offset);
    assert(flushes[0].seq == 1);
+   assert(fence_count == 1);
+   assert(fences[0].flushes_seen == 1 && fences[0].seq[0] == 1);
    assert(sets[0]->update_seq == 2 && sets[1]->update_seq == 2);
+
+   /* Dynamic-buffer-only and uncached updates issue zero cleans and zero fences. */
+   VkWriteDescriptorSet w_dyn = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(sets[0]),
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .pBufferInfo = &info,
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 1, &w_dyn, 0, NULL);
+   assert(flush_count == 0 && fence_count == 0);
+   assert(sets[0]->update_seq == 3);
+
+   sets[0]->cpu_cached = false;
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 1, &w[0], 0, NULL);
+   assert(flush_count == 0 && fence_count == 0);
+   assert(sets[0]->update_seq == 4);
+   sets[0]->cpu_cached = true;
+
+   /* Template update cleans and fences before bumping update_seq. */
+   struct vk_descriptor_update_template *tmpl =
+      calloc(1, sizeof(*tmpl) + sizeof(tmpl->entries[0]));
+   assert(tmpl);
+   vk_object_base_init(&e->dev.vk, &tmpl->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE);
+   tmpl->entry_count = 1;
+   tmpl->entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(info),
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSetWithTemplate(dev, hk_descriptor_set_to_handle(sets[0]),
+                                      vk_descriptor_update_template_to_handle(tmpl),
+                                      &info);
+   assert(flush_count == 1 && flushes[0].seq == 4);
+   assert(fence_count == 1 && fences[0].flushes_seen == 1 &&
+          fences[0].seq[0] == 4);
+   assert(sets[0]->update_seq == 5);
+   vk_object_base_finish(&tmpl->base);
+   free(tmpl);
 
    seq_sets[0] = seq_sets[1] = NULL;
    for (unsigned i = 0; i < 3; ++i) {
