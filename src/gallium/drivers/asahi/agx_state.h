@@ -185,6 +185,11 @@ struct PACKED agx_draw_uniforms {
     * indices. This mapping must be compatible with the fragment shader.
     */
    uint16_t uvs_index[VARYING_SLOT_MAX];
+
+   /* Keep agx_draw_uniforms dword-sized so dword-aligned push ranges covering
+    * uvs_index[VARYING_SLOT_MAX - 1] never extend past sizeof(batch->uniforms).
+    */
+   uint16_t _pad_end;
 };
 
 struct PACKED agx_stage_uniforms {
