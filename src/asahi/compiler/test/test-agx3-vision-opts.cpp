@@ -3316,3 +3316,38 @@ TEST(AGX3VisionOpts, MergeWordLoadsPreservesScalarG18gDistance)
       ralloc_free(mem);
    }
 }
+
+TEST(AGX3VisionOpts, BinaryTailChunksSkippedLocallyWithoutDontFlatten)
+{
+   nir_shader *shader =
+      build_counted_sum_shader(true, false, 1, false, 0, true, 0);
+
+   ASSERT_TRUE(agx_nir_unroll_runtime_loops(shader, 8, 320, NULL));
+   nir_validate_shader(shader, "after unroll");
+
+   unsigned tail_ifs = 0;
+   unsigned dont_flatten_ifs = 0;
+   nir_foreach_function_impl(impl, shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            tail_ifs++;
+            if (nif->control == nir_selection_control_dont_flatten)
+               dont_flatten_ifs++;
+         }
+      }
+   }
+   EXPECT_GE(tail_ifs, 3u);
+   EXPECT_EQ(dont_flatten_ifs, 0u);
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(shader, 64, 4));
+
+   unsigned remaining_ifs = 0;
+   nir_foreach_function_impl(impl, shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            remaining_ifs++;
+      }
+   }
+   EXPECT_EQ(remaining_ifs, tail_ifs);
+   ralloc_free(shader);
+}

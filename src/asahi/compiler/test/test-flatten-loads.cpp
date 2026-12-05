@@ -927,7 +927,7 @@ TEST_F(FlattenLoadsKeeps, SinkCommonStoreShared)
 
    ASSERT_TRUE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
    nir_validate_shader(b.shader, "sink_and_burst");
-   EXPECT_EQ(count_ifs(b.shader), 4u);
+   EXPECT_EQ(count_ifs(b.shader), 0u);
 
    unsigned stores = 0;
    nir_foreach_block(block, b.impl) {
@@ -976,4 +976,259 @@ TEST_F(FlattenLoadsKeeps, RefusesToSinkMismatchedSharedStores)
       EXPECT_EQ(count_ifs(b.shader), 1u);
       ralloc_free(b.shader);
    }
+}
+
+TEST_F(FlattenLoadsKeeps, DivergentBurstThresholdAndConstGlobalExclusion)
+{
+   auto run_burst = [](unsigned count, bool const_global, bool speculatable) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "burst_threshold");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+      nir_def *acc = nir_imm_int(&b, 0);
+      const enum gl_access_qualifier access =
+         speculatable ? ACCESS_CAN_SPECULATE : (enum gl_access_qualifier)0;
+
+      for (unsigned k = 0; k < count; ++k) {
+         nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16 + k));
+         nir_def *addr = nir_iadd_imm(&b, base, k * 4);
+         nir_def *v =
+            const_global
+               ? nir_load_global_constant(&b, 1, 32, addr, .access = access,
+                                          .align_mul = 4)
+               : nir_load_global(&b, 1, 32, addr, .access = access,
+                                 .align_mul = 4);
+         nir_push_else(&b, nif);
+         nir_def *z = nir_imm_int(&b, 0);
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+      }
+      nir_store_global(&b, acc, out, .align_mul = 4);
+      bool changed = agx_nir_opt_flatten_loads(b.shader, 64, 4);
+      unsigned rem = count_ifs(b.shader);
+      nir_validate_shader(b.shader, "burst_threshold");
+      ralloc_free(b.shader);
+      return std::pair<bool, unsigned>{changed, rem};
+   };
+
+   /* 3 sibling divergent ifs stay unflattened; 4 flatten completely for both
+    * redirected and soft-fault speculatable loads. */
+   for (bool spec : {false, true}) {
+      auto r3 = run_burst(3, false, spec);
+      EXPECT_FALSE(r3.first);
+      EXPECT_EQ(r3.second, 3u);
+
+      auto r4 = run_burst(4, false, spec);
+      EXPECT_TRUE(r4.first);
+      EXPECT_EQ(r4.second, 0u);
+
+      /* 4 sibling load_global_constant ifs stay unflattened for uniform DMA. */
+      auto rc = run_burst(4, true, spec);
+      EXPECT_FALSE(rc.first);
+      EXPECT_EQ(rc.second, 4u);
+   }
+}
+
+TEST_F(FlattenLoadsKeeps, DivergentBurstRespectsLiveRegisterPressure)
+{
+   auto run_with_live = [](unsigned live_dwords, bool divergent_live) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "burst_pressure");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+
+      std::vector<nir_def *> live;
+      live.reserve(live_dwords);
+      for (unsigned i = 0; i < live_dwords; ++i) {
+         if (divergent_live) {
+            nir_def *addr = nir_iadd(
+               &b, base,
+               nir_u2u64(&b, nir_imul_imm(&b, nir_iadd_imm(&b, gid, i), 4)));
+            live.push_back(nir_load_global(&b, 1, 32, addr,
+                                           .access = ACCESS_CAN_SPECULATE,
+                                           .align_mul = 4));
+         } else {
+            live.push_back(nir_load_preamble(&b, 1, 32, .base = (int)(16 + i * 2)));
+         }
+      }
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16 + k));
+         nir_def *addr = nir_iadd(
+            &b, base,
+            nir_u2u64(&b, nir_imul_imm(&b, nir_iadd_imm(&b, gid, k), 4)));
+         nir_def *v = nir_load_global(&b, 1, 32, addr,
+                                      .access = ACCESS_CAN_SPECULATE,
+                                      .align_mul = 4);
+         nir_push_else(&b, nif);
+         nir_def *z = nir_imm_int(&b, 0);
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+      }
+
+      for (nir_def *v : live)
+         acc = nir_iadd(&b, acc, v);
+
+      nir_store_global(&b, acc, out, .align_mul = 4);
+      bool changed = agx_nir_opt_flatten_loads(b.shader, 64, 4);
+      unsigned rem = count_ifs(b.shader);
+      nir_validate_shader(b.shader, "burst_pressure");
+      ralloc_free(b.shader);
+      return std::pair<bool, unsigned>{changed, rem};
+   };
+
+   /* Low divergent pressure flattens all 4 guards. */
+   auto low = run_with_live(8, true);
+   EXPECT_TRUE(low.first);
+   EXPECT_EQ(low.second, 0u);
+
+   /* High divergent pressure (> 64 half-registers live into the burst) keeps
+    * the guards so speculative flattening cannot push heavy kernels past
+    * AGX3's occupancy cliff. */
+   auto high = run_with_live(34, true);
+   EXPECT_FALSE(high.first);
+   EXPECT_EQ(high.second, 4u);
+
+   /* High uniform live-in count occupies uniform registers, not GPRs, so the
+    * burst still flattens. */
+   auto unif = run_with_live(40, false);
+   EXPECT_TRUE(unif.first);
+   EXPECT_EQ(unif.second, 0u);
+}
+
+TEST_F(FlattenLoadsKeeps, DivergentBurstFullCompileFlattensSoftFaultTileLoads)
+{
+   auto compile_burst = [](enum agx_isa_encoding encoding, enum agx_chip chip,
+                           bool dont_flatten) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "soft_fault_burst");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *idx = nir_iadd_imm(&b, gid, k);
+         nir_if *nif = nir_push_if(&b, nir_ult(&b, idx, limit));
+         if (dont_flatten)
+            nif->control = nir_selection_control_dont_flatten;
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
+         nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         nir_push_else(&b, nif);
+         nir_def *z = nir_imm_int(&b, 0);
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+      }
+      nir_store_global(&b, acc,
+                       nir_iadd(&b, out, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
+                       .align_mul = 4);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = encoding;
+      key.dev.chip = chip;
+      key.dev.soft_fault = true;
+      key.reserved_preamble = 12;
+      key.no_preamble = true;
+
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      std::vector<uint8_t> bin;
+      if (part.binary)
+         bin.assign((const uint8_t *)part.binary,
+                    (const uint8_t *)part.binary + part.info.binary_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      return bin;
+   };
+
+   for (auto cfg : {std::pair{AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G},
+                    std::pair{AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
+                    std::pair{AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C}}) {
+      const std::vector<uint8_t> flattened =
+         compile_burst(cfg.first, cfg.second, false);
+      const std::vector<uint8_t> kept =
+         compile_burst(cfg.first, cfg.second, true);
+      EXPECT_FALSE(flattened.empty());
+      EXPECT_FALSE(kept.empty());
+      EXPECT_NE(flattened, kept);
+      EXPECT_LT(flattened.size(), kept.size());
+   }
+}
+
+TEST_F(FlattenLoadsKeeps, SkipsBinaryTailCascade)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "binary_tail_skip");
+   nir_def *iv = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned step : {4u, 2u, 1u}) {
+      nir_def *lim = step > 1 ? nir_iadd_imm(&b, n, -(int)(step - 1)) : n;
+      nir_if *nif = nir_push_if(&b, nir_ilt(&b, iv, lim));
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, iv, 2))),
+         .align_mul = 4);
+      nir_def *next_acc = nir_iadd(&b, acc, v);
+      nir_def *next_iv = nir_iadd_imm(&b, iv, step);
+      nir_pop_if(&b, nif);
+      acc = nir_if_phi(&b, next_acc, acc);
+      if (step > 1)
+         iv = nir_if_phi(&b, next_iv, iv);
+   }
+   nir_store_global(&b, acc, out, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   unsigned ifs = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if) {
+            EXPECT_EQ(nir_cf_node_as_if(node)->control,
+                      nir_selection_control_none);
+            ifs++;
+         }
+      }
+   }
+   EXPECT_EQ(ifs, 3u);
+   nir_validate_shader(b.shader, "binary_tail_skip");
+   ralloc_free(b.shader);
+}
+
+TEST_F(FlattenLoadsKeeps, BurstRequiresContiguousRun)
+{
+   /* 2 + 2 matching divergent ifs separated by a barrier must not flatten. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "burst_noncontiguous");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      if (i == 2) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, gid, 64 + i));
+      nir_def *addr = nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2)));
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_def *z = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+      acc = nir_iadd(&b, acc, nir_if_phi(&b, v, z));
+   }
+   nir_store_global(&b, acc, out, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   nir_validate_shader(b.shader, "burst_noncontiguous");
+   ralloc_free(b.shader);
 }
