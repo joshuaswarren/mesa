@@ -323,9 +323,16 @@ wsi_display_parse_edid(struct wsi_display_connector *connector, drmModePropertyB
  * property associated with the object.
  */
 static bool
-find_properties(struct wsi_display_connector *connector, uint32_t count_props, uint32_t *props, uint64_t *prop_values, int fd, uint32_t type)
+find_properties(struct wsi_display_connector *connector, uint32_t count_props,
+                uint32_t *props, uint64_t *prop_values, int fd, uint32_t type,
+                bool *oom_out, bool *transient_err_out)
 {
    uint32_t *prop_id, prop_count;
+
+   if (oom_out)
+      *oom_out = false;
+   if (transient_err_out)
+      *transient_err_out = false;
 
    switch (type) {
    case DRM_MODE_OBJECT_CONNECTOR:
@@ -362,9 +369,18 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props, u
     * properties we care about controlling.
     */
    for (int p = 0; p < count_props; p++) {
+      errno = 0;
       drmModePropertyPtr prop = drmModeGetProperty(fd, props[p]);
-      if (!prop)
+      if (!prop) {
+         if (errno == ENOMEM) {
+            if (oom_out)
+               *oom_out = true;
+            return false;
+         }
+         if (transient_err_out)
+            *transient_err_out = true;
          continue;
+      }
 
 #define PROPERTY(x) if (!strcmp(prop->name, #x)) prop_id[x] = props[p]
       switch (type) {
@@ -460,15 +476,20 @@ find_object_properties(struct wsi_display_connector *connector, int fd, uint32_t
       mesa_loge("Failed to drmModeObjectGetProperties(obj=%d, type=0x%08x)", obj_id, type);
       return false;
    }
-   ret = find_properties(connector, props->count_props, props->props, props->prop_values, fd, type);
+   ret = find_properties(connector, props->count_props, props->props, props->prop_values, fd, type, NULL, NULL);
    drmModeFreeObjectProperties(props);
    return ret;
 }
 
 static bool
-find_connector_properties(struct wsi_display_connector *connector, drmModeConnectorPtr drm_connector, int fd)
+find_connector_properties(struct wsi_display_connector *connector,
+                          drmModeConnectorPtr drm_connector, int fd,
+                          bool *oom_out, bool *transient_err_out)
 {
-   return find_properties(connector, drm_connector->count_props, drm_connector->props, drm_connector->prop_values, fd, DRM_MODE_OBJECT_CONNECTOR);
+   return find_properties(connector, drm_connector->count_props,
+                          drm_connector->props, drm_connector->prop_values,
+                          fd, DRM_MODE_OBJECT_CONNECTOR, oom_out,
+                          transient_err_out);
 }
 
 #define wsi_for_each_display_mode(_mode, _conn)                 \
@@ -695,7 +716,7 @@ wsi_display_alloc_connector(struct wsi_display *wsi,
    connector->imported = imported;
    connector->has_vblank = true;
    list_inithead(&connector->display_modes);
-   list_addtail(&connector->list, &wsi->connectors);
+   list_inithead(&connector->list);
 
    return connector;
 }
@@ -715,34 +736,64 @@ wsi_display_free_connector(struct wsi_display *wsi,
 static struct wsi_display_connector *
 wsi_display_get_connector(struct wsi_device *wsi_device,
                           int drm_fd,
-                          uint32_t connector_id)
+                          uint32_t connector_id,
+                          VkResult *error_out)
 {
    struct wsi_display *wsi =
       (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
 
-   if (drm_fd < 0)
-      return NULL;
+   if (error_out)
+      *error_out = VK_SUCCESS;
 
+   if (drm_fd < 0) {
+      if (error_out)
+         *error_out = VK_ERROR_UNKNOWN;
+      return NULL;
+   }
+
+   errno = 0;
    drmModeConnectorPtr drm_connector =
       drmModeGetConnector(drm_fd, connector_id);
 
-   if (!drm_connector)
+   if (!drm_connector) {
+      if (error_out) {
+         *error_out = errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                      : VK_ERROR_UNKNOWN;
+      }
       return NULL;
+   }
 
    struct wsi_display_connector *connector =
       wsi_display_find_connector(wsi_device, connector_id);
+   bool allocated = false;
 
    if (!connector) {
       connector = wsi_display_alloc_connector(wsi, connector_id, drm_fd != wsi->fd);
       if (!connector) {
          drmModeFreeConnector(drm_connector);
+         if (error_out)
+            *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
          return NULL;
       }
+      allocated = true;
    }
 
-   if (!find_connector_properties(connector, drm_connector, drm_fd)) {
+   bool prop_oom = false;
+   bool prop_transient = false;
+   if (!find_connector_properties(connector, drm_connector, drm_fd, &prop_oom,
+                                  &prop_transient)) {
       mesa_logd("Failed to find properties for connector");
+      if (allocated)
+         wsi_display_free_connector(wsi, connector);
       drmModeFreeConnector(drm_connector);
+      if (error_out) {
+         if (prop_oom)
+            *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
+         else if (prop_transient)
+            *error_out = VK_ERROR_UNKNOWN;
+         else
+            *error_out = VK_ERROR_FEATURE_NOT_PRESENT;
+      }
       return NULL;
    }
 
@@ -760,10 +811,17 @@ wsi_display_get_connector(struct wsi_device *wsi_device,
                                                       connector,
                                                       &drm_connector->modes[m]);
       if (result != VK_SUCCESS) {
+         if (allocated)
+            wsi_display_free_connector(wsi, connector);
          drmModeFreeConnector(drm_connector);
+         if (error_out)
+            *error_out = result;
          return NULL;
       }
    }
+
+   if (allocated)
+      list_addtail(&connector->list, &wsi->connectors);
 
    drmModeFreeConnector(drm_connector);
 
@@ -899,26 +957,35 @@ wsi_get_connectors(VkPhysicalDevice physicalDevice)
       return VK_SUCCESS;
    }
 
+   errno = 0;
    drmModeResPtr mode_res = drmModeGetResources(wsi->fd);
 
    if (!mode_res) {
+      int err = errno;
       mtx_unlock(&wsi->connectors_mutex);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return err == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
    }
 
    /* Get current information */
+   bool scan_complete = true;
    for (int c = 0; c < mode_res->count_connectors; c++) {
+      VkResult conn_result = VK_SUCCESS;
       struct wsi_display_connector *connector =
          wsi_display_get_connector(wsi_device, wsi->fd,
-               mode_res->connectors[c]);
+               mode_res->connectors[c], &conn_result);
       if (!connector) {
-         drmModeFreeResources(mode_res);
-         mtx_unlock(&wsi->connectors_mutex);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (conn_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            drmModeFreeResources(mode_res);
+            mtx_unlock(&wsi->connectors_mutex);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         if (conn_result != VK_ERROR_FEATURE_NOT_PRESENT)
+            scan_complete = false;
       }
    }
 
-   wsi->get_connectors_current = true;
+   if (scan_complete)
+      wsi->get_connectors_current = true;
    mtx_unlock(&wsi->connectors_mutex);
 
    drmModeFreeResources(mode_res);
@@ -3727,16 +3794,8 @@ wsi_display_init_wsi(struct wsi_device *wsi_device,
    if (wsi->fd != -1 && !local_drmIsMaster(wsi->fd))
       wsi->fd = -1;
 
-   /* wsi->fd will get modified as part of vkAcquireDRMDisplayEXT() and
-    * vkReleaseDisplay(), but we need to keep it around for the
-    * device-equivalence check in vkAcquireDRMDisplayEXT.
-    */
-   wsi->device_fd = wsi->fd;
-
-   wsi->syncobj_fd = wsi->fd;
-
    if (wsi->fd >= 0) {
-      drmSetClientCap(wsi->fd, DRM_CLIENT_CAP_ATOMIC, 1);
+      int atomic_ret = drmSetClientCap(wsi->fd, DRM_CLIENT_CAP_ATOMIC, 1);
       /* Drop master, so that others (vkAcquireDRMDisplayEXT, KMS-native
        * compositors after a VT switch) can get master when they open.
        */
@@ -3749,7 +3808,19 @@ wsi_display_init_wsi(struct wsi_device *wsi_device,
           */
          wsi_display_debug("wsi_display_init_wsi: drm fd %d failed to drop master", wsi->fd);
       }
+      if (atomic_ret != 0) {
+         wsi_display_debug("wsi_display_init_wsi: drm fd %d does not support atomic KMS", wsi->fd);
+         wsi->fd = -1;
+      }
    }
+
+   /* wsi->fd will get modified as part of vkAcquireDRMDisplayEXT() and
+    * vkReleaseDisplay(), but we need to keep it around for the
+    * device-equivalence check in vkAcquireDRMDisplayEXT.
+    */
+   wsi->device_fd = wsi->fd;
+
+   wsi->syncobj_fd = wsi->fd;
 
    wsi->alloc = alloc;
 
@@ -4163,6 +4234,7 @@ wsi_display_get_randr_output(struct wsi_device *wsi_device,
          if (!connector) {
             return NULL;
          }
+         list_addtail(&connector->list, &wsi->connectors);
       }
       connector->output = output;
    }
@@ -4324,7 +4396,10 @@ wsi_AcquireXlibDisplayEXT(VkPhysicalDevice physicalDevice,
    if (fd < 0)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+      close(fd);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
    drmModeConnectorPtr drm_connector =
       drmModeGetConnector(fd, connector->id);
@@ -4334,7 +4409,7 @@ wsi_AcquireXlibDisplayEXT(VkPhysicalDevice physicalDevice,
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   bool success = find_connector_properties(connector, drm_connector, fd);
+   bool success = find_connector_properties(connector, drm_connector, fd, NULL, NULL);
    drmModeFreeConnector(drm_connector);
    if (!success) {
       close(fd);
@@ -4663,7 +4738,9 @@ wsi_AcquireDrmDisplayEXT(VkPhysicalDevice physicalDevice,
 
    drmModeFreeConnector(drm_connector);
 
-   drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    wsi->fd = drmFd;
    return VK_SUCCESS;
 }
@@ -4682,14 +4759,24 @@ wsi_GetDrmDisplayEXT(VkPhysicalDevice physicalDevice,
       return VK_ERROR_UNKNOWN;
    }
 
-   drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+      *pDisplay = VK_NULL_HANDLE;
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
+   struct wsi_display *wsi =
+      (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
+   VkResult conn_result = VK_SUCCESS;
+   mtx_lock(&wsi->connectors_mutex);
    struct wsi_display_connector *connector =
-      wsi_display_get_connector(wsi_device, drmFd, connectorId);
+      wsi_display_get_connector(wsi_device, drmFd, connectorId, &conn_result);
+   mtx_unlock(&wsi->connectors_mutex);
 
    if (!connector) {
       *pDisplay = VK_NULL_HANDLE;
-      return VK_ERROR_UNKNOWN;
+      return conn_result == VK_ERROR_OUT_OF_HOST_MEMORY
+                ? VK_ERROR_OUT_OF_HOST_MEMORY
+                : VK_ERROR_UNKNOWN;
    }
 
    *pDisplay = wsi_display_connector_to_handle(connector);
