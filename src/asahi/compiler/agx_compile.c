@@ -22574,10 +22574,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               !agx_effective_scratch_B(&info)
             : info.stats.spills <= out->stats.spills &&
               info.stats.fills <= out->stats.fills;
+         const unsigned carrier_slack =
+            target != 0 && !info.stats.loop_cf_drains &&
+               info.stats.cf_drains <= out->stats.cf_drains &&
+               agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                  threads
+               ? 1u
+               : 0u;
          const bool remat_better =
             m5_fragment ? agx_m5_fragment_remat_better(out, &info)
                         : agx_m5_sampled_sched_better(out, &info) &&
-                          info.stats.carriers <= out->stats.carriers &&
+                          info.stats.carriers <=
+                             out->stats.carriers + carrier_slack &&
                           (!split_remat ||
                            info.stats.cf_drains <= out->stats.cf_drains);
          if (ok && fits &&
@@ -22593,9 +22601,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                *did_select_shifted_half = shifted;
             if (trials[i].pressure_first)
                selected_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-            lifted_tier = target != 0 &&
-               agx_occupancy_for_register_count(out->nr_gprs).max_threads >
-                  threads;
+            const bool cleared_spills =
+               target == 0 && spilling && !agx_spill_ops(&out->stats) &&
+               !agx_effective_scratch_B(out);
+            lifted_tier = cleared_spills ||
+               (target != 0 &&
+                agx_occupancy_for_register_count(out->nr_gprs).max_threads >
+                   threads);
             break;
          }
 

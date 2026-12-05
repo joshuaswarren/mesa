@@ -50,6 +50,9 @@ struct sched_node {
 
    /* Cached pressure delta for the current live set */
    int32_t delta;
+
+   /* Whether this node roots a net live-in-shrinking chain */
+   bool defers_live_in;
 };
 
 static void
@@ -432,7 +435,7 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
  * hoisting sample_mask.
  */
 static struct sched_node *
-choose_instr(struct sched_ctx *s, bool lifo_collect)
+choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
@@ -440,8 +443,24 @@ choose_instr(struct sched_ctx *s, bool lifo_collect)
    struct sched_node *best_collect = NULL;
    int32_t min_load_delta = INT32_MAX;
    struct sched_node *best_load = NULL;
+   bool have_non_deferred = false;
+
+   if (defer_live_in) {
+      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+         if (!n->defers_live_in &&
+             n->instr->op != AGX_OPCODE_SAMPLE_MASK &&
+             n->instr->op != AGX_OPCODE_SAMPLE_MASK_AGX3 &&
+             n->instr->op != AGX_OPCODE_ZS_EMIT &&
+             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3) {
+            have_non_deferred = true;
+            break;
+         }
+      }
+   }
 
    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+      if (have_non_deferred && n->defers_live_in)
+         continue;
       /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
        * to run earlier, and potentially to discard the entire quad invocation
        * earlier, reducing how much redundant fragment shader we run.
@@ -539,7 +558,8 @@ restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
-                        signed spill_budget, bool lifo_collect, signed *out_peak)
+                        signed spill_budget, bool lifo_collect,
+                        bool defer_live_in, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -635,11 +655,78 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    int64_t sched_excess = 0;
    pressure = 0;
 
+   if (defer_live_in) {
+      /* Identify SSA values live-in to block and dead on exit (live-in kills).
+       * A pure subtree whose descendants kill more live-in halves than its
+       * output size shrinks pressure when placed at the top of the block
+       * (scheduled last in bottom-up order). */
+      BITSET_WORD *defined_in_dag = BITSET_CALLOC(ctx->alloc);
+      BITSET_WORD *live_after_dag = BITSET_CALLOC(ctx->alloc);
+      uint16_t *kill_in = calloc(nr_dag, sizeof(*kill_in));
+      if (defined_in_dag && live_after_dag && kill_in) {
+         U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+            BITSET_SET(live_after_dag, v);
+         agx_foreach_instr_in_block_rev(block, I) {
+            if (!instr_after_logical_end(I))
+               break;
+            sched_liveness_update_dense(live_after_dag, I);
+         }
+         util_dynarray_foreach(all_nodes, struct sched_node *, np) {
+            const agx_instr *I = (*np)->instr;
+            agx_foreach_ssa_dest(I, d)
+               BITSET_SET(defined_in_dag, I->dest[d].value);
+         }
+         struct sched_node **nodes = all_nodes->data;
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            struct sched_node *nu = nodes[u];
+            const agx_instr *I = nu->instr;
+            uint32_t kh = 0;
+            bool pure_reduce = I->nr_dests == 1 && !agx_is_null(I->dest[0]) &&
+                               I->op != AGX_OPCODE_DEVICE_LOAD &&
+                               I->op != AGX_OPCODE_LOCAL_LOAD &&
+                               I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                               I->op != AGX_OPCODE_TEXTURE_LOAD &&
+                               I->op != AGX_OPCODE_IMAGE_LOAD &&
+                               I->op != AGX_OPCODE_PHI;
+            if (pure_reduce) {
+               agx_foreach_ssa_src(I, src) {
+                  bool dupe = false;
+                  for (unsigned i = 0; i < src; ++i) {
+                     if (agx_is_equiv(I->src[i], I->src[src])) {
+                        dupe = true;
+                        break;
+                     }
+                  }
+                  if (dupe)
+                     continue;
+                  const unsigned sv = I->src[src].value;
+                  if (!BITSET_TEST(defined_in_dag, sv) &&
+                      !BITSET_TEST(live_after_dag, sv) &&
+                      s->def_size[sv] > 0) {
+                     kh += s->def_size[sv];
+                  }
+               }
+               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                  struct sched_node *nv = (struct sched_node *)e->child;
+                  if (nv->index < nr_dag)
+                     kh += kill_in[nv->index];
+               }
+               kill_in[u] = (uint16_t)MIN2(kh, 65535u);
+               const unsigned dsz = agx_index_size_16(I->dest[0]);
+               nu->defers_live_in = kill_in[u] > dsz;
+            }
+         }
+      }
+      free(defined_in_dag);
+      free(live_after_dag);
+      free(kill_in);
+   }
+
    struct sched_node **schedule = malloc(nr_dag * sizeof(struct sched_node *));
    unsigned nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s, lifo_collect);
+      struct sched_node *node = choose_instr(s, lifo_collect, defer_live_in);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -659,6 +746,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
     * still hit the same single peak still benefit from lower pressure in
     * other ranges. */
    const bool improved =
+      defer_live_in ||
       max_pressure < orig_max_pressure ||
       (!lifo_collect && break_peak_ties && max_pressure == orig_max_pressure &&
        sched_excess < orig_excess);
@@ -674,6 +762,38 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    free(schedule);
+}
+
+static int64_t
+block_remat_excess(const agx_context *ctx, const agx_block *block,
+                   const uint8_t *weight16, signed budget, BITSET_WORD *live)
+{
+   memset(live, 0, BITSET_BYTES(ctx->alloc));
+   signed cur = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      BITSET_SET(live, v);
+      cur += weight16[v];
+   }
+   int64_t excess = cur > budget ? (int64_t)(cur - budget) : 0;
+   agx_foreach_instr_in_block_rev(block, I) {
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned v = I->dest[d].value;
+         if (BITSET_TEST(live, v)) {
+            BITSET_CLEAR(live, v);
+            cur -= weight16[v];
+         }
+      }
+      agx_foreach_ssa_src(I, s) {
+         const unsigned v = I->src[s].value;
+         if (!BITSET_TEST(live, v)) {
+            BITSET_SET(live, v);
+            cur += weight16[v];
+         }
+      }
+      if (cur > budget)
+         excess += (int64_t)(cur - budget);
+   }
+   return excess;
 }
 
 void
@@ -722,6 +842,22 @@ agx_pressure_schedule(agx_context *ctx)
    bool *block_has_matmad = is_agx3 && !ctx->is_preamble && nr_blocks
                                ? calloc(nr_blocks, sizeof(*block_has_matmad))
                                : NULL;
+   uint8_t *ra_size16 = block_has_matmad ? calloc(ctx->alloc, sizeof(*ra_size16)) : NULL;
+   uint8_t *remat_size16 = block_has_matmad ? calloc(ctx->alloc, sizeof(*remat_size16)) : NULL;
+   if (ra_size16 && remat_size16) {
+      agx_foreach_instr_global(ctx, I) {
+         const bool is_remat =
+            I->op == AGX_OPCODE_MOV_IMM ||
+            (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            const uint8_t w =
+               util_next_power_of_two(agx_index_size_16(I->dest[d]));
+            ra_size16[v] = w;
+            remat_size16[v] = is_remat ? 0 : w;
+         }
+      }
+   }
    signed program_peak = 0;
 
    agx_foreach_block(ctx, block) {
@@ -752,7 +888,7 @@ agx_pressure_schedule(agx_context *ctx)
 
       signed block_peak = 0;
       pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
-                              spill_budget, false, &block_peak);
+                              spill_budget, false, false, &block_peak);
 
       /* If an AGX3 block still exceeds the active register budget and would
        * spill, retry with LIFO collect/texture-sample draining and independent
@@ -764,7 +900,7 @@ agx_pressure_schedule(agx_context *ctx)
                                &dag_state, false, has_matmad);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, true, &block_peak);
+                                    spill_budget, true, false, &block_peak);
       }
       if (is_agx3 && !has_matmad && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
@@ -772,14 +908,66 @@ agx_pressure_schedule(agx_context *ctx)
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, false, &block_peak);
+                                    spill_budget, false, false, &block_peak);
          if (block_peak > spill_budget) {
             util_dynarray_clear(&all_nodes);
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, true, &block_peak);
+                                       spill_budget, true, false, &block_peak);
+         }
+      }
+
+      if (block_peak > spill_budget && ra_size16 && remat_size16) {
+         unsigned nr_orig = 0;
+         agx_instr **orig_order = save_block_order(block, &nr_orig);
+         if (orig_order) {
+            signed best_remat =
+               ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+            int64_t best_excess =
+               block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+            signed best_ra =
+               ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+            agx_instr **best_order = NULL;
+            unsigned best_nr = 0;
+
+            for (unsigned pass = 0; pass < (has_matmad ? 1u : 2u); ++pass) {
+               const bool reorder = pass == 1 || has_matmad;
+               restore_block_order(block, orig_order, nr_orig);
+               util_dynarray_clear(&all_nodes);
+               sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                     &all_nodes, &dag_state, false, reorder);
+               if (!sctx.dag)
+                  continue;
+               signed tmp_peak = 0;
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       spill_budget, false, true, &tmp_peak);
+               const signed cand_remat =
+                  ilp_block_ra_demand(ctx, block, remat_size16, memctx);
+               const int64_t cand_excess =
+                  block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+               const signed cand_ra =
+                  ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+               if (cand_remat < best_remat ||
+                   (cand_remat == best_remat &&
+                    (cand_excess < best_excess ||
+                     (cand_excess == best_excess && cand_ra < best_ra)))) {
+                  free(best_order);
+                  best_order = save_block_order(block, &best_nr);
+                  best_remat = cand_remat;
+                  best_excess = cand_excess;
+                  best_ra = cand_ra;
+               }
+            }
+
+            if (best_order) {
+               restore_block_order(block, best_order, best_nr);
+               free(best_order);
+            } else {
+               restore_block_order(block, orig_order, nr_orig);
+            }
+            free(orig_order);
          }
       }
 
@@ -793,25 +981,10 @@ agx_pressure_schedule(agx_context *ctx)
     * all-or-nothing only when EVERY bottleneck block drops to <= target_tier
     * in exact RA demand without raising non-rematerializable demand. */
    if (block_has_matmad && program_peak <= spill_budget) {
-      uint8_t *ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
-      uint8_t *remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
       signed *ra_peaks = calloc(nr_blocks, sizeof(*ra_peaks));
       signed *remat_peaks = calloc(nr_blocks, sizeof(*remat_peaks));
 
       if (ra_size16 && remat_size16 && ra_peaks && remat_peaks) {
-         agx_foreach_instr_global(ctx, I) {
-            const bool is_remat =
-               I->op == AGX_OPCODE_MOV_IMM ||
-               (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
-            agx_foreach_ssa_dest(I, d) {
-               const unsigned v = I->dest[d].value;
-               const uint8_t w =
-                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
-               ra_size16[v] = w;
-               remat_size16[v] = is_remat ? 0 : w;
-            }
-         }
-
          bool has_loop = false;
          signed prog_ra_peak = 0;
          signed prog_remat_peak = 0;
@@ -827,24 +1000,29 @@ agx_pressure_schedule(agx_context *ctx)
             prog_remat_peak = MAX2(prog_remat_peak, remat_peaks[block->index]);
          }
 
+         const bool remat_trial = ctx->occupancy_remat_cap > 0;
          const signed raw_target_tier =
-            (prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
-               ? agx_prev_occupancy_tier_max(prog_ra_peak)
-               : 0;
+            remat_trial && prog_ra_peak > (signed)ctx->occupancy_remat_cap
+               ? (signed)ctx->occupancy_remat_cap
+               : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
+                     ? agx_prev_occupancy_tier_max(prog_ra_peak)
+                     : 0);
          /* Leave 4 halves of RA/ILP headroom below the tier top so
           * agx_ilp_schedule keeps its strict step clamp armed instead of
           * falling back to uncapped dynamic growth. */
          const signed target_tier =
-            (ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
-               ? raw_target_tier - 4
-               : raw_target_tier;
+            remat_trial
+               ? raw_target_tier
+               : ((ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
+                     ? raw_target_tier - 4
+                     : raw_target_tier);
 
          /* Skip when RA's own remat-only occupancy pass already reaches
           * target_tier or better on a loop-free shader. */
          const signed remat_slack =
             4 + (signed)MAX2(2u, agx_reserved_registers(ctx));
          const bool ra_remat_already_reaches =
-            !has_loop && !ctx->key->is_helper &&
+            !remat_trial && !has_loop && !ctx->key->is_helper &&
             prog_remat_peak + remat_slack <= target_tier;
 
          if (target_tier > 0 && !ra_remat_already_reaches) {
@@ -899,14 +1077,17 @@ agx_pressure_schedule(agx_context *ctx)
                const struct {
                   bool reorder_loads;
                   bool lifo_collect;
-               } modes[3] = {
-                  {has_matmad, true},
-                  {true, false},
-                  {true, true},
+                  bool defer_live_in;
+               } modes[5] = {
+                  {has_matmad, true, false},
+                  {has_matmad, false, true},
+                  {true, false, false},
+                  {true, true, false},
+                  {true, false, true},
                };
 
-               for (unsigned m = 0; m < 3; ++m) {
-                  if (m > 0 && has_matmad)
+               for (unsigned m = 0; m < 5; ++m) {
+                  if (m >= 2 && has_matmad)
                      break;
                   restore_block_order(block, orig_order, nr_orig);
                   util_dynarray_clear(&all_nodes);
@@ -919,15 +1100,22 @@ agx_pressure_schedule(agx_context *ctx)
                   signed tmp_peak = 0;
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                           target_tier, modes[m].lifo_collect,
-                                          &tmp_peak);
+                                          modes[m].defer_live_in, &tmp_peak);
                   const signed cand_ra =
                      ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                   const signed cand_remat =
                      ilp_block_ra_demand(ctx, block, remat_size16, memctx);
 
-                  if (cand_ra <= target_tier && cand_remat <= orig_remat &&
-                      (cand_ra < best_ra ||
-                       (cand_ra == best_ra && cand_remat < best_remat))) {
+                  const bool better =
+                     remat_trial
+                        ? (cand_ra <= orig_ra &&
+                           (cand_remat < best_remat ||
+                            (cand_remat == best_remat && cand_ra < best_ra)))
+                        : (cand_ra <= target_tier &&
+                           cand_remat <= orig_remat &&
+                           (cand_ra < best_ra ||
+                            (cand_ra == best_ra && cand_remat < best_remat)));
+                  if (better) {
                      free(best_order);
                      best_order = save_block_order(block, &best_nr);
                      best_ra = cand_ra;
@@ -938,6 +1126,8 @@ agx_pressure_schedule(agx_context *ctx)
                if (!best_order) {
                   restore_block_order(block, orig_order, nr_orig);
                   free(orig_order);
+                  if (remat_trial)
+                     continue;
                   all_promoted = false;
                   break;
                }
@@ -957,11 +1147,11 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      free(ra_size16);
-      free(remat_size16);
       free(ra_peaks);
       free(remat_peaks);
    }
+   free(ra_size16);
+   free(remat_size16);
    free(block_has_matmad);
 
    /* Clean up after liveness analysis */
@@ -4374,8 +4564,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    }
 
    bool progress = false;
-   const bool compute_trial = ctx->compute_split_remat &&
-                              !ctx->occupancy_remat_cap && ilp_m5_compute(ctx);
+   const bool compute_trial = ctx->compute_split_remat && ilp_m5_compute(ctx);
 
    if (compute_trial) {
       agx_foreach_instr_global(ctx, I) {
