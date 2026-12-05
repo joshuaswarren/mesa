@@ -634,6 +634,143 @@ enclosing_if_proves_bound(const struct counted_loop *cl, nir_def *bound,
    return false;
 }
 
+/* An enclosing condition around the loop can prove that the loop's own
+ * continuation predicate already holds for the initial induction value `iv0`.
+ * Because `bound` is loop-invariant, whenever `loop_continue(cl, iv0, bound)`
+ * is true, `(v == iv0) || loop_continue(cl, v, bound)` is logically identical
+ * to `loop_continue(cl, v, bound)`, so an exact tail can elide `v == iv0`. */
+static bool
+enclosing_if_proves_first_iter(const struct counted_loop *cl, nir_def *bound,
+                               nir_def *iv0)
+{
+   if (!iv0 || bound->bit_size != 32 || iv0->bit_size != 32)
+      return false;
+
+   const bool u = cl->is_unsigned;
+   const nir_op lt = u ? nir_op_ult : nir_op_ilt;
+   const nir_op ge = u ? nir_op_uge : nir_op_ige;
+   const nir_scalar bound_s = nir_scalar_resolved(bound, 0);
+   const nir_scalar iv0_s = nir_scalar_resolved(iv0, 0);
+   const bool iv0_const = nir_scalar_is_const(iv0_s);
+   const int64_t iv0_val =
+      iv0_const ? (u ? (int64_t)nir_scalar_as_uint(iv0_s)
+                     : nir_scalar_as_int(iv0_s))
+                : 0;
+   const bool bound_const = nir_scalar_is_const(bound_s);
+   const int64_t bound_val =
+      bound_const ? (u ? (int64_t)nir_scalar_as_uint(bound_s)
+                       : nir_scalar_as_int(bound_s))
+                  : 0;
+
+   if (iv0_const && bound_const) {
+      switch (cl->rel) {
+      case REL_LT: return iv0_val < bound_val;
+      case REL_LE: return iv0_val <= bound_val;
+      case REL_GT: return iv0_val > bound_val;
+      default:     return iv0_val >= bound_val;
+      }
+   }
+
+   for (nir_cf_node *node = &cl->loop->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+
+      nir_if *nif = nir_cf_node_as_if(node->parent);
+      bool truth = false;
+      foreach_list_typed(nir_cf_node, child, node, &nif->then_list) {
+         if (child == node) {
+            truth = true;
+            break;
+         }
+      }
+
+      nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+      while (nir_scalar_is_alu(cond) &&
+             nir_scalar_alu_op(cond) == nir_op_inot) {
+         cond = nir_scalar_chase_alu_src(cond, 0);
+         truth = !truth;
+      }
+
+      if (!nir_scalar_is_alu(cond))
+         continue;
+
+      const nir_op op = nir_scalar_alu_op(cond);
+      if (op == nir_op_ine || op == nir_op_ieq) {
+         const bool not_equal = (op == nir_op_ine) == truth;
+         if (!not_equal || !u || !iv0_const || iv0_val != 0 ||
+             (cl->rel != REL_LT && cl->rel != REL_LE))
+            continue;
+         nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+         if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
+            continue;
+         if ((nir_scalar_equal(s0, bound_s) && nir_scalar_is_const(s1) &&
+              nir_scalar_as_uint(s1) == 0) ||
+             (nir_scalar_equal(s1, bound_s) && nir_scalar_is_const(s0) &&
+              nir_scalar_as_uint(s0) == 0))
+            return true;
+         continue;
+      }
+
+      if (op != lt && op != ge)
+         continue;
+
+      /* Normalize the taken relation (same signedness as `cl`) to
+       * lhs < rhs (strict) or lhs <= rhs (!strict). */
+      const bool strict = (op == lt) == truth;
+      const nir_scalar lhs = nir_scalar_chase_alu_src(cond, strict ? 0 : 1);
+      const nir_scalar rhs = nir_scalar_chase_alu_src(cond, strict ? 1 : 0);
+      if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32)
+         continue;
+
+      if (cl->rel == REL_LT || cl->rel == REL_LE) {
+         const bool need_strict = cl->rel == REL_LT;
+         if (nir_scalar_equal(rhs, bound_s)) {
+            if (nir_scalar_equal(lhs, iv0_s) && (strict || !need_strict))
+               return true;
+            if (iv0_const && nir_scalar_is_const(lhs)) {
+               const int64_t c = u ? (int64_t)nir_scalar_as_uint(lhs)
+                                   : nir_scalar_as_int(lhs);
+               const int64_t lb = c + (strict ? 1 : 0);
+               if (need_strict ? (lb > iv0_val) : (lb >= iv0_val))
+                  return true;
+            }
+         }
+         if (bound_const && nir_scalar_equal(lhs, iv0_s) &&
+             nir_scalar_is_const(rhs)) {
+            const int64_t c = u ? (int64_t)nir_scalar_as_uint(rhs)
+                                : nir_scalar_as_int(rhs);
+            const int64_t ub = c - (strict ? 1 : 0);
+            if (need_strict ? (ub < bound_val) : (ub <= bound_val))
+               return true;
+         }
+      } else {
+         const bool need_strict = cl->rel == REL_GT;
+         if (nir_scalar_equal(lhs, bound_s)) {
+            if (nir_scalar_equal(rhs, iv0_s) && (strict || !need_strict))
+               return true;
+            if (iv0_const && nir_scalar_is_const(rhs)) {
+               const int64_t c = u ? (int64_t)nir_scalar_as_uint(rhs)
+                                   : nir_scalar_as_int(rhs);
+               const int64_t ub = c - (strict ? 1 : 0);
+               if (need_strict ? (ub < iv0_val) : (ub <= iv0_val))
+                  return true;
+            }
+         }
+         if (bound_const && nir_scalar_equal(rhs, iv0_s) &&
+             nir_scalar_is_const(lhs)) {
+            const int64_t c = u ? (int64_t)nir_scalar_as_uint(lhs)
+                                : nir_scalar_as_int(lhs);
+            const int64_t lb = c + (strict ? 1 : 0);
+            if (need_strict ? (lb > bound_val) : (lb >= bound_val))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 /* The loop-invariant value G such that "iv < G" (REL_LT, REL_LE) or
  * "iv > G" (REL_GT, REL_GE) proves the next `factor` iterations run without
  * the induction variable wrapping. */
@@ -964,6 +1101,8 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
    const bool exact_tail = cl->step != 0 && cl->bottom && cl->offset == cl->step && init &&
                            iv_back && back_edge_live_outs(loop, outs, &nouts);
    nir_def *iv0 = exact_tail ? init->src.ssa : NULL;
+   const bool iv0_enters =
+      exact_tail && enclosing_if_proves_first_iter(cl, bound, iv0);
    bool binary_tail = false;
    if (exact_tail && factor == 8 && (cl->step == 1 || cl->step == -1) &&
        binary_tail_no_wrap(cl, iv0)) {
@@ -1124,8 +1263,8 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
             emit_tail_chunk(&b, run, &head, &rest, count);
          }
          nir_def *iv = nir_load_reg(&b, iv_reg);
-         nir_def *run = nir_ior(&b, nir_ieq(&b, iv, iv0),
-                               loop_continue(&b, cl, iv, bound));
+         nir_def *more = loop_continue(&b, cl, iv, bound);
+         nir_def *run = iv0_enters ? more : nir_ior(&b, nir_ieq(&b, iv, iv0), more);
          emit_tail_chunk(&b, run, &head, &rest, 1);
       }
 
@@ -1156,8 +1295,8 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
    b.cursor = nir_before_cf_node(&loop->cf_node);
    if (!binary_tail) {
       nir_def *v = nir_load_reg(&b, iv_reg);
-      nir_def *run = nir_ior(&b, nir_ieq(&b, v, iv0),
-                            loop_continue(&b, cl, v, bound));
+      nir_def *more = loop_continue(&b, cl, v, bound);
+      nir_def *run = iv0_enters ? more : nir_ior(&b, nir_ieq(&b, v, iv0), more);
       nir_if *tail = nir_push_if(&b, run);
       nir_pop_if(&b, tail);
       nir_cf_list moved;

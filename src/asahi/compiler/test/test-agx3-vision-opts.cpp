@@ -2412,6 +2412,376 @@ TEST(AGX3VisionOpts, RuntimeLoopUsesEnclosingBoundProof)
    }
 }
 
+namespace {
+
+enum class ExactTailGuard {
+   None,
+   StrictContinue,
+   NonStrictContinue,
+   WrongSignStrict,
+   BoundGeImm,
+   BoundLeImm,
+   BoundNeZero,
+};
+
+static unsigned
+count_ieq_instrs(nir_shader *shader)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_ieq)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static nir_shader *
+build_exact_tail_guarded_shader(bool is_unsigned, bool inclusive, int step,
+                                bool const_start, uint32_t start_imm,
+                                ExactTailGuard guard, uint32_t guard_imm = 0)
+{
+   nir_builder b = make_compute_shader("exact-tail-enclosing");
+   nir_def *in = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *start = const_start
+                       ? nir_imm_int(&b, start_imm)
+                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+   nir_def *bound =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, i_var, start, 1);
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+
+   auto make_break_cond = [&](nir_def *v) -> nir_def * {
+      if (step > 0) {
+         if (inclusive)
+            return is_unsigned ? nir_ult(&b, bound, v) : nir_ilt(&b, bound, v);
+         return is_unsigned ? nir_uge(&b, v, bound) : nir_ige(&b, v, bound);
+      } else {
+         if (inclusive)
+            return is_unsigned ? nir_ult(&b, v, bound) : nir_ilt(&b, v, bound);
+         return is_unsigned ? nir_uge(&b, bound, v) : nir_ige(&b, bound, v);
+      }
+   };
+
+   nir_if *enclosing = NULL;
+   nir_def *cond = NULL;
+   switch (guard) {
+   case ExactTailGuard::None:
+      break;
+   case ExactTailGuard::StrictContinue:
+      if (step > 0)
+         cond = is_unsigned ? nir_ult(&b, start, bound) : nir_ilt(&b, start, bound);
+      else
+         cond = is_unsigned ? nir_ult(&b, bound, start) : nir_ilt(&b, bound, start);
+      break;
+   case ExactTailGuard::NonStrictContinue:
+      if (step > 0)
+         cond = is_unsigned ? nir_uge(&b, bound, start) : nir_ige(&b, bound, start);
+      else
+         cond = is_unsigned ? nir_uge(&b, start, bound) : nir_ige(&b, start, bound);
+      break;
+   case ExactTailGuard::WrongSignStrict:
+      if (step > 0)
+         cond = is_unsigned ? nir_ilt(&b, start, bound) : nir_ult(&b, start, bound);
+      else
+         cond = is_unsigned ? nir_ilt(&b, bound, start) : nir_ult(&b, bound, start);
+      break;
+   case ExactTailGuard::BoundGeImm:
+      cond = is_unsigned ? nir_uge_imm(&b, bound, guard_imm)
+                         : nir_ige_imm(&b, bound, (int32_t)guard_imm);
+      break;
+   case ExactTailGuard::BoundLeImm:
+      cond = is_unsigned ? nir_uge(&b, nir_imm_int(&b, guard_imm), bound)
+                         : nir_ige(&b, nir_imm_int(&b, guard_imm), bound);
+      break;
+   case ExactTailGuard::BoundNeZero:
+      cond = nir_ine_imm(&b, bound, 0);
+      break;
+   }
+   if (cond)
+      enclosing = nir_push_if(&b, cond);
+
+   nir_loop *lp = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_def *v = nir_load_agx(
+         &b, 1, 32, in, i,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+      nir_def *next_acc = nir_iadd(&b, nir_imul_imm(&b, nir_load_var(&b, acc_var), 3), v);
+      nir_def *next_i = nir_iadd_imm(&b, i, step);
+      nir_store_var(&b, acc_var, next_acc, 1);
+      nir_store_var(&b, i_var, next_i, 1);
+      nir_break_if(&b, make_break_cond(next_i));
+   }
+   nir_pop_loop(&b, lp);
+
+   nir_store_agx(&b, nir_load_var(&b, acc_var), out, nir_imm_int(&b, 0),
+                 .access = ACCESS_NON_READABLE, .base = 0,
+                 .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+
+   if (enclosing)
+      nir_pop_if(&b, enclosing);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   return b.shader;
+}
+
+} /* namespace */
+
+TEST(AGX3VisionOpts, ExactTailEnclosingPredicateElision)
+{
+   /* Valid enclosing predicates elide the exact-tail `v == iv0` check in both
+    * binary-tail (factor 8, constant start) and scalar exact-tail (factor 4 or
+    * runtime start / inclusive bound) paths, while matching reference semantics
+    * on zero-trip (skipped), single-trip, and multi-trip inputs. */
+   for (bool is_unsigned : {false, true}) {
+      for (int step : {-1, 1}) {
+         for (bool inclusive : {false, true}) {
+            for (bool const_start : {false, true}) {
+               for (unsigned factor : {4u, 8u}) {
+                  const ExactTailGuard valid_guard =
+                     inclusive ? ExactTailGuard::NonStrictContinue
+                               : ExactTailGuard::StrictContinue;
+                  nir_shader *ref = build_exact_tail_guarded_shader(
+                     is_unsigned, inclusive, step, const_start, 40, valid_guard);
+                  nir_shader *opt = nir_shader_clone(NULL, ref);
+                  SCOPED_TRACE(::testing::Message()
+                               << "unsigned=" << is_unsigned << " step=" << step
+                               << " inclusive=" << inclusive
+                               << " const_start=" << const_start
+                               << " factor=" << factor);
+                  ASSERT_EQ(count_ieq_instrs(ref), 0u);
+                  ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, factor, 320, NULL));
+                  nir_validate_shader(opt, "exact tail elision");
+                  EXPECT_EQ(count_ieq_instrs(opt), 0u);
+
+                  /* Zero-trip (guard false), single-trip, exact factor, and tail cases. */
+                  const uint32_t start = 40;
+                  for (int delta : {-2, -1, 0, 1, 2, 3, 4, 7, 8, 9, 16, 17}) {
+                     const uint32_t bound = start + (uint32_t)(step * delta);
+                     NirExecResult a = exec_loop_nir(ref, start, bound);
+                     NirExecResult b = exec_loop_nir(opt, start, bound);
+                     EXPECT_FALSE(a.hit_step_limit);
+                     EXPECT_FALSE(b.hit_step_limit);
+                     EXPECT_EQ(a.iters, b.iters);
+                     EXPECT_EQ(a.out_sum, b.out_sum);
+                  }
+                  ralloc_free(ref);
+                  ralloc_free(opt);
+               }
+            }
+         }
+      }
+   }
+
+   /* Constant-start threshold proofs: `iv0 == 0` with `bound >= 1` (signed &
+    * unsigned) and `bound != 0` (unsigned only) elide the fallback check. */
+   for (bool is_unsigned : {false, true}) {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         is_unsigned, false, 1, true, 0, ExactTailGuard::BoundGeImm, 1);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "exact tail bound >= 1");
+      EXPECT_EQ(count_ieq_instrs(opt), 0u);
+      for (uint32_t bound : {0u, 1u, 2u, 7u, 8u, 9u, 17u, (uint32_t)-1}) {
+         NirExecResult a = exec_loop_nir(ref, 0, bound);
+         NirExecResult b = exec_loop_nir(opt, 0, bound);
+         EXPECT_EQ(a.iters, b.iters);
+         EXPECT_EQ(a.out_sum, b.out_sum);
+      }
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+   {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         true, false, 1, true, 0, ExactTailGuard::BoundNeZero);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "exact tail unsigned bound != 0");
+      EXPECT_EQ(count_ieq_instrs(opt), 0u);
+      for (uint32_t bound : {0u, 1u, 7u, 8u, 15u}) {
+         NirExecResult a = exec_loop_nir(ref, 0, bound);
+         NirExecResult b = exec_loop_nir(opt, 0, bound);
+         EXPECT_EQ(a.iters, b.iters);
+         EXPECT_EQ(a.out_sum, b.out_sum);
+      }
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+}
+
+TEST(AGX3VisionOpts, ExactTailEnclosingPredicateControls)
+{
+   /* 1. Zero-trip / single-trip controls where the enclosing predicate does NOT
+    * prove the strict continuation condition: `v == iv0` MUST be retained. */
+   for (bool is_unsigned : {false, true}) {
+      for (int step : {-1, 1}) {
+         for (ExactTailGuard guard :
+              {ExactTailGuard::None, ExactTailGuard::NonStrictContinue}) {
+            nir_shader *ref = build_exact_tail_guarded_shader(
+               is_unsigned, false, step, true, 40, guard);
+            nir_shader *opt = nir_shader_clone(NULL, ref);
+            ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+            nir_validate_shader(opt, "exact tail retained control");
+            EXPECT_EQ(count_ieq_instrs(opt), 1u);
+
+            /* At bound == start, bottom-tested loop runs 1 iteration. */
+            for (int delta : {-1, 0, 1, 8, 9}) {
+               const uint32_t bound = 40u + (uint32_t)(step * delta);
+               NirExecResult a = exec_loop_nir(ref, 40, bound);
+               NirExecResult b = exec_loop_nir(opt, 40, bound);
+               EXPECT_EQ(a.iters, b.iters);
+               EXPECT_EQ(a.out_sum, b.out_sum);
+            }
+            ralloc_free(ref);
+            ralloc_free(opt);
+         }
+      }
+   }
+
+   /* Signed `bound != 0` and signed `bound >= INT32_MIN + 7` do NOT prove
+    * `0 < bound` (negative bounds still enter the enclosing if!). */
+   {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         false, false, 1, true, 0, ExactTailGuard::BoundNeZero);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "signed bound != 0 retains check");
+      EXPECT_EQ(count_ieq_instrs(opt), 1u);
+      for (uint32_t bound : {(uint32_t)-1, (uint32_t)INT32_MIN, 0u, 1u, 8u}) {
+         NirExecResult a = exec_loop_nir(ref, 0, bound);
+         NirExecResult b = exec_loop_nir(opt, 0, bound);
+         EXPECT_EQ(a.iters, b.iters);
+         EXPECT_EQ(a.out_sum, b.out_sum);
+      }
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+   {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         false, false, 1, true, 0, ExactTailGuard::BoundGeImm,
+         (uint32_t)(INT32_MIN + 7));
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "signed bound >= INT32_MIN + 7 retains check");
+      EXPECT_EQ(count_ieq_instrs(opt), 1u);
+      for (uint32_t bound : {(uint32_t)-10, 0u, 1u, 8u}) {
+         NirExecResult a = exec_loop_nir(ref, 0, bound);
+         NirExecResult b = exec_loop_nir(opt, 0, bound);
+         EXPECT_EQ(a.iters, b.iters);
+         EXPECT_EQ(a.out_sum, b.out_sum);
+      }
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+
+   /* 2. Signed/unsigned wrap-boundary controls:
+    * - Wrong-signedness enclosing guard MUST retain `v == iv0`. */
+   {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         true, false, 1, false, 0, ExactTailGuard::WrongSignStrict);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 4, 320, NULL));
+      nir_validate_shader(opt, "wrong-sign unsigned loop retains check");
+      EXPECT_EQ(count_ieq_instrs(opt), 1u);
+      /* Signed -1 < 0 is true, unsigned UINT32_MAX < 0 is false; loop runs 1 iter. */
+      NirExecResult a = exec_loop_nir(ref, UINT32_MAX, 0u);
+      NirExecResult b = exec_loop_nir(opt, UINT32_MAX, 0u);
+      EXPECT_EQ(a.iters, 1u);
+      EXPECT_EQ(a.iters, b.iters);
+      EXPECT_EQ(a.out_sum, b.out_sum);
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+   {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         false, false, 1, false, 0, ExactTailGuard::WrongSignStrict);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 4, 320, NULL));
+      nir_validate_shader(opt, "wrong-sign signed loop retains check");
+      EXPECT_EQ(count_ieq_instrs(opt), 1u);
+      /* Unsigned 0 < 0x80000000 is true, signed 0 < INT32_MIN is false; loop runs 1 iter. */
+      NirExecResult a = exec_loop_nir(ref, 0u, (uint32_t)INT32_MIN);
+      NirExecResult b = exec_loop_nir(opt, 0u, (uint32_t)INT32_MIN);
+      EXPECT_EQ(a.iters, 1u);
+      EXPECT_EQ(a.iters, b.iters);
+      EXPECT_EQ(a.out_sum, b.out_sum);
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+
+   /* Extreme-value threshold controls: `iv0 == extreme` with non-strict bound
+    * at the same extreme MUST retain `v == iv0`. */
+   struct {
+      bool is_unsigned;
+      int step;
+      uint32_t start;
+      ExactTailGuard guard;
+      uint32_t guard_imm;
+   } extreme_retain[] = {
+      {true, 1, UINT32_MAX, ExactTailGuard::BoundGeImm, UINT32_MAX},
+      {true, -1, 0u, ExactTailGuard::BoundLeImm, 0u},
+      {false, 1, (uint32_t)INT32_MAX, ExactTailGuard::BoundGeImm, (uint32_t)INT32_MAX},
+      {false, -1, (uint32_t)INT32_MIN, ExactTailGuard::BoundLeImm, (uint32_t)INT32_MIN},
+   };
+   for (auto c : extreme_retain) {
+      nir_shader *ref = build_exact_tail_guarded_shader(
+         c.is_unsigned, false, c.step, true, c.start, c.guard, c.guard_imm);
+      nir_shader *opt = nir_shader_clone(NULL, ref);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, 8, 320, NULL));
+      nir_validate_shader(opt, "extreme threshold retains check");
+      EXPECT_EQ(count_ieq_instrs(opt), 1u);
+      ralloc_free(ref);
+      ralloc_free(opt);
+   }
+
+   /* Extreme-value valid strict-continue wrap boundaries (single-trip and
+    * underflow/overflow guard boundaries): check elided and exact execution. */
+   struct {
+      bool is_unsigned;
+      int step;
+      uint32_t start;
+      uint32_t bound;
+   } extreme_valid[] = {
+      {true, 1, UINT32_MAX - 1, UINT32_MAX},
+      {true, 1, 0u, 1u},
+      {true, -1, 1u, 0u},
+      {true, -1, UINT32_MAX, UINT32_MAX - 1},
+      {false, 1, (uint32_t)INT32_MIN, (uint32_t)(INT32_MIN + 1)},
+      {false, 1, (uint32_t)(INT32_MAX - 1), (uint32_t)INT32_MAX},
+      {false, -1, (uint32_t)(INT32_MIN + 1), (uint32_t)INT32_MIN},
+      {false, -1, (uint32_t)INT32_MAX, (uint32_t)(INT32_MAX - 1)},
+   };
+   for (auto c : extreme_valid) {
+      for (unsigned factor : {4u, 8u}) {
+         nir_shader *ref = build_exact_tail_guarded_shader(
+            c.is_unsigned, false, c.step, false, 0, ExactTailGuard::StrictContinue);
+         nir_shader *opt = nir_shader_clone(NULL, ref);
+         ASSERT_TRUE(agx_nir_unroll_runtime_loops(opt, factor, 320, NULL));
+         nir_validate_shader(opt, "extreme valid strict continue");
+         EXPECT_EQ(count_ieq_instrs(opt), 0u);
+         NirExecResult a = exec_loop_nir(ref, c.start, c.bound);
+         NirExecResult b = exec_loop_nir(opt, c.start, c.bound);
+         EXPECT_EQ(a.iters, 1u);
+         EXPECT_EQ(a.iters, b.iters);
+         EXPECT_EQ(a.out_sum, b.out_sum);
+         ralloc_free(ref);
+         ralloc_free(opt);
+      }
+   }
+}
+
 TEST(AGX3VisionOpts, BinaryTailExactLiveOuts)
 {
    for (bool is_unsigned : {false, true}) {
