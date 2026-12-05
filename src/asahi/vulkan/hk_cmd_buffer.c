@@ -405,14 +405,15 @@ hk_submit_patch_sparse_sites(struct hk_device *dev,
 }
 
 static void
-hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
+hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
 {
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
    p_atomic_set(&cmd->pack_gen, 0);
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
-   hk_cmd_pending_reap(dev);
+   if (!already_reaped)
+      hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
    hk_cmd_release_heap_slots(cmd);
 
@@ -452,7 +453,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
    hk_device_quiesce_lost_submissions(hk_cmd_pool_device(pool));
-   hk_free_resettable_cmd_buffer(cmd);
+   hk_free_resettable_cmd_buffer(cmd, false);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->large_bos);
@@ -516,16 +517,18 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    return VK_SUCCESS;
 }
 
-static void
-hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
-                    UNUSED VkCommandBufferResetFlags flags)
+void
+hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
+                             VkCommandBufferResetFlags flags,
+                             bool already_reaped)
 {
-   struct hk_cmd_buffer *cmd =
-      container_of(vk_cmd_buffer, struct hk_cmd_buffer, vk);
+   if (cmd->g17p_pristine &&
+       cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
+       !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
+      return;
 
-   hk_device_quiesce_lost_submissions(hk_cmd_pool_device(hk_cmd_buffer_pool(cmd)));
    vk_command_buffer_reset(&cmd->vk);
-   hk_free_resettable_cmd_buffer(cmd);
+   hk_free_resettable_cmd_buffer(cmd, already_reaped);
 
    cmd->uploader.main.map = NULL;
    cmd->uploader.main.base = 0;
@@ -664,6 +667,22 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    memset(&cmd->render_pack, 0, sizeof(cmd->render_pack));
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
+}
+
+static void
+hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+                    VkCommandBufferResetFlags flags)
+{
+   struct hk_cmd_buffer *cmd =
+      container_of(vk_cmd_buffer, struct hk_cmd_buffer, vk);
+
+   if (cmd->g17p_pristine &&
+       cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
+       !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
+      return;
+
+   hk_device_quiesce_lost_submissions(hk_cmd_pool_device(hk_cmd_buffer_pool(cmd)));
+   hk_reset_cmd_buffer_quiesced(cmd, flags, false);
 }
 
 const struct vk_command_buffer_ops hk_cmd_buffer_ops = {
@@ -1185,7 +1204,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
          hk_sync_merge(cmd, last, cs);
          hk_cs_merge_cdm(last, cs);
          list_del(&cs->node);
-         hk_cs_destroy(cs);
+         hk_cs_recycle_for_cmd(cmd, cs);
       } else {
          last = cs;
       }
@@ -7210,7 +7229,7 @@ hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
 
    hk_sync_forget_stream(cmd, vdm_cs);
    list_del(&vdm_cs->node);
-   hk_cs_destroy(vdm_cs);
+   hk_cs_recycle_for_cmd(cmd, vdm_cs);
 }
 
 /* Try to fold an empty clear-only render pass into deferred whole-image clears
@@ -7456,7 +7475,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
       }
       hk_sync_forget_stream(cmd, cs);
       list_del(&cs->node);
-      hk_cs_destroy(cs);
+      hk_cs_recycle_for_cmd(cmd, cs);
       return true;
    }
 
@@ -7477,7 +7496,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
       }
       hk_sync_forget_stream(cmd, cs);
       list_del(&cs->node);
-      hk_cs_destroy(cs);
+      hk_cs_recycle_for_cmd(cmd, cs);
       return true;
    }
 
@@ -7510,7 +7529,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     */
    hk_sync_forget_stream(cmd, cs);
    list_del(&cs->node);
-   hk_cs_destroy(cs);
+   hk_cs_recycle_for_cmd(cmd, cs);
    return true;
 }
 

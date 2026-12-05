@@ -167,12 +167,24 @@ test_cmd_pool_lifo_and_caps(void)
              HK_G17P_CMD_POOL_MAIN_BO_MAX);
       assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
              HK_CMD_POOL_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
       finish_mock_device(&dev);
 
       init_mock_device(&inst, &pdev, &dev, chips[c], true);
       assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
              HK_CMD_POOL_BO_MAX);
       assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+             HK_CMD_POOL_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+             HK_CMD_POOL_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+             HK_CMD_POOL_BO_MAX);
+      assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_USC) ==
              HK_CMD_POOL_BO_MAX);
       finish_mock_device(&dev);
    }
@@ -282,6 +294,60 @@ test_hk_cs_warm_dynarrays(void)
    assert(cs3->compute_resources.data == p_cr);
 
    hk_cs_destroy(cs3);
+
+   /* Verify hk_cs_recycle() caches up to HK_CMD_POOL_CS_CACHE_MAX streams
+    * (with warm dynarrays) and destroys any overflow beyond the cap. */
+   enum { EXTRA_CS = 8 };
+   const unsigned total_cs = HK_CMD_POOL_CS_CACHE_MAX + EXTRA_CS;
+   struct hk_cs **batch = calloc(total_cs, sizeof(*batch));
+   void **saved_rr = calloc(total_cs, sizeof(*saved_rr));
+   assert(batch && saved_rr);
+
+   for (unsigned i = 0; i < total_cs; ++i) {
+      batch[i] = hk_cs_create_at(&cmd, false, root);
+      assert(batch[i] != NULL);
+      util_dynarray_append(&batch[i]->render_resources, dummy);
+      saved_rr[i] = batch[i]->render_resources.data;
+      assert(saved_rr[i] != NULL);
+   }
+   assert(pool.num_free_cs == 0);
+
+   for (unsigned i = 0; i < total_cs; ++i)
+      hk_cs_recycle(&pool, batch[i]);
+   assert(pool.num_free_cs == HK_CMD_POOL_CS_CACHE_MAX);
+
+   /* Re-acquire all HK_CMD_POOL_CS_CACHE_MAX cached streams in LIFO order and
+    * verify every single one retains its warm render_resources allocation. */
+   struct hk_cs **reused_batch = calloc(HK_CMD_POOL_CS_CACHE_MAX,
+                                        sizeof(*reused_batch));
+   assert(reused_batch != NULL);
+   for (unsigned i = 0; i < HK_CMD_POOL_CS_CACHE_MAX; ++i) {
+      const unsigned expect_idx = HK_CMD_POOL_CS_CACHE_MAX - 1 - i;
+      struct hk_cs *reused = hk_cs_create_at(&cmd, false, root);
+      assert(reused == batch[expect_idx]);
+      assert(reused->render_resources.size == 0);
+      assert(reused->render_resources.data == saved_rr[expect_idx]);
+      reused_batch[i] = reused;
+   }
+   assert(pool.num_free_cs == 0);
+   assert(list_is_empty(&pool.free_cs));
+
+   for (unsigned i = 0; i < HK_CMD_POOL_CS_CACHE_MAX; ++i)
+      hk_cs_recycle(&pool, reused_batch[i]);
+   assert(pool.num_free_cs == HK_CMD_POOL_CS_CACHE_MAX);
+
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+   hk_TrimCommandPool(hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool), 0);
+   assert(pool.num_free_cs == 0);
+   assert(list_is_empty(&pool.free_cs));
+
+   free(reused_batch);
+   free(saved_rr);
+   free(batch);
+   vk_object_base_finish(&pool.vk.base);
    finish_mock_device(&dev);
 }
 
@@ -335,6 +401,8 @@ test_cmd_buffer_pristine_and_release_bos(void)
    push->size = 128;
    push->dirty_size = 256;
    memset(push->data, 0xab, 256);
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    cmd->state.gfx.descriptors.push[0] = push;
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
    assert(cmd->state.gfx.descriptors.push[0] == NULL);
@@ -346,6 +414,148 @@ test_cmd_buffer_pristine_and_release_bos(void)
    assert(pool.num_free_push_sets == 0);
 
    hk_cmd_buffer_ops.destroy(vk_cmd);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static void
+test_reset_command_pool_and_pristine_skip(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17S, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_pristine = NULL;
+   struct vk_command_buffer *vk_recorded = NULL;
+   struct vk_command_buffer *vk_secondary = NULL;
+   struct vk_command_buffer *vk_freed = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_pristine) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_recorded) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_secondary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_freed) == VK_SUCCESS);
+
+   /* Move vk_freed onto pool's recycled free_command_buffers list to verify
+    * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT trims it cleanly. */
+   list_del(&vk_freed->pool_link);
+   list_add(&vk_freed->pool_link,
+            &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]);
+
+   struct hk_cmd_buffer *pristine =
+      container_of(vk_pristine, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *recorded =
+      container_of(vk_recorded, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *secondary =
+      container_of(vk_secondary, struct hk_cmd_buffer, vk);
+
+   /* 1. Direct hk_cmd_buffer_ops.reset(..., 0) must early-out on an already
+    * pristine INITIAL buffer without running the reset/memset body. */
+   assert(pristine->g17p_pristine);
+   assert(pristine->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   pristine->render_pack.head_epoch = 0x1234;
+   hk_cmd_buffer_ops.reset(&pristine->vk, 0);
+   assert(pristine->render_pack.head_epoch == 0x1234);
+   assert(pristine->g17p_pristine);
+
+   /* 2. Seed recorded primary buffer with 12 control streams + push set +
+    * dirty state, and mark secondary buffer as RECORDING. */
+   uint8_t root_buf[4096];
+   struct agx_ptr root = { .gpu = 0x200000, .cpu = root_buf };
+   uint32_t dummy = 0x12345678;
+
+   recorded->g17p_pristine = false;
+   recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   recorded->geom_index_count = 42;
+   recorded->render_pack.head_epoch = 0x5678;
+   for (unsigned i = 0; i < 12; ++i) {
+      struct hk_cs *cs = hk_cs_create_at(recorded, (i & 1) != 0, root);
+      assert(cs != NULL);
+      util_dynarray_append(&cs->render_resources, dummy);
+      list_addtail(&cs->node, &recorded->control_streams);
+   }
+   struct hk_push_descriptor_set *push =
+      vk_zalloc(&pool.vk.alloc, sizeof(*push), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   assert(push != NULL);
+   recorded->state.gfx.descriptors.push[0] = push;
+
+   secondary->g17p_pristine = false;
+   secondary->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   secondary->render_pack.head_epoch = 0x9abc;
+
+   /* 3. hk_ResetCommandPool(dev, pool, 0): skips pristine, resets recorded &
+    * secondary, recycles all 12 control streams and push set into pool. */
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(pristine->render_pack.head_epoch == 0x1234);
+   assert(pristine->g17p_pristine);
+
+   assert(recorded->g17p_pristine);
+   assert(recorded->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(recorded->geom_index_count == 0);
+   assert(recorded->render_pack.head_epoch == 0);
+   assert(recorded->state.gfx.descriptors.push[0] == NULL);
+   assert(list_is_empty(&recorded->control_streams));
+   assert(pool.num_free_cs == 12);
+   assert(pool.num_free_push_sets == 1);
+
+   assert(secondary->g17p_pristine);
+   assert(secondary->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(secondary->render_pack.head_epoch == 0);
+   assert(!list_is_empty(
+      &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]));
+
+   /* 4. Second hk_ResetCommandPool(..., 0) skips all pristine buffers and
+    * preserves the pool's warm caches. */
+   recorded->render_pack.head_epoch = 0xfeed;
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(pristine->render_pack.head_epoch == 0x1234);
+   assert(recorded->render_pack.head_epoch == 0xfeed);
+   assert(pool.num_free_cs == 12);
+   assert(pool.num_free_push_sets == 1);
+
+   /* 5. Re-record recorded buffer with 4 recycled streams, then reset with
+    * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: resets buffers AND releases
+    * all cached CS, push sets, and recycled free command buffers. */
+   recorded->g17p_pristine = false;
+   recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   for (unsigned i = 0; i < 4; ++i) {
+      struct hk_cs *cs = hk_cs_create_at(recorded, false, root);
+      assert(cs != NULL);
+      list_addtail(&cs->node, &recorded->control_streams);
+   }
+   assert(pool.num_free_cs == 8);
+
+   assert(hk_ResetCommandPool(
+             hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool),
+             VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(pristine->render_pack.head_epoch == 0);
+   assert(pristine->g17p_pristine);
+   assert(recorded->render_pack.head_epoch == 0);
+   assert(recorded->g17p_pristine);
+   assert(recorded->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(list_is_empty(&recorded->control_streams));
+   assert(pool.num_free_cs == 0);
+   assert(list_is_empty(&pool.free_cs));
+   assert(pool.num_free_push_sets == 0);
+   assert(list_is_empty(
+      &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]));
+
+   hk_cmd_buffer_ops.destroy(vk_secondary);
+   hk_cmd_buffer_ops.destroy(vk_recorded);
+   hk_cmd_buffer_ops.destroy(vk_pristine);
    vk_object_base_finish(&pool.vk.base);
    finish_mock_device(&dev);
 }
@@ -628,8 +838,10 @@ main(void)
    test_cmd_pool_lifo_and_caps();
    test_hk_cs_warm_dynarrays();
    test_cmd_buffer_pristine_and_release_bos();
+   test_reset_command_pool_and_pristine_skip();
    test_cmd_pending_pooling();
    test_compression_admission();
-   printf("hk_cmdpool_submit_comp: all tests passed\n");
+   printf("hk_cmdpool_submit_comp: all tests passed (sizeof(struct hk_cs)=%zu)\n",
+          sizeof(struct hk_cs));
    return 0;
 }

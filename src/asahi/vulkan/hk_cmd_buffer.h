@@ -4146,7 +4146,14 @@ hk_cs_destroy(struct hk_cs *cs)
    free(cs);
 }
 
-#define HK_CMD_POOL_CS_CACHE_MAX 4u
+/* Multi-pass frames routinely record dozens to ~100 render/compute streams per
+ * command pool before vkResetCommandPool(). Capping at 4 destroyed almost every
+ * hk_cs and its 8 dynarrays on every reset only to reallocate and regrow them
+ * next frame. The cache fills lazily to the pool's active stream count (typical
+ * warm hk_cs is ~4 KiB struct + a few KiB of dynarrays; each dynarray is
+ * capped at HK_CS_DYNARRAY_MAX_RETAIN and all entries are freed on trim,
+ * release-resources reset, or pool destruction). */
+#define HK_CMD_POOL_CS_CACHE_MAX 128u
 #define HK_CS_DYNARRAY_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -4180,6 +4187,18 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
+
+static inline void
+hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_cmd_pool *pool =
+      cmd && cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
+   hk_cs_recycle(pool, cs);
+}
+
+void hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
+                                  VkCommandBufferResetFlags flags,
+                                  bool already_reaped);
 
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd);
@@ -4235,7 +4254,7 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
           !cs->timestamp.end.handle && !cs->timestamp.start.handle) {
          hk_sync_forget_stream(cmd, cs);
          list_del(&cs->node);
-         hk_cs_destroy(cs);
+         hk_cs_recycle_for_cmd(cmd, cs);
       }
    }
 
