@@ -70,13 +70,4 @@ void hk_soft_as_write_property(VkCommandBuffer commandBuffer,
                                struct vk_acceleration_structure *as,
                                VkQueryType type, uint64_t dst);
 
-void hk_native_build_config(VkDevice device,
-                            struct vk_acceleration_structure_build_state *state);
-VkDeviceSize hk_get_as_size(VkDevice _device,
-                            const struct vk_acceleration_structure_build_state *state);
-VkDeviceSize hk_get_encode_scratch_size(VkDevice _device,
-                                        const struct vk_acceleration_structure_build_state *state);
-VkDeviceSize hk_update_scratch_size(VkDevice device,
-                                    const struct vk_acceleration_structure_build_state *state);
-
 #endif /* HK_ACCELERATION_STRUCTURE_H */
