@@ -437,7 +437,7 @@ test_agx3_slot_core_compact_tokens_and_overflow(void)
       CHECK(out[10].wait_mask == 0);
 
       bool drained[12] = {false};
-      agx3_slot_retire_at_cf(instrs, 12, 0, out, drained);
+      agx3_slot_cf_drains(instrs, 12, out, drained);
       CHECK(!drained[11]);
    }
 

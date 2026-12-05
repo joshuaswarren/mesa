@@ -60,7 +60,7 @@ extern "C" {
  * linear, so emission retires every outstanding generation before a
  * draining control-flow boundary (agx3_slot_cf_kind() in
  * agx3_pack_binary.c). Assignment starts the code after such a boundary from
- * an empty scoreboard, and agx3_slot_retire_at_cf() reports the drains. */
+ * an empty scoreboard, and agx3_slot_cf_drains() reports the drains. */
 enum agx3_slot_cf {
    AGX3_SLOT_CF_NONE = 0,
    /* Emission retires everything outstanding before this instruction. */
@@ -151,6 +151,7 @@ struct agx3_slot_instr {
 struct agx3_slot_result {
    uint8_t slot;       /* 1..nslots for async instructions, 0 otherwise */
    uint16_t wait_mask; /* bit (s-1) set => wait scoreboard slot s */
+   uint16_t pending_before; /* outstanding slots on entry, before this wait */
 };
 
 /* An asynchronous producer outside this instruction region. For example,
@@ -196,17 +197,10 @@ struct agx3_slot_live_range {
 bool agx3_slot_assign(const struct agx3_slot_instr *instrs, unsigned n,
                       unsigned nslots, struct agx3_slot_result *out);
 
-/*
- * After assignment: remove any wait on a generation that a control-flow
- * drain (instrs[i].cf) already retired, until a later producer reuses the
- * slot. entry_wait holds the slots pending on entry to the region. When
- * `drained` is not NULL, drained[i] is set when the drain before instrs[i]
- * retires a generation instrs[i] does not read; such a drain costs latency
- * that state carried across the branch would not.
- */
-void agx3_slot_retire_at_cf(const struct agx3_slot_instr *instrs, unsigned n,
-                            uint16_t entry_wait, struct agx3_slot_result *res,
-                            bool *drained);
+/* Report branches that retire an outstanding slot their condition doesn't
+ * read. Use assignment's incoming state, including the joined generations. */
+void agx3_slot_cf_drains(const struct agx3_slot_instr *instrs, unsigned n,
+                         const struct agx3_slot_result *res, bool *drained);
 
 /* Import pending results into the same scoreboard ledger as instructions.
  * For example, the G17P loader publishes packed constant-program inputs in

@@ -794,6 +794,8 @@ typedef struct {
     * how many loop entries kept results in flight, and how many wait
     * carriers it emitted inside loops (agx3_pack_program()). */
    bool agx3_loop_entry_drain_all;
+   /* Try keeping the state carried out of a proven all-break footer. */
+   bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
    /* Pack with an if's arms draining at their ends instead of joining, and

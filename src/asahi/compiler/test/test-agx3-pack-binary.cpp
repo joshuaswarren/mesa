@@ -21948,3 +21948,109 @@ TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
       EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
    }
 }
+
+TEST(AGX3Scoreboard, BreakEdgesRetainOnlyLiveGenerations)
+{
+   for (unsigned slots : {6u, 8u}) {
+      for (bool nested : {false, true}) {
+         for (bool can_break : {false, true}) {
+            struct agx3_slot_instr loop = {}, arm = {}, close = {};
+            struct agx3_slot_instr load = {}, branch = {}, read = {};
+            struct agx3_slot_instr backedge = {}, exit = {};
+            loop.cf_push = 1;
+            loop.cf_loop = true;
+            arm.cf_push = 1;
+            arm.cf_arm = true;
+            close.cf_pop = 1;
+            load.is_async = true;
+            load.preferred_slot = slots;
+            load.nr_dsts = 1;
+            load.dst[0] = 32;
+            branch.nr_srcs = 1;
+            branch.src[0] = 40;
+            if (can_break)
+               branch.cf_break = nested ? 2 : 1;
+            read.nr_srcs = 1;
+            read.src[0] = 32;
+            backedge.cf = AGX3_SLOT_CF_DRAIN;
+            exit.cf_pop = 1;
+
+            /* Both masks are possible when an inner arm can break. A branch
+             * with no break contributes no exit state. A break on the only
+             * active arm can skip the first read and the draining backedge.
+             */
+            std::vector<agx3_slot_instr> ins{loop};
+            if (nested)
+               ins.push_back(arm);
+            ins.push_back(load);
+            const unsigned at_branch = ins.size();
+            ins.push_back(branch);
+            ins.push_back(read);
+            if (nested)
+               ins.push_back(close);
+            ins.push_back(backedge);
+            ins.push_back(exit);
+            ins.push_back(read);
+
+            std::vector<agx3_slot_result> result(ins.size());
+            const unsigned mask = 1u << (slots - 1);
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch].pending_before, mask);
+            EXPECT_EQ(result[at_branch].wait_mask, 0u);
+            EXPECT_EQ(result[at_branch + 1].wait_mask, mask);
+            EXPECT_EQ(result.back().pending_before, can_break ? mask : 0u);
+            EXPECT_EQ(result.back().wait_mask, can_break ? mask : 0u);
+
+            /* The compare uses the SCS result itself. Its generation is
+             * consumed before the break snapshots the outgoing state.
+             */
+            ins[at_branch].src[0] = 32;
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch].wait_mask, mask);
+            EXPECT_EQ(result.back().pending_before, 0u);
+
+            /* A forced staging reuse on the same scoreboard slot must
+             * wait even if its register destination doesn't alias the load.
+             */
+            ins[at_branch].src[0] = 40;
+            ins[at_branch + 1].nr_srcs = 0;
+            ins[at_branch + 1].transient_slots = mask;
+            ASSERT_TRUE(agx3_slot_assign(ins.data(), ins.size(), slots,
+                                       result.data()));
+            EXPECT_EQ(result[at_branch + 1].wait_mask, mask);
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge)
+{
+   for (bool unconditional : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->agx3_join_all_break_footers = true;
+      agx_push_exec(b, 1);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *after = agx_test_block(b->shader);
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index result = agx_register(12, AGX_SIZE_32);
+      agx_device_load_to(&lb, result, base, agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      const agx_index r0l = agx_register(0, AGX_SIZE_16);
+      agx_break_if_icmp(&lb, r0l,
+                        unconditional ? r0l : agx_register(2, AGX_SIZE_16),
+                        1, false, AGX_ICOND_UEQ, after);
+      agx_jmp_exec_any(&lb, body);
+      agx_pop_exec(&lb, 1);
+
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_device_store(&ab, result, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(&ab);
+
+      ASSERT_FALSE(pack(b).empty());
+      EXPECT_EQ(agx3_native_stats.loop_cf_drains, unconditional ? 0u : 1u);
+   }
+}
