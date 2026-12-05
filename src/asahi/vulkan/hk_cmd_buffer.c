@@ -578,8 +578,9 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    util_dynarray_clear(&cmd->oq_ends);
 
    /* Reset the common state around the contiguous guarded graphics caches
-    * (g17p_ioto..g17p_spilled_rt_descs), the direct-draw fast-path payload
-    * arrays (ioto_bytes..dynbuf_ranges), and the guarded tail of `state`
+    * (g17p_ioto..g17p_spilled_rt_descs), the dynamic VI/SL storage owned by
+    * vk_dynamic_graphics_state_clear() plus the guarded direct-draw fast-path
+    * cache (_dynamic_vi..direct_draw_fast), and the guarded tail of `state`
     * (deferred_clear, pending_msaa_resolve, cs). */
    const size_t first =
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) -
@@ -588,12 +589,12 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) +
       sizeof(cmd->state.gfx.g17p_spilled_rt_descs) -
       offsetof(struct hk_cmd_buffer, state);
-   const size_t fast_payload =
-      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) -
+   const size_t gfx_tail =
+      offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) -
       offsetof(struct hk_cmd_buffer, state);
-   const size_t fast_payload_end =
-      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.dynbuf_ranges) +
-      sizeof(cmd->state.gfx.direct_draw_fast.dynbuf_ranges) -
+   const size_t gfx_tail_end =
+      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) +
+      sizeof(cmd->state.gfx.direct_draw_fast) -
       offsetof(struct hk_cmd_buffer, state);
    const size_t state_tail =
       offsetof(struct hk_cmd_buffer, state.deferred_clear) -
@@ -608,9 +609,17 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                  offsetof(struct hk_cmd_buffer, state.gfx.fast_link_fs) <
                     offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
                  "guarded graphics caches must sit inside [g17p_ioto, g17p_spilled_rt_descs]");
-   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast.ioto_bytes) >
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
-                 "the fast-path payload follows the native graphics caches");
+   static_assert(offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) >
+                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx._dynamic_sl) >
+                    offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) >
+                    offsetof(struct hk_cmd_buffer, state.gfx._dynamic_sl) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) +
+                    sizeof(cmd->state.gfx.direct_draw_fast) ==
+                    offsetof(struct hk_cmd_buffer, state.gfx) +
+                       sizeof(cmd->state.gfx),
+                 "_dynamic_vi, _dynamic_sl, and direct_draw_fast must sit contiguously at the tail of state.gfx");
    static_assert(offsetof(struct hk_cmd_buffer, state.deferred_clear_count) <
                     offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
                  offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) >
@@ -619,9 +628,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                     offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve),
                  "deferred_clear, pending_msaa_resolve, and cs must sit at the tail of state");
    memset(&cmd->state, 0, first);
-   memset((char *)&cmd->state + end, 0, fast_payload - end);
-   memset((char *)&cmd->state + fast_payload_end, 0,
-          state_tail - fast_payload_end);
+   memset((char *)&cmd->state + end, 0, gfx_tail - end);
+   memset((char *)&cmd->state + gfx_tail_end, 0, state_tail - gfx_tail_end);
+   cmd->state.gfx.direct_draw_fast.valid = false;
+   cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.gfx.g17p_bind_tail.valid = false;
    cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;

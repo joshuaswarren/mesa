@@ -949,8 +949,13 @@ test_partial_reset_and_cs_create_poisoning(void)
    cmd->state.gfx.fast_link_fs.app_color_written = 0x1;
    memset(&cmd->state.gfx.direct_draw_fast.dynbuf_ranges, 0x66,
           sizeof(cmd->state.gfx.direct_draw_fast.dynbuf_ranges));
+   cmd->state.gfx.direct_draw_fast.dyn_generation = 0x12345678ull;
    cmd->state.gfx.direct_draw_fast.dynbuf_range_count = 3;
    cmd->state.gfx.direct_draw_fast.valid = true;
+   cmd->state.gfx.direct_draw_fast.unsupported_linked_vs =
+      (const struct hk_linked_shader *)(uintptr_t)0x9999;
+   cmd->state.gfx._dynamic_vi.bindings[0].stride = 0x44;
+   cmd->state.gfx._dynamic_sl.grid_size.width = 4;
    cmd->state.deferred_clear_count = 2;
    memset(&cmd->state.deferred_clear, 0x77, sizeof(cmd->state.deferred_clear));
    cmd->state.pending_msaa_resolve.cs = (struct hk_cs *)(uintptr_t)0x100;
@@ -977,10 +982,15 @@ test_partial_reset_and_cs_create_poisoning(void)
    assert(!cmd->state.gfx.fast_link_fs.valid);
    assert(cmd->state.gfx.fast_link_fs.color_written == 0);
    assert(cmd->state.gfx.fast_link_fs.app_color_written == 0);
-   assert(cmd->state.gfx.direct_draw_fast.dynbuf_range_count == 0);
    assert(!cmd->state.gfx.direct_draw_fast.valid);
+   assert(cmd->state.gfx.direct_draw_fast.unsupported_linked_vs == NULL);
+   assert(cmd->state.gfx.direct_draw_fast.dyn_generation == 0x12345678ull);
+   assert(cmd->state.gfx.direct_draw_fast.dynbuf_range_count == 3);
    assert(((const uint8_t *)&cmd->state.gfx.direct_draw_fast.dynbuf_ranges)[0] ==
           0x66);
+   /* Unused _dynamic_vi / _dynamic_sl storage is not redundantly zeroed. */
+   assert(cmd->state.gfx._dynamic_vi.bindings[0].stride == 0x44);
+   assert(cmd->state.gfx._dynamic_sl.grid_size.width == 4);
    assert(cmd->state.deferred_clear_count == 0);
    assert(((const uint8_t *)&cmd->state.deferred_clear[0])[0] == 0x77);
    assert(cmd->state.pending_msaa_resolve.cs == NULL);
@@ -989,6 +999,81 @@ test_partial_reset_and_cs_create_poisoning(void)
    assert(!cmd->state.cs.cdm_barrier_full_needed);
    assert(!cmd->state.cs.cdm_stream_has_images);
    assert(cmd->state.cs.descriptors.generation == 42);
+
+   /* When dynamic VI or sample locations were active, reset clears them. */
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   BITSET_SET(vk_cmd->dynamic_graphics_state.set, MESA_VK_DYNAMIC_VI);
+   BITSET_SET(vk_cmd->dynamic_graphics_state.set,
+              MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS);
+   cmd->state.gfx._dynamic_vi.bindings_valid = 1;
+   cmd->state.gfx._dynamic_vi.bindings[0].stride = 32;
+   cmd->state.gfx._dynamic_sl.per_pixel = 4;
+   cmd->state.gfx._dynamic_sl.grid_size.width = 2;
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(cmd->state.gfx._dynamic_vi.bindings_valid == 0);
+   assert(cmd->state.gfx._dynamic_vi.bindings[0].stride == 0);
+   assert(cmd->state.gfx._dynamic_sl.per_pixel == 0);
+   assert(cmd->state.gfx._dynamic_sl.grid_size.width == 0);
+
+   /* vk_dynamic_graphics_state_copy() disjoint and overlapping paths. */
+   struct vk_dynamic_graphics_state src;
+   vk_dynamic_graphics_state_init(&src);
+   struct vk_vertex_input_state src_vi = { 0 };
+   struct vk_sample_locations_state src_sl = { 0 };
+   src.vi = &src_vi;
+   src.ms.sample_locations = &src_sl;
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   src.ia.primitive_topology = MESA_PRIM_TRIANGLE_STRIP;
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   src.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+   src.vp.viewport_count = 1;
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   src.vp.viewports[0] = (VkViewport){ .width = 1280.0f, .height = 720.0f, .maxDepth = 1.0f };
+   src.vertex_input_robustness = 1;
+
+   struct vk_dynamic_graphics_state *dst = &vk_cmd->dynamic_graphics_state;
+   assert(dst->generation == 0);
+   /* Empty src is a no-op. */
+   struct vk_dynamic_graphics_state empty;
+   vk_dynamic_graphics_state_init(&empty);
+   vk_dynamic_graphics_state_copy(dst, &empty);
+   assert(dst->generation == 0 && BITSET_IS_EMPTY(dst->set));
+
+   /* Disjoint copy (first pipeline bind after reset). */
+   vk_dynamic_graphics_state_copy(dst, &src);
+   assert(dst->generation == 1);
+   assert(dst->ia.primitive_topology == MESA_PRIM_TRIANGLE_STRIP);
+   assert(dst->rs.cull_mode == VK_CULL_MODE_BACK_BIT);
+   assert(dst->vp.viewport_count == 1 && dst->vp.viewports[0].width == 1280.0f);
+   assert(dst->vertex_input_robustness == 1);
+   assert(BITSET_TEST(dst->set, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY));
+   assert(BITSET_TEST(dst->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+
+   /* Overlapping identical copy must not bump generation or dirty bits. */
+   vk_dynamic_graphics_state_clear_dirty(dst);
+   BITSET_ZERO(dst->changed_since_pipeline_bind);
+   vk_dynamic_graphics_state_copy(dst, &src);
+   assert(dst->generation == 1);
+   assert(BITSET_IS_EMPTY(dst->dirty));
+   assert(BITSET_IS_EMPTY(dst->changed_since_pipeline_bind));
+
+   /* Overlapping delta copy marks only changed fields dirty and bumps generation once. */
+   src.rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   src.vp.viewports[0].width = 1920.0f;
+   vk_dynamic_graphics_state_copy(dst, &src);
+   assert(dst->generation == 2);
+   assert(dst->rs.cull_mode == VK_CULL_MODE_FRONT_BIT);
+   assert(dst->vp.viewports[0].width == 1920.0f);
+   assert(!BITSET_TEST(dst->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY));
+   assert(BITSET_TEST(dst->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(BITSET_TEST(dst->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+   assert(BITSET_TEST(dst->changed_since_pipeline_bind, MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(BITSET_TEST(dst->changed_since_pipeline_bind, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+   /* Clean up dynamic state back to defaults before subsequent subtests. */
+   vk_dynamic_graphics_state_clear(dst);
+   assert(dst->generation == 0 && BITSET_IS_EMPTY(dst->set));
 
    /* When used_cs is true, reset clears all of state.cs and clears used_cs. */
    cmd->g17p_pristine = false;

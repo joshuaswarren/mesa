@@ -18368,6 +18368,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->push_inline_imm = false;
    fast->inline_push_loader = NULL;
    fast->dynbuf_bypass_ready = false;
+   fast->push_range_count = 0;
+   fast->dynbuf_range_count = 0;
 
    const enum agx_chip chip = dev->dev.chip;
    const bool is_native_agx3 = agx_chip_native_agx3(chip);
