@@ -71,6 +71,7 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint32_t gpu_gen,
    u_rwlock_init(&f->dev.host_alias.patch_lock);
 
    f->pool.vk.base.device = &f->dev.vk;
+   list_inithead(&f->pool.free_cs);
    f->cmd.vk.base.device = &f->dev.vk;
    f->cmd.vk.pool = &f->pool.vk;
    f->cmd.sparse_sites = UTIL_DYNARRAY_INIT;
@@ -86,6 +87,10 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint32_t gpu_gen,
 static void
 fixture_fini(struct fixture *f)
 {
+   list_for_each_entry_safe(struct hk_cs, cs, &f->pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
    util_dynarray_fini(&f->cmd.sparse_sites);
    u_rwlock_destroy(&f->dev.host_alias.patch_lock);
 }
