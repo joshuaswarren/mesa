@@ -434,12 +434,12 @@ void ail_make_miptree(struct ail_layout *layout);
 
 void ail_detile(void *_tiled, void *_linear,
                 const struct ail_layout *tiled_layout, unsigned level,
-                unsigned linear_pitch_B, unsigned sx_px, unsigned sy_px,
+                size_t linear_pitch_B, unsigned sx_px, unsigned sy_px,
                 unsigned width_px, unsigned height_px);
 
 void ail_tile(void *_tiled, void *_linear,
               const struct ail_layout *tiled_layout, unsigned level,
-              unsigned linear_pitch_B, unsigned sx_px, unsigned sy_px,
+              size_t linear_pitch_B, unsigned sx_px, unsigned sy_px,
               unsigned width_px, unsigned height_px);
 
 /* Define aliases for the subset formats that are accessible in the ISA. These

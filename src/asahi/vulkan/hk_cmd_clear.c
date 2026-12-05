@@ -172,7 +172,9 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             uint32_t word = (uint32_t)ail_tile_mode_solid(format);
             const uint32_t meta_w = ail_metadata_width_tl(layout, level);
             const uint32_t meta_h = ail_metadata_height_tl(layout, level);
-            const uint64_t meta_level_tl = (uint64_t)meta_w * meta_h;
+            const uint64_t meta_level_tl =
+               (uint64_t)util_next_power_of_two(meta_w) *
+               util_next_power_of_two(meta_h);
             struct ail_tile tilesize = layout->tilesize_el[level];
             const uint32_t meta_tile_h_log2 =
                util_logbase2(ail_metadata_tile(layout).height_el);

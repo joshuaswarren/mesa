@@ -2491,7 +2491,10 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
 
-   if ((tiled && !copy_memcpy && src_pitch > UINT32_MAX) ||
+   if ((tiled && !copy_memcpy &&
+        ((uint64_t)(size_t)src_pitch != src_pitch ||
+         (extent.height > 1 &&
+          src_pitch > (uint64_t)SIZE_MAX / (extent.height - 1)))) ||
        (copy_memcpy && (uint64_t)(size_t)level_size != level_size))
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -2515,7 +2518,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
                    (size_t)extent.width * blocksize_B);
          }
       } else {
-         ail_tile(dst, (void *)src, layout, level, (unsigned)src_pitch,
+         ail_tile(dst, (void *)src, layout, level, (size_t)src_pitch,
                   offset.x, offset.y, extent.width, extent.height);
       }
    }
@@ -2587,7 +2590,10 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    bool tiled = ail_is_level_twiddled_uncompressed(
       layout, info->imageSubresource.mipLevel);
 
-   if ((tiled && !copy_memcpy && dst_pitch > UINT32_MAX) ||
+   if ((tiled && !copy_memcpy &&
+        ((uint64_t)(size_t)dst_pitch != dst_pitch ||
+         (extent.height > 1 &&
+          dst_pitch > (uint64_t)SIZE_MAX / (extent.height - 1)))) ||
        (copy_memcpy && (uint64_t)(size_t)dst_layer_stride != dst_layer_stride))
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -2613,7 +2619,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
          }
       } else {
          ail_detile((void *)src, dst, layout, info->imageSubresource.mipLevel,
-                    (unsigned)dst_pitch, offset.x, offset.y, extent.width,
+                    (size_t)dst_pitch, offset.x, offset.y, extent.width,
                     extent.height);
       }
    }
@@ -2787,10 +2793,10 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                   src_x_start;
 
                ail_detile((void *)src, temp_tile, src_layout, src_level,
-                          (unsigned)temp_pitch, src_x_start, src_y_start, width,
+                          (size_t)temp_pitch, src_x_start, src_y_start, width,
                           height);
                ail_tile(dst, temp_tile, dst_layout, dst_level,
-                        (unsigned)temp_pitch, dst_x_start, dst_y_start, width,
+                        (size_t)temp_pitch, dst_x_start, dst_y_start, width,
                         height);
             }
          }
