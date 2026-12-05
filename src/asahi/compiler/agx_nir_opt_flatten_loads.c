@@ -358,10 +358,11 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
              intr->intrinsic != nir_intrinsic_load_global_constant)
             cost->data_loads++;
 
+         if (intr->intrinsic == nir_intrinsic_load_global_constant)
+            cost->has_const_global = true;
+
          if (load_needs_redirect(shader, intr)) {
             cost->redirects++;
-            if (intr->intrinsic == nir_intrinsic_load_global_constant)
-               cost->has_const_global = true;
          } else if (!(is_redirectable_load(intr) &&
                       (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)) &&
                     !nir_instr_can_speculate(instr)) {

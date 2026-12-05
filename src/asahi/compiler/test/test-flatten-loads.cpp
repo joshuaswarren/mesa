@@ -1232,3 +1232,43 @@ TEST_F(FlattenLoadsKeeps, BurstRequiresContiguousRun)
    nir_validate_shader(b.shader, "burst_noncontiguous");
    ralloc_free(b.shader);
 }
+
+TEST_F(FlattenLoadsKeeps, DivergentBurstLeavesMixedSpeculatableConstGlobalGuarded)
+{
+   /* Four contiguous divergent arms each containing one ordinary data load and
+    * one speculatable load_global_constant must stay guarded: the constant
+    * load bypasses load_needs_redirect() but still counts as a constant-buffer
+    * read that the burst path must not hoist before its guard. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "burst_mixed_spec_const");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *data_base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+   nir_def *const_base = nir_load_preamble(&b, 1, 64, .base = 12);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+
+   const enum gl_access_qualifier spec = (enum gl_access_qualifier)(
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, gid, 16 + k));
+      nir_def *daddr = nir_iadd(
+         &b, data_base,
+         nir_u2u64(&b, nir_imul_imm(&b, nir_iadd_imm(&b, gid, k), 4)));
+      nir_def *caddr = nir_iadd_imm(&b, const_base, k * 4);
+      nir_def *dv = nir_load_global(&b, 1, 32, daddr, .align_mul = 4);
+      nir_def *cv = nir_load_global_constant(&b, 1, 32, caddr,
+                                             .access = spec, .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, dv, cv);
+      nir_push_else(&b, nif);
+      nir_def *z = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+      acc = nir_iadd(&b, acc, nir_if_phi(&b, sum, z));
+   }
+   nir_store_global(&b, acc, out, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   EXPECT_EQ(count_ifs(b.shader), 4u);
+   nir_validate_shader(b.shader, "burst_mixed_spec_const");
+   ralloc_free(b.shader);
+}
