@@ -587,6 +587,69 @@ match_ne_const(nir_def *cond, nir_def *idx, uint32_t cval, bool *is_eq_out)
    return false;
 }
 
+static bool
+is_k_shr1(nir_def *def, nir_def *k_def, nir_def *j_init)
+{
+   def = strip_mov(def);
+   if (!def || def->num_components != 1 || def->bit_size != 32)
+      return false;
+   if (def == strip_mov(j_init))
+      return true;
+   if (nir_def_instr(def)->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   return (alu->op == nir_op_ushr || alu->op == nir_op_ishr) &&
+          strip_mov(alu->src[0].src.ssa) == strip_mov(k_def) &&
+          is_const_u32_alu_src(&alu->src[1], 1);
+}
+
+/* Match scalar 1-bit guard condition equivalent to `(k >> 1) != 0` across all
+ * uint32 values of `k` (i.e. `j != 0`, `0u < j`, `j >= 1u`, `k >= 2u`, `1u < k`
+ * with any number of scalar `inot` layers). */
+static bool
+match_j_guard_cond(nir_def *cond, nir_def *k_def, nir_def *j_init)
+{
+   bool neg = false;
+   cond = strip_mov(cond);
+   while (cond && cond->num_components == 1 && cond->bit_size == 1 &&
+          nir_def_instr(cond)->type == nir_instr_type_alu &&
+          nir_instr_as_alu(nir_def_instr(cond))->op == nir_op_inot) {
+      neg = !neg;
+      cond = strip_mov(nir_instr_as_alu(nir_def_instr(cond))->src[0].src.ssa);
+   }
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1 ||
+       nir_def_instr(cond)->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+   if (alu->op == nir_op_ine || alu->op == nir_op_ieq) {
+      if ((alu->op == nir_op_ine) == neg)
+         return false;
+      for (unsigned s = 0; s < 2; s++) {
+         if (is_k_shr1(alu->src[s].src.ssa, k_def, j_init) &&
+             is_const_u32_alu_src(&alu->src[1 - s], 0))
+            return true;
+      }
+      return false;
+   }
+   if (alu->op == nir_op_ult || alu->op == nir_op_uge) {
+      bool is_ge = (alu->op == nir_op_uge) != neg;
+      if (is_ge) {
+         /* `j >= 1u` or `k >= 2u` */
+         return (is_k_shr1(alu->src[0].src.ssa, k_def, j_init) &&
+                 is_const_u32_alu_src(&alu->src[1], 1)) ||
+                (strip_mov(alu->src[0].src.ssa) == strip_mov(k_def) &&
+                 is_const_u32_alu_src(&alu->src[1], 2));
+      } else {
+         /* `0u < j` or `1u < k` */
+         return (is_const_u32_alu_src(&alu->src[0], 0) &&
+                 is_k_shr1(alu->src[1].src.ssa, k_def, j_init)) ||
+                (is_const_u32_alu_src(&alu->src[0], 1) &&
+                 strip_mov(alu->src[1].src.ssa) == strip_mov(k_def));
+      }
+   }
+   return false;
+}
+
 /* Verify that `def_a` and `def_b` are structurally isomorphic pure DAGs of
  * loop-invariant leaves (dominating `init_block`) parameterized solely by
  * `idx_a` vs `idx_b`. */
@@ -1276,6 +1339,7 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
 
    /* Find `j_loop` and `k` break inside `k_loop` (allowing optional `if (k>>1 != 0)`). */
    nir_loop *j_loop = NULL;
+   nir_if *j_guard_if = NULL;
    nir_block *k_break_blk = NULL;
    foreach_list_typed(nir_cf_node, n, node, &k_loop->body) {
       if (n->type == nir_cf_node_loop) {
@@ -1309,6 +1373,7 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
             }
             if (!j_loop)
                return false;
+            j_guard_if = nif;
          } else {
             return false;
          }
@@ -1334,6 +1399,9 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
    if ((jn->op != nir_op_ushr && jn->op != nir_op_ishr) ||
        strip_mov(jn->src[0].src.ssa) != &j_phi->def ||
        !is_const_u32_alu_src(&jn->src[1], 1))
+      return false;
+   if (j_guard_if &&
+       !match_j_guard_cond(j_guard_if->condition.ssa, &k_phi->def, j_init))
       return false;
 
    nir_loop *i_loop = NULL;
