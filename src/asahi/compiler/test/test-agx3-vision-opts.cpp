@@ -2487,6 +2487,251 @@ TEST(AGX3VisionOpts, SharedIndexSortBoolBcselVectorConst)
    ralloc_free(s);
 }
 
+TEST(AGX3VisionOpts, SharedIndexSortMergePhiAfterSort)
+{
+   /* A merge phi in after_sort_blk referencing only pre-sort constants across
+    * p_ge2_if must reject the rewrite instead of being turned into undef by
+    * nir_cf_node_remove(sort_outer_node). */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+
+   nir_loop *k_loop = NULL;
+   nir_def *p_def = NULL;
+   nir_intrinsic_instr *store_global = NULL;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_global)
+            store_global = nir_instr_as_intrinsic(instr);
+      }
+   }
+   ASSERT_NE(store_global, nullptr);
+   unsigned loop_idx = 0;
+   foreach_list_typed(nir_cf_node, n, node, &wg0_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         if (loop_idx == 2)
+            k_loop = nir_cf_node_as_loop(n);
+         loop_idx++;
+      }
+   }
+   ASSERT_NE(k_loop, nullptr);
+   /* Extract p_def from the k_loop break condition (ult(p_def, kv)). */
+   foreach_list_typed(nir_cf_node, n, node, &k_loop->body) {
+      if (n->type == nir_cf_node_if) {
+         nir_alu_instr *cmp =
+            nir_instr_as_alu(nir_def_instr(nir_cf_node_as_if(n)->condition.ssa));
+         p_def = cmp->src[0].src.ssa;
+         break;
+      }
+   }
+   ASSERT_NE(p_def, nullptr);
+
+   /* Wrap k_loop in `if (P >= 2)` and attach a merge phi of pre-sort constants. */
+   nir_builder b = nir_builder_at(nir_before_cf_node(&k_loop->cf_node));
+   nir_def *c_one = nir_imm_int(&b, 1);
+   nir_def *c_zero = nir_imm_int(&b, 0);
+   nir_if *p_ge2 = nir_push_if(&b, nir_uge_imm(&b, p_def, 2));
+   nir_pop_if(&b, p_ge2);
+   nir_cf_list extracted;
+   nir_cf_extract(&extracted, nir_before_cf_node(&k_loop->cf_node),
+                  nir_after_cf_node(&k_loop->cf_node));
+   nir_cf_reinsert(&extracted, nir_before_cf_list(&p_ge2->then_list));
+   b.cursor = nir_after_cf_node(&p_ge2->cf_node);
+   nir_def *did_sort = nir_if_phi(&b, c_one, c_zero);
+   b.cursor = nir_before_instr(&store_global->instr);
+   nir_src_rewrite(&store_global->src[0],
+                   nir_iadd(&b, store_global->src[0].ssa, did_sort));
+   nir_validate_shader(s, "shared_index_sort_merge_phi_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_merge_phi_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortUnaryBreakCond)
+{
+   /* A 1-source unary ALU op (i2b) as the init_loop break condition must be
+    * rejected before reading alu->src[1]. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_loop *init_loop = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &wg0_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         init_loop = nir_cf_node_as_loop(n);
+         break;
+      }
+   }
+   ASSERT_NE(init_loop, nullptr);
+   nir_block *hdr = nir_loop_first_block(init_loop);
+   nir_if *brk_if = nir_cf_node_as_if(nir_cf_node_next(&hdr->cf_node));
+   nir_phi_instr *iv = nir_instr_as_phi(nir_block_first_instr(hdr));
+   nir_builder b = nir_builder_at(nir_after_block(hdr));
+   nir_src_rewrite(&brk_if->condition, nir_i2b(&b, &iv->def));
+   nir_validate_shader(s, "shared_index_sort_unary_break_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_unary_break_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortSwizzledExtLoadOffset)
+{
+   /* Post-sort load_shared with ishl(local_invocation_id.y, 2) (swizzled vector
+    * ALU source) must be rejected so swizzle[0] is not dropped and a vector is
+    * not installed on scalar load_shared->src[0]. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_intrinsic_instr *ext_load = NULL;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_shared)
+            ext_load = nir_instr_as_intrinsic(instr);
+      }
+   }
+   ASSERT_NE(ext_load, nullptr);
+   nir_builder b = nir_builder_at(nir_before_instr(&ext_load->instr));
+   nir_def *lid3 = nir_load_local_invocation_id(&b);
+   nir_alu_instr *shl = nir_alu_instr_create(s, nir_op_ishl);
+   nir_def_init(&shl->instr, &shl->def, 1, 32);
+   shl->src[0].src = nir_src_for_ssa(lid3);
+   shl->src[0].swizzle[0] = 1;
+   shl->src[1].src = nir_src_for_ssa(nir_imm_int(&b, 2));
+   nir_builder_instr_insert(&b, &shl->instr);
+   nir_src_rewrite(&ext_load->src[0], &shl->def);
+   nir_validate_shader(s, "shared_index_sort_swizzled_ext_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_swizzled_ext_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortVectorBoundInInitLoop)
+{
+   /* Comparing init_loop iv against a swizzled vector ALU source (u32x4.y)
+    * must be rejected so a vector n_def is never passed to nir_push_if. */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_loop *init_loop = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &wg0_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         init_loop = nir_cf_node_as_loop(n);
+         break;
+      }
+   }
+   ASSERT_NE(init_loop, nullptr);
+   nir_block *hdr = nir_loop_first_block(init_loop);
+   nir_if *brk_if = nir_cf_node_as_if(nir_cf_node_next(&hdr->cf_node));
+   nir_phi_instr *iv = nir_instr_as_phi(nir_block_first_instr(hdr));
+   nir_builder b = nir_builder_at(nir_after_block(hdr));
+   nir_def *vec4 = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .range = 24);
+   nir_alu_instr *cmp = nir_alu_instr_create(s, nir_op_uge);
+   nir_def_init(&cmp->instr, &cmp->def, 1, 1);
+   cmp->src[0].src = nir_src_for_ssa(&iv->def);
+   cmp->src[1].src = nir_src_for_ssa(vec4);
+   cmp->src[1].swizzle[0] = 1;
+   nir_builder_instr_insert(&b, &cmp->instr);
+   nir_src_rewrite(&brk_if->condition, &cmp->def);
+   nir_validate_shader(s, "shared_index_sort_vec_bound_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_vec_bound_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortReturnInsideSort)
+{
+   /* An unexpected nir_jump_return inside sort_outer_node must reject the
+    * rewrite instead of being silently deleted by nir_cf_node_remove(). */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_loop *k_loop = NULL;
+   unsigned loop_idx = 0;
+   foreach_list_typed(nir_cf_node, n, node, &wg0_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         if (loop_idx == 2)
+            k_loop = nir_cf_node_as_loop(n);
+         loop_idx++;
+      }
+   }
+   ASSERT_NE(k_loop, nullptr);
+   nir_block *k_last = nir_loop_last_block(k_loop);
+   nir_builder b = nir_builder_at(nir_after_block(k_last));
+   nir_jump(&b, nir_jump_return);
+   nir_validate_shader(s, "shared_index_sort_return_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_return_after");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortJumpInInitHeader)
+{
+   /* A break-terminated init_loop header makes init_body unreachable and must
+    * be rejected by match_simple_shared_fill_loop(). */
+   nir_shader *s = build_shared_index_sort_shader(false, false, false, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_if *wg0_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+      if (n->type == nir_cf_node_if) {
+         wg0_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(wg0_if, nullptr);
+   nir_loop *init_loop = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &wg0_if->then_list) {
+      if (n->type == nir_cf_node_loop) {
+         init_loop = nir_cf_node_as_loop(n);
+         break;
+      }
+   }
+   ASSERT_NE(init_loop, nullptr);
+   nir_block *hdr = nir_loop_first_block(init_loop);
+   nir_builder b = nir_builder_at(nir_after_block(hdr));
+   nir_jump(&b, nir_jump_break);
+   nir_validate_shader(s, "shared_index_sort_init_hdr_jump_before");
+
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_init_hdr_jump_after");
+   ralloc_free(s);
+}
+
 TEST(AGX3VisionOpts, FoldAlignedLowMaskAndDisjointMaskSum)
 {
    /* Collapse ((row * 100 + cx) & ~3) + ((row * 100 + cx) & 3) and the
