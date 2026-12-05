@@ -91,6 +91,26 @@ load_sysval_indirect(nir_builder *b, unsigned dim, unsigned bitsize,
    }
 }
 
+static nir_def *
+load_sysval_indirect_clamped(nir_builder *b, unsigned dim, unsigned bitsize,
+                             uint8_t table, void *base, nir_def *offset_el,
+                             unsigned count)
+{
+   assert(count > 0);
+   nir_scalar scalar = nir_scalar_resolved(offset_el, 0);
+   unsigned stride = (dim * bitsize) / 8;
+
+   if (nir_scalar_is_const(scalar)) {
+      const unsigned slot = MIN2(nir_scalar_as_uint(scalar), count - 1);
+      return load_sysval(b, dim, bitsize, table,
+                         (uintptr_t)base + (slot * stride));
+   }
+
+   nir_def *clamped =
+      nir_umin(b, nir_u2u32(b, offset_el), nir_imm_int(b, count - 1));
+   return load_sysval_indirect(b, dim, bitsize, table, base, clamped);
+}
+
 static unsigned
 stage_table(nir_builder *b)
 {
@@ -149,8 +169,9 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
       return load_texture_handle(b, intr, &s->texture_base,
                                  texture_descriptor_size);
    case nir_intrinsic_load_sampler_handle_agx:
-      return load_sysval_indirect(b, 1, 16, stage_table(b), &s->sampler_handle,
-                                  intr->src[0].ssa);
+      return load_sysval_indirect_clamped(b, 1, 16, stage_table(b),
+                                          &s->sampler_handle,
+                                          intr->src[0].ssa, PIPE_MAX_SAMPLERS);
    case nir_intrinsic_load_vbo_base_agx:
       return load_sysval_indirect(b, 1, 64, AGX_SYSVAL_TABLE_ROOT,
                                   &u->attrib_base, intr->src[0].ssa);
@@ -244,44 +265,67 @@ struct lower_sysvals_config {
    unsigned texture_descriptor_size;
 };
 
+static nir_def *
+lod_bias_sampler_index(nir_builder *b, nir_tex_instr *tex)
+{
+   const int offset_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
+   if (offset_idx >= 0) {
+      nir_def *idx = nir_u2u32(b, tex->src[offset_idx].src.ssa);
+      if (tex->sampler_index)
+         idx = nir_iadd_imm(b, idx, tex->sampler_index);
+      return idx;
+   }
+
+   const int handle_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (handle_idx >= 0) {
+      nir_scalar handle = nir_scalar_chase_movs(
+         nir_get_scalar(tex->src[handle_idx].src.ssa, 0));
+      if (nir_scalar_is_alu(handle) &&
+          nir_scalar_alu_op(handle) == nir_op_u2u64)
+         handle = nir_scalar_chase_alu_src(handle, 0);
+
+      nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(handle.def);
+      if (handle.comp == 0 && load &&
+          load->intrinsic == nir_intrinsic_load_sampler_handle_agx)
+         return nir_u2u32(b, load->src[0].ssa);
+   }
+
+   return nir_imm_int(b, tex->sampler_index);
+}
+
+static bool
+lower_lod_bias(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_lod_bias)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   struct agx_stage_uniforms *s = NULL;
+   nir_def *idx = lod_bias_sampler_index(b, tex);
+   nir_def *replacement = load_sysval_indirect_clamped(
+      b, 1, 16, stage_table(b), s->lod_bias, idx, PIPE_MAX_SAMPLERS);
+   nir_def_replace(&tex->def, replacement);
+   return true;
+}
+
 static bool
 lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
 {
    const struct lower_sysvals_config *config = data;
-   b->cursor = nir_before_instr(instr);
-   nir_def *old;
-   nir_def *replacement = NULL;
-
-   if (instr->type == nir_instr_type_intrinsic) {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      old = &intr->def;
-      replacement = lower_intrinsic(b, intr, config->lower_draw_params,
-                                    config->texture_descriptor_size);
-   } else if (instr->type == nir_instr_type_tex) {
-      nir_tex_instr *tex = nir_instr_as_tex(instr);
-      old = &tex->def;
-
-      if (tex->op != nir_texop_lod_bias)
-         return false;
-
-      struct agx_stage_uniforms *s = NULL;
-
-      int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
-      if (src_idx >= 0) {
-         replacement = load_sysval_indirect(
-            b, 1, 16, stage_table(b), s->lod_bias, tex->src[src_idx].src.ssa);
-      } else {
-         replacement = load_sysval(b, 1, 16, stage_table(b),
-                                   (uintptr_t)&s->lod_bias[tex->sampler_index]);
-      }
-   }
-
-   if (replacement != NULL) {
-      nir_def_rewrite_uses(old, replacement);
-      return true;
-   } else {
+   if (instr->type != nir_instr_type_intrinsic)
       return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   nir_def *replacement = lower_intrinsic(b, intr, config->lower_draw_params,
+                                          config->texture_descriptor_size);
+   if (replacement != NULL) {
+      nir_def_rewrite_uses(&intr->def, replacement);
+      return true;
    }
+   return false;
 }
 
 /* Step 2: Record system value loads */
@@ -533,7 +577,12 @@ agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
       .texture_descriptor_size = texture_descriptor_size,
    };
 
-   bool progress = nir_shader_instructions_pass(
+   /* Lower nir_texop_lod_bias before lowering intrinsics so sampler handles
+    * originating from nir_intrinsic_load_sampler_handle_agx are still visible.
+    */
+   bool progress = nir_shader_tex_pass(shader, lower_lod_bias,
+                                       nir_metadata_control_flow, NULL);
+   progress |= nir_shader_instructions_pass(
       shader, lower_sysvals, nir_metadata_control_flow, &config);
 
    shader->info.stage = phys_stage;
