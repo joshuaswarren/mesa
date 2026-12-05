@@ -101,6 +101,8 @@ struct hk_pack_member {
 struct hk_pack_limits {
    /* Compute attachments one command may carry. */
    uint32_t max_attachments;
+   /* Per-packet launch count cap; 0 uses HK_PACK_MAX_DISPATCHES. */
+   uint32_t max_dispatches;
    /* Bytes a packet needs beyond its members' streams. */
    size_t overhead;
    /* Per-packet static thread-instruction budget; 0 uses

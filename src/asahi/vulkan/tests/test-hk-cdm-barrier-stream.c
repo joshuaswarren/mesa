@@ -353,20 +353,68 @@ test_full_word_and_overrides(void)
    fixture_fini(&f);
 }
 
-/* Non-AGX2 command streams (G18G/HAL300) and open graphics batches must end
- * the compute stream at pipeline barriers instead of keeping it open. */
+/* Non-M5 HAL300 (G18G) keeps open unsealed compute streams alive across
+ * non-host pipeline barriers without AGX2 narrowing state, while sealed/empty
+ * streams, pending immediate writes, end timestamps, host barriers,
+ * fullcdmbarrier, and open graphics batches still end the compute stream. */
 static void
 test_stream_open_limits(void)
 {
    struct fixture f;
-   VkMemoryBarrier2 mb;
+   VkMemoryBarrier2 mb, mb_broad, mb_host;
    VkDependencyInfo dep = make_ssbo_dep(&mb);
+   VkDependencyInfo dep_broad = make_broad_dep(&mb_broad);
+   mb_host = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   VkDependencyInfo dep_host = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_host,
+   };
 
-   /* G18G uses HAL300 command streams outside agx_chip_native_or_m5(). */
+   /* G18G open unsealed stream stays open across compute/general barriers. */
    fixture_init(&f, AGX_CHIP_G18G, 18, 0);
    f.cs.stats.cmds = 1;
-   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
    assert(!f.cmd.state.cs.cdm_barrier_pending);
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_broad));
+   assert(!f.cmd.state.cs.cdm_barrier_pending);
+
+   /* Host access, sealed stream, empty stream, imm_writes, end timestamp,
+    * open graphics batch, and FULLCDMBARRIER still close the G18G stream. */
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep_host));
+   assert(f.cs.cdm_barrier_split);
+   f.cs.cdm_barrier_split = false;
+   f.cs.g18_dispatch_sealed = true;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(!hk_cdm_visibility_flush_needed(&f.dev, &f.cs, false));
+   f.cs.g18_dispatch_sealed = false;
+
+   f.cs.stats.cmds = 0;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.stats.cmds = 1;
+
+   f.cs.imm_writes.size = sizeof(uint64_t);
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.imm_writes.size = 0;
+
+   f.cs.timestamp.end.handle = 1;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cs.timestamp.end.handle = 0;
+
+   struct hk_cs g18_gfx = {0};
+   f.cmd.current_cs.gfx = &g18_gfx;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   f.cmd.current_cs.gfx = NULL;
+
+   f.dev.perftest = HK_PERF_FULLCDMBARRIER;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(f.cs.cdm_barrier_split);
    fixture_fini(&f);
 
    /* Open graphics batch on AGX2 must also end the compute stream. */
@@ -770,6 +818,123 @@ test_m5_indirect_refit_visibility(void)
 }
 
 
+static struct hk_cs *
+alloc_g18g_cdm_cs(struct hk_cmd_buffer *cmd, uint8_t *buf, size_t cap,
+                  size_t used, uint32_t cmds)
+{
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   assert(cs != NULL);
+   cs->cmd = cmd;
+   cs->type = HK_CS_CDM;
+   cs->start = buf;
+   cs->current = buf + used;
+   cs->end = buf + cap;
+   cs->stats.cmds = cmds;
+   cs->stats.calls = cmds;
+   cs->sync.kind = HK_SYNC_COMPUTE;
+   list_addtail(&cs->node, &cmd->control_streams);
+   return cs;
+}
+
+static void
+destroy_all_control_streams(struct hk_cmd_buffer *cmd)
+{
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+}
+
+/* Final stream-list test: hk_cmd_buffer_merge_control_streams() merges
+ * ordinary adjacent G18G compute streams up to HK_G18_BATCH_LAUNCHES, while
+ * preserving mandatory boundaries from HOST-access barriers and
+ * FULLCDMBARRIER (including through an earlier merge into the preceding
+ * stream). */
+static void
+test_g18g_merge_control_streams_preserves_barrier_splits(void)
+{
+   struct fixture f;
+   VkMemoryBarrier2 mb_comp, mb_host;
+   VkDependencyInfo dep_comp = make_ssbo_dep(&mb_comp);
+   mb_host = (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   VkDependencyInfo dep_host = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_host,
+   };
+   uint8_t buf_a[0x1000], buf_b[0x1000], buf_c[0x1000];
+
+   /* 1. Control: two ordinary adjacent G18G streams (63 + 1 launches) merge. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   list_inithead(&f.cmd.control_streams);
+   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_G18_BATCH_LAUNCHES - 1);
+   alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 1);
+   struct hk_cs *only = list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
+   assert(only->stats.cmds == HK_G18_BATCH_LAUNCHES);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+
+   /* 2. HOST-access barrier closes stream 1 and final merge keeps both separate. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   list_inithead(&f.cmd.control_streams);
+   struct hk_cs *s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   f.cmd.current_cs.cs = s1;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep_host));
+   assert(s1->cdm_barrier_split);
+   alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 2);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+
+   /* 3. FULLCDMBARRIER closes stream 1 and final merge keeps both separate. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, HK_PERF_FULLCDMBARRIER);
+   list_inithead(&f.cmd.control_streams);
+   s1 = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   f.cmd.current_cs.cs = s1;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep_comp));
+   assert(s1->cdm_barrier_split);
+   alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 2);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+
+   /* 4. Three streams [A, B(host-split), C]: A+B merge preserving B's split, C stays separate. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   list_inithead(&f.cmd.control_streams);
+   struct hk_cs *sa = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, 1);
+   struct hk_cs *sb = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
+   f.cmd.current_cs.cs = sb;
+   assert(hk_cdm_record_pipeline_barrier(&f.cmd, &dep_host));
+   assert(sb->cdm_barrier_split);
+   alloc_g18g_cdm_cs(&f.cmd, buf_c, sizeof(buf_c), 64, 1);
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 2);
+   assert(sa->stats.cmds == 2 && sa->cdm_barrier_split);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+
+   /* 5. Launch cap still splits 63 + 2 launches. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   list_inithead(&f.cmd.control_streams);
+   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_G18_BATCH_LAUNCHES - 1);
+   alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 2);
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 2);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+}
+
+
 int
 main(void)
 {
@@ -780,6 +945,7 @@ main(void)
    test_conservative_cases_keep_default_word();
    test_full_word_and_overrides();
    test_stream_open_limits();
+   test_g18g_merge_control_streams_preserves_barrier_splits();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);
    test_defer_flush_g13(AGX_CHIP_G14G);

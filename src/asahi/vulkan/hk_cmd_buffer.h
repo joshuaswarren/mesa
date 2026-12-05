@@ -1861,6 +1861,10 @@ struct hk_cs {
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
    bool g18_dispatch_sealed;
+   /* Mandatory CDM stream boundary from a HOST-access barrier or
+    * FULLCDMBARRIER; do not merge a following CDM stream into this one at
+    * EndCommandBuffer or pack across it at submit time. */
+   bool cdm_barrier_split;
    struct drm_asahi_g18_compute_resources g18_compute_resources;
 
    /* Whether the sampler heap is required. Although we always must maintain the
@@ -2385,6 +2389,70 @@ hk_cs_invalidate_compute_pair(struct hk_cs *cs)
    cs->compute_pair = NULL;
 }
 
+/* G18G: most dependent compute launches that share one CDM stream (one
+ * submit, one fence; hk_dispatch_g17g_native(), merge_control_streams(),
+ * hk_pack_runs()).
+ *
+ * 64 is where decode throughput stops rising, measured on one G18G with
+ * llama-bench (7B Q4_0, -fa off -p 0 -n 32 -r 3) in 07a390b08a9: 1.83
+ * (batch 8), 2.76 (16), 3.14 (32), 3.44 (64), 3.43 (128) and 3.40 (256)
+ * tokens per second, with identical generated text and no G18 failure
+ * lines. Prefill (pp512, pp2048 at -ub 512 and 2048) does not regress at
+ * 64. The earlier ceiling of 8 (ba6b26abb75) came from a firmware stall
+ * above 9 launches per stream on large flat grids (G18_RECOVERY_PB
+ * restart loop -> G18_APP_JOB_FAILED EIO); it did not reproduce at batch
+ * 10 to 256 on decode or at 64 on prefill, but its cause is not known.
+ */
+#define HK_G18_BATCH_LAUNCHES 64u
+
+/* The stream must stay under the kernel's g18_compute_stream_max (64 KiB
+ * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
+static_assert(HK_G18_BATCH_LAUNCHES <= 1400u,
+              "G18G CDM stream exceeds the kernel's stream size limit");
+
+/* Combine G18G compute resource requirements across launches in one stream:
+ * take the running maximum of every scalar field and keep the local_size of
+ * the launch with the largest x*y*z workgroup product (a per-axis max could
+ * exceed the 1024-thread validator bound). */
+static inline void
+hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
+                               const struct drm_asahi_g18_compute_resources *src)
+{
+   if (!src->version)
+      return;
+   if (!dst->version) {
+      *dst = *src;
+      return;
+   }
+
+   const uint64_t dst_prod =
+      (uint64_t)dst->local_size[0] * dst->local_size[1] * dst->local_size[2];
+   const uint64_t src_prod =
+      (uint64_t)src->local_size[0] * src->local_size[1] * src->local_size[2];
+   dst->version = MAX2(dst->version, src->version);
+   dst->flags |= src->flags;
+   dst->registers_16 = MAX2(dst->registers_16, src->registers_16);
+   dst->scratch_bytes = MAX2(dst->scratch_bytes, src->scratch_bytes);
+   dst->spectpr_scratch_bytes =
+      MAX2(dst->spectpr_scratch_bytes, src->spectpr_scratch_bytes);
+   dst->staging_16 = MAX2(dst->staging_16, src->staging_16);
+   dst->constant_registers_16 =
+      MAX2(dst->constant_registers_16, src->constant_registers_16);
+   dst->constant_scratch_bytes =
+      MAX2(dst->constant_scratch_bytes, src->constant_scratch_bytes);
+   dst->constant_staging_16 =
+      MAX2(dst->constant_staging_16, src->constant_staging_16);
+   dst->local_bytes = MAX2(dst->local_bytes, src->local_bytes);
+   dst->imageblock_stride = MAX2(dst->imageblock_stride, src->imageblock_stride);
+   dst->variable_shared_bytes =
+      MAX2(dst->variable_shared_bytes, src->variable_shared_bytes);
+   if (src_prod >= dst_prod) {
+      dst->local_size[0] = src->local_size[0];
+      dst->local_size[1] = src->local_size[1];
+      dst->local_size[2] = src->local_size[2];
+   }
+}
+
 static inline void
 hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 {
@@ -2489,6 +2557,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
       MAX2(a->m5_max_workgroup_threads, b->m5_max_workgroup_threads);
+   hk_g18_merge_compute_resources(&a->g18_compute_resources,
+                                  &b->g18_compute_resources);
    a->as_build |= b->as_build;
    a->uses_global_atomics |= b->uses_global_atomics;
    a->pack_loops |= b->pack_loops;
@@ -4127,6 +4197,8 @@ hk_cmd_note_imm_write_query_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (hk_cmd_tracks_query_ranges(cmd))
       hk_cs_note_imm_write_query_range(cs, handle, start_B, size_B);
 }
+
+void hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd);
 
 static inline void
 hk_cs_destroy(struct hk_cs *cs)

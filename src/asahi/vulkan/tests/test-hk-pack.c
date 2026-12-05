@@ -611,6 +611,97 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G14G;
    T("G14G: AGX2 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   dev->dev.chip = AGX_CHIP_G18G;
+   T("G18G: non-M5 HAL300 strong flush boundary",
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+
+   uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
+   const size_t g18_term_size =
+      hk_pack_cdm_terminate(AGX_CHIP_G18G, g18_term);
+   T("G18G terminate packs 4 bytes",
+     g18_term_size == AGX3_CDM_STREAM_TERMINATE_SIZE);
+   struct hk_cmd_buffer *g18_cmd = new_cmd();
+   struct hk_cs *g18_cs = add(g18_cmd, true);
+   uint8_t *g18_bytes =
+      test_alloc(64 + g18_term_size + HK_CS_SPACE_PADDING);
+   memcpy(g18_bytes + 64, g18_term, g18_term_size);
+   g18_cs->start = g18_bytes;
+   g18_cs->current = g18_bytes + 64 + g18_term_size;
+   g18_cs->end = (uint8_t *)g18_cs->current + HK_CS_SPACE_PADDING;
+   g18_cs->strong_flush_end = g18_bytes + 64;
+   g18_cs->stats.cmds = g18_cs->stats.calls = 1;
+   g18_cs->pack_dispatches = 1;
+   g18_cs->pack_threads = 64;
+   g18_cs->pack_static_work = 64 * 16;
+   util_dynarray_init(&g18_cs->imm_writes, NULL);
+   util_dynarray_init(&g18_cs->compute_resources, NULL);
+   T("G18G accepts unsealed strong-flush stream",
+     hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                        false) == g18_cs);
+   g18_cs->g18_dispatch_sealed = true;
+   T("G18G rejects sealed stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->g18_dispatch_sealed = false;
+   g18_cs->cdm_barrier_split = true;
+   T("G18G rejects cdm_barrier_split stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->cdm_barrier_split = false;
+   g18_cs->strong_flush_end = NULL;
+   T("G18G rejects stream without strong-flush tail",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+
+   /* G18G planner cap: 100 single-launch CBs split at HK_G18_BATCH_LAUNCHES
+    * (64) into a 64-member run and a 36-member run. */
+   {
+      const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
+      struct hk_pack_member *g18_members =
+         test_alloc(total_cbs * sizeof(*g18_members));
+      struct hk_pack_run *g18_runs =
+         test_alloc(total_cbs * sizeof(*g18_runs));
+      struct hk_cmd_buffer **g18_cmds =
+         test_alloc(total_cbs * sizeof(*g18_cmds));
+      for (unsigned i = 0; i < total_cbs; ++i) {
+         g18_cmds[i] = new_cmd();
+         struct hk_cs *mcs = add(g18_cmds[i], true);
+         uint8_t *mbuf = test_alloc(48 + g18_term_size + HK_CS_SPACE_PADDING);
+         memcpy(mbuf + 48, g18_term, g18_term_size);
+         mcs->start = mbuf;
+         mcs->current = mbuf + 48 + g18_term_size;
+         mcs->end = (uint8_t *)mcs->current + HK_CS_SPACE_PADDING;
+         mcs->strong_flush_end = mbuf + 48;
+         mcs->stats.cmds = mcs->stats.calls = 1;
+         mcs->pack_dispatches = 1;
+         mcs->pack_threads = 64;
+         mcs->pack_static_work = 64 * 16;
+         util_dynarray_init(&mcs->imm_writes, NULL);
+         util_dynarray_init(&mcs->compute_resources, NULL);
+      }
+      struct hk_sync_queue g18_q = {0};
+      const unsigned g18_elig = hk_pack_describe_submit(
+         g18_members, dev_with(AGX_CHIP_G18G, 0), &g18_q, g18_cmds, total_cbs,
+         g18_term, false);
+      const struct hk_pack_limits g18_limits = {
+         .max_attachments = UINT32_MAX,
+         .max_dispatches = HK_G18_BATCH_LAUNCHES,
+         .overhead = g18_term_size + HK_CS_SPACE_PADDING +
+                     AGX_CDM_STREAM_LINK_LENGTH,
+      };
+      unsigned g18_packed = 0;
+      size_t g18_total_bytes = 0;
+      const unsigned g18_run_count = hk_pack_plan(
+         g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
+         &g18_total_bytes);
+      T("G18G packs 100 CBs into 64 + 36 under HK_G18_BATCH_LAUNCHES",
+        g18_elig == total_cbs && g18_run_count == 2 &&
+           g18_packed == total_cbs &&
+           g18_runs[0].first == 0 &&
+           g18_runs[0].count == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].first == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].count == 36u);
+   }
 
    uint8_t agx2_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t agx2_term_size =
@@ -1608,6 +1699,8 @@ test_compute_pair_stream_safety(void)
 
    cs = base; cs.g18_dispatch_sealed = true;
    T("compute_pair rejects g18_dispatch_sealed", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.cdm_barrier_split = true;
+   T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));
