@@ -265,6 +265,13 @@ const char *hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
  * compute, no query/timestamp/OQ work, and bound to a non-zero heap slot). */
 bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
 
+/* Whether render stream `cs` survived hk_cmd_buffer_end_graphics() as a
+ * render-pack tail candidate: either it is still the last stream in
+ * `cmd->control_streams`, or it is immediately followed only by its own
+ * pure post-graphics geometry-heap reset stream. */
+bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
+                                  const struct hk_cs *cs);
+
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
 const char *hk_render_pack_pre_cs_refusal(

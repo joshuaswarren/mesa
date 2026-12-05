@@ -1587,6 +1587,85 @@ test_vtx_img_bloom(void)
      (pcs->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_XFER));
 }
 
+static void
+test_tail_cs_alive(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   struct hk_cs *vdm = add_stream(c, false);
+   vdm->sync.heap_slot = 1;
+   T("tail_cs_alive: render at tail of control_streams",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cs *post = add_stream(c, true);
+   post->stats.cmds = 1;
+   post->sync.heap_slot = 1;
+   post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("tail_cs_alive: render followed by its own post-graphics heap reset",
+     hk_render_pack_tail_cs_alive(c, vdm));
+
+   post->sync.heap_slot = 2;
+   T("tail_cs_alive: mismatched heap slot rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->sync.heap_slot = 1;
+
+   post->stats.calls = 1;
+   T("tail_cs_alive: API compute post-graphics rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   post->stats.calls = 0;
+
+   vdm->sync.heap_slot = 0;
+   T("tail_cs_alive: render without heap slot rejected when post follows",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+   vdm->sync.heap_slot = 1;
+
+   add_stream(c, true);
+   T("tail_cs_alive: extra compute stream after post_gfx rejected",
+     !hk_render_pack_tail_cs_alive(c, vdm));
+
+   struct hk_cmd_buffer *empty = new_cmd();
+   T("tail_cs_alive: NULL candidate rejected",
+     !hk_render_pack_tail_cs_alive(c, NULL));
+   T("tail_cs_alive: empty control_streams rejects candidate",
+     !hk_render_pack_tail_cs_alive(empty, vdm));
+
+   /* Discarded/freed VDM while another live control stream remains in
+    * cmd->control_streams: must check list ownership without dereferencing
+    * the candidate pointer (catches UAF under ASAN and faults on unmapped
+    * pointers). */
+   struct hk_cmd_buffer *with_other = new_cmd();
+   add_stream(with_other, true);
+   struct hk_cs *discarded = calloc(1, sizeof(*discarded));
+   if (!discarded)
+      exit(EXIT_FAILURE);
+   discarded->type = HK_CS_VDM;
+   discarded->cmd = with_other;
+   discarded->sync.heap_slot = 1;
+   list_addtail(&discarded->node, &with_other->control_streams);
+   list_del(&discarded->node);
+   const uintptr_t freed_addr = (uintptr_t)discarded;
+   free(discarded);
+   T("tail_cs_alive: freed VDM rejected while another stream remains",
+     !hk_render_pack_tail_cs_alive(with_other,
+                                   (const struct hk_cs *)freed_addr));
+
+   const struct hk_cs *sentinel = (const struct hk_cs *)(uintptr_t)0x1000;
+   T("tail_cs_alive: non-dereferenceable sentinel rejected while live stream remains",
+     !hk_render_pack_tail_cs_alive(with_other, sentinel) &&
+     !hk_render_pack_tail_cs_alive(c, sentinel));
+
+   /* Pre-graphics CDM + VDM + matching post-graphics heap reset stays alive. */
+   struct hk_cmd_buffer *with_pre = new_cmd();
+   add_stream(with_pre, true);
+   struct hk_cs *pre_vdm = add_stream(with_pre, false);
+   pre_vdm->sync.heap_slot = 2;
+   struct hk_cs *pre_post = add_stream(with_pre, true);
+   pre_post->stats.cmds = 1;
+   pre_post->sync.heap_slot = 2;
+   pre_post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("tail_cs_alive: pre-graphics CDM + VDM + matching heap reset accepted",
+     hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
+}
+
 int
 main(void)
 {
@@ -1594,7 +1673,10 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(views); ++i)
       views[i] = test_alloc(64);
 
-   static const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G16G};
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+   test_tail_cs_alive();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));
