@@ -820,6 +820,298 @@ check_oob_sampler_sysval_clamp(void)
    ralloc_free(b.shader);
 }
 
+static void
+check_sysval_odd_64(void)
+{
+   /* Load 64 consecutive 16-bit sysvals starting at an odd half-word offset:
+    * provoking_vertex (odd half) + layer_id + uvs_index[0..61]. Rounding the
+    * start down to a 4-byte boundary (and rounding the end up for dword_ranges)
+    * must still keep every push range <= 64 halfs (hardware agx_usc_uniform
+    * limit) and dword-aligned when dword_ranges is set. */
+   for (unsigned dr = 0; dr < 2; ++dr) {
+      const bool dword_ranges = dr != 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "odd-start 64-half sysvals");
+
+      struct agx_draw_uniforms *u = NULL;
+      const unsigned start_B = (uintptr_t)&u->provoking_vertex;
+      CHECK((start_B & 3) == 2);
+
+      nir_def *acc = nir_imm_intN_t(&b, 0, 16);
+      for (unsigned i = 0; i < 64; ++i) {
+         nir_def *v = nir_load_sysval_agx(&b, 1, 16,
+                                          .desc_set = AGX_SYSVAL_TABLE_ROOT,
+                                          .binding = start_B + i * 2);
+         acc = nir_iadd(&b, acc, v);
+      }
+      nir_store_output(&b, nir_replicate(&b, nir_u2u32(&b, acc), 4),
+                       nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_FRAGMENT};
+      unsigned push_size = 0;
+      agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, dword_ranges);
+      nir_validate_shader(b.shader, "odd-start 64-half sysvals");
+
+      for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+         const struct agx_push_range *r = &compiled.push[i];
+         CHECK(r->length > 0 && r->length <= 64);
+         CHECK((r->offset & 3) == 0);
+         if (dword_ranges) {
+            CHECK((r->uniform & 1) == 0);
+            CHECK((r->length & 1) == 0);
+         }
+         if (r->table == AGX_SYSVAL_TABLE_ROOT) {
+            CHECK((size_t)r->offset + (size_t)r->length * 2 <=
+                  sizeof(struct agx_draw_uniforms));
+         }
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_sysval_root_tail(void)
+{
+   /* Loading the last 16-bit field of agx_draw_uniforms (uvs_index[MAX - 1])
+    * with dword_ranges=true must never produce a push range that extends past
+    * sizeof(struct agx_draw_uniforms), as asserted in agx_upload_uniforms(). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "root tail dword push");
+
+   nir_def *last = nir_load_uvs_index_agx(
+      &b, .io_semantics.location = VARYING_SLOT_MAX - 1);
+   nir_store_output(&b, nir_replicate(&b, nir_u2u32(&b, last), 4),
+                    nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+
+   agx_nir_lower_sysvals(b.shader, MESA_SHADER_VERTEX, true,
+                         AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
+
+   struct agx_compiled_shader compiled = {.stage = MESA_SHADER_VERTEX};
+   unsigned push_size = 0;
+   agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true);
+   nir_validate_shader(b.shader, "root tail dword push");
+
+   bool found_tail = false;
+   const unsigned tail_off =
+      offsetof(struct agx_draw_uniforms, uvs_index[VARYING_SLOT_MAX - 1]);
+   for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+      const struct agx_push_range *r = &compiled.push[i];
+      CHECK(r->length > 0 && r->length <= 64);
+      CHECK((r->uniform & 1) == 0);
+      CHECK((r->length & 1) == 0);
+      if (r->table == AGX_SYSVAL_TABLE_ROOT) {
+         CHECK((size_t)r->offset + (size_t)r->length * 2 <=
+               sizeof(struct agx_draw_uniforms));
+         if (r->offset <= tail_off && tail_off < r->offset + r->length * 2)
+            found_tail = true;
+      }
+   }
+   CHECK(found_tail);
+   ralloc_free(b.shader);
+}
+
+static void
+check_sysval_vbo_split(void)
+{
+   /* Vertex shaders reading attributes 16..31 (count > 16, up to
+    * AGX_MAX_ATTRIBS = 32) need 4 * count > 64 halfs of attrib_base uniforms.
+    * lay_out_uniforms() must split the attrib_base push into <= 64-half chunks
+    * while preserving the exact ABI register mapping. */
+   const unsigned attrib_counts[] = {17, AGX_MAX_ATTRIBS};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(attrib_counts); ++ci) {
+      const unsigned count = attrib_counts[ci];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "wide vbo attrib_base split");
+      nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf,
+                       .io_semantics.location = VARYING_SLOT_POS);
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_VERTEX};
+      BITSET_SET(compiled.attrib_components_read, (count - 1) * 4);
+      unsigned push_size = 0;
+      agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true);
+
+      const unsigned base_off = offsetof(struct agx_draw_uniforms, attrib_base);
+      unsigned covered = 0;
+      for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+         const struct agx_push_range *r = &compiled.push[i];
+         CHECK(r->length > 0 && r->length <= 64);
+         if (r->table == AGX_SYSVAL_TABLE_ROOT &&
+             r->offset >= base_off && r->offset < base_off + count * 8) {
+            CHECK(r->offset == base_off + covered * 2);
+            CHECK(r->uniform == covered);
+            covered += r->length;
+         }
+      }
+      CHECK(covered == count * 4);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_sysval_oob_indices(void)
+{
+   /* Out-of-bounds constant and dynamic UBO, SSBO, VBO, attrib_clamp,
+    * pipeline-statistics, and UVS indices must be clamped inside their
+    * respective uniform-table arrays rather than aliasing adjacent fields or
+    * overflowing record_loads()'s table_state arrays on the stack. */
+   const struct agx_stage_uniforms *s = NULL;
+   const struct agx_draw_uniforms *u = NULL;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "oob sysval index clamps");
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *dyn_idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+
+   /* Constant out-of-range indices (large enough to exceed MAX_TABLE_SIZE if
+    * unclamped, plus near-OOB indices that would alias neighboring fields). */
+   nir_def *oob_ubo = nir_load_ubo(
+      &b, 1, 32, nir_imm_int(&b, PIPE_MAX_CONSTANT_BUFFERS + 200),
+      nir_imm_int(&b, 0), .align_mul = 4);
+   nir_def *oob_ubo_sz = nir_get_ubo_size(
+      &b, 32, nir_imm_int(&b, PIPE_MAX_CONSTANT_BUFFERS + 5));
+   nir_def *oob_ssbo = nir_load_ssbo_address(
+      &b, 1, 64, nir_imm_int(&b, PIPE_MAX_SHADER_BUFFERS + 200),
+      nir_imm_int(&b, 0));
+   nir_def *oob_ssbo_sz = nir_get_ssbo_size(
+      &b, 32, nir_imm_int(&b, PIPE_MAX_SHADER_BUFFERS + 5));
+   nir_def *oob_vbo =
+      nir_load_vbo_base_agx(&b, nir_imm_int(&b, PIPE_MAX_ATTRIBS + 100));
+   nir_def *oob_clamp =
+      nir_load_attrib_clamp_agx(&b, nir_imm_int(&b, PIPE_MAX_ATTRIBS + 100));
+   nir_def *oob_stat = nir_load_stat_query_address_poly(
+      &b, .base = PIPE_STAT_QUERY_MS_INVOCATIONS + 50);
+   nir_def *oob_uvs = nir_load_uvs_index_agx(
+      &b, .io_semantics.location = VARYING_SLOT_MAX + 50);
+
+   /* Dynamic indices must all receive explicit umin clamps. */
+   nir_def *dyn_ubo = nir_load_ubo(&b, 1, 32, dyn_idx, nir_imm_int(&b, 0),
+                                   .align_mul = 4);
+   nir_def *dyn_ubo_sz = nir_get_ubo_size(&b, 32, dyn_idx);
+   nir_def *dyn_ssbo =
+      nir_load_ssbo_address(&b, 1, 64, dyn_idx, nir_imm_int(&b, 0));
+   nir_def *dyn_ssbo_sz = nir_get_ssbo_size(&b, 32, dyn_idx);
+   nir_def *dyn_vbo = nir_load_vbo_base_agx(&b, dyn_idx);
+   nir_def *dyn_clamp = nir_load_attrib_clamp_agx(&b, dyn_idx);
+
+   nir_def *acc = nir_iadd(&b, oob_ubo, oob_ubo_sz);
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, oob_ssbo));
+   acc = nir_iadd(&b, acc, oob_ssbo_sz);
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, oob_vbo));
+   acc = nir_iadd(&b, acc, oob_clamp);
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, oob_stat));
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, oob_uvs));
+   acc = nir_iadd(&b, acc, dyn_ubo);
+   acc = nir_iadd(&b, acc, dyn_ubo_sz);
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, dyn_ssbo));
+   acc = nir_iadd(&b, acc, dyn_ssbo_sz);
+   acc = nir_iadd(&b, acc, nir_u2u32(&b, dyn_vbo));
+   acc = nir_iadd(&b, acc, dyn_clamp);
+   nir_store_output(&b, nir_replicate(&b, acc, 4), nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   agx_nir_lower_sysvals(b.shader, MESA_SHADER_FRAGMENT, true,
+                         AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "oob sysval index clamps lowered");
+
+   bool saw_ubo_max = false, saw_ubo_sz_max = false;
+   bool saw_ssbo_max = false, saw_ssbo_sz_max = false;
+   bool saw_vbo_max = false, saw_clamp_max = false;
+   bool saw_stat_max = false, saw_uvs_max = false;
+   bool saw_dyn_ubo = false, saw_dyn_ubo_sz = false;
+   bool saw_dyn_ssbo = false, saw_dyn_ssbo_sz = false;
+   bool saw_dyn_vbo = false, saw_dyn_clamp = false;
+
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sysval_agx) {
+               const unsigned set = nir_intrinsic_desc_set(intr);
+               const unsigned off = nir_intrinsic_binding(intr);
+               if (set == AGX_SYSVAL_STAGE(MESA_SHADER_FRAGMENT)) {
+                  if (off == (uintptr_t)&s->ubo_base[PIPE_MAX_CONSTANT_BUFFERS - 1])
+                     saw_ubo_max = true;
+                  else if (off == (uintptr_t)&s->ubo_size[PIPE_MAX_CONSTANT_BUFFERS - 1])
+                     saw_ubo_sz_max = true;
+                  else if (off == (uintptr_t)&s->ssbo_base[PIPE_MAX_SHADER_BUFFERS - 1])
+                     saw_ssbo_max = true;
+                  else if (off == (uintptr_t)&s->ssbo_size[PIPE_MAX_SHADER_BUFFERS - 1])
+                     saw_ssbo_sz_max = true;
+               } else if (set == AGX_SYSVAL_TABLE_ROOT) {
+                  if (off == (uintptr_t)&u->attrib_base[PIPE_MAX_ATTRIBS - 1])
+                     saw_vbo_max = true;
+                  else if (off == (uintptr_t)&u->attrib_clamp[PIPE_MAX_ATTRIBS - 1])
+                     saw_clamp_max = true;
+                  else if (off == (uintptr_t)&u->pipeline_statistics[PIPE_STAT_QUERY_MS_INVOCATIONS - 1])
+                     saw_stat_max = true;
+                  else if (off == (uintptr_t)&u->uvs_index[VARYING_SLOT_MAX - 1])
+                     saw_uvs_max = true;
+               }
+            } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               nir_def *addr = intr->src[0].ssa;
+               if (intr->def.bit_size == 64 &&
+                   def_depends_on_offset(addr, (uintptr_t)&s->ubo_base[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_CONSTANT_BUFFERS - 1, 0));
+                  saw_dyn_ubo = true;
+               } else if (intr->def.bit_size == 32 &&
+                          def_depends_on_offset(addr, (uintptr_t)&s->ubo_size[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_CONSTANT_BUFFERS - 1, 0));
+                  saw_dyn_ubo_sz = true;
+               } else if (intr->def.bit_size == 64 &&
+                          def_depends_on_offset(addr, (uintptr_t)&s->ssbo_base[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_SHADER_BUFFERS - 1, 0));
+                  saw_dyn_ssbo = true;
+               } else if (intr->def.bit_size == 32 &&
+                          def_depends_on_offset(addr, (uintptr_t)&s->ssbo_size[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_SHADER_BUFFERS - 1, 0));
+                  saw_dyn_ssbo_sz = true;
+               } else if (intr->def.bit_size == 64 &&
+                          def_depends_on_offset(addr, (uintptr_t)&u->attrib_base[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_ATTRIBS - 1, 0));
+                  saw_dyn_vbo = true;
+               } else if (intr->def.bit_size == 32 &&
+                          def_depends_on_offset(addr, (uintptr_t)&u->attrib_clamp[0], 0)) {
+                  CHECK(def_has_umin_bound(addr, PIPE_MAX_ATTRIBS - 1, 0));
+                  saw_dyn_clamp = true;
+               }
+            }
+         }
+      }
+   }
+
+   CHECK(saw_ubo_max && saw_ubo_sz_max);
+   CHECK(saw_ssbo_max && saw_ssbo_sz_max);
+   CHECK(saw_vbo_max && saw_clamp_max);
+   CHECK(saw_stat_max && saw_uvs_max);
+   CHECK(saw_dyn_ubo && saw_dyn_ubo_sz);
+   CHECK(saw_dyn_ssbo && saw_dyn_ssbo_sz);
+   CHECK(saw_dyn_vbo && saw_dyn_clamp);
+
+   /* Must also survive agx_nir_layout_uniforms() cleanly with all push ranges
+    * strictly in bounds of their uniform tables. */
+   struct agx_compiled_shader compiled = {.stage = MESA_SHADER_FRAGMENT};
+   unsigned push_size = 0;
+   agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true);
+   nir_validate_shader(b.shader, "oob sysval index clamps laid out");
+   for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+      const struct agx_push_range *r = &compiled.push[i];
+      CHECK(r->length > 0 && r->length <= 64);
+      const size_t max_B = r->table == AGX_SYSVAL_TABLE_ROOT
+                              ? sizeof(struct agx_draw_uniforms)
+                              : sizeof(struct agx_stage_uniforms);
+      CHECK((size_t)r->offset + (size_t)r->length * 2 <= max_B);
+   }
+
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -834,6 +1126,14 @@ main(int argc, char **argv)
          check_dynamic_lod_bias_sysvals_agx3();
       } else if (strcmp(single, "--check-oob-clamp") == 0) {
          check_oob_sampler_sysval_clamp();
+      } else if (strcmp(single, "--check-sysval-odd-64") == 0) {
+         check_sysval_odd_64();
+      } else if (strcmp(single, "--check-sysval-root-tail") == 0) {
+         check_sysval_root_tail();
+      } else if (strcmp(single, "--check-sysval-vbo-split") == 0) {
+         check_sysval_vbo_split();
+      } else if (strcmp(single, "--check-sysval-oob-indices") == 0) {
+         check_sysval_oob_indices();
       } else {
          fprintf(stderr, "unknown option: %s\n", single);
          return 2;
@@ -848,6 +1148,10 @@ main(int argc, char **argv)
    check_dynamic_lod_bias_sysvals_agx2();
    check_dynamic_lod_bias_sysvals_agx3();
    check_oob_sampler_sysval_clamp();
+   check_sysval_odd_64();
+   check_sysval_root_tail();
+   check_sysval_vbo_split();
+   check_sysval_oob_indices();
 
    if (nir_only) {
       glsl_type_singleton_decref();
