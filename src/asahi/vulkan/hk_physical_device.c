@@ -1163,6 +1163,20 @@ hk_supported_shader_stages(const struct vk_features *features)
    return stages;
 }
 
+static uint64_t
+hk_sparse_address_space_size(const struct agx_device *dev)
+{
+   /* Sparse buffers come out of main_heap, never extra_heap: report what is
+    * free there after the fixed reservations and the capture/replay heap.
+    * M5's SPTM scratch-fill budget caps each device lower still
+    * (hk_reserve_sparse_scratch()).
+    */
+   uint64_t size = dev->main_heap.free_size;
+   if (agx_chip_g17_m5(dev->chip))
+      size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
+   return size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1281,9 +1295,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
-      .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
-                                   ? HK_M5_SPARSE_ADDR_SPACE_SIZE
-                                   : HK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = hk_sparse_address_space_size(dev),
       /* The classic AGX2 root upload has one USC uniform record, limited
        * to 64 halfwords, so it keeps upstream's eight-set limit. The native
        * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and
