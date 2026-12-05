@@ -3009,12 +3009,13 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                 !pdev->vk.supported_features.shaderBFloat16CooperativeMatrix)
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
-             * registers of an f32 one. f16 is listed on AGX2 (simd_matrix_fmadd16)
-             * and AGX3B (f16matmad8x8): M5 (AGX3C) would widen it into an f32
-             * matmad not yet run with it. */
+             * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
+             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
+             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
-                                   enc == AGX_ISA_ENCODING_AGX3B;
+                                   enc == AGX_ISA_ENCODING_AGX3B ||
+                                   enc == AGX_ISA_ENCODING_AGX3C;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
