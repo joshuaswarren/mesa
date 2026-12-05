@@ -2074,15 +2074,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       .subgroup_size = 32,
       .bvh_bounds_offset = dev->m5_native_as ? 0x50 :
          offsetof(struct hk_bvh_header, bounds),
-      /* The common builder's spec_map gives BUILD_FLAGS_ID and
-       * ROOT_FLAGS_OFFSET_ID the same push-constant offset, so root_flags
-       * would receive the build flags.  It is only read when cull-flag
-       * propagation is on, so leave that off until that is fixed upstream. */
+      /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 2,
-      .morton_phase_dispatch = true,
-      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
