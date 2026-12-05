@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -11,6 +12,7 @@
 #include "vk_alloc.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
+#include "asahi/libagx/query.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -67,9 +69,347 @@ init_vdm_cs(struct hk_cs *cs)
    cs->type = HK_CS_VDM;
 }
 
-int
-main(void)
+struct query_test_env {
+   struct vk_instance inst;
+   struct vk_physical_device phys;
+   struct hk_device dev;
+};
+
+static void
+query_test_env_init(struct query_test_env *env, enum agx_chip chip)
 {
+   memset(env, 0, sizeof(*env));
+   env->inst.base.type = VK_OBJECT_TYPE_INSTANCE;
+   env->inst.base.client_visible = true;
+   list_inithead(&env->inst.debug_utils.callbacks);
+   mtx_init(&env->inst.debug_utils.callbacks_mutex, mtx_plain);
+   list_inithead(&env->inst.debug_report.callbacks);
+   mtx_init(&env->inst.debug_report.callbacks_mutex, mtx_plain);
+   env->phys.instance = &env->inst;
+   env->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   env->dev.vk.base.device = &env->dev.vk;
+   env->dev.vk.physical = &env->phys;
+   env->dev.vk.alloc = *vk_default_allocator();
+   list_inithead(&env->dev.vk.queues);
+   env->dev.dev.fd = -1;
+   env->dev.dev.chip = chip;
+}
+
+static void
+query_test_env_fini(struct query_test_env *env)
+{
+   mtx_destroy(&env->inst.debug_report.callbacks_mutex);
+   mtx_destroy(&env->inst.debug_utils.callbacks_mutex);
+}
+
+static void
+check_results_bounds(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* 2-query XFB pool (2 u64 reports per query): 8B avail + 32B reports = 40B. */
+   alignas(8) uint8_t pool_mem[64];
+   memset(pool_mem, 0, sizeof(pool_mem));
+   uint32_t *avail = (uint32_t *)pool_mem;
+   avail[0] = 1;
+   avail[1] = 1;
+   uint64_t *reports = (uint64_t *)(pool_mem + 8);
+   reports[0] = 11;
+   reports[1] = 22;
+   reports[2] = 33;
+   reports[3] = 44;
+
+   struct hk_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+   pool.vk.query_count = 2;
+   pool.query_start = 8;
+   pool.query_stride = 16;
+   pool.bo_map = pool_mem;
+
+   /* Valid read of both queries succeeds and returns expected values. */
+   uint64_t ok_out[4] = {0};
+   assert(hk_GetQueryPoolResults(
+             hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+             0, 2, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT) ==
+          VK_SUCCESS);
+   assert(ok_out[0] == 11 && ok_out[1] == 22 &&
+          ok_out[2] == 33 && ok_out[3] == 44);
+
+   /* Undersized dataSize (< 16-byte tuple) must fail without overwriting tail. */
+   uint8_t small_out[32];
+   memset(small_out, 0xaa, sizeof(small_out));
+   VkResult res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      0, 1, 8, small_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+   for (unsigned i = 0; i < sizeof(small_out); ++i)
+      assert(small_out[i] == 0xaa);
+
+   /* Stride pushing second query past dataSize (and 64-bit stride wraparound). */
+   memset(small_out, 0xbb, sizeof(small_out));
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      0, 2, 24, small_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+   for (unsigned i = 0; i < sizeof(small_out); ++i)
+      assert(small_out[i] == 0xbb);
+
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      0, 2, sizeof(small_out), small_out, (UINT64_MAX / 2) + 8,
+      VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* Out-of-bounds query range and 32-bit firstQuery + queryCount wraparound. */
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      2, 1, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      UINT32_MAX, 2, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* NULL pData with nonzero queryCount must fail cleanly instead of crashing. */
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      0, 1, 16, NULL, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   /* Unmapped pool (bo_map == NULL) must fail cleanly instead of deref NULL. */
+   pool.bo_map = NULL;
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool),
+      0, 1, sizeof(ok_out), ok_out, 16, VK_QUERY_RESULT_64_BIT);
+   assert(res != VK_SUCCESS && res != VK_NOT_READY);
+
+   query_test_env_fini(&env);
+}
+
+static void
+check_reset_oob(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* 2-query timestamp pool: 16B reports followed by 16B canary. */
+   alignas(8) uint8_t pool_mem[32];
+   memset(pool_mem, 0xcc, sizeof(pool_mem));
+
+   struct hk_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 2;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo_map = pool_mem;
+
+   /* Out-of-bounds and wrapping resets must be rejected without touching canaries. */
+   hk_ResetQueryPool(hk_device_to_handle(&env.dev),
+                     hk_query_pool_to_handle(&pool), 2, 1);
+   hk_ResetQueryPool(hk_device_to_handle(&env.dev),
+                     hk_query_pool_to_handle(&pool), 1, 2);
+   hk_ResetQueryPool(hk_device_to_handle(&env.dev),
+                     hk_query_pool_to_handle(&pool), UINT32_MAX, 2);
+   for (unsigned i = 0; i < sizeof(pool_mem); ++i)
+      assert(pool_mem[i] == 0xcc);
+
+   /* Valid reset updates only [0, 16) and preserves canary [16, 32). */
+   hk_ResetQueryPool(hk_device_to_handle(&env.dev),
+                     hk_query_pool_to_handle(&pool), 0, 2);
+   for (unsigned i = 0; i < 16; ++i)
+      assert(pool_mem[i] == 0xff);
+   for (unsigned i = 16; i < 32; ++i)
+      assert(pool_mem[i] == 0xcc);
+
+   query_test_env_fini(&env);
+}
+
+static void
+check_begin_indexed_oob(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   struct agx_va fake_va = {.addr = 0x100000};
+   struct agx_bo fake_bo;
+   memset(&fake_bo, 0, sizeof(fake_bo));
+   fake_bo.va = &fake_va;
+
+   struct hk_query_pool xfb_pool;
+   memset(&xfb_pool, 0, sizeof(xfb_pool));
+   xfb_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   xfb_pool.vk.query_type = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+   xfb_pool.vk.query_count = 2;
+   xfb_pool.query_start = 8;
+   xfb_pool.query_stride = 16;
+   xfb_pool.bo = &fake_bo;
+
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   const uint64_t canary = UINT64_C(0xdeadbeefcafebabe);
+   cmd->state.gfx.prims_generated_query[0] = canary;
+
+   /* Stream index 4 is out of bounds for xfb_query[4] and would overwrite
+    * prims_generated_query[0] immediately after it in hk_graphics_state. */
+   hk_CmdBeginQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&xfb_pool), 0, 0, 4);
+   assert(cmd->state.gfx.prims_generated_query[0] == canary);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds query index must also fail cleanly with command buffer error. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   hk_CmdBeginQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&xfb_pool), 2, 0, 0);
+   assert(cmd->state.gfx.xfb_query[0] == 0);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   free(cmd);
+   query_test_env_fini(&env);
+}
+
+static void
+check_copy_agx2_bounds(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G13G);
+
+   /* Unsupported queryType at creation must return an error, not UNREACHABLE(). */
+   VkQueryPool bad_pool = VK_NULL_HANDLE;
+   VkQueryPoolCreateInfo bad_ci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = (VkQueryType)999,
+      .queryCount = 1,
+   };
+   assert(hk_CreateQueryPool(hk_device_to_handle(&env.dev), &bad_ci, NULL,
+                             &bad_pool) == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(bad_pool == VK_NULL_HANDLE);
+
+   struct agx_va fake_va = {.addr = 0x200000};
+   struct agx_bo fake_bo;
+   memset(&fake_bo, 0, sizeof(fake_bo));
+   fake_bo.va = &fake_va;
+
+   struct hk_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 2;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo = &fake_bo;
+
+   struct hk_buffer dst_buf;
+   memset(&dst_buf, 0, sizeof(dst_buf));
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 16;
+   dst_buf.vk.device_address = 0x300000;
+
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+
+   /* Destination span (dstOffset=8 + 2*8 = 24 > 16) on AGX2 must set cmd error
+    * before touching any control stream. */
+   hk_CmdCopyQueryPoolResults(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&pool), 0, 2,
+                              hk_buffer_to_handle(&dst_buf), 8, 8,
+                              VK_QUERY_RESULT_64_BIT);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds query range on AGX2 copy must set cmd error. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   hk_CmdCopyQueryPoolResults(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&pool), 2, 1,
+                              hk_buffer_to_handle(&dst_buf), 0, 8,
+                              VK_QUERY_RESULT_64_BIT);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   /* Out-of-bounds AGX2 GPU reset must set cmd error before acquiring a CS. */
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &env.dev.vk;
+   hk_CmdResetQueryPool(hk_cmd_buffer_to_handle(cmd),
+                        hk_query_pool_to_handle(&pool), 2, 1);
+   assert(vk_command_buffer_has_error(&cmd->vk));
+
+   free(cmd);
+   query_test_env_fini(&env);
+}
+
+static void
+check_victim_not_ready(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17S);
+
+   uint64_t slot = LIBAGX_QUERY_UNAVAILABLE;
+   struct hk_query_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool.vk.query_count = 1;
+   pool.query_start = 0;
+   pool.query_stride = 8;
+   pool.bo_map = &slot;
+
+   /* On M5 with all queues idle, an unavailable query fails as a recovery
+    * victim (*never = true). Without VK_QUERY_RESULT_PARTIAL_BIT,
+    * vkGetQueryPoolResults must return VK_NOT_READY, not VK_SUCCESS. */
+   uint64_t out[2] = {0x5555555555555555ull, 0x5555555555555555ull};
+   VkResult res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool), 0, 1,
+      sizeof(out), out, sizeof(out),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_NOT_READY);
+   assert(out[0] == 0 && out[1] == 0);
+
+   /* With VK_QUERY_RESULT_PARTIAL_BIT explicitly requested, VK_SUCCESS is kept. */
+   out[0] = out[1] = 0x5555555555555555ull;
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool), 0, 1,
+      sizeof(out), out, sizeof(out),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_SUCCESS);
+   assert(out[0] == 0 && out[1] == 0);
+
+   query_test_env_fini(&env);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-results-bounds") == 0) {
+         check_results_bounds();
+      } else if (strcmp(argv[1], "--check-reset-oob") == 0) {
+         check_reset_oob();
+      } else if (strcmp(argv[1], "--check-begin-indexed-oob") == 0) {
+         check_begin_indexed_oob();
+      } else if (strcmp(argv[1], "--check-copy-agx2-bounds") == 0) {
+         check_copy_agx2_bounds();
+      } else if (strcmp(argv[1], "--check-victim-not-ready") == 0) {
+         check_victim_not_ready();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      return 0;
+   }
    struct hk_device dev;
    memset(&dev, 0, sizeof(dev));
    dev.dev.fd = -1;
@@ -443,6 +783,11 @@ main(void)
    }
 
    hk_query_stamps_finish(&dev);
+   check_results_bounds();
+   check_reset_oob();
+   check_begin_indexed_oob();
+   check_copy_agx2_bounds();
+   check_victim_not_ready();
    puts("hk_query_stamps: ok");
    return 0;
 }
