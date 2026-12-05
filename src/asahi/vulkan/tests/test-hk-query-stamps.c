@@ -387,6 +387,32 @@ check_victim_not_ready(void)
    assert(res == VK_SUCCESS);
    assert(out[0] == 0 && out[1] == 0);
 
+   /* Multi-query range: query 0 is a recovery victim (status = VK_NOT_READY),
+    * followed by query 1 which waits via oq_submit / wait_for_available and
+    * becomes ready (available = true). Loop-accumulated VK_NOT_READY must not
+    * be overwritten by VK_SUCCESS from query 1's wait path. */
+   uint64_t slots[2] = {LIBAGX_QUERY_UNAVAILABLE, 0x1234ull};
+   struct hk_oq_submit oq_sub[2] = {0};
+   struct hk_query_pool pool2;
+   memset(&pool2, 0, sizeof(pool2));
+   pool2.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   pool2.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   pool2.vk.query_count = 2;
+   pool2.query_start = 0;
+   pool2.query_stride = 8;
+   pool2.bo_map = slots;
+   pool2.oq_submit = oq_sub;
+
+   uint64_t out2[4] = {0x55, 0x55, 0x55, 0x55};
+   res = hk_GetQueryPoolResults(
+      hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&pool2), 0, 2,
+      sizeof(out2), out2, sizeof(uint64_t) * 2,
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(res == VK_NOT_READY);
+   assert(out2[0] == 0 && out2[1] == 0);
+   assert(out2[2] == 0x1234ull && out2[3] == 1);
+
    query_test_env_fini(&env);
 }
 

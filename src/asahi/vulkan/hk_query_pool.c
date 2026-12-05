@@ -2274,16 +2274,18 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
           * submission instead of spinning on availability in userspace. */
          if (pool->oq_submit) {
             bool sub_done = false;
-            status = hk_oq_submission_done(dev, pool, query, true, &sub_done);
-            if (status != VK_SUCCESS)
-               return status;
+            VkResult wait_res =
+               hk_oq_submission_done(dev, pool, query, true, &sub_done);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
             available = hk_query_is_available(dev, pool, query);
             sub_waited = available;
          }
          if (!available) {
-            status = hk_query_wait_for_available(dev, pool, query, &never);
-            if (status != VK_SUCCESS)
-               return status;
+            VkResult wait_res =
+               hk_query_wait_for_available(dev, pool, query, &never);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
 
             available = !never;
          }
