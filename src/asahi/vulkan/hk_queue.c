@@ -2062,6 +2062,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool has_compute_res =
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+   const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
    const bool has_render_res =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
    const bool same_submit = submit == original;
@@ -2098,7 +2099,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
          } else {
             est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 sizeof(struct drm_asahi_cmd_compute_g18);
+                                 (has_g18_compute_res
+                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
+                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
             if (native_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
@@ -2849,26 +2852,21 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
                cmd.prior_cdm = command_prior[HK_SYNC_CDM];
             }
-            if (dev->dev.chip == AGX_CHIP_G18G) {
-               /* G18 kernels consume the versioned resource suffix on
-                * every compute command (agx_batch.c's extended payload).
-                * The G18 kernel never advertises
+            struct drm_asahi_cmd_compute_g18 g18;
+            struct drm_asahi_cmd_header g18_header = header;
+            if (hk_drm_compute_command_g18_pack(dev->dev.params.features,
+                                                &cmd.legacy,
+                                                &cs->g18_compute_resources,
+                                                &g18, &g18_header.size)) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
+                * accept the 264-byte payload carrying the versioned resource
+                * suffix. They never advertise
                 * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so
-                * queue->sync.exact_prior is always false here and the
-                * legacy (non-prior) command carries everything the G18
-                * UAPI accepts (w7Q PR-10 finding 4). */
-               struct drm_asahi_cmd_compute_g18 g18 = {
-                  .base.legacy = cmd.legacy,
-                  .resources = cs->g18_compute_resources,
-               };
-               g18.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
-               if (!g18.resources.version)
-                  g18.resources.version = 1;
-               struct drm_asahi_cmd_header g18_header = header;
-               g18_header.size = sizeof(g18);
+                * queue->sync.exact_prior is always false here. Without the
+                * feature bit, fall through and send the plain compute command. */
                util_dynarray_append(payload, g18_header);
                util_dynarray_append_array(payload, uint8_t, &g18,
-                                          sizeof(g18));
+                                          g18_header.size);
                nr_cdm++;
                continue;
             }

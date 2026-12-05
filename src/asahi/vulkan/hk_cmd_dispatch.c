@@ -3165,6 +3165,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (g18_indirect && (!grid.ptr || sparse_indirect)) ||
        s->b.info.uses_ray_traversal ||
        (g18 && (s->b.info.nr_preamble_gprs ||
+                (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
                 scratch_bytes > max_spill ||
                 s->b.info.local_size > 32768u)) ||
        (g18 && s->info.g18_unlowered_image) ||

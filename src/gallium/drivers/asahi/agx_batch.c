@@ -25,14 +25,16 @@
 #define foreach_active(ctx, idx)                                               \
    BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES)
 
-/* Intermediate and final G18 submissions carry their own dispatch metadata. */
+/* Append a split compute command, carrying the G18 resource suffix only when
+ * the kernel advertises DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. */
 static void
 agx_append_split_compute(struct util_dynarray *cmdbuf,
                          struct drm_asahi_cmd_header header,
-                         struct drm_asahi_cmd_compute command, bool g18,
+                         struct drm_asahi_cmd_compute command,
+                         bool g18_compute_resources,
                          const struct drm_asahi_g18_compute_resources *resources)
 {
-   if (g18) {
+   if (g18_compute_resources) {
       /* The complete compute command (its prior, SCS, auxiliary and
        * intersection fields zero) plus the suffix. */
       struct drm_asahi_cmd_compute_g18 extended = {
@@ -42,10 +44,13 @@ agx_append_split_compute(struct util_dynarray *cmdbuf,
       STATIC_ASSERT(offsetof(struct drm_asahi_cmd_compute_g18, resources) ==
                     sizeof(struct drm_asahi_cmd_compute_with_prior));
       extended.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
+      if (!extended.resources.version)
+         extended.resources.version = 1;
       header.size = sizeof(extended);
       util_dynarray_append(cmdbuf, header);
       util_dynarray_append(cmdbuf, extended);
    } else {
+      assert(!(command.flags & DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE));
       util_dynarray_append(cmdbuf, header);
       util_dynarray_append(cmdbuf, command);
    }
@@ -2764,6 +2769,28 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
           * kernel for the native texture compute mode. M5's kernel refuses
           * the bit, and no other chip takes this split. */
          const bool g18g = dev->chip == AGX_CHIP_G18G;
+         const bool g18_compute_res = agx_g18_compute_resources(dev);
+         /* Pre-layout G18 kernels (without DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES)
+          * admitted texture mode under bit 1 and reject bit 18
+          * (DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE) with ENOTSUPP, while clearing
+          * the flag would select the buffer-only hardware mode. Explicitly
+          * refuse textured dispatches when the feature bit is absent so we
+          * neither emit bit 18 nor submit partial prepasses. */
+         if (g18g && !g18_compute_res) {
+            for (unsigned i = 0; i < cdm_dispatch_count; ++i) {
+               if (cdm_dispatch[i].texture_state) {
+                  fprintf(stderr,
+                          "asahi: G18 textured compute requires "
+                          "DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES\n");
+                  drmSyncobjDestroy(dev->fd, submit_syncobj);
+                  u_rwlock_rdunlock(&screen->destroy_lock);
+                  agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+                                           shared_bo_count, virt.extres, &cmdbuf,
+                                           ENOTSUP, 0, 0, 0);
+                  return;
+               }
+            }
+         }
          /* Wait through the kernel's normal input-fence path before reading
           * indirect counts, even if the first or every dispatch is empty.
           * This submission has no output fence and touches no GPU queue.
@@ -2811,12 +2838,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             struct drm_asahi_cmd_compute one = *compute;
             one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
             one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
-            if (g18g && cdm_dispatch[i].texture_state)
+            if (g18g && cdm_dispatch[i].texture_state) {
+               assert(g18_compute_res);
                one.flags |= DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE;
+            }
 
             util_dynarray_clear(&cmdbuf);
-            agx_append_split_compute(&cmdbuf, header, one, g18g,
-                                      &cdm_dispatch[i].resources);
+            agx_append_split_compute(&cmdbuf, header, one, g18_compute_res,
+                                     &cdm_dispatch[i].resources);
 
             struct drm_asahi_submit prepass = {
                .flags = 0,
@@ -2866,14 +2895,16 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             struct drm_asahi_cmd_compute one = *compute;
             one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[last].start;
             one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[last].end;
-            if (g18g && cdm_dispatch[last].texture_state)
+            if (g18g && cdm_dispatch[last].texture_state) {
+               assert(g18_compute_res);
                one.flags |= DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE;
+            }
 
             /* An all-empty batch still submits below: its normal kernel
              * output publication preserves binary and timeline ordering. */
             if (!empty) {
-               agx_append_split_compute(&cmdbuf, header, one, g18g,
-                                         &cdm_dispatch[last].resources);
+               agx_append_split_compute(&cmdbuf, header, one, g18_compute_res,
+                                        &cdm_dispatch[last].resources);
             }
          }
       }

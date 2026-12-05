@@ -119,6 +119,26 @@ hk_drm_render_command_size(bool native, bool exact_prior)
                  : offsetof(struct drm_asahi_cmd_render, bg_eot_rsrc_spec_hi);
 }
 
+bool
+hk_drm_compute_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   const struct drm_asahi_g18_compute_resources *resources,
+   struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
+{
+   if (!(kernel_features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES))
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   out->base.legacy = *base;
+   out->base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
+   if (resources)
+      out->resources = *resources;
+   if (!out->resources.version)
+      out->resources.version = 1;
+   *size_out = sizeof(*out);
+   return true;
+}
+
 void
 hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 {

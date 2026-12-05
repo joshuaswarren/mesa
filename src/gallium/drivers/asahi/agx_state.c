@@ -10743,6 +10743,7 @@ agx_g18_append_compute(struct agx_batch *batch,
         (!grid.ptr || grid.ptr >= (UINT64_C(1) << 48) || (grid.ptr & 3))) ||
        !info->main_size || !info->nr_gprs ||
        info->preamble_scratch_size ||
+       (g18 && tps_size && !agx_g18_compute_resources(dev)) ||
        (agx_chip_native_hal200(dev->chip) &&
         (info->has_preamble || tps_size > AGX3_G17P_MAX_SPILL_B ||
          (tps_size & 3))) ||
@@ -11190,9 +11191,14 @@ agx_precomp_shader_launchable(const struct agx_device *dev,
        !cs->b.workgroup.x || !cs->b.workgroup.y || !cs->b.workgroup.z)
       return false;
 
-   if (g18)
-      return !cs->info.local_size ||
-             (uint64_t)cs->info.local_size * 4 <= 32768;
+   if (g18) {
+      const uint32_t scratch_bytes =
+         MAX3(cs->info.scratch_size, cs->info.agx3_spectpr_scratch_size,
+              cs->info.agx3_tps_size);
+      return (!scratch_bytes || agx_g18_compute_resources(dev)) &&
+             (!cs->info.local_size ||
+              (uint64_t)cs->info.local_size * 4 <= 32768);
+   }
 
    if (native_agx3)
       return true;
@@ -20312,7 +20318,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       const bool resource_pair = batch->texture_count[stage] != 0;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
+         if (!agx_g18_compute_resources(dev) ||
+             !cs->g17p_texture_resources ||
              !batch->stage_uniforms[stage].texture_base ||
              (!cs->g17p_storage_write &&
                (!batch->samplers[stage] ||

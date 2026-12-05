@@ -587,6 +587,18 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS ((1ULL) << 45)
 
+/*
+ * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES: G18: compute commands accept
+ * DRM_ASAHI_COMPUTE_G18_RESOURCES. The payload is a complete struct
+ * drm_asahi_cmd_compute_g18: the 200-byte compute command followed by the
+ * versioned struct drm_asahi_g18_compute_resources suffix, from which the
+ * kernel sizes the shared compute private-memory pool and SMA launch pair.
+ * Without this bit, userspace sends the plain compute command without the
+ * flag or suffix. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES ((1ULL) << 52)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
@@ -2297,7 +2309,8 @@ enum drm_asahi_compute_flags {
 	DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE = (1L << 18),
 
 	/**
-	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only. The payload is a
+	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only; requires
+	 * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. The payload is a
 	 * drm_asahi_cmd_compute_g18: the complete compute command followed by
 	 * the versioned drm_asahi_g18_compute_resources suffix.
 	 */
