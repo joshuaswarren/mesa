@@ -787,6 +787,102 @@ test_g18g_rgb565_msaa_epilogs(void)
    return true;
 }
 
+static bool
+test_g18g_mrt_epilog_tile_budget(void)
+{
+   enum pipe_format formats[8];
+   for (unsigned rt = 0; rt < 8; ++rt)
+      formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   /* Gallium's single-sample G18G 8x RGBA32 MRT render-pass layout keeps all
+    * eight targets resident with a 128 B sample and 128 KiB tile budget. */
+   struct agx_tilebuffer_layout render = agx_build_tilebuffer_layout_with_limits(
+      formats, 8, 1, false, 128, 131072, 1024);
+   if (render.sample_size_B != 128 || render.max_bytes_per_tile != 131072 ||
+       render.max_samples_per_tile != 1024 || agx_tilebuffer_spills(&render)) {
+      fprintf(stderr,
+              "G18G 8x RGBA32 render layout unexpectedly spilled "
+              "(sample=%u max_bytes=%u spills=%u)\n",
+              render.sample_size_B, render.max_bytes_per_tile,
+              agx_tilebuffer_spills(&render));
+      return false;
+   }
+
+   /* Copying the render-pass budget into the epilog key before
+    * agx_fs_epilog_apply_device_policy() must preserve it so the epilog does
+    * not spill RT7 while the render pass keeps RT7 resident. */
+   struct agx_fs_epilog_key key = {
+      .nr_samples = 1,
+      .max_sample_size_B = render.max_sample_size_B,
+      .max_bytes_per_tile = render.max_bytes_per_tile,
+      .max_samples_per_tile = render.max_samples_per_tile,
+   };
+   memcpy(key.rt_formats, formats, sizeof(formats));
+   agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+   if (key.max_bytes_per_tile != 131072 || key.max_samples_per_tile != 1024) {
+      fprintf(stderr,
+              "G18G epilog policy clobbered caller tile budget "
+              "(max_bytes=%u max_samples=%u)\n",
+              key.max_bytes_per_tile, key.max_samples_per_tile);
+      return false;
+   }
+
+   struct agx_tilebuffer_layout epilog = agx_fs_epilog_tilebuffer_layout(&key);
+   if (epilog.sample_size_B != render.sample_size_B ||
+       epilog.tile_size != render.tile_size ||
+       agx_tilebuffer_spills(&epilog)) {
+      fprintf(stderr,
+              "G18G 8x RGBA32 epilog layout diverged from render pass "
+              "(sample=%u/%u tile=%u/%u rt7_spilled=%u)\n",
+              epilog.sample_size_B, render.sample_size_B,
+              epilog.tile_size, render.tile_size,
+              epilog.spilled[7]);
+      return false;
+   }
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      if (epilog.spilled[rt] != render.spilled[rt] ||
+          agx_tilebuffer_offset_B(&epilog, rt) !=
+             agx_tilebuffer_offset_B(&render, rt)) {
+         fprintf(stderr,
+                 "G18G 8x RGBA32 RT%u layout mismatch "
+                 "(spilled=%u/%u offset=%u/%u)\n",
+                 rt, epilog.spilled[rt], render.spilled[rt],
+                 agx_tilebuffer_offset_B(&epilog, rt),
+                 agx_tilebuffer_offset_B(&render, rt));
+         return false;
+      }
+   }
+
+   /* Callers that leave tile limits zeroed still receive the G18G defaults. */
+   const struct {
+      uint8_t samples;
+      uint32_t expected_bytes;
+      uint16_t expected_samples;
+   } defaults[] = {
+      {1, 32768, 1024},
+      {2, 98304, 2048},
+      {4, 98304, 2048},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(defaults); ++i) {
+      struct agx_fs_epilog_key def_key = {
+         .nr_samples = defaults[i].samples,
+      };
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &def_key);
+      if (def_key.max_bytes_per_tile != defaults[i].expected_bytes ||
+          def_key.max_samples_per_tile != defaults[i].expected_samples) {
+         fprintf(stderr,
+                 "G18G default epilog policy wrong for %ux "
+                 "(bytes=%u/%u samples=%u/%u)\n",
+                 defaults[i].samples, def_key.max_bytes_per_tile,
+                 defaults[i].expected_bytes, def_key.max_samples_per_tile,
+                 defaults[i].expected_samples);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
@@ -794,6 +890,9 @@ main(void)
       return 1;
 
    if (!test_g18g_rgb565_msaa_epilogs())
+      return 1;
+
+   if (!test_g18g_mrt_epilog_tile_budget())
       return 1;
 
    if (!test_agx3_spilled_mrt_16bit_epilog())

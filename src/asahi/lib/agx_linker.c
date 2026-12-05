@@ -62,11 +62,15 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
    key->native_epilog = chip == AGX_CHIP_G18G;
    if (chip == AGX_CHIP_G18G &&
        (key->nr_samples == 1 || key->nr_samples == 2 || key->nr_samples == 4)) {
-      /* Match the render-pass layout. Native G18's 48-byte MS samples
-       * retain 32x32 at 2x and 32x16 at 4x: 96 KiB and 2048 raster samples.
-       * Single-sample MRT keeps its previous byte and raster limits. */
-      key->max_bytes_per_tile = key->nr_samples == 1 ? 32768 : 98304;
-      key->max_samples_per_tile = key->nr_samples == 1 ? 1024 : 2048;
+      /* Match the render-pass layout when the caller leaves tile budgets unset.
+       * Native G18's 48-byte MS samples retain 32x32 at 2x and 32x16 at 4x:
+       * 96 KiB and 2048 raster samples. Single-sample MRT defaults to 32 KiB
+       * and 1024 samples, while Gallium's 2-8 RGBA32 MRT layout supplies
+       * 128 KiB and must not be overwritten. */
+      if (!key->max_bytes_per_tile)
+         key->max_bytes_per_tile = key->nr_samples == 1 ? 32768 : 98304;
+      if (!key->max_samples_per_tile)
+         key->max_samples_per_tile = key->nr_samples == 1 ? 1024 : 2048;
    }
    key->m5_coverage = agx_chip_g17_m5(chip);
    key->g17p_tile_formats = g17p || agx_chip_g17_m5(chip);
