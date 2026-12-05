@@ -98,18 +98,98 @@ get_binding_layout(uint32_t set, uint32_t binding,
    return &set_layout->binding[binding];
 }
 
-static bool
-layout_has_binding(uint32_t set, uint32_t binding, uint32_t set_layout_count,
+static const struct hk_descriptor_set_binding_layout *
+layout_get_binding(uint32_t set, uint32_t binding, uint32_t set_layout_count,
                    struct vk_descriptor_set_layout *const *set_layouts)
 {
-   return set < set_layout_count && set_layouts[set] != NULL &&
-          binding <
-             vk_to_hk_descriptor_set_layout(set_layouts[set])->binding_count;
+   if (set >= MIN2(set_layout_count, HK_MAX_SETS) || set_layouts[set] == NULL)
+      return NULL;
+
+   const struct hk_descriptor_set_layout *set_layout =
+      vk_to_hk_descriptor_set_layout(set_layouts[set]);
+   if (binding >= set_layout->binding_count)
+      return NULL;
+
+   const struct hk_descriptor_set_binding_layout *bl =
+      &set_layout->binding[binding];
+   if (bl->array_size == 0)
+      return NULL;
+
+   return bl;
 }
 
-/* Every descriptor the shader reaches must exist in the pipeline layout.
- * Vulkan makes the opposite invalid usage, but descriptor lowering would
- * dereference the missing set layout and kill the process. */
+static bool
+binding_matches_resource_index(
+   const struct hk_descriptor_set_binding_layout *bl,
+   nir_descriptor_type desc_type)
+{
+   if (bl == NULL)
+      return false;
+
+   switch (desc_type) {
+   case nir_descriptor_type_uniform_buffer:
+      switch (bl->type) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         return true;
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         return bl->stride == 1;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+         return bl->stride > 0;
+      default:
+         return false;
+      }
+
+   case nir_descriptor_type_storage_buffer:
+      switch (bl->type) {
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         return true;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+         return bl->stride > 0 && bl->stride <= UINT8_MAX;
+      default:
+         return false;
+      }
+
+   case nir_descriptor_type_acceleration_structure:
+      switch (bl->type) {
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+         return bl->stride > 0;
+      default:
+         return false;
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool
+binding_matches_deref(const struct hk_descriptor_set_binding_layout *bl)
+{
+   if (bl == NULL || bl->stride == 0)
+      return false;
+
+   switch (bl->type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Every descriptor the shader reaches must exist in the pipeline layout with a
+ * compatible binding. Vulkan makes the opposite invalid usage, but descriptor
+ * lowering would dereference a missing set layout or abort on an empty or
+ * mismatched binding and kill the process. */
 bool
 hk_nir_layout_has_descriptors(const nir_shader *nir, uint32_t set_layout_count,
                               struct vk_descriptor_set_layout *const *set_layouts)
@@ -119,28 +199,46 @@ hk_nir_layout_has_descriptors(const nir_shader *nir, uint32_t set_layout_count,
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_intrinsic) {
                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
-                   !layout_has_binding(nir_intrinsic_desc_set(intr),
-                                       nir_intrinsic_binding(intr),
-                                       set_layout_count, set_layouts))
-                  return false;
+               if (intr->intrinsic == nir_intrinsic_vulkan_resource_index) {
+                  const struct hk_descriptor_set_binding_layout *bl =
+                     layout_get_binding(nir_intrinsic_desc_set(intr),
+                                        nir_intrinsic_binding(intr),
+                                        set_layout_count, set_layouts);
+                  if (!binding_matches_resource_index(
+                         bl, nir_intrinsic_desc_type(intr)))
+                     return false;
+               }
             } else if (instr->type == nir_instr_type_deref) {
                const nir_deref_instr *deref = nir_instr_as_deref(instr);
                if (deref->deref_type != nir_deref_type_var ||
                    !(deref->var->data.mode & (nir_var_uniform | nir_var_image)))
                   continue;
                const struct glsl_type *type = glsl_without_array(deref->type);
-               if ((glsl_type_is_image(type) || glsl_type_is_sampler(type) ||
-                    glsl_type_is_texture(type)) &&
-                   !layout_has_binding(deref->var->data.descriptor_set,
-                                       deref->var->data.binding,
-                                       set_layout_count, set_layouts))
-                  return false;
+               if (glsl_type_is_image(type) || glsl_type_is_sampler(type) ||
+                   glsl_type_is_texture(type)) {
+                  const struct hk_descriptor_set_binding_layout *bl =
+                     layout_get_binding(deref->var->data.descriptor_set,
+                                        deref->var->data.binding,
+                                        set_layout_count, set_layouts);
+                  if (!binding_matches_deref(bl))
+                     return false;
+               }
             }
          }
       }
    }
    return true;
+}
+
+static nir_def *
+clamp_desc_array_index(nir_builder *b, nir_def *index, uint32_t array_size)
+{
+   const uint32_t max_idx = array_size > 0 ? array_size - 1 : 0;
+   if (nir_def_is_const(index)) {
+      return nir_imm_int(b, MIN2(nir_src_as_uint(nir_src_for_ssa(index)),
+                                 max_idx));
+   }
+   return nir_umin(b, index, nir_imm_int(b, max_idx));
 }
 
 static nir_def *
@@ -243,15 +341,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
         num_components == 5));
    const unsigned load_components = map_address ? 4 : num_components;
 
-   if (ctx->clamp_desc_array_bounds) {
-      if (nir_def_is_const(index)) {
-         index = nir_imm_int(b, MIN2(nir_src_as_uint(nir_src_for_ssa(index)),
-                                     binding_layout->array_size - 1));
-      } else {
-         index =
-            nir_umin(b, index, nir_imm_int(b, binding_layout->array_size - 1));
-      }
-   }
+   if (ctx->clamp_desc_array_bounds)
+      index = clamp_desc_array_index(b, index, binding_layout->array_size);
 
    switch (binding_layout->type) {
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -527,15 +618,8 @@ load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
 
-   if (ctx->clamp_desc_array_bounds) {
-      if (nir_def_is_const(index)) {
-         index = nir_imm_int(b, MIN2(nir_src_as_uint(nir_src_for_ssa(index)),
-                                     binding_layout->array_size - 1));
-      } else {
-         index =
-            nir_umin(b, index, nir_imm_int(b, binding_layout->array_size - 1));
-      }
-   }
+   if (ctx->clamp_desc_array_bounds)
+      index = clamp_desc_array_index(b, index, binding_layout->array_size);
 
    assert(binding_layout->stride > 0);
    nir_def *desc_offs_B =
@@ -1842,8 +1926,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
             get_binding_layout(set, binding, ctx);
 
          if (ctx->clamp_desc_array_bounds)
-            idx =
-               nir_umin(b, idx, nir_imm_int(b, binding_layout->array_size - 1));
+            idx = clamp_desc_array_index(b, idx, binding_layout->array_size);
 
          assert(binding_layout->stride > 0);
          nir_def *desc_offs_B = nir_iadd_imm(
@@ -1944,7 +2027,8 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
    assert(binding_stride <= UINT8_MAX);
    binding_addr = nir_ior_imm(b, binding_addr, (uint64_t)binding_stride << 56);
 
-   const uint32_t binding_size = binding_layout->array_size * binding_stride;
+   const uint32_t binding_size =
+      MIN2((uint64_t)binding_layout->array_size * binding_stride, UINT32_MAX);
    nir_def *offset_in_binding = nir_amul_imm(b, index, binding_stride);
 
    nir_def *addr = nir_vec4(b, nir_unpack_64_2x32_split_x(b, binding_addr),
