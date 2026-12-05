@@ -13324,12 +13324,21 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
        * pointer-recorded beside the viewport/scissor/bias block that
        * hk_flush_vp_state() emits. */
       struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_FRAGMENT];
+      fs = hk_linked_shader_source(fs, linked);
       if (!hw_vs || !fs || !linked) {
          mesa_loge("G18G draw without linked shaders (vs=%u fs=%u linked=%u)",
                    hw_vs != NULL, fs != NULL, linked != NULL);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
+      /* With no fragment shader, attachments, or occlusion query, only vertex
+       * processing is observable. Select the inert rasterizer-discard fragment
+       * state so vertex-only draws do not depend on scissor/bias or point-size
+       * rasterization state. */
+      const bool vertex_only = gfx->shaders[MESA_SHADER_FRAGMENT] == dev->null_fs &&
+         !render->tilebuffer.sample_size_B && !render->depth_att.iview &&
+         !render->stencil_att.iview && !gfx->occlusion.mode;
+      const bool discard = hk_rast_discard(cmd) || vertex_only;
       const uint64_t fragment_program = hk_upload_usc_words(cmd, fs, linked);
       if (!fragment_program || fragment_program >= (UINT64_C(1) << 48) ||
           (fragment_program & 0x3f)) {
@@ -13372,8 +13381,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          .cf_binding_count = cf->nr_bindings,
          .viewport_count = hk_effective_viewport_count(cmd),
          .cull_mode = (unsigned)dyn->rs.cull_mode,
-         .scissor_enable = true,
-         .depth_bias_enable = bias_active,
+         .scissor_enable = !discard,
+         .depth_bias_enable = !discard && bias_active,
          .depth_clip_disable = !vk_rasterization_state_depth_clip_enable(&dyn->rs),
          .polygon_mode = translate_polygon_mode(dyn->rs.polygon_mode),
          .line_width_valid = is_line,
@@ -13423,7 +13432,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             hk_pack_stencil_face(dyn->ds.stencil.front, stencil_active).opaque[0],
          .back_stencil =
             hk_pack_stencil_face(dyn->ds.stencil.back, stencil_active).opaque[0],
-         .rasterizer_discard = hk_rast_discard(cmd),
+         .rasterizer_discard = discard,
          .general_varyings = general_varyings,
          .varying_counts_32 = gfx->linked_varyings.counts_32.opaque[0],
          .varying_counts_16 = gfx->linked_varyings.counts_16.opaque[0],
