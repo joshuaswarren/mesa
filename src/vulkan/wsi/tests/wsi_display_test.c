@@ -30,6 +30,9 @@ struct mock_drm_state {
    bool atomic_supported;
    bool get_resources_fails;
    int get_resources_errno;
+   bool get_property_fails;
+   uint32_t get_property_fail_id;
+   int get_property_errno;
    int drop_master_calls;
    int atomic_cap_calls;
    int get_resources_calls;
@@ -196,6 +199,12 @@ drmModePropertyPtr
 drmModeGetProperty(int fd, uint32_t property_id)
 {
    (void)fd;
+   if (mock.get_property_fails &&
+       (mock.get_property_fail_id == 0 ||
+        mock.get_property_fail_id == property_id)) {
+      errno = mock.get_property_errno;
+      return NULL;
+   }
    drmModePropertyPtr prop = calloc(1, sizeof(*prop));
    require(prop != NULL, "alloc drmModeProperty");
    prop->prop_id = property_id;
@@ -434,8 +443,24 @@ test_get_connector_error_mapping(void)
    require(res == VK_SUCCESS && plane_count == 1,
            "ENOENT on one connector must skip it and keep valid connectors");
 
+   /* Recover the transiently missing connector: the previous partial scan
+    * must remain retryable so the next enumeration discovers it.
+    */
+   mock.connectors[0] = (struct mock_connector){
+      .id = 62,
+      .connection = DRM_MODE_CONNECTED,
+      .has_dpms = true,
+      .has_crtc_id = true,
+   };
+   plane_count = 0;
+   res = wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(
+      vk_physical_device_to_handle(&tp.vk), &plane_count, NULL);
+   require(res == VK_SUCCESS && plane_count == 2,
+           "partial scan after ENOENT must retry and discover recovered connector");
+
    test_pdev_finish(&tp);
 
+   mock.connectors[0].get_connector_fails = true;
    mock.connectors[0].get_connector_errno = ENOMEM;
    test_pdev_init(&tp, 10);
 
@@ -469,8 +494,8 @@ test_drm_display_ext_rejects_non_atomic_fd(void)
    VkDisplayKHR display = (VkDisplayKHR)1;
    VkResult res = wsi_GetDrmDisplayEXT(vk_physical_device_to_handle(&tp.vk),
                                        11, 70, &display);
-   require(res == VK_ERROR_UNKNOWN && display == VK_NULL_HANDLE,
-           "GetDrmDisplayEXT must reject a non-atomic DRM fd");
+   require(res == VK_ERROR_INITIALIZATION_FAILED && display == VK_NULL_HANDLE,
+           "GetDrmDisplayEXT must return VK_ERROR_INITIALIZATION_FAILED on non-atomic DRM fd");
 
    mock.atomic_supported = true;
    res = wsi_GetDrmDisplayEXT(vk_physical_device_to_handle(&tp.vk),
@@ -488,6 +513,45 @@ test_drm_display_ext_rejects_non_atomic_fd(void)
    test_pdev_finish(&tp);
 }
 
+/* ENOMEM while fetching a required connector property propagates OOM and
+ * leaves the scan retryable without publishing the failed connector.
+ */
+static void
+test_property_lookup_enomem_propagates_oom(void)
+{
+   mock_reset();
+   mock.is_master = true;
+   mock.atomic_supported = true;
+   mock.num_connectors = 1;
+   mock.connectors[0] = (struct mock_connector){
+      .id = 80,
+      .connection = DRM_MODE_CONNECTED,
+      .has_dpms = true,
+      .has_crtc_id = true,
+   };
+   mock.get_property_fails = true;
+   mock.get_property_fail_id = 2; /* CRTC_ID */
+   mock.get_property_errno = ENOMEM;
+
+   struct test_pdev tp;
+   test_pdev_init(&tp, 13);
+
+   uint32_t plane_count = 99;
+   VkResult res = wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(
+      vk_physical_device_to_handle(&tp.vk), &plane_count, NULL);
+   require(res == VK_ERROR_OUT_OF_HOST_MEMORY && plane_count == 0,
+           "ENOMEM in drmModeGetProperty must propagate VK_ERROR_OUT_OF_HOST_MEMORY");
+
+   mock.get_property_fails = false;
+   plane_count = 0;
+   res = wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(
+      vk_physical_device_to_handle(&tp.vk), &plane_count, NULL);
+   require(res == VK_SUCCESS && plane_count == 1,
+           "subsequent scan after property ENOMEM must retry and succeed");
+
+   test_pdev_finish(&tp);
+}
+
 int
 main(void)
 {
@@ -497,5 +561,6 @@ main(void)
    test_skip_unusable_connector_without_leaking();
    test_get_connector_error_mapping();
    test_drm_display_ext_rejects_non_atomic_fd();
+   test_property_lookup_enomem_propagates_oom();
    return 0;
 }
