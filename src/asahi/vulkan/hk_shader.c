@@ -7665,6 +7665,7 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
        * forms, so keep fold_field off to skip pre-bounds CSE and scanning. */
       .fold_field = !soft_fault &&
                     (isa_enc == AGX_ISA_ENCODING_AGX2 ||
+                     isa_enc == AGX_ISA_ENCODING_AGX3B ||
                      isa_enc == AGX_ISA_ENCODING_AGX3C ||
                      isa_enc == AGX_ISA_ENCODING_AGX3D),
       .soft_fault = soft_fault,
@@ -7717,7 +7718,7 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          /* Reads of one descriptor share its base and size only after CSE. */
          if (!global_loads.fold_field)
             NIR_PASS(_, nir, nir_opt_cse);
-         if (dev->dev.chip == AGX_CHIP_G16G) {
+         if (isa_enc == AGX_ISA_ENCODING_AGX3B) {
             bool versioned = false;
             NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
                      rs->storage_buffers, rs->uniform_buffers);
