@@ -800,7 +800,7 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
 bool
 hk_interchange_format(const struct agx_device *dev, VkFormat format)
 {
-   if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) ||
+   if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE) ||
        (dev->debug & AGX_DBG_NOCOMPRESS))
       return false;
 

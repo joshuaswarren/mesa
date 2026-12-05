@@ -1239,16 +1239,16 @@ TEST(Interchange, ModifierSupport)
       DRM_FORMAT_MOD_LINEAR,
    };
 
-   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15/G16),
-    * and Gen10 (M5/M6) refuse Interchange; G17P admits it via the shared
-    * AGX_CAP_GEN9_2D_COMPRESSION capability. */
+   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15),
+    * and Gen10 (M5/M6) refuse Interchange; G16G and G17P admit it via
+    * AGX_CAP_GEN9_INTERCHANGE. */
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15S));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15C));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G16G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G16G));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17P));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G17G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G18G));
@@ -1268,7 +1268,7 @@ TEST(Interchange, ModifierSupport)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool capable = agx_chip_has_cap(chip, AGX_CAP_GEN9_2D_COMPRESSION);
+      const bool capable = agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
 
       EXPECT_EQ(agx_chip_supports_interchange(chip), capable) << c;
 

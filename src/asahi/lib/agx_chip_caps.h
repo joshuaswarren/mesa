@@ -23,10 +23,10 @@ enum agx_chip_cap {
    /* VK_EXT_descriptor_buffer is hardware-qualified on this chip. */
    AGX_CAP_DESCRIPTOR_BUFFER = 1u << 1,
 
-   /* Gen9 2D depth compression and compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE
-    * scanout (in both Gallium and Borealis) are enabled on this chip. Private
-    * Gen9 colour compression is gated separately by
-    * agx_chip_gen9_color_compression(). */
+   /* Gen9 2D depth compression is enabled on this chip. Private Gen9 colour
+    * compression is gated separately by agx_chip_gen9_color_compression(), and
+    * compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE scanout is gated by
+    * AGX_CAP_GEN9_INTERCHANGE. */
    AGX_CAP_GEN9_2D_COMPRESSION = 1u << 2,
 
    /* Sparse resource binding, aliased residency, 2D sparse images, sparse
@@ -56,6 +56,10 @@ enum agx_chip_cap {
    /* The vertex state can carry 128 API output components and their
     * fixed-function UVS words. */
    AGX_CAP_VARYING_OUTPUT_128 = 1u << 7,
+
+   /* Compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE 2D scanout (in both Gallium
+    * and Borealis) is enabled on this chip. */
+   AGX_CAP_GEN9_INTERCHANGE = 1u << 8,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -68,7 +72,8 @@ enum agx_chip_cap {
 
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
-    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_VARYING_OUTPUT_128)
+    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
+    AGX_CAP_VARYING_OUTPUT_128)
 
 /* What the single-die M5 parts (G17G, G17S, G17C) share. */
 #define AGX_CAPS_M5                                                            \
@@ -99,7 +104,7 @@ enum agx_chip_cap {
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
-   X(G16G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G16G, AGX_CAPS_NATIVE | AGX_CAP_GEN9_INTERCHANGE, __VA_ARGS__)            \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
