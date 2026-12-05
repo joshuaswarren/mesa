@@ -78,7 +78,8 @@ check_interchange_modifiers(struct hk_physical_device *pdev)
 
    const bool want_ix =
       agx_chip_has_cap(pdev->dev.chip, AGX_CAP_GEN9_INTERCHANGE) &&
-      !(pdev->dev.debug & AGX_DBG_NOCOMPRESS);
+      !(pdev->dev.debug & AGX_DBG_NOCOMPRESS) &&
+      !agx_compute_only(&pdev->dev);
    VkPhysicalDevice handle = hk_physical_device_to_handle(pdev);
 
    for (unsigned i = 0; i < ARRAY_SIZE(supported); ++i) {
@@ -535,6 +536,117 @@ main(void)
       check_interchange_modifiers(pdev);
       check_hal200_format_and_modifier_contracts(pdev);
    }
+
+   /* Compute-only devices refuse all compressed allocations and compressed DRM
+    * format modifiers across AGX2, AGX3, M5, and G18G. */
+   const enum agx_chip compute_only_chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(compute_only_chips); ++i) {
+      pdev->dev.chip = compute_only_chips[i];
+      pdev->dev.debug = 0;
+      pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+      assert(!query_feedback_disables_color_compression(pdev));
+      assert(!hk_can_compress_format(&pdev->dev, VK_FORMAT_R8G8B8A8_UNORM));
+      assert(!hk_can_compress_format(&pdev->dev, VK_FORMAT_D32_SFLOAT));
+      check_interchange_modifiers(pdev);
+
+      struct hk_instance instance = {0};
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      pdev->vk.instance = &instance.vk;
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      assert(dev);
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      VkDevice device = hk_device_to_handle(dev);
+
+      const VkSampleCountFlagBits sample_cases[] = {
+         VK_SAMPLE_COUNT_1_BIT,
+         VK_SAMPLE_COUNT_2_BIT,
+         VK_SAMPLE_COUNT_4_BIT,
+         VK_SAMPLE_COUNT_8_BIT,
+      };
+      const VkFormat format_cases[] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R32G32B32A32_SFLOAT,
+         VK_FORMAT_D32_SFLOAT,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+      };
+      for (unsigned f = 0; f < ARRAY_SIZE(format_cases); ++f) {
+         const bool ds = vk_format_is_depth_or_stencil(format_cases[f]);
+         for (unsigned s = 0; s < ARRAY_SIZE(sample_cases); ++s) {
+            if (sample_cases[s] == VK_SAMPLE_COUNT_8_BIT &&
+                !agx_chip_g17_m5(dev->dev.chip))
+               continue;
+            VkImageCreateInfo info = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+               .imageType = VK_IMAGE_TYPE_2D,
+               .format = format_cases[f],
+               .extent = { 64, 64, 1 },
+               .mipLevels = 1,
+               .arrayLayers = 1,
+               .samples = sample_cases[s],
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+               .usage = (ds ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                            : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            VkImage img = VK_NULL_HANDLE;
+            assert(hk_CreateImage(device, &info, NULL, &img) == VK_SUCCESS);
+            struct hk_image *himg = hk_image_from_handle(img);
+            for (unsigned p = 0; p < himg->plane_count; ++p)
+               assert(!himg->planes[p].layout.compressed);
+            hk_DestroyImage(device, img, NULL);
+         }
+      }
+
+      /* Explicit compressed DRM modifier import/creation is refused. */
+      VkSubresourceLayout mod_layout = { .rowPitch = 64 * 4 };
+      VkImageDrmFormatModifierExplicitCreateInfoEXT mod_explicit = {
+         .sType =
+            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+         .drmFormatModifier = DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+         .drmFormatModifierPlaneCount = 1,
+         .pPlaneLayouts = &mod_layout,
+      };
+      VkImageCreateInfo mod_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &mod_explicit,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 64, 64, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage rejected = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &mod_info, NULL, &rejected) ==
+             VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+
+      mod_explicit.drmFormatModifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+      assert(hk_CreateImage(device, &mod_info, NULL, &rejected) ==
+             VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      pdev->vk.instance = NULL;
+      free(dev);
+   }
+   pdev->dev.params.features = 0;
 
    free(pdev);
    return 0;

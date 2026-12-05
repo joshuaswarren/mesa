@@ -1,0 +1,659 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "asahi/lib/agx_chip_caps.h"
+#include "asahi/lib/agx_device.h"
+#include "hk_buffer.h"
+#include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
+#include "hk_device.h"
+#include "hk_entrypoints.h"
+#include "hk_image.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+#include "libagx_shaders.h"
+#include "vk_alloc.h"
+#include "vk_meta.h"
+
+static unsigned precomp_dispatches;
+static unsigned agx2_compute_dispatches;
+static unsigned agx2_bind_gfx_calls;
+static unsigned vk_meta_copy_image_gfx_calls;
+static unsigned vk_meta_copy_buf2img_gfx_calls;
+static unsigned vk_meta_resolve_calls;
+static unsigned vk_meta_blit_calls;
+static uint32_t last_copy_image_blocksize_B;
+
+uint64_t __wrap_vk_meta_lookup_object(struct vk_meta_device *meta,
+                                      VkObjectType obj_type,
+                                      const void *key_data, size_t key_size);
+VkResult __wrap_vk_meta_create_image_view(struct vk_command_buffer *cmd,
+                                          struct vk_meta_device *meta,
+                                          const VkImageViewCreateInfo *info,
+                                          VkImageView *image_view_out);
+
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier, unsigned idx,
+                                void *data, size_t data_size);
+void __wrap_vk_meta_copy_image(
+   struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+   const VkCopyImageInfo2 *info,
+   const struct vk_meta_copy_image_properties *src_props,
+   const struct vk_meta_copy_image_properties *dst_props,
+   VkPipelineBindPoint bind_point);
+void __wrap_vk_meta_copy_buffer_to_image(
+   struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+   const VkCopyBufferToImageInfo2 *info,
+   const struct vk_meta_copy_image_properties *img_props,
+   VkPipelineBindPoint bind_point);
+void __wrap_vk_meta_resolve_image2(struct vk_command_buffer *cmd,
+                                   struct vk_meta_device *meta,
+                                   const VkResolveImageInfo2 *resolve);
+void __wrap_vk_meta_blit_image2(struct vk_command_buffer *cmd,
+                                struct vk_meta_device *meta,
+                                const VkBlitImageInfo2 *blit);
+void __wrap_vk_meta_copy_buffer_addresses(struct vk_command_buffer *cmd,
+                                          struct vk_meta_device *meta,
+                                          uint64_t src_addr, uint64_t dst_addr,
+                                          uint64_t size);
+VkResult __wrap_vk_meta_get_pipeline_layout(
+   struct vk_device *device, struct vk_meta_device *meta,
+   const VkDescriptorSetLayoutCreateInfo *desc_info,
+   const VkPushConstantRange *push_range, const void *key_data,
+   size_t key_size, VkPipelineLayout *layout_out);
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, unsigned idx,
+                           void *data, size_t data_size)
+{
+   (void)cmd;
+   (void)grid;
+   (void)barrier;
+   (void)idx;
+   precomp_dispatches++;
+   if (data && data_size == sizeof(struct libagx_copy_image_args)) {
+      const struct libagx_copy_image_args *args = data;
+      last_copy_image_blocksize_B = args->blocksize_B;
+   }
+}
+
+void
+__wrap_vk_meta_copy_image(struct vk_command_buffer *cmd,
+                          struct vk_meta_device *meta,
+                          const VkCopyImageInfo2 *info,
+                          const struct vk_meta_copy_image_properties *src_props,
+                          const struct vk_meta_copy_image_properties *dst_props,
+                          VkPipelineBindPoint bind_point)
+{
+   (void)cmd;
+   (void)meta;
+   (void)info;
+   (void)src_props;
+   (void)dst_props;
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      vk_meta_copy_image_gfx_calls++;
+}
+
+void
+__wrap_vk_meta_copy_buffer_to_image(
+   struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+   const VkCopyBufferToImageInfo2 *info,
+   const struct vk_meta_copy_image_properties *img_props,
+   VkPipelineBindPoint bind_point)
+{
+   (void)cmd;
+   (void)meta;
+   (void)info;
+   (void)img_props;
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      vk_meta_copy_buf2img_gfx_calls++;
+}
+
+void
+__wrap_vk_meta_resolve_image2(struct vk_command_buffer *cmd,
+                              struct vk_meta_device *meta,
+                              const VkResolveImageInfo2 *resolve)
+{
+   (void)cmd;
+   (void)meta;
+   (void)resolve;
+   vk_meta_resolve_calls++;
+}
+
+void
+__wrap_vk_meta_blit_image2(struct vk_command_buffer *cmd,
+                           struct vk_meta_device *meta,
+                           const VkBlitImageInfo2 *blit)
+{
+   (void)cmd;
+   (void)meta;
+   (void)blit;
+   vk_meta_blit_calls++;
+}
+
+void
+__wrap_vk_meta_copy_buffer_addresses(struct vk_command_buffer *cmd,
+                                     struct vk_meta_device *meta,
+                                     uint64_t src_addr, uint64_t dst_addr,
+                                     uint64_t size)
+{
+   (void)cmd;
+   (void)meta;
+   (void)src_addr;
+   (void)dst_addr;
+   (void)size;
+   precomp_dispatches++;
+}
+
+VkResult
+__wrap_vk_meta_get_pipeline_layout(
+   struct vk_device *device, struct vk_meta_device *meta,
+   const VkDescriptorSetLayoutCreateInfo *desc_info,
+   const VkPushConstantRange *push_range, const void *key_data,
+   size_t key_size, VkPipelineLayout *layout_out)
+{
+   (void)device;
+   (void)meta;
+   (void)desc_info;
+   (void)push_range;
+   (void)key_data;
+   (void)key_size;
+   *layout_out = (VkPipelineLayout)(uintptr_t)1;
+   return VK_SUCCESS;
+}
+
+uint64_t
+__wrap_vk_meta_lookup_object(struct vk_meta_device *meta,
+                             VkObjectType obj_type,
+                             const void *key_data, size_t key_size)
+{
+   (void)meta;
+   (void)obj_type;
+   (void)key_data;
+   (void)key_size;
+   return 1;
+}
+
+VkResult
+__wrap_vk_meta_create_image_view(struct vk_command_buffer *cmd,
+                                 struct vk_meta_device *meta,
+                                 const VkImageViewCreateInfo *info,
+                                 VkImageView *image_view_out)
+{
+   (void)cmd;
+   (void)meta;
+   (void)info;
+   *image_view_out = (VkImageView)(uintptr_t)1;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_cmd_bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
+                       VkPipeline pipeline)
+{
+   (void)cmd;
+   (void)pipeline;
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      agx2_bind_gfx_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_cmd_push_descriptor_set(VkCommandBuffer cmd,
+                             VkPipelineBindPoint bind_point,
+                             VkPipelineLayout layout, uint32_t set,
+                             uint32_t write_count,
+                             const VkWriteDescriptorSet *writes)
+{
+   (void)cmd;
+   (void)layout;
+   (void)set;
+   (void)write_count;
+   (void)writes;
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      agx2_bind_gfx_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_cmd_push_constants(VkCommandBuffer cmd, VkPipelineLayout layout,
+                        VkShaderStageFlags stages, uint32_t offset,
+                        uint32_t size, const void *values)
+{
+   (void)cmd;
+   (void)layout;
+   (void)stages;
+   (void)offset;
+   (void)size;
+   (void)values;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+stub_cmd_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z)
+{
+   (void)cmd;
+   (void)x;
+   (void)y;
+   (void)z;
+   agx2_compute_dispatches++;
+}
+
+static void
+reset_counters(void)
+{
+   precomp_dispatches = 0;
+   agx2_compute_dispatches = 0;
+   agx2_bind_gfx_calls = 0;
+   vk_meta_copy_image_gfx_calls = 0;
+   vk_meta_copy_buf2img_gfx_calls = 0;
+   vk_meta_resolve_calls = 0;
+   vk_meta_blit_calls = 0;
+   last_copy_image_blocksize_B = 0;
+}
+
+static void
+init_cmd(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool,
+         struct hk_device *dev)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->vk.pool = &pool->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.record_result = VK_SUCCESS;
+   list_inithead(&cmd->control_streams);
+}
+
+static struct hk_image *
+create_bound_image(struct hk_device *dev, VkFormat format,
+                   VkSampleCountFlagBits samples, uint32_t width,
+                   uint32_t height, uint64_t fake_va)
+{
+   const bool ds = vk_format_is_depth_or_stencil(format);
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = { width, height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = (ds ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                   : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage handle = VK_NULL_HANDLE;
+   assert(hk_CreateImage(hk_device_to_handle(dev), &info, NULL, &handle) ==
+          VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(handle);
+   for (unsigned p = 0; p < img->plane_count; ++p) {
+      assert(!img->planes[p].layout.compressed);
+      img->planes[p].addr = fake_va + (uint64_t)p * 0x1000000ull;
+   }
+   return img;
+}
+
+static void
+test_chip(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_ONLY;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   const VkSampleCountFlags sc =
+      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
+      (agx_chip_g17_m5(chip) ? VK_SAMPLE_COUNT_8_BIT : 0);
+   pdev->vk.properties.framebufferColorSampleCounts = sc;
+   pdev->vk.properties.framebufferDepthSampleCounts = sc;
+   pdev->vk.properties.framebufferStencilSampleCounts = sc;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+   dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushDescriptorSetKHR = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+   dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+   VkDevice device = hk_device_to_handle(dev);
+
+   /* 1. Single-sample buffer-to-image upload stays on compute (never gfx). */
+   struct hk_buffer src_buf = {0};
+   vk_object_base_init(&dev->vk, &src_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   src_buf.vk.size = 64 * 64 * 4;
+   src_buf.vk.device_address = 0x10000000ull;
+
+   struct hk_image *img_1x =
+      create_bound_image(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                         64, 64, 0x20000000ull);
+   VkBufferImageCopy2 b2i_region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .imageExtent = { 64, 64, 1 },
+   };
+   VkCopyBufferToImageInfo2 b2i_info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstImage = hk_image_to_handle(img_1x),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &b2i_region,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i_info);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(vk_meta_copy_buf2img_gfx_calls == 0);
+   assert(agx2_bind_gfx_calls == 0);
+   if (agx_chip_agx3_path(chip))
+      assert(precomp_dispatches >= 1);
+   else
+      assert(agx2_compute_dispatches >= 1);
+
+   /* 2. Multisample image copies (including wide formats > 16 B/px and 8x on
+    * M5) use compute and never attempt a graphics render pass. Test partial
+    * rects so libagx_copy_image exercises raw_block_size_B directly. */
+   const struct {
+      VkFormat format;
+      VkSampleCountFlagBits samples;
+      VkImageAspectFlags aspect;
+      uint32_t expected_block_B;
+   } copy_cases[] = {
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_2_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 8 },
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 16 },
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 32 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 32 },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_2_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 32 },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 64 },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_8_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 128 },
+      { VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT, 16 },
+      { VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_8_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT, 32 },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_4_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 4 },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_8_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 8 },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(copy_cases); ++i) {
+      if (copy_cases[i].samples == VK_SAMPLE_COUNT_8_BIT &&
+          !agx_chip_g17_m5(chip))
+         continue;
+
+      struct hk_image *src_ms = create_bound_image(
+         dev, copy_cases[i].format, copy_cases[i].samples, 32, 32,
+         0x30000000ull);
+      struct hk_image *dst_ms = create_bound_image(
+         dev, copy_cases[i].format, copy_cases[i].samples, 32, 32,
+         0x40000000ull);
+
+      /* Partial copy (16x16 out of 32x32) exercises per-element raw copy. */
+      VkImageCopy2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = {
+            .aspectMask = copy_cases[i].aspect,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+         .srcOffset = { 4, 4, 0 },
+         .dstSubresource = {
+            .aspectMask = copy_cases[i].aspect,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+         .dstOffset = { 8, 8, 0 },
+         .extent = { 16, 16, 1 },
+      };
+      VkCopyImageInfo2 copy_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = hk_image_to_handle(src_ms),
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = hk_image_to_handle(dst_ms),
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &region,
+      };
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      if (agx_chip_agx3_path(chip)) {
+         assert(precomp_dispatches >= 1);
+         assert(last_copy_image_blocksize_B == copy_cases[i].expected_block_B);
+      } else {
+         assert(agx2_compute_dispatches >= 1);
+      }
+
+      /* Whole-slice copy also uses compute (libagx_copy_uint4 on AGX3). */
+      region.srcOffset = (VkOffset3D){ 0, 0, 0 };
+      region.dstOffset = (VkOffset3D){ 0, 0, 0 };
+      region.extent = (VkExtent3D){ 32, 32, 1 };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_bind_gfx_calls == 0);
+      if (agx_chip_agx3_path(chip))
+         assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
+      else
+         assert(agx2_compute_dispatches >= 1);
+
+      hk_DestroyImage(device, hk_image_to_handle(src_ms), NULL);
+      hk_DestroyImage(device, hk_image_to_handle(dst_ms), NULL);
+   }
+
+   /* 3. Resolve: compute-safe UNORM8x4 resolve works on native AGX3; formats
+    * or chips that would require a graphics render pass fail closed without
+    * entering VK_PIPELINE_BIND_POINT_GRAPHICS. */
+   struct hk_image *ms4_unorm =
+      create_bound_image(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+                         32, 32, 0x50000000ull);
+   struct hk_image *res_unorm =
+      create_bound_image(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                         32, 32, 0x52000000ull);
+   VkImageResolve2 res_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .extent = { 32, 32, 1 },
+   };
+   VkResolveImageInfo2 res_info = {
+      .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(ms4_unorm),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(res_unorm),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &res_region,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+   assert(vk_meta_resolve_calls == 0);
+   if (agx_chip_native_agx3(chip)) {
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(precomp_dispatches == 1);
+   } else {
+      assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+      assert(precomp_dispatches == 0);
+   }
+
+   /* Non-raw resolve (RGBA16F) always fails closed on compute-only. */
+   struct hk_image *ms4_f16 =
+      create_bound_image(dev, VK_FORMAT_R16G16B16A16_SFLOAT,
+                         VK_SAMPLE_COUNT_4_BIT, 32, 32, 0x54000000ull);
+   struct hk_image *res_f16 =
+      create_bound_image(dev, VK_FORMAT_R16G16B16A16_SFLOAT,
+                         VK_SAMPLE_COUNT_1_BIT, 32, 32, 0x56000000ull);
+   res_info.srcImage = hk_image_to_handle(ms4_f16);
+   res_info.dstImage = hk_image_to_handle(res_f16);
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(vk_meta_resolve_calls == 0);
+
+   /* 4. Compressed-layout fallback refusal: even if a compressed multisampled
+    * layout reaches copy/upload on a compute-only device, it must fail closed
+    * instead of emitting a graphics render pass. */
+   ms4_f16->planes[0].layout.compressed = true;
+   VkImageCopy2 comp_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .extent = { 32, 32, 1 },
+   };
+   VkCopyImageInfo2 comp_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(ms4_f16),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(ms4_f16),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &comp_region,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &comp_copy);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(vk_meta_copy_image_gfx_calls == 0);
+
+   /* Compressed buffer upload into a multisampled image also fails closed. */
+   b2i_info.dstImage = hk_image_to_handle(ms4_f16);
+   b2i_region.imageExtent = (VkExtent3D){ 32, 32, 1 };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i_info);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(vk_meta_copy_buf2img_gfx_calls == 0);
+
+   /* 5. Graphics-only blit fallback fails closed on compute-only. */
+   VkImageBlit2 blit_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .srcOffsets = { { 0, 0, 0 }, { 32, 32, 1 } },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .dstOffsets = { { 0, 0, 0 }, { 16, 16, 1 } },
+   };
+   VkBlitImageInfo2 blit_info = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(res_f16),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(res_f16),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &blit_region,
+      .filter = VK_FILTER_LINEAR,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdBlitImage2(hk_cmd_buffer_to_handle(cmd), &blit_info);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(vk_meta_blit_calls == 0);
+
+   hk_DestroyImage(device, hk_image_to_handle(img_1x), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(ms4_unorm), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(res_unorm), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(ms4_f16), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(res_f16), NULL);
+   vk_object_base_finish(&src_buf.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   hk_device_finish_meta(dev);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
+int
+main(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
+      test_chip(chips[i]);
+
+   return 0;
+}

@@ -411,13 +411,14 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
-   /* A compute-only device copies and uploads into images only through
-    * compute, which cannot write a compressed multisampled layout: such a copy
-    * would take the graphics meta path (hk_copy_requires_gfx), and the kernel
-    * refuses render commands there.
+   /* A compute-only device has no graphics queue and the kernel refuses
+    * render commands. On AGX3, compressed layouts fall back to graphics meta
+    * render passes for image copies and unsupported buffer uploads, and
+    * compressed multisampled images require graphics copies on every
+    * generation. Keep all allocations uncompressed on compute-only devices.
     */
-   if (samples > 1 && agx_compute_only(dev)) {
-      perf_debug_dev(dev, "No compression: multisampled on a compute-only device");
+   if (agx_compute_only(dev)) {
+      perf_debug_dev(dev, "No compression: compute-only device");
       return false;
    }
 
@@ -801,7 +802,7 @@ bool
 hk_interchange_format(const struct agx_device *dev, VkFormat format)
 {
    if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE) ||
-       (dev->debug & AGX_DBG_NOCOMPRESS))
+       (dev->debug & AGX_DBG_NOCOMPRESS) || agx_compute_only(dev))
       return false;
 
    switch (format) {
@@ -1647,6 +1648,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                           "interchange plane row pitch 0x%" PRIx64 " != 0x%" PRIx64,
                           mod_explicit_info->pPlaneLayouts[0].rowPitch, pitch_B);
    }
+
+   if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
+       agx_compute_only(&dev->dev))
+      return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                       "compressed modifier on a compute-only device");
 
    /* HAL200 and M5 share compressed colour images only in the shape both sides
     * allocate identically (hk_g17p_shared_compression_eligible()). */

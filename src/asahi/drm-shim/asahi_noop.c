@@ -1595,6 +1595,8 @@ shim_features(void)
    const char *per_command = getenv("ASAHI_SHIM_PER_COMMAND_INPUT_SYNCS");
    if (per_command && !strcmp(per_command, "1"))
       features |= DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   if (shim_env_on("ASAHI_SHIM_COMPUTE_ONLY"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS"))
       features |= DRM_ASAHI_FEATURE_VM_STATUS;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS_MIRROR"))
@@ -2201,6 +2203,27 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
    submit_calls++;
    asahi_log_submit(submit);
    dump_submit(fd, submit, submit_calls);
+
+   if (shim_features() & DRM_ASAHI_FEATURE_COMPUTE_ONLY) {
+      const uint8_t *scan = (const void *)(uintptr_t)submit->cmdbuf;
+      size_t at = 0;
+
+      while (at + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size) {
+         const struct drm_asahi_cmd_header *header = (const void *)(scan + at);
+         const size_t command_size = sizeof(*header) + header->size;
+
+         if (command_size > submit->cmdbuf_size - at)
+            break;
+
+         if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
+            fprintf(stderr, "shim: compute-only profile rejects render submit %u\n",
+                    submit_calls);
+            errno = EOPNOTSUPP;
+            return -1;
+         }
+         at += command_size;
+      }
+   }
 
    if (shim_g15_kernel())
       return g15s_submit_gate(fd, submit);

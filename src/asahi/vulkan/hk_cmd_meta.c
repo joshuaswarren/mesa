@@ -4337,6 +4337,11 @@ hk_xfer_blitimage2(VkCommandBuffer commandBuffer,
       return;
    }
 
+   if (agx_compute_only(&dev->dev)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (agx_chip_native_agx3(dev->dev.chip) &&
@@ -4523,6 +4528,11 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
             break;
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      return;
+   }
+
+   if (agx_compute_only(&dev->dev)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
 
@@ -6770,7 +6780,8 @@ hk_g17p_raw_image_copy_supported(struct hk_device *dev,
        src->vk.samples != dst->vk.samples ||
        (src->vk.samples != VK_SAMPLE_COUNT_1_BIT &&
         src->vk.samples != VK_SAMPLE_COUNT_2_BIT &&
-        src->vk.samples != VK_SAMPLE_COUNT_4_BIT) ||
+        src->vk.samples != VK_SAMPLE_COUNT_4_BIT &&
+        src->vk.samples != VK_SAMPLE_COUNT_8_BIT) ||
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
       return false;
@@ -6809,8 +6820,15 @@ hk_g17p_raw_image_copy_supported(struct hk_device *dev,
          uint32_t storage_B;
          if (!hk_g17p_image_copy_storage_block(
                 plan.block_size_B, ail_get_blocksize_B(src_layout),
-                ail_get_blocksize_B(dst_layout), &storage_B) ||
-             (uint64_t)storage_B * src->vk.samples > 16)
+                ail_get_blocksize_B(dst_layout), &storage_B))
+            return false;
+         const uint64_t raw_block_B = (uint64_t)storage_B * src->vk.samples;
+         if (raw_block_B > 128 ||
+             (raw_block_B > 16 && (raw_block_B & 15) != 0))
+            return false;
+         if (src->vk.samples > 1 &&
+             (src_layout->tiling != AIL_TILING_GPU ||
+              dst_layout->tiling != AIL_TILING_GPU))
             return false;
          if ((src_layout->tiling != AIL_TILING_GPU &&
               src_layout->tiling != AIL_TILING_LINEAR) ||
@@ -6821,6 +6839,13 @@ hk_g17p_raw_image_copy_supported(struct hk_device *dev,
 
          const uint32_t src_level = region->srcSubresource.mipLevel;
          const uint32_t dst_level = region->dstSubresource.mipLevel;
+         if ((src_layout->tiling == AIL_TILING_GPU &&
+              src_layout->level_offsets_B[src_level + 1] -
+                 src_layout->level_offsets_B[src_level] > UINT32_MAX) ||
+             (dst_layout->tiling == AIL_TILING_GPU &&
+              dst_layout->level_offsets_B[dst_level + 1] -
+                 dst_layout->level_offsets_B[dst_level] > UINT32_MAX))
+            return false;
          const struct ail_tile src_tile = src_layout->tilesize_el[src_level];
          const struct ail_tile dst_tile = dst_layout->tilesize_el[dst_level];
          struct hk_g17p_tile_address_config src_tile_config;
@@ -6981,7 +7006,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          for (uint32_t slice = 0; slice < src_slices; ++slice) {
             VkImageCopy2 one;
             const bool sliced = hk_g17p_image_copy_slice(
-               AGX_CHIP_G17P, src->vk.image_type, dst->vk.image_type,
+               dev->dev.chip, src->vk.image_type, dst->vk.image_type,
                src_slices, dst_slices, region, slice, &one);
             assert(sliced);
             const uint32_t src_slice =
@@ -8115,12 +8140,17 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
          }
          return;
       }
-      if (!hk_g17p_copy_buffer_to_image_supported(
+      if (agx_compute_only(&dev->dev) ||
+          !hk_g17p_copy_buffer_to_image_supported(
              dev, dst_image, pCopyBufferToImageInfo)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
       gfx = true;
+   }
+   if (gfx && agx_compute_only(&dev->dev)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
    }
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
@@ -8954,6 +8984,10 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
     * reinterpretation without the AGX2 compute imageblock protocol. */
    bool gfx = agx_chip_agx3_path(dev->dev.chip) || /* see the upload above */
               hk_copy_requires_gfx(dst_image);
+   if (gfx && agx_compute_only(&dev->dev)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
    struct hk_meta_save save;

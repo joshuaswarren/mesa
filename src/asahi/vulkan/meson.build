@@ -1299,6 +1299,23 @@ if with_tests and ld_args_gc_sections.length() > 0
       link_args : [ld_args_gc_sections],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
+    'hk_compute_only_copy', executable('hk_compute_only_copy_test',
+      files('tests/test-hk-compute-only-copy.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_dispatch_precomp',
+        '-Wl,--wrap=vk_meta_copy_image',
+        '-Wl,--wrap=vk_meta_copy_buffer_to_image',
+        '-Wl,--wrap=vk_meta_resolve_image2',
+        '-Wl,--wrap=vk_meta_blit_image2',
+        '-Wl,--wrap=vk_meta_lookup_object',
+        '-Wl,--wrap=vk_meta_create_image_view',
+        '-Wl,--wrap=vk_meta_copy_buffer_addresses',
+        '-Wl,--wrap=vk_meta_get_pipeline_layout'],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
     'hk_sparse_formats', executable('hk_sparse_formats_test',
       files('tests/test-hk-sparse-formats.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
