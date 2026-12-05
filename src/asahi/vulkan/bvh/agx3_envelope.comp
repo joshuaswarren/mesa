@@ -17,10 +17,18 @@
 #include "hk_build_interface.h"
 
 layout(local_size_x = 64) in;
+#ifdef HK_AGX3_ENVELOPE_BATCHED
+layout(push_constant) uniform CONSTS
+{
+   hk_agx3_envelope_batch_args batch;
+};
+hk_agx3_envelope_args args;
+#else
 layout(push_constant) uniform CONSTS
 {
    hk_agx3_envelope_args args;
 };
+#endif
 
 void
 store32(uint64_t address, uint value)
@@ -150,6 +158,13 @@ clear_instance_pointers(uint job_index, uint first, uint stride)
 void
 main()
 {
+#ifdef HK_AGX3_ENVELOPE_BATCHED
+   uint task_idx = gl_GlobalInvocationID.x;
+   if (task_idx >= batch.task_count)
+      return;
+   args = DEREF(INDEX(hk_agx3_envelope_args, batch.tasks, task_idx));
+   uint id = 0u;
+#else
    /* A single job's pointers are cleared by the whole grid, which a TLAS
     * build sizes to its instances; several jobs take a workgroup each. */
    if (args.refit == 0u && args.job_count == 1u)
@@ -161,6 +176,7 @@ main()
    uint id = gl_GlobalInvocationID.x;
    if (id >= args.job_count)
       return;
+#endif
    hk_agx3_envelope_job job = DEREF(INDEX(hk_agx3_envelope_job, args.jobs, id));
    if (job.primitive_count == 0 &&
        job.opaque_build_word == HK_AGX3_PLAN_EMPTY) {

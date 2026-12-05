@@ -34,6 +34,10 @@ hk_agx3_refit_top_args args;
 #elif defined(HK_AGX3_REFIT_TOP)
 layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_top_args args; };
+#elif defined(HK_AGX3_REFIT_SAVE_BATCHED)
+layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
+layout(push_constant) uniform CONSTS { hk_agx3_refit_save_batch_args batch; };
+hk_agx3_refit_args args;
 #elif defined(HK_AGX3_REFIT_PREPARE_BATCHED)
 layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_prepare_batch_args batch; };
@@ -475,7 +479,30 @@ inner(uint id)
 void
 main()
 {
-#ifdef HK_AGX3_REFIT_PREPARE_BATCHED
+#ifdef HK_AGX3_REFIT_SAVE_BATCHED
+   uint wg = gl_WorkGroupID.x;
+   uint lo = 0u;
+   uint hi = batch.task_count - 1u;
+   while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (DEREF(INDEX(uint32_t, batch.group_ends, mid)) <= wg)
+         lo = mid + 1u;
+      else
+         hi = mid;
+   }
+   uint prev = lo > 0u ? DEREF(INDEX(uint32_t, batch.group_ends, lo - 1u)) : 0u;
+   uint id = (wg - prev) * HK_AGX3_REFIT_GROUP_SIZE + gl_LocalInvocationID.x;
+   args = DEREF(INDEX(hk_agx3_refit_args, batch.tasks, lo));
+   const uint phase = batch.phase;
+   if (phase == HK_AGX3_REFIT_SAVE)
+      save(id);
+   else if (phase == HK_AGX3_REFIT_COUNT_LEVELS)
+      count_levels(id);
+   else if (phase == HK_AGX3_REFIT_LIST_LEVELS)
+      list_levels(id);
+   else
+      number(id);
+#elif defined(HK_AGX3_REFIT_PREPARE_BATCHED)
    uint wg, wg_count;
    uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
                                        batch.base_group + gl_WorkGroupID.x,

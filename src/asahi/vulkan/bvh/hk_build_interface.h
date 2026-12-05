@@ -265,6 +265,13 @@ struct hk_agx3_refit_args {
 TYPE(hk_agx3_refit_args, 8);
 #endif
 
+struct hk_agx3_refit_save_batch_args {
+   REF(hk_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t task_count;
+   uint32_t phase;
+};
+
 struct hk_agx3_refit_prepare_batch_args {
    REF(hk_agx3_refit_args) tasks;
    REF(uint32_t) group_ends;
@@ -275,7 +282,6 @@ struct hk_agx3_refit_prepare_batch_args {
 struct hk_agx3_refit_top_batch_args {
    REF(hk_agx3_refit_top_args) tasks;
 };
-
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
  * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
  *
@@ -709,6 +715,16 @@ struct hk_agx3_envelope_args {
    uint32_t keep_retained;
    /* A refit: the prepare phase cleared the instance pointers already. */
    uint32_t refit;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_envelope_args, 8);
+#endif
+
+struct hk_agx3_envelope_batch_args {
+   REF(hk_agx3_envelope_args) tasks;
+   uint32_t task_count;
+   uint32_t pad;
 };
 
 struct hk_m5_envelope_args {

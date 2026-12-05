@@ -784,7 +784,9 @@ vk_build_uses_fused_leaf_morton(struct vk_device *device,
       return false;
    if (state->indirect_addr != 0)
       return false;
-   if (device->as_build_ops->build_leaves || device->as_build_ops->leaf_spirv_override)
+   if ((device->as_build_ops->build_leaves &&
+        !device->as_build_ops->allow_fused_leaf_morton) ||
+       device->as_build_ops->leaf_spirv_override)
       return false;
    if (leaf_node_count == 0 || leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE)
       return false;

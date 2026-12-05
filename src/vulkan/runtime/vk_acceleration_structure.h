@@ -192,6 +192,7 @@ struct vk_acceleration_structure_build_ops {
                             const struct vk_acceleration_structure_build_args *args,
                             struct vk_acceleration_structure_build_state *states,
                             uint32_t build_count, uint32_t build_flags);
+   bool allow_fused_leaf_morton;
 
    const uint32_t *leaf_spirv_override;
    size_t leaf_spirv_override_size;
