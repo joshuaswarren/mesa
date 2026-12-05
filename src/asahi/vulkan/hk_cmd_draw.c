@@ -2619,18 +2619,8 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
          bool ok_patch = true;
          for (unsigned r = 0; r < range_count; ++r) {
             uint32_t want = (uint32_t)d->uniform_ranges[r].address;
-            unsigned matches = 0;
-            for (unsigned o = 0; o + 6 <= program->length; o += 2) {
-               uint8_t op = program->bytes[o] & 0x7fu;
-               if (op != 0x11u && op != 0x51u)
-                  continue;
-               uint32_t v;
-               memcpy(&v, program->bytes + o + 2, 4);
-               if (v == want) {
-                  lo_off[r] = (uint16_t)(o + 2);
-                  matches++;
-               }
-            }
+            const int matches = agx3d_ioto_find_ldimm_u32(
+               program->bytes, program->length, want, &lo_off[r]);
             if (matches == 1) {
                has_lo[r] = 1;
             } else if (r == 1 && matches == 0 && has_lo[0] &&
