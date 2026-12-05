@@ -1018,6 +1018,7 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));
       } else if ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
+                 !I->saturate &&
                  s == agx_negate_src_index(I)) {
          unsigned bits = agx_size_align_16(def->dest[0].size) * 16;
          uint64_t mask = BITFIELD64_MASK(bits);

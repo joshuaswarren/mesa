@@ -3803,3 +3803,17 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3BSharedMaskParity)
       ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
    }
 }
+
+TEST_F(Optimizer, SaturatingIaddDoesNotNegateImmediate)
+{
+   /* Folding a high unsigned constant like 0xfffffff0 into agx_neg(imm(16))
+    * on a saturating unsigned add would turn uadd_sat(x, 0xfffffff0) into
+    * usub_sat(x, 16). Keep the constant in its register. */
+   NEGCASE32({
+      agx_index imm = agx_mov_imm(b, 32, 0xfffffff0u);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, out, agx_abs(wx), agx_abs(imm), 0);
+      I->saturate = true;
+      agx_unit_test(b, out);
+   });
+}
