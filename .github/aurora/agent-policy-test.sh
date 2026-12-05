@@ -56,6 +56,14 @@ echo "# pull request check (on the merge result)"
 check "stale snapshot passes" 'policy pr mr-stale'
 on_main junk 'echo junk > GEMINI.md'; merged junk
 check "foreign copy fails" '! policy pr mr-junk'
+on_main override 'mkdir -p src; echo x > src/aGeNtS.override.md'; merged override
+check "Codex override at directory scope fails" '! policy pr mr-override'
+on_main skills 'mkdir -p src/.agents/skills/style; echo x > src/.agents/skills/style/SKILL.md'; merged skills
+check "repository skill subtree fails" '! policy pr mr-skills'
+on_main copilot 'mkdir -p .github/instructions/sub; echo x > .github/instructions/sub/style.instructions.md'; merged copilot
+check "per-path Copilot instructions fail" '! policy pr mr-copilot'
+on_main ordinary_docs 'mkdir -p docs/instructions; echo x > docs/instructions/style.md'; merged ordinary_docs
+check "ordinary documentation paths pass" 'policy pr mr-ordinary_docs'
 on_main gone 'git rm -q AGENTS.md'; merged gone
 check "deleted copy fails" '! policy pr mr-gone'
 on_main nopolicy 'git rm -q .github/aurora/AGENTS.md "${COPIES[@]}"'; merged nopolicy
@@ -128,6 +136,7 @@ check "draft only warns" 'PR_DRAFT=true PR_BODY="hello" text'
 check "ready new pull request without the lines fails" '! PR_BODY="hello" text'
 
 git branch -q -D junk gone nopolicy rewrite policyonly sneak mr-junk mr-gone mr-nopolicy mr-rewrite mr-policyonly mr-sneak mr-stale mr-pushed
+git branch -q -D override skills copilot ordinary_docs mr-override mr-skills mr-copilot mr-ordinary_docs
 before=$(git for-each-ref --format='%(objectname)' refs/heads/ | sort | sha1sum)
 policy sweep
 check "second sweep changes nothing" '[ "$(git for-each-ref --format="%(objectname)" refs/heads/ | sort | sha1sum)" = "$before" ]'
