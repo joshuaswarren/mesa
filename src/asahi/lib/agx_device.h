@@ -733,6 +733,18 @@ agx_dev_native_graphics_preamble(const struct agx_device *dev)
    return agx_chip_native_preamble(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
 
+/* Whether a shader that uses a resource-info query needs TI spill allocated
+ * in a native compute launch on this device: chips with native preambles
+ * (agx_chip_query_ti_spill()), plus G15 whose firmware accepts the
+ * spill-carrying compute launch (agx_dev_g15_spill_launch()). Legacy G15
+ * firmware (RTKit 2419) has no TI spill field in its direct CDM launch and
+ * rejects any non-zero launch_template.word1. */
+static inline bool
+agx_dev_query_ti_spill(const struct agx_device *dev)
+{
+   return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);
