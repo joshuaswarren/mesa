@@ -3330,10 +3330,8 @@ hk_pack_runs_enabled(const struct hk_device *dev)
 static uint32_t
 hk_pack_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
-       !dev->dev.params.max_attachments)
-      return UINT32_MAX;
-   return dev->dev.params.max_attachments;
+   const uint32_t limit = hk_compute_attachment_limit(dev);
+   return limit ? limit : UINT32_MAX;
 }
 
 /* Streams with global atomics are packed only where no other kernel queue

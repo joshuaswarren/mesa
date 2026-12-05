@@ -349,6 +349,26 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Standalone compute mipmap blits record source and destination attachments
+  # in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS across block-mip, compressed raw-write
+  # and uncompressed GPU-tiled paths.
+  test(
+    'brl-g17p-mip-blit-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p',
+      'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
   # Aliased compressed attachments over host-filled memory; recorded and
   # submitted, not executed (the hardware run needs the GPU).
   test(

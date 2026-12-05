@@ -1181,6 +1181,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
+   const uint32_t att_limit = hk_compute_attachment_limit(dev);
    struct hk_cs *last = NULL;
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
@@ -1199,6 +1200,11 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
                                 last->m5_native_rq || cs->m5_native_rq,
                                 MAX2(last->m5_max_workgroup_threads,
                                      cs->m5_max_workgroup_threads)) &&
+          (!att_limit ||
+           hk_drm_attachment_set_can_add(&last->compute_attachments,
+                                         cs->compute_attachments.list,
+                                         cs->compute_attachments.count,
+                                         att_limit)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
 
          hk_sync_merge(cmd, last, cs);

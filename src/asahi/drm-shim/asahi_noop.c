@@ -1976,6 +1976,20 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
                     render.ts_frag.end.handle, render.ts_frag.end.offset);
          offset += sizeof(header) + header.size;
          continue;
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                 header.size % sizeof(struct drm_asahi_attachment) == 0) {
+         fprintf(log, "\n");
+         const unsigned count = header.size / sizeof(struct drm_asahi_attachment);
+         for (unsigned i = 0; i < count; ++i) {
+            struct drm_asahi_attachment att;
+            memcpy(&att, cmdbuf + offset + sizeof(header) + i * sizeof(att),
+                   sizeof(att));
+            fprintf(log, "    attachment %u ptr=0x%llx size=0x%llx\n", i,
+                    (unsigned long long)att.pointer,
+                    (unsigned long long)att.size);
+         }
+         offset += sizeof(header) + header.size;
+         continue;
       }
       fprintf(log, "\n");
 

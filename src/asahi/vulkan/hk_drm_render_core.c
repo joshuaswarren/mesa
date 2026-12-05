@@ -166,6 +166,22 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    return true;
 }
 
+bool
+hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
+                              const struct drm_asahi_attachment *attachments,
+                              uint32_t count, uint32_t limit)
+{
+   struct hk_drm_attachment_set trial = *set;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!attachments[i].pointer || !attachments[i].size)
+         continue;
+      if (!hk_drm_attachment_set_add(&trial, attachments[i].pointer,
+                                     attachments[i].size))
+         return false;
+   }
+   return trial.count <= limit;
+}
+
 static bool
 hk_drm_command_is_attachment(uint16_t type)
 {

@@ -4312,6 +4312,32 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 }
 
+static inline uint32_t
+hk_compute_attachment_limit(const struct hk_device *dev)
+{
+   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
+       !dev->dev.params.max_attachments)
+      return 0;
+
+   return MIN2(dev->dev.params.max_attachments,
+               HK_DRM_MAX_FRAGMENT_ATTACHMENTS);
+}
+
+void hk_cmd_reserve_compute_attachments(struct hk_cmd_buffer *cmd,
+                                        const struct drm_asahi_attachment *spans,
+                                        uint32_t count);
+
+static inline void
+hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
+                                  uint64_t pointer, uint64_t size)
+{
+   const struct drm_asahi_attachment span = {
+      .pointer = pointer,
+      .size = size,
+   };
+   hk_cmd_reserve_compute_attachments(cmd, &span, 1);
+}
+
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
