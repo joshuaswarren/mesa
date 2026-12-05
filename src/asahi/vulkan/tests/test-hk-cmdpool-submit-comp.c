@@ -440,6 +440,7 @@ test_cmd_buffer_pristine_and_release_bos(void)
    push->dirty_size = 256;
    memset(push->data, 0xab, 256);
    cmd->g17p_pristine = false;
+   cmd->used_gfx = true;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    cmd->state.gfx.descriptors.push[0] = push;
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
@@ -513,6 +514,7 @@ test_reset_command_pool_and_pristine_skip(void)
    uint32_t dummy = 0x12345678;
 
    recorded->g17p_pristine = false;
+   recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    recorded->geom_index_count = 42;
    recorded->render_pack.head_epoch = 0x5678;
@@ -568,6 +570,7 @@ test_reset_command_pool_and_pristine_skip(void)
     * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: resets buffers AND releases
     * all cached CS, push sets, and recycled free command buffers. */
    recorded->g17p_pristine = false;
+   recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    for (unsigned i = 0; i < 4; ++i) {
       struct hk_cs *cs = hk_cs_create_at(recorded, false, root);
@@ -930,6 +933,7 @@ test_partial_reset_and_cs_create_poisoning(void)
     * pending_msaa_resolve body, and unused state.cs while clearing guards. */
    cmd->g17p_pristine = false;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   cmd->used_gfx = true;
    cmd->state.gfx.root_fragment_snapshot_cpu =
       (const struct hk_root_descriptor_table *)(uintptr_t)0x1234;
    cmd->state.gfx.fs_root_fragment_snapshot_cpu =
@@ -967,6 +971,7 @@ test_partial_reset_and_cs_create_poisoning(void)
    cmd->used_cs = false;
 
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(!cmd->used_gfx);
    assert(cmd->state.gfx.root_fragment_snapshot_cpu == NULL);
    assert(cmd->state.gfx.fs_root_fragment_snapshot_cpu == NULL);
    assert(cmd->state.gfx.root_fragment_snapshot.bytes[0] == 0x55);
@@ -1075,13 +1080,109 @@ test_partial_reset_and_cs_create_poisoning(void)
    vk_dynamic_graphics_state_clear(dst);
    assert(dst->generation == 0 && BITSET_IS_EMPTY(dst->set));
 
-   /* When used_cs is true, reset clears all of state.cs and clears used_cs. */
+   /* When used_cs is true, reset clears state.cs and clears used_cs, while
+    * leaving state.gfx completely untouched when !used_gfx. */
    cmd->g17p_pristine = false;
    vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    cmd->used_cs = true;
+   cmd->used_gfx = false;
+   cmd->state.gfx.descriptors.generation = 99; /* untouched when !used_gfx */
+   cmd->state.gfx.dirty = HK_DIRTY_VB;         /* untouched when !used_gfx */
+   cmd->state.cs.shader = (struct hk_api_shader *)(uintptr_t)0x200;
+   cmd->state.cs.descriptors.root.cs.group_count_addr = 0xdeadbeefull;
+   cmd->state.cs.descriptors.dynamic_buffer_end = 2;
+   cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr = 0x1000;
+   cmd->state.cs.descriptors.root.dynamic_buffers[1].base_addr = 0x2000;
+   cmd->state.cs.descriptors.root.dynamic_buffers[2].base_addr = 0x3000; /* sentinel beyond end */
+   cmd->state.cs.descriptors.root.push[0] = 0xab; /* sentinel when push_written_dwords == 0 */
+   cmd->state.cs.descriptors.push_written_dwords = 0;
+   /* Sentinel in unused root.draw union tail past root.cs. */
+   const size_t cs_end_off =
+      offsetof(struct hk_root_descriptor_table, cs) +
+      sizeof(cmd->state.cs.descriptors.root.cs);
+   const size_t push_off = offsetof(struct hk_root_descriptor_table, push);
+   assert(cs_end_off < push_off);
+   ((uint8_t *)&cmd->state.cs.descriptors.root)[cs_end_off] = 0xcd;
    hk_cmd_buffer_ops.reset(vk_cmd, 0);
    assert(!cmd->used_cs);
+   assert(!cmd->used_gfx);
+   assert(cmd->state.cs.shader == NULL);
    assert(cmd->state.cs.descriptors.generation == 0);
+   assert(cmd->state.cs.descriptors.root.cs.group_count_addr == 0);
+   assert(cmd->state.cs.descriptors.dynamic_buffer_end == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[1].base_addr == 0);
+   assert(cmd->state.cs.descriptors.root.dynamic_buffers[2].base_addr == 0x3000);
+   assert(cmd->state.cs.descriptors.root.push[0] == 0xab);
+   assert(((uint8_t *)&cmd->state.cs.descriptors.root)[cs_end_off] == 0xcd);
+   assert(cmd->state.gfx.descriptors.generation == 99);
+   assert(cmd->state.gfx.dirty == HK_DIRTY_VB);
+   /* Clean up sentinels before subsequent subtests. */
+   memset(&cmd->state.cs.descriptors, 0, sizeof(cmd->state.cs.descriptors));
+   memset(&cmd->state.gfx.descriptors, 0, sizeof(cmd->state.gfx.descriptors));
+   cmd->state.gfx.dirty = 0;
+
+   /* hk_cmd_mark_gfx_used() marks graphics state dirty on first touch only. */
+   cmd->used_gfx = false;
+   vk_dynamic_graphics_state_clear_dirty(dst);
+   hk_cmd_mark_gfx_used(cmd);
+   assert(cmd->used_gfx);
+   assert(cmd->state.gfx.dirty == ~0u);
+   assert(cmd->state.gfx.shaders_dirty == ~0u);
+   assert(cmd->state.gfx.linked_dirty == ~0u);
+   assert(hk_root_dirty(&cmd->state.gfx.descriptors));
+   assert(!BITSET_IS_EMPTY(dst->dirty));
+   /* Repeat call is a no-op and preserves cleared dirty masks. */
+   cmd->state.gfx.dirty = 0;
+   vk_dynamic_graphics_state_clear_dirty(dst);
+   hk_cmd_mark_gfx_used(cmd);
+   assert(cmd->state.gfx.dirty == 0);
+   assert(BITSET_IS_EMPTY(dst->dirty));
+
+   /* hk_descriptor_state_reset() byte-identical equivalence to full memset
+    * across compute-only and graphics, with/without push and dynamic buffers. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      const bool compute_only = mode == 0;
+      for (unsigned has_push = 0; has_push < 2; ++has_push) {
+         for (unsigned dyn_end = 0; dyn_end <= 3; dyn_end += 3) {
+            struct hk_descriptor_state d = { 0 };
+            struct hk_descriptor_state zero = { 0 };
+            d.root_change.dirty_mask = 0xff;
+            d.generation = 7;
+            d.non_push_generation = 5;
+            d.non_dynbuf_generation = 3;
+            d.root.root_desc_addr = 0x10000;
+            d.root.sets[0] = 0x20000;
+            if (compute_only) {
+               d.root.cs.constant_data_addr = 0x30000;
+               d.root.cs.trace_rays_addr = 0x40000;
+            } else {
+               d.root.draw.view_index = 2;
+               d.root.draw.attrib_base[AGX_MAX_VBUFS - 1] = 0x50000;
+            }
+            if (has_push) {
+               memset(d.root.push, 0x7e, sizeof(d.root.push));
+               d.push_written_dwords = 1;
+            }
+            for (unsigned i = 0; i < dyn_end; ++i) {
+               d.root.dynamic_buffers[i].base_addr = 0x60000 + i * 0x100;
+               d.root.dynamic_buffers[i].size = 256;
+            }
+            d.dynamic_buffer_end = dyn_end;
+            d.root.set_dynamic_buffer_start[0] = dyn_end;
+            d.root.printf_buffer_address = 0x70000;
+            d.uploaded_root_generation = 7;
+            d.sets_dirty = 1;
+            hk_descriptor_state_reset(&d, compute_only);
+            assert(memcmp(&d, &zero, sizeof(d)) == 0);
+         }
+      }
+   }
+   /* Reset back to pristine before test 5. */
+   cmd->g17p_pristine = false;
+   vk_cmd->state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   hk_cmd_buffer_ops.reset(vk_cmd, 0);
+   assert(!cmd->used_gfx);
 
    /* 5. hk_cs_create_at() on recycled poisoned hk_cs zeroes only [0..tib) for
     * CDM and [0..m5_ppp_emitted) for VDM, preserving warm dynarrays. */

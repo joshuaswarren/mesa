@@ -420,7 +420,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    /* The cached span is only valid while this recording owns its leases. */
    cmd->g17p_vdm_last_allocation = NULL;
 
-   hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
+   if (cmd->used_gfx)
+      hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    if (cmd->used_cs)
       hk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
    if (unlikely(cmd->used_rt))
@@ -577,100 +578,112 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
 
-   /* Reset the common state around the contiguous guarded graphics caches
-    * (g17p_ioto..g17p_spilled_rt_descs), the dynamic VI/SL storage owned by
-    * vk_dynamic_graphics_state_clear() plus the guarded direct-draw fast-path
-    * cache (_dynamic_vi..direct_draw_fast), and the guarded tail of `state`
-    * (deferred_clear, pending_msaa_resolve, cs). */
-   const size_t first =
-      offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) -
-      offsetof(struct hk_cmd_buffer, state);
-   const size_t end =
-      offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) +
-      sizeof(cmd->state.gfx.g17p_spilled_rt_descs) -
-      offsetof(struct hk_cmd_buffer, state);
-   const size_t gfx_tail =
-      offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) -
-      offsetof(struct hk_cmd_buffer, state);
-   const size_t gfx_tail_end =
-      offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) +
-      sizeof(cmd->state.gfx.direct_draw_fast) -
-      offsetof(struct hk_cmd_buffer, state);
+   /* Reset the small common prefix of `state`, leaving the guarded tail
+    * (deferred_clear, pending_msaa_resolve, cs, gfx) to their individual
+    * guards below. */
    const size_t state_tail =
       offsetof(struct hk_cmd_buffer, state.deferred_clear) -
       offsetof(struct hk_cmd_buffer, state);
-   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.root_fragment_snapshot_cpu) <
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) &&
-                 offsetof(struct hk_cmd_buffer, state.gfx.fs_root_fragment_snapshot_cpu) <
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto),
-                 "fragment root snapshot pointer guards must precede skipped caches");
-   static_assert(offsetof(struct hk_cmd_buffer, state.gfx.root_fragment_snapshot) >
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_ioto) &&
-                 offsetof(struct hk_cmd_buffer, state.gfx.fast_link_fs) <
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs),
-                 "guarded graphics caches must sit inside [g17p_ioto, g17p_spilled_rt_descs]");
-   static_assert(offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) >
-                    offsetof(struct hk_cmd_buffer, state.gfx.g17p_spilled_rt_descs) &&
-                 offsetof(struct hk_cmd_buffer, state.gfx._dynamic_sl) >
-                    offsetof(struct hk_cmd_buffer, state.gfx._dynamic_vi) &&
-                 offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) >
-                    offsetof(struct hk_cmd_buffer, state.gfx._dynamic_sl) &&
-                 offsetof(struct hk_cmd_buffer, state.gfx.direct_draw_fast) +
-                    sizeof(cmd->state.gfx.direct_draw_fast) ==
-                    offsetof(struct hk_cmd_buffer, state.gfx) +
-                       sizeof(cmd->state.gfx),
-                 "_dynamic_vi, _dynamic_sl, and direct_draw_fast must sit contiguously at the tail of state.gfx");
    static_assert(offsetof(struct hk_cmd_buffer, state.deferred_clear_count) <
                     offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
                  offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) >
                     offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
                  offsetof(struct hk_cmd_buffer, state.cs) >
-                    offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve),
-                 "deferred_clear, pending_msaa_resolve, and cs must sit at the tail of state");
-   memset(&cmd->state, 0, first);
-   memset((char *)&cmd->state + end, 0, gfx_tail - end);
-   memset((char *)&cmd->state + gfx_tail_end, 0, state_tail - gfx_tail_end);
-   cmd->state.gfx.direct_draw_fast.valid = false;
-   cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
+                    offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) &&
+                 offsetof(struct hk_cmd_buffer, state.gfx) >
+                    offsetof(struct hk_cmd_buffer, state.cs),
+                 "deferred_clear, pending_msaa_resolve, cs, and gfx must sit at the tail of state");
+   memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
-   cmd->state.gfx.g17p_bind_tail.valid = false;
-   cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
-   cmd->state.gfx.g17p_bind_tail_memo.valid = false;
-   cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = false;
-   cmd->state.gfx.g17p_vdm_update_memo.valid = false;
-   cmd->state.gfx.fast_link_vs.valid = false;
-   cmd->state.gfx.fast_link_fs.valid = false;
-   cmd->state.gfx.fast_link_fs.color_written = 0;
-   cmd->state.gfx.fast_link_fs.app_color_written = 0;
    if (cmd->used_cs) {
-      memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
+      static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
+                    "descriptors must be first in hk_compute_state");
+      hk_descriptor_state_reset(&cmd->state.cs.descriptors, true);
+      memset((char *)&cmd->state.cs + sizeof(cmd->state.cs.descriptors), 0,
+             sizeof(cmd->state.cs) - sizeof(cmd->state.cs.descriptors));
       cmd->used_cs = false;
    } else {
       cmd->state.cs.cdm_barrier_pending = false;
       cmd->state.cs.cdm_barrier_full_needed = false;
       cmd->state.cs.cdm_stream_has_images = false;
    }
-   if (cmd->g17p_gfx_caches_used) {
-      for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_ioto);
-           ++stage) {
-         cmd->state.gfx.g17p_ioto[stage].loader = NULL;
-         cmd->state.gfx.g17p_ioto[stage].inline_push_loader = NULL;
-         cmd->state.gfx.g17p_ioto[stage].loader_linked = NULL;
-         cmd->state.gfx.g17p_ioto[stage].loader_program = 0;
-         cmd->state.gfx.g17p_ioto[stage].admit.s = NULL;
-         cmd->state.gfx.g17p_ioto[stage].admit.linked = NULL;
-      }
-      for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_launch);
-           ++stage) {
-         for (unsigned i = 0; i < ARRAY_SIZE(cmd->state.gfx.g17p_launch[stage]);
+   if (cmd->used_gfx) {
+      /* Reset state.gfx around its descriptor table (cleared via
+       * hk_descriptor_state_reset), the contiguous guarded graphics caches
+       * (g17p_ioto..g17p_spilled_rt_descs), and the dynamic VI/SL storage
+       * owned by vk_dynamic_graphics_state_clear() plus direct_draw_fast. */
+      const size_t desc_off = offsetof(struct hk_graphics_state, descriptors);
+      const size_t after_desc = desc_off + sizeof(cmd->state.gfx.descriptors);
+      const size_t caches_start = offsetof(struct hk_graphics_state, g17p_ioto);
+      const size_t caches_end =
+         offsetof(struct hk_graphics_state, g17p_spilled_rt_descs) +
+         sizeof(cmd->state.gfx.g17p_spilled_rt_descs);
+      const size_t gfx_tail = offsetof(struct hk_graphics_state, _dynamic_vi);
+      static_assert(offsetof(struct hk_graphics_state, descriptors) +
+                          sizeof(((struct hk_graphics_state *)0)->descriptors) <=
+                       offsetof(struct hk_graphics_state, root_fragment_snapshot_cpu) &&
+                    offsetof(struct hk_graphics_state, root_fragment_snapshot_cpu) <
+                       offsetof(struct hk_graphics_state, g17p_ioto) &&
+                    offsetof(struct hk_graphics_state, fs_root_fragment_snapshot_cpu) <
+                       offsetof(struct hk_graphics_state, g17p_ioto),
+                    "descriptors and fragment snapshot guards must precede skipped caches");
+      static_assert(offsetof(struct hk_graphics_state, root_fragment_snapshot) >
+                       offsetof(struct hk_graphics_state, g17p_ioto) &&
+                    offsetof(struct hk_graphics_state, fast_link_fs) <
+                       offsetof(struct hk_graphics_state, g17p_spilled_rt_descs),
+                    "guarded graphics caches must sit inside [g17p_ioto, g17p_spilled_rt_descs]");
+      static_assert(offsetof(struct hk_graphics_state, _dynamic_vi) >
+                       offsetof(struct hk_graphics_state, g17p_spilled_rt_descs) &&
+                    offsetof(struct hk_graphics_state, _dynamic_sl) >
+                       offsetof(struct hk_graphics_state, _dynamic_vi) &&
+                    offsetof(struct hk_graphics_state, direct_draw_fast) >
+                       offsetof(struct hk_graphics_state, _dynamic_sl) &&
+                    offsetof(struct hk_graphics_state, direct_draw_fast) +
+                          sizeof(((struct hk_graphics_state *)0)->direct_draw_fast) ==
+                       sizeof(struct hk_graphics_state),
+                    "_dynamic_vi, _dynamic_sl, and direct_draw_fast must sit contiguously at the tail of state.gfx");
+      memset(&cmd->state.gfx, 0, desc_off);
+      hk_descriptor_state_reset(&cmd->state.gfx.descriptors, false);
+      memset((char *)&cmd->state.gfx + after_desc, 0,
+             caches_start - after_desc);
+      memset((char *)&cmd->state.gfx + caches_end, 0, gfx_tail - caches_end);
+      cmd->state.gfx.direct_draw_fast.valid = false;
+      cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
+      cmd->state.gfx.g17p_bind_tail.valid = false;
+      cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+      cmd->state.gfx.g17p_bind_tail_memo.valid = false;
+      cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = false;
+      cmd->state.gfx.g17p_vdm_update_memo.valid = false;
+      cmd->state.gfx.fast_link_vs.valid = false;
+      cmd->state.gfx.fast_link_fs.valid = false;
+      cmd->state.gfx.fast_link_fs.color_written = 0;
+      cmd->state.gfx.fast_link_fs.app_color_written = 0;
+      if (cmd->g17p_gfx_caches_used) {
+         for (unsigned stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.g17p_ioto);
+              ++stage) {
+            cmd->state.gfx.g17p_ioto[stage].loader = NULL;
+            cmd->state.gfx.g17p_ioto[stage].inline_push_loader = NULL;
+            cmd->state.gfx.g17p_ioto[stage].loader_linked = NULL;
+            cmd->state.gfx.g17p_ioto[stage].loader_program = 0;
+            cmd->state.gfx.g17p_ioto[stage].admit.s = NULL;
+            cmd->state.gfx.g17p_ioto[stage].admit.linked = NULL;
+         }
+         for (unsigned stage = 0;
+              stage < ARRAY_SIZE(cmd->state.gfx.g17p_launch); ++stage) {
+            for (unsigned i = 0;
+                 i < ARRAY_SIZE(cmd->state.gfx.g17p_launch[stage]); ++i)
+               cmd->state.gfx.g17p_launch[stage][i].valid = false;
+         }
+         for (unsigned i = 0;
+              i < ARRAY_SIZE(cmd->state.gfx.g17p_combined_sampler_pointers);
               ++i)
-            cmd->state.gfx.g17p_launch[stage][i].valid = false;
+            cmd->state.gfx.g17p_combined_sampler_pointers[i].valid = false;
+         cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
+         cmd->g17p_gfx_caches_used = false;
       }
-      for (unsigned i = 0;
-           i < ARRAY_SIZE(cmd->state.gfx.g17p_combined_sampler_pointers); ++i)
-         cmd->state.gfx.g17p_combined_sampler_pointers[i].valid = false;
-      cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
-      cmd->g17p_gfx_caches_used = false;
+      cmd->used_gfx = false;
+   } else {
+      assert(!cmd->g17p_gfx_caches_used);
    }
    if (cmd->g17p_bg_eot_cache_used) {
       for (unsigned i = 0; i < HK_G17P_BG_EOT_CACHE_ENTRIES; ++i)
@@ -683,7 +696,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->g17p_cs_cache_used = false;
    }
    if (unlikely(cmd->used_rt)) {
-      memset(&cmd->rt, 0, sizeof(cmd->rt));
+      static_assert(offsetof(struct hk_ray_tracing_state, descriptors) == 0,
+                    "descriptors must be first in hk_ray_tracing_state");
+      hk_descriptor_state_reset(&cmd->rt.descriptors, true);
+      memset((char *)&cmd->rt + sizeof(cmd->rt.descriptors), 0,
+             sizeof(cmd->rt) - sizeof(cmd->rt.descriptors));
       cmd->used_rt = false;
    }
    if (cmd->used_group_count_cache) {
@@ -2220,6 +2237,7 @@ hk_CmdBindDescriptorSets2KHR(
 
    if (pBindDescriptorSetsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_set_bind(cmd);
       hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors,
                               pBindDescriptorSetsInfo);
@@ -2330,9 +2348,11 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
 
    if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                      VK_SHADER_STAGE_TASK_BIT_EXT |
-                     VK_SHADER_STAGE_MESH_BIT_EXT))
+                     VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_push_constants_raw(cmd, &cmd->state.gfx.descriptors, offset, size,
                             pValues, false);
+   }
 
    if (stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       cmd->used_cs = true;
@@ -2354,11 +2374,13 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-       VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT))
+       VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_push_constants_raw(cmd, &cmd->state.gfx.descriptors,
                             pPushConstantsInfo->offset,
                             pPushConstantsInfo->size,
                             pPushConstantsInfo->pValues, false);
+   }
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       cmd->used_cs = true;
@@ -2465,6 +2487,7 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_set_bind(cmd);
       hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
@@ -2514,6 +2537,7 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_set_bind(cmd);
       hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
    }
@@ -2672,6 +2696,7 @@ hk_CmdPushDescriptorSet2KHR(
 
    if (pPushDescriptorSetInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      hk_cmd_mark_gfx_used(cmd);
       hk_push_descriptor_set(cmd, &cmd->state.gfx.descriptors,
                              pPushDescriptorSetInfo);
    }
