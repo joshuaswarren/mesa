@@ -33,7 +33,8 @@
 static nir_def *
 strip_mov(nir_def *def)
 {
-   while (def && nir_def_instr(def)->type == nir_instr_type_alu) {
+   while (def && def->num_components == 1 &&
+          nir_def_instr(def)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
       if (alu->op == nir_op_mov && alu->src[0].src.ssa->num_components == 1) {
          def = alu->src[0].src.ssa;
@@ -44,23 +45,41 @@ strip_mov(nir_def *def)
    return def;
 }
 
+static nir_alu_instr *
+as_scalar_alu(nir_def *def)
+{
+   if (!def || def->num_components != 1 ||
+       nir_def_instr(def)->type != nir_instr_type_alu)
+      return NULL;
+   return nir_instr_as_alu(nir_def_instr(def));
+}
+
+static nir_def *
+alu_scalar_src(nir_alu_instr *alu, unsigned i)
+{
+   nir_def *src = alu->src[i].src.ssa;
+   if (src->num_components != 1)
+      return NULL;
+   return strip_mov(src);
+}
+
 static bool
 match_bool_and(nir_def *def, nir_def **a_out, nir_def **b_out)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   nir_alu_instr *alu = as_scalar_alu(def);
+   if (!alu)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
    if (alu->op == nir_op_iand) {
-      *a_out = strip_mov(alu->src[0].src.ssa);
-      *b_out = strip_mov(alu->src[1].src.ssa);
-      return true;
+      *a_out = alu_scalar_src(alu, 0);
+      *b_out = alu_scalar_src(alu, 1);
+      return *a_out && *b_out;
    }
-   if (alu->op == nir_op_bcsel && nir_src_is_const(alu->src[2].src) &&
-       !nir_src_as_bool(alu->src[2].src)) {
-      *a_out = strip_mov(alu->src[0].src.ssa);
-      *b_out = strip_mov(alu->src[1].src.ssa);
-      return true;
+   if (alu->op == nir_op_bcsel && alu->src[2].src.ssa->num_components == 1 &&
+       nir_src_is_const(alu->src[2].src) && !nir_src_as_bool(alu->src[2].src)) {
+      *a_out = alu_scalar_src(alu, 0);
+      *b_out = alu_scalar_src(alu, 1);
+      return *a_out && *b_out;
    }
    return false;
 }
@@ -69,25 +88,25 @@ static bool
 match_lt(nir_def *def, nir_op lt_op, nir_def *lhs, nir_def *rhs)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   nir_alu_instr *alu = as_scalar_alu(def);
+   if (!alu)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-   return alu->op == lt_op && strip_mov(alu->src[0].src.ssa) == lhs &&
-          strip_mov(alu->src[1].src.ssa) == rhs;
+   return alu->op == lt_op && alu_scalar_src(alu, 0) == lhs &&
+          alu_scalar_src(alu, 1) == rhs;
 }
 
 static bool
 match_ge(nir_def *def, nir_op ge_op, nir_op lt_op, nir_def *lhs, nir_def *rhs)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   nir_alu_instr *alu = as_scalar_alu(def);
+   if (!alu)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-   if (alu->op == ge_op && strip_mov(alu->src[0].src.ssa) == lhs &&
-       strip_mov(alu->src[1].src.ssa) == rhs)
+   if (alu->op == ge_op && alu_scalar_src(alu, 0) == lhs &&
+       alu_scalar_src(alu, 1) == rhs)
       return true;
    if (alu->op == nir_op_inot)
-      return match_lt(alu->src[0].src.ssa, lt_op, lhs, rhs);
+      return match_lt(alu_scalar_src(alu, 0), lt_op, lhs, rhs);
    return false;
 }
 
@@ -95,13 +114,11 @@ static bool
 match_min_of(nir_def *def, nir_op min_op, nir_def *a, nir_def *b)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   nir_alu_instr *alu = as_scalar_alu(def);
+   if (!alu || alu->op != min_op)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-   if (alu->op != min_op)
-      return false;
-   nir_def *s0 = strip_mov(alu->src[0].src.ssa);
-   nir_def *s1 = strip_mov(alu->src[1].src.ssa);
+   nir_def *s0 = alu_scalar_src(alu, 0);
+   nir_def *s1 = alu_scalar_src(alu, 1);
    return (s0 == a && s1 == b) || (s0 == b && s1 == a);
 }
 
@@ -110,13 +127,11 @@ match_lt_b1_or_min(nir_def *def, nir_op lt_op, nir_op min_op, nir_def *d,
                    nir_def *b1, nir_def *b2)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   nir_alu_instr *alu = as_scalar_alu(def);
+   if (!alu || alu->op != lt_op || alu_scalar_src(alu, 0) != d)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-   if (alu->op != lt_op || strip_mov(alu->src[0].src.ssa) != d)
-      return false;
-   nir_def *rhs = strip_mov(alu->src[1].src.ssa);
-   return rhs == b1 || match_min_of(rhs, min_op, b1, b2);
+   nir_def *rhs = alu_scalar_src(alu, 1);
+   return rhs && (rhs == b1 || match_min_of(rhs, min_op, b1, b2));
 }
 
 static bool
@@ -135,6 +150,8 @@ match_is_new_b1(nir_def *def, nir_op lt_op, nir_op ge_op, nir_op min_op,
                 nir_def *d, nir_def *b1, nir_def *b2, nir_def **lt_m_out)
 {
    def = strip_mov(def);
+   if (!def || def->num_components != 1)
+      return false;
    if (match_lt_b1_or_min(def, lt_op, min_op, d, b1, b2)) {
       *lt_m_out = def;
       return true;
@@ -145,11 +162,10 @@ match_is_new_b1(nir_def *def, nir_op lt_op, nir_op ge_op, nir_op min_op,
    for (unsigned s = 0; s < 2; s++) {
       nir_def *x = s ? b : a;
       nir_def *y = s ? a : b;
-      if (match_lt_b1_or_min(x, lt_op, min_op, d, b1, b2) &&
-          nir_def_instr(y)->type == nir_instr_type_alu &&
-          nir_instr_as_alu(nir_def_instr(y))->op == nir_op_inot &&
-          match_mid_range(nir_instr_as_alu(nir_def_instr(y))->src[0].src.ssa,
-                          lt_op, ge_op, d, b1, b2)) {
+      nir_alu_instr *y_alu = as_scalar_alu(y);
+      if (match_lt_b1_or_min(x, lt_op, min_op, d, b1, b2) && y_alu &&
+          y_alu->op == nir_op_inot &&
+          match_mid_range(alu_scalar_src(y_alu, 0), lt_op, ge_op, d, b1, b2)) {
          *lt_m_out = x;
          return true;
       }
@@ -233,21 +249,24 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
          continue;
 
       /* Candidate b1_next: `bcsel(c1, d, b1)` or `imin/umin(d, b1)`. */
-      nir_alu_instr *b1_alu = nir_instr_as_alu(nir_def_instr(b1_next));
+      nir_alu_instr *b1_alu = as_scalar_alu(b1_next);
+      if (!b1_alu)
+         continue;
       nir_def *d = NULL;
       nir_def *c1 = NULL;
       bool b1_is_min = false;
       bool b1_signed_hint = true;
 
-      if (b1_alu->op == nir_op_bcsel &&
-          strip_mov(b1_alu->src[2].src.ssa) == b1) {
-         c1 = strip_mov(b1_alu->src[0].src.ssa);
-         d = strip_mov(b1_alu->src[1].src.ssa);
+      if (b1_alu->op == nir_op_bcsel && alu_scalar_src(b1_alu, 2) == b1) {
+         c1 = alu_scalar_src(b1_alu, 0);
+         d = alu_scalar_src(b1_alu, 1);
+         if (!c1)
+            continue;
       } else if (b1_alu->op == nir_op_imin || b1_alu->op == nir_op_umin) {
          b1_is_min = true;
          b1_signed_hint = (b1_alu->op == nir_op_imin);
-         nir_def *s0 = strip_mov(b1_alu->src[0].src.ssa);
-         nir_def *s1 = strip_mov(b1_alu->src[1].src.ssa);
+         nir_def *s0 = alu_scalar_src(b1_alu, 0);
+         nir_def *s1 = alu_scalar_src(b1_alu, 1);
          if (s0 == b1)
             d = s1;
          else if (s1 == b1)
@@ -266,10 +285,8 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
             continue;
          nir_def *b2 = &phis[j].phi->def;
          nir_def *b2_next = phis[j].next;
-         if (!b2_next || nir_def_instr(b2_next)->type != nir_instr_type_alu)
-            continue;
-         nir_alu_instr *b2_alu = nir_instr_as_alu(nir_def_instr(b2_next));
-         if (b2_alu->op != nir_op_bcsel)
+         nir_alu_instr *b2_alu = as_scalar_alu(b2_next);
+         if (!b2_alu || b2_alu->op != nir_op_bcsel)
             continue;
 
          for (int sign_idx = 0; sign_idx < 2; sign_idx++) {
@@ -295,20 +312,22 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
              * Form C: `bcsel(is_new_b1, b1, min(d, b2))`
              * Form D: `bcsel(lt_b2, max(d, b1), b2)` */
             bool matched_b2 = false;
-            nir_def *b2_c = strip_mov(b2_alu->src[0].src.ssa);
-            nir_def *b2_t = strip_mov(b2_alu->src[1].src.ssa);
-            nir_def *b2_e = strip_mov(b2_alu->src[2].src.ssa);
+            nir_def *b2_c = alu_scalar_src(b2_alu, 0);
+            nir_def *b2_t = alu_scalar_src(b2_alu, 1);
+            nir_def *b2_e = alu_scalar_src(b2_alu, 2);
             nir_def *lt_m2 = NULL;
 
-            if (b2_t == d && match_mid_range(b2_c, lt_op, ge_op, d, b1, b2) &&
-                nir_def_instr(b2_e)->type == nir_instr_type_alu) {
-               nir_alu_instr *ea = nir_instr_as_alu(nir_def_instr(b2_e));
-               if (ea->op == nir_op_bcsel &&
-                   strip_mov(ea->src[1].src.ssa) == b1 &&
-                   strip_mov(ea->src[2].src.ssa) == b2 &&
-                   match_lt_b1_or_min(ea->src[0].src.ssa, lt_op, min_op, d, b1,
-                                      b2)) {
-                  lt_m2 = strip_mov(ea->src[0].src.ssa);
+            if (!b2_c || !b2_t || !b2_e)
+               continue;
+
+            if (b2_t == d && match_mid_range(b2_c, lt_op, ge_op, d, b1, b2)) {
+               nir_alu_instr *ea = as_scalar_alu(b2_e);
+               nir_def *ea_c = ea ? alu_scalar_src(ea, 0) : NULL;
+               if (ea && ea->op == nir_op_bcsel &&
+                   alu_scalar_src(ea, 1) == b1 &&
+                   alu_scalar_src(ea, 2) == b2 &&
+                   match_lt_b1_or_min(ea_c, lt_op, min_op, d, b1, b2)) {
+                  lt_m2 = ea_c;
                   matched_b2 = true;
                }
             } else if (b2_t == b1 &&
@@ -316,12 +335,12 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
                                        &lt_m2)) {
                if (match_min_of(b2_e, min_op, d, b2)) {
                   matched_b2 = true;
-               } else if (nir_def_instr(b2_e)->type == nir_instr_type_alu) {
-                  nir_alu_instr *ea = nir_instr_as_alu(nir_def_instr(b2_e));
-                  if (ea->op == nir_op_bcsel &&
-                      strip_mov(ea->src[1].src.ssa) == d &&
-                      strip_mov(ea->src[2].src.ssa) == b2 &&
-                      match_lt(ea->src[0].src.ssa, lt_op, d, b2)) {
+               } else {
+                  nir_alu_instr *ea = as_scalar_alu(b2_e);
+                  if (ea && ea->op == nir_op_bcsel &&
+                      alu_scalar_src(ea, 1) == d &&
+                      alu_scalar_src(ea, 2) == b2 &&
+                      match_lt(alu_scalar_src(ea, 0), lt_op, d, b2)) {
                      matched_b2 = true;
                   }
                }
@@ -333,7 +352,9 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
             if (!matched_b2)
                continue;
 
-            /* Ensure `d` dominates both b1_next and b2_next (and c1/lt_m). */
+            /* Ensure `d` dominates both b1_next and b2_next (and c1/lt_m).
+             * Since the rewritten ops also read the header phis `b1` and `b2`,
+             * insert after `hdr`'s phis when `d` is defined outside the loop. */
             nir_instr *d_instr = nir_def_instr(d);
             if (!nir_block_dominates(d_instr->block,
                                      nir_def_instr(b1_next)->block) ||
@@ -341,10 +362,18 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
                                      nir_def_instr(b2_next)->block))
                continue;
 
+            const bool d_in_loop = nir_block_dominates(hdr, d_instr->block);
+            if (!d_in_loop && !nir_block_dominates(d_instr->block, hdr))
+               continue;
+
             nir_builder b = nir_builder_create(impl);
-            b.cursor = d_instr->type == nir_instr_type_phi
-                          ? nir_after_phis(d_instr->block)
-                          : nir_after_instr(d_instr);
+            if (!d_in_loop) {
+               b.cursor = nir_after_phis(hdr);
+            } else {
+               b.cursor = d_instr->type == nir_instr_type_phi
+                             ? nir_after_phis(d_instr->block)
+                             : nir_after_instr(d_instr);
+            }
 
             nir_def *lt1 = nir_build_alu2(&b, lt_op, d, b1);
             nir_def *new_b1 = nir_build_alu2(&b, min_op, d, b1);
@@ -360,6 +389,8 @@ try_opt_top2_in_loop(nir_function_impl *impl, nir_loop *loop)
 
             nir_def_rewrite_uses(b1_next, new_b1);
             nir_def_rewrite_uses(b2_next, new_b2);
+            phis[i].next = new_b1;
+            phis[j].next = new_b2;
             progress = true;
             goto next_i;
          }

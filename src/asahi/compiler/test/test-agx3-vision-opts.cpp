@@ -1981,6 +1981,155 @@ TEST(AGX3VisionOpts, Top2MinNestedOuterIfFormD)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3VisionOpts, Top2MinLoopInvariantCandidate)
+{
+   /* When the candidate value `d` is defined outside the loop (e.g. a
+    * loop-invariant load or constant), inserting the rewritten comparisons
+    * after `d`'s defining instruction would place uses of the loop-header
+    * phis `b1` and `b2` before the loop header. They must instead be emitted
+    * after the header phis. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "top2_invariant_d");
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *base = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+   nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 12), .range = 16);
+
+   nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+   nir_variable *vb1 = nir_local_variable_create(b.impl, glsl_int_type(), "b1");
+   nir_variable *vb2 = nir_local_variable_create(b.impl, glsl_int_type(), "b2");
+   nir_variable *vidx = nir_local_variable_create(b.impl, glsl_int_type(), "idx");
+   nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, vb1, nir_imm_int(&b, INT32_MAX), 1);
+   nir_store_var(&b, vb2, nir_imm_int(&b, INT32_MAX), 1);
+   nir_store_var(&b, vidx, nir_imm_int(&b, -1), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, vi);
+      nir_push_if(&b, nir_ige(&b, i, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *b1 = nir_load_var(&b, vb1);
+      nir_def *b2 = nir_load_var(&b, vb2);
+      nir_push_if(&b, nir_ilt(&b, d, b1));
+      {
+         nir_store_var(&b, vb2, b1, 1);
+         nir_store_var(&b, vb1, d, 1);
+         nir_store_var(&b, vidx, i, 1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_push_if(&b, nir_ilt(&b, d, b2));
+         nir_store_var(&b, vb2, d, 1);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, vi, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(
+      &b, nir_vec3(&b, nir_load_var(&b, vb1), nir_load_var(&b, vb2), nir_load_var(&b, vidx)),
+      base, .write_mask = 7);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_peephole_select_options ps_opts = {};
+   ps_opts.limit = 16;
+   ps_opts.indirect_load_ok = true;
+   ps_opts.expensive_alu_ok = true;
+   nir_opt_peephole_select(b.shader, &ps_opts);
+   nir_opt_algebraic(b.shader);
+   nir_opt_dce(b.shader);
+
+   EXPECT_TRUE(agx_nir_opt_top2_min(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "top2_min_invariant_d");
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imin), 2u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imax), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, Top2MinRejectsNonScalarCondition)
+{
+   /* A multi-component comparison consumed via a non-zero swizzle must not be
+    * matched and rewritten with a 1-component `lt1`. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "top2_non_scalar_cond");
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *base = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+   nir_def *init_max = nir_imm_int(&b, INT32_MAX);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *hdr = nir_loop_first_block(loop);
+
+   nir_phi_instr *phi_i = nir_phi_instr_create(b.shader);
+   nir_phi_instr *phi_b1 = nir_phi_instr_create(b.shader);
+   nir_phi_instr *phi_b2 = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi_i->instr, &phi_i->def, 1, 32);
+   nir_def_init(&phi_b1->instr, &phi_b1->def, 1, 32);
+   nir_def_init(&phi_b2->instr, &phi_b2->def, 1, 32);
+   nir_phi_instr_add_src(phi_i, pre, zero);
+   nir_phi_instr_add_src(phi_b1, pre, init_max);
+   nir_phi_instr_add_src(phi_b2, pre, init_max);
+   nir_builder_instr_insert(&b, &phi_i->instr);
+   nir_builder_instr_insert(&b, &phi_b1->instr);
+   nir_builder_instr_insert(&b, &phi_b2->instr);
+
+   nir_push_if(&b, nir_ige(&b, &phi_i->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *d = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &phi_i->def, 2))),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+
+   /* 2-component ilt with scalar sources (broadcasted across both lanes),
+    * consumed through component 1 in b1_next. */
+   nir_alu_instr *lt_vec = nir_alu_instr_create(b.shader, nir_op_ilt);
+   nir_def_init(&lt_vec->instr, &lt_vec->def, 2, 1);
+   lt_vec->src[0].src = nir_src_for_ssa(d);
+   lt_vec->src[0].swizzle[1] = 0;
+   lt_vec->src[1].src = nir_src_for_ssa(&phi_b1->def);
+   lt_vec->src[1].swizzle[1] = 0;
+   nir_builder_instr_insert(&b, &lt_vec->instr);
+
+   nir_alu_instr *b1_next = nir_alu_instr_create(b.shader, nir_op_bcsel);
+   nir_def_init(&b1_next->instr, &b1_next->def, 1, 32);
+   b1_next->src[0].src = nir_src_for_ssa(&lt_vec->def);
+   b1_next->src[0].swizzle[0] = 1;
+   b1_next->src[1].src = nir_src_for_ssa(d);
+   b1_next->src[2].src = nir_src_for_ssa(&phi_b1->def);
+   nir_builder_instr_insert(&b, &b1_next->instr);
+
+   nir_def *b2_next = nir_bcsel(&b, nir_ilt(&b, d, &phi_b2->def),
+                                nir_imax(&b, d, &phi_b1->def), &phi_b2->def);
+   nir_def *i_next = nir_iadd_imm(&b, &phi_i->def, 1);
+
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_instr_remove(&phi_i->instr);
+   nir_instr_remove(&phi_b1->instr);
+   nir_instr_remove(&phi_b2->instr);
+   nir_phi_instr_add_src(phi_i, latch, i_next);
+   nir_phi_instr_add_src(phi_b1, latch, &b1_next->def);
+   nir_phi_instr_add_src(phi_b2, latch, b2_next);
+   nir_instr_insert(nir_before_block(hdr), &phi_i->instr);
+   nir_instr_insert(nir_before_block(hdr), &phi_b1->instr);
+   nir_instr_insert(nir_before_block(hdr), &phi_b2->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_vec2(&b, &phi_b1->def, &phi_b2->def), base, .write_mask = 3);
+   nir_validate_shader(b.shader, "before_top2_non_scalar");
+
+   EXPECT_FALSE(agx_nir_opt_top2_min(b.shader));
+   nir_validate_shader(b.shader, "after_top2_non_scalar");
+   ralloc_free(b.shader);
+}
+
 TEST(AGX3VisionOpts, SharedIndexSortNegativeNonSort)
 {
    /* A non-sort compute shader must remain untouched by agx_nir_opt_shared_index_sort. */
