@@ -74,6 +74,7 @@ write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
                     sizeof(binary->attrib_components_read));
    blob_write_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
    blob_write_uint8(blob, binary->g17p_texture_resources);
+   blob_write_uint8(blob, binary->g17p_storage_write);
    blob_write_uint8(blob, binary->g17p_custom_border_emulation);
    blob_write_uint8(blob, binary->g17g_samples_unrolled);
    blob_write_uint32(blob, binary->push_range_count);
@@ -104,16 +105,41 @@ write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
    }
 }
 
+static void
+destroy_cached_shader(struct agx_device *dev, struct agx_compiled_shader *so)
+{
+   if (!so)
+      return;
+
+   destroy_cached_shader(dev, so->gs_count);
+   destroy_cached_shader(dev, so->pre_gs);
+   destroy_cached_shader(dev, so->gs_copy);
+
+   free(so->b.binary);
+   free(so->inline_blend_nir);
+   agx_bo_unreference(dev, so->agx3_compute_bo);
+   agx_bo_unreference(dev, so->bo);
+   FREE(so);
+}
+
 static struct agx_compiled_shader *
 read_shader(struct agx_screen *screen, struct blob_reader *blob,
             const struct agx_uncompiled_shader *uncompiled, bool is_root)
 {
    struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
+   if (!binary)
+      return NULL;
+
    binary->stage = blob_read_uint8(blob);
    binary->so = blob_read_uint8(blob) ? uncompiled : NULL;
 
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
+   if (blob->overrun)
+      goto fail;
+
    size_t size = binary->b.info.binary_size;
+   if (size > (size_t)(blob->end - blob->current))
+      goto fail;
 
    /* Graphics mains are fast-linked from their CPU copy, and G17P's native
     * compute Ioto program is built from the shader bytes at dispatch time.
@@ -123,15 +149,13 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
                             uncompiled->type == MESA_SHADER_FRAGMENT ||
                             agx_chip_native_or_m5(screen->dev.chip);
 
-   if (size || keep_binary) {
+   if (size) {
       binary->b.binary = malloc(size);
+      if (!binary->b.binary)
+         goto fail;
       blob_copy_bytes(blob, binary->b.binary, size);
-   }
-
-   binary->upload_failed = size && !agx_upload_compiled_shader(&screen->dev, binary);
-   if (size && !binary->upload_failed && !keep_binary) {
-      free(binary->b.binary);
-      binary->b.binary = NULL;
+      if (blob->overrun)
+         goto fail;
    }
 
    blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
@@ -139,38 +163,65 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
                    sizeof(binary->attrib_components_read));
    blob_copy_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
    binary->g17p_texture_resources = blob_read_uint8(blob);
+   binary->g17p_storage_write = blob_read_uint8(blob);
    binary->g17p_custom_border_emulation = blob_read_uint8(blob);
    binary->g17g_samples_unrolled = blob_read_uint8(blob);
    binary->push_range_count = blob_read_uint32(blob);
+   if (blob->overrun || binary->push_range_count > ARRAY_SIZE(binary->push))
+      goto fail;
+
    blob_copy_bytes(blob, binary->push,
                    sizeof(binary->push[0]) * binary->push_range_count);
+   if (blob->overrun)
+      goto fail;
    agx_compute_shader_upload_sizes(binary);
 
    const uint32_t inline_blend_nir_size = blob_read_uint32(blob);
+   if (blob->overrun)
+      goto fail;
    if (inline_blend_nir_size) {
+      if (inline_blend_nir_size > (size_t)(blob->end - blob->current))
+         goto fail;
       const void *nir = blob_read_bytes(blob, inline_blend_nir_size);
       blob_copy_bytes(blob, &binary->inline_blend_key,
                       sizeof(binary->inline_blend_key));
+      if (blob->overrun || !nir)
+         goto fail;
       /* The key is written without its only pointer, which Gallium never
        * sets; never trust one read back either. */
       binary->inline_blend_key.g17p_rodata_hint = NULL;
-      binary->inline_blend_nir =
-         blob->overrun ? NULL : malloc(inline_blend_nir_size);
-      if (binary->inline_blend_nir) {
-         memcpy(binary->inline_blend_nir, nir, inline_blend_nir_size);
-         binary->inline_blend_nir_size = inline_blend_nir_size;
-      }
+      binary->inline_blend_nir = malloc(inline_blend_nir_size);
+      if (!binary->inline_blend_nir)
+         goto fail;
+      memcpy(binary->inline_blend_nir, nir, inline_blend_nir_size);
+      binary->inline_blend_nir_size = inline_blend_nir_size;
    }
 
    if (is_root && uncompiled->type == MESA_SHADER_GEOMETRY) {
       blob_copy_bytes(blob, &binary->gs, sizeof(binary->gs));
+      if (blob->overrun)
+         goto fail;
       binary->pre_gs = read_shader(screen, blob, uncompiled, false);
+      if (!binary->pre_gs)
+         goto fail;
 
-      if (blob_read_uint8(blob))
+      const uint8_t has_gs_copy = blob_read_uint8(blob);
+      if (blob->overrun)
+         goto fail;
+      if (has_gs_copy) {
          binary->gs_copy = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_copy)
+            goto fail;
+      }
 
-      if (blob_read_uint8(blob))
+      const uint8_t has_gs_count = blob_read_uint8(blob);
+      if (blob->overrun)
+         goto fail;
+      if (has_gs_count) {
          binary->gs_count = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_count)
+            goto fail;
+      }
 
       /* As agx_compile_variant(): the variant is only as usable as its parts */
       binary->failed |= binary->pre_gs->failed ||
@@ -178,7 +229,18 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
                         (binary->gs_count && binary->gs_count->failed);
    }
 
+   binary->upload_failed =
+      size && !agx_upload_compiled_shader(&screen->dev, binary);
+   if (size && !binary->upload_failed && !keep_binary) {
+      free(binary->b.binary);
+      binary->b.binary = NULL;
+   }
+
    return binary;
+
+fail:
+   destroy_cached_shader(&screen->dev, binary);
+   return NULL;
 }
 
 /**
@@ -205,7 +267,8 @@ agx_disk_cache_store(struct disk_cache *cache,
 
    write_shader(&blob, binary, uncompiled->type == MESA_SHADER_GEOMETRY);
 
-   disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
    blob_finish(&blob);
 #endif
 }
