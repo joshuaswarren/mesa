@@ -366,6 +366,7 @@ write_sampled_image_view_desc_agx3_single(
                  "AGX3 sampled descriptor is texture then software words");
 
    const bool gen9 = (generation == 9);
+   const bool agx3 = hk_descriptor_generation_is_agx3(generation);
 
    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
        (!info && descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
@@ -432,9 +433,9 @@ write_sampled_image_view_desc_agx3_single(
                sampler
                   ? hk_sampler_index_encode(native_sampler_indices,
                                             sampler->planes[0].hw->index)
-                  : (gen9 ? hk_sampler_index_encode(native_sampler_indices, 0)
+                  : (agx3 ? hk_sampler_index_encode(native_sampler_indices, 0)
                           : 0),
-            .clamp_0_sampler_index_or_negative = (sampler || gen9) ? -1 : 0,
+            .clamp_0_sampler_index_or_negative = (sampler || agx3) ? -1 : 0,
             .lod_bias_fp16 = sampler ? sampler->lod_bias_fp16 : 0,
             .min_lod_fp16 = view->sampled_min_lod_fp16,
             .min_lod_uint16 = view->sampled_min_lod_uint16,
@@ -467,10 +468,10 @@ write_sampled_image_view_desc_general(
    /* "Zero" initialize.  The null texture word is filled below, only for
     * the planes that are written out without an image view's word. */
    for (unsigned i = 0; i < 3; ++i) {
-      /* G17P native entry zero is the reserved robust sampler. Other Gen9
-       * chips retain their biased software index. A zero clamp companion
-       * means custom border present; -1 is the no-border sentinel. */
-      if (generation == 9) {
+      /* AGX3 native entry zero is the reserved robust sampler. Chips without
+       * native sampler indices retain their biased software index. A zero clamp
+       * companion means custom border present; -1 is the no-border sentinel. */
+      if (hk_descriptor_generation_is_agx3(generation)) {
          desc[i].sw.sampler_index = hk_sampler_descriptor_index(layout, 0);
          desc[i].sw.clamp_0_sampler_index_or_negative = -1;
       }
@@ -1025,10 +1026,10 @@ write_buffer_desc(struct hk_descriptor_set *set,
 
    /* A null descriptor in a mutable slot reads as null through any type, so it
     * must not keep the previous descriptor's heap index past the buffer
-    * record. All zero is the null of every type on G17P. */
+    * record. All zero is the null of every type on AGX3. */
    const uint32_t stride = set->layout->binding[binding].stride;
    if (info->buffer == VK_NULL_HANDLE && stride > sizeof(desc) &&
-       set->layout->descriptor_generation == 9) {
+       hk_descriptor_generation_is_agx3(set->layout->descriptor_generation)) {
       uint8_t packed[HK_MAX_DESCRIPTOR_SIZE] = {0};
       memcpy(packed, &desc, sizeof(desc));
       write_desc(set, binding, elem, packed, MIN2(stride, sizeof(packed)),
@@ -1148,7 +1149,7 @@ write_buffer_view_desc_one(
             memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0, 32);
          }
       } else {
-         if (generation != 9) {
+         if (!hk_descriptor_generation_is_agx3(generation)) {
             struct hk_native_texture_descriptor null_tex = {};
             hk_set_null_native_texture(generation, &null_tex);
             memcpy(packed, &null_tex, 32);
@@ -1180,11 +1181,11 @@ write_buffer_view_desc_one(
       heap_index = view->sampled_heap_index;
    } else {
       /* A mutable slot can be read as any type, and vkd3d-proton nulls it with
-       * a null texel buffer. G17P finds a texture by heap index and index 0 is
+       * a null texel buffer. AGX3 finds a texture by heap index and index 0 is
        * the null texture, so keep the bytes zero: read as a storage or uniform
        * buffer they are then the null buffer, not a size taken from a packed
        * texture word. */
-      if (generation != 9)
+      if (!hk_descriptor_generation_is_agx3(generation))
          hk_set_null_native_texture(generation, &desc.tex);
       hk_set_null_native_pbe(generation, &desc.pbe);
    }
