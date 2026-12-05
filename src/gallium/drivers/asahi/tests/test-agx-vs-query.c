@@ -957,6 +957,93 @@ check_queries(struct pipe_context *pctx)
    CHECK(waits == old_waits);
    pipe_resource_reference(&buffer, NULL);
    pctx->destroy_query(pctx, pq);
+
+   /* Empty TIME_ELAPSED query (no GPU batches recorded between begin/end) must
+    * return 0 ns rather than underflowing (0 - UINT64_MAX) into 1 tick. */
+   pq = pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   result.u64 = 0xdeadbeef;
+   CHECK(pctx->get_query_result(pctx, pq, false, &result) && result.u64 == 0);
+   pctx->destroy_query(pctx, pq);
+
+   /* Non-timer get_query_result_resource() without PIPE_QUERY_WAIT must leave
+    * the destination query buffer untouched while the writer batch is busy,
+    * and write the result once available without queueing a GPU copy batch. */
+   pq = pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   buffer = pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                               PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(pq && buffer && pctx->begin_query(pctx, pq));
+   draw(pctx);
+   batch = ctx->batch;
+   CHECK(batch && pctx->end_query(pctx, pq));
+   q = (void *)pq;
+   *(uint64_t *)q->ptr.cpu = 123;
+   marker = 0xfeedfacecafebeefULL;
+   pipe_buffer_write(pctx, buffer, 0, sizeof(marker), &marker);
+   busy = true;
+   old_waits = waits;
+   pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U64, 0, buffer,
+                                   0);
+   CHECK(agx_batch_is_submitted(batch) && waits == old_waits);
+   CHECK(!ctx->batch);
+   pipe_buffer_read(pctx, buffer, 0, sizeof(copied), &copied);
+   CHECK(copied == marker && waits == old_waits);
+   busy = false;
+   pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U64, 0, buffer,
+                                   0);
+   pipe_buffer_read(pctx, buffer, 0, sizeof(copied), &copied);
+   CHECK(copied == 123 && waits == old_waits);
+   pipe_resource_reference(&buffer, NULL);
+   pctx->destroy_query(pctx, pq);
+
+   /* GPU get_query_result_resource(PIPE_QUERY_WAIT) must pin the query BO on
+    * the compute copy batch and record the copy batch on the query so
+    * destroying or reusing the query syncs the copy before unmapping or
+    * zeroing the query buffer. */
+   pq = pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   buffer = pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                               PIPE_USAGE_DEFAULT, sizeof(uint64_t));
+   CHECK(pq && buffer);
+   q = (void *)pq;
+   CHECK(q->bo && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U64, 0, buffer, 0);
+   struct agx_batch *copy_batch = ctx->batch;
+   CHECK(copy_batch && agx_batch_is_compute(copy_batch));
+   CHECK(agx_batch_uses_bo(copy_batch, q->bo));
+   unsigned copy_slot = agx_batch_idx(copy_batch);
+   uint64_t copy_gen = ctx->batches.generation[copy_slot];
+   CHECK(q->writer_generation[copy_slot] == copy_gen);
+   busy = true;
+   old_waits = waits;
+   CHECK(pctx->begin_query(pctx, pq));
+   CHECK(waits == old_waits + 1 &&
+         ctx->batches.generation[copy_slot] != copy_gen);
+   CHECK(pctx->end_query(pctx, pq));
+   pipe_resource_reference(&buffer, NULL);
+   pctx->destroy_query(pctx, pq);
+
+   /* Reusing a PIPE_QUERY_TIMESTAMP query via end_query() while an earlier
+    * writer batch is still unretired must sync that writer before overwriting
+    * the CPU timestamp and attaching new batches. */
+   pq = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+   CHECK(pq);
+   q = (void *)pq;
+   draw(pctx);
+   batch = ctx->batch;
+   CHECK(batch);
+   slot = agx_batch_idx(batch);
+   generation = ctx->batches.generation[slot];
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(q->writer_generation[slot] == generation);
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(batch));
+   old_waits = waits;
+   CHECK(pctx->end_query(pctx, pq));
+   CHECK(waits == old_waits + 1 && ctx->batches.generation[slot] != generation);
+   pctx->destroy_query(pctx, pq);
+
    finish_draw(pctx, &s);
    return true;
 }

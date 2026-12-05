@@ -391,6 +391,11 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       ctx->pipeline_statistics[query->index] = NULL;
       return true;
    case PIPE_QUERY_TIMESTAMP: {
+      /* Sync any prior unretired writers of this query before overwriting
+       * the CPU timestamp and attaching current batches (matching
+       * agx_begin_query()). */
+      sync_query_writers(ctx, query, "Timestamp query overwritten");
+
       /* Timestamp logically written now, set up batches to MAX their finish
        * time in. If there are no batches, it's just the current time stamp.
        */
@@ -460,8 +465,9 @@ agx_query_format_result(struct agx_device *dev, enum pipe_query_type type,
       return;
 
    case QUERY_COPY_TIME_ELAPSED:
-      /* end - begin */
-      vresult->u64 = agx_gpu_timestamp_to_ns(dev, value - begin_val);
+      /* end - begin; empty queries keep end == 0 and begin == UINT64_MAX. */
+      vresult->u64 =
+         value > begin_val ? agx_gpu_timestamp_to_ns(dev, value - begin_val) : 0;
       return;
 
    default:
@@ -656,6 +662,9 @@ agx_get_query_result_resource_cpu(struct agx_context *ctx,
                    result_type_size(result_type), &result.u64);
 }
 
+static void agx_add_query_to_batch(struct agx_batch *batch,
+                                   struct agx_query *query);
+
 static bool
 agx_get_query_result_resource_gpu(struct agx_context *ctx,
                                   struct agx_query *query,
@@ -664,8 +673,9 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
                                   int index, struct pipe_resource *prsrc,
                                   unsigned offset)
 {
-   /* Handle availability queries on CPU */
-   if (index < 0)
+   /* Handle availability and no-wait queries on CPU so unavailable queries
+    * leave the destination buffer untouched per ARB_query_buffer_object. */
+   if (index < 0 || !(flags & PIPE_QUERY_WAIT))
       return false;
 
    /* TODO: timer queries on GPU */
@@ -681,6 +691,7 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    batch->query_access = true;
    agx_batch_init_state(batch);
+   agx_add_query_to_batch(batch, query);
    agx_dirty_all(ctx);
 
    /* Set params */
