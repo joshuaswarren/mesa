@@ -17,6 +17,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #include "hk_build_interface.h"
 
 layout(local_size_x = 64) in;
@@ -37,11 +39,6 @@ REF(uint32_t) parent_of(uint64_t plan, uint id)
    return INDEX(uint32_t, plan + uint64_t(HK_M5_PLAN_PARENTS), id);
 }
 
-REF(hk_agx3_leaf_job) retained_job(uint64_t plan, uint id)
-{
-   return INDEX(hk_agx3_leaf_job, plan + uint64_t(HK_M5_PLAN_JOBS(args.node_bound)), id);
-}
-
 void refit(uint id)
 {
    uint header_words = SIZEOF(vk_ir_header) / 4;
@@ -51,7 +48,7 @@ void refit(uint id)
       /* The M5 retained copy covers the whole internal node capacity. */
       uint words = header_words + internal_bound * (SIZEOF(vk_ir_box_node) / 4);
       if (args.phase == HK_M5_REFIT_PREPARE && args.plan_copy == 0ul)
-         words = retained_base == 0ul ? 0u : header_words;
+         words = header_words;
       if (id < words) {
          uint64_t addr = id < header_words ? uint64_t(args.header) + uint64_t(id)*4ul
             : args.intermediate_bvh + uint64_t(args.root_offset) + uint64_t(id-header_words)*4ul;
@@ -65,15 +62,32 @@ void refit(uint id)
             DEREF(REF(uint32_t)(addr)) = value;
          }
       }
+      /* The out-of-place update's SAVE_IR and COPY_PLAN write disjoint
+       * spans, so only an initial build initializes the plan here. */
+      if (args.phase == HK_M5_REFIT_SAVE_IR && id == 0 &&
+          (args.plan_flags & HK_M5_REFIT_INIT_PLAN) != 0u) {
+         REF(hk_agx3_plan_state) plan_state =
+            REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE));
+         DEREF(plan_state).saved_offsets = 0u;
+         DEREF(plan_state).saved_positions =
+            (args.plan_flags & HK_M5_REFIT_INDEX_LEAVES) != 0u
+               ? HK_M5_PLAN_LEAF_INDEX_VERSION : 0u;
+      }
       if (args.phase == HK_M5_REFIT_PREPARE && id < internal_bound)
          DEREF(INDEX(uint32_t, args.parents, id)) = 0;
       return;
    }
 
    if (args.phase == HK_M5_REFIT_SAVE_PLAN) {
+      if (id < HK_M5_PLAN_ARRIVAL_WORDS(args.node_bound, args.leaf_bound)) {
+         uint64_t arrivals = args.plan + uint64_t(HK_M5_PLAN_ARRIVALS(args.node_bound));
+         DEREF(INDEX(uint32_t, arrivals, id)) = 0;
+      }
       /* Planning set every node's parent; inactive leaves and the root keep
        * the ~0 it started from. */
       hk_agx3_plan_state state = DEREF(REF(hk_agx3_plan_state)(args.plan_state));
+      bool index_leaf = false;
+      uint job_id = 0u;
       if (id < args.node_bound) {
          hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, id));
          DEREF(parent_of(args.plan, id)) = node.parent;
@@ -90,16 +104,46 @@ void refit(uint id)
                p = parent.parent;
             }
             hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, node.job));
-            job.intermediate_bvh = id < args.leaf_bound
-               ? uint64_t(id) * (args.root_offset / args.leaf_bound)
-               : uint64_t(args.root_offset) +
-                 uint64_t(id - args.leaf_bound) * SIZEOF(vk_ir_box_node);
-            job.output_bvh = (uint64_t(parent_job) << 1) | 1ul;
-            DEREF(retained_job(args.plan, node.job)) = job;
+            REF(hk_m5_retained_job) saved =
+               m5_retained_job(args.plan, args.node_bound, node.job);
+            DEREF(saved).ir_offset = id < args.leaf_bound
+               ? id * (args.root_offset / args.leaf_bound)
+               : args.root_offset +
+                 (id - args.leaf_bound) * SIZEOF(vk_ir_box_node);
+            DEREF(saved).parent_word = (uint64_t(parent_job) << 1) | 1ul;
+            DEREF(saved).root_slot = job.root_slot;
+            DEREF(saved).child_slot = job.child_slot;
+            DEREF(saved).child_count = job.child_count;
+            DEREF(saved).node_kind = job.node_kind;
+            DEREF(saved).triangle_offsets = job.triangle_offsets;
+            job_id = node.job;
+            index_leaf = job.node_kind == HK_AGX3_NODE_LEAF;
+         }
+      }
+      REF(hk_agx3_plan_state) saved_state =
+         REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE));
+      if ((args.plan_flags & HK_M5_REFIT_INDEX_LEAVES) != 0u) {
+         uint leaf = uint(index_leaf);
+         uint offset = subgroupExclusiveAdd(leaf);
+         uint count = subgroupAdd(leaf);
+         if (count != 0u) {
+            uint base = 0u;
+            if (subgroupElect())
+               base = atomicAdd(DEREF(saved_state).saved_offsets, count);
+            base = subgroupBroadcastFirst(base);
+            if (index_leaf)
+               DEREF(m5_retained_job(args.plan, args.node_bound, base + offset)).leaf_job = job_id;
          }
       }
       if (id == 0) {
-         DEREF(REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE))) = state;
+         /* SAVE_IR initialized the worklist words before this dispatch. Each
+          * save lane owns the job payload, and only indexers write leaf_job. */
+         DEREF(saved_state).job_count = state.job_count;
+         DEREF(saved_state).groups_y = state.groups_y;
+         DEREF(saved_state).groups_z = state.groups_z;
+         DEREF(saved_state).next_slot = state.next_slot;
+         DEREF(saved_state).depth = state.depth;
+         DEREF(saved_state).error = state.error;
          hk_agx3_envelope_job envelope =
             DEREF(REF(hk_agx3_envelope_job)(args.plan_envelope));
          envelope.bounds = REF(vk_ir_node)(uint64_t(envelope.bounds) - args.intermediate_bvh);
@@ -109,7 +153,7 @@ void refit(uint id)
    }
 
    if (args.phase == HK_M5_REFIT_COPY_PLAN) {
-      if (id < HK_M5_PLAN_BYTES(args.node_bound) / 4u)
+      if (id < HK_M5_PLAN_BYTES(args.node_bound, args.leaf_bound) / 4u)
          DEREF(INDEX(uint32_t, args.plan_copy, id)) = DEREF(INDEX(uint32_t, args.plan, id));
       return;
    }
@@ -118,9 +162,15 @@ void refit(uint id)
    hk_agx3_plan_state state =
       DEREF(REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE)));
    if (id < state.job_count) {
-      hk_agx3_leaf_job job = DEREF(retained_job(args.plan, id));
+      REF(hk_m5_retained_job) saved = m5_retained_job(args.plan, args.node_bound, id);
+      hk_agx3_leaf_job job;
       job.intermediate_bvh = args.intermediate_bvh;
       job.output_bvh = args.output_bvh;
+      job.root_slot = DEREF(saved).root_slot;
+      job.child_slot = DEREF(saved).child_slot;
+      job.child_count = DEREF(saved).child_count;
+      job.node_kind = DEREF(saved).node_kind;
+      job.triangle_offsets = DEREF(saved).triangle_offsets;
       DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id)) = job;
    }
    if (id == 0) {

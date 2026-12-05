@@ -349,6 +349,69 @@ after_render(void)
    return c;
 }
 
+/* An M5 command that drives the intersector opens its SCS window for every
+ * launch in it (hk_m5_rt_window_threads()), so a member whose workgroups the
+ * window cannot hold never shares a packet with one that drives it. */
+static void
+test_m5_window(void)
+{
+   const enum agx_chip saved_chip = chip;
+   chip = AGX_CHIP_G17S;
+   const struct hk_pack_limits window = {.max_attachments = 16,
+                                         .overhead = 64,
+                                         .m5_window_threads = 768};
+   const struct hk_pack_limits no_window = {.max_attachments = 16,
+                                            .overhead = 64};
+   struct hk_pack_member members[4];
+   struct hk_pack_run runs[4];
+   unsigned packed;
+   size_t total;
+
+   struct hk_cmd_buffer *rq = plain(1), *big = plain(1), *fits = plain(1);
+   first_cs(rq)->m5_native_rq = true;
+   first_cs(rq)->m5_max_workgroup_threads = 32;
+   first_cs(big)->m5_max_workgroup_threads = 1024;
+   first_cs(fits)->m5_max_workgroup_threads = 768;
+   struct hk_queue *q = new_queue(false);
+
+   struct hk_cmd_buffer *rq_big[] = {rq, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_big, 2, terminate,
+                           false);
+   T("M5 window: members are eligible", members[0].cs && members[1].cs);
+   T("M5 window: a workgroup past the window stays out of an intersector packet",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+   T("M5 window: without a window the same members pack",
+     hk_pack_plan(members, 2, &no_window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   struct hk_cmd_buffer *big_rq[] = {big, rq};
+   hk_pack_describe_submit(members, device(), &q->sync, big_rq, 2, terminate,
+                           false);
+   T("M5 window: nor may an intersector member join it",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+
+   struct hk_cmd_buffer *rq_fits_big[] = {rq, fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_fits_big, 3,
+                           terminate, false);
+   T("M5 window: a workgroup the window holds joins, the next one splits",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+
+   struct hk_cmd_buffer *fits_big[] = {fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, fits_big, 2, terminate,
+                           false);
+   T("M5 window: members that drive no intersector pack at any size",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   T("M5 window: the rule itself",
+     hk_m5_rt_window_holds(0, true, 1024) &&
+        hk_m5_rt_window_holds(768, false, 1024) &&
+        hk_m5_rt_window_holds(768, true, 768) &&
+        !hk_m5_rt_window_holds(768, true, 769));
+   chip = saved_chip;
+}
+
 static void
 test_plan(void)
 {
@@ -2285,6 +2348,7 @@ main(int argc, char **argv)
    test_atomics_choice();
    test_rejections();
    test_m5_tails();
+   test_m5_window();
    test_plan();
    test_m5_barrier_chain();
    test_dependencies(false);

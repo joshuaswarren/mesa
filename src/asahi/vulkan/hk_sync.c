@@ -46,8 +46,7 @@ full_kinds(uint8_t kinds)
 static inline uint8_t
 stream_carry(const struct hk_cs *cs)
 {
-   return cs->sync.brl_transition ? cs->sync.brl_carry
-                                  : full_kinds(cs->sync.kind);
+   return hk_sync_stream_carry(&cs->sync, cs->sync.kind);
 }
 
 /* The requirement on the next stream of the given kinds: the union over the
@@ -749,10 +748,6 @@ void
 hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                 uint8_t dst_kinds)
 {
-   if (unlikely(cmd->state.oq_pending_render))
-      hk_flush_oq_pending(cmd);
-   cmd->sync.epoch++;
-
    /* The dependencies an acceleration-structure build records between its
     * own commands order only its compute and transfer work: nothing else is
     * recorded until the build returns, and later work is ordered after the
@@ -765,6 +760,10 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
    if (!src_kinds || !dst_kinds)
       return;
 
+   if (unlikely(cmd->state.oq_pending_render))
+      hk_flush_oq_pending(cmd);
+   cmd->sync.epoch++;
+
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */
    if ((src_kinds & HK_SYNC_XFER) &&
@@ -775,17 +774,17 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    barrier_source_dependencies(cmd, src_kinds, dep);
 
-   /* M5 and G17P: of the renders this dependency orders pre-rasterization
-    * work after, graphics or transfer, only those that wrote memory other
-    * than their attachments (HK_SYNC_GFX_MEM) can hand that work anything it
-    * reads without an image. Order the vertex half (HK_SYNC_GFX) after the
-    * latest of them; the fragment half and image-reading vertex work keep the
-    * whole dependency. The compute subqueue's requirement is unchanged: the
-    * kernel orders both halves after compute work either way. */
+   /* Native AGX3 and M5: of the renders this dependency orders
+    * pre-rasterization work after, graphics or transfer, only those that wrote
+    * memory other than their attachments (HK_SYNC_GFX_MEM) can hand that work
+    * anything it reads without an image. Order the vertex half (HK_SYNC_GFX)
+    * after the latest of them; the fragment half and image-reading vertex work
+    * keep the whole dependency. The compute subqueue's requirement is
+    * unchanged: the kernel orders both halves after compute work either way. */
    const uint8_t render_kinds = HK_SYNC_GFX | HK_SYNC_XFER;
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if ((src_kinds & render_kinds) && (dst_kinds & HK_SYNC_GFX) &&
-       agx_chip_g17p_or_m5(chip)) {
+       agx_chip_native_or_m5(chip)) {
       struct hk_sync_dep vtx = dep[HK_SYNC_VDM];
       vtx.cut = memory_cut(vtx.cut);
       if (vtx.prior & render_kinds)
@@ -1156,7 +1155,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * A spilling render pass's pre-graphics decompression accesses the
        * spilled colour attachments themselves, so it must still honour
        * image barriers. */
-      uint8_t classes = full_kinds(cs->sync.kind);
+      cs->sync.depth_only_pre_gfx =
+         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
+         !cmd->state.gfx.render.color_att_count &&
+         (cmd->state.gfx.render.depth_att.iview ||
+          cmd->state.gfx.render.stencil_att.iview);
+      /* A depth-only pass has no color attachment work in pre_gfx.
+       * Keep fragment-only dependencies on the render itself so draw
+       * preparation can run while the preceding fragment work finishes. */
+      uint8_t classes = stream_carry(cs);
       if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
           !cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] &&
           !cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] &&
@@ -2040,6 +2047,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
              into->sync.heap_slot == from->sync.heap_slot);
@@ -3043,8 +3051,12 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    if (tail->type == HK_CS_CDM) {
       /* A compute command has a start and an end slot: the event takes the
        * end, after any start-stamp query, or shares it with an earlier set
-       * of the same event. */
-      if (tail->oq_avail_deferred)
+       * of the same event. Only a closed stream carries it: the open one
+       * takes the status store itself (hk_event_write()), with no command
+       * of its own, and the GPU writes the status when the stream ends. A
+       * retirement stamp is written only once the kernel has retired the
+       * command and published it on the host (stamps_host_published()). */
+      if (tail == cmd->current_cs.cs || tail->oq_avail_deferred)
          return false;
       if (tail->timestamp.end.handle &&
           (tail->timestamp.end.handle != req.handle ||
@@ -3059,10 +3071,6 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
       st->last[stamp_k][HK_SYNC_CDM] =
          hk_sync_later(st->last[stamp_k][HK_SYNC_CDM], tail);
       st->epoch++;
-      if (tail == cmd->current_cs.cs) {
-         stamp_carrier_launch(cmd);
-         hk_cmd_buffer_end_compute(cmd);
-      }
       return true;
    }
 
@@ -3906,6 +3914,25 @@ submit_stream_kind(const struct hk_cs *cs, bool alias_mem_stale)
                                                           : 0);
 }
 
+/* The part of the queue tail on subqueue sq that a leading top-of-pipe
+ * timestamp of a later submission must latch after (hk_queue.c,
+ * last_tail_point). The stamp's first scope is empty, so only an earlier
+ * dependency whose second scope holds it orders it: one with TOP_OF_PIPE or
+ * ALL_COMMANDS among its destination stages, as a second scope holds the
+ * destination stages and those logically later (Vulkan 1.3, 7.1.2), and no
+ * stage precedes TOP_OF_PIPE. hk_sync_kinds_dst() names every class for
+ * those, and the compute and transfer classes keep their requirement through
+ * every narrowing of a destination (hk_sync_barrier(),
+ * brl_sync_image_barrier_kinds()): the lower of their tails is at least what
+ * any such dependency asks. A tail of one class alone, such as a
+ * COMPUTE_SHADER destination raises between dispatches, leaves it as it was. */
+static uint64_t
+stamp_tail(const struct hk_sync_queue *q, unsigned sq)
+{
+   return MIN2(q->tail[util_logbase2(HK_SYNC_COMPUTE)][sq],
+               q->tail[util_logbase2(HK_SYNC_XFER)][sq]);
+}
+
 bool
 hk_sync_resolve_submit_ex(struct hk_queue *queue,
                           struct hk_cmd_buffer *const *cmdbufs, unsigned count,
@@ -4108,8 +4135,7 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
             /* The whole render waits on the carried requirements of all its
              * destination classes, its vertex half on those of its kinds. A
              * layout transition waits on those of its first scope alone. */
-            const uint8_t carry =
-               cs->sync.brl_transition ? cs->sync.brl_carry : full_kinds(kind);
+            const uint8_t carry = hk_sync_stream_carry(&cs->sync, kind);
             const bool exact_vdm_bloom =
                sq == HK_SYNC_VDM && queue->sync.exact_prior &&
                !cs->sync.brl_transition && cs->sync.vtx_images &&
@@ -4417,18 +4443,20 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
    util_dynarray_fini(&submitted);
 
    if (queue->sync.exact_prior) {
-      bool tail_raised = false;
+      uint64_t stamp_before[HK_SYNC_NUM_SQ];
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         stamp_before[sq] = stamp_tail(&queue->sync, sq);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            if (ss.carry_absolute[k][sq] != queue->sync.tail[k][sq]) {
-               queue->sync.tail[k][sq] = ss.carry_absolute[k][sq];
-               tail_raised = true;
-            }
+            queue->sync.tail[k][sq] = ss.carry_absolute[k][sq];
             if (ss.last[k][sq] > 0)
                queue->sync.last_absolute[k][sq] =
                   queue->sync.submitted[sq] + ss.last[k][sq];
          }
       }
+      bool tail_raised = false;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         tail_raised |= stamp_tail(&queue->sync, sq) != stamp_before[sq];
       for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             if (ss.last_heap_slot[hs][sq] > 0)

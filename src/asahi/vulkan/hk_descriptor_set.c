@@ -251,20 +251,10 @@ write_g17p_sampler_bias(struct hk_sampled_image_descriptor_sw *sw,
  * sampler has no use for its border words, so its first one carries the mapping
  * for the shader: three bits per channel, 0-3 for a source channel, 4 for zero,
  * 5 for one, and the top bit to say it is there. */
-static uint32_t
+static inline uint32_t
 hk_border_swizzle_word(const struct hk_image_view *view)
 {
-   const VkComponentSwizzle swizzle[4] = {view->vk.swizzle.r, view->vk.swizzle.g,
-                                          view->vk.swizzle.b, view->vk.swizzle.a};
-   uint32_t word = BITFIELD_BIT(31);
-
-   for (unsigned c = 0; c < 4; ++c) {
-      const unsigned code = swizzle[c] == VK_COMPONENT_SWIZZLE_ZERO ? 4
-                            : swizzle[c] == VK_COMPONENT_SWIZZLE_ONE ? 5
-                            : swizzle[c] - VK_COMPONENT_SWIZZLE_R;
-      word |= code << (3 * c);
-   }
-   return word;
+   return hk_image_view_border_swizzle_word(view);
 }
 
 static inline bool
@@ -330,10 +320,16 @@ hk_descriptor_set_note_vs_image_infos(struct hk_descriptor_set *set,
    }
 }
 
+static inline uint16_t
+hk_sampler_index_encode(bool native_sampler_indices, uint16_t heap_index)
+{
+   return heap_index + (native_sampler_indices ? 0 : 28);
+}
+
 static inline bool
-write_sampled_image_view_desc_g17p_single(
-   const struct hk_descriptor_set_layout *layout,
-   const struct hk_descriptor_set_binding_layout *binding_layout,
+write_sampled_image_view_desc_agx3_single(
+   unsigned generation, bool native_sampler_indices,
+   struct hk_sampler *const *immutable_samplers,
    const VkDescriptorImageInfo *info, uint32_t elem,
    VkDescriptorType descriptor_type,
    const struct hk_native_texture_descriptor *null_tex,
@@ -342,16 +338,18 @@ write_sampled_image_view_desc_g17p_single(
    static_assert(sizeof(struct hk_sampled_image_descriptor) ==
                     HK_TEXTURE_DESCRIPTOR_AGX3_SIZE +
                        sizeof(struct hk_sampled_image_descriptor_sw),
-                 "G17P sampled descriptor is texture then software words");
+                 "AGX3 sampled descriptor is texture then software words");
+
+   const bool gen9 = (generation == 9);
 
    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
        (!info && descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
-      if (!null_tex || (!info && !binding_layout->immutable_samplers))
+      if (!null_tex || (!info && !immutable_samplers))
          return false;
 
       const struct hk_sampler *sampler =
-         binding_layout->immutable_samplers
-            ? binding_layout->immutable_samplers[elem]
+         immutable_samplers
+            ? immutable_samplers[elem]
             : hk_sampler_from_handle(info->sampler);
       if (sampler->has_border || sampler->plane_count != 1)
          return false;
@@ -366,8 +364,8 @@ write_sampled_image_view_desc_g17p_single(
          .tex = *null_tex,
          .sw =
             {
-               .sampler_index = hk_sampler_descriptor_index(
-                  layout, sampler->planes[0].hw->index),
+               .sampler_index = hk_sampler_index_encode(
+                  native_sampler_indices, sampler->planes[0].hw->index),
                .clamp_0_sampler_index_or_negative = -1,
                .lod_bias_fp16 = sampler->lod_bias_fp16,
             },
@@ -382,13 +380,13 @@ write_sampled_image_view_desc_g17p_single(
       return false;
 
    VK_FROM_HANDLE(hk_image_view, view, info->imageView);
-   if (view->plane_count != 1 || view->g17p_uscaled_normalized)
+   if (view->plane_count != 1 || (gen9 && view->g17p_uscaled_normalized))
       return false;
 
    const struct hk_sampler *sampler = NULL;
    if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-      sampler = binding_layout->immutable_samplers
-                   ? binding_layout->immutable_samplers[elem]
+      sampler = immutable_samplers
+                   ? immutable_samplers[elem]
                    : hk_sampler_from_handle(info->sampler);
       if (sampler->has_border || sampler->plane_count != 1)
          return false;
@@ -405,22 +403,24 @@ write_sampled_image_view_desc_g17p_single(
       .tex = ia ? view->planes[0].ia : view->planes[0].sampled,
       .sw =
          {
-            .sampler_index = sampler
-                                ? hk_sampler_descriptor_index(
-                                     layout, sampler->planes[0].hw->index)
-                                : hk_sampler_descriptor_index(layout, 0),
-            .clamp_0_sampler_index_or_negative = -1,
+            .sampler_index =
+               sampler
+                  ? hk_sampler_index_encode(native_sampler_indices,
+                                            sampler->planes[0].hw->index)
+                  : (gen9 ? hk_sampler_index_encode(native_sampler_indices, 0)
+                          : 0),
+            .clamp_0_sampler_index_or_negative = (sampler || gen9) ? -1 : 0,
             .lod_bias_fp16 = sampler ? sampler->lod_bias_fp16 : 0,
             .min_lod_fp16 = view->sampled_min_lod_fp16,
             .min_lod_uint16 = view->sampled_min_lod_uint16,
-            .scaled_conversion = view->g17p_scaled_conversion,
+            .scaled_conversion = gen9 ? view->g17p_scaled_conversion : 0,
             .sampled_heap_index = ia ? view->planes[0].input_heap_index
                                      : view->planes[0].sampled_heap_index,
          },
    };
    if (sampler)
       write_g17p_sampler_bias(&desc.sw, sampler, 0);
-   else
+   else if (gen9)
       desc.sw.border[0] = hk_border_swizzle_word(view);
 
    memcpy(dst, &desc, sizeof(desc));
@@ -650,14 +650,16 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       native.sampler == offsetof(struct hk_sampled_image_descriptor, sw) &&
       native.stride == sizeof(struct hk_sampled_image_descriptor);
 
+   const bool agx3_fast = (generation == 9 || generation == 10);
    struct hk_native_texture_descriptor null_tex;
    bool has_null_tex = false;
-   if (generation == 9 &&
-       (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER || !data))
-      has_null_tex = hk_set_null_native_texture(9, &null_tex);
+   if (agx3_fast && (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER || !data))
+      has_null_tex = hk_set_null_native_texture(generation, &null_tex);
 
    uint32_t available;
    uint8_t *dst = desc_ubo_data(set, binding, first_elem, &available);
+   uint8_t *span_start = NULL;
+   size_t span_size = 0;
 
    for (uint32_t i = 0; i < count; ++i) {
       if (available == 0)
@@ -668,21 +670,35 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       const uint32_t elem = first_elem + i;
       size_t written = 0;
 
-      if (generation != 9 ||
-          !write_sampled_image_view_desc_g17p_single(
-             layout, binding_layout, info, elem, descriptor_type,
+      if (!agx3_fast ||
+          !write_sampled_image_view_desc_agx3_single(
+             generation, layout->native_sampler_indices,
+             binding_layout->immutable_samplers, info, elem, descriptor_type,
              has_null_tex ? &null_tex : NULL, dst, available, &written)) {
          written = write_sampled_image_view_desc_general(
             layout, binding_layout, generation, native, tex_size, direct_copy,
             info, elem, descriptor_type, dst, available);
       }
 
-      if (batch && written > 0)
-         hk_desc_publish_batch_add(batch, set, dst, written);
+      if (batch && written > 0) {
+         if (span_size == 0) {
+            span_start = dst;
+            span_size = written;
+         } else if (span_start + span_size == dst) {
+            span_size += written;
+         } else {
+            hk_desc_publish_batch_add(batch, set, span_start, span_size);
+            span_start = dst;
+            span_size = written;
+         }
+      }
 
       dst += stride;
       available = available >= stride ? available - stride : 0;
    }
+
+   if (batch && span_size > 0)
+      hk_desc_publish_batch_add(batch, set, span_start, span_size);
 }
 
 struct hk_storage_desc_layout_info {
@@ -1068,6 +1084,58 @@ write_buffer_view_desc_one(
    if (write_size > dst_size)
       return 0;
 
+   uint8_t packed[HK_MAX_DESCRIPTOR_SIZE];
+   if (write_size == HK_MAX_DESCRIPTOR_SIZE &&
+       stride >= AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE &&
+       native.texture == 0 && tex_size == 32 &&
+       native.pbe == 32 && pbe_size == 32) {
+      /* Every byte of the 96-byte AGX3 texel-buffer record is written below,
+       * avoiding intermediate hk_storage_image_descriptor and packed zeroing. */
+      static_assert(AGX_G17P_STORAGE_HEAP_INDEX_OFFSET == 64 &&
+                       AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET == 68 &&
+                       AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET == 72 &&
+                       AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE == 96 &&
+                       HK_MAX_DESCRIPTOR_SIZE == 96,
+                    "full AGX3 texel buffer record layout");
+
+      if (can_use_view && bufferView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_buffer_view, view, bufferView);
+         const uint32_t heap_index = view->sampled_heap_index;
+         memcpy(packed, &view->tex, 32);
+         if (storage)
+            memcpy(packed + 32, &view->pbe, 32);
+         else
+            memset(packed + 32, 0, 32);
+         if (heap_index) {
+            memcpy(packed + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &heap_index,
+                   sizeof(heap_index));
+            memcpy(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &heap_index,
+                   sizeof(heap_index));
+            static_assert(sizeof(view->buffer_metadata) == 24,
+                          "texel-buffer software descriptor ABI");
+            memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                   &view->buffer_metadata, sizeof(view->buffer_metadata));
+         } else {
+            memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0, 32);
+         }
+      } else {
+         if (generation != 9) {
+            struct hk_native_texture_descriptor null_tex = {};
+            hk_set_null_native_texture(generation, &null_tex);
+            memcpy(packed, &null_tex, 32);
+         } else {
+            memset(packed, 0, 32);
+         }
+         struct hk_native_pbe_descriptor null_pbe = {};
+         hk_set_null_native_pbe(generation, &null_pbe);
+         memcpy(packed + 32, &null_pbe, 32);
+         memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0, 32);
+      }
+
+      memcpy(dst, packed, HK_MAX_DESCRIPTOR_SIZE);
+      return HK_MAX_DESCRIPTOR_SIZE;
+   }
+
    struct hk_storage_image_descriptor desc = {};
    uint32_t heap_index = 0;
 
@@ -1092,20 +1160,9 @@ write_buffer_view_desc_one(
       hk_set_null_native_pbe(generation, &desc.pbe);
    }
 
-   uint8_t packed[HK_MAX_DESCRIPTOR_SIZE] = {0};
+   memset(packed, 0, write_size);
    memcpy(packed + native.texture, &desc.tex, tex_size);
    memcpy(packed + native.pbe, &desc.pbe, pbe_size);
-   /* G17P reaches a texture through the device heap; the descriptor carries
-    * only the index, which hk_descriptor_stride_align_for_type() reserved the
-    * eight extra bytes for.  Leaving it zero resolves to the pinned null
-    * texture, so every texel buffer read black.
-    *
-    * Both offsets are written because both readers exist in
-    * agx_nir_lower_g17p_combined_sampler.c and a buffer view has one texture
-    * for both: a texel fetch (nir_tex, the lowered 2D txf) takes
-    * AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, while an imageLoad on an imageBuffer
-    * takes AGX_G17P_STORAGE_HEAP_INDEX_OFFSET.  The two live in the reserved
-    * eight bytes at 64 and 68 and do not overlap. */
    if (heap_index &&
        stride >= AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET + sizeof(heap_index)) {
       memcpy(packed + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &heap_index,
@@ -1121,11 +1178,6 @@ write_buffer_view_desc_one(
       memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
              &view->buffer_metadata, sizeof(view->buffer_metadata));
    }
-   /* Write the binding's whole stride, not just the texture/PBE pair: the
-    * reserved heap-index bytes live past native.stride, so a native.stride
-    * write would drop them.  write_storage_image_view_desc() already does
-    * this; texel buffers were the one caller that did not, which is the
-    * second half of why their index was always zero. */
    memcpy(dst, packed, write_size);
    return write_size;
 }
@@ -1229,7 +1281,11 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
-      if (dst->storage_backings && copy->descriptorCount > 1) {
+      /* Only singleton bindings have storage backing metadata. An array
+       * copy contained within one binding cannot touch any of it. */
+      if (dst->storage_backings && copy->descriptorCount > 1 &&
+          (uint64_t)copy->dstArrayElement + copy->descriptorCount >
+             dst_binding_layout->array_size) {
          memset(dst->storage_backings, 0,
                 dst->layout->binding_count * sizeof(*dst->storage_backings));
       } else if (copy->descriptorCount == 1 &&
@@ -1274,19 +1330,28 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const uint8_t *src_map = desc_ubo_data(
             src, copy->srcBinding, copy->srcArrayElement, &src_max_size);
 
-         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
-            if (copy_size > dst_max_size || copy_size > src_max_size)
-               break;
+         if (copy->descriptorCount > 0 &&
+             copy_size <= dst_max_size && copy_size <= src_max_size) {
+            /* The last record only needs copy_size bytes, even when the
+             * source or destination stride includes padding. */
+            uint32_t count = copy->descriptorCount;
+            if ((uint64_t)(count - 1) * dst_stride > dst_max_size - copy_size)
+               count = 1 + (dst_max_size - copy_size) / dst_stride;
+            if ((uint64_t)(count - 1) * src_stride > src_max_size - copy_size)
+               count = 1 + (src_max_size - copy_size) / src_stride;
 
-            memcpy(dst_map, src_map, copy_size);
-            hk_desc_publish_batch_add(&batch, dst, dst_map, copy_size);
+            const bool packed_dst = dst_stride == copy_size;
+            const bool publish_each = dst->cpu_cached && !packed_dst;
 
-            dst_map += dst_stride;
-            src_map += src_stride;
-            dst_max_size =
-               dst_max_size >= dst_stride ? dst_max_size - dst_stride : 0;
-            src_max_size =
-               src_max_size >= src_stride ? src_max_size - src_stride : 0;
+            for (uint32_t j = 0; j < count; j++) {
+               uint8_t *record = dst_map + (size_t)j * dst_stride;
+               memcpy(record, src_map + (size_t)j * src_stride, copy_size);
+               if (publish_each)
+                  hk_desc_publish_batch_add(&batch, dst, record, copy_size);
+            }
+            if (packed_dst)
+               hk_desc_publish_batch_add(&batch, dst, dst_map,
+                                         (size_t)count * copy_size);
             updated = true;
          }
       }
@@ -1348,6 +1413,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          last_set = NULL;
       }
 
+      struct hk_desc_publish_batch *publish_batch =
+         set->cpu_cached ? &batch : NULL;
+
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -1356,14 +1424,14 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_sampled_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType, &batch);
+            write->descriptorType, publish_batch);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            &batch);
+            publish_batch);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -1372,7 +1440,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             set, write->pTexelBufferView, sizeof(*write->pTexelBufferView),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
             write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-            &batch);
+            publish_batch);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -1382,13 +1450,13 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                               write->dstArrayElement,
                               write->descriptorType ==
                                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                              &batch);
+                              publish_batch);
          } else {
             write_buffer_desc_array(
                set, write->pBufferInfo, sizeof(*write->pBufferInfo),
                write->dstBinding, write->dstArrayElement, write->descriptorCount,
                write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-               &batch);
+               publish_batch);
          }
          break;
 
@@ -1407,7 +1475,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_accel_struct_desc_array(
             set, write_accel->pAccelerationStructures,
             sizeof(*write_accel->pAccelerationStructures), write->dstBinding,
-            write->dstArrayElement, write->descriptorCount, &batch);
+            write->dstArrayElement, write->descriptorCount, publish_batch);
          break;
       }
 
@@ -1417,7 +1485,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                                  WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
          assert(write_inline->dataSize == write->descriptorCount);
          write_inline_uniform_data(set, write_inline, write->dstBinding,
-                                   write->dstArrayElement, &batch);
+                                   write->dstArrayElement, publish_batch);
          break;
       }
 
@@ -1445,14 +1513,20 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
                              struct hk_descriptor_set *set)
 {
-   if (memcmp(push_set->layout_hash, layout->vk.blake3,
-              sizeof(push_set->layout_hash)) != 0) {
+   const bool hash_changed =
+      memcmp(push_set->layout_hash, layout->vk.blake3,
+             sizeof(push_set->layout_hash)) != 0;
+   if (hash_changed) {
       push_set->vs_img_bloom = 0;
       push_set->vs_img_unsafe = false;
+      memcpy(push_set->layout_hash, layout->vk.blake3,
+             sizeof(push_set->layout_hash));
+      push_set->data_dirty = true;
    }
-   memcpy(push_set->layout_hash, layout->vk.blake3,
-          sizeof(push_set->layout_hash));
-   push_set->layout_flags = layout->vk.flags;
+   if (push_set->layout_flags != layout->vk.flags) {
+      push_set->layout_flags = layout->vk.flags;
+      push_set->data_dirty = true;
+   }
    if (layout->non_variable_descriptor_buffer_size > sizeof(push_set->data)) {
       mesa_loge("push descriptor layout of %u bytes refused: the push set "
                 "holds %zu",
@@ -1463,7 +1537,12 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       return false;
    }
 
-   push_set->size = layout->non_variable_descriptor_buffer_size;
+   if (push_set->size != layout->non_variable_descriptor_buffer_size) {
+      push_set->size = layout->non_variable_descriptor_buffer_size;
+      push_set->data_dirty = true;
+   }
+   if (push_set->size > push_set->dirty_size)
+      push_set->dirty_size = push_set->size;
    *set = (struct hk_descriptor_set){
       .layout = layout,
       .size = sizeof(push_set->data),
@@ -1471,6 +1550,31 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .vs_img_bloom = push_set->vs_img_bloom,
       .vs_img_unsafe = push_set->vs_img_unsafe,
    };
+   return true;
+}
+
+static inline bool
+hk_push_write_span(const struct hk_descriptor_set_layout *layout,
+                   uint32_t binding_idx, uint32_t elem, uint32_t count,
+                   VkDescriptorType type, uint32_t *off_out, uint32_t *len_out)
+{
+   if (binding_idx >= layout->binding_count)
+      return false;
+   const struct hk_descriptor_set_binding_layout *bl =
+      &layout->binding[binding_idx];
+   uint64_t off, len;
+   if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      off = (uint64_t)bl->offset + elem;
+      len = count;
+   } else {
+      off = (uint64_t)bl->offset + (uint64_t)elem * bl->stride;
+      len = (uint64_t)count * bl->stride;
+   }
+   if (off > HK_PUSH_DESCRIPTOR_SET_SIZE ||
+       len > HK_PUSH_DESCRIPTOR_SET_SIZE - off)
+      return false;
+   *off_out = (uint32_t)off;
+   *len_out = (uint32_t)len;
    return true;
 }
 
@@ -1486,6 +1590,18 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
+      uint32_t span_off = 0, span_len = 0;
+      uint8_t prev[256];
+      const bool track_span =
+         !push_set->data_dirty &&
+         hk_push_write_span(layout, write->dstBinding, write->dstArrayElement,
+                            write->descriptorCount, write->descriptorType,
+                            &span_off, &span_len) &&
+         span_len <= sizeof(prev);
+      if (track_span)
+         memcpy(prev, push_set->data + span_off, span_len);
+      else
+         push_set->data_dirty = true;
 
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -1545,6 +1661,10 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
       default:
          break;
       }
+
+      if (track_span &&
+          memcmp(prev, push_set->data + span_off, span_len) != 0)
+         push_set->data_dirty = true;
    }
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
@@ -2035,7 +2155,17 @@ hk_push_descriptor_set_update_template(
    if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set))
       return false;
 
+   uint8_t prev[512];
+   const bool track_whole =
+      !push_set->data_dirty && push_set->size <= sizeof(prev);
+   if (track_whole)
+      memcpy(prev, push_set->data, push_set->size);
+   else
+      push_set->data_dirty = true;
+
    hk_descriptor_set_write_template(&tmp_set, template, data);
+   if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
+      push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
    return true;
@@ -2048,6 +2178,42 @@ hk_push_descriptor_set_update_template(
  * one-binding layout whose stride is the descriptor size of the type
  * (hk_descriptor_buffer_size()), over the caller's memory.
  */
+static inline void
+hk_get_descriptor_zero_tail(void *dst, size_t written, size_t dataSize)
+{
+   if (written < dataSize)
+      memset((uint8_t *)dst + written, 0, dataSize - written);
+}
+
+static size_t
+hk_get_sampled_descriptor_fallback(struct hk_device *dev,
+                                   VkDescriptorType type,
+                                   const VkDescriptorImageInfo *info,
+                                   size_t dataSize, void *pDescriptor)
+{
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(generation);
+   const unsigned tex_size = hk_texture_descriptor_size(generation);
+   const bool direct_copy =
+      native.texture == offsetof(struct hk_sampled_image_descriptor, tex) &&
+      native.sampler == offsetof(struct hk_sampled_image_descriptor, sw) &&
+      native.stride == sizeof(struct hk_sampled_image_descriptor);
+
+   struct hk_descriptor_set_layout layout = {
+      .descriptor_generation = generation,
+      .native_sampler_indices = agx_chip_agx3_path(dev->dev.chip),
+   };
+   struct hk_descriptor_set_binding_layout binding = {
+      .type = type,
+      .array_size = 1,
+      .stride = hk_descriptor_buffer_size(&dev->dev, type),
+   };
+   return write_sampled_image_view_desc_general(
+      &layout, &binding, generation, native, tex_size, direct_copy, info, 0,
+      type, pDescriptor, MIN2(dataSize, UINT32_MAX));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_GetDescriptorEXT(VkDevice _device,
                     const VkDescriptorGetInfoEXT *pDescriptorInfo,
@@ -2055,83 +2221,9 @@ hk_GetDescriptorEXT(VkDevice _device,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    const VkDescriptorType type = pDescriptorInfo->type;
-
-   union {
-      struct hk_descriptor_set_layout layout;
-      uint8_t storage[sizeof(struct hk_descriptor_set_layout) +
-                      sizeof(struct hk_descriptor_set_binding_layout)];
-   } get;
-   memset(&get, 0, sizeof(get));
-   struct hk_descriptor_set_layout *layout = &get.layout;
-   layout->descriptor_generation =
-      agx_chip_descriptor_generation(dev->dev.chip);
-   layout->native_sampler_indices =
-      agx_chip_agx3_path(dev->dev.chip);
-   layout->binding_count = 1;
-   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
-      .type = type,
-      .array_size = 1,
-      .stride = hk_descriptor_buffer_size(&dev->dev, type),
-   };
-   assert(layout->binding[0].stride <= dataSize);
-   /* The records are smaller than the power-of-two size reported for them,
-    * so give the padding a defined value. */
-   memset(pDescriptor, 0, dataSize);
-
-   struct hk_descriptor_set set = {
-      .layout = layout,
-      .mapped_ptr = pDescriptor,
-      .size = dataSize,
-   };
+   assert(hk_descriptor_buffer_size(&dev->dev, type) <= dataSize);
 
    switch (type) {
-   case VK_DESCRIPTOR_TYPE_SAMPLER: {
-      const VkDescriptorImageInfo info = {
-         .sampler = *pDescriptorInfo->data.pSampler,
-      };
-      write_sampled_image_view_desc_array(&set, &info, sizeof(info), 0, 0, 1,
-                                          type, NULL);
-      break;
-   }
-
-   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-      /* A YCbCr sampler takes one descriptor per plane:
-       * combinedImageSamplerDescriptorCount of them. */
-      write_sampled_image_view_desc_array(
-         &set, pDescriptorInfo->data.pCombinedImageSampler,
-         sizeof(*pDescriptorInfo->data.pCombinedImageSampler), 0, 0, 1, type,
-         NULL);
-      break;
-
-   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      write_sampled_image_view_desc_array(
-         &set, pDescriptorInfo->data.pSampledImage,
-         sizeof(*pDescriptorInfo->data.pSampledImage), 0, 0, 1, type, NULL);
-      break;
-
-   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-      write_sampled_image_view_desc_array(
-         &set, pDescriptorInfo->data.pInputAttachmentImage,
-         sizeof(*pDescriptorInfo->data.pInputAttachmentImage), 0, 0, 1, type,
-         NULL);
-      break;
-
-   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      write_storage_image_view_desc_array(
-         &set, pDescriptorInfo->data.pStorageImage,
-         sizeof(*pDescriptorInfo->data.pStorageImage), 0, 0, 1, NULL);
-      break;
-
-   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      hk_texel_buffer_descriptor(dev, pDescriptorInfo->data.pUniformTexelBuffer,
-                                 false, pDescriptor);
-      break;
-
-   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      hk_texel_buffer_descriptor(dev, pDescriptorInfo->data.pStorageTexelBuffer,
-                                 true, pDescriptor);
-      break;
-
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
       const VkDescriptorAddressInfoEXT *info =
@@ -2152,16 +2244,119 @@ hk_GetDescriptorEXT(VkDevice _device,
                                   : 0,
          };
       }
-      write_desc(&set, 0, 0, &desc, sizeof(desc), NULL);
-      break;
+      if (likely(sizeof(desc) <= dataSize)) {
+         memcpy(pDescriptor, &desc, sizeof(desc));
+         hk_get_descriptor_zero_tail(pDescriptor, sizeof(desc), dataSize);
+      } else {
+         memset(pDescriptor, 0, dataSize);
+      }
+      return;
    }
 
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
       uint64_t addr = pDescriptorInfo->data.accelerationStructure;
       if (addr && dev->m5_native_as)
          addr = ALIGN_POT(addr, UINT64_C(1024));
-      write_desc(&set, 0, 0, &addr, sizeof(addr), NULL);
-      break;
+      if (likely(sizeof(addr) <= dataSize)) {
+         memcpy(pDescriptor, &addr, sizeof(addr));
+         hk_get_descriptor_zero_tail(pDescriptor, sizeof(addr), dataSize);
+      } else {
+         memset(pDescriptor, 0, dataSize);
+      }
+      return;
+   }
+
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+      VkDescriptorImageInfo sampler_info;
+      const VkDescriptorImageInfo *info;
+      if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+         sampler_info = (VkDescriptorImageInfo){
+            .sampler = *pDescriptorInfo->data.pSampler,
+         };
+         info = &sampler_info;
+      } else if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+         info = pDescriptorInfo->data.pCombinedImageSampler;
+      } else if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+         info = pDescriptorInfo->data.pSampledImage;
+      } else {
+         info = pDescriptorInfo->data.pInputAttachmentImage;
+      }
+
+      const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+      size_t written = 0;
+      if (likely(generation == 9 || generation == 10)) {
+         struct hk_native_texture_descriptor null_tex;
+         const struct hk_native_texture_descriptor *null_tex_ptr = NULL;
+         if (type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+             hk_set_null_native_texture(generation, &null_tex))
+            null_tex_ptr = &null_tex;
+
+         if (likely(write_sampled_image_view_desc_agx3_single(
+                generation, agx_chip_agx3_path(dev->dev.chip), NULL, info, 0,
+                type, null_tex_ptr, pDescriptor, MIN2(dataSize, UINT32_MAX),
+                &written))) {
+            hk_get_descriptor_zero_tail(pDescriptor, written, dataSize);
+            return;
+         }
+      }
+
+      written = hk_get_sampled_descriptor_fallback(dev, type, info, dataSize,
+                                                   pDescriptor);
+      hk_get_descriptor_zero_tail(pDescriptor, written, dataSize);
+      return;
+   }
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+      const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+      const struct hk_storage_image_descriptor_layout native =
+         hk_storage_image_descriptor_layout(generation);
+      const unsigned tex_size = hk_texture_descriptor_size(generation);
+      const unsigned pbe_size = hk_pbe_descriptor_size(generation);
+      const bool is_agx3 = hk_descriptor_generation_is_agx3(generation);
+      const uint32_t stride =
+         is_agx3 ? 128 : hk_descriptor_buffer_size(&dev->dev, type);
+      const uint32_t write_size = MIN2(stride, HK_MAX_DESCRIPTOR_SIZE);
+      const struct hk_storage_desc_layout_info ctx = {
+         .generation = generation,
+         .native = native,
+         .tex_size = tex_size,
+         .pbe_size = pbe_size,
+         .stride = stride,
+         .write_size = write_size,
+         .native_pbe_hw = hk_native_pbe_hardware_supported(generation),
+         .native_pbe = hk_native_pbe_supported(generation),
+         .is_agx3 = is_agx3,
+         .full_agx3_record =
+            write_size == HK_MAX_DESCRIPTOR_SIZE &&
+            stride >= HK_MAX_DESCRIPTOR_SIZE &&
+            native.texture == 0 && tex_size == 32 &&
+            native.pbe == 32 && pbe_size == 32,
+      };
+      const size_t written = write_storage_image_view_desc_one(
+         &ctx, pDescriptorInfo->data.pStorageImage, pDescriptor,
+         MIN2(dataSize, UINT32_MAX));
+      hk_get_descriptor_zero_tail(pDescriptor, written, dataSize);
+      return;
+   }
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+      const bool storage = (type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+      const VkDescriptorAddressInfoEXT *info =
+         storage ? pDescriptorInfo->data.pStorageTexelBuffer
+                 : pDescriptorInfo->data.pUniformTexelBuffer;
+      const size_t record_size =
+         agx_chip_agx3_path(dev->dev.chip)
+            ? AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE
+            : hk_storage_image_descriptor_layout(
+                 agx_chip_descriptor_generation(dev->dev.chip))
+                 .stride;
+      hk_texel_buffer_descriptor(dev, info, storage, pDescriptor);
+      hk_get_descriptor_zero_tail(pDescriptor, record_size, dataSize);
+      return;
    }
 
    default:

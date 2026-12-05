@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Direct-to-native in-place M5 Gen3 triangle BLAS refit.
+ * Direct-to-native in-place M5 gen2 RT triangle BLAS refit.
  *
  * One 32-lane SIMDgroup processes four native leaf clusters (eight lanes per
  * cluster) directly from Vulkan vertex/index/transform buffers, encodes each
@@ -14,6 +14,7 @@
 #version 460
 #pragma use_vulkan_memory_model
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -43,6 +44,11 @@ TYPE(libagx_m5_as_metadata, 8);
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
 layout(local_size_x = 8 * JOBS) in;
 
+/* Each invocation owns its entries. Keeping the root fit and upper
+ * bounds here leaves registers available to the geometry and QTB stores. */
+shared uint root_fit_axis[8 * JOBS];
+shared vec3 bounds_hi[8 * JOBS];
+
 layout(push_constant) uniform CONSTS
 {
    hk_m5_direct_refit_args batch;
@@ -53,16 +59,17 @@ layout(buffer_reference, buffer_reference_align = 4, scalar) buffer refit_bounds
    nonprivate vk_aabb value;
 };
 
-REF(hk_agx3_leaf_job)
-retained_job(uint64_t plan, uint node_bound, uint id)
+/* This read follows the final arrival's acquire. */
+vk_aabb
+read_refit_child_bounds(uint64_t address)
 {
-   return INDEX(hk_agx3_leaf_job, plan + uint64_t(HK_M5_PLAN_JOBS(node_bound)), id);
+   return refit_bounds(address).value;
 }
 
 bool
 finite(float x)
 {
-   return !isnan(x) && !isinf(x);
+   return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
 }
 
 float
@@ -81,41 +88,47 @@ step_exp(uint exponent)
    return uintBitsToFloat(exponent << 23);
 }
 
-bool
-fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
+uint
+root_exponent(float base, float hi)
 {
-   for (uint a = 0; a < 3; ++a) {
-      base[a] = origin_down(lo[a]);
-      precise float extent = hi[a] - base[a];
-      if (!finite(base[a]) || !finite(extent))
-         return false;
-      precise float unit = extent / 127.0;
-      uint bits = floatBitsToUint(unit);
-      uint e = (bits >> 23) & 255u;
-      if (e != 0 && (bits & 0x7fffffu) != 0)
-         ++e;
-      e = max(e, 1u);
-      while (e < 255u && ceil(extent / step_exp(e)) > 127.0)
-         ++e;
-      if (e == 255u)
-         return false;
-      exponent[a] = e;
+   precise float extent = hi - base;
+   if (!finite(base) || !finite(extent))
+      return 255u;
+   precise float unit = extent / 127.0;
+   uint bits = floatBitsToUint(unit);
+   uint e = (bits >> 23) & 255u;
+   if (e != 0 && (bits & 0x7fffffu) != 0)
+      ++e;
+   e = max(e, 1u);
+   while (e < 255u && ceil(extent / step_exp(e)) > 127.0)
+      ++e;
+   return e;
+}
+
+bool
+fit_root(vec3 lo, vec3 hi, out uvec3 fit)
+{
+   /* Move each fitted axis to the back. The rounded origin has a zero low
+    * halfword, so its exponent can travel in the same word. */
+   fit = floatBitsToUint(lo);
+   [[dont_unroll]]
+   for (uint a = 0u; a < 3u; ++a) {
+      float origin = origin_down(uintBitsToFloat(fit.x));
+      fit = uvec3(fit.yz, floatBitsToUint(origin) | root_exponent(origin, hi.x));
+      hi = hi.yzx;
    }
-   return true;
+   return all(notEqual(fit & 255u, uvec3(255u)));
 }
 
 bool
 fit_qtb(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
 {
-   for (uint a = 0; a < 3; ++a) {
-      base[a] = origin_down(lo[a]);
-      precise float extent = hi[a] - base[a];
-      if (!finite(base[a]) || !finite(extent))
-         return false;
-      uint e = (floatBitsToUint(extent) >> 23) & 255u;
-      exponent[a] = e > 8u ? e - 7u : 1u;
-   }
-   return true;
+   base = vec3(origin_down(lo.x), origin_down(lo.y), origin_down(lo.z));
+   precise vec3 extent = hi - base;
+   uvec3 e = (floatBitsToUint(extent) >> 23u) & 255u;
+   exponent = max(e, 8u) - 7u;
+   return all(notEqual(floatBitsToUint(base) & 0x7f800000u, uvec3(0x7f800000u))) &&
+          all(notEqual(e, uvec3(255u)));
 }
 
 void
@@ -152,59 +165,78 @@ quantize_vertex(float value, float base, uint exponent)
    precise float base_error = virtual_base - base;
    precise float value_error = value - virtual_value;
    precise float error = value_error + base_error;
-   precise float q = ldexp(delta, 127 - int(exponent));
+   /* A finite QTB extent gives an exponent in [1, 247], so the
+    * reciprocal step is an exact normal power of two. */
+   precise float q = delta * uintBitsToFloat((254u - exponent) << 23u);
    float whole = floor(q);
    if (q == whole && error < 0.0)
       whole -= 1.0;
    return uint(clamp(whole, 0.0, 255.0));
 }
 
+uint
+quantize_triangle_vertex(vec3 v, vec3 base, uvec3 exponent)
+{
+   uint x = quantize_vertex(v.x, base.x, exponent.x);
+   uint y = quantize_vertex(v.y, base.y, exponent.y);
+   uint z = quantize_vertex(v.z, base.z, exponent.z);
+   return (x << 16) | (y << 8) | z;
+}
+
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
-          vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
+          uvec3 fit, vec3 lo, vec3 hi, inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF;
    uint capacity = min(count, 4u);
-   uint64_t word = uint64_t(0);
+   uint word;
    if (t == 0)
-      word = uint64_t(0xa0u | (leaf ? capacity << 1 : 0u) | (exponent.x << 8));
+      word = 0xa0u | (leaf ? capacity << 1 : 0u) | ((fit.x & 255u) << 8);
    else if (t <= 3)
-      word = uint64_t(floatBitsToUint(base[t - 1u]) >> 16);
+      word = fit[t - 1u] >> 16;
    else if (t == 4)
-      word = uint64_t((exponent.y << 8) | exponent.z);
+      word = ((fit.y & 255u) << 8) | (fit.z & 255u);
    else if (t == 5)
-      word = uint64_t(child_slot >> 16);
+      word = child_slot >> 16;
    else if (t == 6)
-      word = uint64_t(child_slot & 65535u);
+      word = child_slot & 65535u;
    else
-      word = leaf ? uint64_t(0x40c0u | (triangle_type0 << 8) |
-                             (count == 8u ? 0x3fu : count << 3))
-                  : uint64_t(0x1f00u | (count == 8u ? 0u : count));
+      word = leaf ? 0x40c0u | (triangle_type0 << 8) |
+                       (count == 8u ? 0x3fu : count << 3)
+                  : 0x1f00u | (count == 8u ? 0u : count);
+   uint qmin = 0u, qmax = 0u;
    if (t < count) {
-      const uint shifts[6] = uint[6](57, 50, 43, 36, 29, 22);
       if (leaf)
-         word |= uint64_t((t << 16) | (1u << 20));
-      for (uint a = 0; a < 3; ++a) {
-         float s = step_exp(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) / s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) / s), 0.0, 127.0));
-         precise float rlo = base[a] + float(qlo) * s;
-         precise float rhi = base[a] + float(qhi) * s;
-         while (rlo > lo[a] && qlo > 0u) {
+         word |= (t << 16) | (1u << 20);
+      /* Rotate through x, y, z to avoid dynamically selecting components. */
+      [[dont_unroll]]
+      for (uint a = 0u; a < 3u; ++a) {
+         float origin = uintBitsToFloat(fit.x & 0xffff0000u);
+         float s = step_exp(fit.x & 255u);
+         uint qlo = uint(clamp(floor((lo.x - origin) / s), 0.0, 127.0));
+         uint qhi = uint(clamp(ceil((hi.x - origin) / s), 0.0, 127.0));
+         precise float rlo = origin + float(qlo) * s;
+         precise float rhi = origin + float(qhi) * s;
+         while (rlo > lo.x && qlo > 0u) {
             --qlo;
-            rlo = base[a] + float(qlo) * s;
+            rlo = origin + float(qlo) * s;
          }
-         while (rhi < hi[a] && qhi < 127u) {
+         while (rhi < hi.x && qhi < 127u) {
             ++qhi;
-            rhi = base[a] + float(qhi) * s;
+            rhi = origin + float(qhi) * s;
          }
-         if (rlo > lo[a] || rhi < hi[a])
+         if (rlo > lo.x || rhi < hi.x)
             ok = false;
-         word |= uint64_t(qlo) << shifts[a];
-         word |= uint64_t(qhi) << shifts[a + 3];
+         qmin = (qmin << 7) | qlo;
+         qmax = (qmax << 7) | qhi;
+         fit = fit.yzx;
+         lo = lo.yzx;
+         hi = hi.yzx;
       }
    }
-   return word;
+   /* The six 7-bit endpoints occupy bits 22..63, minima first in the
+    * high word. Only the middle maximum crosses the word boundary. */
+   return packUint2x32(uvec2(word | (qmax << 22), (qmin << 11) | (qmax >> 10)));
 }
 
 void
@@ -273,39 +305,63 @@ write_envelope(hk_m5_direct_refit_task task, vec3 lo, vec3 hi, bool force_empty)
    store32(h + 120ul, job.opaque_build_word);
    store32(h + 124ul, 0x01000000);
 
-   uint descriptor[46] =
-      uint[46](job.primitive_count, job.primitive_count, 0, 0, job.node_count,
-               job.depth, 1, 0, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 2, 1, 0, 0, 2,
-               10, 0, 0, 0, 0, 0, inverse_bits, 0x01000000, 0x01000000,
-               0x00000101, 0x00010000, 0x00010000, 0x00ff0001, 0x02000000,
-               0x01000005, 0x03000000, 1, 0, 0x3f800000, 0, 0, 0, 0, 0, 0);
-   for (uint i = 0; i < 46; ++i)
-      store32(job.output_bvh + tail + uint64_t(i) * 4ul, descriptor[i]);
+   uint64_t descriptor = job.output_bvh + tail;
+   store128(descriptor + 0ul, uvec4(job.primitive_count, job.primitive_count, 0u, 0u));
+   store128(descriptor + 16ul, uvec4(job.node_count, job.depth, 1u, 0u));
+   store128(descriptor + 32ul, uvec4(1u, 0u, 0u, 0u));
+   store128(descriptor + 48ul, uvec4(0u, 0x3f800000u, 0u, 0u));
+   store128(descriptor + 64ul, uvec4(2u, 1u, 0u, 0u));
+   store128(descriptor + 80ul, uvec4(2u, 10u, 0u, 0u));
+   store128(descriptor + 96ul, uvec4(0u, 0u, 0u, inverse_bits));
+   store128(descriptor + 112ul, uvec4(0x01000000u, 0x01000000u, 0x00000101u, 0x00010000u));
+   store128(descriptor + 128ul, uvec4(0x00010000u, 0x00ff0001u, 0x02000000u, 0x01000005u));
+   store128(descriptor + 144ul, uvec4(0x03000000u, 1u, 0u, 0x3f800000u));
+   store128(descriptor + 160ul, uvec4(0u, 0u, 0u, 0u));
+   store32(descriptor + 176ul, 0u);
+   store32(descriptor + 180ul, 0u);
    DEREF(REF(libagx_m5_as_metadata)(job.output_bvh + size)) = metadata;
    DEREF(task.envelope_status) = 0;
 }
 
-void
-load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
-                     out vec3 v0, out vec3 v1, out vec3 v2,
-                     out uint geometry_id, out uint primitive_id,
-                     out uint tri_type)
+#if defined(HK_M5_DIRECT_REFIT_FAST_F32) || defined(HK_M5_DIRECT_REFIT_FAST_F16)
+#ifdef HK_M5_DIRECT_REFIT_FAST_F16
+TYPE(f16vec3, 2);
+#endif
+
+vec3
+load_vertex_direct(uint64_t addr)
 {
-   vk_bvh_geometry_data geom;
-   if (task.geometry_count == 1u) {
-      geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, 0));
-   } else {
-      uint lo = 0u, hi = task.geometry_count;
-      while (hi - lo > 1u) {
-         uint mid = lo + (hi - lo) / 2u;
-         if (DEREF(INDEX(vk_bvh_geometry_data, task.geometries, mid)).first_id <= tri_id)
-            lo = mid;
-         else
-            hi = mid;
-      }
-      geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, lo));
+#ifdef HK_M5_DIRECT_REFIT_FAST_F16
+   /* Read exactly xyz even when the vertex is only two-byte aligned. */
+   return vec3(DEREF(REF(f16vec3)(addr)));
+#else
+   return DEREF(REF(vec3)(addr));
+#endif
+}
+#endif
+
+/* The driver versions this read region before inlining. */
+void
+decode_refit_triangle(vk_bvh_geometry_data geom, uint primitive_id,
+                      out vec3 v0, out vec3 v1, out vec3 v2)
+{
+#if defined(HK_M5_DIRECT_REFIT_FAST_F32) || defined(HK_M5_DIRECT_REFIT_FAST_F16)
+   uvec3 indices = primitive_id * 3u + uvec3(0u, 1u, 2u);
+   if (geom.index_format == VK_INDEX_TYPE_UINT16) {
+      indices = uvec3(DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.x))),
+                      DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.y))),
+                      DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.z))));
+   } else if (geom.index_format == VK_INDEX_TYPE_UINT32) {
+      indices = uvec3(DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.x))),
+                      DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.y))),
+                      DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.z))));
    }
-   primitive_id = tri_id - geom.first_id;
+   /* vk_fill_geometry_data folds firstVertex and primitiveOffset into
+    * the vertex and index addresses for both paths. */
+   v0 = load_vertex_direct(geom.data + uint64_t(indices.x) * uint64_t(geom.stride));
+   v1 = load_vertex_direct(geom.data + uint64_t(indices.y) * uint64_t(geom.stride));
+   v2 = load_vertex_direct(geom.data + uint64_t(indices.z) * uint64_t(geom.stride));
+#else
    triangle_indices indices = load_indices(geom.indices, geom.index_format, primitive_id);
    triangle_vertices vertices = load_vertices(geom.data, indices, geom.vertex_format, geom.stride);
    if (geom.transform != NULL) {
@@ -316,18 +372,40 @@ load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
       for (uint i = 0u; i < 3u; ++i)
          vertices.vertex[i] = transform * vertices.vertex[i];
    }
-   /* Match leaf.h with VK_BUILD_FLAG_ALWAYS_ACTIVE: NaN vertices collapse to
-    * the origin so the retained topology stays valid and inactive. */
+   v0 = vertices.vertex[0].xyz;
+   v1 = vertices.vertex[1].xyz;
+   v2 = vertices.vertex[2].xyz;
+#endif
+   /* Keep the retained topology by collapsing inactive triangles. */
+#if defined(HK_M5_DIRECT_REFIT_FAST_F32) || defined(HK_M5_DIRECT_REFIT_FAST_F16)
+   if (any(isnan(v0)) || any(isnan(v1)) || any(isnan(v2))) {
+#else
    if (any(isnan(vertices.vertex[0])) || any(isnan(vertices.vertex[1])) ||
        any(isnan(vertices.vertex[2]))) {
+#endif
       v0 = vec3(0.0);
       v1 = vec3(0.0);
       v2 = vec3(0.0);
-   } else {
-      v0 = vertices.vertex[0].xyz;
-      v1 = vertices.vertex[1].xyz;
-      v2 = vertices.vertex[2].xyz;
    }
+}
+
+void
+load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
+                     out vec3 v0, out vec3 v1, out vec3 v2,
+                     out uint geometry_id, out uint primitive_id,
+                     out uint tri_type)
+{
+   uint lo = 0u, hi = task.geometry_count;
+   while (hi - lo > 1u) {
+      uint mid = lo + (hi - lo) / 2u;
+      if (DEREF(INDEX(vk_bvh_geometry_data, task.geometries, mid)).first_id <= tri_id)
+         lo = mid;
+      else
+         hi = mid;
+   }
+   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, lo));
+   primitive_id = tri_id - geom.first_id;
+   decode_refit_triangle(geom, primitive_id, v0, v1, v2);
    geometry_id = geom.geometry_id & ~VK_GEOMETRY_OPAQUE;
    tri_type = (geom.geometry_id & VK_GEOMETRY_OPAQUE) != 0u ? 8u : 16u;
 }
@@ -339,7 +417,7 @@ main()
    uint lo = 0u, hi = batch.count;
    while (hi - lo > 1u) {
       uint mid = lo + (hi - lo) / 2u;
-      if (DEREF(INDEX(hk_m5_direct_refit_task, batch.tasks, mid)).first_group <= global_group)
+      if (DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, mid)).first_group <= global_group)
          lo = mid;
       else
          hi = mid;
@@ -350,26 +428,28 @@ main()
     */
    REF(hk_m5_direct_refit_task) task_ref =
       INDEX(hk_m5_direct_refit_task, batch.tasks, lo);
-   uint local_group = global_group - DEREF(task_ref).first_group;
+   hk_m5_direct_refit_range range = DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, lo));
+   uint next_group = DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, lo + 1u)).first_group;
+   uint local_group = global_group - range.first_group;
+   uint stride = (next_group - range.first_group) * JOBS;
    uint tid = gl_LocalInvocationID.x;
    uint slot = tid / 8u, lane = tid % 8u;
-   uint jobs = DEREF(REF(hk_agx3_plan_state)(DEREF(task_ref).plan + uint64_t(HK_M5_PLAN_STATE))).job_count;
+   bool indexed = (range.work_count & HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT) != 0u;
+   uint work = range.work_count & ~HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT;
 
-   if (jobs == 0u) {
-      if (local_group == 0u && tid == 0u)
-         write_envelope(DEREF(task_ref), vec3(0.0), vec3(0.0), true);
-      return;
-   }
-
-   uint stride = DEREF(task_ref).group_count * JOBS;
-   for (uint base_j = local_group * JOBS; base_j < jobs; base_j += stride) {
+   bool write_tail = work == 0u && local_group == 0u && tid == 0u;
+   for (uint base_j = local_group * JOBS; base_j < work; base_j += stride) {
       uint j = base_j + slot;
-      bool live = j < jobs;
-      REF(hk_agx3_leaf_job) job_ref;
+      bool live = j < work;
+      REF(hk_m5_retained_job) job_ref;
       uint count = 0u;
       if (live) {
-         job_ref = retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
-         if (DEREF(job_ref).node_kind != HK_AGX3_NODE_LEAF) {
+         job_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
+         if (indexed) {
+            j = DEREF(job_ref).leaf_job;
+            job_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
+         }
+         if (!indexed && DEREF(job_ref).node_kind != HK_AGX3_NODE_LEAF) {
             live = false;
          } else {
             count = DEREF(job_ref).child_count;
@@ -381,8 +461,7 @@ main()
          }
       }
 
-      uint capacity = max(min(count, 4u), 1u);
-      uint blocks = (count + capacity - 1u) / capacity;
+      uint blocks = count > 4u ? 2u : 1u;
       bool mine = live && lane < count;
       vec3 my_lo = vec3(INFINITY), my_hi = vec3(-INFINITY);
       vec3 my_vertices[3];
@@ -410,34 +489,36 @@ main()
       vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
       vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
       vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
-      uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
-
-      vec3 base, qbase = vec3(0.0);
-      uvec3 exponent, qexp = uvec3(0u);
-      uint64_t my_root = 0ul;
-      uint packed[3] = uint[3](0u, 0u, 0u);
-      if (live && loaded_bad == 0u) {
-         bool ok = fit_root(node_lo, node_hi, base, exponent);
-         if (ok)
-            my_root = root_word(lane, count, HK_AGX3_NODE_LEAF, type0,
-                                DEREF(job_ref).child_slot, base, exponent, my_lo, my_hi, ok);
-         if (lane < count) {
-            bool qtb_ok = fit_qtb(block_lo, block_hi, qbase, qexp);
-            ok = ok && qtb_ok;
-            const uint order[4] = uint[4](2, 2, 1, 0);
-            for (uint v = 0u; v < 4u && ok; ++v)
-               for (uint a = 0u; a < 3u; ++a) {
-                  uint q = quantize_vertex(my_vertices[order[v]][a], qbase[a], qexp[a]);
-                  uint byte_offset = v * 3u + 2u - a;
-                  packed[byte_offset / 4u] |= q << ((byte_offset % 4u) * 8u);
-               }
-         }
-         if (!ok)
-            my_bad |= HK_AGX3_LEAF_RANGE;
+      if (live && lane == 0u) {
+         uint offset = DEREF(job_ref).ir_offset;
+         refit_bounds(DEREF(task_ref).intermediate_bvh + offset).value =
+            vk_aabb(node_lo, node_hi);
       }
+      if (mine)
+         bounds_hi[tid] = my_hi;
+
+      /* The first three lanes fit one axis each. Prove that the root
+       * interval covers all children before either phase writes the BVH. */
+      uint root_axis_fit = 0u;
+      if (live && loaded_bad == 0u && lane < 3u) {
+         float base = origin_down(node_lo[lane]);
+         uint exponent = root_exponent(base, node_hi[lane]);
+         precise float upper = base + 127.0 * step_exp(exponent);
+         if (exponent == 255u || base > node_lo[lane] || upper < node_hi[lane])
+            my_bad |= HK_AGX3_LEAF_RANGE;
+         root_axis_fit = (floatBitsToUint(base) & 0xffff0000u) | exponent;
+      }
+      vec3 qbase = vec3(0.0);
+      uvec3 qexp = uvec3(0u);
+      if (mine && loaded_bad == 0u && !fit_qtb(block_lo, block_hi, qbase, qexp))
+         my_bad |= HK_AGX3_LEAF_RANGE;
+      /* The first axis word also carries the first triangle type in
+       * the unused byte between the exponent and the origin. */
+      root_fit_axis[tid] = root_axis_fit | (my_type << 8);
       uint quad_node_bad = subgroupClusteredOr(my_bad, 4u);
       uint node_bad = quad_node_bad | subgroupShuffleXor(quad_node_bad, 4u);
 
+      /* Write the triangle records and QTB blocks. */
       if (live) {
          if (node_bad != 0u) {
             if (lane == 0u)
@@ -455,62 +536,79 @@ main()
                store128(geometry + 32ul, uvec4(p2.y, p0.z, p1.z, p2.z));
                store128(geometry + 48ul, uvec4(p2.z, my_geometry_id, my_primitive, my_primitive));
 
-               uint block = lane / capacity, in_block = lane % capacity;
+               uint block = lane / 4u, in_block = lane % 4u;
                uint64_t qtb = children + uint64_t(block) * 64ul;
                if (in_block == 0u) {
                   store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
                                       (floatBitsToUint(qbase.y) >> 16) |
                                          (floatBitsToUint(qbase.z) & 0xffff0000u),
                                       qexp.x | (qexp.y << 8), 0u));
-                  uint present = min(capacity, count - block * capacity);
+                  uint present = min(4u, count - block * 4u);
                   for (uint w = 4u + present * 3u; w < 16u; ++w)
                      store32(qtb + uint64_t(w) * 4ul, 0u);
                }
-               for (uint w = 0u; w < 3u; ++w)
-                  store32(qtb + 16ul + uint64_t(in_block * 12u + w * 4u), packed[w]);
+               /* QTB vertex order is v2, v2, v1, v0. */
+               uint64_t vertices = qtb + 16ul + uint64_t(in_block * 12u);
+               uint p2q = quantize_triangle_vertex(my_vertices[2], qbase, qexp);
+               store32(vertices, p2q | (p2q << 24));
+               uint p1q = quantize_triangle_vertex(my_vertices[1], qbase, qexp);
+               store32(vertices + 4ul, (p2q >> 8) | (p1q << 16));
+               uint p0q = quantize_triangle_vertex(my_vertices[0], qbase, qexp);
+               store32(vertices + 8ul, (p1q >> 16) | (p0q << 8));
             }
-            uint64_t root = DEREF(task_ref).output_bvh +
-                            uint64_t(DEREF(job_ref).root_slot) * 64ul;
-            store_word64(root + uint64_t(lane) * 8ul, my_root);
-            if (lane == 0u)
-               DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, j)) = HK_AGX3_LEAF_SUCCESS;
          }
+      }
+
+      /* Finish the leaf root after the geometry and QTB values die. */
+      root_axis_fit = root_fit_axis[tid];
+      uint group_lane = gl_SubgroupInvocationID & ~7u;
+      uvec3 root_fit = uvec3(subgroupShuffle(root_axis_fit, group_lane),
+                            subgroupShuffle(root_axis_fit, group_lane + 1u),
+                            subgroupShuffle(root_axis_fit, group_lane + 2u));
+
+      if (live && node_bad == 0u) {
+         bool ok = true;
+         vec3 leaf_hi = lane < count ? bounds_hi[tid] : vec3(0.0);
+         uint64_t my_root = root_word(lane, count, HK_AGX3_NODE_LEAF, (root_fit.x >> 8) & 255u,
+                                      DEREF(job_ref).child_slot, root_fit, my_lo, leaf_hi, ok);
+         uint64_t root = DEREF(task_ref).output_bvh +
+                         uint64_t(DEREF(job_ref).root_slot) * 64ul;
+         store_word64(root + uint64_t(lane) * 8ul, my_root);
+         if (lane == 0u)
+            DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, j)) = HK_AGX3_LEAF_SUCCESS;
       }
 
       /* Propagate cluster bounds up the retained native job tree. Only the
        * last child to arrive at an inner job encodes that inner node; the
-       * root job writes the BLAS envelope header and descriptor directly. */
+       * root job schedules the envelope write at the dispatch tail. */
       uint climb = ~0u;
       if (live && lane == 0u) {
-         uint parent = uint(DEREF(job_ref).output_bvh >> 1);
+         uint parent = uint(DEREF(job_ref).parent_word >> 1);
          if (parent == ~0u) {
-            write_envelope(DEREF(task_ref), node_lo, node_hi, false);
+            write_tail = true;
          } else {
-            vk_aabb leaf_aabb;
-            leaf_aabb.min = node_lo;
-            leaf_aabb.max = node_hi;
-            refit_bounds(DEREF(task_ref).intermediate_bvh +
-                         DEREF(job_ref).intermediate_bvh).value = leaf_aabb;
-            hk_agx3_leaf_job pjob = DEREF(retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, parent));
-            uint counter = (uint(pjob.intermediate_bvh) - DEREF(task_ref).root_offset) /
+            REF(hk_m5_retained_job) pjob = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, parent);
+            uint counter = (DEREF(pjob).ir_offset - DEREF(task_ref).root_offset) /
                            SIZEOF(vk_ir_box_node);
             uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
                                   gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-            if (prev + 1u == pjob.child_count)
+            if (prev + 1u == DEREF(pjob).child_count)
                climb = parent;
          }
       }
       climb = subgroupShuffle(climb, gl_SubgroupInvocationID & ~7u);
 
-      for (uint depth = 0u; depth < jobs && subgroupAny(climb != ~0u); ++depth) {
+      /* The job capacity also bounds a malformed chain. */
+      for (uint depth = 0u; depth < DEREF(task_ref).node_bound &&
+                            subgroupAny(climb != ~0u); ++depth) {
          bool climbing = climb != ~0u;
-         REF(hk_agx3_leaf_job) ijob_ref;
+         REF(hk_m5_retained_job) ijob_ref;
          uint icount = 0u;
          vec3 ilo = vec3(INFINITY), ihi = vec3(-INFINITY);
          uint ibad = 0u;
          if (climbing) {
-            ijob_ref = retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, climb);
+            ijob_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, climb);
             icount = DEREF(ijob_ref).child_count;
             if (icount < 1u || icount > 8u) {
                if (lane == 0u)
@@ -520,14 +618,15 @@ main()
                /* The winning lane has already issued the final increment.
                 * Each reader acquires that value, which carries all sibling
                 * stores through the acquire-release chain on this counter. */
-               uint icounter = (uint(DEREF(ijob_ref).intermediate_bvh) -
+               uint icounter = (DEREF(ijob_ref).ir_offset -
                                 DEREF(task_ref).root_offset) / SIZEOF(vk_ir_box_node);
                while (atomicLoad(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, icounter)),
                                  gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                  gl_SemanticsAcquire | gl_SemanticsMakeVisible) != icount) {
                }
-               vk_aabb cb = refit_bounds(DEREF(task_ref).intermediate_bvh +
-                  uint64_t(DEREF(ijob_ref).triangle_offsets[lane])).value;
+               vk_aabb cb = read_refit_child_bounds(
+                  DEREF(task_ref).intermediate_bvh +
+                  uint64_t(DEREF(ijob_ref).triangle_offsets[lane]));
                ilo = cb.min;
                ihi = cb.max;
                for (uint a = 0u; a < 3u; ++a) {
@@ -541,19 +640,36 @@ main()
 
          uint iqbad = subgroupClusteredOr(ibad, 4u);
          uint iloaded_bad = iqbad | subgroupShuffleXor(iqbad, 4u);
-         vec3 iblo = subgroupClusteredMin(ilo, 4u);
-         vec3 ibhi = subgroupClusteredMax(ihi, 4u);
-         vec3 in_lo = min(iblo, subgroupShuffleXor(iblo, 4u));
-         vec3 in_hi = max(ibhi, subgroupShuffleXor(ibhi, 4u));
+         /* Rotate each reduced axis to the back so the loop carries just
+          * one pair of vectors. Keep the cross-quad operand order. */
+         vec3 in_lo = ilo, in_hi = ihi;
+         [[dont_unroll]]
+         for (uint a = 0u; a < 3u; ++a) {
+            float qlo = subgroupClusteredMin(in_lo.x, 4u);
+            float qhi = subgroupClusteredMax(in_hi.x, 4u);
+            in_lo = vec3(in_lo.yz, min(qlo, subgroupShuffleXor(qlo, 4u)));
+            in_hi = vec3(in_hi.yz, max(qhi, subgroupShuffleXor(qhi, 4u)));
+         }
+
+         if (climbing && lane == 0u) {
+            /* The bound depends on every child's acquired read. Publish
+             * it before releasing this counter for the next refit. */
+            uint offset = DEREF(ijob_ref).ir_offset;
+            refit_bounds(DEREF(task_ref).intermediate_bvh + offset).value =
+               vk_aabb(in_lo, in_hi);
+            uint counter = (offset - DEREF(task_ref).root_offset) / SIZEOF(vk_ir_box_node);
+            atomicStore(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 0u,
+                        gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+         }
 
          uint64_t iroot = 0ul;
          if (climbing && iloaded_bad == 0u) {
-            vec3 ibase;
-            uvec3 iexp;
-            bool iok = fit_root(in_lo, in_hi, ibase, iexp);
+            uvec3 ifit;
+            bool iok = fit_root(in_lo, in_hi, ifit);
             if (iok)
                iroot = root_word(lane, icount, HK_AGX3_NODE_INNER, 0u, DEREF(ijob_ref).child_slot,
-                                 ibase, iexp, ilo, ihi, iok);
+                                 ifit, ilo, ihi, iok);
             if (!iok)
                ibad |= HK_AGX3_LEAF_RANGE;
          }
@@ -573,27 +689,34 @@ main()
                   DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, climb)) = HK_AGX3_LEAF_SUCCESS;
             }
             if (lane == 0u) {
-               uint iparent = uint(DEREF(ijob_ref).output_bvh >> 1);
+               uint iparent = uint(DEREF(ijob_ref).parent_word >> 1);
                if (iparent == ~0u) {
-                  write_envelope(DEREF(task_ref), in_lo, in_hi, false);
+                  write_tail = true;
                } else {
-                  vk_aabb inner_aabb;
-                  inner_aabb.min = in_lo;
-                  inner_aabb.max = in_hi;
-                  refit_bounds(DEREF(task_ref).intermediate_bvh +
-                               DEREF(ijob_ref).intermediate_bvh).value = inner_aabb;
-                  hk_agx3_leaf_job pjob = DEREF(retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, iparent));
-                  uint counter = (uint(pjob.intermediate_bvh) -
+                  REF(hk_m5_retained_job) pjob = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, iparent);
+                  uint counter = (DEREF(pjob).ir_offset -
                                    DEREF(task_ref).root_offset) / SIZEOF(vk_ir_box_node);
                   uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
                                         gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-                  if (prev + 1u == pjob.child_count)
+                  if (prev + 1u == DEREF(pjob).child_count)
                      next_climb = iparent;
                }
             }
          }
          climb = subgroupShuffle(next_climb, gl_SubgroupInvocationID & ~7u);
       }
+   }
+
+   if (write_tail) {
+      vk_aabb bounds = vk_aabb(vec3(0.0), vec3(0.0));
+      if (work != 0u) {
+         /* SAVE_PLAN records the root bounds as an IR-relative offset. */
+         REF(hk_agx3_envelope_job) envelope =
+            REF(hk_agx3_envelope_job)(DEREF(task_ref).plan + uint64_t(HK_M5_PLAN_ENVELOPE));
+         bounds = refit_bounds(DEREF(task_ref).intermediate_bvh +
+                              uint64_t(DEREF(envelope).bounds)).value;
+      }
+      write_envelope(DEREF(task_ref), bounds.min, bounds.max, work == 0u);
    }
 }

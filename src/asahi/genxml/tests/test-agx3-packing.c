@@ -667,26 +667,31 @@ test_agx3_live_vdm_draw(void)
       };
       for (unsigned c = 0; c < ARRAY_SIZE(coalesce_chips); ++c) {
          const enum agx_chip chip = coalesce_chips[c];
-         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 0, n, chip),
+         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 0, n, chip, true),
                   jobs[LIBAGX_ROBUST_INDEX_COALESCE_BLOCK - 1u].empty_draw_jump);
          CHECK_EQ(libagx_robust_index_coalesce_empty_jump(
-                     jobs, LIBAGX_ROBUST_INDEX_COALESCE_BLOCK, n, chip),
+                     jobs, LIBAGX_ROBUST_INDEX_COALESCE_BLOCK, n, chip, true),
                   jobs[2u * LIBAGX_ROBUST_INDEX_COALESCE_BLOCK - 1u]
                      .empty_draw_jump);
          CHECK_EQ(libagx_robust_index_coalesce_empty_jump(
-                     jobs, 2u * LIBAGX_ROBUST_INDEX_COALESCE_BLOCK, n, chip),
+                     jobs, 2u * LIBAGX_ROBUST_INDEX_COALESCE_BLOCK, n, chip, true),
                   jobs[n - 1u].empty_draw_jump);
          /* Interior empty slots do not scan. */
-         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 1, n, chip),
+         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 1, n, chip, true),
                   jobs[1].empty_draw_jump);
          /* Single-draw batch is untouched. */
-         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 0, 1, chip),
+         CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 0, 1, chip, true),
                   jobs[0].empty_draw_jump);
       }
 
+      /* A known nonempty command keeps its ordinary continuation. */
+      CHECK_EQ(libagx_robust_index_coalesce_empty_jump(
+                  jobs, 0, n, AGX_CHIP_G17G, false),
+               jobs[0].empty_draw_jump);
+
       /* AGX2 chips do not use empty-draw stream links and stay untouched. */
-      CHECK_EQ(libagx_robust_index_coalesce_empty_jump(jobs, 0, n,
-                                                       AGX_CHIP_G13G),
+      CHECK_EQ(libagx_robust_index_coalesce_empty_jump(
+                  jobs, 0, n, AGX_CHIP_G13G, true),
                jobs[0].empty_draw_jump);
 
       /* Mixed pattern: verify walking VDM jumps visits every non-empty draw in
@@ -708,7 +713,7 @@ test_agx3_live_vdm_draw(void)
             ++cur;
          } else {
             uint64_t target = libagx_robust_index_coalesce_empty_jump(
-               jobs, cur, n, AGX_CHIP_G17D);
+               jobs, cur, n, AGX_CHIP_G17D, true);
             CHECK_EQ(target > UINT64_C(0x100000), true);
             uint32_t next = (uint32_t)((target - UINT64_C(0x100000)) / 32u);
             CHECK_EQ(next > cur && next <= n, true);

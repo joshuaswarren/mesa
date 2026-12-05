@@ -626,6 +626,52 @@ test_opaque_fd_export_interleaved(void)
 }
 
 static void
+test_completed_binary_wait(void)
+{
+   struct test_fixture *f = new_fixture();
+   struct vk_sync binary = {.type = &f->pdev.syncobj_sync_type};
+   const struct vk_sync_signal signal = {.sync = &binary};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 9);
+   T("a cross-queue wait still needs an input sync before completion",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 10);
+   T("a completed cross-queue wait imports no ordinals",
+     hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
+   T("completion applies only to the consumed payload",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   T("a wait-only submit can consume a completed payload",
+     hk_gpu_waits_take(&f->dev, NULL, &binary, NULL));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   T("an in-flight replacement invalidates the previous proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &binary, NULL));
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, token, 1, &signal, VK_SUCCESS,
+                           true, 20);
+   T("a replacement consumed before publication cannot leave a proof",
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   struct vk_sync shared = {
+      .type = binary.type,
+      .flags = VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE,
+   };
+   const struct vk_sync_signal shared_signal = {.sync = &shared};
+   publish_completion(&f->dev, &f->q1, 10, 1, &shared_signal);
+   T("shared payloads always use DRM",
+     !hk_gpu_waits_take(&f->dev, NULL, &shared, NULL));
+   free_fixture(f);
+}
+
+static void
 test_opaque_fd_sharing(void)
 {
    struct test_fixture *f = new_fixture();
@@ -887,6 +933,85 @@ test_binary_publication_reversal(bool move)
    if (taken)
       fprintf(stderr, "  q1 took floor[0]=%llu for x signalled last on q2\n",
               (unsigned long long)floor[0]);
+   free_fixture(f);
+}
+
+struct paused_submit {
+   struct test_fixture *fixture;
+   const struct vk_sync_signal *signal;
+   struct thread_gate reserved;
+   struct thread_gate resume;
+};
+
+static int
+submit_with_paused_install(void *data)
+{
+   struct paused_submit *submit = data;
+   struct test_fixture *f = submit->fixture;
+   uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, submit->signal);
+   thread_gate_enter(&submit->reserved);
+   thread_gate_wait(&submit->resume);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, submit->signal,
+                           VK_SUCCESS, true, 2);
+   return 0;
+}
+
+static void
+test_concurrent_submits_and_observers(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *type = &f->pdev.syncobj_sync_type;
+   struct vk_sync binary = {.type = type};
+   struct vk_sync timeline = {.type = type, .flags = VK_SYNC_IS_TIMELINE};
+   const struct vk_sync_signal signal = {.sync = &binary};
+
+   f->q1.sync.submitted[HK_SYNC_VDM] = 7;
+   f->q2.sync.submitted[HK_SYNC_VDM] = 9;
+   for (uint64_t point = 3; point < 131; ++point) {
+      struct paused_submit submit = {.fixture = f, .signal = &signal};
+      thread_gate_init(&submit.reserved);
+      thread_gate_init(&submit.resume);
+      thrd_t installer;
+      if (thrd_create(&installer, submit_with_paused_install, &submit) !=
+          thrd_success)
+         abort();
+      thread_gate_wait(&submit.reserved);
+
+      uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+      T("host wait cannot credit a signal before publication",
+        type->wait(&f->dev.vk, &binary, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+           VK_SUCCESS && p_atomic_read(&f->q1.drm.signalled_value) == 1);
+      T("a sibling submit falls back to the kernel for an unpublished wait",
+        !hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+           floor[HK_SYNC_VDM] == 0);
+
+      const struct vk_sync_signal sibling_signals[] = {
+         signal,
+         {.sync = &timeline, .signal_value = point},
+      };
+      publish_completion(&f->dev, &f->q2, point, ARRAY_SIZE(sibling_signals),
+                          sibling_signals);
+      mock_get_value = point;
+      uint64_t value = 0;
+      T("counter query on another queue progresses during installation",
+        type->get_value(&f->dev.vk, &timeline, &value) == VK_SUCCESS &&
+           value == point && p_atomic_read(&f->q2.drm.signalled_value) == point);
+      thread_gate_enter(&submit.resume);
+      thrd_join(installer, NULL);
+      thread_gate_finish(&submit.resume);
+      thread_gate_finish(&submit.reserved);
+
+      const struct hk_gpu_wait_tag *tag =
+         find_wait_tag(&f->dev.gpu_waits, &binary);
+      const struct hk_sync_done_tag *done =
+         find_done_tag(&f->dev.gpu_waits, &binary);
+      T("late publication cannot replace the sibling's binary payload",
+        tag && tag->queue == &f->q2 && tag->submitted[HK_SYNC_VDM] == 9 &&
+           done && done->queue == &f->q2 && done->binary_point == point &&
+           hk_gpu_waits_take(&f->dev, &f->q2, &binary, floor) &&
+           floor[HK_SYNC_VDM] == 0 && !count_reservations(&f->dev.gpu_waits));
+   }
+   mock_get_value = 0;
    free_fixture(f);
 }
 
@@ -1180,6 +1305,7 @@ main(void)
    test_timeline_completion_runs();
    test_wait_during_install(false);
    test_wait_during_install(true);
+   test_concurrent_submits_and_observers();
    test_binary_publication_reversal(false);
    test_binary_publication_reversal(true);
    test_destroy_before_end(false, false);
@@ -1195,6 +1321,7 @@ main(void)
    test_eviction_before_second_queue(false);
    test_eviction_before_second_queue(true);
    test_submit_signal_failure();
+   test_completed_binary_wait();
    test_opaque_fd_sharing();
    test_opaque_fd_export_interleaved();
    test_timeline_opaque_fd_failure(false, false);

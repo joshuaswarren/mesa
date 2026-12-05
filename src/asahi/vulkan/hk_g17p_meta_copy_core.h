@@ -108,6 +108,12 @@ bool hk_g17p_tile_address_config_init(
    uint32_t stride_el, uint32_t tile_width_el, uint32_t tile_height_el,
    struct hk_g17p_tile_address_config *config);
 
+/* Zero selects the general kernel. Variants 1..5 copy 1, 2, 4, 8 or
+ * 16 bytes per element. Pass a zero pitch for tiled endpoints. */
+unsigned hk_copy_image_width_variant(uint32_t block_B,
+                                     uint64_t src, uint32_t src_pitch_B,
+                                     uint64_t dst, uint32_t dst_pitch_B);
+
 /* Convert one Vulkan image-copy region to raw source-format elements. Vulkan
  * defines compressed/uncompressed compatible copies in the source format's
  * block geometry, while each endpoint keeps its own offset geometry. */

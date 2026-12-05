@@ -1,0 +1,78 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "hk_build_interface.h"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform CONSTS { hk_m5_direct_refit_grid_args args; };
+
+shared uint subgroup_totals[64];
+
+void
+main()
+{
+   uint tid = gl_LocalInvocationID.x;
+   uint total_groups = 0u;
+   for (uint first = 0u; first < args.count; first += 64u) {
+      uint task_id = first + tid;
+      uint groups = 0u, work = 0u;
+      if (task_id < args.count) {
+         REF(hk_m5_direct_refit_task) task = INDEX(hk_m5_direct_refit_task, args.tasks, task_id);
+         REF(hk_agx3_plan_state) state =
+            REF(hk_agx3_plan_state)(DEREF(task).plan + uint64_t(HK_M5_PLAN_STATE));
+         uint jobs = DEREF(state).job_count;
+         uint leaves = DEREF(state).saved_offsets;
+         bool indexed = DEREF(state).saved_positions == HK_M5_PLAN_LEAF_INDEX_VERSION &&
+                        (jobs == 0u ? leaves == 0u : leaves > 0u && leaves <= jobs);
+         work = indexed ? leaves : jobs;
+         groups = clamp((work + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+                        HK_AGX3_NODE_JOBS_PER_GROUP, 1u, DEREF(task).max_groups);
+         if (indexed)
+            work |= HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT;
+      }
+
+      uint inclusive = subgroupInclusiveAdd(groups);
+      if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u)
+         subgroup_totals[gl_SubgroupID] = inclusive;
+      barrier();
+      uint before = total_groups;
+      for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+         uint subtotal = subgroup_totals[s];
+         if (s < gl_SubgroupID)
+            before += subtotal;
+         total_groups += subtotal;
+      }
+      if (task_id < args.count)
+         DEREF(INDEX(hk_m5_direct_refit_range, args.ranges, task_id)) =
+            hk_m5_direct_refit_range(before + (inclusive - groups), work);
+      barrier();
+   }
+
+   if (tid == 0u)
+      DEREF(INDEX(hk_m5_direct_refit_range, args.ranges, args.count)) =
+         hk_m5_direct_refit_range(total_groups, 0u);
+
+   /* The CPU allocates one grid per slice of the upper bound. Unused
+    * slices have zero groups, and the tail of the last live slice is exact. */
+   for (uint i = tid; i < args.grid_count; i += 64u) {
+      uint first_group = i * args.max_groups;
+      uint groups = min(total_groups - min(total_groups, first_group), args.max_groups);
+      uint offset = i * HK_M5_DIRECT_REFIT_GRID_STRIDE;
+      DEREF(INDEX(uint32_t, args.grids, offset + 0u)) = groups;
+      DEREF(INDEX(uint32_t, args.grids, offset + 1u)) = 1u;
+      DEREF(INDEX(uint32_t, args.grids, offset + 2u)) = 1u;
+   }
+}

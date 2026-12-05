@@ -34,6 +34,7 @@ struct hk_query_pool {
    uint8_t avail_shift;
 
    unsigned oq_queries;
+   bool oq_any_allocated;
 
    /* Occlusion queries: the queue and timeline point of the latest
     * submission that ended each query, point 0 if none since the last host

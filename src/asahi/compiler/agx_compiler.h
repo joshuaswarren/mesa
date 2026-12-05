@@ -1504,6 +1504,9 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
+unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                            unsigned *block_demand,
+                                            unsigned nr_blocks);
 unsigned agx3_tile_store_bank(agx_context *ctx);
 
 void agx_lower_64bit_postra(agx_context *ctx);
@@ -1746,7 +1749,8 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                        bool load_bases);
+                                         bool load_bases, bool branch_flags,
+                                         bool select_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);

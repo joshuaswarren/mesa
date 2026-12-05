@@ -77,7 +77,7 @@ check_interchange_modifiers(struct hk_physical_device *pdev)
    };
 
    const bool want_ix =
-      agx_chip_has_cap(pdev->dev.chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
+      agx_chip_has_cap(pdev->dev.chip, AGX_CAP_GEN9_INTERCHANGE) &&
       !(pdev->dev.debug & AGX_DBG_NOCOMPRESS);
    VkPhysicalDevice handle = hk_physical_device_to_handle(pdev);
 

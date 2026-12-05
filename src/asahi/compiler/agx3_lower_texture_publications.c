@@ -457,7 +457,9 @@ split_coords_candidate(const agx_instr *I)
 bool
 agx3_split_texture_coordinates(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble)
+   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
+       ctx->is_preamble)
       return false;
 
    /* G18G re-encodes the vector-coordinate fetch/sample forms. Its emitter
@@ -468,8 +470,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
    if (agx_is_g18g(&ctx->key->dev))
       return false;
 
-   /* Every M5 stage stages its fetch and sample coordinates
-    * (agx3_pack_binary.c). */
+   /* Every M5 stage and every non-task AGX3B stage stages its fetch and sample
+    * coordinates (agx3_pack_binary.c). */
    switch (ctx->stage) {
    case MESA_SHADER_VERTEX:
    case MESA_SHADER_FRAGMENT:
@@ -477,7 +479,10 @@ agx3_split_texture_coordinates(agx_context *ctx)
    case MESA_SHADER_TESS_CTRL:
    case MESA_SHADER_GEOMETRY:
    case MESA_SHADER_MESH:
+      break;
    case MESA_SHADER_TASK:
+      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+         return false;
       break;
    default:
       return false;
@@ -773,6 +778,7 @@ texture_publications_fit(agx_context *ctx)
          if (I->agx3_tex_coords_staged) {
             if (active == UINT32_MAX)
                goto done;
+            values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
             active = UINT32_MAX;
          } else {
@@ -825,9 +831,25 @@ staging_without_resource(const agx_instr *I)
 static bool
 fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
 {
-   if (!I || I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3 || I->nr_dests != 1 ||
+   if (!I || I->nr_dests != 1 ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
        agx_channels(I->dest[0]) != 1 || I->saturate || I->agx3_tex_coord_stage)
+      return false;
+
+   if (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
+      if (I->nr_srcs != 2 ||
+          (I->op == AGX_OPCODE_PERSP_MUL_AGX3 && I->imm > 0x7f))
+         return false;
+      for (unsigned i = 0; i < 2; ++i) {
+         const agx_index src = I->src[i];
+         if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
+             agx_channels(src) != 1 || src.memory || src.abs || src.neg)
+            return false;
+      }
+      return true;
+   }
+
+   if (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3)
       return false;
    unsigned special = 0;
    for (unsigned i = 0; i < 3; ++i) {
@@ -856,27 +878,33 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       ctx->key->fs.ignore_tib_dependencies || list_length(&ctx->blocks) != 1)
+       ctx->key->fs.ignore_tib_dependencies)
       return false;
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
+   agx_block **def_block = rzalloc_array(ctx, agx_block *, ctx->alloc);
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
-   if (!defs || !uses)
+   if (!defs || !def_block || !uses)
       return false;
    bool immutable = true;
-   agx_foreach_instr_global(ctx, I) {
-      immutable &= I->op != AGX_OPCODE_UNIFORM_STORE &&
-                   I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
-                   I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
-                   I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
-      agx_foreach_ssa_src(I, i)
-         uses[I->src[i].value]++;
-      agx_foreach_ssa_dest(I, i)
-         defs[I->dest[i].value] = I;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         immutable &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                      I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                      I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                      I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+         agx_foreach_ssa_src(I, i)
+            uses[I->src[i].value]++;
+         agx_foreach_ssa_dest(I, i) {
+            defs[I->dest[i].value] = I;
+            def_block[I->dest[i].value] = block;
+         }
+      }
    }
    bool measured = false;
    bool progress = false;
    unsigned demand = 0;
-   agx_foreach_instr_global_safe(ctx, publication) {
+   agx_foreach_block(ctx, pub_block) {
+      agx_foreach_instr_in_block_safe(pub_block, publication) {
       if (publication->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
           publication->agx3_tex_coords_staged ||
           publication->nr_srcs != 3 || !agx_is_null(publication->src[2]))
@@ -887,7 +915,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          const agx_index src = publication->src[c];
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
-             uses[src.value] != 1 ||
+             uses[src.value] != 1 || def_block[src.value] != pub_block ||
              !fma_staging_producer(defs[src.value], immutable)) {
             valid = false;
             break;
@@ -898,7 +926,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          continue;
       unsigned earlier = 0, found = 0;
       bool crosses_staging = false;
-      agx_foreach_instr_global(ctx, I) {
+      agx_foreach_instr_in_block(pub_block, I) {
          if (I == publication)
             break;
          if (I == producer[0] || I == producer[1]) {
@@ -971,6 +999,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          list_addtail(&producer[earlier ^ 1]->link, next[earlier ^ 1]);
          list_addtail(&producer[earlier]->link, next[earlier]);
          agx_compute_liveness(ctx);
+      }
       }
    }
    return progress;

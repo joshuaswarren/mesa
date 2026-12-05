@@ -61,7 +61,7 @@ hk_modifier_features(const struct agx_device *dev, uint64_t mod,
    }
 
    /* Interchange: the 32-bit 8-bit and 10-bit RGB/RGBA formats on chips with
-    * AGX_CAP_GEN9_2D_COMPRESSION; never storage or host copies
+    * AGX_CAP_GEN9_INTERCHANGE; never storage or host copies
     * (compressed). */
    if (mod == DRM_FORMAT_MOD_APPLE_INTERCHANGE) {
       if (!hk_interchange_format(dev, vk_format))

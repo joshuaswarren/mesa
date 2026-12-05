@@ -527,7 +527,7 @@ hk_render_pack_pre_cs_refusal(
       if ((bs_pre->sync.dep[HK_SYNC_CDM].prior & post_kinds) ||
           (bs_pre->sync.dep_ta[HK_SYNC_CDM].prior & post_kinds))
          return "pre-graphics after post-graphics";
-      const uint8_t pre_full = hk_sync_full_kinds(bs_pre->sync.kind);
+      const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
       u_foreach_bit(k, pre_full) {
          if (run_post_tail_req[k] & post_kinds)
             return "pre-graphics after post-graphics";
@@ -547,7 +547,7 @@ hk_render_pack_pre_cs_refusal(
        (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & run_vdm_kinds))
       return "api compute depends on render";
 
-   const uint8_t pre_full = hk_sync_full_kinds(bs_pre->sync.kind);
+   const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
    u_foreach_bit(k, pre_full) {
       if (run_vdm_tail_req[k] & run_vdm_kinds)
          return "api compute ordered after render";
@@ -1204,8 +1204,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
          packet->sync.req[k][sq].prior |= req->prior;
-         if (req->cut ||
-             (sq == HK_SYNC_VDM && (req->prior & *preceding_kinds)))
+         if (sq == HK_SYNC_VDM &&
+             (req->cut || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (!last && (carry & BITFIELD_BIT(k)))
             cs->sync.dep[sq].prior |= req->prior;
@@ -1238,6 +1238,60 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       *dst = copy;
    }
    return true;
+}
+
+static struct hk_cs *
+later_cdm_cut(struct hk_cs *a, struct hk_cs *b)
+{
+   return b && (!a || a->sync.seq < b->sync.seq) ? b : a;
+}
+
+struct hk_cs *
+hk_render_pack_pre_cdm_cut(const struct hk_cmd_buffer *packet,
+                           const struct hk_cs *pre,
+                           struct hk_cs *const last[HK_SYNC_NUM_KINDS])
+{
+   struct hk_cs *cut = NULL;
+   const uint8_t prior = pre->sync.dep[HK_SYNC_CDM].prior |
+                         pre->sync.dep_ta[HK_SYNC_CDM].prior;
+   u_foreach_bit(k, prior)
+      cut = later_cdm_cut(cut, last[k]);
+   u_foreach_bit(k, hk_sync_full_kinds(pre->sync.kind))
+      cut = later_cdm_cut(cut, packet->sync.req[k][HK_SYNC_CDM].cut);
+   return cut;
+}
+
+void
+hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
+                            const struct hk_cmd_buffer *source,
+                            const struct hk_cs *pre, const struct hk_cs *post,
+                            struct hk_cs *packed_pre, struct hk_cs *packed_post,
+                            struct hk_cs *last[HK_SYNC_NUM_KINDS])
+{
+   /* Like the submit resolver, resolve prior kinds against earlier members
+    * only. The explicit cut can name this member's pre or post stream.
+    * Choose the latest required stream in packed order, where all pre
+    * streams precede the render and all post streams follow it. */
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      const struct hk_sync_dep *src = &source->sync.req[k][HK_SYNC_CDM];
+      struct hk_cs **cut = &packet->sync.req[k][HK_SYNC_CDM].cut;
+      if (src->cut) {
+         assert(src->cut == pre || src->cut == post);
+         struct hk_cs *mapped = src->cut == pre ? packed_pre : packed_post;
+         *cut = later_cdm_cut(*cut, mapped);
+      }
+      u_foreach_bit(kind, src->prior)
+         *cut = later_cdm_cut(*cut, last[kind]);
+   }
+
+   if (packed_pre) {
+      u_foreach_bit(k, packed_pre->sync.kind)
+         last[k] = later_cdm_cut(last[k], packed_pre);
+   }
+   if (packed_post) {
+      u_foreach_bit(k, packed_post->sync.kind)
+         last[k] = packed_post;
+   }
 }
 
 void

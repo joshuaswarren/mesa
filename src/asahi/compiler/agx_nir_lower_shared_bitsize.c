@@ -604,6 +604,7 @@ agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
 
 struct elem_candidate {
    nir_intrinsic_instr *intr;
+   nir_instr *u2u16_instr;
    nir_block *block;
    unsigned segment;
    nir_scalar sum;
@@ -772,6 +773,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
        nir_scalar_alu_op(s) != nir_op_u2u16)
       return false;
 
+   nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
    const bool small_shared =
@@ -837,6 +839,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
 
    qsort(out->terms, count, sizeof(out->terms[0]), compare_scaled_terms);
    out->intr = intr;
+   out->u2u16_instr = u2u16_instr;
    out->block = block;
    out->segment = segment;
    out->sum = s;
@@ -875,6 +878,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (s.def->bit_size != 16 || !nir_scalar_is_alu(s) ||
        nir_scalar_alu_op(s) != nir_op_u2u16)
       return false;
+   nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
    if (base > 255)
@@ -902,7 +906,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (nir_unsigned_upper_bound(b->shader, data, variable) > limit)
          continue;
 
-      b->cursor = nir_before_instr(&intr->instr);
+      b->cursor = nir_before_instr(u2u16_instr);
       nir_def *index = nir_ushr_imm(b, nir_mov_scalar(b, variable), shift);
       nir_src_rewrite(offset, nir_u2u16(b, index));
       nir_intrinsic_set_base(intr, base + add);
@@ -1090,7 +1094,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
                       expr_matches_canonical(cand->sum, cand->terms,
                                              cand->count, anchor_c))
                      continue;
-                  b.cursor = nir_before_instr(&cand->intr->instr);
+                  b.cursor = nir_before_instr(cand->u2u16_instr);
                   nir_def *variable = emit_affine_expr(
                      &b, cand->terms, cand->count, anchor_c);
                   nir_src_rewrite(nir_get_io_offset_src(cand->intr),
@@ -1176,7 +1180,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
                       expr_matches_canonical(cand->sum, cand->terms,
                                              cand->count, anchor_c))
                      continue;
-                  b.cursor = nir_before_instr(&cand->intr->instr);
+                  b.cursor = nir_before_instr(cand->u2u16_instr);
                   nir_def *variable = emit_affine_expr(
                      &b, cand->terms, cand->count, anchor_c);
                   nir_src_rewrite(nir_get_io_offset_src(cand->intr),
@@ -1226,7 +1230,10 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
       if (!rewrite)
          continue;
 
-      b.cursor = nir_before_instr(&c->intr->instr);
+      /* Emit at the original u2u16 so post-LICM runs keep loop-invariant
+       * shared-memory bases hoisted outside loops. Every term in c->terms
+       * dominates c->u2u16_instr, which dominates c->intr. */
+      b.cursor = nir_before_instr(c->u2u16_instr);
       nir_def *variable =
          emit_affine_expr(&b, c->terms, c->count, (uint32_t)c->e_hi);
       nir_src_rewrite(nir_get_io_offset_src(c->intr), nir_u2u16(&b, variable));
@@ -2073,6 +2080,82 @@ bitfield_slice_ranges(struct bitfield_slice_state *state,
    return state->ranges;
 }
 
+/* Returns true if a byte-aligned ushr(y, k) (k in {8, 16, 24}) feeds a
+ * byte-to-float conversion recognized by AGX3 byte unpack and normflt
+ * byte-pair lowering (u2f32(ushr(y, 24)), u2f32(iand(ushr(y, k), 0xff)),
+ * or u2f32/i2f*(u2u8/i2i8([iand(_, ...ff),] ushr(y, k)))). */
+static bool
+def_feeds_float_conv(const nir_def *def, bool allow_signed, unsigned depth)
+{
+   nir_foreach_use(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->op == nir_op_mov && depth > 0) {
+         if (def_feeds_float_conv(&alu->def, allow_signed, depth - 1))
+            return true;
+      } else if (alu->op == nir_op_u2f32 ||
+                 (allow_signed &&
+                  (alu->op == nir_op_i2f32 || alu->op == nir_op_i2f16))) {
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+ushr_feeds_byte_to_float(const nir_def *def, bool allow_direct_u2f,
+                         bool allow_iand, unsigned depth)
+{
+   nir_foreach_use(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      switch (alu->op) {
+      case nir_op_mov:
+         if (depth > 0 && ushr_feeds_byte_to_float(&alu->def, allow_direct_u2f,
+                                                   allow_iand, depth - 1))
+            return true;
+         break;
+      case nir_op_u2f32:
+         if (allow_direct_u2f)
+            return true;
+         break;
+      case nir_op_u2u8:
+      case nir_op_i2i8:
+         if (def_feeds_float_conv(&alu->def, true, 2))
+            return true;
+         break;
+      case nir_op_iand: {
+         if (!allow_iand || alu->def.bit_size != 32 ||
+             alu->def.num_components != 1)
+            break;
+         unsigned idx = (use == &alu->src[0].src) ? 0 : 1;
+         nir_scalar other = nir_scalar_resolved(alu->src[1 - idx].src.ssa,
+                                                alu->src[1 - idx].swizzle[0]);
+         if (!nir_scalar_is_const(other))
+            break;
+         uint64_t m = nir_scalar_as_uint(other);
+         if (m == 0xff && def_feeds_float_conv(&alu->def, false, 2))
+            return true;
+         if ((m & 0xff) == 0xff && depth > 0 &&
+             ushr_feeds_byte_to_float(&alu->def, false, false, depth - 1))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
 static bool
 opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -2115,6 +2198,15 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             nir_def_replace(&alu->def, nir_imm_int(b, 0));
             return true;
          }
+         /* Keep byte-aligned extracts from a shared masked word intact when
+          * consumed by byte-to-float lowering (u2f32/i2f*): bypassing the
+          * shared iand changes the source word and narrows the width below 8,
+          * which prevents u2f32 byte unpack and AGX3 normflt byte-pair fusion
+          * while leaving the shared iand alive for the other byte lanes. */
+         if ((k == 8 || k == 16 || k == 24) &&
+             !list_is_singular(&src0.def->uses) &&
+             ushr_feeds_byte_to_float(&alu->def, k == 24, true, 2))
+            return false;
          if (shifted < UINT32_MAX && util_is_power_of_two_nonzero(shifted + 1)) {
             unsigned w = ffsll((long long)(shifted + 1)) - 1;
             if (w > 0 && k + w <= 32) {

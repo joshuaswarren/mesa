@@ -373,30 +373,46 @@ inspect_specialized_if(nir_shader *s, unsigned *then_loops,
 static void
 check_compiles_both_agx3(nir_shader *proto)
 {
-   const struct {
-      enum agx_chip chip;
-      enum agx_isa_encoding encoding;
-   } targets[2] = {
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   const enum agx_chip targets[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
 
-   for (unsigned t = 0; t < 2; ++t) {
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
       nir_shader *clone = nir_shader_clone(NULL, proto);
       clone->info.io_lowered = true;
       struct agx_shader_key key = {
-         .dev.chip = targets[t].chip,
-         .dev.encoding = targets[t].encoding,
          .dev.soft_fault = true,
          .reserved_preamble = 40,
          .no_preamble = true,
       };
+      agx_device_key_set_target(&key.dev, targets[t]);
       struct agx_shader_part part = {0};
-      bool ok = agx_compile_shader_nir(clone, &key, &part);
+      nir_shader *post_opt = NULL;
+      bool ok = agx_compile_shader_nir_capture_ex(clone, &key, &part, NULL,
+                                                  &post_opt);
       CHECK(ok);
+      CHECK(post_opt != NULL);
+      /* The 3x3 depthwise conv pass must unroll the 3x3 inner loops on every
+       * target, including AGX2 and G18G (AGX3D). */
+      if (post_opt) {
+         bool has_loop = false;
+         nir_foreach_function_impl(impl, post_opt) {
+            foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+               if (node->type == nir_cf_node_loop)
+                  has_loop = true;
+            }
+         }
+         CHECK(!has_loop);
+         ralloc_free(post_opt);
+      }
       CHECK(part.info.binary_size > 0);
       CHECK(part.info.scratch_size == 0);
-      CHECK(part.info.nr_gprs <= 104);
+      const unsigned max_gprs =
+         key.dev.encoding == AGX_ISA_ENCODING_AGX2 ? 192 : 104;
+      CHECK(part.info.nr_gprs <= max_gprs);
       free(part.binary);
       ralloc_free(clone);
    }

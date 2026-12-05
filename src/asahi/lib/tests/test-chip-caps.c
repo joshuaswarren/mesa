@@ -33,7 +33,8 @@ static const unsigned all_caps =
    AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |
    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_SPARSE_BINDING |
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
-   AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128;
+   AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
+   AGX_CAP_GEN9_INTERCHANGE;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -168,6 +169,22 @@ test_pbe_queued_buffer_copy(void)
    }
 }
 
+/* AGX_CAP_GEN9_INTERCHANGE is enabled on G16G and G17P without widening
+ * AGX_CAP_GEN9_2D_COMPRESSION (2D depth compression) beyond G17P. */
+static void
+test_gen9_interchange(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_INTERCHANGE) ==
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                 c);
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_2D_COMPRESSION) ==
+                    (c == AGX_CHIP_G17P),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -179,6 +196,7 @@ main(void)
    test_zls_full_render_bounds();
    test_native_mixed_epilog();
    test_pbe_queued_buffer_copy();
+   test_gen9_interchange();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,

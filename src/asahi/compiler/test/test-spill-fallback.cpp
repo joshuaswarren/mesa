@@ -688,3 +688,45 @@ TEST(SpillFallback, CompactKernelInfoPreservesMaxUint16Scratch)
    EXPECT_EQ(compact.agx3_spectpr_scratch_size, UINT16_MAX);
    EXPECT_EQ(compact.agx3_tps_size, (uint32_t)UINT16_MAX);
 }
+
+/* On AGX3B and AGX3C (loop-free shaders), remat-only spilling should
+ * rematerialize live constants/uniform copies when doing so crosses an
+ * occupancy step boundary (e.g. 112 -> <=104 halves) with zero scratch spills.
+ */
+TEST(SpillFallback, Agx3OccupancyCliffRematerializesWithoutScratch)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      /* 46 non-rematerializable 32-bit values (92 halves) + 10 rematerializable
+       * mov_imm constants (20 halves) -> demand > 104, remat demand <= 96. */
+      agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_index live[46];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_rcp(b, agx_iadd(b, seed, agx_immediate(i + 1), 0));
+      agx_index imm[10];
+      for (unsigned i = 0; i < ARRAY_SIZE(imm); ++i)
+         imm[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+      for (unsigned i = 0; i < ARRAY_SIZE(imm); ++i)
+         agx_unit_test(b, imm[i]);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      EXPECT_LE(b->shader->max_reg, 104u);
+      ralloc_free(mem);
+   }
+}

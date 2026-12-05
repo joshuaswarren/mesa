@@ -87,7 +87,7 @@ rb_tree_is_empty(const struct rb_tree *T)
 }
 
 /** Get the first (left-most) node in the tree or NULL */
-struct rb_node *rb_tree_first(struct rb_tree *T);
+struct rb_node *rb_tree_first(const struct rb_tree *T);
 
 /** Get the last (right-most) node in the tree or NULL */
 struct rb_node *rb_tree_last(struct rb_tree *T);

@@ -63,7 +63,8 @@ hk_system_memory_fits(uint64_t size)
    if (!os_get_available_system_memory(&available))
       return true;
 
-   return available >= size + hk_memory_reserve();
+   const uint64_t reserve = hk_memory_reserve();
+   return available >= reserve && size <= available - reserve;
 }
 
 static bool
@@ -593,20 +594,22 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * discarding purged entries), avoiding both a duplicate cache-lock walk
        * and per-allocation /proc/meminfo reads. Capture/replay memory always
        * allocates. */
+      const bool kernel_reclaims = !dev->dev.is_virtio &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. */
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
-         if (!hk_system_memory_fits(aligned_size)) {
+         if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
             agx_bo_cache_evict_all(&dev->dev);
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
-         mem->bo = agx_bo_create_checked(&dev->dev, aligned_size, 64 * 1024,
-                                         flags, "App memory", hk_allow_bo_alloc,
-                                         &mem_rejected);
+         mem->bo = agx_bo_create_checked(
+            &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+            kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
       }
 
       if (capture_replay && !mem_rejected) {
@@ -618,20 +621,28 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
          if (dev->dev.replay_heap_initialized)
             va_flags |= AGX_VA_CAPTURE_REPLAY;
-         struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
-                                          va_flags, fixed_addr);
-         if (!va) {
-            /* A replay address that is already taken is the application's
-             * error to handle, not an out-of-memory condition. */
-            result = fixed_addr
-                        ? vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
-                                    "Capture/replay address %#llx is in use",
-                                    (unsigned long long)fixed_addr)
-                        : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            goto fail_alloc;
+         /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
+          * cached BOs and tries once more; with bit 49 this is the only
+          * eviction. A failed agx_bo_create_at() frees its address. */
+         for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
+            if (attempt)
+               agx_bo_cache_evict_all(&dev->dev);
+            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
+                                             va_flags, fixed_addr);
+            if (!va) {
+               /* A replay address that is already taken is the application's
+                * error to handle, not an out-of-memory condition. */
+               result =
+                  fixed_addr
+                     ? vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                                 "Capture/replay address %#llx is in use",
+                                 (unsigned long long)fixed_addr)
+                     : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               goto fail_alloc;
+            }
+            mem->bo = agx_bo_create_at(&dev->dev, aligned_size, flags, va,
+                                       "App memory");
          }
-         mem->bo = agx_bo_create_at(&dev->dev, aligned_size, flags, va,
-                                    "App memory");
       }
       if (!mem->bo) {
          if (mem_rejected) {

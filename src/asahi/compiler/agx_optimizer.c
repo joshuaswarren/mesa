@@ -648,9 +648,11 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return;
 
    const uint32_t mode = I->src[0].value;
-   /* Only the native AGX3C byte conversion forms can elide wider masks. */
-   const bool agx3c_byte =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   /* Both AGX3B and AGX3C native byte-to-float conversion forms ignore the
+    * upper byte and can elide wider low-byte masks. */
+   const bool agx3_byte =
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !I->saturate && I->round == AGX_ROUND_RTE &&
       agx_channels(I->src[1]) == 1 &&
       ((mode == AGX_CONVERT_U8_TO_F && I->dest[0].size == AGX_SIZE_32) ||
@@ -660,7 +662,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (is_agx2) {
       if (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_S8_TO_F)
          return;
-   } else if (!agx3c_byte) {
+   } else if (!agx3_byte) {
       if (I->dest[0].size != AGX_SIZE_32 ||
           (mode != AGX_CONVERT_U8_TO_F && mode != AGX_CONVERT_U16_TO_F))
          return;
@@ -679,7 +681,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       const bool existing_mask = is_agx2 ? covers_low_byte :
          (mode != AGX_CONVERT_S8_TO_F && mask.value == 0xff);
       const bool extended_mask =
-         agx3c_byte && covers_low_byte && agx_channels(val) == 1 &&
+         agx3_byte && covers_low_byte && agx_channels(val) == 1 &&
          !mask.abs && !mask.neg;
       if (mask.type == AGX_INDEX_IMMEDIATE &&
           (existing_mask || extended_mask) &&
@@ -747,6 +749,11 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        I->op == AGX_OPCODE_MATMAD16_AGX3 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16)
+      return;
+   /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
+    * expects register/uniform sources on AGX_OPCODE_MOV and immediate values
+    * on AGX_OPCODE_MOV_IMM. Do not inline an immediate into a 64-bit move. */
+   if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_64)
       return;
    agx_foreach_ssa_src(I, s) {
       agx_index src = I->src[s];
@@ -866,10 +873,12 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* AGX3B's immediate-addend FMA forms carry no saturate bit, so keep a
-       * constant addend in its register on a saturated FFMA. */
+      /* AGX3B's immediate-addend FMA and immediate-operand FMUL forms carry no
+       * saturate bit, so keep a constant operand in its register on a saturated
+       * FFMA (addend) or saturated FMUL. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_FFMA && I->saturate && s == 2)
+          I->saturate &&
+          ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1016,6 +1025,7 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));
       } else if ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
+                 !I->saturate &&
                  s == agx_negate_src_index(I)) {
          unsigned bits = agx_size_align_16(def->dest[0].size) * 16;
          uint64_t mask = BITFIELD64_MASK(bits);
@@ -1104,10 +1114,10 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
     * G18G keeps the same rule for its native narrowing saturate.
     * Pulling that modifier into its producer invents saturated forms for
-    * operations such as fmul and transcendental functions. AGX3B's 32-bit
-    * FFMA and FADD do have saturated forms (except FFMA with an immediate
-    * addend), so a 32-bit clamp of their result folds into them; every
-    * other producer keeps the separate saturate. */
+    * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
+    * and FMUL do have saturated forms (except FFMA with an immediate addend
+    * and FMUL with an immediate operand), so a 32-bit clamp of their result
+    * folds into them; every other producer keeps the separate saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
         agx_is_g18g(&ctx->key->dev)) &&
@@ -1115,9 +1125,13 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
        !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->dest[0].size == AGX_SIZE_32 &&
          use->dest[0].size == AGX_SIZE_32 &&
-         (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD) &&
+         (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+          I->op == AGX_OPCODE_FMUL) &&
          !(I->op == AGX_OPCODE_FFMA &&
-           I->src[2].type == AGX_INDEX_IMMEDIATE)))
+           I->src[2].type == AGX_INDEX_IMMEDIATE) &&
+         !(I->op == AGX_OPCODE_FMUL &&
+           (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+            I->src[1].type == AGX_INDEX_IMMEDIATE))))
       return false;
 
    /* M5 (AGX3C) encodes reciprocal and reciprocal square root without a
@@ -1178,13 +1192,14 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
       }
    }
 
-   /* ...and that narrowing FMUL takes plain registers only: a multiply that
-    * already carries |x| or -x on a source keeps its explicit f32-to-f16
-    * move (Skia's conic/quad edge shaders narrow abs(f) * rsqrt(g)). */
+   /* ...and that narrowing FMUL takes plain unsaturated registers only: a
+    * multiply that already carries saturate, |x|, or -x keeps its explicit
+    * f32-to-f16 move (Skia's conic/quad edge shaders narrow abs(f) * rsqrt(g)). */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        I->op == AGX_OPCODE_FMUL && I->dest[0].size == AGX_SIZE_32 &&
        use->dest[0].size == AGX_SIZE_16 &&
-       (I->src[0].abs || I->src[0].neg || I->src[1].abs || I->src[1].neg))
+       (I->saturate || I->src[0].abs || I->src[0].neg || I->src[1].abs ||
+        I->src[1].neg))
       return false;
 
    /* M5 (AGX3C): the rounding/log/exp funops have no half-destination form
@@ -1396,10 +1411,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          /* On AGX3B the LDDEV base operand (group 567) is orthogonal to
           * element width and component mask and reads any four-half-aligned
-          * low-file uniform directly. Keep the compute, non-internal,
-          * non-secondary, non-coherent scope so vertex/fragment fixed-shape
-          * paths remain unchanged, and match agx3_translate_mem destination
-          * and mask invariants across I8/I16/F16/I32. */
+          * uniform across 0..508 directly. Keep the non-internal,
+          * non-secondary, non-coherent scope, and match agx3_translate_mem
+          * destination and mask invariants across I8/I16/F16/I32. */
          const bool agx3b_fmt_ok =
             (I->format == AGX_FORMAT_I8 &&
              ((!I->memory_is_packed && I->mask == 0x1 &&
@@ -1423,8 +1437,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
          const bool agx3b_uniform_base =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-            ctx->nir && !ctx->nir->info.internal && !ctx->key->secondary &&
+            !ctx->is_preamble &&
+            (!ctx->nir || !ctx->nir->info.internal) && !ctx->key->secondary &&
             !I->coherent && I->nr_dests == 1 && !I->dest[0].memory &&
             agx3b_fmt_ok &&
             !src.kill && !src.cache && !src.discard &&
@@ -1581,11 +1595,13 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def->src[0].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* Native G17S texel fetches can read a static descriptor directly
-       * from CProg uniforms. Keep it through copy propagation, then let
-       * uniform-source validation enforce the witnessed range/alignment. */
-      const bool m5_texture_uniform =
-         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      /* Native AGX3B and AGX3C texel fetches can read a static descriptor
+       * directly from CProg uniforms. Keep it through copy propagation, then
+       * let uniform-source validation enforce the witnessed range/alignment. */
+      const bool agx3_texture_uniform =
+         ctx->key &&
+         (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
          I->op == AGX_OPCODE_TEXTURE_LOAD && s == 3 &&
          def->src[0].type == AGX_INDEX_UNIFORM &&
          agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
@@ -1604,7 +1620,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       /* ALU instructions cannot take 64-bit. G17P SMP's texture/sampler index
        * operands can (agx_lower_uniform_sources
        * copies back any placement the native form cannot encode). */
-      if (def->src[0].size == AGX_SIZE_64 && !m5_texture_uniform &&
+      if (def->src[0].size == AGX_SIZE_64 && !agx3_texture_uniform &&
           !m5_sample_uniform &&
           !(I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) &&
           !(I->op == AGX_OPCODE_DEVICE_STORE && s == 1) &&

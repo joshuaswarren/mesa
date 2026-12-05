@@ -3061,6 +3061,16 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(dev),
       .has_scratch = !secondary,
+      /* Static TPS addresses on M5 CDM are 15-bit halfword offsets (64 KiB),
+       * admitted when the kernel sizes primary scratch from
+       * DRM_ASAHI_SET_COMPUTE_RESOURCES (matching Borealis). */
+      .max_scratch_B =
+         !secondary && !internal_kernel && agx_m5_compute_takes_scratch(dev) &&
+         (nir->info.stage == MESA_SHADER_COMPUTE ||
+          nir->info.stage == MESA_SHADER_GEOMETRY ||
+          nir->info.stage == MESA_SHADER_TESS_CTRL)
+            ? (1u << 16)
+            : 0,
       /* Apple's G17P constant-colour fragment keeps literals in the main
        * program (the byte-exact fs-flat-colour compiler ratchet covers that
        * sequence). A promoted literal instead requires an Ioto direct-uniform
@@ -10172,6 +10182,18 @@ agx_g17p_append_compute(struct agx_batch *batch,
    /* G17G takes the captured M5 direct record and its own program
     * generator; the G17P path below cannot encode it. */
    if (g17g) {
+      /* The thread-private frame SPECTPR declares: register spills, and the
+       * 16-byte word a device atomic returns its old value through. On M5 the
+       * kernel sizes the primary pool from DRM_ASAHI_SET_COMPUTE_RESOURCES, so
+       * a non-zero frame requires both render and compute resource lists.
+       * Static TPS addresses are 15-bit halfword offsets (64 KiB). */
+      const uint32_t tps_size =
+         !info ? 0
+         : linked ? MAX3(info->scratch_size, linked->scratch_size,
+                         MAX2(info->agx3_spectpr_scratch_size,
+                              linked->agx3_spectpr_scratch_size))
+                  : MAX2(info->scratch_size, info->agx3_spectpr_scratch_size);
+
       /* An indirect-local grid comes only from the geometry prepass of a
        * tessellated draw (agx_launch_gs_prerast), as in hk. */
       if ((!agx_chip_native_hal200(dev->chip) && !g17g) ||
@@ -10183,7 +10205,9 @@ agx_g17p_append_compute(struct agx_batch *batch,
           (indirect_local &&
            (!grid.ptr || grid.ptr >= (UINT64_C(1) << 48) || (grid.ptr & 3))) ||
           !info->main_size || !info->nr_gprs ||
-          info->has_preamble || info->preamble_scratch_size || info->scratch_size ||
+          info->has_preamble || info->preamble_scratch_size ||
+          (tps_size && !agx_m5_compute_takes_scratch(dev)) ||
+          tps_size > (1u << 16) || (tps_size & 3) ||
           !info->agx3_staging_known ||
           (info->rodata.size_16
               ? (!constant_bo || info->rodata.offset != 0 ||
@@ -10196,14 +10220,13 @@ agx_g17p_append_compute(struct agx_batch *batch,
           (range_count && !ranges) ||
           (!indirect_local && (!wg.x || !wg.y || !wg.z)) ||
           (linked && (!linked->bo || !linked->bo->va || !linked->size ||
-                      !linked->nr_gprs || !linked->g17p_compiler_d_valid ||
-                      linked->scratch_size))) {
+                      !linked->nr_gprs || !linked->g17p_compiler_d_valid))) {
          if (info) {
             mesa_loge("asahi: rejected G17P compute metadata: grid=%u "
                       "preamble=%u scratch=%u/%u main=%u+%u/%u "
                       "gprs=%u staging_known=%u workgroup=%ux%ux%u",
                       (unsigned)grid.mode, (unsigned)info->has_preamble,
-                      info->preamble_scratch_size, info->scratch_size,
+                      info->preamble_scratch_size, tps_size,
                       info->main_offset, info->main_size, info->binary_size,
                       info->nr_gprs, (unsigned)info->agx3_staging_known,
                       wg.x, wg.y, wg.z);
@@ -10277,7 +10300,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
          .uniform_ranges = ranges,
          .uniform_range_count = range_count,
          .shader_binary_size = shader_binary_size,
-         .scratch_size = info->scratch_size,
+         .scratch_size = tps_size,
          .nr_gprs = nr_gprs,
          .compiler_d_valid = true,
          .compiler_d = compiler_d,
@@ -10308,10 +10331,11 @@ agx_g17p_append_compute(struct agx_batch *batch,
             .shader_va = shader_va,
             .uniform_ranges = ranges,
             .uniform_range_count = range_count,
-            .shader_binary_size = info->main_size,
-            .nr_gprs = info->nr_gprs,
-            .compiler_d_valid = info->agx3_staging_known,
-            .compiler_d = (uint32_t)info->agx3_staging_halfs * 2,
+            .shader_binary_size = shader_binary_size,
+            .scratch_size = tps_size,
+            .nr_gprs = nr_gprs,
+            .compiler_d_valid = true,
+            .compiler_d = compiler_d,
             .threadgroup_memory_size_B =
                shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
          };
@@ -10395,12 +10419,10 @@ agx_g17p_append_compute(struct agx_batch *batch,
                                      grid))
             return false;
 
-         /* The dispatch's storage, as hk_m5_compute_resources() lists it.
-          * This path refuses spills, so only the workgroup's shared memory
-          * and size vary. */
+         /* The dispatch's storage, as hk_m5_compute_resources() lists it. */
          if (agx_m5_render_resources(dev)) {
             const struct drm_asahi_compute_program profile = {
-               .primary_bytes = info->scratch_size,
+               .primary_bytes = tps_size,
                .threadgroup_bytes =
                   shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
                .threads = wg.x * wg.y * wg.z,

@@ -126,16 +126,16 @@ agx_g17p_compression_color_format_16b(enum pipe_format format)
 }
 
 /* Whether a chip enables compressed 2D Interchange
- * (DRM_FORMAT_MOD_APPLE_INTERCHANGE), sharing AGX_CAP_GEN9_2D_COMPRESSION
- * with Gallium depth compression and Borealis interchange so they cannot drift
- * apart (private Gen9 colour compression is gated separately by
- * agx_chip_gen9_color_compression() for G16G and G17P). Which modifiers the
- * display accepts comes from the display's own modifier list.
+ * (DRM_FORMAT_MOD_APPLE_INTERCHANGE) via AGX_CAP_GEN9_INTERCHANGE, shared
+ * between Gallium and Borealis so they cannot drift apart (private Gen9 colour
+ * compression is gated separately by agx_chip_gen9_color_compression(), and
+ * Gen9 2D depth compression by AGX_CAP_GEN9_2D_COMPRESSION). Which modifiers
+ * the display accepts comes from the display's own modifier list.
  */
 static inline bool
 agx_chip_supports_interchange(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_GEN9_2D_COMPRESSION);
+   return agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
 }
 
 /* The plain 32-bit 8-bit and 10-bit RGB/RGBA formats an Interchange image
