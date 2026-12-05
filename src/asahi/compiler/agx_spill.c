@@ -37,6 +37,7 @@
  */
 #define DIST_INFINITY (UINT32_MAX)
 typedef uint32_t dist_t;
+#define AGX_SPILL_LOOP_EXIT_PENALTY 10000u
 
 static inline dist_t
 dist_sum(dist_t A, dist_t B)
@@ -234,6 +235,7 @@ struct spill_ctx {
     */
    agx_instr **repeat;
    uint8_t *repeat_comp;
+   uint32_t *last_use_blk;
 
    /* Maximum register pressure allowed */
    unsigned k;
@@ -252,6 +254,7 @@ struct spill_ctx {
     * k (see keep_in_registers()).
     */
    bool remat_only;
+   bool allow_repeat_load_evict;
 };
 
 static inline struct spill_block *
@@ -264,7 +267,7 @@ spill_block(struct spill_ctx *ctx, agx_block *block)
  * to match the equivalent calculations in RA.
  */
 static unsigned
-node_size(struct spill_ctx *ctx, unsigned node)
+node_size(const struct spill_ctx *ctx, unsigned node)
 {
    return util_next_power_of_two(ctx->channels[node]) *
           agx_size_align_16(ctx->size[node]);
@@ -504,19 +507,32 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
          return false;
       break;
    case AGX_OPCODE_FADD:
+   case AGX_OPCODE_LOG2:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
    case AGX_OPCODE_HADD:
    case AGX_OPCODE_HMUL:
    case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_ICMP:
    case AGX_OPCODE_FCMPSEL:
    case AGX_OPCODE_ICMPSEL:
    case AGX_OPCODE_IADD:
    case AGX_OPCODE_IMAD:
    case AGX_OPCODE_ASR:
    case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BFI:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
    case AGX_OPCODE_CONVERT:
    case AGX_OPCODE_FLTNORM_AGX3:
    case AGX_OPCODE_NORMFLT_AGX3:
@@ -543,6 +559,34 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
             return false;
       } else if (src.type != AGX_INDEX_IMMEDIATE &&
                  src.type != AGX_INDEX_NULL) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+can_repeat_collect(const agx_context *ctx, const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_COLLECT || !ctx->key ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
+       I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index src = I->src[s];
+      if (src.type == AGX_INDEX_UNIFORM) {
+         if (ctx->uniforms_written)
+            return false;
+      } else if (src.type == AGX_INDEX_NORMAL) {
+         if (src.memory)
+            return false;
+      } else if (src.type != AGX_INDEX_IMMEDIATE &&
+                 src.type != AGX_INDEX_NULL &&
+                 src.type != AGX_INDEX_UNDEF) {
          return false;
       }
    }
@@ -579,17 +623,23 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
    return true;
 }
 
+#define AGX_REMAT_TREE_MAX_ALU 4
+
 struct repeat_plan {
    unsigned operands[2];
    unsigned inner;
    unsigned leaf;
+   /* Pure-ALU DAG whose leaves are all rematerializable (topological order,
+    * root last). Used when tree_len > 0. */
+   unsigned tree[AGX_REMAT_TREE_MAX_ALU];
+   uint8_t tree_len;
 };
 
 /* Find the one missing source of an intermediate ALU, if any. */
 static bool
 repeat_alu_source(const agx_instr *I, const BITSET_WORD *regs, unsigned *missing)
 {
-   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD)
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
       return false;
 
    agx_foreach_ssa_src(I, s) {
@@ -608,6 +658,106 @@ repeat_alu_source(const agx_instr *I, const BITSET_WORD *regs, unsigned *missing
  * Repeating a definition introduces no new dependencies on loop iterations:
  * stop at available SSA values (including phis) or source-free recipes.
  */
+
+static bool
+collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
+                           unsigned tree[AGX_REMAT_TREE_MAX_ALU],
+                           uint8_t *len, unsigned *leaf_peak, unsigned depth)
+{
+   for (unsigned i = 0; i < *len; ++i) {
+      if (tree[i] == node)
+         return true;
+   }
+
+   /* All `depth` ancestors on the recursion stack and `node` itself are
+    * distinct from each other and from the `*len` already-completed nodes in
+    * `tree`, so recursing further cannot stay within AGX_REMAT_TREE_MAX_ALU.
+    */
+   if (*len + depth >= AGX_REMAT_TREE_MAX_ALU)
+      return false;
+
+   const agx_instr *I = ctx->repeat[node];
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
+      return false;
+
+   unsigned remat_leaves = 0;
+   agx_foreach_ssa_src(I, s) {
+      unsigned v = I->src[s].value;
+      bool dupe = false;
+      for (unsigned p = 0; p < s; ++p) {
+         if (I->src[p].type == AGX_INDEX_NORMAL && !I->src[p].memory &&
+             I->src[p].value == v) {
+            dupe = true;
+            break;
+         }
+      }
+      if (dupe)
+         continue;
+
+      if (ctx->remat[v]) {
+         remat_leaves += node_size(ctx, v);
+      } else if (!collect_remat_alu_tree_rec(ctx, v, tree, len, leaf_peak,
+                                             depth + 1)) {
+         return false;
+      }
+   }
+
+   if (*len >= AGX_REMAT_TREE_MAX_ALU)
+      return false;
+
+   tree[(*len)++] = node;
+   *leaf_peak = MAX2(*leaf_peak, remat_leaves);
+   return true;
+}
+
+static bool
+plan_remat_alu_tree(const struct spill_ctx *ctx, unsigned node, unsigned room,
+                    unsigned tree[AGX_REMAT_TREE_MAX_ALU], uint8_t *out_len)
+{
+   uint8_t len = 0;
+   unsigned leaf_peak = 0;
+   if (!collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, 0) ||
+       len == 0)
+      return false;
+
+   unsigned non_root_sz = 0;
+   for (unsigned i = 0; i + 1 < len; ++i)
+      non_root_sz += node_size(ctx, tree[i]);
+
+   unsigned root_in_sz = 0;
+   const agx_instr *root = ctx->repeat[node];
+   agx_foreach_ssa_src(root, s) {
+      unsigned v = root->src[s].value;
+      bool dupe = false;
+      for (unsigned p = 0; p < s; ++p) {
+         if (root->src[p].type == AGX_INDEX_NORMAL && !root->src[p].memory &&
+             root->src[p].value == v) {
+            dupe = true;
+            break;
+         }
+      }
+      if (!dupe)
+         root_in_sz += node_size(ctx, v);
+   }
+
+   const unsigned intermediate_room = room + node_size(ctx, node);
+   if (root_in_sz > room || non_root_sz + leaf_peak > intermediate_room)
+      return false;
+
+   *out_len = len;
+   return true;
+}
+
+static bool
+is_remat_alu_tree(const struct spill_ctx *ctx, unsigned node)
+{
+   unsigned tree[AGX_REMAT_TREE_MAX_ALU];
+   uint8_t len = 0;
+   unsigned leaf_peak = 0;
+   return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, 0) &&
+          len > 0;
+}
+
 static bool
 can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
                      const BITSET_WORD *regs, unsigned room,
@@ -623,6 +773,9 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
       return false;
 
    const bool load = L->op == AGX_OPCODE_DEVICE_LOAD;
+   if (!load && L->op != AGX_OPCODE_COLLECT &&
+       plan_remat_alu_tree(ctx, node, room, plan->tree, &plan->tree_len))
+      return true;
    unsigned count = 0;
    bool repeated_alu = false;
    agx_foreach_ssa_src(L, s) {
@@ -651,17 +804,51 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
                     (J->op != AGX_OPCODE_IADD && J->op != AGX_OPCODE_IMAD))))
          return false;
 
-      unsigned missing = ~0u;
-      if (!repeat_alu_source(J, regs, &missing))
-         return false;
-
-      if (missing != ~0u && !ctx->remat[missing]) {
-         if (load || !repeat_alu_source(ctx->repeat[missing], regs, &plan->leaf) ||
-             (plan->leaf != ~0u && !ctx->remat[plan->leaf]))
-            return false;
-         plan->inner = missing;
+      if (L->op == AGX_OPCODE_COLLECT) {
+         if (J->op == AGX_OPCODE_DEVICE_LOAD) {
+            int16_t joff;
+            bool j_has_ssa = false;
+            agx_foreach_ssa_src(J, js)
+               j_has_ssa = true;
+            if (j_has_ssa || !J->memory_can_reorder || J->memory_is_packed ||
+                ctx->shader->uniforms_written ||
+                !remat_load_offset(J, ctx->repeat_comp[v], &joff))
+               return false;
+         } else {
+            unsigned missing = ~0u;
+            if (!repeat_alu_source(J, regs, &missing))
+               return false;
+            if (missing != ~0u && !ctx->remat[missing]) {
+               const agx_instr *K = ctx->repeat[missing];
+               int16_t koff;
+               bool k_has_ssa = false;
+               if (K && K->op == AGX_OPCODE_DEVICE_LOAD) {
+                  agx_foreach_ssa_src(K, ks)
+                     k_has_ssa = true;
+               }
+               if (!K || K->op != AGX_OPCODE_DEVICE_LOAD || k_has_ssa ||
+                   !K->memory_can_reorder || K->memory_is_packed ||
+                   ctx->shader->uniforms_written ||
+                   !remat_load_offset(K, ctx->repeat_comp[missing], &koff))
+                  return false;
+               plan->inner = missing;
+            } else {
+               plan->leaf = missing;
+            }
+         }
       } else {
-         plan->leaf = missing;
+         unsigned missing = ~0u;
+         if (!repeat_alu_source(J, regs, &missing))
+            return false;
+
+         if (missing != ~0u && !ctx->remat[missing]) {
+            if (load || !repeat_alu_source(ctx->repeat[missing], regs, &plan->leaf) ||
+                (plan->leaf != ~0u && !ctx->remat[plan->leaf]))
+               return false;
+            plan->inner = missing;
+         } else {
+            plan->leaf = missing;
+         }
       }
 
       /* Recreate the ALU operand first, so a leaf used only by it dies
@@ -698,6 +885,9 @@ static bool
 repeat_reads(const struct spill_ctx *ctx, unsigned node,
              const struct repeat_plan *plan, unsigned v)
 {
+   if (plan->tree_len)
+      return false;
+
    const agx_instr *L = ctx->repeat[node];
    agx_foreach_ssa_src(L, s) {
       if (L->src[s].value == v && v != plan->operands[0] && v != plan->operands[1])
@@ -761,6 +951,47 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
    ASSERTED bool ok = remat_load_offset(L, ctx->repeat_comp[node], &offset);
    assert(ok);
 
+   if (plan->tree_len) {
+      agx_index vals[AGX_REMAT_TREE_MAX_ALU];
+      for (unsigned t = 0; t < plan->tree_len; ++t) {
+         const unsigned tn = plan->tree[t];
+         const agx_instr *T = ctx->repeat[tn];
+         vals[t] = (t + 1 == plan->tree_len)
+                      ? dst
+                      : agx_temp_like(ctx->shader, reconstruct_index(ctx, tn));
+
+         unsigned remat_ids[AGX_MAX_NORMAL_SOURCES];
+         agx_index remat_tmps[AGX_MAX_NORMAL_SOURCES];
+         unsigned n_remat = 0;
+         agx_foreach_ssa_src(T, src) {
+            const unsigned sv = T->src[src].value;
+            if (!ctx->remat[sv])
+               continue;
+            bool seen = false;
+            for (unsigned r = 0; r < n_remat; ++r) {
+               if (remat_ids[r] == sv) {
+                  seen = true;
+                  break;
+               }
+            }
+            if (!seen) {
+               remat_ids[n_remat] = sv;
+               remat_tmps[n_remat] =
+                  agx_temp_like(ctx->shader, reconstruct_index(ctx, sv));
+               remat_to(b, remat_tmps[n_remat], ctx, sv);
+               n_remat++;
+            }
+         }
+
+         agx_instr *emitted = repeat_to(b, T, vals[t]);
+         for (unsigned r = 0; r < n_remat; ++r)
+            repeat_replace_src(emitted, remat_ids[r], remat_tmps[r]);
+         for (unsigned prev = 0; prev < t; ++prev)
+            repeat_replace_src(emitted, plan->tree[prev], vals[prev]);
+      }
+      return;
+   }
+
    /* A recreated value gets its own SSA index. Keep the original operand
     * shape and modifiers when substituting it into the copied instruction.
     */
@@ -774,8 +1005,17 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
    if (plan->inner != ~0u) {
       inner = agx_temp_like(ctx->shader, reconstruct_index(ctx, plan->inner));
       agx_instr *J = repeat_to(b, ctx->repeat[plan->inner], inner);
-      if (plan->leaf != ~0u)
+      if (J->op == AGX_OPCODE_DEVICE_LOAD) {
+         int16_t ioff;
+         ASSERTED bool iok = remat_load_offset(ctx->repeat[plan->inner],
+                                               ctx->repeat_comp[plan->inner], &ioff);
+         assert(iok);
+         J->mask = BITFIELD_MASK(agx_channels(inner));
+         J->memory_byte_offset = ioff;
+         ctx->shader->spilled_by_load = true;
+      } else if (plan->leaf != ~0u) {
          repeat_replace_src(J, plan->leaf, leaf);
+      }
    }
 
    agx_index tmp[2];
@@ -794,8 +1034,17 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
             remat_to(b, tmp[j], ctx, operand);
          } else {
             agx_instr *J = repeat_to(b, ctx->repeat[operand], tmp[j]);
-            if (plan->inner != ~0u)
+            if (J->op == AGX_OPCODE_DEVICE_LOAD) {
+               int16_t joff;
+               ASSERTED bool jok = remat_load_offset(ctx->repeat[operand],
+                                                     ctx->repeat_comp[operand], &joff);
+               assert(jok);
+               J->mask = BITFIELD_MASK(agx_channels(tmp[j]));
+               J->memory_byte_offset = joff;
+               ctx->shader->spilled_by_load = true;
+            } else if (plan->inner != ~0u) {
                repeat_replace_src(J, plan->inner, inner);
+            }
             else if (plan->leaf != ~0u)
                repeat_replace_src(J, plan->leaf, leaf);
          }
@@ -892,6 +1141,7 @@ remove_W_if_present(struct spill_ctx *ctx, unsigned v)
 struct candidate {
    unsigned node;
    dist_t dist;
+   uint8_t tier;
 };
 
 /*
@@ -914,10 +1164,322 @@ keep_in_registers(const struct spill_ctx *ctx, unsigned node)
    return ctx->remat_only && !ctx->remat[node];
 }
 
+static bool
+is_remat_only_alu(const struct spill_ctx *ctx, unsigned node)
+{
+   const agx_instr *I = ctx->repeat[node];
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
+      return false;
+
+   unsigned remat_src = ~0u;
+   agx_foreach_ssa_src(I, s) {
+      unsigned v = I->src[s].value;
+      if (!ctx->remat[v])
+         return false;
+      if (remat_src != ~0u && remat_src != v)
+         return false;
+      remat_src = v;
+   }
+   return true;
+}
+
+static inline dist_t
+candidate_next_use_dist(const struct spill_ctx *ctx, bool use_entry_nu,
+                        unsigned v)
+{
+   if (use_entry_nu)
+      return search_next_uses(&ctx->blocks[ctx->block->index].next_use_in, v);
+
+   assert(ctx->next_uses != NULL);
+   const dist_t nu = ctx->next_uses[v];
+   if (nu == DIST_INFINITY)
+      return DIST_INFINITY;
+   return nu >= ctx->ip ? nu - ctx->ip : 0;
+}
+
+static bool
+is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
+                          dist_t node_dist, bool use_entry_nu)
+{
+   if (ctx->remat_only || node_dist == 0)
+      return false;
+
+   const agx_instr *I = ctx->repeat[node];
+   if (!I)
+      return false;
+
+   const bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+   const struct spill_block *sb = &ctx->blocks[ctx->block->index];
+   const bool in_loop = sb->in_loop;
+   const bool cross_block = node_dist >= sb->cycles - ctx->ip;
+   if ((!in_loop || node_dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
+       !is_load && I->op != AGX_OPCODE_COLLECT &&
+       is_remat_alu_tree(ctx, node))
+      return true;
+
+   if (is_load) {
+      int16_t offset;
+      if (!ctx->allow_repeat_load_evict ||
+          (in_loop && node_dist < AGX_SPILL_LOOP_EXIT_PENALTY) ||
+          !I->memory_can_reorder || I->memory_is_packed ||
+          ctx->shader->uniforms_written ||
+          !remat_load_offset(I, ctx->repeat_comp[node], &offset))
+         return false;
+   }
+
+   /* Prefer evicting a repeatable pure ALU or reorderable load over spilling a
+    * non-repeatable value when every non-remat SSA source is either itself
+    * remat-derived (for ALU) or a single live register in W with a closer next
+    * use so reload_by_repeat can recompute it without scratch. */
+   unsigned non_remat_srcs = 0;
+   unsigned remat_alu_srcs = 0;
+   unsigned repeated_alu_srcs = 0;
+   unsigned remat_srcs = 0;
+   unsigned remat_seen[2] = {~0u, ~0u};
+   agx_foreach_ssa_src(I, s) {
+      unsigned v = I->src[s].value;
+      if (ctx->remat[v]) {
+         if (v != remat_seen[0] && v != remat_seen[1]) {
+            if (remat_srcs == ARRAY_SIZE(remat_seen))
+               return false;
+            remat_seen[remat_srcs++] = v;
+         }
+         continue;
+      }
+      if (!is_load && is_remat_only_alu(ctx, v)) {
+         remat_alu_srcs++;
+         continue;
+      }
+      if (!BITSET_TEST(ctx->W, v)) {
+         const agx_instr *J = !is_load && I->op != AGX_OPCODE_COLLECT ? ctx->repeat[v] : NULL;
+         if (!J || J->op == AGX_OPCODE_DEVICE_LOAD || J->op == AGX_OPCODE_COLLECT)
+            return false;
+         unsigned j_live = ~0u;
+         unsigned j_remat = ~0u;
+         bool j_uses_k = false;
+         bool j_ok = true;
+         agx_foreach_ssa_src(J, js) {
+            unsigned jv = J->src[js].value;
+            if (ctx->remat[jv]) {
+               if (j_uses_k || (j_remat != ~0u && j_remat != jv)) {
+                  j_ok = false;
+                  break;
+               }
+               j_remat = jv;
+               continue;
+            }
+            if (j_live != ~0u && j_live != jv) {
+               j_ok = false;
+               break;
+            }
+            if (!BITSET_TEST(ctx->W, jv)) {
+               if (j_remat != ~0u) {
+                  j_ok = false;
+                  break;
+               }
+               /* Also allow 2-hop pure ALU J -> K -> leaf in W (matches plan->inner). */
+               const agx_instr *K = !in_loop ? ctx->repeat[jv] : NULL;
+               if (!K || K->op == AGX_OPCODE_DEVICE_LOAD || K->op == AGX_OPCODE_COLLECT) {
+                  j_ok = false;
+                  break;
+               }
+               unsigned k_live = ~0u;
+               unsigned k_remat = ~0u;
+               bool k_ok = true;
+               agx_foreach_ssa_src(K, ks) {
+                  unsigned kv = K->src[ks].value;
+                  if (ctx->remat[kv]) {
+                     if (k_remat != ~0u && k_remat != kv) {
+                        k_ok = false;
+                        break;
+                     }
+                     k_remat = kv;
+                     continue;
+                  }
+                  if (k_live != ~0u && k_live != kv) {
+                     k_ok = false;
+                     break;
+                  }
+                  const dist_t kv_dist =
+                     candidate_next_use_dist(ctx, use_entry_nu, kv);
+                  const bool k_nearby =
+                     node_dist < 256 &&
+                     kv_dist < 256 &&
+                     kv_dist < node_dist + 96;
+                  if (!BITSET_TEST(ctx->W, kv) ||
+                      (cross_block && ctx->last_use_blk[kv] < ctx->last_use_blk[node]) ||
+                      (kv_dist >= node_dist && !k_nearby)) {
+                     k_ok = false;
+                     break;
+                  }
+                  k_live = kv;
+               }
+               if (!k_ok || k_live == ~0u) {
+                  j_ok = false;
+                  break;
+               }
+               j_uses_k = true;
+               j_live = k_live;
+               continue;
+            }
+            const dist_t jv_dist =
+               candidate_next_use_dist(ctx, use_entry_nu, jv);
+            const bool j_nearby =
+               !in_loop && node_dist < 256 &&
+               jv_dist < node_dist + 32 &&
+               jv_dist < 256;
+            if ((cross_block && ctx->last_use_blk[jv] < ctx->last_use_blk[node]) ||
+                (jv_dist >= node_dist && !j_nearby)) {
+               j_ok = false;
+               break;
+            }
+            j_live = jv;
+         }
+         if (!j_ok || j_live == ~0u)
+            return false;
+         repeated_alu_srcs++;
+         non_remat_srcs++;
+         continue;
+      }
+      const dist_t v_dist = candidate_next_use_dist(ctx, use_entry_nu, v);
+      const bool v_nearby =
+         !in_loop && !is_load && I->op != AGX_OPCODE_COLLECT &&
+         node_dist < 256 &&
+         v_dist < node_dist + 32 &&
+         v_dist < 256;
+      if ((cross_block && ctx->last_use_blk[v] < ctx->last_use_blk[node]) ||
+          (v_dist >= node_dist && !v_nearby))
+         return false;
+      non_remat_srcs++;
+   }
+
+   if (is_load && non_remat_srcs > 0)
+      return false;
+
+   /* can_reload_by_repeat supports at most one repeated ALU operand; a binary
+    * ALU op may combine one live register source with one repeated ALU or
+    * second live source outside loops. */
+   const unsigned max_alu_srcs =
+      (!in_loop && !is_load && I->op == AGX_OPCODE_FADD &&
+       node_dist < 256 && ctx->k <= 144) ? 2u : 1u;
+   return non_remat_srcs <= max_alu_srcs &&
+          (remat_alu_srcs + repeated_alu_srcs) <= 1 &&
+          (non_remat_srcs + remat_alu_srcs) <= max_alu_srcs &&
+          (remat_srcs + remat_alu_srcs + repeated_alu_srcs) <= 2;
+}
+
+/*
+ * On AGX3, a read-only device_load outside loops whose address operands are
+ * strictly uniform/immediate (zero SSA sources) can always be reloaded by
+ * repeating the load without any temporary register room or register-source
+ * dependency. Prefer evicting such loads (with dist > 0) ahead of values that
+ * must spill to scratch, while still evicting source-free remats first.
+ */
+static uint8_t
+is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
+{
+   if (!ctx->allow_repeat_load_evict || dist == 0 || dist == DIST_INFINITY ||
+       ctx->remat[v] != NULL)
+      return 0;
+
+   const agx_instr *L = ctx->repeat[v];
+   if (!L)
+      return 0;
+
+   const struct spill_block *sb = spill_block(ctx, ctx->block);
+   if ((!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
+       L->op != AGX_OPCODE_DEVICE_LOAD && L->op != AGX_OPCODE_COLLECT &&
+       is_remat_alu_tree(ctx, v))
+      return 1;
+
+   if (sb->in_loop)
+      return 0;
+
+   if (L->op == AGX_OPCODE_DEVICE_LOAD) {
+      int16_t off;
+      if (!remat_load_offset(L, ctx->repeat_comp[v], &off))
+         return 0;
+      agx_foreach_ssa_src(L, s)
+         return 0;
+      return 1;
+   }
+
+   if (L->op == AGX_OPCODE_COLLECT) {
+      unsigned load_src = ~0u;
+      unsigned remat_src = ~0u;
+      agx_foreach_ssa_src(L, s) {
+         unsigned sv = L->src[s].value;
+         if (ctx->remat[sv]) {
+            if (remat_src != ~0u && remat_src != sv)
+               return 0;
+            remat_src = sv;
+            continue;
+         }
+         if (load_src == sv)
+            continue;
+         if (load_src != ~0u)
+            return 0;
+         const agx_instr *J = ctx->repeat[sv];
+         if (!J)
+            return 0;
+         if (J->op == AGX_OPCODE_DEVICE_LOAD) {
+            int16_t joff;
+            if (!J->memory_can_reorder || J->memory_is_packed ||
+                ctx->shader->uniforms_written ||
+                !remat_load_offset(J, ctx->repeat_comp[sv], &joff))
+               return 0;
+            agx_foreach_ssa_src(J, js)
+               return 0;
+            load_src = sv;
+         } else {
+            if (J->op == AGX_OPCODE_COLLECT)
+               return 0;
+            unsigned missing = ~0u;
+            unsigned nssa = 0;
+            agx_foreach_ssa_src(J, js) {
+               missing = J->src[js].value;
+               nssa++;
+            }
+            if (nssa != 1 || ctx->remat[missing])
+               return 0;
+            const agx_instr *K = ctx->repeat[missing];
+            int16_t koff;
+            if (!K || K->op != AGX_OPCODE_DEVICE_LOAD ||
+                !K->memory_can_reorder || K->memory_is_packed ||
+                ctx->shader->uniforms_written ||
+                !remat_load_offset(K, ctx->repeat_comp[missing], &koff))
+               return 0;
+            agx_foreach_ssa_src(K, ks)
+               return 0;
+            load_src = sv;
+         }
+      }
+      return load_src != ~0u ? 2 : 0;
+   }
+
+   return 0;
+}
+
+static uint8_t
+candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
+                        bool use_entry_nu)
+{
+   if (ctx->remat[node] != NULL && dist > 0)
+      return 3;
+
+   const uint8_t repeat_load = is_source_free_repeat_load(ctx, node, dist);
+   if (repeat_load == 1)
+      return 2;
+   if (repeat_load == 2 ||
+       is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
+      return 1;
+
+   return 0;
+}
+
 static int
 cmp_dist(const void *left_, const void *right_, void *ctx_)
 {
-   struct spill_ctx *ctx = ctx_;
    const struct candidate *left = left_;
    const struct candidate *right = right_;
 
@@ -929,11 +1491,8 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
     * depend on hash-table iteration order or qsort instability and prefer
     * keeping more recently defined inner values over older outer values.
     */
-   bool remat_left = ctx->remat[left->node] != NULL && left->dist > 0;
-   bool remat_right = ctx->remat[right->node] != NULL && right->dist > 0;
-
-   if (remat_left != remat_right)
-      return remat_left ? 1 : -1;
+   if (left->tier != right->tier)
+      return (left->tier > right->tier) - (left->tier < right->tier);
    else if (left->dist != right->dist)
       return (left->dist > right->dist) - (left->dist < right->dist);
    else
@@ -963,9 +1522,11 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    BITSET_FOREACH_SET(i, ctx->W, ctx->n) {
       assert(j < ctx->nW);
 
+      const dist_t dist = ctx->next_uses[i] - ctx->ip;
       candidates[j++] = (struct candidate){
          .node = i,
-         .dist = ctx->next_uses[i] - ctx->ip,
+         .dist = dist,
+         .tier = candidate_eviction_tier(ctx, i, dist, false),
       };
    }
 
@@ -1494,6 +2055,33 @@ min_algorithm(struct spill_ctx *ctx)
  * the loop. Rematerializable values are evicted first, so they count only
  * where an instruction reads or writes them.
  */
+
+static bool
+is_evictable_post_loop_repeat(const struct spill_ctx *ctx, unsigned v,
+                              dist_t next_use_out)
+{
+   if (!ctx->allow_repeat_load_evict ||
+       next_use_out < AGX_SPILL_LOOP_EXIT_PENALTY)
+      return false;
+
+   unsigned tree[AGX_REMAT_TREE_MAX_ALU];
+   uint8_t len = 0;
+   if (plan_remat_alu_tree(ctx, v, 0, tree, &len))
+      return true;
+
+   const agx_instr *L = ctx->repeat[v];
+   if (!L || L->op != AGX_OPCODE_DEVICE_LOAD)
+      return false;
+   int16_t off;
+   if (!L->memory_can_reorder || L->memory_is_packed ||
+       ctx->shader->uniforms_written ||
+       !remat_load_offset(L, ctx->repeat_comp[v], &off))
+      return false;
+   agx_foreach_ssa_src(L, s)
+      return false;
+   return true;
+}
+
 static unsigned
 loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
 {
@@ -1536,10 +2124,13 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
       if (block->index > last)
          break;
 
+      const struct spill_block *sb = spill_block(ctx, block);
       memset(live, 0, BITSET_BYTES(ctx->n));
       unsigned count = 0;
       U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
-         if (v < ctx->n && !BITSET_TEST(through, v) && !ctx->remat[v]) {
+         if (v < ctx->n && !BITSET_TEST(through, v) && !ctx->remat[v] &&
+             !is_evictable_post_loop_repeat(
+                ctx, v, search_next_uses(&sb->next_use_out, v))) {
             BITSET_SET(live, v);
             count += node_size(ctx, v);
          }
@@ -1613,7 +2204,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    foreach_next_use(&sb->next_use_in, i, dist) {
       assert(j < nP);
-      candidates[j++] = (struct candidate){.node = i, .dist = dist};
+      candidates[j++] = (struct candidate){
+         .node = i,
+         .dist = dist,
+         .tier = candidate_eviction_tier(ctx, i, dist, true),
+      };
    }
 
    assert(j == nP);
@@ -1701,8 +2296,20 @@ compute_w_entry(struct spill_ctx *ctx)
          insert_W(ctx, i);
          sb->W_entry[sb->nW_entry++] = i;
       } else if (freq[i]) {
-         candidates[j++] = (struct candidate){.node = i, .dist = dist};
+         candidates[j++] = (struct candidate){
+            .node = i,
+            .dist = dist,
+         };
       }
+   }
+
+   /* Compute candidate eviction tiers only after all all-predecessor values
+    * have been inserted into ctx->W, so operand membership checks see the full
+    * entry register set.
+    */
+   for (unsigned i = 0; i < j; ++i) {
+      candidates[i].tier = candidate_eviction_tier(
+         ctx, candidates[i].node, candidates[i].dist, true);
    }
 
    agx_foreach_phi_in_block(ctx->block, I) {
@@ -1748,6 +2355,7 @@ compute_w_entry(struct spill_ctx *ctx)
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
          .dist = dist,
+         .tier = 0,
       };
    }
 
@@ -1824,7 +2432,6 @@ struct block_local_defs {
 
 /* Braun & Hack Section 4.1: penalize loop-exit edges so spilling inside a hot
  * loop evicts outer/post-loop values ahead of loop-carried inner values. */
-#define AGX_SPILL_LOOP_EXIT_PENALTY 10000u
 #define AGX_SPILL_MAX_DIST (DIST_INFINITY / 2u)
 
 static inline dist_t
@@ -2324,6 +2931,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **uniform_vec = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
+   uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
 
    agx_foreach_instr_global(ctx, I) {
       if (can_remat(ctx, I))
@@ -2339,7 +2947,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.
        */
-      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I)) {
+      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
          repeat[I->dest[0].value] = I;
       } else if (I->op == AGX_OPCODE_SPLIT &&
                  I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
@@ -2368,6 +2976,20 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    struct spill_block *blocks =
       rzalloc_array(memctx, struct spill_block, ctx->num_blocks);
 
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_src(I, src) {
+            unsigned v = I->src[src].value;
+            if (v < ctx->alloc)
+               last_use_blk[v] = MAX2(last_use_blk[v], (uint32_t)block->index);
+         }
+      }
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+         if (lv < ctx->alloc)
+            last_use_blk[lv] = MAX2(last_use_blk[lv], (uint32_t)block->index);
+      }
+   }
+
    /* Step 1. Compute global next-use distances */
    global_next_use_distances(ctx, memctx, blocks);
    validate_next_use_info(ctx, blocks);
@@ -2383,6 +3005,21 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    unsigned *freq = rzalloc_array(memctx, unsigned, n);
    struct candidate *candidates = ralloc_array(memctx, struct candidate, n);
 
+   bool has_loop = false;
+   agx_foreach_block(ctx, block)
+      has_loop |= block->loop_header;
+
+   /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
+    * values that must spill to scratch. Skip vertex shaders (whose no-preamble
+    * path relies on spills to trigger preamble retry) and optional looped
+    * sampled-compute caps (which fall back to 0 spills when capped spills are
+    * excessive).
+    */
+   const bool allow_repeat_load_evict =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && !remat_only &&
+      ctx->stage != MESA_SHADER_VERTEX &&
+      (!ctx->sampled_cap_applied || !has_loop);
+
    agx_foreach_block(ctx, block) {
       memset(W, 0, BITSET_BYTES(n));
       memset(S, 0, BITSET_BYTES(n));
@@ -2396,7 +3033,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .remat = remat,
          .repeat = repeat,
          .repeat_comp = repeat_comp,
-         .next_uses = next_uses,
+         .last_use_blk = last_use_blk,
+         .next_uses = NULL,
          .local_nu = local_nu,
          .freq = freq,
          .candidates = candidates,
@@ -2407,10 +3045,12 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .S = S,
          .spill_base = n,
          .remat_only = remat_only,
+         .allow_repeat_load_evict = allow_repeat_load_evict,
       };
 
       compute_w_entry(&sctx);
       compute_s_entry(&sctx);
+      sctx.next_uses = next_uses;
       min_algorithm(&sctx);
    }
 

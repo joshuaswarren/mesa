@@ -593,3 +593,513 @@ TEST_F(SpillRepeatPair, LoopExitPenaltyProtectsHotLoopValues)
    EXPECT_EQ(loop_fills, 0u);
    EXPECT_GE(exit_fills, 1u);
 }
+
+
+TEST_F(SpillRepeatPair, RepeatsBfiAndIcmpOnAgx3)
+{
+   /* AGX3 repeats BFI, ICMP, and ROUNDEVEN instead of spilling to scratch. */
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index bfi_v = agx_bfi(b, s, c, agx_immediate(8), 0);
+   agx_index icmp_v = agx_icmp(b, s, agx_immediate(7), AGX_ICOND_ULT, false);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* s(2) + c(2) + q[4](8) + bfi_v(2) + icmp_v(1) + peak[2](4) = 19h > 16h;
+    * evicting bfi_v + icmp_v leaves 16h so nothing non-repeatable spills. */
+   agx_index peak[2] = { leaf(30), leaf(31) };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   agx_unit_test(b, bfi_v);
+   agx_unit_test(b, icmp_v);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsCollectFromLiveScalarsOnAgx3)
+{
+   /* When a multi-component COLLECT is evicted under pressure but its scalar
+    * components remain in registers, AGX3 reloads it by repeating the COLLECT
+    * rather than spilling and filling a vector scratch slot. */
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, vec, 2);
+   col->src[0] = s;
+   col->src[1] = c;
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* s(2) + c(2) + q[4](8) + vec(4) + peak[2](4) = 20h > 16h; evicting vec(4)
+    * leaves 16h, then local_store consumes vec and reloads it by repeating COLLECT. */
+   agx_index peak[2] = { leaf(30), leaf(31) };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   agx_local_store(b, vec, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index v : q)
+      agx_unit_test(b, v);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadBeforeNonRepeatableOnAgx3)
+{
+   /* A source-free read-only device_load outside loops can always be reloaded
+    * by repeating the load without register dependencies. Under pressure on
+    * AGX3, evict it ahead of a farther non-repeatable value so nothing spills
+    * to scratch. */
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   /* rload(2) + q[0..6](14) + peak(2) = 18h > 16h. q[6] is used after rload,
+    * so plain next-use distance would spill q[6] instead of evicting rload. */
+   agx_unit_test(b, rload);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, rload);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
+{
+   /* AGX2 preserves baseline next-use eviction order. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   agx_unit_test(b, rload);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, rload);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GE(n.stores, 1u);
+   EXPECT_GE(n.fills, 1u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsRematAluTreeOnAgx3)
+{
+   /* A small pure-ALU DAG rooted solely in rematerializable ops (get_sr +
+    * uniforms) can be evicted under pressure and recomputed on reload without
+    * spilling to scratch. */
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index u1 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index u2 = agx_mov(b, agx_uniform(2, AGX_SIZE_16));
+   agx_index base = agx_iadd(b, sr, agx_uniform(4, AGX_SIZE_32), 0);
+   agx_index shifted = agx_temp(b->shader, AGX_SIZE_32);
+   agx_iadd_to(b, shifted, agx_immediate(0), base, 1);
+   agx_index combined = agx_or(b, u1, shifted);
+   agx_index tree_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmpsel_to(b, tree_val, u2, agx_immediate(0), base, combined,
+                  AGX_ICOND_UEQ);
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   /* tree_val(2) + q[0..6](14) + peak(2) = 18h > 16h. q[6] is used after
+    * tree_val, so evicting tree_val avoids spilling q[6] to scratch. */
+   agx_unit_test(b, tree_val);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, tree_val);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsSourceFreeCollectOfDeviceLoadOnAgx3)
+{
+   /* A 64-bit descriptor pair built from a source-free reorderable device_load
+    * zero-extended with a rematerializable zero half can be evicted and
+    * reloaded by repeating the load + mov + collect with zero scratch. */
+   agx_index ld_h = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *ld = agx_device_load_to(b, ld_h, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(4), AGX_FORMAT_I16, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   agx_index lo = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, lo, ld_h);
+   agx_index hi = agx_mov_imm(b, 32, 0);
+   agx_index pair = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, pair, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+
+   agx_index q[5];
+   for (unsigned i = 0; i < 5; ++i)
+      q[i] = leaf(4 + i);
+
+   /* pair(4) + q[0..4](10) + peak[0..1](4) = 18h > 16h. Evicting pair(4)
+    * leaves room for q and peak; pair is then reloaded by repeating the load
+    * and collect after q[0..2] die so reload room >= 4h. */
+   agx_local_store(b, pair, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+   agx_index peak0 = leaf(30), peak1 = leaf(31);
+   agx_unit_test(b, peak0);
+   agx_unit_test(b, peak1);
+   for (unsigned i = 0; i < 3; ++i)
+      agx_unit_test(b, q[i]);
+   agx_local_store(b, pair, agx_immediate(0), agx_immediate(0),
+                   AGX_FORMAT_I32, 0x3);
+   agx_unit_test(b, q[3]);
+   agx_unit_test(b, q[4]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, DeepAluDagBoundsRematTreeSearch)
+{
+   /* A deep binary-ALU DAG rooted in non-rematerializable leaves must stop
+    * recursing once depth reaches AGX_REMAT_TREE_MAX_ALU instead of exploring
+    * exponential paths before returning false. */
+   agx_index vals[40];
+   vals[0] = leaf(0);
+   vals[1] = leaf(1);
+   for (unsigned i = 2; i < ARRAY_SIZE(vals); ++i)
+      vals[i] = agx_fadd(b, vals[i - 1], vals[i - 2]);
+   for (unsigned i = ARRAY_SIZE(vals); i-- > 0;)
+      agx_unit_test(b, vals[i]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GT(n.stores, 0u);
+   EXPECT_GT(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, InLoopSourceFreeLoadNotEvictedBeforePostLoopValue)
+{
+   /* Inside a loop, a hot loop-used source-free device_load must not be
+    * promoted to tier 1 ahead of a cold post-loop non-repeatable value, or the
+    * spiller would push global loads into the loop body. */
+   b->shader->any_cf = true;
+   agx_block *entry = b->cursor.block;
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_index keep[5];
+   for (unsigned i = 0; i < 5; ++i)
+      keep[i] = leaf(2 + i);
+
+   b->cursor = agx_after_block(hdr);
+   /* Define cold inside the loop so it is in W at the pressure spike and
+    * competes directly with rload in limit() inside the loop body. */
+   agx_index cold = leaf(1);
+   agx_index spike0 = leaf(20);
+   agx_index spike1 = leaf(21);
+   agx_unit_test(b, spike0);
+   agx_unit_test(b, spike1);
+   agx_unit_test(b, rload);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, cold);
+
+   spill();
+
+   unsigned loop_loads = 0, loop_fills = 0, exit_fills = 0;
+   agx_foreach_instr_in_block(hdr, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loop_loads++;
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         loop_fills++;
+   }
+   agx_foreach_instr_in_block(exit_blk, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         exit_fills++;
+   }
+   EXPECT_EQ(loop_loads, 0u);
+   EXPECT_EQ(loop_fills, 0u);
+   EXPECT_GE(exit_fills, 1u);
+}
+
+TEST_F(SpillRepeatPair, VertexShaderDoesNotPromoteSourceFreeLoad)
+{
+   /* Vertex shaders disable allow_repeat_load_evict so their no-preamble path
+    * preserves spill-driven preamble retries; source-free device_loads must
+    * not bypass that guard via is_cheap_repeat_candidate(). */
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   agx_unit_test(b, rload);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, rload);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GE(n.stores, 1u);
+   EXPECT_GE(n.fills, 1u);
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 1u);
+}
+
+TEST_F(SpillRepeatPair, MergeBlockWEntryUsesEntryNextUseDistances)
+{
+   /* In a merge block, compute_w_entry() sorts partial-predecessor candidates
+    * before min_algorithm() populates ctx->next_uses[]. Make the preceding
+    * block long so stale ctx->next_uses[s] would exceed the nearby threshold
+    * and misclassify v = fadd(s, u(2)) as non-repeatable instead of keeping
+    * the non-repeatable candidate b_val in W_entry(join). */
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0);
+   agx_index v = agx_fadd(b, s, u(2));
+   agx_index b_val = leaf(10);
+   agx_index a[6];
+   for (unsigned i = 0; i < 6; ++i)
+      a[i] = leaf(4 + i);
+
+   /* left keeps {s, a[0..5], v} in W_exit (evicting b_val). */
+   b->cursor = agx_after_block(left);
+   agx_unit_test(b, v);
+   agx_unit_test(b, s);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, a[i]);
+
+   /* right keeps {s, a[0..5], b_val} in W_exit without touching s, padding its
+    * cycle count > 40 so stale next_uses[s] after right would look far away. */
+   b->cursor = agx_after_block(right);
+   agx_unit_test(b, b_val);
+   for (unsigned i = 0; i < 40; ++i)
+      agx_unit_test(b, a[0]);
+   for (unsigned i = 1; i < 6; ++i)
+      agx_unit_test(b, a[i]);
+
+   /* join uses s at dist 0 (and keeps s live past v), so s has dist 0 <
+    * dist(v) = 2 in join->next_use_in; v is tier 1 and b_val (tier 0) must win
+    * the single remaining slot in W_entry(join). */
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, s);
+   agx_unit_test(b, a[0]);
+   agx_unit_test(b, v);
+   for (unsigned i = 1; i < 6; ++i)
+      agx_unit_test(b, a[i]);
+   agx_unit_test(b, b_val);
+   agx_unit_test(b, s);
+
+   spill();
+
+   unsigned join_fills = 0, join_fadd = 0, right_stores = 0;
+   agx_foreach_instr_in_block(join, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         join_fills++;
+      if (I->op == AGX_OPCODE_FADD)
+         join_fadd++;
+   }
+   agx_foreach_instr_in_block(right, I) {
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+         right_stores++;
+   }
+   EXPECT_EQ(join_fills, 0u);
+   EXPECT_EQ(right_stores, 0u);
+   EXPECT_GE(join_fadd, 1u);
+}
+
+TEST_F(SpillRepeatPair, MultiRematAndNestedCollectNotPromoted)
+{
+   /* A COLLECT combining a source-free device_load with >= 2 distinct remat
+    * sources exceeds repeat_plan::operands[2] and cannot reload by repeat, so
+    * it must not be promoted to tier 1 ahead of a farther non-repeatable value. */
+   {
+      agx_index ld_h = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *ld = agx_device_load_to(b, ld_h, agx_uniform(0, AGX_SIZE_64),
+                                         agx_immediate(4), AGX_FORMAT_I16, 0x1,
+                                         0, false);
+      ld->memory_can_reorder = true;
+      agx_index k0 = agx_mov_imm(b, 16, 1);
+      agx_index k1 = agx_mov_imm(b, 16, 2);
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_16, 3);
+      agx_instr *col = agx_collect_to(b, vec, 3);
+      col->src[0] = ld_h;
+      col->src[1] = k0;
+      col->src[2] = k1;
+
+      agx_index q[6];
+      for (unsigned i = 0; i < 6; ++i)
+         q[i] = leaf(4 + i);
+
+      /* vec(4) + q[0..5](12) + peak(2) = 18h > 16h. vec is used before q[5],
+       * so without false tier-1 promotion q[5](2) spills and vec stays live. */
+      agx_local_store(b, vec, agx_immediate(0), agx_immediate(0),
+                      AGX_FORMAT_I16, 0x7);
+      agx_index peak = leaf(30);
+      agx_unit_test(b, peak);
+      for (unsigned i = 0; i < 5; ++i)
+         agx_unit_test(b, q[i]);
+      agx_local_store(b, vec, agx_immediate(0), agx_immediate(0),
+                      AGX_FORMAT_I16, 0x7);
+      agx_unit_test(b, q[5]);
+
+      spill();
+
+      unsigned vec_spills = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory &&
+             agx_channels(I->dest[0]) > 1)
+            vec_spills++;
+      }
+      EXPECT_EQ(vec_spills, 0u);
+   }
+
+   /* Likewise, a nested COLLECT wrapping a source-free device_load is rejected
+    * by repeat_alu_source() and must not be promoted to tier 1. */
+   {
+      ralloc_free(mem);
+      mem = ralloc_context(NULL);
+      b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index ld_h = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *ld = agx_device_load_to(b, ld_h, agx_uniform(0, AGX_SIZE_64),
+                                         agx_immediate(4), AGX_FORMAT_I16, 0x1,
+                                         0, false);
+      ld->memory_can_reorder = true;
+      agx_index inner = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *icol = agx_collect_to(b, inner, 1);
+      icol->src[0] = ld_h;
+      agx_index k0 = agx_mov_imm(b, 16, 0);
+      agx_index outer = agx_vec_temp(b->shader, AGX_SIZE_16, 2);
+      agx_instr *ocol = agx_collect_to(b, outer, 2);
+      ocol->src[0] = inner;
+      ocol->src[1] = k0;
+
+      agx_index q[7];
+      for (unsigned i = 0; i < 7; ++i)
+         q[i] = leaf(4 + i);
+
+      /* outer(2) + q[0..6](14) + peak(2) = 18h > 16h. outer is used before
+       * q[6], so without false tier-1 promotion q[6] spills and outer stays. */
+      agx_local_store(b, outer, agx_immediate(0), agx_immediate(0),
+                      AGX_FORMAT_I16, 0x3);
+      agx_index peak = leaf(30);
+      agx_unit_test(b, peak);
+      for (unsigned i = 0; i < 6; ++i)
+         agx_unit_test(b, q[i]);
+      agx_local_store(b, outer, agx_immediate(0), agx_immediate(0),
+                      AGX_FORMAT_I16, 0x3);
+      agx_unit_test(b, q[6]);
+
+      spill();
+
+      unsigned vec_spills = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory &&
+             agx_channels(I->dest[0]) > 1)
+            vec_spills++;
+      }
+      EXPECT_EQ(vec_spills, 0u);
+   }
+}
