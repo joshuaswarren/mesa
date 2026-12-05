@@ -34,7 +34,8 @@
 static nir_def *
 strip_mov(nir_def *def)
 {
-   while (def && nir_def_instr(def)->type == nir_instr_type_alu) {
+   while (def && def->num_components == 1 &&
+          nir_def_instr(def)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
       if (alu->op == nir_op_mov && alu->src[0].src.ssa->num_components == 1) {
          def = alu->src[0].src.ssa;
@@ -49,7 +50,7 @@ static bool
 is_const_u32(nir_def *def, uint32_t expected)
 {
    def = strip_mov(def);
-   return def && def->num_components == 1 &&
+   return def && def->num_components == 1 && def->bit_size == 32 &&
           nir_src_is_const(nir_src_for_ssa(def)) &&
           nir_src_as_uint(nir_src_for_ssa(def)) == expected;
 }
@@ -60,14 +61,15 @@ is_const_u32_alu_src(const nir_alu_src *asrc, uint32_t expected)
    if (!asrc->src.ssa)
       return false;
    nir_scalar s = nir_scalar_resolved(asrc->src.ssa, asrc->swizzle[0]);
-   return nir_scalar_is_const(s) && nir_scalar_as_uint(s) == expected;
+   return s.def->bit_size == 32 && nir_scalar_is_const(s) &&
+          nir_scalar_as_uint(s) == expected;
 }
 
 static bool
 match_sysval_comp(nir_def *def, nir_intrinsic_op op, unsigned comp)
 {
    def = strip_mov(def);
-   if (!def)
+   if (!def || def->num_components != 1 || def->bit_size != 32)
       return false;
 
    if (nir_def_instr(def)->type == nir_instr_type_intrinsic) {
@@ -96,11 +98,16 @@ match_sysval_alu_src(const nir_alu_src *asrc, nir_intrinsic_op op, unsigned comp
    nir_def *src = asrc->src.ssa;
    if (!src)
       return false;
-   if (nir_def_instr(src)->type == nir_instr_type_intrinsic &&
-       nir_instr_as_intrinsic(nir_def_instr(src))->intrinsic == op &&
-       asrc->swizzle[0] == comp)
+   nir_scalar s = nir_scalar_resolved(src, asrc->swizzle[0]);
+   if (!s.def || s.def->bit_size != 32)
+      return false;
+   if (nir_def_instr(s.def)->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(nir_def_instr(s.def))->intrinsic == op &&
+       s.comp == comp)
       return true;
-   return match_sysval_comp(src, op, comp);
+   if (s.def->num_components != 1)
+      return false;
+   return match_sysval_comp(s.def, op, comp);
 }
 
 static bool
@@ -154,7 +161,8 @@ match_wg_id_x_src(const nir_alu_src *asrc)
       return true;
 
    nir_def *def = strip_mov(asrc->src.ssa);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   if (!def || def->num_components != 1 || def->bit_size != 32 ||
+       nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
@@ -185,13 +193,16 @@ static bool
 match_iadd_const(nir_def *def, nir_def *base, uint32_t step)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   base = strip_mov(base);
+   if (!def || def->num_components != 1 || def->bit_size != 32 ||
+       !base || base->num_components != 1 || base->bit_size != 32 ||
+       nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
    if (alu->op != nir_op_iadd)
       return false;
    for (unsigned s = 0; s < 2; s++) {
-      if (strip_mov(alu->src[s].src.ssa) == strip_mov(base) &&
+      if (strip_mov(alu->src[s].src.ssa) == base &&
           is_const_u32_alu_src(&alu->src[1 - s], step))
          return true;
    }
@@ -203,17 +214,24 @@ static bool
 match_u32_byte_offset(nir_def *off, nir_def **idx_out)
 {
    off = strip_mov(off);
-   if (!off || nir_def_instr(off)->type != nir_instr_type_alu)
+   if (!off || off->num_components != 1 || off->bit_size != 32 ||
+       nir_def_instr(off)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(off));
    if (alu->op == nir_op_ishl && is_const_u32_alu_src(&alu->src[1], 2)) {
-      *idx_out = strip_mov(alu->src[0].src.ssa);
+      nir_def *idx = strip_mov(alu->src[0].src.ssa);
+      if (!idx || idx->num_components != 1 || idx->bit_size != 32)
+         return false;
+      *idx_out = idx;
       return true;
    }
    if (alu->op == nir_op_imul || alu->op == nir_op_amul) {
       for (unsigned s = 0; s < 2; s++) {
          if (is_const_u32_alu_src(&alu->src[s], 4)) {
-            *idx_out = strip_mov(alu->src[1 - s].src.ssa);
+            nir_def *idx = strip_mov(alu->src[1 - s].src.ssa);
+            if (!idx || idx->num_components != 1 || idx->bit_size != 32)
+               return false;
+            *idx_out = idx;
             return true;
          }
       }
@@ -270,7 +288,8 @@ match_single_loop_phi(nir_loop *loop, nir_phi_instr **phi_out,
 /* Match `if (cond) break;` (or `if (!cond) {} else { break; }`) and return
  * `cond` that triggers the break. */
 static bool
-match_break_if(nir_if *nif, nir_def **break_cond_out, bool *negated_out)
+match_break_if(nir_if *nif, nir_def **break_cond_out, bool *negated_out,
+               nir_block **break_blk_out)
 {
    nir_block *tb = nir_if_first_then_block(nif);
    nir_block *eb = nir_if_first_else_block(nif);
@@ -286,11 +305,15 @@ match_break_if(nir_if *nif, nir_def **break_cond_out, bool *negated_out)
    if (t_brk && e_emp) {
       *break_cond_out = strip_mov(nif->condition.ssa);
       *negated_out = false;
+      if (break_blk_out)
+         *break_blk_out = tb;
       return true;
    }
    if (e_brk && t_emp) {
       *break_cond_out = strip_mov(nif->condition.ssa);
       *negated_out = true;
+      if (break_blk_out)
+         *break_blk_out = eb;
       return true;
    }
    return false;
@@ -306,21 +329,24 @@ match_iv_ge_bound(nir_def *cond, bool neg, nir_def *iv, nir_def **bound_out)
       neg = !neg;
       cond = strip_mov(nir_instr_as_alu(nir_def_instr(cond))->src[0].src.ssa);
    }
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1 ||
+       nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+   if (!neg) {
+      if (alu->op != nir_op_ige && alu->op != nir_op_uge)
+         return false;
+   } else {
+      if (alu->op != nir_op_ilt && alu->op != nir_op_ult)
+         return false;
+   }
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
+   if (s0 != iv || !s1 || s1->num_components != 1 || s1->bit_size != 32)
+      return false;
 
-   if (!neg && (alu->op == nir_op_ige || alu->op == nir_op_uge) && s0 == iv) {
-      *bound_out = s1;
-      return true;
-   }
-   if (neg && (alu->op == nir_op_ilt || alu->op == nir_op_ult) && s0 == iv) {
-      *bound_out = s1;
-      return true;
-   }
-   return false;
+   *bound_out = s1;
+   return true;
 }
 
 /* Match condition equivalent to `iv > bound` (i.e. `bound < iv`). */
@@ -333,19 +359,22 @@ match_iv_gt_bound(nir_def *cond, bool neg, nir_def *iv, nir_def *bound)
       neg = !neg;
       cond = strip_mov(nir_instr_as_alu(nir_def_instr(cond))->src[0].src.ssa);
    }
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1 ||
+       nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+   if (!neg) {
+      if (alu->op != nir_op_ult && alu->op != nir_op_ilt)
+         return false;
+   } else {
+      if (alu->op != nir_op_uge && alu->op != nir_op_ige)
+         return false;
+   }
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
 
-   if (!neg && (alu->op == nir_op_ult || alu->op == nir_op_ilt) &&
-       s0 == bound && s1 == iv)
-      return true;
-   if (neg && (alu->op == nir_op_uge || alu->op == nir_op_ige) &&
-       s0 == bound && s1 == iv)
-      return true;
-   return false;
+   return s0 == bound && s1 == iv && s0->num_components == 1 &&
+          s1->num_components == 1;
 }
 
 /* Match `for (i = init; i < bound; i += wg_x) store_shared(val, i << 2)`. */
@@ -363,12 +392,14 @@ match_simple_shared_fill_loop(nir_loop *loop, uint32_t wg_x,
       return false;
 
    nir_block *hdr = nir_loop_first_block(loop);
+   if (nir_block_ends_in_jump(hdr) || nir_block_is_unreachable(hdr))
+      return false;
    nir_cf_node *n1 = nir_cf_node_next(&hdr->cf_node);
    if (!n1 || n1->type != nir_cf_node_if)
       return false;
    nir_def *bcond = NULL;
    bool bneg = false;
-   if (!match_break_if(nir_cf_node_as_if(n1), &bcond, &bneg))
+   if (!match_break_if(nir_cf_node_as_if(n1), &bcond, &bneg, NULL))
       return false;
    nir_def *bound = NULL;
    if (!match_iv_ge_bound(bcond, bneg, &iv->def, &bound))
@@ -379,6 +410,8 @@ match_simple_shared_fill_loop(nir_loop *loop, uint32_t wg_x,
       return false;
 
    nir_block *body = nir_cf_node_as_block(n2);
+   if (nir_block_ends_in_jump(body) || nir_block_is_unreachable(body))
+      return false;
    nir_intrinsic_instr *store = NULL;
    nir_foreach_instr(instr, body) {
       if (instr->type == nir_instr_type_intrinsic) {
@@ -439,7 +472,8 @@ static bool
 match_bit_smear_step(nir_def *def, unsigned shift, nir_def **in_out)
 {
    def = strip_mov(def);
-   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+   if (!def || def->num_components != 1 || def->bit_size != 32 ||
+       nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *ior = nir_instr_as_alu(nir_def_instr(def));
    if (ior->op != nir_op_ior)
@@ -447,7 +481,9 @@ match_bit_smear_step(nir_def *def, unsigned shift, nir_def **in_out)
    for (unsigned s = 0; s < 2; s++) {
       nir_def *x = strip_mov(ior->src[s].src.ssa);
       nir_def *sh = strip_mov(ior->src[1 - s].src.ssa);
-      if (!sh || nir_def_instr(sh)->type != nir_instr_type_alu)
+      if (!x || x->num_components != 1 || x->bit_size != 32 ||
+          !sh || sh->num_components != 1 || sh->bit_size != 32 ||
+          nir_def_instr(sh)->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *sa = nir_instr_as_alu(nir_def_instr(sh));
       if ((sa->op == nir_op_ishr || sa->op == nir_op_ushr) &&
@@ -467,7 +503,8 @@ match_bit_smear_step(nir_def *def, unsigned shift, nir_def **in_out)
       }
       if (shift == 16 && (sa->op == nir_op_i2i32 || sa->op == nir_op_u2u32)) {
          nir_def *unp = strip_mov(sa->src[0].src.ssa);
-         if (unp && nir_def_instr(unp)->type == nir_instr_type_alu &&
+         if (unp && unp->num_components == 1 &&
+             nir_def_instr(unp)->type == nir_instr_type_alu &&
              nir_instr_as_alu(nir_def_instr(unp))->op ==
                 nir_op_unpack_32_2x16_split_y &&
              strip_mov(nir_instr_as_alu(nir_def_instr(unp))->src[0].src.ssa) == x) {
@@ -483,7 +520,10 @@ static bool
 match_next_pow2(nir_def *p, nir_def *n)
 {
    p = strip_mov(p);
-   if (!p || nir_def_instr(p)->type != nir_instr_type_alu)
+   n = strip_mov(n);
+   if (!p || p->num_components != 1 || p->bit_size != 32 ||
+       !n || n->num_components != 1 || n->bit_size != 32 ||
+       nir_def_instr(p)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *add1 = nir_instr_as_alu(nir_def_instr(p));
    if (add1->op != nir_op_iadd)
@@ -495,7 +535,7 @@ match_next_pow2(nir_def *p, nir_def *n)
          break;
       }
    }
-   if (!cur)
+   if (!cur || cur->num_components != 1 || cur->bit_size != 32)
       return false;
 
    static const unsigned shifts[5] = {16, 8, 4, 2, 1};
@@ -507,13 +547,14 @@ match_next_pow2(nir_def *p, nir_def *n)
    }
 
    /* cur must be `n - 1` (iadd(n, -1) or isub(n, 1)). */
-   if (!cur || nir_def_instr(cur)->type != nir_instr_type_alu)
+   if (!cur || cur->num_components != 1 || cur->bit_size != 32 ||
+       nir_def_instr(cur)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *sub1 = nir_instr_as_alu(nir_def_instr(cur));
    if (sub1->op == nir_op_iadd)
       return match_iadd_const(cur, n, 0xffffffffu);
    if (sub1->op == nir_op_isub)
-      return strip_mov(sub1->src[0].src.ssa) == strip_mov(n) &&
+      return strip_mov(sub1->src[0].src.ssa) == n &&
              is_const_u32_alu_src(&sub1->src[1], 1);
    return false;
 }
@@ -524,12 +565,14 @@ match_ne_const(nir_def *cond, nir_def *idx, uint32_t cval, bool *is_eq_out)
 {
    bool neg = false;
    cond = strip_mov(cond);
-   while (cond && nir_def_instr(cond)->type == nir_instr_type_alu &&
+   while (cond && cond->num_components == 1 && cond->bit_size == 1 &&
+          nir_def_instr(cond)->type == nir_instr_type_alu &&
           nir_instr_as_alu(nir_def_instr(cond))->op == nir_op_inot) {
       neg = !neg;
       cond = strip_mov(nir_instr_as_alu(nir_def_instr(cond))->src[0].src.ssa);
    }
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1 ||
+       nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
    if (alu->op != nir_op_ine && alu->op != nir_op_ieq)
@@ -610,8 +653,8 @@ exprs_isomorphic_in_idx(nir_def *da, nir_def *db, nir_def *idx_a,
       const nir_op_info *info = &nir_op_infos[aa->op];
       bool direct = true;
       for (unsigned s = 0; s < info->num_inputs; s++) {
-         if (memcmp(aa->src[s].swizzle, ab->src[s].swizzle,
-                    aa->def.num_components) != 0 ||
+         const unsigned ncomp = nir_ssa_alu_instr_src_components(aa, s);
+         if (memcmp(aa->src[s].swizzle, ab->src[s].swizzle, ncomp) != 0 ||
              !exprs_isomorphic_in_idx(aa->src[s].src.ssa, ab->src[s].src.ssa,
                                       idx_a, idx_b, init_block, depth + 1)) {
             direct = false;
@@ -623,9 +666,9 @@ exprs_isomorphic_in_idx(nir_def *da, nir_def *db, nir_def *idx_a,
       if ((info->algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) &&
           info->num_inputs == 2 &&
           memcmp(aa->src[0].swizzle, ab->src[1].swizzle,
-                 aa->def.num_components) == 0 &&
+                 nir_ssa_alu_instr_src_components(aa, 0)) == 0 &&
           memcmp(aa->src[1].swizzle, ab->src[0].swizzle,
-                 aa->def.num_components) == 0) {
+                 nir_ssa_alu_instr_src_components(aa, 1)) == 0) {
          return exprs_isomorphic_in_idx(aa->src[0].src.ssa, ab->src[1].src.ssa,
                                         idx_a, idx_b, init_block, depth + 1) &&
                 exprs_isomorphic_in_idx(aa->src[1].src.ssa, ab->src[0].src.ssa,
@@ -762,12 +805,14 @@ match_bit_test(nir_def *cond, nir_def *i, nir_def *k, bool *eq_zero_out)
 {
    bool neg = false;
    cond = strip_mov(cond);
-   while (cond && nir_def_instr(cond)->type == nir_instr_type_alu &&
+   while (cond && cond->num_components == 1 && cond->bit_size == 1 &&
+          nir_def_instr(cond)->type == nir_instr_type_alu &&
           nir_instr_as_alu(nir_def_instr(cond))->op == nir_op_inot) {
       neg = !neg;
       cond = strip_mov(nir_instr_as_alu(nir_def_instr(cond))->src[0].src.ssa);
    }
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1 ||
+       nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
    if (cmp->op != nir_op_ieq && cmp->op != nir_op_ine)
@@ -776,7 +821,8 @@ match_bit_test(nir_def *cond, nir_def *i, nir_def *k, bool *eq_zero_out)
    for (unsigned s = 0; s < 2; s++) {
       nir_def *and_d = strip_mov(cmp->src[s].src.ssa);
       nir_def *rhs = strip_mov(cmp->src[1 - s].src.ssa);
-      if (!and_d || nir_def_instr(and_d)->type != nir_instr_type_alu)
+      if (!and_d || and_d->num_components != 1 || and_d->bit_size != 32 ||
+          nir_def_instr(and_d)->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(and_d));
       if (a->op != nir_op_iand)
@@ -806,21 +852,24 @@ match_bool_and(nir_def *def, nir_def **a_out, nir_def **b_out)
        nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   nir_def *a = NULL, *b = NULL;
    if (alu->op == nir_op_iand) {
-      *a_out = strip_mov(alu->src[0].src.ssa);
-      *b_out = strip_mov(alu->src[1].src.ssa);
-      return true;
-   }
-   if (alu->op == nir_op_bcsel) {
+      a = strip_mov(alu->src[0].src.ssa);
+      b = strip_mov(alu->src[1].src.ssa);
+   } else if (alu->op == nir_op_bcsel) {
       nir_scalar c = nir_scalar_resolved(alu->src[2].src.ssa,
                                          alu->src[2].swizzle[0]);
       if (nir_scalar_is_const(c) && !nir_scalar_as_bool(c)) {
-         *a_out = strip_mov(alu->src[0].src.ssa);
-         *b_out = strip_mov(alu->src[1].src.ssa);
-         return true;
+         a = strip_mov(alu->src[0].src.ssa);
+         b = strip_mov(alu->src[1].src.ssa);
       }
    }
-   return false;
+   if (!a || !b || a->num_components != 1 || a->bit_size != 1 ||
+       b->num_components != 1 || b->bit_size != 1)
+      return false;
+   *a_out = a;
+   *b_out = b;
+   return true;
 }
 
 /* Match `or(a, b)` represented as `ior(a, b)` or `bcsel(a, true, b)`. */
@@ -832,21 +881,24 @@ match_bool_or(nir_def *def, nir_def **a_out, nir_def **b_out)
        nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+   nir_def *a = NULL, *b = NULL;
    if (alu->op == nir_op_ior) {
-      *a_out = strip_mov(alu->src[0].src.ssa);
-      *b_out = strip_mov(alu->src[1].src.ssa);
-      return true;
-   }
-   if (alu->op == nir_op_bcsel) {
+      a = strip_mov(alu->src[0].src.ssa);
+      b = strip_mov(alu->src[1].src.ssa);
+   } else if (alu->op == nir_op_bcsel) {
       nir_scalar c = nir_scalar_resolved(alu->src[1].src.ssa,
                                          alu->src[1].swizzle[0]);
       if (nir_scalar_is_const(c) && nir_scalar_as_bool(c)) {
-         *a_out = strip_mov(alu->src[0].src.ssa);
-         *b_out = strip_mov(alu->src[2].src.ssa);
-         return true;
+         a = strip_mov(alu->src[0].src.ssa);
+         b = strip_mov(alu->src[2].src.ssa);
       }
    }
-   return false;
+   if (!a || !b || a->num_components != 1 || a->bit_size != 1 ||
+       b->num_components != 1 || b->bit_size != 1)
+      return false;
+   *a_out = a;
+   *b_out = b;
+   return true;
 }
 
 /* Match `cmp(x, y)` for strict comparison `<` (`flt`/`ilt`/`ult`) and return
@@ -1079,13 +1131,15 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
 
    bool wg_is_ne = false;
    nir_def *wg_cond = strip_mov(wg0_if->condition.ssa);
-   while (wg_cond && nir_def_instr(wg_cond)->type == nir_instr_type_alu &&
+   while (wg_cond && wg_cond->num_components == 1 && wg_cond->bit_size == 1 &&
+          nir_def_instr(wg_cond)->type == nir_instr_type_alu &&
           nir_instr_as_alu(nir_def_instr(wg_cond))->op == nir_op_inot) {
       wg_is_ne = !wg_is_ne;
       wg_cond =
          strip_mov(nir_instr_as_alu(nir_def_instr(wg_cond))->src[0].src.ssa);
    }
-   if (!wg_cond || nir_def_instr(wg_cond)->type != nir_instr_type_alu)
+   if (!wg_cond || wg_cond->num_components != 1 || wg_cond->bit_size != 1 ||
+       nir_def_instr(wg_cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *wg_cmp = nir_instr_as_alu(nir_def_instr(wg_cond));
    if (wg_cmp->op != nir_op_ieq && wg_cmp->op != nir_op_ine)
@@ -1222,7 +1276,7 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
 
    /* Find `j_loop` and `k` break inside `k_loop` (allowing optional `if (k>>1 != 0)`). */
    nir_loop *j_loop = NULL;
-   bool k_break_ok = false;
+   nir_block *k_break_blk = NULL;
    foreach_list_typed(nir_cf_node, n, node, &k_loop->body) {
       if (n->type == nir_cf_node_loop) {
          if (j_loop)
@@ -1232,10 +1286,12 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
          nir_if *nif = nir_cf_node_as_if(n);
          nir_def *bc = NULL;
          bool bn = false;
-         if (match_break_if(nif, &bc, &bn)) {
-            if (match_iv_gt_bound(bc, bn, &k_phi->def, p_def) ||
-                match_iv_gt_bound(bc, bn, k_next, p_def)) {
-               k_break_ok = true;
+         nir_block *bblk = NULL;
+         if (match_break_if(nif, &bc, &bn, &bblk)) {
+            if (!k_break_blk &&
+                (match_iv_gt_bound(bc, bn, &k_phi->def, p_def) ||
+                 match_iv_gt_bound(bc, bn, k_next, p_def))) {
+               k_break_blk = bblk;
                continue;
             }
             return false;
@@ -1258,7 +1314,7 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
          }
       }
    }
-   if (!j_loop || !k_break_ok)
+   if (!j_loop || !k_break_blk)
       return false;
 
    /* Match middle `j` loop: `j = k >> 1; while (j != 0) { i_loop; barrier; j >>= 1; }`. */
@@ -1281,7 +1337,8 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
       return false;
 
    nir_loop *i_loop = NULL;
-   bool j_break_ok = false, j_barrier_ok = false;
+   nir_block *j_break_blk = NULL;
+   bool j_barrier_ok = false;
    foreach_list_typed(nir_cf_node, n, node, &j_loop->body) {
       if (n->type == nir_cf_node_loop) {
          if (i_loop)
@@ -1293,18 +1350,20 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
       } else if (n->type == nir_cf_node_if) {
          nir_def *bc = NULL;
          bool bn = false;
-         if (!match_break_if(nir_cf_node_as_if(n), &bc, &bn))
+         nir_block *bblk = NULL;
+         if (!match_break_if(nir_cf_node_as_if(n), &bc, &bn, &bblk))
             return false;
          bool is_eq0 = false;
-         if ((match_ne_const(bc, &j_phi->def, 0, &is_eq0) && (is_eq0 != bn)) ||
-             (match_ne_const(bc, j_next, 0, &is_eq0) && (is_eq0 != bn))) {
-            j_break_ok = true;
+         if (!j_break_blk &&
+             ((match_ne_const(bc, &j_phi->def, 0, &is_eq0) && (is_eq0 != bn)) ||
+              (match_ne_const(bc, j_next, 0, &is_eq0) && (is_eq0 != bn)))) {
+            j_break_blk = bblk;
          } else {
             return false;
          }
       }
    }
-   if (!i_loop || !j_break_ok || !j_barrier_ok)
+   if (!i_loop || !j_break_blk || !j_barrier_ok)
       return false;
 
    /* Match inner `i` loop: `for (i = lid; i < P; i += WG)`. */
@@ -1316,13 +1375,16 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
       return false;
 
    nir_block *i_hdr = nir_loop_first_block(i_loop);
+   if (nir_block_ends_in_jump(i_hdr) || nir_block_is_unreachable(i_hdr))
+      return false;
    nir_cf_node *i_n1 = nir_cf_node_next(&i_hdr->cf_node);
    if (!i_n1 || i_n1->type != nir_cf_node_if)
       return false;
    nir_def *ibc = NULL;
    bool ibn = false;
    nir_def *i_bound = NULL;
-   if (!match_break_if(nir_cf_node_as_if(i_n1), &ibc, &ibn) ||
+   nir_block *i_break_blk = NULL;
+   if (!match_break_if(nir_cf_node_as_if(i_n1), &ibc, &ibn, &i_break_blk) ||
        !match_iv_ge_bound(ibc, ibn, &i_phi->def, &i_bound) ||
        i_bound != p_def)
       return false;
@@ -1495,6 +1557,9 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
 
    nir_block *after_sort_blk =
       nir_cf_node_as_block(nir_cf_node_next(sort_outer_node));
+   nir_instr *after_first = nir_block_first_instr(after_sort_blk);
+   if (after_first && after_first->type == nir_instr_type_phi)
+      return false;
    const unsigned sort_end_idx = after_sort_blk->index;
    const unsigned sort_start_idx = sort_pre_blk->index;
 
@@ -1505,6 +1570,13 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
    nir_foreach_block(blk, impl) {
       nir_foreach_instr(instr, blk) {
          if (blk->index > sort_start_idx && blk->index < sort_end_idx) {
+            if (instr->type == nir_instr_type_jump) {
+               nir_jump_instr *jmp = nir_instr_as_jump(instr);
+               if (jmp->type != nir_jump_break ||
+                   (blk != k_break_blk && blk != j_break_blk &&
+                    blk != i_break_blk))
+                  return false;
+            }
             nir_def *def = nir_instr_def(instr);
             if (def) {
                nir_foreach_use_including_if(use, def) {
