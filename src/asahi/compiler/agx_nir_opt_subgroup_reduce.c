@@ -244,6 +244,22 @@ parse_shared_access(const nir_shader *shader, const struct tid_info *t,
    return true;
 }
 
+static bool
+is_int_cmp_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ult:
+   case nir_op_ilt:
+   case nir_op_uge:
+   case nir_op_ige:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Exact check: cond == value iff tid < bound (with 1 <= bound <= 32). */
 static bool
 cond_exact_tid_lt(const struct tid_info *t, nir_scalar cond, bool value,
@@ -257,7 +273,7 @@ cond_exact_tid_lt(const struct tid_info *t, nir_scalar cond, bool value,
    if (op == nir_op_inot)
       return cond_exact_tid_lt(t, nir_scalar_chase_alu_src(cond, 0), !value,
                                depth - 1, bound_out);
-   if (nir_op_infos[op].num_inputs != 2)
+   if (!is_int_cmp_op(op))
       return false;
 
    nir_scalar a = nir_scalar_chase_alu_src(cond, 0);
@@ -325,7 +341,7 @@ cond_exact_tid_eq(const struct tid_info *t, nir_scalar cond, bool value,
    if (op == nir_op_inot)
       return cond_exact_tid_eq(t, nir_scalar_chase_alu_src(cond, 0), !value,
                                depth - 1, lane_out);
-   if (nir_op_infos[op].num_inputs != 2)
+   if (!is_int_cmp_op(op))
       return false;
 
    nir_scalar a = nir_scalar_chase_alu_src(cond, 0);
@@ -445,11 +461,12 @@ is_single_block_empty_else(nir_if *nif, nir_block **then_out)
    if (tn->type != nir_cf_node_block || en->type != nir_cf_node_block)
       return false;
 
+   nir_block *tb = nir_cf_node_as_block(tn);
    nir_block *eb = nir_cf_node_as_block(en);
-   if (!exec_list_is_empty(&eb->instr_list))
+   if (nir_block_ends_in_jump(tb) || !exec_list_is_empty(&eb->instr_list))
       return false;
 
-   *then_out = nir_cf_node_as_block(tn);
+   *then_out = tb;
    return true;
 }
 
@@ -536,6 +553,10 @@ match_step_block(const nir_shader *shader, const struct tid_info *t,
    unsigned expected_loads = 0;
 
    nir_foreach_instr(instr, blk) {
+      nir_def *def = nir_instr_def(instr);
+      if (def && !def_used_only_in_block(def, blk))
+         return false;
+
       if (instr->type == nir_instr_type_alu ||
           instr->type == nir_instr_type_load_const ||
           instr->type == nir_instr_type_undef)
@@ -546,8 +567,6 @@ match_step_block(const nir_shader *shader, const struct tid_info *t,
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_shared) {
          total_loads++;
-         if (!def_used_only_in_block(&intr->def, blk))
-            return false;
          continue;
       }
       if (intr->intrinsic != nir_intrinsic_store_shared)
@@ -1245,6 +1264,8 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
 
       if (node->type == nir_cf_node_block) {
          prod_block = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(prod_block))
+            continue;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          if (!is_single_block_empty_else(nif, &prod_block))
@@ -1394,7 +1415,11 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          nir_if *sif = nir_cf_node_as_if(step_node);
          nir_block *sthen = NULL;
          uint32_t sbound = 0;
-         if (!is_single_block_empty_else(sif, &sthen) ||
+         nir_block *smerge =
+            nir_cf_node_as_block(nir_cf_node_next(&sif->cf_node));
+         nir_instr *smerge_first = nir_block_first_instr(smerge);
+         if ((smerge_first && smerge_first->type == nir_instr_type_phi) ||
+             !is_single_block_empty_else(sif, &sthen) ||
              !cond_exact_tid_lt(t, nir_get_scalar(sif->condition.ssa, 0), true,
                                 6, &sbound) ||
              sbound != stride ||

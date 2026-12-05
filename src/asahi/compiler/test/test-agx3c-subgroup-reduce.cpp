@@ -1485,4 +1485,166 @@ TEST(Agx3cSubgroupReduce, Wg64LeadingBarrierFollowedByNonWgBarrierPreserved)
    }
 }
 
+TEST(Agx3cSubgroupReduce, TreeReduceSizedVectorConditionDoesNotAbort)
+{
+   /* A 2-input vector-reduction comparison like ball_iequal2 has num_inputs==2
+    * and input_sizes=={2,2}, which aborts nir_scalar_chase_alu_src() unless
+    * cond_exact_tid_lt() rejects non-scalar ops first. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "tree-reduce-ball-iequal2");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *v = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ball_iequal2(
+      &b, nir_vec2(&b, tid, v), nir_vec2(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1)));
+   nir_push_if(&b, cond);
+   nir_store_shared(&b, v, nir_imm_int(&b, 0), .base = 0, .write_mask = 0x1,
+                    .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+   nir_validate_shader(b.shader, "tree-reduce ball_iequal2");
+   ralloc_free(b.shader);
+}
+
+TEST(Agx3cSubgroupReduce, SinkSelectSizedVectorConditionDoesNotAbort)
+{
+   /* Same bug in cond_exact_tid_eq() via agx_nir_opt_sink_single_lane_select(). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-select-ball-iequal2");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *cond = nir_ball_iequal2(
+      &b, nir_vec2(&b, tid, x), nir_vec2(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1)));
+   nir_def *acc = x;
+   for (unsigned k = 0; k < 14; ++k)
+      acc = nir_iadd_imm(&b, nir_imul(&b, acc, x), k + 1);
+   nir_def *sel = nir_bcsel(&b, cond, acc, nir_imm_int(&b, 0));
+   nir_store_global(&b, sel, addr, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_sink_single_lane_select(b.shader));
+   nir_validate_shader(b.shader, "sink-select ball_iequal2");
+   ralloc_free(b.shader);
+}
+
+TEST(Agx3cSubgroupReduce, StepIfEscapingDefAndMergePhiRefused)
+{
+   /* Mode 0: an ALU value computed inside the final step `if (tid == 0)`
+    * escapes into a merge-block phi.
+    * Mode 1: the final step `if (tid == 0)` carries a merge-block phi selecting
+    * between pre-existing constants (`did_reduce = true : false`).
+    * Deleting the step `if` would silently collapse the phi to the else arm. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "step-if-escaping-phi");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 128;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *in_val = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *c_one = nir_imm_int(&b, 1);
+      nir_def *c_zero = nir_imm_int(&b, 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_store_shared(&b, nir_iadd(&b, in_val, tid), off, .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 16; stride >= 2; stride >>= 1) {
+         nir_push_if(&b, nir_ult_imm(&b, tid, stride));
+         nir_def *lo = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+         nir_def *hi = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, off, stride * 4),
+                                       .base = 0, .align_mul = 4);
+         nir_store_shared(&b, nir_iadd(&b, lo, hi), off, .base = 0,
+                          .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      /* Final stride == 1 step with an escaping side value / merge phi. */
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *lo = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .align_mul = 4);
+      nir_def *hi = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 4),
+                                    .base = 0, .align_mul = 4);
+      nir_store_shared(&b, nir_iadd(&b, lo, hi), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0x1, .align_mul = 4);
+      nir_def *then_val = (mode == 0) ? nir_iadd_imm(&b, in_val, 7) : c_one;
+      nir_pop_if(&b, NULL);
+      nir_def *escaped = nir_if_phi(&b, then_val, c_zero);
+      emit_shared_barrier(&b);
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, res, escaped), out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "step-if escaping phi");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, JumpTerminatedProdBlockRefused)
+{
+   /* If `if (tid < 2)` ends in a jump (halt), `then_blk` is not a
+    * predecessor of `merge_blk`; building an export phi from `then_blk`
+    * produces invalid NIR and aborts nir_validate_shader(). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "jump-terminated-prod-if");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *in_val = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+   nir_push_if(&b, nir_ult_imm(&b, tid, 2));
+   nir_store_shared(&b, nir_iadd(&b, in_val, tid), off, .base = 0,
+                    .write_mask = 0x1, .align_mul = 4);
+   nir_jump(&b, nir_jump_halt);
+   nir_pop_if(&b, NULL);
+
+   emit_shared_barrier(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *lo = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                 .base = 0, .align_mul = 4);
+   nir_def *hi = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 4),
+                                 .base = 0, .align_mul = 4);
+   nir_store_shared(&b, nir_iadd(&b, lo, hi), nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0x1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   emit_shared_barrier(&b);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = 0, .align_mul = 4);
+   nir_store_global(&b, res, out_addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+   nir_validate_shader(b.shader, "jump-terminated prod if");
+   ralloc_free(b.shader);
+}
+
 } /* namespace */
