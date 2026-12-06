@@ -267,11 +267,21 @@ opt_block(nir_builder *b, nir_block *block, void *memctx,
          const uint64_t outer_diff =
             a->outer_const > q->outer_const ? a->outer_const - q->outer_const
                                             : q->outer_const - a->outer_const;
-         if (max_outer >= max_binding_range ||
-             (max_outer >= a->stride &&
-              (apart >= (UINT64_C(1) << 32) ||
-               max_outer >= (UINT64_C(1) << 32) - apart)))
+         if (max_outer >= max_binding_range)
             continue;
+         if (apart < (UINT64_C(1) << 32)) {
+            /* Largest non-overflowing 32-bit amul product m_hi < 2^32. */
+            uint64_t max_m =
+               ((uint64_t)UINT32_MAX / (uint64_t)a->stride) *
+               (uint64_t)a->stride;
+            if (a->rest.n == 0 && a->rest.constant == 0) {
+               const uint64_t max_shift = (UINT64_C(1) << (32 - a->s)) - 1;
+               if (max_shift <= (uint64_t)UINT32_MAX / (uint64_t)a->stride)
+                  max_m = max_shift * (uint64_t)a->stride;
+            }
+            if (max_outer >= (UINT64_C(1) << 32) - max_m)
+               continue;
+         }
          if (apart <= outer_diff || apart - outer_diff < max_binding_range)
             continue;
 

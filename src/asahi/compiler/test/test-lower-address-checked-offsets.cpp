@@ -1157,6 +1157,77 @@ TEST(LowerAddressCheckedOffsets, ShiftedIndexRefusesDynamicAndWrappingOuterOffse
    }
 }
 
+TEST(LowerAddressCheckedOffsets, ShiftedIndexOuterOffsetExactMaxProductBound)
+{
+   /* Verify the exact upper-product wrap bound m_hi + max_outer < 2^32:
+    * 1) rest == 0, stride = 1023, s = 10, d = 64512 (step = 63):
+    *    max_m = ((1 << 22) - 1) * 1023 = 0xffbffc01, headroom = 0x4003ff.
+    *    outer_const = 0x4003ff wraps at y = 0xffffffff (must reject), while
+    *    0x4003fe cannot wrap (must accept).
+    * 2) rest != 0, stride = 18, s = 5, d = 64 (step = 2):
+    *    max_m = floor((2^32 - 1) / 18) * 18 = 0xfffffffc, headroom = 4 < 18.
+    *    outer_const = 4 or 100 wraps (must reject), while 3 cannot wrap
+    *    (must accept).
+    * 3) apart >= 2^32 (stride = 34, s = 5, d = 64): no wrap is possible under
+    *    non-overflowing 32-bit amul, so outer_const >= stride still optimizes. */
+   struct {
+      bool has_rest;
+      uint32_t stride;
+      unsigned shift;
+      uint32_t delta;
+      uint32_t outer_const;
+      uint64_t range;
+      bool expect;
+   } cases[] = {
+      {false, 1023, 10, 64512, 0x4003ff, UINT64_C(1) << 31, false},
+      {false, 1023, 10, 64512, 0x4003fe, UINT64_C(1) << 31, true},
+      {true, 18, 5, 64, 4, UINT64_C(1) << 31, false},
+      {true, 18, 5, 64, 100, UINT64_C(1) << 31, false},
+      {true, 18, 5, 64, 3, UINT64_C(1) << 31, true},
+      {false, 34, 5, 64, 64, UINT64_C(1) << 32, true},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-max-m");
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *rest = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+         .align_mul = 16);
+      nir_def *base =
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1));
+      nir_def *s0 = nir_ushr_imm(&b, y, tc.shift);
+      nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, tc.delta), tc.shift);
+      nir_def *i0 = tc.has_rest ? nir_iadd(&b, rest, s0) : s0;
+      nir_def *i1 = tc.has_rest ? nir_iadd(&b, rest, s1) : s1;
+      nir_def *off0 =
+         nir_iadd_imm(&b, nir_amul(&b, i0, nir_imm_int(&b, tc.stride)),
+                      tc.outer_const);
+      nir_def *off1 =
+         nir_iadd_imm(&b, nir_amul(&b, i1, nir_imm_int(&b, tc.stride)),
+                      tc.outer_const);
+      nir_def *v0 =
+         nir_load_global(&b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                         .align_mul = 1);
+      nir_def *v1 =
+         nir_load_global(&b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, off1)),
+                         .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       out, .align_mul = 4);
+
+      bool progress = agx_nir_opt_shifted_index(b.shader, tc.range);
+      nir_validate_shader(b.shader, "shifted-max-m");
+      EXPECT_EQ(progress, tc.expect)
+         << "has_rest=" << tc.has_rest << " stride=" << tc.stride
+         << " outer=" << tc.outer_const;
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(LowerAddressCheckedOffsets, ShiftedIndexChainedRewriteEliminatesMiddleShift)
 {
    /* Rewriting s1 -> s0 + 2 in group r0 must update later candidates sharing
