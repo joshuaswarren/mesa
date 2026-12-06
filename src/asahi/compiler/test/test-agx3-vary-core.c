@@ -214,6 +214,181 @@ int main(void){
                                     3, map) && !memcmp(code, want, sizeof(code));
       if (ok) pass++; else fail++;
    }
+   {
+      /* Output aliasing across encoders must fail closed without mutating
+       * output bytes or poisoning the binder memo cache, while adjacent
+       * non-overlapping out/len buffers must succeed. */
+      bool ok = true;
+      uint8_t ref[AGX3_VARY_MAX_LENGTH] = {0};
+      uint8_t ref_len = 0;
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 15, 2, true, 1, ref,
+                           &ref_len);
+
+      /* Fresh key (uvs_index = 17) to detect binder memo poisoning. */
+      uint8_t aliased[AGX3_VARY_MAX_LENGTH];
+      memset(aliased, 0xaa, sizeof(aliased));
+      ok &= !agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, aliased,
+                            &aliased[0]);
+      for (unsigned i = 0; i < sizeof(aliased); ++i)
+         ok &= aliased[i] == 0xaa;
+      ok &= !agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, aliased,
+                            &aliased[AGX3_VARY_MAX_LENGTH - 1]);
+      for (unsigned i = 0; i < sizeof(aliased); ++i)
+         ok &= aliased[i] == 0xaa;
+      ok &= !agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, NULL,
+                            &ref_len);
+      ok &= !agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, aliased,
+                            NULL);
+
+      uint8_t clean[AGX3_VARY_MAX_LENGTH] = {0};
+      uint8_t clean_len = 0;
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, clean,
+                           &clean_len);
+      ok &= clean_len == ref_len && clean[0] == ref[0];
+
+      /* Adjacent non-overlapping len right after and right before out. */
+      uint8_t adj[AGX3_VARY_MAX_LENGTH + 2];
+      memset(adj, 0xcc, sizeof(adj));
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, &adj[0],
+                           &adj[AGX3_VARY_MAX_LENGTH]);
+      ok &= adj[AGX3_VARY_MAX_LENGTH] == clean_len &&
+            !memcmp(&adj[0], clean, clean_len);
+      memset(adj, 0xcc, sizeof(adj));
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, 6, 17, 2, true, 1, &adj[1],
+                           &adj[0]);
+      ok &= adj[0] == clean_len && !memcmp(&adj[1], clean, clean_len);
+
+      /* All other encoder entry points reject aliased out/len without mutation. */
+      memset(aliased, 0xaa, sizeof(aliased));
+      ok &= !agx3_vary_interp(AGX_ISA_ENCODING_AGX3B, 4, 1, true, aliased,
+                              &aliased[2]);
+      ok &= !agx3_vary_sample_coords(AGX_ISA_ENCODING_AGX3B, 4, 2, true, 0,
+                                     aliased, &aliased[1]);
+      ok &= !agx3_vary_centroid_coords(AGX_ISA_ENCODING_AGX3B, 4, 0, true, 1,
+                                       aliased, &aliased[3]);
+      ok &= !agx3_vary_ldcf(AGX_ISA_ENCODING_AGX3B, 4, 1, 1, aliased,
+                            &aliased[0]);
+      ok &= !agx3_vary_uvsw_register_index(AGX_ISA_ENCODING_AGX3B, 4, 8, 1,
+                                           true, 1, aliased, &aliased[0]);
+      ok &= !agx3_vary_uvsw_uniform_index(AGX_ISA_ENCODING_AGX3B, 4, 8, 1,
+                                          true, 1, aliased, &aliased[0]);
+      for (unsigned i = 0; i < sizeof(aliased); ++i)
+         ok &= aliased[i] == 0xaa;
+
+      /* AGX3D ldcfr encodes a 14-byte form (> AGX3_VARY_MAX_LENGTH); staging
+       * must accommodate AGX3_MAX_WORDS * 2 bytes and fail closed cleanly
+       * without overflowing the stack or mutating out/len. */
+      uint8_t oversized[AGX3_VARY_MAX_LENGTH];
+      uint8_t oversized_len = 0x55;
+      memset(oversized, 0xaa, sizeof(oversized));
+      ok &= !agx3_vary_ldcf(AGX_ISA_ENCODING_AGX3D, 0, 0, 1, oversized,
+                            &oversized_len);
+      ok &= oversized_len == 0x55;
+      for (unsigned i = 0; i < sizeof(oversized); ++i)
+         ok &= oversized[i] == 0xaa;
+      if (ok) pass++; else fail++;
+   }
+   {
+      /* Relocation hardening: reject duplicate target offsets, code/relocs and
+       * code/map aliasing, and invalid empty requests, while accepting
+       * adjacent back-to-back relocations in either order and adjacent buffers. */
+      bool ok = true;
+      uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+      for (unsigned i = 0; i < AGX3_UVS_RELOC_MAP_SIZE; ++i)
+         map[i] = (uint8_t)i;
+      map[4] = 9;
+      map[5] = 11;
+
+      /* Empty count checks. */
+      uint8_t dummy[8] = {0};
+      ok &= agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, NULL, 0, NULL, 0,
+                                    NULL);
+      ok &= agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3C, dummy,
+                                    sizeof(dummy), NULL, 0, NULL);
+      ok &= !agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX2, dummy,
+                                     sizeof(dummy), NULL, 0, NULL);
+      ok &= !agx3_vary_relocate_uvsw((enum agx_isa_encoding)99, dummy,
+                                     sizeof(dummy), NULL, 0, NULL);
+      ok &= !agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, NULL, 16, NULL, 0,
+                                     NULL);
+
+      /* Back-to-back adjacent non-overlapping relocations (forward and reverse). */
+      struct agx3_uvs_reloc r0 = {
+         .offset = 0, .index = 4, .value = 8, .slot = 1, .wait = 1,
+      };
+      uint8_t u0[AGX3_VARY_MAX_LENGTH] = {0}, u0m[AGX3_VARY_MAX_LENGTH] = {0};
+      uint8_t u1[AGX3_VARY_MAX_LENGTH] = {0}, u1m[AGX3_VARY_MAX_LENGTH] = {0};
+      uint8_t l0 = 0, l0m = 0, l1 = 0, l1m = 0;
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, r0.value, r0.index, r0.slot,
+                           true, r0.wait, u0, &l0);
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, r0.value, map[r0.index],
+                           r0.slot, true, r0.wait, u0m, &l0m);
+      struct agx3_uvs_reloc r1 = {
+         .offset = l0, .index = 5, .value = 10, .slot = 2, .wait = 2,
+      };
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, r1.value, r1.index, r1.slot,
+                           true, r1.wait, u1, &l1);
+      ok &= agx3_vary_uvsw(AGX_ISA_ENCODING_AGX3B, r1.value, map[r1.index],
+                           r1.slot, true, r1.wait, u1m, &l1m);
+      ok &= l0 == l0m && l1 == l1m;
+
+      /* Adjacent buffers in a single contiguous array: [code | relocs | map]. */
+      uint8_t packed[64 + 2 * AGX3_UVS_RELOC_SIZE + AGX3_UVS_RELOC_MAP_SIZE];
+      const size_t code_sz = (size_t)l0 + l1;
+      uint8_t *p_code = packed;
+      uint8_t *p_relocs = packed + code_sz;
+      uint8_t *p_map = p_relocs + 2 * AGX3_UVS_RELOC_SIZE;
+      memcpy(p_code, u0, l0);
+      memcpy(p_code + l0, u1, l1);
+      memcpy(p_relocs, &r0, sizeof(r0));
+      memcpy(p_relocs + AGX3_UVS_RELOC_SIZE, &r1, sizeof(r1));
+      memcpy(p_map, map, AGX3_UVS_RELOC_MAP_SIZE);
+      ok &= agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, p_code, code_sz,
+                                    p_relocs, 2, p_map);
+      ok &= !memcmp(p_code, u0m, l0) && !memcmp(p_code + l0, u1m, l1);
+
+      /* Reverse-ordered adjacent relocations ([r1, r0]) also succeed. */
+      memcpy(p_code, u0, l0);
+      memcpy(p_code + l0, u1, l1);
+      memcpy(p_relocs, &r1, sizeof(r1));
+      memcpy(p_relocs + AGX3_UVS_RELOC_SIZE, &r0, sizeof(r0));
+      ok &= agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, p_code, code_sz,
+                                    p_relocs, 2, p_map);
+      ok &= !memcmp(p_code, u0m, l0) && !memcmp(p_code + l0, u1m, l1);
+
+      /* Duplicate target offset must fail closed without mutating code. */
+      uint8_t dup_code[32], dup_orig[32], dup_relocs[2 * AGX3_UVS_RELOC_SIZE];
+      memcpy(dup_code, u0, l0);
+      memcpy(dup_orig, u0, l0);
+      memcpy(dup_relocs, &r0, sizeof(r0));
+      memcpy(dup_relocs + AGX3_UVS_RELOC_SIZE, &r0, sizeof(r0));
+      ok &= !agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, dup_code, l0,
+                                     dup_relocs, 2, map);
+      ok &= !memcmp(dup_code, dup_orig, l0);
+
+      /* Overlapping code and relocs must fail closed without mutating code. */
+      uint8_t overlap_buf[32], overlap_orig[32];
+      memset(overlap_buf, 0, sizeof(overlap_buf));
+      memcpy(overlap_buf, u0, l0);
+      memcpy(overlap_buf + l0, &r0, sizeof(r0));
+      memcpy(overlap_orig, overlap_buf, sizeof(overlap_buf));
+      ok &= !agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, overlap_buf,
+                                     sizeof(overlap_buf), overlap_buf + l0, 1,
+                                     map);
+      ok &= !memcmp(overlap_buf, overlap_orig, sizeof(overlap_buf));
+
+      /* Overlapping code and map must fail closed without mutating code/map. */
+      uint8_t aliased_map[AGX3_UVS_RELOC_MAP_SIZE];
+      uint8_t aliased_map_orig[AGX3_UVS_RELOC_MAP_SIZE];
+      memcpy(aliased_map, map, sizeof(aliased_map));
+      memcpy(aliased_map, u0, l0);
+      memcpy(aliased_map_orig, aliased_map, sizeof(aliased_map));
+      ok &= !agx3_vary_relocate_uvsw(AGX_ISA_ENCODING_AGX3B, aliased_map, l0,
+                                     dup_relocs, 1, aliased_map);
+      ok &= !memcmp(aliased_map, aliased_map_orig, sizeof(aliased_map));
+
+      if (ok) pass++; else fail++;
+   }
    if(fail){ fprintf(stderr,"agx3_vary_core: %u of %zu failed\n",fail,vary_vec_count); return 1; }
    printf("agx3_vary_core: all %u varying ops reproduced\n",pass); return 0;
 }
