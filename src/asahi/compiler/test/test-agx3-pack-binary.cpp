@@ -190,9 +190,9 @@ TEST_F(AGX3PackBinary, MeshExportFencesUseExactLivePhaseMasks)
  * the GEN1 fence. */
 TEST_F(AGX3PackBinary, G16GMeshExportPacksAsG17P)
 {
-   std::vector<uint8_t> codes[3];
-   const agx_chip chips[3] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S};
-   for (unsigned i = 0; i < 3; ++i) {
+   std::vector<uint8_t> codes[4];
+   const agx_chip chips[4] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S, AGX_CHIP_G16S};
+   for (unsigned i = 0; i < 4; ++i) {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       key.dev.chip = chips[i];
       b->shader->stage = MESA_SHADER_MESH;
@@ -209,11 +209,12 @@ TEST_F(AGX3PackBinary, G16GMeshExportPacksAsG17P)
       agx_fence_uvb_gen1(b, AGX_MESH_EXPORT_FENCE_VERTEX_BATCH);
       agx_store_uvb_m5(b, desc, 0);
       agx_stop(b);
-      /* G15S refuses the program. */
-      codes[i] = pack(b, chips[i] != AGX_CHIP_G15S);
+      /* Non-admitted AGX3B chip (G16S) refuses the program. */
+      codes[i] = pack(b, chips[i] != AGX_CHIP_G16S);
    }
    ASSERT_FALSE(codes[0].empty());
    EXPECT_EQ(codes[0], codes[1]);
+   EXPECT_EQ(codes[0], codes[2]);
 }
 
 /* An in-place 32-bit NOT whose halves come from two loads in flight waits on

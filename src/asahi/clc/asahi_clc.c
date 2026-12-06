@@ -436,9 +436,9 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
-          /* G17P software task draws: one invocation of constant loads, a
-           * heap allocation and global stores into the task record. */
-          (!strcmp(target, "g17p") &&
+          /* GEN1 native AGX3 software task draws: one invocation of constant
+           * loads, a heap allocation and global stores into the task record. */
+          (target_is_native_agx3(target) &&
            !strcmp(func->name, "libagx_task_setup")) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||

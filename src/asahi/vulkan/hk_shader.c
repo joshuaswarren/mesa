@@ -8619,13 +8619,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    if (is_multiview &&
        hk_lower_multiview_stage(nir->info.stage, next_stage_mask)) {
-      hk_lower_multiview(nir, dev->dev.chip == AGX_CHIP_G17P ||
+      hk_lower_multiview(nir, agx_chip_gen1_mesh(dev->dev.chip) ||
                                  agx_chip_g17_m5(dev->dev.chip));
       lowered_complex = true;
    }
 
    if (is_multiview && nir->info.stage == MESA_SHADER_FRAGMENT &&
-       dev->dev.chip == AGX_CHIP_G17P)
+       agx_chip_gen1_mesh(dev->dev.chip))
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
                hk_lower_multiview_fs_layer, nir_metadata_control_flow, NULL);
 
