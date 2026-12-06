@@ -1858,6 +1858,13 @@ hk_get_device_properties(const struct agx_device *dev,
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
+   /* G16G maps unbound pages to a writable fill page, so stores or copies
+    * into unbound pages can be read back and do not satisfy Vulkan
+    * sparseResidencyNonResidentStrict. Keep the property false regardless of
+    * drirc overrides until unbound writes are discarded. */
+   if (dev->chip == AGX_CHIP_G16G)
+      properties->sparseResidencyNonResidentStrict = false;
+
    /* G13 and G14 back the writable alias of an unbound page with the shared
     * fill page, as G17P does: a store or copy into an unbound page is read
     * back afterwards, and through the writable alias any unbound page returns

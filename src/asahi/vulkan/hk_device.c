@@ -1127,8 +1127,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip),
-         .flush_memory = true,
+         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
+                            pdev->dev.chip == AGX_CHIP_G16G,
+         .flush_memory = agx_chip_has_record(
+            pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (agx3_cdm_barrier_pack(&info, packed)) {

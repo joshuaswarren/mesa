@@ -661,11 +661,15 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
     * post-dispatch cache flush on every grounded G15--G17 identity.  Keep
     * Honeykrisp's deliberately conservative flush-after-every-launch
     * policy, but encode it in the target command-stream ISA. */
+   const bool memory_scope = hk_cdm_flush_has_memory_scope(dev, memory);
    const struct agx3_cdm_barrier_info info = {
       .chip = dev->dev.chip,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip),
-      .flush_memory = hk_cdm_flush_has_memory_scope(dev, memory),
+      .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip) ||
+                         (memory_scope && dev->dev.chip == AGX_CHIP_G16G),
+      .flush_memory = memory_scope &&
+                      agx_chip_has_record(dev->dev.chip,
+                                          AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
    };
    return agx3_cdm_barrier_pack(&info, packed);
 }

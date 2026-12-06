@@ -2561,7 +2561,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
           * record carried for the work before it. */
          uint32_t word = agx3_cmdstream_load_le32(b->start);
          if (a_memory)
-            word |= AGX3_CDM_BARRIER_FLUSH_MEMORY;
+            word |= agx3_cmdstream_load_le32(dst - AGX3_CDM_BARRIER_SIZE) &
+                    (AGX3_CDM_BARRIER_FLUSH_MEMORY |
+                     AGX3_CDM_BARRIER_WIDE_VISIBILITY);
          agx3_cmdstream_store_le32(dst - AGX3_CDM_BARRIER_SIZE, word);
       }
 

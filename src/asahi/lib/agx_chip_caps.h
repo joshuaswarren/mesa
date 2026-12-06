@@ -31,8 +31,8 @@ enum agx_chip_cap {
 
    /* Sparse resource binding, aliased residency, 2D sparse images, sparse
     * buffers, and shaderResourceResidency are qualified on this chip.
-    * Qualified on AGX2, G17P, and M5; off on G15, G16, and G18G (no SSTT
-    * flush record or sparse texture ISA). */
+    * Qualified on AGX2, G15S, G16G, G17P, and M5; off on other G15/G16
+    * parts and G18G until qualified. */
    AGX_CAP_SPARSE_BINDING = 1u << 3,
 
    /* The render-submit ABI validates that packed ZLS depth_dimensions match
@@ -99,8 +99,9 @@ enum agx_chip_cap {
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
    X(G16G,                                                                     \
-     AGX_CAPS_NATIVE | AGX_CAP_GEN9_2D_COMPRESSION |                           \
-        AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_VARYING_OUTPUT_128,                 \
+     AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
+        AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
+        AGX_CAP_VARYING_OUTPUT_128,                                            \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \

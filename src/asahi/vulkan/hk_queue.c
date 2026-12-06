@@ -1308,6 +1308,7 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
     * when a semaphore will never become signalled.
     */
    while (agx_chip_g17_m5(device->dev.chip) ||
+          device->dev.chip == AGX_CHIP_G16G ||
           device->dev.chip == AGX_CHIP_G15S) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
