@@ -128,15 +128,27 @@ swtnl_allocate_vertices(struct vbuf_render *render, uint16_t vertex_size,
    struct agx_swtnl_render *r = agx_swtnl_render(render);
    size_t size = (size_t)vertex_size * nr_vertices;
 
+   if (size == 0) {
+      r->vertex_size = vertex_size;
+      r->nr_vertices = nr_vertices;
+      return true;
+   }
+
    if (size > r->size) {
       free(r->vertices);
       r->vertices = malloc(size);
       r->size = r->vertices ? size : 0;
    }
 
+   if (!r->vertices) {
+      r->vertex_size = 0;
+      r->nr_vertices = 0;
+      return false;
+   }
+
    r->vertex_size = vertex_size;
    r->nr_vertices = nr_vertices;
-   return r->vertices != NULL;
+   return true;
 }
 
 static void *
@@ -152,9 +164,11 @@ swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
    struct agx_swtnl_render *r = agx_swtnl_render(render);
 
    r->cur_base = r->acc_count;
-   util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices,
-                              (size_t)r->vertex_size * r->nr_vertices);
-   r->acc_count += r->nr_vertices;
+   const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
+   if (r->vertices && bytes) {
+      util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices, bytes);
+      r->acc_count += r->nr_vertices;
+   }
 }
 
 static void
@@ -604,13 +618,15 @@ swtnl_tgsi_get_dims(struct tgsi_sampler *sampler,
       return;
    }
 
+   if (t->first_level > t->last_level ||
+       t->last_level >= PIPE_MAX_TEXTURE_LEVELS)
+      return;
+
    dims[3] = t->last_level - t->first_level + 1;
-   if (level < 0)
+   if (level < 0 || (unsigned)level > t->last_level - t->first_level)
       return;
 
    unsigned lvl = t->first_level + (unsigned)level;
-   if (lvl > t->last_level)
-      return;
 
    dims[0] = u_minify(t->width0, lvl);
    switch (t->target) {
@@ -645,7 +661,8 @@ static bool
 swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
                       int x, int y, int z, uint32_t raw[4])
 {
-   if (lvl < t->first_level || lvl > t->last_level)
+   if (lvl < t->first_level || lvl > t->last_level ||
+       lvl >= PIPE_MAX_TEXTURE_LEVELS)
       return false;
 
    const int w = u_minify(t->width0, lvl);
@@ -1023,7 +1040,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
 
    const struct swtnl_texture *tex = &ts->textures[sview_index];
    const struct pipe_sampler_state *samp = ts->samplers[sampler_index];
-   if (!tex->data)
+   if (!tex->data || tex->first_level > tex->last_level ||
+       tex->last_level >= PIPE_MAX_TEXTURE_LEVELS)
       return;
 
    const struct util_format_description *fdesc =
@@ -1074,7 +1092,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
          int face = 0;
          swtnl_cube_face(s[q], t_coord[q], r[q], &sc, &tc, &face);
          if (tex->target == PIPE_TEXTURE_CUBE_ARRAY) {
-            int cube_idx = CLAMP((int)floorf(c0[q] + 0.5f), 0,
+            const float cube_coord = c0 ? c0[q] : 0.0f;
+            int cube_idx = CLAMP((int)floorf(cube_coord + 0.5f), 0,
                                  MAX2((int)(tex->layers / 6) - 1, 0));
             layer = cube_idx * 6 + face;
          } else {
@@ -1091,9 +1110,9 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
       if (shadow) {
          if (tex->target == PIPE_TEXTURE_2D_ARRAY ||
              tex->target == PIPE_TEXTURE_CUBE)
-            ref = c0[q];
+            ref = c0 ? c0[q] : 0.0f;
          else if (tex->target == PIPE_TEXTURE_CUBE_ARRAY)
-            ref = c1[q];
+            ref = c1 ? c1[q] : 0.0f;
          else
             ref = r[q];
          if (clamp_ref)
@@ -1272,6 +1291,9 @@ agx_swtnl_init(struct agx_context *ctx)
 void
 agx_swtnl_destroy(struct agx_context *ctx)
 {
+   if (!ctx)
+      return;
+
    if (ctx->swtnl_vs) {
       hash_table_u64_foreach(ctx->swtnl_vs, entry)
          ctx->base.delete_vs_state(&ctx->base, entry.data);
@@ -1681,6 +1703,9 @@ swtnl_drop_execution_barrier(nir_builder *b, nir_intrinsic_instr *intr,
 bool
 agx_swtnl_lower_for_draw(nir_shader *nir)
 {
+   if (!nir)
+      return false;
+
    bool progress = false;
    NIR_PASS(progress, nir, draw_nir_lower_opcodes);
 
@@ -1744,7 +1769,12 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
    NIR_PASS(progress, nir, nir_lower_int64);
 
    /* gallivm sets up its 16- and 64-bit types from the gathered bit sizes */
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_foreach_function_impl(impl, nir) {
+      if (impl->function->is_entrypoint) {
+         nir_shader_gather_info(nir, impl);
+         break;
+      }
+   }
    return progress;
 }
 
@@ -1819,20 +1849,28 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 void
 agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
-   if (!so->swtnl_shader || !ctx->swtnl_draw)
+   if (!ctx || !so || !so->swtnl_shader || !ctx->swtnl_draw)
       return;
 
    switch (so->type) {
    case MESA_SHADER_VERTEX:
+      if (ctx->swtnl_draw->vs.vertex_shader == so->swtnl_shader)
+         draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
       draw_delete_vertex_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_TESS_CTRL:
+      if (ctx->swtnl_draw->tcs.tess_ctrl_shader == so->swtnl_shader)
+         draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
       draw_delete_tess_ctrl_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_TESS_EVAL:
+      if (ctx->swtnl_draw->tes.tess_eval_shader == so->swtnl_shader)
+         draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
       draw_delete_tess_eval_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    case MESA_SHADER_GEOMETRY:
+      if (ctx->swtnl_draw->gs.geometry_shader == so->swtnl_shader)
+         draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
       draw_delete_geometry_shader(ctx->swtnl_draw, so->swtnl_shader);
       break;
    default:
@@ -1863,7 +1901,8 @@ agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *s
 bool
 agx_swtnl_applies(struct agx_context *ctx)
 {
-   if (!agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) ||
+   if (!ctx || !ctx->base.screen ||
+       !agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) ||
        ctx->swtnl_inner)
       return false;
 
@@ -2071,6 +2110,9 @@ static const void *
 map_buffer(struct agx_context *ctx, struct pipe_resource *prsc, unsigned usage,
            struct pipe_transfer **transfer)
 {
+   if (!prsc || !prsc->width0)
+      return NULL;
+
    return pipe_buffer_map_range(&ctx->base, prsc, 0, prsc->width0, usage,
                                 transfer);
 }
@@ -2096,6 +2138,9 @@ void
 agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                const struct pipe_draw_start_count_bias *draw_info)
 {
+   if (!ctx || !info || !draw_info)
+      return;
+
    if (!agx_swtnl_init(ctx))
       return;
 
@@ -2198,10 +2243,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
 
    static const struct pipe_vertex_element empty_elem = {0};
-   unsigned nr_velems = ctx->attributes ? ctx->attributes->num_attribs : 0;
+   unsigned nr_velems =
+      MIN2(ctx->attributes->num_attribs,
+           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
    draw_set_vertex_elements(draw, nr_velems,
                             nr_velems ? ctx->attributes->pipe : &empty_elem);
-   const unsigned nr_vbs = util_last_bit(ctx->vb_mask);
+   const unsigned nr_vbs =
+      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
    draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
    for (unsigned i = 0; i < nr_vbs; ++i) {
       const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
@@ -2210,7 +2258,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
       if (vb->is_user_buffer) {
          ptr = vb->buffer.user;
-         size = ~0;
+         size = ptr ? ~(size_t)0 : 0;
       } else if (vb->buffer.resource) {
          ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
                           &vb_transfers[i]);
@@ -2222,9 +2270,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    const void *indices = NULL;
    if (info->index_size) {
-      unsigned available = ~0;
-      if (info->has_user_indices) {
+      unsigned available = 0;
+      if (info->index_size != 1 && info->index_size != 2 &&
+          info->index_size != 4) {
+         mapped = false;
+      } else if (info->has_user_indices) {
          indices = info->index.user;
+         available = indices ? ~0u : 0;
          mapped &= indices != NULL;
       } else if (info->index.resource) {
          indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
@@ -2234,8 +2286,10 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       } else {
          mapped = false;
       }
-      if (indices)
-         draw_set_indexes(draw, indices, info->index_size, available);
+      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
+                       available);
+   } else {
+      draw_set_indexes(draw, NULL, 0, 0);
    }
 
    if (!draw->llvm) {
@@ -2258,7 +2312,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       const int tgsi_idx = s == MESA_SHADER_VERTEX ? 0
                          : s == MESA_SHADER_GEOMETRY ? 1 : -1;
 
-      cb_masks[s] = stage->cb_mask;
+      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
       u_foreach_bit(i, cb_masks[s]) {
          mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
                                                 &transfers[s][i]);
@@ -2266,11 +2320,15 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
       /* Storage buffers: the executor's tessellation and geometry stages
        * read their inputs and write their results through them. */
-      u_foreach_bit(i, stage->ssbo_mask) {
-         /* The range bound, clamped to the buffer by
-          * agx_set_shader_buffers(). */
+      const uint32_t ssbo_mask =
+         stage->ssbo_mask & BITFIELD_MASK(ARRAY_SIZE(ssbo_transfers[s]));
+      u_foreach_bit(i, ssbo_mask) {
          const struct pipe_shader_buffer *sb = &stage->ssbo[i];
-         const unsigned size = sb->buffer ? sb->buffer_size : 0;
+         const unsigned size =
+            sb->buffer
+               ? agx_buffer_range_in_resource(sb->buffer, sb->buffer_offset,
+                                              sb->buffer_size)
+               : 0;
          uint8_t *ptr = NULL;
 
          if (size) {
@@ -2352,24 +2410,28 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
       if (!tgt)
          continue;
-      if (!tgt->buffer) {
+
+      struct agx_streamout_target *atgt = agx_so_target(tgt);
+      if (!tgt->buffer || !atgt->offset) {
          mapped = false;
          continue;
       }
 
-      struct agx_streamout_target *atgt = agx_so_target(tgt);
       uint32_t offset_B = 0;
       pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
 
+      struct pipe_stream_output_target clamped_tgt = *tgt;
+      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
+         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
+
       targets[i] = (struct draw_so_target){
-         .target = *tgt,
+         .target = clamped_tgt,
          .mapping = (void *)map_buffer(ctx, tgt->buffer,
                                        PIPE_MAP_READ | PIPE_MAP_WRITE,
                                        &so_transfers[i]),
          .internal_offset = offset_B,
       };
       mapped &= targets[i].mapping != NULL;
-      atgt->stride = last->xfb_strides[i];
       target_ptrs[i] = &targets[i];
    }
    draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
@@ -2397,10 +2459,12 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       if (!target_ptrs[i])
          continue;
 
+      struct agx_streamout_target *atgt =
+         agx_so_target(ctx->streamout.targets[i]);
+      if (i < ARRAY_SIZE(last->xfb_strides))
+         atgt->stride = last->xfb_strides[i];
       uint32_t offset_B = targets[i].internal_offset;
-      tc_buffer_write(&ctx->base,
-                      agx_so_target(ctx->streamout.targets[i])->offset, 0, 4,
-                      &offset_B);
+      tc_buffer_write(&ctx->base, atgt->offset, 0, 4, &offset_B);
    }
 
    draw_set_mapped_so_targets(draw, 0, NULL);
@@ -2433,8 +2497,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
    for (unsigned i = 0; i < nr_vbs; ++i)
       draw_set_mapped_vertex_buffer(draw, i, NULL, 0);
-   if (info->index_size)
-      draw_set_indexes(draw, NULL, 0, 0);
+   draw_set_vertex_buffers(draw, 0, NULL);
+   draw_set_indexes(draw, NULL, 0, 0);
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
       u_foreach_bit(i, cb_masks[s])
          draw_set_mapped_constant_buffer(draw, s, i, NULL, 0);
@@ -2454,6 +2518,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          }
       }
    }
+   draw_bind_vertex_shader(draw, NULL);
+   draw_bind_tess_ctrl_shader(draw, NULL);
+   draw_bind_tess_eval_shader(draw, NULL);
+   draw_bind_geometry_shader(draw, NULL);
+   draw_set_rasterizer_state(draw, NULL, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(vb_transfers); ++i) {
       if (vb_transfers[i])
          pipe_buffer_unmap(&ctx->base, vb_transfers[i]);
@@ -2472,7 +2541,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (mapped)
       agx_swtnl_flush(r);
 
-   if (ctx->active_queries) {
+   if (mapped && ctx->active_queries) {
       agx_query_increment_cpu(ctx, ctx->prims_generated[0], r->generated[0]);
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {
          agx_query_increment_cpu(ctx, ctx->tf_prims_generated[s], r->written[s]);

@@ -20,6 +20,8 @@
 #include "asahi/compiler/agx_compile.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
+#include "draw/draw_context.h"
+#include "draw/draw_private.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -939,6 +941,192 @@ check_swtnl_bad_tex_view(struct pipe_context *pipe, struct pipe_screen *screen,
    pipe->delete_fs_state(pipe, fs_const);
 }
 
+/* Negative control 1: agx_swtnl_draw() must unbind its stack-allocated
+ * rasterizer, shaders, vertex buffers, and indexes on teardown, and
+ * agx_swtnl_delete_shader() must unbind any shader still bound in swtnl_draw. */
+static void
+check_swtnl_dangling_draw_state(struct pipe_context *pipe, void *orig_vs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(ctx->swtnl_draw != NULL);
+   CHECK(ctx->swtnl_draw->rasterizer == NULL);
+   CHECK(ctx->swtnl_draw->vs.vertex_shader == NULL);
+   CHECK(ctx->swtnl_draw->tcs.tess_ctrl_shader == NULL);
+   CHECK(ctx->swtnl_draw->tes.tess_eval_shader == NULL);
+   CHECK(ctx->swtnl_draw->gs.geometry_shader == NULL);
+   CHECK(ctx->swtnl_draw->pt.nr_vertex_buffers == 0);
+
+   /* Also verify agx_swtnl_delete_shader() unbinds a still-bound shader. */
+   void *tmp_vs = create_vs_ssbo_xfb(pipe);
+   pipe->bind_vs_state(pipe, tmp_vs);
+   agx_swtnl_draw(ctx, &info, &range);
+   struct agx_uncompiled_shader *tmp_so = tmp_vs;
+   CHECK(tmp_so->swtnl_shader != NULL);
+   draw_bind_vertex_shader(ctx->swtnl_draw, tmp_so->swtnl_shader);
+   CHECK(ctx->swtnl_draw->vs.vertex_shader == tmp_so->swtnl_shader);
+   agx_swtnl_delete_shader(ctx, tmp_so);
+   CHECK(ctx->swtnl_draw->vs.vertex_shader == NULL);
+   CHECK(tmp_so->swtnl_shader == NULL);
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->delete_vs_state(pipe, tmp_vs);
+   pipe->flush(pipe, NULL, 0);
+}
+
+/* Negative control 2: SSBO bindings with buffer_offset + buffer_size past
+ * buffer->width0 must be clamped via agx_buffer_range_in_resource(), not
+ * copied past the end of the mapped BO. */
+static void
+check_swtnl_ssbo_clamp(struct pipe_context *pipe,
+                       struct pipe_resource *ssbo_buf)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct agx_stage *st = &ctx->stage[MESA_SHADER_VERTEX];
+   struct pipe_shader_buffer saved = st->ssbo[0];
+   uint32_t saved_mask = st->ssbo_mask;
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   /* Case A: offset == width0 with huge 64 MiB size -> 0 bytes in range. */
+   st->ssbo[0].buffer = ssbo_buf;
+   st->ssbo[0].buffer_offset = ssbo_buf->width0;
+   st->ssbo[0].buffer_size = 64u * 1024u * 1024u;
+   st->ssbo_mask = 0x1u;
+   agx_swtnl_draw(ctx, &info, &range);
+
+   /* Case B: partial tail (offset = width0 - 32, size = 64 MiB) -> clamped to 32 B. */
+   st->ssbo[0].buffer_offset = ssbo_buf->width0 - 32u;
+   st->ssbo[0].buffer_size = 64u * 1024u * 1024u;
+   agx_swtnl_draw(ctx, &info, &range);
+
+   st->ssbo[0] = saved;
+   st->ssbo_mask = saved_mask;
+   pipe->flush(pipe, NULL, 0);
+}
+
+/* Negative control 3: streamout targets in agx_swtnl_draw() must guard NULL
+ * atgt->offset, clamp buffer_size to resource bounds, and avoid clobbering
+ * atgt->stride when a draw is skipped due to a mapping failure. */
+static void
+check_swtnl_so_bounds_and_offset(struct pipe_context *pipe,
+                                 struct pipe_screen *screen)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   struct pipe_resource *buf0 = pipe_buffer_create(
+      screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 96);
+   CHECK(buf0);
+   uint8_t fill[96];
+   memset(fill, 0xa5, sizeof(fill));
+   pipe_buffer_write(pipe, buf0, 0, sizeof(fill), fill);
+
+   struct pipe_stream_output_target *so0 =
+      pipe->create_stream_output_target(pipe, buf0, 0, 96);
+   struct pipe_stream_output_target *so1 =
+      pipe->create_stream_output_target(pipe, buf0, 0, 96);
+   CHECK(so0 && so1);
+
+   /* Case A: NULL atgt->offset must not SIGSEGV in pipe_buffer_read(). */
+   struct pipe_resource *saved_offset = agx_so_target(so0)->offset;
+   agx_so_target(so0)->offset = NULL;
+   uint32_t zero = 0;
+   pipe->set_stream_output_targets(pipe, 1, &so0, &zero, MESA_PRIM_TRIANGLES);
+   agx_swtnl_draw(ctx, &info, &range);
+   agx_so_target(so0)->offset = saved_offset;
+
+   /* Case B: target 1 lacks a buffer (draw skipped) -> target 0's stride must
+    * not be overwritten. */
+   agx_so_target(so0)->stride = 0x1234u;
+   struct pipe_resource *saved_buf1 = so1->buffer;
+   so1->buffer = NULL;
+   struct pipe_stream_output_target *pair[2] = {so0, so1};
+   uint32_t offs[2] = {0, 0};
+   pipe->set_stream_output_targets(pipe, 2, pair, offs, MESA_PRIM_TRIANGLES);
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(agx_so_target(so0)->stride == 0x1234u);
+   so1->buffer = saved_buf1;
+
+   /* Case C: unclamped buffer_offset=64, buffer_size=96 on a 96-byte buffer
+    * leaves only 32 bytes in range (too small for a 3-vertex 96-byte triangle);
+    * draw must clamp and write 0 bytes instead of writing 64 B past end. */
+   pipe_buffer_write(pipe, buf0, 0, sizeof(fill), fill);
+   so0->buffer_offset = 64;
+   so0->buffer_size = 96;
+   pipe->set_stream_output_targets(pipe, 1, &so0, &zero, MESA_PRIM_TRIANGLES);
+   agx_swtnl_draw(ctx, &info, &range);
+
+   uint32_t off_after = 0xdeadbeefu;
+   pipe_buffer_read(pipe, agx_so_target(so0)->offset, 0, 4, &off_after);
+   CHECK(off_after == 0);
+   uint8_t after[96] = {0};
+   pipe_buffer_read(pipe, buf0, 0, sizeof(after), after);
+   CHECK(memcmp(after, fill, sizeof(fill)) == 0);
+
+   pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+   pipe_so_target_reference(&so0, NULL);
+   pipe_so_target_reference(&so1, NULL);
+   pipe_resource_reference(&buf0, NULL);
+   pipe->flush(pipe, NULL, 0);
+}
+
+/* Negative control 4: invalid index_size (not 1/2/4) must fail closed instead
+ * of aborting inside Gallium draw. */
+static void
+check_swtnl_bad_index_size(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   const uint32_t idx[3] = {0, 1, 2};
+   struct pipe_draw_info bad_info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .index_size = 3,
+      .has_user_indices = true,
+      .index.user = idx,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   agx_swtnl_draw(ctx, &bad_info, &range);
+   pipe->flush(pipe, NULL, 0);
+}
+
+/* Negative control 5: NULL arguments to public agx_swtnl_* entry points must
+ * fail closed cleanly without dereferencing NULL. */
+static void
+check_swtnl_null_guards(struct pipe_context *pipe, void *vs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   CHECK(!agx_swtnl_applies(NULL));
+   agx_swtnl_destroy(NULL);
+   agx_swtnl_delete_shader(NULL, vs);
+   agx_swtnl_delete_shader(ctx, NULL);
+   agx_swtnl_draw(NULL, &info, &range);
+   agx_swtnl_draw(ctx, NULL, &range);
+   agx_swtnl_draw(ctx, &info, NULL);
+   CHECK(!agx_swtnl_lower_for_draw(NULL));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1073,6 +1261,16 @@ main(int argc, char **argv)
          check_swtnl_null_index_resource(pipe);
       else if (!strcmp(argv[1], "--check-swtnl-bad-tex-view"))
          check_swtnl_bad_tex_view(pipe, screen, vs, fs);
+      else if (!strcmp(argv[1], "--check-swtnl-dangling-draw-state"))
+         check_swtnl_dangling_draw_state(pipe, vs);
+      else if (!strcmp(argv[1], "--check-swtnl-ssbo-clamp"))
+         check_swtnl_ssbo_clamp(pipe, ssbo_buf);
+      else if (!strcmp(argv[1], "--check-swtnl-so-bounds-and-offset"))
+         check_swtnl_so_bounds_and_offset(pipe, screen);
+      else if (!strcmp(argv[1], "--check-swtnl-bad-index-size"))
+         check_swtnl_bad_index_size(pipe);
+      else if (!strcmp(argv[1], "--check-swtnl-null-guards"))
+         check_swtnl_null_guards(pipe, vs);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -1366,6 +1564,23 @@ main(int argc, char **argv)
 
    /* Case 13: Out-of-range texture view level/layer bounds must fail closed. */
    check_swtnl_bad_tex_view(pipe, screen, vs, fs);
+
+   /* Case 14: Draw teardown must not leave dangling stack rasterizer or bound
+    * shader pointers, and delete_shader must unbind from swtnl_draw. */
+   check_swtnl_dangling_draw_state(pipe, vs);
+
+   /* Case 15: Out-of-range SSBO offset/size must be clamped to BO width0. */
+   check_swtnl_ssbo_clamp(pipe, ssbo_buf);
+
+   /* Case 16: Streamout NULL offset, skipped-draw stride preservation, and
+    * buffer_size clamping to BO width0. */
+   check_swtnl_so_bounds_and_offset(pipe, screen);
+
+   /* Case 17: Invalid index_size must fail closed without aborting draw. */
+   check_swtnl_bad_index_size(pipe);
+
+   /* Case 18: NULL guards across public agx_swtnl_* entry points. */
+   check_swtnl_null_guards(pipe, vs);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};
