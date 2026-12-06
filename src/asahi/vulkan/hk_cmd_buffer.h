@@ -1256,6 +1256,7 @@ struct hk_g17p_graphics_ioto_cache_entry {
    /* The loader of the last draw, the program published from it and the
     * range addresses written into it (hk_g17p_publish_gfx_loader()). */
    const struct hk_g17p_gfx_loader *loader;
+   const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
@@ -1329,6 +1330,15 @@ struct hk_agx3_dynbuf_range_sync {
  * push slices, patched Ioto loaders (push constants and/or dynamic UBO
  * offsets), VDM state updates, and draw packets directly into the open
  * control stream. */
+struct hk_agx3_vb_slot {
+   uint32_t offset;
+   uint32_t subtracted_B;
+   uint16_t stride;
+   uint8_t binding;
+   int8_t stride_shift;
+   bool valid;
+};
+
 struct hk_agx3_direct_draw_fast {
    struct hk_cs *cs;
    uint64_t cs_chunk_gpu;
@@ -1343,6 +1353,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
+   const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *linked_vs;
 
@@ -1387,11 +1398,18 @@ struct hk_agx3_direct_draw_fast {
    struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
+   struct hk_agx3_push_ioto_reloc vb_clamp_relocs[4];
+   struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
+   uint32_t vb_attribs_read;
+   uint32_t vb_unaligned_slots;
    uint32_t last_base_vertex;
    uint32_t last_base_instance;
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   uint16_t vb_base_size_B;
+   uint16_t vb_clamp_size_B;
    uint8_t push_reloc_count;
    uint8_t push_range_count;
    uint8_t push_inline_count;
@@ -1399,6 +1417,11 @@ struct hk_agx3_direct_draw_fast {
    uint8_t draw_params_range;
    uint8_t dynbuf_reloc_count;
    uint8_t dynbuf_range_count;
+   uint8_t vb_base_reloc_count;
+   uint8_t vb_clamp_reloc_count;
+   uint8_t vb_base_range;
+   uint8_t vb_clamp_range;
+   uint8_t vb_slot_count;
    uint8_t topology;
    bool valid;
    bool indexed;
@@ -1414,6 +1437,11 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_ready;
    bool uses_base_param;
    bool dynbuf_bypass_ready;
+   bool vb_has_base_source;
+   bool vb_has_clamp_source;
+   bool vb_base_bypass_ready;
+   bool vb_clamp_bypass_ready;
+   bool vb_needs_unaligned_check;
    bool root_growth_ok;
    bool uses_blend_constant;
 };
@@ -4985,6 +5013,13 @@ bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,
                                       struct hk_linked_shader *linked,
                                       struct hk_agx3_direct_draw_fast *fast);
+
+bool hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
+                                          uint32_t indexCount,
+                                          uint32_t instanceCount,
+                                          uint32_t firstIndex,
+                                          int32_t vertexOffset,
+                                          uint32_t firstInstance);
 
 struct libagx_indirect_ioto_reloc;
 
