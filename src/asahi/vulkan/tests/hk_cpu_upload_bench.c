@@ -9,7 +9,10 @@
 #include <string.h>
 #include <time.h>
 
+#include "asahi/lib/agx_hal200_draw_state.h"
+#include "asahi/lib/agx_ppp_hal200_graphics_core.h"
 #include "asahi/lib/agx_vdm_hal200_direct_draw_core.h"
+#include "asahi/lib/agx_vdm_ppp_state_core.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_compute_pair.h"
@@ -3617,6 +3620,485 @@ agx2_indirect_multi_null_index_correctness(struct fixture *f)
    reset(f);
 }
 
+/* Native HAL200 armed hk_CmdDraw / hk_CmdDrawIndexed regression tests:
+ * 1) Combined blend-constant, cull, and stencil-ref fast-path commit.
+ * 2) Blend-constant A -> fast-path B -> restore A + slow-path byte-identical
+ *    root reuse (verifies prepared tail invalidation and FS PPP re-emission).
+ * 3) Combined PPP rollback on both fail_ppp_rollback (bad dynbuf after CULL +
+ *    PRIMARY_FACE) and mid-transaction PPP failure (PRIMARY_FACE range fail
+ *    after FS + CULL).
+ * 4) Armed hk_CmdDrawIndexed primitive_restart_enable toggling. */
+static void
+g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkCommandBuffer cb = vk_command_buffer_to_handle(&cmd->vk);
+
+   const uint64_t shader_base = UINT64_C(0x1000000000);
+   const size_t ioto_capacity = 64 * 1024;
+   const size_t vdm_pool_capacity = 16 * 1024;
+   uint8_t *ioto_map = calloc(1, ioto_capacity);
+   uint8_t *vdm_pool = calloc(1, vdm_pool_capacity);
+   uint8_t *vdm_buf = calloc(1, 16384);
+   CHECK(ioto_map && vdm_pool && vdm_buf);
+
+   struct agx_va arena_va = {.addr = shader_base + 0x20000, .size_B = ioto_capacity};
+   struct agx_bo arena_bo = {
+      .dev = &f->dev.dev,
+      .va = &arena_va,
+      .size = ioto_capacity,
+      .refcnt = 1,
+   };
+   struct agx_va shader_va = {.addr = shader_base + 0x40000, .size_B = 4096};
+   struct agx_bo shader_bo = {
+      .dev = &f->dev.dev,
+      .va = &shader_va,
+      .size = 4096,
+      .refcnt = 1,
+   };
+
+   struct vk_instance inst = {0};
+   list_inithead(&inst.debug_utils.callbacks);
+   list_inithead(&inst.debug_utils.instance_callbacks);
+   mtx_init(&inst.debug_utils.callbacks_mutex, mtx_plain);
+   struct vk_instance *const saved_instance = f->pdev.vk.instance;
+   f->pdev.vk.instance = &inst;
+
+   const enum agx_chip saved_chip = f->dev.dev.chip;
+   const unsigned saved_clusters = f->dev.dev.params.num_clusters_total;
+   const uint64_t saved_shader_base = f->dev.dev.shader_base;
+   f->dev.dev.chip = AGX_CHIP_G17P;
+   f->dev.dev.params.num_clusters_total = 1;
+   f->dev.dev.shader_base = shader_base;
+
+   struct hk_shader *hw_vs = &f->vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &f->fs_api->variants[0];
+   const struct hk_shader saved_vs = *hw_vs;
+   const struct hk_shader saved_fs = *fs;
+
+   memset(hw_vs, 0, sizeof(*hw_vs));
+   hw_vs->compiled = true;
+   hw_vs->info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.stage = MESA_SHADER_VERTEX;
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.agx3_root_uniform = 8;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = false;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 16,
+      .dest = 16,
+      .halfs = 8,
+   };
+   hw_vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+   memset(fs, 0, sizeof(*fs));
+   fs->compiled = true;
+   fs->info.stage = MESA_SHADER_FRAGMENT;
+   fs->b.info.stage = MESA_SHADER_FRAGMENT;
+   fs->info.agx3_root_uniform = 8;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+
+   struct hk_linked_shader linked_vs = {0};
+   linked_vs.b.bo = &shader_bo;
+   linked_vs.b.entry_offset = 0x80;
+   linked_vs.b.size = 256;
+   linked_vs.b.nr_gprs = 8;
+   linked_vs.b.g17p_compiler_d_valid = true;
+   linked_vs.b.g17p_compiler_d = 8;
+
+   struct hk_linked_shader linked_fs = {0};
+   linked_fs.b.bo = &shader_bo;
+   linked_fs.b.entry_offset = 0x200;
+   linked_fs.b.size = 128;
+   linked_fs.b.nr_gprs = 4;
+   linked_fs.b.g17p_compiler_d_valid = true;
+   linked_fs.b.g17p_compiler_d = 4;
+
+   reset(f);
+   cmd->vk.record_result = VK_SUCCESS;
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = ioto_map,
+      .base = arena_va.addr,
+      .capacity = ioto_capacity,
+   };
+   cmd->uploader.vdm = (struct hk_uploader){
+      .map = vdm_pool,
+      .base = 0x40000000,
+      .vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000,
+      .capacity = vdm_pool_capacity,
+      .offset = 0,
+   };
+   list_inithead(&cmd->uploader.vdm.bos);
+   cmd->used_ppp_record_cache = false;
+   memset(cmd->ppp_record_cache, 0, sizeof(cmd->ppp_record_cache));
+
+   gfx->linked[MESA_SHADER_VERTEX] = &linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->render.area = (VkRect2D){{0, 0}, {64, 64}};
+   gfx->render.cr.width = 64;
+   gfx->render.cr.height = 64;
+   gfx->render.layer_count = 1;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+
+   memset(dyn, 0, sizeof(*dyn));
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.line.width = 1.0f;
+   dyn->ms.rasterization_samples = 1;
+   dyn->ds.stencil.test_enable = true;
+   dyn->ds.stencil.front.reference = 0x12;
+   dyn->ds.stencil.back.reference = 0x34;
+   dyn->cb.attachment_count = 1;
+   dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+   const float blend_a[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+   const float blend_b[4] = {0.9f, 0.1f, 0.3f, 0.5f};
+   const float blend_c[4] = {0.3f, 0.7f, 0.2f, 0.9f};
+   memcpy(dyn->cb.blend_constants, blend_a, sizeof(blend_a));
+   memcpy(desc->root.draw.blend_constant, blend_a, sizeof(blend_a));
+   desc->dynamic_buffer_end = 1;
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = 0x400000,
+      .size = 4096,
+   };
+
+   /* Upload initial root_A (CPU-cached) so later restoration of blend_a hits
+    * byte-identical root reuse in hk_cmd_buffer_upload_root_for_shader(). */
+   const uint64_t root_a =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(root_a != 0);
+   gfx->root = root_a;
+   CHECK(desc->uploaded_root.gpu == root_a);
+   CHECK(desc->uploaded_root_cpu_cached);
+
+   const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   const uint64_t fs_prog_a = hk_upload_usc_words(cmd, fs, &linked_fs);
+   CHECK(vs_prog0 != 0 && fs_prog_a != 0);
+
+   /* Prepare dynbuf bypass loader on VS so Case 3 can fail dynbuf after PPP. */
+   desc->root.dynamic_buffers[0].base_addr = 0x400040;
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(hk_agx3_try_push_only_vs_program(cmd, hw_vs, &linked_vs) != 0);
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &linked_vs, fast));
+   CHECK(fast->dynbuf_bypass_ready);
+   desc->root.dynamic_buffers[0].base_addr = 0x400000;
+   hk_root_mark_clean(desc);
+
+   /* Seed HAL200 bind-tail memo + prepared state matching initial Draw 1 (A). */
+   struct agx_hal200_draw_state ds0 = {
+      .fragment_program = fs_prog_a,
+      .vertex_output_size = 4,
+      .viewport_count = 1,
+      .viewports = {{.min_x = 0, .min_y = 0, .max_x = 64, .max_y = 64,
+                     .min_z_raw = 0, .max_z_raw = 0x3f800000u}},
+      .scissor_enable = true,
+      .stencil_test = true,
+      .stencil_front = {.enabled = true, .reference = 0x12},
+      .stencil_back = {.enabled = true, .reference = 0x34},
+      .object_type = AGX_OBJECT_TYPE_TRIANGLE,
+      .polygon_mode = AGX_POLYGON_MODE_FILL,
+      .cull_mode = VK_CULL_MODE_BACK_BIT,
+      .front_face_ccw = true,
+   };
+   struct agx_hal200_draw_state_packed packed0 = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds0, &packed0));
+   CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds0, &packed0));
+
+   uint32_t initial_cull = 0;
+   CHECK(agx_ppp_hal200_cull_mode_pack(AGX_CHIP_G17P, dyn->rs.cull_mode, true,
+                                       0, &initial_cull));
+   const uint16_t initial_stencil =
+      (uint16_t)(dyn->ds.stencil.front.reference |
+                 ((uint16_t)dyn->ds.stencil.back.reference << 8));
+
+   gfx->g17p_bind_tail_memo.valid = true;
+   gfx->g17p_bind_tail_memo.state_compact = 0x12340;
+   gfx->g17p_bind_tail_memo.fs = fs;
+   gfx->g17p_bind_tail_memo.hw_vs = hw_vs;
+   gfx->g17p_bind_tail_memo.fs_fields = (struct agx_ppp_hal200_fragment_fields){
+      .stage_program = fs_prog_a,
+   };
+   gfx->g17p_bind_tail_memo.cull_word = initial_cull;
+   gfx->g17p_bind_tail_memo.stencil_ref = initial_stencil;
+   memcpy(gfx->g17p_bind_tail_memo.primary_face_words, packed0.primary_face,
+          sizeof(packed0.primary_face));
+
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = root_a;
+   gfx->g17p_bind_tail.fragment_shader = fs;
+   gfx->g17p_bind_tail.fragment_program = fs_prog_a;
+   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.cull_word = initial_cull;
+   gfx->g17p_bind_tail.stencil_ref = initial_stencil;
+   gfx->g17p_bind_tail.descriptor_generation = desc->generation;
+   gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
+      desc->non_dynbuf_generation;
+   gfx->g17p_bind_tail.vertex_buffer_generation = gfx->vertex_buffer_generation;
+   gfx->g17p_bind_tail.dynamic_generation = dyn->generation;
+   gfx->g17p_bind_tail.viewport_count = 1;
+
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.start = vdm_buf;
+   cs.current = vdm_buf;
+   cs.end = vdm_buf + 16384;
+   cs.chunk.cpu = vdm_buf;
+   cs.chunk.gpu = 0x900000;
+   cs.g17p_bind_tail.valid = true;
+   cs.g17p_bind_tail.state_compact = gfx->g17p_bind_tail_memo.state_compact;
+   cs.g17p_bind_tail.fs_program = fs_prog_a;
+   cs.g17p_bind_tail.cull_word = initial_cull;
+   cs.g17p_bind_tail.stencil_ref = initial_stencil;
+   cs.g17p_bind_tail.viewport_count = 1;
+   cs.g17p_primitive_bound = 16;
+   cmd->current_cs.gfx = &cs;
+
+   fast->cs = &cs;
+   fast->cs_chunk_gpu = cs.chunk.gpu;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = root_a;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->uses_blend_constant = true;
+   fast->root_growth_ok = true;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word =
+      (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+      ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->valid = true;
+
+   /* 1. Combined cull + stencil_ref + blend_constants (A -> B) fast commit. */
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dyn->ds.stencil.front.reference = 0x56;
+   dyn->ds.stencil.back.reference = 0x78;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   memcpy(dyn->cb.blend_constants, blend_b, sizeof(blend_b));
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+   dyn->generation++;
+
+   const uint8_t *vdm_before_commit = cs.current;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK(cs.stats.calls == 1);
+   CHECK((size_t)((uint8_t *)cs.current - vdm_before_commit) ==
+         3u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   const uint64_t fs_prog_b = cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog_b != 0 && fs_prog_b != fs_prog_a);
+   CHECK(cs.g17p_bind_tail.cull_word != initial_cull);
+   CHECK(cs.g17p_bind_tail.stencil_ref == 0x7856u);
+   CHECK(desc->root_change.blend_const_launched);
+   /* Narrow blend launch must invalidate prepared so restoring A on the slow
+    * path cannot reuse prepared->fragment_program (= fs_prog_b) against root_a. */
+   CHECK(!gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+
+   /* 2. Blend-constant A -> fast B -> restore A + slow-path root reuse:
+    * restoring blend_a hits byte-identical root reuse (root_a == gfx->root),
+    * keeps prepared->valid false, and hk_upload_usc_words() publishes a
+    * root-backed FS program reading root_a (never stale fs_prog_b). */
+   memcpy(desc->root.draw.blend_constant, blend_a, sizeof(blend_a));
+   hk_root_mark_blend_const_dirty(desc);
+   const uint64_t reused_root =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(reused_root == root_a);
+   CHECK(!gfx->g17p_bind_tail.valid);
+   const uint64_t fs_prog_restored = hk_upload_usc_words(cmd, fs, &linked_fs);
+   CHECK(fs_prog_restored != 0 && fs_prog_restored != fs_prog_b);
+   bool found_root_blend_range = false;
+   const uint64_t expect_blend_addr =
+      root_a + hk_root_descriptor_offset(draw.blend_constant);
+   for (unsigned r = 0; r < HK_AGX3_G17P_GRAPHICS_MAX_RANGES; ++r) {
+      if (gfx->g17p_ioto[1].loader_ranges[r].address == expect_blend_addr)
+         found_root_blend_range = true;
+   }
+   CHECK(found_root_blend_range);
+
+   /* Belt-and-suspenders guard in hk_cmd_buffer_upload_root_for_shader():
+    * reusing root_a while blend_const_launched is still set also invalidates
+    * prepared->valid. */
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   desc->root_change.dirty_mask = HK_ROOT_DIRTY_BLEND_CONST;
+   desc->root_change.blend_const_launched = true;
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) ==
+         root_a);
+   CHECK(!gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+
+   /* 3a. Armed CmdDraw rollback on fail_ppp_rollback (cull + stencil_ref emit
+    * PPP updates into local out, then invalid dynbuf forces rollback). Keep
+    * linked[VERTEX] NULL so fallback hk_draw_impl() exits without advancing cs. */
+   hk_root_mark_clean(desc);
+   gfx->linked[MESA_SHADER_VERTEX] = NULL;
+   cs.g17p_bind_tail.fs_program = fs_prog_restored;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->valid = true;
+
+   const void *vdm_rb1 = cs.current;
+   const uint64_t fs_rb1 = cs.g17p_bind_tail.fs_program;
+   const uint32_t cull_rb1 = cs.g17p_bind_tail.cull_word;
+   const uint16_t stencil_rb1 = cs.g17p_bind_tail.stencil_ref;
+   const uint32_t ppp_rb1 = cs.anatomy_ppp;
+
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dyn->ds.stencil.front.reference = 0xaa;
+   dyn->ds.stencil.back.reference = 0xbb;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   dyn->generation++;
+   desc->root.dynamic_buffers[0].size = 12; /* OOB -> fails dynbuf check */
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid);
+   CHECK(cs.current == vdm_rb1);
+   CHECK(cs.g17p_bind_tail.fs_program == fs_rb1);
+   CHECK(cs.g17p_bind_tail.cull_word == cull_rb1);
+   CHECK(cs.g17p_bind_tail.stencil_ref == stencil_rb1);
+   CHECK(cs.anatomy_ppp == ppp_rb1);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 3b. Armed CmdDraw mid-PPP rollback: blend + cull + stencil_ref all change,
+    * FS (+0) and CULL (+64) succeed, and PRIMARY_FACE (+128) fails
+    * agx_g17p_draw_state_range_valid() -> all three roll back atomically. */
+   desc->root.dynamic_buffers[0].size = 4096;
+   hk_root_mark_clean(desc);
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   cmd->used_ppp_record_cache = false;
+   memset(cmd->ppp_record_cache, 0, sizeof(cmd->ppp_record_cache));
+   cmd->uploader.vdm.offset = 0;
+   cmd->uploader.vdm.vdm_alias =
+      AGX_G17P_VDM_USER_BASE + AGX_G17P_VDM_ALIAS_OFFSET_END - 136u;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->valid = true;
+
+   const void *vdm_rb2 = cs.current;
+   const uint64_t fs_rb2 = cs.g17p_bind_tail.fs_program;
+   const uint32_t cull_rb2 = cs.g17p_bind_tail.cull_word;
+   const uint16_t stencil_rb2 = cs.g17p_bind_tail.stencil_ref;
+   const uint32_t ppp_rb2 = cs.anatomy_ppp;
+
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dyn->ds.stencil.front.reference = 0x11;
+   dyn->ds.stencil.back.reference = 0x22;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   memcpy(dyn->cb.blend_constants, blend_c, sizeof(blend_c));
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+   dyn->generation++;
+
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid);
+   CHECK(cs.current == vdm_rb2);
+   CHECK(cs.g17p_bind_tail.fs_program == fs_rb2);
+   CHECK(cs.g17p_bind_tail.cull_word == cull_rb2);
+   CHECK(cs.g17p_bind_tail.stencil_ref == stencil_rb2);
+   CHECK(cs.anatomy_ppp == ppp_rb2);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 4. Armed hk_CmdDrawIndexed primitive_restart_enable toggle (false -> true -> false). */
+   cmd->uploader.vdm.offset = 0;
+   cmd->uploader.vdm.vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000;
+   hk_root_mark_clean(desc);
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   gfx->index.buffer = (struct hk_addr_range){.addr = 0x500000, .range = 1024};
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   cs.restart_index_set = true;
+   cs.restart_index = UINT32_MAX;
+   fast->indexed = true;
+   fast->restart_enable = false;
+   fast->restart_index = UINT32_MAX;
+   fast->index_size = AGX_INDEX_SIZE_U32;
+   fast->index_buffer = gfx->index.buffer;
+   fast->draw_header_word =
+      UINT32_C(0x61f00000) | ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8) |
+      ((uint32_t)AGX_INDEX_SIZE_U32 << 17);
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->valid = true;
+
+   dyn->ia.primitive_restart_index = UINT32_MAX;
+   dyn->ia.primitive_restart_enable = true;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   dyn->generation++;
+   const uint8_t *idx_before = cs.current;
+   hk_CmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+   CHECK(fast->valid && fast->restart_enable);
+   CHECK((fast->draw_header_word & (UINT32_C(1) << 16)) != 0);
+   uint32_t hdr_on = 0;
+   memcpy(&hdr_on, idx_before, sizeof(hdr_on));
+   CHECK(hdr_on == fast->draw_header_word);
+
+   dyn->ia.primitive_restart_enable = false;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   dyn->generation++;
+   const uint8_t *idx_before2 = cs.current;
+   hk_CmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+   CHECK(fast->valid && !fast->restart_enable);
+   CHECK((fast->draw_header_word & (UINT32_C(1) << 16)) == 0);
+   uint32_t hdr_off = 0;
+   memcpy(&hdr_off, idx_before2, sizeof(hdr_off));
+   CHECK(hdr_off == fast->draw_header_word);
+
+   /* Mismatched custom primitive_restart_index must decline the fast path. */
+   dyn->ia.primitive_restart_index = 0x1234u;
+   dyn->ia.primitive_restart_enable = true;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   dyn->generation++;
+   const void *idx_before3 = cs.current;
+   hk_CmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+   CHECK(!fast->valid && cs.current == idx_before3);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   cmd->current_cs.gfx = NULL;
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_fs);
+   *hw_vs = saved_vs;
+   *fs = saved_fs;
+   f->dev.dev.chip = saved_chip;
+   f->dev.dev.params.num_clusters_total = saved_clusters;
+   f->dev.dev.shader_base = saved_shader_base;
+   f->pdev.vk.instance = saved_instance;
+   mtx_destroy(&inst.debug_utils.callbacks_mutex);
+   free(ioto_map);
+   free(vdm_pool);
+   free(vdm_buf);
+   reset(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3632,6 +4114,7 @@ main(int argc, char **argv)
    combined_sampler_retention_correctness(f);
    cached_root_snapshot_elision_correctness(f);
    direct_draw_fast_path_correctness(f);
+   g17p_fast_dyn_and_blend_restore_correctness(f);
    agx2_indirect_multi_null_index_correctness(f);
    run(f, "identical", 16, batches);
    run(f, "change_every_4", 4, batches);

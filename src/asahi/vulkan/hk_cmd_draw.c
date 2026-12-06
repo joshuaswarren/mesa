@@ -12262,13 +12262,26 @@ hk_g17p_bind_tail_viewport_dyn_matches(
    return true;
 }
 
+static inline uint16_t
+hk_g17p_pack_stencil_ref(const struct vk_dynamic_graphics_state *dyn)
+{
+   return (uint16_t)((dyn->ds.stencil.front.reference & 0xffu) |
+                     ((dyn->ds.stencil.back.reference & 0xffu) << 8));
+}
+
 static ATTRIBUTE_NOINLINE bool
 hk_g17p_bind_tail_dyn_matches_slow(
    const struct vk_dynamic_graphics_state *dyn,
-   const struct hk_g17p_bind_tail_dyn_state *snap, bool ignore_cull)
+   const struct hk_g17p_bind_tail_dyn_state *snap, bool ignore_incremental)
 {
    static_assert(sizeof(struct vk_stencil_test_face_state) == 7,
                  "no padding in vk_stencil_test_face_state");
+   static_assert(offsetof(struct vk_stencil_test_face_state, reference) == 6,
+                 "stencil reference must be the trailing byte");
+   const size_t stencil_cmp_len =
+      ignore_incremental
+         ? offsetof(struct vk_stencil_test_face_state, reference)
+         : sizeof(snap->stencil_front);
 
    if (snap->rasterizer_discard_enable != dyn->rs.rasterizer_discard_enable ||
        snap->rasterization_stream != dyn->rs.rasterization_stream ||
@@ -12283,13 +12296,13 @@ hk_g17p_bind_tail_dyn_matches_slow(
        snap->domain_origin != dyn->ts.domain_origin ||
        snap->rasterization_samples != dyn->ms.rasterization_samples ||
        memcmp(&snap->stencil_front, &dyn->ds.stencil.front,
-              sizeof(snap->stencil_front)) != 0 ||
+              stencil_cmp_len) != 0 ||
        memcmp(&snap->stencil_back, &dyn->ds.stencil.back,
-              sizeof(snap->stencil_back)) != 0)
+              stencil_cmp_len) != 0)
       return false;
 
-   if (!ignore_cull && (snap->cull_mode != dyn->rs.cull_mode ||
-                        snap->front_face != dyn->rs.front_face))
+   if (!ignore_incremental && (snap->cull_mode != dyn->rs.cull_mode ||
+                               snap->front_face != dyn->rs.front_face))
       return false;
 
    return hk_g17p_bind_tail_viewport_dyn_matches(dyn, snap);
@@ -12709,6 +12722,27 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
             return hk_g17p_bind_tail_refused(__LINE__);
       }
 
+      const uint16_t memo_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+      const bool stencil_ref_differs =
+         memo_stencil_ref != gfx->g17p_bind_tail_memo.stencil_ref;
+      struct agx_ppp_hal200_graphics_fields memo_primary_fields;
+      struct agx_ppp_hal200_graphics_core memo_primary_record;
+      if (stencil_ref_differs) {
+         memcpy(memo_primary_fields.words,
+                gfx->g17p_bind_tail_memo.primary_face_words,
+                sizeof(memo_primary_fields.words));
+         memo_primary_fields.words[1] =
+            (memo_primary_fields.words[1] & ~0xffu) |
+            (memo_stencil_ref & 0xffu);
+         memo_primary_fields.words[3] =
+            (memo_primary_fields.words[3] & ~0xffu) |
+            ((memo_stencil_ref >> 8) & 0xffu);
+         if (!agx_ppp_hal200_graphics_core_pack(
+                dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE,
+                &memo_primary_fields, &memo_primary_record))
+            return hk_g17p_bind_tail_refused(__LINE__);
+      }
+
       /* The tail's record pointers all name that block: move them to the
        * copy. */
       const uint32_t memo_state_size = gfx->g17p_bind_tail_memo.state_size;
@@ -12721,6 +12755,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       memcpy(memo_state.cpu, gfx->g17p_bind_tail_memo.state_cpu,
              memo_state_size);
       memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
+      if (stencil_ref_differs)
+         memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                memo_primary_record.bytes, memo_primary_record.length);
       if (cull_differs)
          memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_CULL_OFFSET,
                 memo_cull_record.bytes, memo_cull_record.length);
@@ -12735,6 +12772,11 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
          memcpy(offset, &value, sizeof(value));
       }
       gfx->g17p_bind_tail_memo.fs_fields.stage_program = fragment_program;
+      if (stencil_ref_differs) {
+         memcpy(gfx->g17p_bind_tail_memo.primary_face_words,
+                memo_primary_fields.words, sizeof(memo_primary_fields.words));
+         gfx->g17p_bind_tail_memo.stencil_ref = memo_stencil_ref;
+      }
       gfx->g17p_bind_tail_memo.cull_word = memo_cull_word;
       gfx->g17p_bind_tail_memo.state_cpu = memo_state.cpu;
       gfx->g17p_bind_tail_memo.state_compact = (uint32_t)memo_state.gpu;
@@ -12742,7 +12784,12 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       prepared->dynamic_generation = dyn->generation;
       gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
       gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+      gfx->g17p_bind_tail_dyn.stencil_front.reference =
+         dyn->ds.stencil.front.reference;
+      gfx->g17p_bind_tail_dyn.stencil_back.reference =
+         dyn->ds.stencil.back.reference;
       prepared->cull_word = memo_cull_word;
+      prepared->stencil_ref = memo_stencil_ref;
       prepared->descriptor_generation =
          hk_root_dirty(&gfx->descriptors)
             ? gfx->descriptors.uploaded_root_generation
@@ -12866,6 +12913,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    prepared->fragment_dma_set_base =
       hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
    prepared->cull_word = packed.cull;
+   prepared->stencil_ref = hk_g17p_pack_stencil_ref(dyn);
    prepared->render_color0 = render->color_att_count == 1
       ? render->color_att[0].iview : NULL;
    prepared->render_depth = render->depth_att.iview;
@@ -12901,6 +12949,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    prepared->fs_record_in_tail_valid = true;
 
    gfx->g17p_bind_tail_memo.fs_fields = fs_fields;
+   memcpy(gfx->g17p_bind_tail_memo.primary_face_words, packed.primary_face,
+          sizeof(packed.primary_face));
+   gfx->g17p_bind_tail_memo.stencil_ref = prepared->stencil_ref;
    gfx->g17p_bind_tail_memo.cull_word = packed.cull;
    gfx->g17p_bind_tail_memo.raster_fragment_control = packed.raster_control;
    gfx->g17p_bind_tail_memo.viewport_length = viewport_length;
@@ -13074,6 +13125,7 @@ hk_g17p_publish_native_bind_tail(
       cs->g17p_bind_tail.fs_program = prepared->fragment_program;
       cs->g17p_bind_tail.state_compact = gfx->g17p_bind_tail_memo.state_compact;
       cs->g17p_bind_tail.cull_word = prepared->cull_word;
+      cs->g17p_bind_tail.stencil_ref = prepared->stencil_ref;
       cs->g17p_bind_tail.scissor_size = cs->scissor.size;
       cs->g17p_bind_tail.depth_bias_size = cs->depth_bias.size;
       cs->g17p_bind_tail.viewport_count = prepared->viewport_count;
@@ -13171,6 +13223,56 @@ hk_g17p_emit_cull_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static __attribute__((hot)) bool
+hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs, uint8_t **out,
+                                     uint16_t stencil_ref)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct agx_ppp_hal200_graphics_fields primary_fields;
+   memcpy(primary_fields.words, gfx->g17p_bind_tail_memo.primary_face_words,
+          sizeof(primary_fields.words));
+   primary_fields.words[1] =
+      (primary_fields.words[1] & ~0xffu) | (stencil_ref & 0xffu);
+   primary_fields.words[3] =
+      (primary_fields.words[3] & ~0xffu) | ((stencil_ref >> 8) & 0xffu);
+
+   struct agx_ppp_hal200_graphics_core primary_record;
+   if (!agx_ppp_hal200_graphics_core_pack(
+          dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE, &primary_fields,
+          &primary_record))
+      return false;
+
+   uint64_t record_gpu = 0;
+   if (!hk_ppp_record_cache_lookup(cmd, primary_record.bytes,
+                                   primary_record.length, &record_gpu)) {
+      /* Match the 64-byte alignment of the bind tail's state block. */
+      struct agx_ptr state = hk_pool_vdm_alloc(cmd, primary_record.length, 64);
+      if (!state.cpu ||
+          !agx_g17p_draw_state_range_valid(state.gpu, primary_record.length))
+         return false;
+
+      memcpy(state.cpu, primary_record.bytes, primary_record.length);
+      record_gpu = state.gpu;
+      hk_ppp_record_cache_insert(cmd, primary_record.bytes,
+                                 primary_record.length, record_gpu);
+   }
+
+   struct agx_vdm_ppp_state_core ppp;
+   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)record_gpu,
+                                    primary_record.length / 4, &ppp))
+      return false;
+
+   memcpy(*out, ppp.bytes, ppp.length);
+   *out += ppp.length;
+
+   cs->g17p_bind_tail.stencil_ref = stencil_ref;
+   if (unlikely(dev->frame_anatomy))
+      cs->anatomy_ppp++;
+   return true;
+}
+
 /* known_match: the caller evaluated hk_g17p_prepared_bind_tail_matches()
  * for this draw and nothing it reads has changed since.
  * allow_incremental: when the stream already latched an identical bind tail
@@ -13202,7 +13304,8 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (likely(((known_match && prepared->valid) ||
                   hk_g17p_prepared_bind_tail_matches(cmd, prepared)) &&
                  prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
-                 prepared->cull_word == cs->g17p_bind_tail.cull_word)) {
+                 prepared->cull_word == cs->g17p_bind_tail.cull_word &&
+                 prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref)) {
          if (unlikely(prepared->dynamic_generation !=
                       cmd->vk.dynamic_graphics_state.generation))
             prepared->dynamic_generation =
@@ -13226,10 +13329,17 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                prepared->dynamic_generation == dyn->generation;
             uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
             bool cull_dyn_changed = false;
+            const uint16_t new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+            bool stencil_ref_dyn_changed = false;
             if (unlikely(!dyn_gen_match)) {
                cull_dyn_changed =
                   gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
                   gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face;
+               stencil_ref_dyn_changed =
+                  gfx->g17p_bind_tail_dyn.stencil_front.reference !=
+                     dyn->ds.stencil.front.reference ||
+                  gfx->g17p_bind_tail_dyn.stencil_back.reference !=
+                     dyn->ds.stencil.back.reference;
             }
             const bool cull_changed =
                cull_dyn_changed ||
@@ -13292,23 +13402,32 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                fragment_program != cs->g17p_bind_tail.fs_program;
             const bool cull_emit =
                new_cull_word != cs->g17p_bind_tail.cull_word;
+            const bool stencil_ref_emit =
+               new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
             const uint64_t new_desc_gen =
                hk_root_dirty(&gfx->descriptors)
                   ? gfx->descriptors.uploaded_root_generation
                   : gfx->descriptors.generation;
 
-            if (likely(!fs_changed && !cull_emit &&
+            if (likely(!fs_changed && !cull_emit && !stencil_ref_emit &&
                        prepared->fragment_program == fragment_program &&
-                       prepared->cull_word == new_cull_word)) {
-               /* No-op incremental path: neither FS nor CULL changed and
-                * prepared already records (fragment_program, new_cull_word),
-                * so prepared->fs_record_in_tail_valid is already exact. Keep
+                       prepared->cull_word == new_cull_word &&
+                       prepared->stencil_ref == new_stencil_ref)) {
+               /* No-op incremental path: neither FS, CULL, nor PRIMARY_FACE
+                * changed and prepared already matches all three, so
+                * prepared->fs_record_in_tail_valid is already exact. Keep
                 * this path on hot prepared fields without touching cold
                 * g17p_bind_tail_dyn or g17p_bind_tail_memo fields. */
                if (unlikely(!dyn_gen_match)) {
                   if (cull_dyn_changed) {
                      gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
                      gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+                  }
+                  if (stencil_ref_dyn_changed) {
+                     gfx->g17p_bind_tail_dyn.stencil_front.reference =
+                        dyn->ds.stencil.front.reference;
+                     gfx->g17p_bind_tail_dyn.stencil_back.reference =
+                        dyn->ds.stencil.back.reference;
                   }
                   prepared->dynamic_generation = dyn->generation;
                }
@@ -13330,6 +13449,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             uint8_t *orig_out = *out;
             const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
             const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
+            const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
             const uint32_t orig_ppp = cs->anatomy_ppp;
             bool ok = true;
 
@@ -13337,21 +13457,31 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                ok = hk_g17p_emit_fs_ppp_update(cmd, cs, out, fragment_program);
             if (ok && cull_emit)
                ok = hk_g17p_emit_cull_ppp_update(cmd, cs, out, new_cull_word);
+            if (ok && stencil_ref_emit)
+               ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, out,
+                                                         new_stencil_ref);
 
             if (ok) {
                /* Keep prepared->valid true so subsequent draws with the same
                 * state match without re-running hk_upload_usc_words(). Track
-                * separately whether prepared->tail's embedded FS and CULL
-                * records still match, so a later full-tail publish rebuilds
-                * when they diverge. */
+                * separately whether prepared->tail's embedded FS, CULL, and
+                * PRIMARY_FACE records still match, so a later full-tail publish
+                * rebuilds when they diverge. */
                if (unlikely(!dyn_gen_match)) {
                   if (cull_dyn_changed) {
                      gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
                      gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
                   }
+                  if (stencil_ref_dyn_changed) {
+                     gfx->g17p_bind_tail_dyn.stencil_front.reference =
+                        dyn->ds.stencil.front.reference;
+                     gfx->g17p_bind_tail_dyn.stencil_back.reference =
+                        dyn->ds.stencil.back.reference;
+                  }
                   prepared->dynamic_generation = dyn->generation;
                }
                prepared->cull_word = new_cull_word;
+               prepared->stencil_ref = new_stencil_ref;
                prepared->descriptor_generation = new_desc_gen;
                prepared->non_push_descriptor_generation =
                   gfx->descriptors.non_push_generation;
@@ -13368,13 +13498,15 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                prepared->fs_record_in_tail_valid =
                   fragment_program ==
                      gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
-                  new_cull_word == gfx->g17p_bind_tail_memo.cull_word;
+                  new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
+                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
                return true;
             }
 
             *out = orig_out;
             cs->g17p_bind_tail.fs_program = orig_fs;
             cs->g17p_bind_tail.cull_word = orig_cull;
+            cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
             cs->anatomy_ppp = orig_ppp;
          }
       }
@@ -16715,7 +16847,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 static inline bool
-hk_dyn_only_cull_dirty(const struct vk_dynamic_graphics_state *dyn)
+hk_dyn_g17p_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
       BITSET_WORD w = dyn->dirty[i];
@@ -16723,6 +16855,12 @@ hk_dyn_only_cull_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_FRONT_FACE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (w)
          return false;
    }
@@ -16731,8 +16869,10 @@ hk_dyn_only_cull_dirty(const struct vk_dynamic_graphics_state *dyn)
 
 /* Guarded fast draw flush for native AGX3 (G15 / G16G / G17P) streams when
  * only descriptors, push constants, vertex buffers, draw parameters, draw IDs,
- * or (on HAL200) cull/front-face state moved since the last draw in this
- * render stream. Everything else falls back to hk_flush_dynamic_state_slow(). */
+ * or HAL200-incremental dynamic state (cull/front-face, primitive-restart
+ * enable, stencil reference, blend constants) moved since the last draw in
+ * this render stream. Everything else falls back to
+ * hk_flush_dynamic_state_slow(). */
 static __attribute__((hot)) bool
 hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint32_t draw_id, struct agx_draw draw,
@@ -16749,7 +16889,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    const bool any_dyn_dirty = vk_dynamic_graphics_state_any_dirty(dyn);
-   if ((unlikely(any_dyn_dirty) && !hk_dyn_only_cull_dirty(dyn)) ||
+   if ((unlikely(any_dyn_dirty) && !hk_dyn_g17p_fast_dirty(dyn)) ||
        gfx->shaders_dirty || gfx->linked_dirty || (gfx->dirty & ~HK_DIRTY_VB))
       return false;
 
@@ -16818,9 +16958,18 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool cull_changed = false;
    bool cull_matches_prepared =
       prepared->cull_word == cs->g17p_bind_tail.cull_word;
+   const uint16_t new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+   const bool stencil_ref_changed =
+      new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
+   const bool stencil_ref_matches_prepared =
+      !stencil_ref_changed &&
+      prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
+      gfx->g17p_bind_tail_dyn.stencil_front.reference ==
+         dyn->ds.stencil.front.reference &&
+      gfx->g17p_bind_tail_dyn.stencil_back.reference ==
+         dyn->ds.stencil.back.reference;
    if (unlikely(any_dyn_dirty || !dyn_gen_match || !cull_matches_prepared)) {
-      if (any_dyn_dirty ||
-          gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
+      if (gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
           gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
           !cull_matches_prepared) {
          if (!agx_ppp_hal200_cull_mode_pack(
@@ -16833,11 +16982,18 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             gfx->g17p_bind_tail_dyn.cull_mode == dyn->rs.cull_mode &&
             gfx->g17p_bind_tail_dyn.front_face == dyn->rs.front_face &&
             prepared->cull_word == cs->g17p_bind_tail.cull_word;
-         if (cull_matches_prepared)
-            prepared->dynamic_generation = dyn->generation;
-      } else {
-         prepared->dynamic_generation = dyn->generation;
       }
+      if (cull_matches_prepared && stencil_ref_matches_prepared)
+         prepared->dynamic_generation = dyn->generation;
+   }
+
+   if (unlikely(any_dyn_dirty &&
+                BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS)) &&
+       memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+              sizeof(dyn->cb.blend_constants)) != 0) {
+      memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+             sizeof(dyn->cb.blend_constants));
+      hk_root_mark_blend_const_dirty(desc);
    }
 
    const size_t gfx_root_size = hk_gfx_root_size_from_stages(
@@ -16878,32 +17034,89 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  fs->info.agx3_dynbuf_reads,
                                  fs->info.agx3_push_read_dwords, desc);
 
+   const bool blend_only_dirty =
+      !root_needs_growth && hk_root_blend_const_only_dirty(desc);
+   const bool blend_needs_fs =
+      blend_only_dirty && !desc->root_change.blend_const_launched &&
+      hk_cmd_uses_blend_constant(cmd);
+   const bool blend_noop_dirty =
+      blend_only_dirty && !desc->root_change.blend_const_launched &&
+      !hk_cmd_uses_blend_constant(cmd);
+   const bool blend_launch_current =
+      blend_only_dirty && desc->root_change.blend_const_launched;
+
    const bool republishes_base_param =
       sw_vs->b.info.uses_base_param || linked_vs->b.uses_base_param;
    const bool uses_draw_id = sw_vs->b.info.uses_draw_id;
-   if (!gfx->dirty && hk_root_launch_current(desc, fs_ignores_dirty) &&
-       !republishes_base_param && !uses_draw_id) {
-      if (unlikely(cull_changed)) {
-         assert(cs->current + 0x1000 < cs->end && "already ensured space");
-         uint8_t *out = cs->current;
-         if (!hk_g17p_emit_cull_ppp_update(cmd, cs, &out, new_cull_word))
-            return false;
-         cs->current = out;
+   if (!gfx->dirty && !republishes_base_param && !uses_draw_id &&
+       (hk_root_launch_current(desc, fs_ignores_dirty) ||
+        blend_launch_current || blend_noop_dirty || blend_needs_fs)) {
+      uint64_t new_fs_program = cs->g17p_bind_tail.fs_program;
+      bool fs_blend_emit = false;
+      bool blend_handled = true;
+      if (unlikely(blend_needs_fs)) {
+         const uint64_t fs_prog = hk_agx3_try_blend_const_only_fs_program(
+            cmd, hk_bound_fs(cmd), linked_fs, hw_vs);
+         if (fs_prog && (fs_prog & UINT64_C(0x3f)) == 0 &&
+             fs_prog < (UINT64_C(1) << 48)) {
+            new_fs_program = fs_prog;
+            fs_blend_emit = new_fs_program != cs->g17p_bind_tail.fs_program;
+         } else {
+            blend_handled = false;
+         }
       }
-      if (unlikely(any_dyn_dirty || cull_changed)) {
-         gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
-         gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
-         prepared->cull_word = new_cull_word;
-         prepared->dynamic_generation = dyn->generation;
-         prepared->fs_record_in_tail_valid =
-            prepared->valid &&
-            prepared->fragment_program ==
-               gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
-            new_cull_word == gfx->g17p_bind_tail_memo.cull_word;
-         if (any_dyn_dirty)
-            vk_dynamic_graphics_state_clear_dirty(dyn);
+
+      if (likely(blend_handled)) {
+         if (unlikely(fs_blend_emit || cull_changed || stencil_ref_changed)) {
+            assert(cs->current + 0x1000 < cs->end && "already ensured space");
+            uint8_t *out = cs->current;
+            const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
+            const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
+            const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+            const uint32_t orig_ppp = cs->anatomy_ppp;
+            bool ok = true;
+
+            if (fs_blend_emit)
+               ok = hk_g17p_emit_fs_ppp_update(cmd, cs, &out, new_fs_program);
+            if (ok && cull_changed)
+               ok = hk_g17p_emit_cull_ppp_update(cmd, cs, &out, new_cull_word);
+            if (ok && stencil_ref_changed)
+               ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, &out,
+                                                         new_stencil_ref);
+            if (unlikely(!ok)) {
+               cs->g17p_bind_tail.fs_program = orig_fs;
+               cs->g17p_bind_tail.cull_word = orig_cull;
+               cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
+               cs->anatomy_ppp = orig_ppp;
+               return false;
+            }
+            cs->current = out;
+         }
+         if (unlikely(blend_needs_fs || blend_noop_dirty))
+            desc->root_change.blend_const_launched = true;
+         if (unlikely(any_dyn_dirty || cull_changed || stencil_ref_changed ||
+                      fs_blend_emit)) {
+            gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
+            gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+            gfx->g17p_bind_tail_dyn.stencil_front.reference =
+               dyn->ds.stencil.front.reference;
+            gfx->g17p_bind_tail_dyn.stencil_back.reference =
+               dyn->ds.stencil.back.reference;
+            prepared->fragment_program = new_fs_program;
+            prepared->cull_word = new_cull_word;
+            prepared->stencil_ref = new_stencil_ref;
+            prepared->dynamic_generation = dyn->generation;
+            prepared->fs_record_in_tail_valid =
+               prepared->valid &&
+               prepared->fragment_program ==
+                  gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
+               new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
+               new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+            if (any_dyn_dirty)
+               vk_dynamic_graphics_state_clear_dirty(dyn);
+         }
+         return true;
       }
-      return true;
    }
 
    if (unlikely(dev->frame_anatomy))
@@ -16958,8 +17171,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !(fs->info.agx3_root_reads &
          (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)));
    const bool tail_known_match =
-      cull_matches_prepared && prepared->valid && desc_gen_match &&
-      vb_gen_match && prepared->root == gfx->root &&
+      cull_matches_prepared && stencil_ref_matches_prepared && prepared->valid &&
+      desc_gen_match && vb_gen_match && prepared->root == gfx->root &&
       prepared->fragment_dma_set_base ==
          hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
 #if defined(MESA_DEBUG) && MESA_DEBUG
@@ -16969,7 +17182,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const enum hk_g17p_bind_tail_match tail_match =
       (is_native_agx3 && tail_known_match &&
        prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
-       prepared->cull_word == cs->g17p_bind_tail.cull_word)
+       prepared->cull_word == cs->g17p_bind_tail.cull_word &&
+       prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref)
          ? HK_G17P_BIND_TAIL_ELIDED
          : (tail_known_match ? HK_G17P_BIND_TAIL_KNOWN_MATCH
                              : HK_G17P_BIND_TAIL_UNKNOWN);
@@ -17704,7 +17918,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
-   if (unlikely(gfx->shaders_dirty || vk_dynamic_graphics_state_any_dirty(dyn)))
+   if (unlikely(gfx->shaders_dirty ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
       hk_flush_shaders(cmd);
 
    const bool geom = gfx->shaders[MESA_SHADER_GEOMETRY];
@@ -18865,6 +19083,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->indexed = draw.indexed;
    fast->is_native_agx3 = is_native_agx3;
    fast->needs_bind_tail_on_vdm_update = needs_bind_tail_on_vdm_update;
+   fast->root_growth_ok = root_growth_ok;
+   fast->uses_blend_constant = hk_cmd_uses_blend_constant(cmd);
    fast->valid = true;
 }
 
@@ -18881,16 +19101,21 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const uint8_t dirty_mask = desc->root_change.dirty_mask;
+   const bool dyn_moved =
+      dyn->generation != fast->dyn_generation ||
+      vk_dynamic_graphics_state_any_dirty(dyn);
+   const bool blend_dirty_allowed =
+      fast->is_native_agx3 && dirty_mask == HK_ROOT_DIRTY_BLEND_CONST;
 
    /* Pushed descriptor sets are uploaded, and non_dynbuf_generation advanced,
     * only when hk_draw_impl() flushes them. A pending push must take that
     * path, or the draw reads the previously uploaded set. */
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
-                dyn->generation != fast->dyn_generation ||
-                vk_dynamic_graphics_state_any_dirty(dyn) ||
+                (dyn_moved && (!fast->is_native_agx3 ||
+                               !vk_dynamic_graphics_state_any_dirty(dyn) ||
+                               !hk_dyn_g17p_fast_dirty(dyn))) ||
                 desc->non_dynbuf_generation != fast->non_dynbuf_generation ||
                 desc->push_dirty != 0 ||
                 gfx->vertex_buffer_generation != fast->vertex_buffer_generation ||
@@ -18898,7 +19123,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 cmd->sync.epoch != fast->sync_epoch ||
                 hk_sync_xfer_pending(&cmd->sync) ||
                 (gfx->dirty | gfx->shaders_dirty | gfx->linked_dirty) != 0 ||
-                (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF)) != 0 ||
+                (!blend_dirty_allowed &&
+                 (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF)) != 0) ||
                 cmd->in_meta || cmd->state.conditional.active ||
                 gfx->occlusion.pending_pool != NULL ||
                 gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
@@ -18936,15 +19162,93 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          return false;
    }
 
+   bool restart_changed = false;
+   bool new_restart = fast->restart_enable;
+   bool cull_changed = false;
+   uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
+   bool stencil_changed = false;
+   uint16_t new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+   bool blend_value_changed = false;
+   bool need_blend_fs = false;
+   bool need_blend_noop = false;
+   if (unlikely(dyn_moved || blend_dirty_allowed)) {
+      if (indexed && dyn_moved &&
+          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) {
+         new_restart = dyn->ia.primitive_restart_enable;
+         if (new_restart != fast->restart_enable) {
+            const uint32_t new_restart_index =
+               new_restart ? dyn->ia.primitive_restart_index
+                           : agx_primitive_restart_index(fast->index_size);
+            if (new_restart_index != fast->restart_index)
+               return false;
+            restart_changed = true;
+         }
+      }
+
+      const bool check_cull =
+         dyn_moved &&
+         (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
+          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE));
+      if (check_cull) {
+         if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
+                      cs->g17p_bind_tail.state_compact !=
+                         gfx->g17p_bind_tail_memo.state_compact))
+            return false;
+         if (!agx_ppp_hal200_cull_mode_pack(
+                dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+                gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
+            return false;
+         cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
+      }
+
+      const bool check_stencil =
+         dyn_moved &&
+         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+      if (check_stencil) {
+         if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
+                      cs->g17p_bind_tail.state_compact !=
+                         gfx->g17p_bind_tail_memo.state_compact))
+            return false;
+         new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+         stencil_changed = new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
+      }
+
+      if (dyn_moved &&
+          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) &&
+          memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                 sizeof(dyn->cb.blend_constants)) != 0) {
+         if (unlikely((dirty_mask & ~HK_ROOT_DIRTY_BLEND_CONST) != 0))
+            return false;
+         blend_value_changed = true;
+      }
+
+      const bool blend_pending =
+         blend_value_changed ||
+         (blend_dirty_allowed && !desc->root_change.blend_const_launched);
+      if (blend_pending) {
+         if (fast->uses_blend_constant) {
+            if (unlikely(!fast->root_growth_ok ||
+                         !gfx->g17p_bind_tail_memo.valid ||
+                         cs->g17p_bind_tail.state_compact !=
+                            gfx->g17p_bind_tail_memo.state_compact))
+               return false;
+            need_blend_fs = true;
+         } else {
+            need_blend_noop = true;
+         }
+      }
+   }
+
    const bool need_bypass =
-      dirty_mask != 0 && !desc->root_change.bypass_launched;
+      (dirty_mask & (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF)) != 0 &&
+      !desc->root_change.bypass_launched;
    const bool need_push = need_bypass && (dirty_mask & HK_ROOT_DIRTY_PUSH) != 0;
    const bool need_dynbuf =
       need_bypass && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) != 0;
    const bool patch_push =
       need_push && (fast->push_inline_imm || fast->push_range_count != 0);
    const bool patch_dynbuf = need_dynbuf && fast->dynbuf_range_count != 0;
-   const struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
+   struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    size_t extra_vdm_bytes = 0;
    if (patch_push || patch_dynbuf) {
       extra_vdm_bytes = AGX_VDM_STATE_UPDATE_LENGTH;
@@ -18959,6 +19263,12 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
       }
    }
+   if (unlikely(need_blend_fs))
+      extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
+   if (unlikely(cull_changed))
+      extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
+   if (unlikely(stencil_changed))
+      extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    const size_t total_bytes = draw_bytes + extra_vdm_bytes;
    if (unlikely(!hk_cs_space_fits(
           (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current), total_bytes,
@@ -18966,6 +19276,46 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       return false;
 
    uint8_t *out = cs->current;
+   uint64_t new_fs_program = cs->g17p_bind_tail.fs_program;
+   bool fs_blend_emit = false;
+   if (unlikely(blend_value_changed)) {
+      memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+             sizeof(dyn->cb.blend_constants));
+      hk_root_mark_blend_const_dirty(desc);
+   }
+   if (unlikely(need_blend_fs)) {
+      const uint64_t fs_prog = hk_agx3_try_blend_const_only_fs_program(
+         cmd, hk_bound_fs(cmd), gfx->linked[MESA_SHADER_FRAGMENT],
+         hk_bound_hw_vs(gfx));
+      if (unlikely(!fs_prog || (fs_prog & UINT64_C(0x3f)) != 0 ||
+                   fs_prog >= (UINT64_C(1) << 48)))
+         return false;
+      new_fs_program = fs_prog;
+      fs_blend_emit = new_fs_program != cs->g17p_bind_tail.fs_program;
+   }
+
+   const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
+   const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
+   const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+   const uint32_t orig_ppp = cs->anatomy_ppp;
+   if (unlikely(fs_blend_emit || cull_changed || stencil_changed)) {
+      bool ok = true;
+      if (fs_blend_emit)
+         ok = hk_g17p_emit_fs_ppp_update(cmd, cs, &out, new_fs_program);
+      if (ok && cull_changed)
+         ok = hk_g17p_emit_cull_ppp_update(cmd, cs, &out, new_cull_word);
+      if (ok && stencil_changed)
+         ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, &out,
+                                                   new_stencil_ref);
+      if (unlikely(!ok)) {
+         cs->g17p_bind_tail.fs_program = orig_fs;
+         cs->g17p_bind_tail.cull_word = orig_cull;
+         cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
+         cs->anatomy_ppp = orig_ppp;
+         return false;
+      }
+   }
+
    if (need_bypass) {
       struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
       if (unlikely((need_push && !fast->push_bypass_ready) ||
@@ -18981,7 +19331,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                                                 desc)) ||
                    (!fast->push_inline_imm && cached->loader != fast->loader) ||
                    cached->loader_linked != fast->linked_vs))
-         return false;
+         goto fail_ppp_rollback;
 
       /* Validate every dynamic buffer descriptor before emitting or advancing
        * any cursor; if only an unused dynamic slot moved while push is clean,
@@ -19006,11 +19356,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                          (buf.base_addr & 3u) != 0 ||
                          (dr->offset & 3u) != 0 ||
                          dr->offset > UINT64_MAX - span_B))
-               return false;
+               goto fail_ppp_rollback;
             const uint64_t end_B = dr->offset + span_B;
             if (unlikely(ALIGN_POT((uint64_t)buf.size, UINT64_C(4)) < end_B ||
                          buf.base_addr > UINT64_MAX - end_B))
-               return false;
+               goto fail_ppp_rollback;
             const uint64_t addr = buf.base_addr + dr->offset;
             dynbuf_addrs[d] = addr;
             if (addr != cached->loader_ranges[dr->range].address)
@@ -19024,15 +19374,15 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
          if (unlikely(!arena->map || arena->cursor > arena->capacity ||
                       arena->cursor > UINT32_MAX - mask))
-            return false;
+            goto fail_ppp_rollback;
          const uint32_t ioto_off = (arena->cursor + mask) & ~mask;
          if (unlikely(ioto_off > arena->capacity ||
                       ioto_len > arena->capacity - ioto_off))
-            return false;
+            goto fail_ppp_rollback;
          const uint64_t ioto_va = arena->base + ioto_off;
          if (unlikely(!ioto_va || ioto_va >= (UINT64_C(1) << 48) ||
                       (ioto_va & UINT64_C(0x3f)) != 0))
-            return false;
+            goto fail_ppp_rollback;
 
          if (fast->push_inline_imm) {
             assert(!patch_dynbuf);
@@ -19071,7 +19421,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                up_off = align(up->offset, 4);
                if (unlikely(!up->map || up_off > up->capacity ||
                             push_size > up->capacity - up_off))
-                  return false;
+                  goto fail_ppp_rollback;
                push_va = up->base + up_off;
                for (unsigned r = 0; r < fast->push_reloc_count; ++r) {
                   const struct hk_agx3_push_ioto_reloc *rel =
@@ -19080,7 +19430,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                      const uint64_t base = push_va + rel->delta;
                      if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
                          ((rel->short_mask & 2) && (base >> 32) >= 128))
-                        return false;
+                        goto fail_ppp_rollback;
                   }
                }
             }
@@ -19094,7 +19444,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                         dynbuf_addrs[rel->dynbuf_idx] + rel->delta;
                      if (((rel->short_mask & 1) && (uint32_t)base >= 128) ||
                          ((rel->short_mask & 2) && (base >> 32) >= 128))
-                        return false;
+                        goto fail_ppp_rollback;
                   }
                }
             }
@@ -19197,8 +19547,59 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       hk_root_mark_bypass_launched(desc);
    }
 
+   if (unlikely(restart_changed)) {
+      fast->restart_enable = new_restart;
+      fast->draw_header_word =
+         (fast->draw_header_word & ~(UINT32_C(1) << 16)) |
+         (new_restart ? UINT32_C(1) << 16 : 0);
+   }
+   if (unlikely(need_blend_fs || need_blend_noop))
+      desc->root_change.blend_const_launched = true;
+   if (unlikely(dyn_moved || need_blend_fs || cull_changed || stencil_changed)) {
+      if (unlikely(need_blend_fs || cull_changed || stencil_changed)) {
+         gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
+         gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+         gfx->g17p_bind_tail_dyn.stencil_front.reference =
+            dyn->ds.stencil.front.reference;
+         gfx->g17p_bind_tail_dyn.stencil_back.reference =
+            dyn->ds.stencil.back.reference;
+         if (need_blend_fs) {
+            /* The narrow blend-constant launch reads blend constants from a
+             * separate pool slice rather than gfx->root. Invalidate prepared
+             * so any subsequent slow-path draw (including byte-identical root
+             * reuse restoring the original blend constants) re-publishes the
+             * root-backed fragment program via hk_upload_usc_words(). */
+            prepared->valid = false;
+            prepared->fs_record_in_tail_valid = false;
+            prepared->cull_word = new_cull_word;
+            prepared->stencil_ref = new_stencil_ref;
+         } else if (prepared->valid) {
+            prepared->cull_word = new_cull_word;
+            prepared->stencil_ref = new_stencil_ref;
+            prepared->fs_record_in_tail_valid =
+               gfx->g17p_bind_tail_memo.valid &&
+               prepared->fragment_program ==
+                  gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
+               new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
+               new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+         }
+      }
+      if (prepared->valid)
+         prepared->dynamic_generation = dyn->generation;
+      fast->dyn_generation = dyn->generation;
+      if (dyn_moved)
+         vk_dynamic_graphics_state_clear_dirty(dyn);
+   }
+
    *out_p = out;
    return true;
+
+fail_ppp_rollback:
+   cs->g17p_bind_tail.fs_program = orig_fs;
+   cs->g17p_bind_tail.cull_word = orig_cull;
+   cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
+   cs->anatomy_ppp = orig_ppp;
+   return false;
 }
 
 static inline void

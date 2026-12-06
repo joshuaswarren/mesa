@@ -147,6 +147,7 @@ struct hk_g17p_prepared_bind_tail {
    struct hk_linked_shader *linked_fs;
    uint32_t cull_word;
    uint32_t render_view_mask;
+   uint16_t stencil_ref;
    uint8_t render_color_count;
    uint8_t render_samples;
    uint8_t viewport_count;
@@ -622,6 +623,7 @@ enum hk_root_dirty_bits {
    HK_ROOT_DIRTY_VB_BASE = BITFIELD_BIT(2),
    HK_ROOT_DIRTY_VB_CLAMP = BITFIELD_BIT(3),
    HK_ROOT_DIRTY_OTHER = BITFIELD_BIT(4),
+   HK_ROOT_DIRTY_BLEND_CONST = BITFIELD_BIT(5),
 };
 
 struct hk_descriptor_state {
@@ -630,6 +632,7 @@ struct hk_descriptor_state {
    struct {
       uint8_t dirty_mask;
       bool bypass_launched;
+      bool blend_const_launched;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
    } root_change;
@@ -747,7 +750,14 @@ static inline bool
 hk_root_bypass_dirty(const struct hk_descriptor_state *desc)
 {
    const uint8_t dm = desc->root_change.dirty_mask;
-   return dm != 0 && !(dm & HK_ROOT_DIRTY_OTHER);
+   return dm != 0 && !(dm & (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST));
+}
+
+/* Whether root differs from the last uploaded root in blend constants alone. */
+static inline bool
+hk_root_blend_const_only_dirty(const struct hk_descriptor_state *desc)
+{
+   return desc->root_change.dirty_mask == HK_ROOT_DIRTY_BLEND_CONST;
 }
 
 /* Whether the vertex launch last published reads every root byte a draw
@@ -772,6 +782,16 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_OTHER;
    desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
+}
+
+/* Root changed only in draw.blend_constant[4]. */
+static inline void
+hk_root_mark_blend_const_dirty(struct hk_descriptor_state *desc)
+{
+   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_BLEND_CONST;
+   desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
 }
 
 /* Keep the changed push dwords alongside changes from earlier pushes. */
@@ -781,6 +801,7 @@ hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
    desc->root_change.push_dirty_dwords |= mask;
    desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
 }
 
 /* Root changed in its push constants at [offset, offset + size). */
@@ -808,6 +829,7 @@ hk_root_mark_dynbuf_dirty(struct hk_descriptor_state *desc, uint64_t slot_mask)
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_DYNBUF;
    desc->root_change.dynbuf_dirty_mask |= slot_mask;
    desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
 }
 
 /* Root changed only in draw.attrib_base[] and/or draw.attrib_clamps[]
@@ -821,6 +843,7 @@ hk_root_mark_vb_dirty(struct hk_descriptor_state *desc, bool base_changed,
    if (clamp_changed)
       desc->root_change.dirty_mask |= HK_ROOT_DIRTY_VB_CLAMP;
    desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
 }
 
 /* The vertex program was launched bypassing a root upload, and the uploaded
@@ -845,6 +868,7 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
 {
    desc->root_change.dirty_mask = 0;
    desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
 }
@@ -888,7 +912,7 @@ hk_root_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
    const uint8_t dm = desc->root_change.dirty_mask;
    if (!dm)
       return true;
-   if (dm & HK_ROOT_DIRTY_OTHER)
+   if (dm & (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST))
       return false;
    if (root_reads & HK_ROOT_READS_ADDRESS)
       return false;
@@ -1146,6 +1170,10 @@ enum hk_g17p_range_source {
     * from narrow uploaded slices when only VB state moved. */
    HK_G17P_RANGE_SOURCE_ATTRIB_BASE = 8,
    HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP = 9,
+   /* Fragment blend constants (root.draw.blend_constant[4]). Replays from
+    * root + offset in full-root mode, or from a narrow 16-byte upload when
+    * only blend constants changed. */
+   HK_G17P_RANGE_SOURCE_BLEND_CONST = 10,
    /* Uploaded while collecting the ranges (combined-sampler pointers,
     * spilled render-target descriptors), or a buffer span the buffer does
     * not wholly cover: not re-derivable. */
@@ -1203,6 +1231,8 @@ struct hk_g17p_launch {
    /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
    bool has_general_root;
+   /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
+   bool blend_const_bypass_ok;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -1367,6 +1397,8 @@ struct hk_agx3_direct_draw_fast {
    bool push_bypass_ready;
    bool push_inline_imm;
    bool dynbuf_bypass_ready;
+   bool root_growth_ok;
+   bool uses_blend_constant;
 };
 
 struct hk_graphics_state {
@@ -1577,8 +1609,10 @@ struct hk_graphics_state {
       const uint8_t *state_cpu;
       uint32_t state_compact;
       uint32_t state_size;
+      uint32_t primary_face_words[6];
       uint32_t cull_word;
       uint32_t raster_fragment_control;
+      uint16_t stencil_ref;
       uint16_t viewport_length;
       const struct hk_shader *fs;
       const struct hk_shader *hw_vs;
@@ -2304,6 +2338,7 @@ struct hk_cs {
       uint32_t state_compact;
       uint32_t cull_word;
       uint32_t scissor_size, depth_bias_size;
+      uint16_t stencil_ref;
       uint8_t viewport_count;
       bool valid;
    } g17p_bind_tail;
@@ -5047,6 +5082,9 @@ bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);
+uint64_t hk_agx3_try_blend_const_only_fs_program(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, const struct hk_shader *hw_vs);
 
 void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
                                     struct hk_cmd_buffer *cmd);

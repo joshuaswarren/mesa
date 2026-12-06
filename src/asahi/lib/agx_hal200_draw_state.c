@@ -280,12 +280,14 @@ agx_hal200_draw_state_pack_bind_group(
    memset(out->bind_group, 0, sizeof(out->bind_group));
    memcpy(&out->bind_group[0x00], fs_record.bytes, fs_record.length);
    memcpy(&out->bind_group[0x1c], output_record.bytes, output_record.length);
-   memcpy(&out->bind_group[0x30], primary_record.bytes, primary_record.length);
+   memcpy(&out->bind_group[AGX_HAL200_PRIMARY_FACE_OFFSET],
+          primary_record.bytes, primary_record.length);
    memcpy(&out->bind_group[0x4c], secondary_record.bytes,
           secondary_record.length);
    memcpy(&out->bind_group[0x60], w_cull2_record.bytes, w_cull2_record.length);
    memcpy(&out->bind_group[AGX_HAL200_CULL_OFFSET], cull_record.bytes, cull_record.length);
 
+   memcpy(out->primary_face, primary_fields.words, sizeof(out->primary_face));
    out->cull = cull;
    out->varying_counts_32 = state->varying_counts_32;
    out->varying_counts_16 = state->varying_counts_16;

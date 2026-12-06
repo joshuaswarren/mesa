@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "asahi/lib/agx_hal200_draw_state.h"
 #include "asahi/lib/agx_ppp_hal200_graphics_core.h"
 #include "asahi/lib/agx_ppp_hal300_graphics_core.h"
 #include "asahi/lib/agx_m5_va.h"
@@ -893,6 +894,187 @@ test_hal300_attachmentless_fragment_upload(void)
    return 0;
 }
 
+/* Native HAL200 incremental stencil-ref patching must reproduce the exact
+ * bind-group bytes of a full pack, and blend-constant-only root dirtiness
+ * must publish a narrow 16-byte upload via hk_agx3_try_blend_const_only_fs_program()
+ * while rejecting mixed dirty masks. */
+static int
+test_g17p_primary_face_and_blend_const_dirty(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct agx_hal200_draw_state ds = {
+         .fragment_program = UINT64_C(0x1000004000),
+         .vertex_output_size = 4,
+         .viewport_count = 1,
+         .viewports = {{.min_x = 0, .min_y = 0, .max_x = 64, .max_y = 64,
+                        .min_z_raw = 0, .max_z_raw = 0x3f800000u}},
+         .scissor_enable = true,
+         .stencil_test = true,
+         .stencil_front = {.enabled = true, .compare = 7, .pass = 2,
+                           .compare_mask = 0xff, .write_mask = 0xff,
+                           .reference = 0x12},
+         .stencil_back = {.enabled = true, .compare = 2, .pass = 1,
+                          .compare_mask = 0xaa, .write_mask = 0x55,
+                          .reference = 0x34},
+         .object_type = AGX_OBJECT_TYPE_TRIANGLE,
+         .polygon_mode = AGX_POLYGON_MODE_FILL,
+         .cull_mode = VK_CULL_MODE_BACK_BIT,
+         .front_face_ccw = true,
+      };
+      struct agx_hal200_draw_state_packed packed0 = {0}, packed1 = {0};
+      CHECK(agx_hal200_draw_state_pack_viewports(chips[c], &ds, &packed0));
+      CHECK(agx_hal200_draw_state_pack_bind_group(chips[c], &ds, &packed0));
+
+      ds.stencil_front.reference = 0x9a;
+      ds.stencil_back.reference = 0xbc;
+      CHECK(agx_hal200_draw_state_pack_viewports(chips[c], &ds, &packed1));
+      CHECK(agx_hal200_draw_state_pack_bind_group(chips[c], &ds, &packed1));
+
+      /* Patch PRIMARY_FACE in place from packed0.primary_face and verify
+       * bit-for-bit equality with full repack packed1.bind_group. */
+      struct agx_ppp_hal200_graphics_fields pf;
+      memcpy(pf.words, packed0.primary_face, sizeof(pf.words));
+      pf.words[1] = (pf.words[1] & ~0xffu) | 0x9au;
+      pf.words[3] = (pf.words[3] & ~0xffu) | 0xbcu;
+      struct agx_ppp_hal200_graphics_core rec;
+      CHECK(agx_ppp_hal200_graphics_core_pack(
+         chips[c], AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE, &pf, &rec));
+
+      uint8_t patched[sizeof(packed0.bind_group)];
+      memcpy(patched, packed0.bind_group, sizeof(patched));
+      memcpy(patched + AGX_HAL200_PRIMARY_FACE_OFFSET, rec.bytes, rec.length);
+      CHECK(memcmp(patched, packed1.bind_group, sizeof(patched)) == 0);
+   }
+
+   /* Verify blend-constant dirty mask state machine + narrow 16B FS upload. */
+   struct test_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G17P, true);
+
+   struct hk_descriptor_state *desc = &f->cmd.state.gfx.descriptors;
+   hk_root_mark_clean(desc);
+   CHECK(!hk_root_dirty(desc));
+   CHECK(!hk_root_blend_const_only_dirty(desc));
+   CHECK(hk_root_reads_ignore_dirty(0, 0, 0, desc));
+
+   hk_root_mark_blend_const_dirty(desc);
+   CHECK(hk_root_dirty(desc));
+   CHECK(hk_root_blend_const_only_dirty(desc));
+   CHECK(!hk_root_bypass_dirty(desc));
+   CHECK(!hk_root_reads_ignore_dirty(0, 0, 0, desc));
+   CHECK(!desc->root_change.blend_const_launched);
+
+   desc->root_change.blend_const_launched = true;
+   hk_root_mark_push_dirty_range(desc, 0, 16);
+   CHECK(!desc->root_change.blend_const_launched);
+   CHECK(!hk_root_blend_const_only_dirty(desc));
+   CHECK(!hk_root_bypass_dirty(desc));
+
+   hk_root_mark_clean(desc);
+   CHECK(!hk_root_dirty(desc));
+
+   /* Exercise hk_agx3_try_blend_const_only_fs_program() end-to-end on G17P. */
+   uint8_t ioto_pool[0x4000];
+   memset(ioto_pool, 0, sizeof(ioto_pool));
+   f->dev.dev.params.num_clusters_total = 1;
+   f->dev.dev.shader_base = UINT64_C(0x1000000000);
+   struct agx_va ioto_va = {
+      .addr = f->dev.dev.shader_base + 0x10000,
+      .size_B = sizeof(ioto_pool),
+   };
+   struct agx_bo ioto_bo = {
+      .dev = &f->dev.dev,
+      .va = &ioto_va,
+      .size = sizeof(ioto_pool),
+      ._map = ioto_pool,
+      .refcnt = 1,
+   };
+   f->cmd.ioto.bo = &ioto_bo;
+   f->cmd.ioto.map = ioto_pool;
+   f->cmd.ioto.base = ioto_va.addr;
+   f->cmd.ioto.capacity = sizeof(ioto_pool);
+   f->cmd.ioto.cursor = 0;
+   f->cmd.state.gfx.root = UINT64_C(0x10000000);
+   f->cmd.state.gfx.render.tilebuffer = (struct agx_tilebuffer_layout){
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .tile_size = 32 * 32,
+   };
+   f->cmd.state.gfx.render.g17p_rt0_layout_supported = true;
+   f->cmd.vk.dynamic_graphics_state.cb.attachment_count = 1;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].src_color_blend_factor =
+      VK_BLEND_FACTOR_CONSTANT_COLOR;
+
+   struct agx_va shader_va = {
+      .addr = f->dev.dev.shader_base + 0x40000,
+      .size_B = 0x1000,
+   };
+   struct agx_bo shader_bo = {
+      .dev = &f->dev.dev,
+      .va = &shader_va,
+      .size = 0x1000,
+      .refcnt = 1,
+   };
+   struct hk_api_shader *vs_obj =
+      calloc(1, sizeof(*vs_obj) + sizeof(struct hk_shader));
+   CHECK(vs_obj != NULL);
+   struct hk_shader *vs = &vs_obj->variants[HK_VS_VARIANT_HW];
+   vs->info.stage = MESA_SHADER_VERTEX;
+   vs->b.info.stage = MESA_SHADER_VERTEX;
+   f->cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_obj;
+
+   struct hk_shader fs = {
+      .info.stage = MESA_SHADER_FRAGMENT,
+      .b.info.stage = MESA_SHADER_FRAGMENT,
+   };
+   struct hk_linked_shader linked = {
+      .b.bo = &shader_bo,
+      .b.size = 64,
+      .b.nr_gprs = 2,
+      .b.g17p_compiler_d_valid = true,
+      .b.g17p_compiler_d = 2,
+   };
+
+   const uint64_t initial_prog = hk_upload_usc_words(&f->cmd, &fs, &linked);
+   CHECK(initial_prog != 0);
+   CHECK((initial_prog & 0x3f) == 0);
+
+   /* Clean root must refuse bypass. */
+   CHECK(hk_agx3_try_blend_const_only_fs_program(&f->cmd, &fs, &linked, vs) ==
+         0);
+
+   /* Blend-const-only dirty uploads exactly 16 bytes and publishes a new
+    * fragment Ioto program without touching gfx->root. */
+   const uint32_t main_off_before = f->cmd.uploader.main.offset;
+   const float c_new[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+   memcpy(desc->root.draw.blend_constant, c_new, sizeof(c_new));
+   hk_root_mark_blend_const_dirty(desc);
+   const uint64_t bypass_prog =
+      hk_agx3_try_blend_const_only_fs_program(&f->cmd, &fs, &linked, vs);
+   CHECK(bypass_prog != 0);
+   CHECK(bypass_prog != initial_prog);
+   CHECK((bypass_prog & 0x3f) == 0);
+   CHECK(f->cmd.uploader.main.offset == main_off_before + 16);
+   CHECK(memcmp(f->main_pool + main_off_before, c_new, sizeof(c_new)) == 0);
+
+   /* Mixed BLEND_CONST | PUSH dirty mask must refuse narrow bypass. */
+   hk_root_mark_push_dirty_range(desc, 0, 16);
+   CHECK(hk_agx3_try_blend_const_only_fs_program(&f->cmd, &fs, &linked, vs) ==
+         0);
+
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked);
+   free(vs_obj);
+   fixture_fini(f);
+   free(f);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -911,6 +1093,8 @@ main(void)
    if (test_agx2_vs_usc_template_matches_upload() != 0)
       return 1;
    if (test_hal300_attachmentless_fragment_upload() != 0)
+      return 1;
+   if (test_g17p_primary_face_and_blend_const_dirty() != 0)
       return 1;
 
    printf("hk draw/ppp dedup: PASS (%u checks)\n", checks);

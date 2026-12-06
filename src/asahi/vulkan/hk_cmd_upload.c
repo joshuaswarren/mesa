@@ -114,9 +114,12 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
            memcmp((const uint8_t *)desc->uploaded_root.cpu + tail_B,
                   (const uint8_t *)root + tail_B, root_size - tail_B) == 0)) {
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-             cmd->state.gfx.root &&
-             desc->uploaded_root.gpu != cmd->state.gfx.root)
+             (desc->root_change.blend_const_launched ||
+              (cmd->state.gfx.root &&
+               desc->uploaded_root.gpu != cmd->state.gfx.root))) {
             cmd->state.gfx.g17p_bind_tail.valid = false;
+            cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+         }
          if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
             cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
             cmd->state.gfx.root_size = root_size;
