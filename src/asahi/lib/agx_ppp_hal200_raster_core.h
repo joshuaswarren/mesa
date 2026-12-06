@@ -10,6 +10,10 @@
 
 #include "agx_chip.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define AGX_PPP_HAL200_SCISSOR_RECORD_LENGTH 16u
 #define AGX_PPP_HAL200_DEPTH_BIAS_RECORD_LENGTH 12u
 #define AGX_PPP_HAL200_FRAGMENT_CONTROL_BASE UINT32_C(0x00040200)
@@ -40,3 +44,7 @@ struct agx_ppp_hal200_raster_state {
 bool agx_ppp_hal200_raster_state_build(
    enum agx_chip chip, const struct agx_ppp_hal200_raster_fields *fields,
    struct agx_ppp_hal200_raster_state *out);
+
+#ifdef __cplusplus
+}
+#endif
