@@ -1149,6 +1149,75 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
 }
 
 static bool
+validate_draw_state_selector(const struct asahi_g17p_stream_memory *memory,
+                             const struct asahi_g17p_stream_config *config,
+                             uint64_t record_addr, uint32_t selector_offset,
+                             struct asahi_g17p_stream_stats *local)
+{
+   const uint64_t selector = compact_address(selector_offset);
+   uint8_t indices[8];
+   /* Zero is not a selector. Every CPU-side packer refuses it outright
+    * (agx_vdm_hal200_{direct,indexed,indirect}_draw_pack all reject
+    * draw_state_context_offset == 0), but a GPU-side record builder can
+    * still be handed 0 -- hk_cmd_draw.c's robust-index path initialises
+    * draw_state_offset to 0 and only fills it when the native bind tail
+    * was emitted. Say that plainly: compact_address(0) resolves to the
+    * render context base, which is mapped, so the walk would otherwise
+    * read the context BO and report a meaningless flag mismatch. */
+   if (selector_offset == 0)
+      return fail_at(record_addr,
+                     "draw record carries a null draw-state selector "
+                     "offset, which every CPU-side packer refuses");
+   if ((selector_offset & 3) ||
+       !read_owned(memory, selector, indices, sizeof(indices)))
+      return fail_at(record_addr, "draw-state selector is not owned");
+   if (load_le32(indices) != AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
+      /* The expectation is the encoder's own constant, not a restated
+       * one: agx_g17p_ppp_indices_pack() and its base variant are the
+       * only writers of this record and both emit it unconditionally.
+       *
+       * Print what was actually read. A mismatch here is either a driver
+       * that stopped emitting the selector the encoder defines, or a
+       * walk that resolved something which is not a selector at all, and
+       * a bare "flags are invalid" cannot tell those apart -- which is
+       * why a batch of these rejections could not be adjudicated. */
+      fprintf(stderr,
+              "shim: G17P draw-state selector at %#llx has word0 %#x, "
+              "encoder emits %#x\n",
+              (unsigned long long)selector, load_le32(indices),
+              AGX_G17P_DRAW_STATE_SELECTOR_WORD0);
+      return fail_at(selector, "draw-state selector flags are invalid");
+   }
+   if (local->viewport_count == 0 ||
+       local->viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
+      return fail_at(selector, "selector has no bounded viewport state");
+   const uint64_t scissor_base =
+      config->scissor_base + (uint64_t)load_le16(indices + 4) * 16;
+   const uint64_t depth_bias_base =
+      config->depth_bias_base + (uint64_t)load_le16(indices + 6) * 12;
+   for (unsigned i = 0; i < local->viewport_count; ++i) {
+      const uint64_t scissor = scissor_base + (uint64_t)i * 16;
+      const uint64_t depth_bias = depth_bias_base + (uint64_t)i * 12;
+      uint8_t scissor_record[16], depth_bias_record[12];
+      if (!read_owned(memory, scissor, scissor_record,
+                      sizeof(scissor_record)) ||
+          !read_owned(memory, depth_bias, depth_bias_record,
+                      sizeof(depth_bias_record)))
+         return fail_at(selector, "selected raster array is not fully owned");
+      if (load_le16(scissor_record) < load_le16(scissor_record + 2) ||
+          load_le16(scissor_record + 4) < load_le16(scissor_record + 6))
+         return fail_at(scissor, "selected scissor extents are inverted");
+      if (i == 0) {
+         local->scissor_changed |= load_le16(scissor_record) == 30 &&
+                                   load_le16(scissor_record + 2) == 7 &&
+                                   load_le16(scissor_record + 4) == 28 &&
+                                   load_le16(scissor_record + 6) == 9;
+      }
+   }
+   return true;
+}
+
+static bool
 validate_initial_ppp(const struct asahi_g17p_stream_memory *memory,
                      uint64_t address, uint32_t size_words)
 {
@@ -1206,68 +1275,9 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
 
       if (pending_selector) {
          const uint32_t selector_offset = load_le32(bytes);
-         const uint64_t selector = compact_address(selector_offset);
-         uint8_t indices[8];
-         /* Zero is not a selector. Every CPU-side packer refuses it outright
-          * (agx_vdm_hal200_{direct,indexed,indirect}_draw_pack all reject
-          * draw_state_context_offset == 0), but a GPU-side record builder can
-          * still be handed 0 -- hk_cmd_draw.c's robust-index path initialises
-          * draw_state_offset to 0 and only fills it when the native bind tail
-          * was emitted. Say that plainly: compact_address(0) resolves to the
-          * render context base, which is mapped, so the walk would otherwise
-          * read the context BO and report a meaningless flag mismatch. */
-         if (selector_offset == 0)
-            return fail_at(cursor,
-                           "draw record carries a null draw-state selector "
-                           "offset, which every CPU-side packer refuses");
-         if ((selector_offset & 3) ||
-             !read_owned(memory, selector, indices, sizeof(indices)))
-            return fail_at(cursor, "draw-state selector is not owned");
-         if (load_le32(indices) != AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
-            /* The expectation is the encoder's own constant, not a restated
-             * one: agx_g17p_ppp_indices_pack() and its base variant are the
-             * only writers of this record and both emit it unconditionally.
-             *
-             * Print what was actually read. A mismatch here is either a driver
-             * that stopped emitting the selector the encoder defines, or a
-             * walk that resolved something which is not a selector at all, and
-             * a bare "flags are invalid" cannot tell those apart -- which is
-             * why a batch of these rejections could not be adjudicated. */
-            fprintf(stderr,
-                    "shim: G17P draw-state selector at %#llx has word0 %#x, "
-                    "encoder emits %#x\n",
-                    (unsigned long long)selector, load_le32(indices),
-                    AGX_G17P_DRAW_STATE_SELECTOR_WORD0);
-            return fail_at(selector, "draw-state selector flags are invalid");
-         }
-         if (local.viewport_count == 0 ||
-             local.viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
-            return fail_at(selector, "selector has no bounded viewport state");
-         const uint64_t scissor_base =
-            config->scissor_base + (uint64_t)load_le16(indices + 4) * 16;
-         const uint64_t depth_bias_base =
-            config->depth_bias_base + (uint64_t)load_le16(indices + 6) * 12;
-         for (unsigned i = 0; i < local.viewport_count; ++i) {
-            const uint64_t scissor = scissor_base + (uint64_t)i * 16;
-            const uint64_t depth_bias = depth_bias_base + (uint64_t)i * 12;
-            uint8_t scissor_record[16], depth_bias_record[12];
-            if (!read_owned(memory, scissor, scissor_record,
-                            sizeof(scissor_record)) ||
-                !read_owned(memory, depth_bias, depth_bias_record,
-                            sizeof(depth_bias_record)))
-               return fail_at(selector,
-                              "selected raster array is not fully owned");
-            if (load_le16(scissor_record) < load_le16(scissor_record + 2) ||
-                load_le16(scissor_record + 4) < load_le16(scissor_record + 6))
-               return fail_at(scissor,
-                              "selected scissor extents are inverted");
-            if (i == 0) {
-               local.scissor_changed |= load_le16(scissor_record) == 30 &&
-                                        load_le16(scissor_record + 2) == 7 &&
-                                        load_le16(scissor_record + 4) == 28 &&
-                                        load_le16(scissor_record + 6) == 9;
-            }
-         }
+         if (!validate_draw_state_selector(memory, config, cursor,
+                                           selector_offset, &local))
+            return false;
          pending_selector = false;
          bind_tail_latched = true;
          cursor += 4;
@@ -1342,28 +1352,62 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
                     AGX_PPP_HAL200_CULL_LENGTH / 4) {
             if (!bind_tail_latched)
                return fail_at(cursor,
-                              "standalone CULL PPP update without latched bind tail");
+                              "standalone 8-byte PPP update without latched bind tail");
+            const uint64_t ptr = record.data.ppp_state_update.pointer;
+            if (!ptr || ptr > UINT32_MAX || (ptr & 3) != 0)
+               return fail_at(cursor,
+                              "standalone 8-byte PPP update has invalid/unaligned pointer");
+            const uint64_t slot_addr = compact_address((uint32_t)ptr);
+            uint8_t slot_bytes[AGX_PPP_HAL200_CULL_LENGTH];
+            if (!read_owned(memory, slot_addr, slot_bytes, sizeof(slot_bytes)))
+               return fail_at(cursor, "standalone 8-byte PPP payload is not owned");
+            if (load_le32(slot_bytes) == AGX_G17P_DRAW_STATE_SELECTOR_WORD0) {
+               if (!validate_draw_state_selector(memory, config, cursor,
+                                                 (uint32_t)ptr, &local))
+                  return false;
+            } else {
+               if ((ptr & 63) != 0)
+                  return fail_at(cursor,
+                                 "standalone CULL PPP update has invalid/unaligned pointer");
+               if (!validate_slot(memory, 7, slot_addr,
+                                  AGX_PPP_HAL200_CULL_LENGTH, &local))
+                  return false;
+               /* Standalone CULL updates may only change cull mode and
+                * front-face winding (bits 0..1 and 16); provoking vertex,
+                * depth clip, primitive MSAA, and rasterizer discard must match
+                * the latched bind tail's CULL slot. */
+               if (load_le32(slot_bytes) != load_le32(latched_cull_slot) ||
+                   (load_le32(slot_bytes + 4) & ~UINT32_C(0x10003)) !=
+                      (load_le32(latched_cull_slot + 4) & ~UINT32_C(0x10003)))
+                  return fail_at(cursor,
+                                 "standalone CULL PPP update changed non-cull "
+                                 "state without full bind tail");
+               local.incremental_cull_ppp_updates++;
+            }
+         } else if (record.data.ppp_state_update.size_words * 4 >=
+                       AGX_PPP_VIEWPORT_PAYLOAD_MIN_LENGTH &&
+                    record.data.ppp_state_update.size_words * 4 <=
+                       AGX_PPP_VIEWPORT_PAYLOAD_MAX_LENGTH &&
+                    ((record.data.ppp_state_update.size_words * 4 - 8) % 32) ==
+                       0) {
+            if (!bind_tail_latched)
+               return fail_at(cursor,
+                              "standalone viewport PPP update without latched bind tail");
             const uint64_t ptr = record.data.ppp_state_update.pointer;
             if (!ptr || ptr > UINT32_MAX || (ptr & 63) != 0)
                return fail_at(cursor,
-                              "standalone CULL PPP update has invalid/unaligned pointer");
-            const uint64_t cull_addr = compact_address((uint32_t)ptr);
-            uint8_t cull_bytes[AGX_PPP_HAL200_CULL_LENGTH];
-            if (!validate_slot(memory, 7, cull_addr, AGX_PPP_HAL200_CULL_LENGTH,
-                               &local) ||
-                !read_owned(memory, cull_addr, cull_bytes, sizeof(cull_bytes)))
+                              "standalone viewport PPP update has invalid/unaligned pointer");
+            const size_t vp_size =
+               (size_t)record.data.ppp_state_update.size_words * 4;
+            const unsigned prev_vp_count = local.viewport_count;
+            if (!validate_slot(memory, 5, compact_address((uint32_t)ptr),
+                               vp_size, &local))
                return false;
-            /* Standalone CULL updates may only change cull mode and front-face
-             * winding (bits 0..1 and 16); provoking vertex, depth clip,
-             * primitive MSAA, and rasterizer discard must match the latched
-             * bind tail's CULL slot. */
-            if (load_le32(cull_bytes) != load_le32(latched_cull_slot) ||
-                (load_le32(cull_bytes + 4) & ~UINT32_C(0x10003)) !=
-                   (load_le32(latched_cull_slot + 4) & ~UINT32_C(0x10003)))
+            if (local.viewport_count != prev_vp_count)
                return fail_at(cursor,
-                              "standalone CULL PPP update changed non-cull "
-                              "state without full bind tail");
-            local.incremental_cull_ppp_updates++;
+                              "standalone viewport PPP update changed viewport "
+                              "count without full bind tail");
+            local.incremental_viewport_ppp_updates++;
          } else {
             if (!validate_initial_ppp(
                    memory, record.data.ppp_state_update.pointer,

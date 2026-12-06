@@ -4563,6 +4563,429 @@ g17p_fast_base_instance_correctness(struct fixture *f)
    reset(f);
 }
 
+
+/* Native AGX3 fast viewport + scissor PPP update regression tests:
+ * 1. Viewport update with new clipped scissor emits VIEWPORT + DRAW_STATE_SELECTOR
+ *    PPP records (2 * 8 B) + direct draw, appends scissor/depth_bias, and clears
+ *    memo.viewport_valid and prepared->fs_record_in_tail_valid.
+ * 2. Viewport update whose clipped scissor matches the tail emits only VIEWPORT
+ *    PPP (1 * 8 B) without growing cs.scissor or cs.depth_bias.
+ * 3. Scissor-only update emits VIEWPORT (updated Region Clip) + selector PPP.
+ * 4. Changes affecting root (height -> line_y_bias, depth -> fs_depth_clamp) or
+ *    raster_control (scissor_enable) decline without mutating stream state.
+ * 5. Post-PPP failure (OOB dynbuf) rolls back cs.scissor, cs.depth_bias,
+ *    cs.g17p_bind_tail.{scissor,depth_bias}_size, and cs.g17p_draw_state.
+ * 6. After a fast viewport update, clearing cs.g17p_bind_tail.valid (VDM chunk
+ *    rollover) declines rather than republishing stale prepared->tail. */
+static void
+g17p_fast_viewport_scissor_correctness(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   const size_t ioto_capacity = 1u << 16;
+   uint8_t *ioto_map = aligned_alloc(64, ioto_capacity);
+   const size_t vdm_pool_capacity = 1u << 16;
+   uint8_t *vdm_pool = aligned_alloc(64, vdm_pool_capacity);
+   uint8_t *vdm_buf = aligned_alloc(64, 16384);
+   CHECK(ioto_map && vdm_pool && vdm_buf);
+   memset(ioto_map, 0, ioto_capacity);
+   memset(vdm_pool, 0, vdm_pool_capacity);
+   memset(vdm_buf, 0, 16384);
+
+   const uint64_t shader_base = UINT64_C(0x1000000000);
+   struct agx_va arena_va = {.addr = shader_base + 0x20000, .size_B = ioto_capacity};
+   struct agx_bo arena_bo = {
+      .dev = &f->dev.dev,
+      .va = &arena_va,
+      .size = ioto_capacity,
+      .refcnt = 1,
+   };
+   struct agx_va shader_va = {.addr = shader_base + 0x40000, .size_B = 4096};
+   struct agx_bo shader_bo = {
+      .dev = &f->dev.dev,
+      .va = &shader_va,
+      .size = 4096,
+      .refcnt = 1,
+   };
+
+   struct vk_instance inst = {0};
+   list_inithead(&inst.debug_utils.callbacks);
+   list_inithead(&inst.debug_utils.instance_callbacks);
+   mtx_init(&inst.debug_utils.callbacks_mutex, mtx_plain);
+   struct vk_instance *const saved_instance = f->pdev.vk.instance;
+   f->pdev.vk.instance = &inst;
+
+   const enum agx_chip saved_chip = f->dev.dev.chip;
+   const unsigned saved_clusters = f->dev.dev.params.num_clusters_total;
+   const uint64_t saved_shader_base = f->dev.dev.shader_base;
+   f->dev.dev.chip = AGX_CHIP_G17P;
+   f->dev.dev.params.num_clusters_total = 1;
+   f->dev.dev.shader_base = shader_base;
+
+   struct hk_shader *hw_vs = &f->vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &f->fs_api->variants[0];
+   const struct hk_shader saved_vs = *hw_vs;
+   const struct hk_shader saved_fs = *fs;
+
+   memset(hw_vs, 0, sizeof(*hw_vs));
+   hw_vs->compiled = true;
+   hw_vs->info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.stage = MESA_SHADER_VERTEX;
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.agx3_root_uniform = 8;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = false;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 16,
+      .dest = 16,
+      .halfs = 8,
+   };
+   hw_vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+   memset(fs, 0, sizeof(*fs));
+   fs->compiled = true;
+   fs->info.stage = MESA_SHADER_FRAGMENT;
+   fs->b.info.stage = MESA_SHADER_FRAGMENT;
+   fs->info.agx3_root_uniform = 8;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+
+   struct hk_linked_shader linked_vs = {0};
+   linked_vs.b.bo = &shader_bo;
+   linked_vs.b.entry_offset = 0x80;
+   linked_vs.b.size = 256;
+   linked_vs.b.nr_gprs = 8;
+   linked_vs.b.g17p_compiler_d_valid = true;
+   linked_vs.b.g17p_compiler_d = 8;
+
+   struct hk_linked_shader linked_fs = {0};
+   linked_fs.b.bo = &shader_bo;
+   linked_fs.b.entry_offset = 0x200;
+   linked_fs.b.size = 128;
+   linked_fs.b.nr_gprs = 4;
+   linked_fs.b.g17p_compiler_d_valid = true;
+   linked_fs.b.g17p_compiler_d = 4;
+
+   reset(f);
+   cmd->vk.record_result = VK_SUCCESS;
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = ioto_map,
+      .base = arena_va.addr,
+      .capacity = ioto_capacity,
+   };
+   cmd->uploader.vdm = (struct hk_uploader){
+      .map = vdm_pool,
+      .base = 0x40000000,
+      .vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000,
+      .capacity = vdm_pool_capacity,
+      .offset = 0,
+   };
+   list_inithead(&cmd->uploader.vdm.bos);
+   cmd->used_ppp_record_cache = false;
+   memset(cmd->ppp_record_cache, 0, sizeof(cmd->ppp_record_cache));
+
+   gfx->linked[MESA_SHADER_VERTEX] = &linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->render.area = (VkRect2D){{0, 0}, {64, 64}};
+   gfx->render.cr.width = 64;
+   gfx->render.cr.height = 64;
+   gfx->render.layer_count = 1;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+
+   memset(dyn, 0, sizeof(*dyn));
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.line.width = 1.0f;
+   dyn->ms.rasterization_samples = 1;
+   desc->root.line_y_bias = 1.0f / (32.0f * 32.0f);
+   desc->root.fs_depth_clamp[0] = 0.0f;
+   desc->root.fs_depth_clamp[1] = 1.0f;
+   desc->dynamic_buffer_end = 1;
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = 0x400000,
+      .size = 4096,
+   };
+
+   const uint64_t root0 =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(root0 != 0);
+   gfx->root = root0;
+
+   const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &linked_fs);
+   CHECK(vs_prog0 != 0 && fs_prog0 != 0);
+
+   desc->root.dynamic_buffers[0].base_addr = 0x400040;
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(hk_agx3_try_push_only_vs_program(cmd, hw_vs, &linked_vs) != 0);
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &linked_vs, fast));
+   CHECK(fast->dynbuf_bypass_ready);
+   desc->root.dynamic_buffers[0].base_addr = 0x400000;
+   hk_root_mark_clean(desc);
+
+   struct agx_hal200_draw_state vp_state0 = {
+      .viewport_count = 1,
+      .depth_clip = true,
+      .scissor_enable = true,
+      .viewports = {{.min_x = 0, .min_y = 0, .max_x = 32, .max_y = 32,
+                     .min_z_raw = 0, .max_z_raw = 0x3f800000u}},
+   };
+   struct agx_hal200_draw_state_packed packed0 = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &vp_state0,
+                                              &packed0));
+
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.start = vdm_buf;
+   cs.current = vdm_buf;
+   cs.end = vdm_buf + 16384;
+   cs.chunk.cpu = vdm_buf;
+   cs.chunk.gpu = 0x900000;
+   util_dynarray_init(&cs.scissor, NULL);
+   util_dynarray_init(&cs.depth_bias, NULL);
+   memcpy(util_dynarray_grow_bytes(&cs.scissor, 1, AGX_SCISSOR_LENGTH),
+          packed0.scissors, AGX_SCISSOR_LENGTH);
+   memcpy(util_dynarray_grow_bytes(&cs.depth_bias, 1, AGX_DEPTH_BIAS_LENGTH),
+          packed0.depth_bias, AGX_DEPTH_BIAS_LENGTH);
+   cs.g17p_draw_state.offset = 0x1000;
+   cs.g17p_draw_state.scissor_size = cs.scissor.size;
+   cs.g17p_draw_state.depth_bias_size = cs.depth_bias.size;
+   cs.g17p_draw_state.viewport_count = 1;
+   cs.g17p_bind_tail.valid = true;
+   cs.g17p_bind_tail.state_compact = 0x12340;
+   cs.g17p_bind_tail.fs_program = fs_prog0;
+   cs.g17p_bind_tail.scissor_size = cs.scissor.size;
+   cs.g17p_bind_tail.depth_bias_size = cs.depth_bias.size;
+   cs.g17p_bind_tail.viewport_count = 1;
+   cs.g17p_primitive_bound = 16;
+   cmd->current_cs.gfx = &cs;
+
+   gfx->g17p_bind_tail_memo.valid = true;
+   gfx->g17p_bind_tail_memo.viewport_valid = true;
+   gfx->g17p_bind_tail_memo.state_compact = cs.g17p_bind_tail.state_compact;
+   gfx->g17p_bind_tail_memo.fs = fs;
+   gfx->g17p_bind_tail_memo.hw_vs = hw_vs;
+   gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+   gfx->g17p_bind_tail_memo.raster_fragment_control = packed0.raster_control;
+   gfx->g17p_bind_tail_dyn.viewports[0] = dyn->vp.viewports[0];
+   gfx->g17p_bind_tail_dyn.scissors[0] = dyn->vp.scissors[0];
+
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = root0;
+   gfx->g17p_bind_tail.fragment_shader = fs;
+   gfx->g17p_bind_tail.fragment_program = fs_prog0;
+   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.descriptor_generation = desc->generation;
+   gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
+      desc->non_dynbuf_generation;
+   gfx->g17p_bind_tail.vertex_buffer_generation = gfx->vertex_buffer_generation;
+   gfx->g17p_bind_tail.dynamic_generation = dyn->generation;
+   gfx->g17p_bind_tail.viewport_count = 1;
+   memcpy(gfx->g17p_bind_tail.scissors, packed0.scissors, AGX_SCISSOR_LENGTH);
+   memcpy(gfx->g17p_bind_tail.depth_bias, packed0.depth_bias,
+          AGX_DEPTH_BIAS_LENGTH);
+
+   fast->cs = &cs;
+   fast->cs_chunk_gpu = cs.chunk.gpu;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = root0;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->root_growth_ok = true;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word =
+      (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+      ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->valid = true;
+
+   /* 1. Fast viewport update (new clipped scissor -> 2 PPP records + draw). */
+   dyn->vp.viewports[0] = (VkViewport){32.0f, 32.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   const uint8_t *vdm0 = cs.current;
+   const size_t sc0_sz = cs.scissor.size;
+   const size_t db0_sz = cs.depth_bias.size;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - vdm0) ==
+         2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   CHECK(cs.scissor.size == sc0_sz + AGX_SCISSOR_LENGTH);
+   CHECK(cs.depth_bias.size == db0_sz + AGX_DEPTH_BIAS_LENGTH);
+   CHECK(cs.g17p_bind_tail.scissor_size == cs.scissor.size);
+   CHECK(cs.g17p_bind_tail.depth_bias_size == cs.depth_bias.size);
+   CHECK(gfx->g17p_bind_tail_dyn.viewports[0].x == 32.0f);
+   CHECK(!gfx->g17p_bind_tail_memo.viewport_valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+
+   /* 2. Scissor-only fast update (2 PPP records + draw). */
+   dyn->vp.scissors[0] = (VkRect2D){{40, 40}, {16, 16}};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   dyn->generation++;
+   const uint8_t *vdm1 = cs.current;
+   const size_t sc1_sz = cs.scissor.size;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - vdm1) ==
+         2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   CHECK(cs.scissor.size == sc1_sz + AGX_SCISSOR_LENGTH);
+   CHECK(gfx->g17p_bind_tail_dyn.scissors[0].offset.x == 40);
+
+   /* 3. Viewport-only update with unchanged clipped scissor (same_tail = true):
+    * emits only 1 PPP record (VIEWPORT) without growing cs.scissor/depth_bias. */
+   dyn->vp.viewports[0] = (VkViewport){24.0f, 32.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   const uint8_t *vdm2 = cs.current;
+   const size_t sc2_sz = cs.scissor.size;
+   const size_t db2_sz = cs.depth_bias.size;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - vdm2) ==
+         1u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   CHECK(cs.scissor.size == sc2_sz);
+   CHECK(cs.depth_bias.size == db2_sz);
+   CHECK(gfx->g17p_bind_tail_dyn.viewports[0].x == 24.0f);
+
+   /* Keep linked[VERTEX] NULL so fallback hk_draw_impl() exits cleanly without
+    * advancing cs when the fast path declines. */
+   gfx->linked[MESA_SHADER_VERTEX] = NULL;
+
+   /* 4a. Height change (changes root.line_y_bias) must decline cleanly. */
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 32.0f, 16.0f, 0.0f, 1.0f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   const void *vdm_rej = cs.current;
+   const size_t sc_rej = cs.scissor.size;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid && cs.current == vdm_rej && cs.scissor.size == sc_rej);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 4b. Depth range change (changes root.fs_depth_clamp) must decline. */
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 32.0f, 32.0f, 0.25f, 0.75f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   fast->dyn_generation = dyn->generation - 1;
+   fast->valid = true;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid && cs.current == vdm_rej && cs.scissor.size == sc_rej);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 4c. raster_control mismatch must decline cleanly. */
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+   const uint32_t saved_rc = gfx->g17p_bind_tail_memo.raster_fragment_control;
+   gfx->g17p_bind_tail_memo.raster_fragment_control = ~saved_rc;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   fast->dyn_generation = dyn->generation - 1;
+   fast->valid = true;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid && cs.current == vdm_rej && cs.scissor.size == sc_rej);
+   gfx->g17p_bind_tail_memo.raster_fragment_control = saved_rc;
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 5. Combined viewport (same_tail = false) + post-PPP dynbuf failure rolls
+    * back scissor, depth_bias, bind_tail sizes, and g17p_draw_state atomically. */
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->vp.viewports[0] = (VkViewport){16.0f, 16.0f, 32.0f, 32.0f, 0.0f, 1.0f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   dyn->generation++;
+   desc->root.dynamic_buffers[0].size = 12; /* OOB -> forces fail_ppp_rollback */
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   fast->dyn_generation = dyn->generation - 1;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->valid = true;
+
+   const void *rb_cur = cs.current;
+   const size_t rb_sc = cs.scissor.size;
+   const size_t rb_db = cs.depth_bias.size;
+   const uint32_t rb_bt_sc = cs.g17p_bind_tail.scissor_size;
+   const uint32_t rb_bt_db = cs.g17p_bind_tail.depth_bias_size;
+   const uint32_t rb_ds_off = cs.g17p_draw_state.offset;
+   const uint32_t rb_ds_sc = cs.g17p_draw_state.scissor_size;
+   const uint32_t rb_ds_db = cs.g17p_draw_state.depth_bias_size;
+   const uint8_t rb_ds_vp = cs.g17p_draw_state.viewport_count;
+
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid);
+   CHECK(cs.current == rb_cur);
+   CHECK(cs.scissor.size == rb_sc);
+   CHECK(cs.depth_bias.size == rb_db);
+   CHECK(cs.g17p_bind_tail.scissor_size == rb_bt_sc);
+   CHECK(cs.g17p_bind_tail.depth_bias_size == rb_bt_db);
+   CHECK(cs.g17p_draw_state.offset == rb_ds_off);
+   CHECK(cs.g17p_draw_state.scissor_size == rb_ds_sc);
+   CHECK(cs.g17p_draw_state.depth_bias_size == rb_ds_db);
+   CHECK(cs.g17p_draw_state.viewport_count == rb_ds_vp);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   /* 6. After fast viewport update invalidated fs_record_in_tail_valid, a VDM
+    * chunk rollover (cs.g17p_bind_tail.valid = false) must decline rather than
+    * republishing stale prepared->tail containing the pre-update viewport. */
+   desc->root.dynamic_buffers[0].size = 4096;
+   hk_root_mark_clean(desc);
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   cs.g17p_bind_tail.valid = false;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->valid = true;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(!fast->valid && cs.current == rb_cur);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   cmd->current_cs.gfx = NULL;
+   util_dynarray_fini(&cs.scissor);
+   util_dynarray_fini(&cs.depth_bias);
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_fs);
+   *hw_vs = saved_vs;
+   *fs = saved_fs;
+   f->dev.dev.chip = saved_chip;
+   f->dev.dev.params.num_clusters_total = saved_clusters;
+   f->dev.dev.shader_base = saved_shader_base;
+   f->pdev.vk.instance = saved_instance;
+   mtx_destroy(&inst.debug_utils.callbacks_mutex);
+   free(ioto_map);
+   free(vdm_pool);
+   free(vdm_buf);
+   reset(f);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -4580,6 +5003,7 @@ main(int argc, char **argv)
    direct_draw_fast_path_correctness(f);
    g17p_fast_dyn_and_blend_restore_correctness(f);
    g17p_fast_base_instance_correctness(f);
+   g17p_fast_viewport_scissor_correctness(f);
    agx2_indirect_multi_null_index_correctness(f);
    run(f, "identical", 16, batches);
    run(f, "change_every_4", 4, batches);
