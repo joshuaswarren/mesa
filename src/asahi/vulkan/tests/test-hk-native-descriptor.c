@@ -724,6 +724,27 @@ check_level_zero_extent_round_trip(void)
    uint32_t repacked[8];
    AGX_TEXTURE_GEN10_pack(repacked, &gen10);
    assert(!memcmp(repacked, packed.opaque, sizeof(repacked)));
+
+   /* Gen9 (G17P) carries the same software word at byte 28. */
+   assert(hk_pack_native_texture(9, &packed, &texture));
+   hk_native_texture_set_level_zero_extent(&packed, 960, 540);
+   assert(packed.opaque[AGX_GEN10_IMAGE_EXTENT_OFFSET / 4] ==
+          (960u | (540u << 16)));
+   log = NULL;
+   log_size = 0;
+   fp = open_memstream(&log, &log_size);
+   assert(fp);
+   struct AGX_TEXTURE_GEN9 gen9;
+   const bool valid9 =
+      AGX_TEXTURE_GEN9_unpack(fp, (const uint8_t *)packed.opaque, &gen9);
+   fclose(fp);
+   assert(valid9 && log_size == 0);
+   free(log);
+   assert(gen9.software_word == (960u | (540u << 16)));
+   assert(gen9.width == 1920 && gen9.height == 1080);
+   assert(gen9.first_level == 1 && gen9.last_level == 3);
+   AGX_TEXTURE_GEN9_pack(repacked, &gen9);
+   assert(!memcmp(repacked, packed.opaque, sizeof(repacked)));
 }
 
 static void
