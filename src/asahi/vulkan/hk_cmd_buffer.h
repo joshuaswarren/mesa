@@ -4968,9 +4968,12 @@ void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
  * compressed for storage, whatever the chip. brl_discard_init_prepare()
  * returns whether the dependency has such an image and takes its first scope;
  * call it before the dependency's hk_sync_barrier(), and
- * brl_discard_init_record() with the returned second scope after it. */
+ * brl_discard_init_record() with the returned second scope after it.
+ * ax03_src joins the first scope of an AX03 acquire, whose own source stages
+ * an ownership transfer ignores: an event wait passes its first scope there
+ * when no poll orders the transition after it. */
 bool brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
-                              const VkDependencyInfo *info,
+                              const VkDependencyInfo *info, uint8_t ax03_src,
                               uint8_t *dst_kinds);
 void brl_discard_init_record(struct hk_cmd_buffer *cmd,
                              const VkDependencyInfo *info, uint8_t dst_kinds);
