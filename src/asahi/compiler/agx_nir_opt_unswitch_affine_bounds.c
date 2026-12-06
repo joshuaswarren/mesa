@@ -104,6 +104,30 @@ def_outside_loop(nir_def *def, nir_loop *loop)
    return !node_inside_cf(&nir_def_block(def)->cf_node, &loop->cf_node);
 }
 
+static bool
+def_dominates_preheader(nir_def *def, nir_loop *outer)
+{
+   nir_block *pre = nir_loop_predecessor_block(outer);
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
+      return false;
+   return nir_block_dominates(nir_def_block(def), pre);
+}
+
+static bool
+alu_is_speculatable(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return false;
+   default:
+      return true;
+   }
+}
+
 static nir_loop *
 enclosing_loop(nir_block *block)
 {
@@ -128,7 +152,7 @@ safe_invariant_height(nir_def *def, nir_loop *outer, unsigned rem,
                       struct hash_table *cache, bool *truncated_out)
 {
    if (def_outside_loop(def, outer))
-      return 0;
+      return def_dominates_preheader(def, outer) ? 0 : -1;
    if (cache) {
       struct hash_entry *he = _mesa_hash_table_search(cache, def);
       if (he) {
@@ -162,6 +186,8 @@ safe_invariant_height(nir_def *def, nir_loop *outer, unsigned rem,
       break;
    case nir_instr_type_alu: {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (!alu_is_speculatable(alu))
+         break;
       ok = true;
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
          bool child_trunc = false;
@@ -183,12 +209,19 @@ safe_invariant_height(nir_def *def, nir_loop *outer, unsigned rem,
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
       if (!info->has_dest)
          break;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         break;
       const bool speculatable_read =
          nir_intrinsic_can_reorder(intr) && nir_intrinsic_has_access(intr) &&
          (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE);
+      const bool const_push_const =
+         intr->intrinsic == nir_intrinsic_load_push_constant &&
+         nir_src_is_const(intr->src[0]);
       const bool always_safe =
          intr->intrinsic == nir_intrinsic_load_preamble ||
-         intr->intrinsic == nir_intrinsic_load_push_constant ||
+         const_push_const ||
          (info->num_srcs == 0 && nir_intrinsic_can_reorder(intr)) ||
          speculatable_read;
       const bool header_safe =
@@ -260,8 +293,10 @@ static nir_def *
 rematerialize_def(nir_builder *b, nir_def *def, nir_loop *outer,
                   struct hash_table *remap)
 {
-   if (def_outside_loop(def, outer))
+   if (def_outside_loop(def, outer)) {
+      assert(def_dominates_preheader(def, outer));
       return def;
+   }
    struct hash_entry *he = _mesa_hash_table_search(remap, def);
    if (he)
       return he->data;
@@ -340,12 +375,16 @@ is_const_scalar(nir_scalar s, int64_t val)
 static bool
 match_simple_loop(nir_loop *loop, nir_loop *outer, struct simple_loop *out)
 {
-   if (nir_loop_has_continue_construct(loop) || loop->partially_unrolled ||
-       loop->control == nir_loop_control_dont_unroll)
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop) ||
+       loop->partially_unrolled || loop->control == nir_loop_control_dont_unroll)
       return false;
 
+   nir_block *pre = nir_loop_predecessor_block(loop);
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre) ||
+       nir_block_is_unreachable(header) || nir_block_is_unreachable(latch))
+      return false;
 
    nir_if *term = NULL;
    bool break_in_then = false;
@@ -386,13 +425,14 @@ match_simple_loop(nir_loop *loop, nir_loop *outer, struct simple_loop *out)
       return false;
 
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
-      if (enclosing_loop(block) != loop)
-         continue;
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_jump) {
-            if (block->cf_node.parent != &term->cf_node)
-               return false;
-         }
+         if (instr->type != nir_instr_type_jump)
+            continue;
+         if (nir_instr_as_jump(instr)->type == nir_jump_return)
+            return false;
+         if (enclosing_loop(block) == loop &&
+             block->cf_node.parent != &term->cf_node)
+            return false;
       }
    }
 
@@ -1031,13 +1071,16 @@ try_unswitch_loop(nir_function_impl *impl, nir_loop *outer_loop)
 
    nir_block *orig_after =
       nir_cf_node_as_block(nir_cf_node_next(&outer_loop->cf_node));
-   if (!exec_list_is_empty(&orig_after->instr_list) &&
-       nir_block_first_instr(orig_after)->type == nir_instr_type_phi)
+   if (nir_block_is_unreachable(orig_after) ||
+       (!exec_list_is_empty(&orig_after->instr_list) &&
+        nir_block_first_instr(orig_after)->type == nir_instr_type_phi))
       return NULL;
 
    struct bounds_check checks[MAX_CHECKS];
    unsigned nchecks = 0;
    nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
+      if (nir_block_is_unreachable(block))
+         continue;
       nir_foreach_instr(instr, block) {
          struct bounds_check bc;
          bool matched = false;
@@ -1060,8 +1103,14 @@ try_unswitch_loop(nir_function_impl *impl, nir_loop *outer_loop)
    nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
       nir_foreach_instr(instr, block) {
          nir_def *def = nir_instr_def(instr);
-         if (def && has_outside_use(def, outer_loop))
-            util_dynarray_append(&live_outs, def);
+         if (!def || !has_outside_use(def, outer_loop))
+            continue;
+         if (nir_block_is_unreachable(block) ||
+             !nir_block_dominates(block, orig_after)) {
+            util_dynarray_fini(&live_outs);
+            return NULL;
+         }
+         util_dynarray_append(&live_outs, def);
       }
    }
 
@@ -1193,6 +1242,11 @@ process_cf_list(nir_function_impl *impl, struct exec_list *cf_list)
          nir_if *unswitch = try_unswitch_loop(impl, loop);
          if (unswitch) {
             progress = true;
+            /* Refresh dominance and divergence before visiting later sibling
+             * loops in the same CF list. */
+            nir_progress(true, impl, nir_metadata_none);
+            nir_metadata_require(impl, nir_metadata_dominance |
+                                       nir_metadata_divergence);
             /* nir_cf_extract stitches the block after loop into the block
              * after unswitch; continue from after unswitch so later sibling
              * loops in cf_list are still visited. */
@@ -1213,10 +1267,10 @@ process_cf_list(nir_function_impl *impl, struct exec_list *cf_list)
 bool
 agx_nir_opt_unswitch_affine_bounds(nir_shader *shader)
 {
-   nir_divergence_analysis(shader);
-
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                 nir_metadata_divergence);
       if (process_cf_list(impl, &impl->body)) {
          nir_progress(true, impl, nir_metadata_none);
          progress = true;
