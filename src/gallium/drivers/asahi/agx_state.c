@@ -245,7 +245,8 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
       const struct pipe_image_view *image = &iviews[i];
       struct agx_resource *rsrc = agx_resource(image->resource);
 
-      if (rsrc && !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
+      if (rsrc && (unsigned)image->format < PIPE_FORMAT_COUNT &&
+          !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
 
@@ -268,7 +269,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
       const struct pipe_image_view *image = &iviews[i];
       struct pipe_image_view *dst = &ctx->stage[shader].images[start_slot + i];
 
-      if (!image->resource) {
+      if (!image->resource || (unsigned)image->format >= PIPE_FORMAT_COUNT) {
          util_copy_image_view(dst, NULL);
          ctx->stage[shader].image_mask &= ~BITFIELD64_BIT(start_slot + i);
       } else if (image->resource->target == PIPE_BUFFER) {
@@ -277,7 +278,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
          /* Unbind a buffer image view with no whole elements inside the BO so
           * neither descriptor packing nor batch tracking addresses past it. */
-         if (!clamped_size || (unsigned)image->format >= PIPE_FORMAT_COUNT ||
+         if (!clamped_size ||
              !agx_texture_buffer_size_el(image->format, clamped_size)) {
             util_copy_image_view(dst, NULL);
             ctx->stage[shader].image_mask &= ~BITFIELD64_BIT(start_slot + i);
@@ -1648,12 +1649,14 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
    };
 
    for (unsigned i = 0; i < count; ++i) {
+      const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx[i], 1u), 32u), 512u);
+      const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy[i], 1u), 32u), 512u);
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = minx[i] / 32;
-         cfg.min_y = miny[i] / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(maxy[i], 1), 32);
+         cfg.min_x = MIN2(minx[i] / 32u, max_x - 1u);
+         cfg.min_y = MIN2(miny[i] / 32u, max_y - 1u);
+         cfg.max_x = max_x;
+         cfg.max_y = max_y;
       }
    }
 
@@ -7786,7 +7789,7 @@ agx_pack_g17_api_sampler(enum agx_chip chip, void *out,
          cfg.minimum_lod = state->min_lod;
          cfg.maximum_lod = state->max_lod;
          cfg.maximum_anisotropy =
-            util_next_power_of_two(MAX2(state->max_anisotropy, 1));
+            util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u));
          cfg.magnify = agx_filters[state->mag_img_filter];
          cfg.minify = agx_filters[state->min_img_filter];
          cfg.mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter);
@@ -7844,7 +7847,7 @@ agx_native_sampler_state(const struct pipe_sampler_state *state,
       .minimum_lod = state->min_lod,
       .maximum_lod = state->max_lod,
       .maximum_anisotropy =
-         util_next_power_of_two(MAX2(state->max_anisotropy, 1)),
+         util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u)),
       .magnify = agx_filters[state->mag_img_filter],
       .minify = agx_filters[state->min_img_filter],
       .mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter),
@@ -14035,7 +14038,8 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
       .min_z_raw = fui(minz), .max_z_raw = fui(maxz),
    };
    struct agx_ppp_hal300_scissor_record scissor;
-   if (maxx > UINT16_MAX || maxy > UINT16_MAX ||
+   if (minx > UINT16_MAX || miny > UINT16_MAX ||
+       maxx > UINT16_MAX || maxy > UINT16_MAX ||
        !agx_ppp_hal300_scissor_record_pack(dev->chip, &scissor_fields, &scissor))
       return false;
    /* As on AGX2: twice the units, the slope scale and the clamp. The
@@ -14059,12 +14063,15 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
        !agx_ppp_hal300_depth_bias_scissor_bases_pack(dev->chip, &base_fields, &bases))
       return false;
 
-   uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
-   agx_pack(region_clip, REGION_CLIP, cfg) {
+   const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx, 1u), 32u), 512u);
+   const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy, 1u), 32u), 512u);
+   struct agx_region_clip_packed region_clip;
+   agx_pack(&region_clip, REGION_CLIP, cfg) {
       cfg.enable = true;
-      cfg.min_x = minx / 32; cfg.min_y = miny / 32;
-      cfg.max_x = DIV_ROUND_UP(MAX2(maxx, 1), 32);
-      cfg.max_y = DIV_ROUND_UP(MAX2(maxy, 1), 32);
+      cfg.min_x = MIN2(minx / 32u, max_x - 1u);
+      cfg.min_y = MIN2(miny / 32u, max_y - 1u);
+      cfg.max_x = max_x;
+      cfg.max_y = max_y;
    }
    struct agx_ppp_viewport_payload_fields viewport_fields = {
       .viewport_count = 1,
@@ -14076,10 +14083,10 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
          .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
       },
    };
-   memcpy(&viewport_fields.region_clip_raw[0], region_clip, sizeof(region_clip));
-   uint8_t control[AGX_VIEWPORT_CONTROL_LENGTH];
-   agx_pack(control, VIEWPORT_CONTROL, cfg) ;
-   memcpy(&viewport_fields.viewport_control_raw, control, sizeof(control));
+   memcpy(&viewport_fields.region_clip_raw[0], &region_clip, sizeof(region_clip));
+   struct agx_viewport_control_packed control;
+   agx_pack(&control, VIEWPORT_CONTROL, cfg) ;
+   memcpy(&viewport_fields.viewport_control_raw, &control, sizeof(control));
    struct agx_ppp_viewport_payload_core viewport;
    if (!agx_ppp_viewport_payload_core_pack(dev->chip, &viewport_fields, &viewport))
       return false;
@@ -14939,12 +14946,15 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
        * including each viewport's depth range. */
       memcpy(scissors + i * AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH,
              scissor.bytes, AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH);
+      const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx, 1u), 32u), 512u);
+      const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy, 1u), 32u), 512u);
       struct agx_region_clip_packed region_clip;
       agx_pack(&region_clip, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = minx / 32; cfg.min_y = miny / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(maxx, 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(maxy, 1), 32);
+         cfg.min_x = MIN2(minx / 32u, max_x - 1u);
+         cfg.min_y = MIN2(miny / 32u, max_y - 1u);
+         cfg.max_x = max_x;
+         cfg.max_y = max_y;
       }
       memcpy(&viewport_fields.region_clip_raw[i], &region_clip, sizeof(region_clip));
       viewport_fields.viewports[i] = (struct agx_ppp_viewport_transform_raw){

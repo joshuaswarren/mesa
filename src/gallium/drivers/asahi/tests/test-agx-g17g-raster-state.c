@@ -377,6 +377,13 @@ main(void)
    };
    pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &bad_buf_img);
    CHECK((ctx->stage[MESA_SHADER_FRAGMENT].image_mask & 1u) == 0);
+   struct pipe_image_view bad_tex_img = {
+      .resource = texture,
+      .format = PIPE_FORMAT_COUNT,
+   };
+   pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &bad_tex_img);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].image_mask & 1u) == 0);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].images[0].resource == NULL);
 
    /* Sampler state creation guards and out-of-range binding slots. */
    CHECK(!pipe->create_sampler_state(pipe, NULL));
@@ -393,11 +400,23 @@ main(void)
       .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
       .max_anisotropy = 31,
    };
-   void *hi_aniso_state = pipe->create_sampler_state(pipe, &hi_aniso);
-   CHECK(hi_aniso_state);
+   struct pipe_sampler_state max_aniso = hi_aniso;
+   max_aniso.max_anisotropy = 16;
+   struct agx_sampler_state *hi_aniso_so =
+      pipe->create_sampler_state(pipe, &hi_aniso);
+   struct agx_sampler_state *max_aniso_so =
+      pipe->create_sampler_state(pipe, &max_aniso);
+   CHECK(hi_aniso_so && max_aniso_so);
+   CHECK(memcmp(&hi_aniso_so->desc, &max_aniso_so->desc,
+                sizeof(hi_aniso_so->desc)) == 0);
+   CHECK(hi_aniso_so->native_packed == max_aniso_so->native_packed);
+   CHECK(memcmp(hi_aniso_so->native, max_aniso_so->native,
+                sizeof(hi_aniso_so->native)) == 0);
+   void *hi_aniso_state = hi_aniso_so;
    pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, PIPE_MAX_SAMPLERS, 1,
                              &hi_aniso_state);
    pipe->bind_sampler_states(pipe, MESA_SHADER_STAGES, 0, 1, &hi_aniso_state);
+   pipe->delete_sampler_state(pipe, max_aniso_so);
    pipe->delete_sampler_state(pipe, hi_aniso_state);
 
    /* Sampler view creation validation and non-zero start slot preservation. */
@@ -457,6 +476,35 @@ main(void)
    bad_fb.nr_cbufs = PIPE_MAX_COLOR_BUFS + 1;
    pipe->set_framebuffer_state(pipe, &bad_fb);
    CHECK(ctx->framebuffer.nr_cbufs == 1);
+
+   /* 16384x16384 framebuffer with offscreen scissor (minx = maxx = 16384)
+    * must clamp REGION_CLIP::min_x/min_y to 511 (<= max_x - 1) without
+    * aborting agx_genxml_validate_bounds. */
+   struct pipe_framebuffer_state big_fb = {
+      .width = 16384,
+      .height = 16384,
+      .layers = 1,
+      .nr_cbufs = 0,
+   };
+   struct pipe_scissor_state offscreen_16k = {
+      .minx = 16384, .miny = 16384, .maxx = 16384, .maxy = 16384,
+   };
+   pipe->set_framebuffer_state(pipe, &big_fb);
+   pipe->bind_rasterizer_state(pipe, scissored);
+   pipe->set_scissor_states(pipe, 0, 1, &offscreen_16k);
+   {
+      struct agx_batch *big_batch = agx_get_batch(ctx);
+      const unsigned draws_before = big_batch->draws;
+      struct pipe_draw_info big_info = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias big_draw = {.count = 3};
+      pipe->draw_vbo(pipe, &big_info, 0, NULL, &big_draw, 1);
+      CHECK(big_batch->draws == draws_before + 1);
+   }
+   pipe->set_framebuffer_state(pipe, &framebuffer);
+   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+   pipe->bind_rasterizer_state(pipe, raster_state);
 
    CHECK(!pipe->create_vertex_elements_state(pipe, AGX_MAX_ATTRIBS + 1,
                                              elements));
