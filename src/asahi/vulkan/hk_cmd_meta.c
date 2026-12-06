@@ -4941,7 +4941,8 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * (64 MiB combined) strictly exceeds SLC and wins on chips whose queued PBE
  * buffer copies do not serialize (G17C: +11.5% at d=8, parity at d=1/4,
  * avoiding the 24-28 MiB SLC-edge regression; G17G: -2.5% GPU time per
- * 64 MiB copy at d=1/4/8, +5% at d=8), while G17P stays on the batched
+ * 64 MiB copy at d=1/4/8, +5% at d=8; G16G: -1.1% to -2.4% across 32/64 MiB
+ * at d=1/4/8 with zero serialization), while G17P stays on the batched
  * compute copy path (-2.27% / -7.14% at d=4/8) and the other M5 SKUs stay
  * off until measured on hardware. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
