@@ -546,7 +546,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
             continue;
          /* Keep the spread small enough for the byte offset. */
          int32_t d = (int32_t)(acc[j].lin.constant - acc[i].lin.constant);
-         int64_t byte_d = acc[i].array ? ((int64_t)d << acc[i].log_stride) : d;
+         int64_t byte_d =
+            acc[i].array ? (int64_t)d * (INT64_C(1) << acc[i].log_stride) : d;
          if (byte_d < -0x3fff || byte_d > 0x3fff)
             continue;
          members[m++] = j;
@@ -591,8 +592,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                          (uint32_t)(cmin - acc[i].lin.constant));
          for (unsigned k = 0; k < m; ++k) {
             struct access *a = &acc[members[k]];
-            const int64_t off = (int64_t)(int32_t)(a->lin.constant - cmin)
-                                << a->log_stride;
+            const int64_t off =
+               (int64_t)(int32_t)(a->lin.constant - cmin) *
+               (INT64_C(1) << a->log_stride);
             const unsigned fs = util_logbase2(access_bit_size(a->intr) / 8);
             if (off < INT16_MIN || off > INT16_MAX)
                continue;
