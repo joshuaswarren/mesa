@@ -55,6 +55,7 @@ struct hk_agx3_g17p_graphics_program_desc {
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */
    unsigned usc_clusters;
+   uint32_t threadgroup_memory_size_B;
 };
 
 #define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u

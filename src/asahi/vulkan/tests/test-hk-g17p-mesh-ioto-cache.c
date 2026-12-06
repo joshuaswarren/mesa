@@ -1,0 +1,375 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Unit tests for G17P native mesh/object Ioto loader caching and per-CB reuse
+ * in hk_upload_native_mesh_program():
+ *   1. Mesh shader program caching on linked->g17p_gfx_loaders (including
+ *      threadgroup_memory_size_B, scratch_size, root + rodata ranges), exact
+ *      per-CB reuse on unchanged ranges, in-place patching on moved root, and
+ *      byte-for-byte parity with agx3_g17p_graphics_program_generate().
+ *   2. Object shader program caching on obj_linked->g17p_gfx_loaders, reuse of
+ *      the 8-byte uniform0 object_params pointer upload, g17p_ioto[2] slot
+ *      isolation from g17p_ioto[0], and clean command-buffer reset.
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "asahi/compiler/agx3_graphics_program.h"
+#include "asahi/lib/agx_chip_caps.h"
+#include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
+#include "hk_device.h"
+#include "hk_entrypoints.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+#include "hk_shader.h"
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
+struct test_fixture {
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_cmd_buffer cmd;
+   struct agx_va arena_va;
+   struct agx_bo arena_bo;
+   struct agx_va main_va;
+   struct agx_bo main_bo;
+   struct agx_va mesh_code_va;
+   struct agx_bo mesh_code_bo;
+   struct agx_va mesh_linked_va;
+   struct agx_bo mesh_linked_bo;
+   struct agx_va obj_code_va;
+   struct agx_bo obj_code_bo;
+   struct agx_va obj_linked_va;
+   struct agx_bo obj_linked_bo;
+   uint8_t *ioto_map;
+   uint8_t *main_map;
+   struct hk_shader mesh_s;
+   struct hk_linked_shader mesh_linked;
+   struct hk_shader obj_s;
+   struct hk_linked_shader obj_linked;
+};
+
+static unsigned
+count_loaders(const struct hk_linked_shader *linked)
+{
+   unsigned n = 0;
+   for (struct hk_g17p_gfx_loader *it = linked->g17p_gfx_loaders; it;
+        it = *(struct hk_g17p_gfx_loader **)it)
+      n++;
+   return n;
+}
+
+static void
+fixture_init(struct test_fixture *f)
+{
+   memset(f, 0, sizeof(*f));
+   const uint64_t shader_base = UINT64_C(0x1000000000);
+   const size_t ioto_cap = 64 * 1024;
+   const size_t main_cap = 64 * 1024;
+
+   f->ioto_map = calloc(1, ioto_cap);
+   f->main_map = calloc(1, main_cap);
+   CHECK(f->ioto_map && f->main_map);
+
+   vk_object_base_init(NULL, &f->inst.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   f->inst.vk.alloc = *vk_default_allocator();
+   list_inithead(&f->inst.vk.debug_utils.callbacks);
+   list_inithead(&f->inst.vk.debug_utils.instance_callbacks);
+   mtx_init(&f->inst.vk.debug_utils.callbacks_mutex, mtx_plain);
+
+   vk_object_base_init(NULL, &f->pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   f->pdev.vk.instance = &f->inst.vk;
+   f->pdev.dev.chip = AGX_CHIP_G17P;
+   f->pdev.dev.fd = -1;
+
+   vk_object_base_init(&f->dev.vk, &f->dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+   f->dev.vk.physical = &f->pdev.vk;
+   f->dev.vk.alloc = *vk_default_allocator();
+   f->dev.dev.chip = AGX_CHIP_G17P;
+   f->dev.dev.fd = -1;
+   f->dev.dev.shader_base = shader_base;
+   f->dev.dev.params.num_clusters_total = 1;
+   simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
+   simple_mtx_init(&f->dev.dev.bo_mmap_lock, mtx_plain);
+   hk_cmd_pending_init(&f->dev);
+
+   f->pool.vk.base.device = &f->dev.vk;
+   f->pool.vk.alloc = *vk_default_allocator();
+   for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
+      list_inithead(&f->pool.free_bos[t]);
+      for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
+         list_inithead(&f->pool.free_spans[t][b]);
+   }
+   list_inithead(&f->pool.free_ioto_spans);
+   list_inithead(&f->pool.free_vdm_spans);
+   list_inithead(&f->pool.free_cs);
+
+   vk_object_base_init(&f->dev.vk, &f->cmd.vk.base,
+                       VK_OBJECT_TYPE_COMMAND_BUFFER);
+   f->cmd.vk.pool = &f->pool.vk;
+   f->cmd.vk.dynamic_graphics_state.vi = &f->cmd.state.gfx._dynamic_vi;
+   f->cmd.vk.dynamic_graphics_state.ms.sample_locations =
+      &f->cmd.state.gfx._dynamic_sl;
+   list_inithead(&f->cmd.uploader.main.bos);
+   list_inithead(&f->cmd.uploader.usc.bos);
+   list_inithead(&f->cmd.uploader.root.bos);
+   list_inithead(&f->cmd.vdm_allocations);
+   list_inithead(&f->cmd.control_streams);
+   util_dynarray_init(&f->cmd.large_bos, NULL);
+
+   f->arena_va = (struct agx_va){.addr = shader_base + 0x20000, .size_B = ioto_cap};
+   f->arena_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->arena_va, .size = ioto_cap, .refcnt = 1};
+   f->main_va = (struct agx_va){.addr = UINT64_C(0x50000000), .size_B = main_cap};
+   f->main_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->main_va, .size = main_cap, .refcnt = 1};
+
+   f->mesh_code_va = (struct agx_va){.addr = shader_base + 0x40000, .size_B = 4096};
+   f->mesh_code_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->mesh_code_va, .size = 4096, .refcnt = 1};
+   f->mesh_linked_va = (struct agx_va){.addr = shader_base + 0x42000, .size_B = 4096};
+   f->mesh_linked_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->mesh_linked_va, .size = 4096, .refcnt = 1};
+
+   f->obj_code_va = (struct agx_va){.addr = shader_base + 0x44000, .size_B = 4096};
+   f->obj_code_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->obj_code_va, .size = 4096, .refcnt = 1};
+   f->obj_linked_va = (struct agx_va){.addr = shader_base + 0x46000, .size_B = 4096};
+   f->obj_linked_bo = (struct agx_bo){
+      .dev = &f->dev.dev, .va = &f->obj_linked_va, .size = 4096, .refcnt = 1};
+
+   f->cmd.ioto = (struct hk_ioto_arena){
+      .bo = &f->arena_bo,
+      .map = f->ioto_map,
+      .base = f->arena_va.addr,
+      .capacity = ioto_cap,
+   };
+   f->cmd.uploader.main.map = f->main_map;
+   f->cmd.uploader.main.base = f->main_va.addr;
+   f->cmd.uploader.main.capacity = main_cap;
+   f->cmd.uploader.main.offset = 0;
+
+   /* Native G17P mesh shader with threadgroup memory, scratch, root, and rodata. */
+   f->mesh_s.bo = &f->mesh_code_bo;
+   f->mesh_s.info.stage = MESA_SHADER_MESH;
+   f->mesh_s.b.info.stage = MESA_SHADER_MESH;
+   f->mesh_s.b.info.binary_size = 512;
+   f->mesh_s.b.info.scratch_size = 128;
+   f->mesh_s.b.info.local_size = 4096;
+   f->mesh_s.b.info.rodata.base_uniform = 64;
+   f->mesh_s.b.info.rodata.size_16 = 8;
+   f->mesh_s.b.info.rodata.offset = 64;
+   f->mesh_s.info.agx3_uses_root = true;
+   f->mesh_s.info.agx3_root_uniform = 0;
+   f->mesh_s.info.set_count = 2;
+
+   f->mesh_linked.b.bo = &f->mesh_linked_bo;
+   f->mesh_linked.b.entry_offset = 0x80;
+   f->mesh_linked.b.size = 512;
+   f->mesh_linked.b.scratch_size = 64;
+   f->mesh_linked.b.nr_gprs = 32;
+   f->mesh_linked.b.g17p_compiler_d_valid = true;
+   f->mesh_linked.b.g17p_compiler_d = 32;
+
+   /* Native G17P predicated object shader with rodata. */
+   f->obj_s.bo = &f->obj_code_bo;
+   f->obj_s.info.stage = MESA_SHADER_TASK;
+   f->obj_s.b.info.stage = MESA_SHADER_TASK;
+   f->obj_s.b.info.binary_size = 256;
+   f->obj_s.b.info.local_size = 0;
+   f->obj_s.b.info.rodata.base_uniform = 16;
+   f->obj_s.b.info.rodata.size_16 = 4;
+   f->obj_s.b.info.rodata.offset = 32;
+
+   f->obj_linked.b.bo = &f->obj_linked_bo;
+   f->obj_linked.b.entry_offset = 0x80;
+   f->obj_linked.b.size = 256;
+   f->obj_linked.b.nr_gprs = 16;
+   f->obj_linked.b.g17p_compiler_d_valid = true;
+   f->obj_linked.b.g17p_compiler_d = 16;
+}
+
+static void
+fixture_fini(struct test_fixture *f)
+{
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &f->mesh_linked);
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &f->obj_linked);
+   util_dynarray_fini(&f->cmd.large_bos);
+   free(f->cmd.retained_set);
+   hk_cmd_pending_finish(&f->dev);
+   simple_mtx_destroy(&f->dev.dev.bo_map_lock);
+   simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
+   mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
+   free(f->ioto_map);
+   free(f->main_map);
+}
+
+static void
+assert_matches_fresh(const struct test_fixture *f, uint64_t va,
+                     uint32_t emitted_len, const struct hk_shader *s,
+                     const struct hk_linked_shader *linked,
+                     const struct agx3_ioto_uniform_range *ranges,
+                     size_t range_count, bool object, bool patchable)
+{
+   CHECK(va >= f->arena_va.addr &&
+         va + emitted_len <= f->arena_va.addr + f->arena_va.size_B);
+   const struct agx3_g17p_graphics_program_desc d = {
+      .usc_clusters = f->dev.dev.params.num_clusters_total,
+      .program_va = va,
+      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = range_count,
+      .shader_binary_size = linked->b.size,
+      .scratch_size = MAX3(linked->b.scratch_size, s->b.info.scratch_size,
+                           linked->b.agx3_spectpr_scratch_size),
+      .nr_gprs = linked->b.nr_gprs,
+      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+      .compiler_d = linked->b.g17p_compiler_d,
+      .threadgroup_memory_size_B = object ? 0 : s->b.info.local_size,
+      .patchable = patchable,
+   };
+   struct agx3_g17p_graphics_program fresh;
+   CHECK(agx3_g17p_graphics_program_generate(f->dev.dev.chip, &d, &fresh));
+   CHECK(fresh.length == emitted_len);
+   const uint8_t *got = f->ioto_map + (va - f->arena_va.addr);
+   CHECK(memcmp(got, fresh.bytes, fresh.length) == 0);
+}
+
+static void
+test_mesh_and_object_loader_caching(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+
+   /* 1. Initial mesh program publish creates 1 cached loader and writes into
+    *    cmd->ioto with byte-for-byte parity against fresh generation. */
+   const uint64_t root0 = UINT64_C(0x60000000);
+   cmd->state.gfx.root = root0;
+   const uint64_t m_va0 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va0 != 0);
+   CHECK(cmd->ioto.programs == 1);
+   CHECK(cmd->g17p_gfx_caches_used);
+   CHECK(cmd->used_gfx);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   const uint32_t m_len0 = cmd->ioto.cursor - (uint32_t)(m_va0 - f.arena_va.addr);
+   struct agx3_ioto_uniform_range m_ranges[2] = {
+      {.start_halfs = 0, .size_halfs = 12, .address = root0},
+      {.start_halfs = 64, .size_halfs = 8,
+       .address = f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
+   };
+   assert_matches_fresh(&f, m_va0, m_len0, &f.mesh_s, &f.mesh_linked,
+                        m_ranges, 2, false, false);
+
+   /* 2. Exact reuse on unchanged root emits 0 new Ioto bytes. */
+   const uint32_t cursor_after_m0 = cmd->ioto.cursor;
+   const uint64_t m_va0_dup = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va0_dup == m_va0);
+   CHECK(cmd->ioto.programs == 1);
+   CHECK(cmd->ioto.cursor == cursor_after_m0);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+
+   /* 3. Object program uses g17p_ioto[2], caches loader on obj_linked, and
+    *    caches the 8-byte uniform0 pointer upload. */
+   const uint64_t params0 = UINT64_C(0x50001000);
+   cmd->state.gfx.mesh.object_params = params0;
+   const uint32_t main_off_before_o0 = cmd->uploader.main.offset;
+   const uint64_t o_va0 = hk_upload_native_mesh_program(
+      cmd, &f.obj_s, &f.obj_linked, true, false);
+   CHECK(o_va0 != 0);
+   CHECK(cmd->ioto.programs == 2);
+   CHECK(cmd->uploader.main.offset > main_off_before_o0);
+   CHECK(cmd->state.gfx.mesh.last_object_ptr_src == params0);
+   CHECK(cmd->state.gfx.mesh.last_object_ptr_va != 0);
+   CHECK(count_loaders(&f.obj_linked) == 1);
+   const uint32_t o_len0 = cmd->ioto.cursor - (uint32_t)(o_va0 - f.arena_va.addr);
+   struct agx3_ioto_uniform_range o_ranges[2] = {
+      {.start_halfs = 0, .size_halfs = 4,
+       .address = cmd->state.gfx.mesh.last_object_ptr_va},
+      {.start_halfs = 16, .size_halfs = 4,
+       .address = f.obj_code_va.addr + f.obj_s.b.info.rodata.offset},
+   };
+   assert_matches_fresh(&f, o_va0, o_len0, &f.obj_s, &f.obj_linked,
+                        o_ranges, 2, true, false);
+
+   /* 4. Repeated object program with identical object_params reuses BOTH the
+    *    8-byte pointer upload and g17p_ioto[2] (0 bytes uploaded/emitted). */
+   const uint32_t main_off_after_o0 = cmd->uploader.main.offset;
+   const uint32_t cursor_after_o0 = cmd->ioto.cursor;
+   const uint64_t o_va0_dup = hk_upload_native_mesh_program(
+      cmd, &f.obj_s, &f.obj_linked, true, false);
+   CHECK(o_va0_dup == o_va0);
+   CHECK(cmd->uploader.main.offset == main_off_after_o0);
+   CHECK(cmd->ioto.programs == 2);
+   CHECK(cmd->ioto.cursor == cursor_after_o0);
+
+   /* 5. Mesh slot g17p_ioto[0] was NOT clobbered by object slot [2]. */
+   const uint64_t m_va0_still = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va0_still == m_va0);
+   CHECK(cmd->ioto.programs == 2);
+
+   /* 6. Moved object_params uploads a new 8-byte pointer and patches the
+    *    existing cached object loader in-place without rebuilding. */
+   const uint64_t params1 = UINT64_C(0x50001040);
+   cmd->state.gfx.mesh.object_params = params1;
+   const uint64_t o_va1 = hk_upload_native_mesh_program(
+      cmd, &f.obj_s, &f.obj_linked, true, false);
+   CHECK(o_va1 != 0 && o_va1 != o_va0);
+   CHECK(cmd->ioto.programs == 3);
+   CHECK(count_loaders(&f.obj_linked) == 1);
+   const uint32_t o_len1 = cmd->ioto.cursor - (uint32_t)(o_va1 - f.arena_va.addr);
+   o_ranges[0].address = cmd->state.gfx.mesh.last_object_ptr_va;
+   assert_matches_fresh(&f, o_va1, o_len1, &f.obj_s, &f.obj_linked,
+                        o_ranges, 2, true, false);
+
+   /* 7. Moved mesh root patches existing cached mesh loader in-place. */
+   const uint64_t root1 = root0 + 0x400;
+   cmd->state.gfx.root = root1;
+   const uint64_t m_va1 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va1 != 0 && m_va1 != m_va0);
+   CHECK(cmd->ioto.programs == 4);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   const uint32_t m_len1 = cmd->ioto.cursor - (uint32_t)(m_va1 - f.arena_va.addr);
+   m_ranges[0].address = root1;
+   assert_matches_fresh(&f, m_va1, m_len1, &f.mesh_s, &f.mesh_linked,
+                        m_ranges, 2, false, false);
+
+   /* 8. Command-buffer reset clears all 3 g17p_ioto slots and mesh upload
+    *    caches cleanly, while cached loaders on linked shaders survive. */
+   hk_reset_cmd_buffer_quiesced(cmd, 0, true);
+   CHECK(!cmd->g17p_gfx_caches_used);
+   CHECK(cmd->state.gfx.g17p_ioto[0].loader_program == 0);
+   CHECK(cmd->state.gfx.g17p_ioto[2].loader_program == 0);
+   CHECK(cmd->state.gfx.mesh.last_object_ptr_va == 0);
+   CHECK(cmd->state.gfx.mesh.last_g17p_params.va == 0);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   CHECK(count_loaders(&f.obj_linked) == 1);
+
+   fixture_fini(&f);
+   printf("PASS test_mesh_and_object_loader_caching\n");
+}
+
+int
+main(void)
+{
+   test_mesh_and_object_loader_caching();
+   return 0;
+}

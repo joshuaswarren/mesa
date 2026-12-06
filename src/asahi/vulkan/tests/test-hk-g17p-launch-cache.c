@@ -200,6 +200,8 @@ test_secondary_cb_invalidation_preservation(void)
    gfx->generate_primitive_id = true;
    gfx->tess.out_draws = 0x99900000ULL;
    gfx->mesh.grid = 0x88800000ULL;
+   gfx->mesh.last_g17p_params.va = 0x88801000ULL;
+   gfx->mesh.last_object_ptr_va = 0x88802000ULL;
    gfx->_dynamic_vi.bindings_valid = 0x3;
    gfx->_dynamic_sl.per_pixel = 4;
    cmd->vk.last_graphics_pipeline =
@@ -213,6 +215,7 @@ test_secondary_cb_invalidation_preservation(void)
       (const struct hk_linked_shader *)(uintptr_t)0x1130;
    gfx->g17p_ioto[0].loader_program = 0x1140000ULL;
    gfx->g17p_ioto[1].loader_program = 0x1150000ULL;
+   gfx->g17p_ioto[2].loader_program = 0x1160000ULL;
    hk_g17p_combined_sampler_set_valid(gfx, 5, true);
    gfx->g17p_bind_tail.valid = true;
    gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
@@ -306,7 +309,8 @@ test_secondary_cb_invalidation_preservation(void)
    assert(gfx->bound_vb_mask == 0 && gfx->vb[0].range == 0);
    assert(gfx->index.buffer.range == 0 && !gfx->xfb_enabled);
    assert(!gfx->generate_primitive_id && gfx->tess.out_draws == 0 &&
-          gfx->mesh.grid == 0);
+          gfx->mesh.grid == 0 && gfx->mesh.last_g17p_params.va == 0 &&
+          gfx->mesh.last_object_ptr_va == 0);
    assert(gfx->_dynamic_vi.bindings_valid == 0 &&
           gfx->_dynamic_sl.per_pixel == 0);
    assert(cmd->vk.last_graphics_pipeline == NULL);
@@ -315,7 +319,8 @@ test_secondary_cb_invalidation_preservation(void)
           gfx->g17p_ioto[0].inline_push_loader == NULL &&
           gfx->g17p_ioto[0].loader_linked == NULL &&
           gfx->g17p_ioto[0].loader_program == 0 &&
-          gfx->g17p_ioto[1].loader_program == 0);
+          gfx->g17p_ioto[1].loader_program == 0 &&
+          gfx->g17p_ioto[2].loader_program == 0);
    assert(!hk_g17p_combined_sampler_valid(gfx, 5));
    assert(gfx->g17p_combined_sampler_valid_mask == 0);
    assert(!gfx->g17p_bind_tail.valid &&

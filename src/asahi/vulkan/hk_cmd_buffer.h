@@ -1616,10 +1616,11 @@ struct hk_graphics_state {
     * entire block and clears only the validity/identity tags of populated
     * entries (vb_format_memo is a pure function of VkFormat and stays warm).
     *
-    * Exact last VS/FS loader identities. These are recording-only selectors;
-    * the published programs and every referenced BO remain command-buffer-
-    * owned. Submission never mutates or consults this cache. */
-   struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[2];
+    * Exact last VS/mesh, FS, and native mesh object loader identities. These
+    * are recording-only selectors; the published programs and every referenced
+    * BO remain command-buffer-owned. Submission never mutates or consults this
+    * cache. */
+   struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[3];
    uint32_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
    struct hk_g17p_launch g17p_launch[2][HK_G17P_LAUNCH_SLOTS];
@@ -1746,6 +1747,16 @@ struct hk_graphics_state {
    struct {
       struct agx_ptr params;
       uint64_t grid, object_program, object_params;
+      /* Last uploaded G17P predicated object parameter block and the 8-byte
+       * uniform0 pointer slot referencing object_params/grid. Cleared with
+       * gfx->mesh on command-buffer and graphics-state resets. */
+      struct {
+         uint64_t grid, count, predicate;
+         uint32_t draw_id, inverted, launch;
+         uint64_t va;
+      } last_g17p_params;
+      uint64_t last_object_ptr_src;
+      uint64_t last_object_ptr_va;
       /* Direct-draw API task grid, used for the object dispatch when an
        * task shader is bound. */
       uint32_t task_grid[3];
