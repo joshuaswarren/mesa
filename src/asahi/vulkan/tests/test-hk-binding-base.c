@@ -295,6 +295,115 @@ check_ssbo_addr_format_matches_descriptor_gen(void)
  * ACCESS_BUFFER_DESCRIPTOR_AGX when not partially bound, matching Gen9 so
  * speculative preamble buffer hoisting can optimize Vulkan buffer reads on M5. */
 static void
+check_mutable_and_complex_ssbo_zero_offset(void)
+{
+   /* Mutable and complex SSBO descriptors carry no byte offset in .w; unless
+    * Gen 9/10 sparse buffer residency reads .w as sparse_map_page, descriptor
+    * lowering must insert 0 into channel 3 so explicit-IO lowering folds
+    * constant/aligned offsets without an opaque descriptor .w addend. */
+   const unsigned gens[] = {AGX_DESCRIPTOR_GENERATION_8,
+                            AGX_DESCRIPTOR_GENERATION_9};
+   const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+                                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+
+   for (unsigned g = 0; g < ARRAY_SIZE(gens); g++) {
+      for (unsigned t = 0; t < ARRAY_SIZE(types); t++) {
+         for (unsigned complex = 0; complex < 2; complex++) {
+            for (unsigned sparse = 0; sparse < 2; sparse++) {
+               struct hk_descriptor_set_layout *layout = make_layout(types[t]);
+               layout->descriptor_generation = gens[g];
+
+               nir_builder b = nir_builder_init_simple_shader(
+                  MESA_SHADER_COMPUTE, &agx_nir_options,
+                  "hk-mutable-complex-ssbo-zero-w");
+               nir_def *idx = nir_vulkan_resource_index(
+                  &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+                  .desc_type = nir_descriptor_type_storage_buffer,
+                  .resource_type = nir_resource_type_read_write_storage_buffer);
+               if (complex) {
+                  nir_def *idx1 = nir_vulkan_resource_index(
+                     &b, 4, 32, nir_imm_int(&b, 1), .desc_set = 0, .binding = 0,
+                     .desc_type = nir_descriptor_type_storage_buffer,
+                     .resource_type =
+                        nir_resource_type_read_write_storage_buffer);
+                  nir_def *cond = nir_ine_imm(
+                     &b,
+                     nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                            .range = 32),
+                     0);
+                  idx = nir_bcsel(&b, cond, idx, idx1);
+               }
+               nir_def *desc = nir_load_vulkan_descriptor(
+                  &b, 4, 32, idx,
+                  .desc_type = nir_descriptor_type_storage_buffer);
+               nir_deref_instr *root = nir_build_deref_cast(
+                  &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+               nir_deref_instr *elem =
+                  nir_build_deref_ptr_as_array(&b, root, nir_imm_int(&b, 4));
+               nir_store_global(&b, nir_load_deref(&b, elem),
+                                nir_imm_int64(&b, 0x100000), .align_mul = 4);
+
+               struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+               rs.storage_buffers =
+                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+               struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+               CHECK(hk_nir_lower_descriptors(
+                  b.shader, &rs, 1, layouts, sparse != 0, false, 0, false,
+                  false, false, false, false, false, false));
+               NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+                        nir_address_format_64bit_bounded_global);
+               bool progress;
+               do {
+                  progress = false;
+                  NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+                  NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+                  NIR_PASS(progress, b.shader, nir_opt_algebraic);
+                  NIR_PASS(progress, b.shader, nir_opt_dce);
+               } while (progress);
+               nir_validate_shader(b.shader, "mutable/complex ssbo zero .w");
+
+               unsigned bounded_loads = 0;
+               unsigned sparse_ifs = 0;
+               nir_foreach_function_impl(impl, b.shader) {
+                  nir_foreach_block(block, impl) {
+                     if (block->cf_node.parent &&
+                         block->cf_node.parent->type == nir_cf_node_if)
+                        sparse_ifs++;
+                     nir_foreach_instr(instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic)
+                           continue;
+                        nir_intrinsic_instr *intr =
+                           nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic ==
+                            nir_intrinsic_load_global_bounded) {
+                           nir_scalar off =
+                              nir_scalar_resolved(intr->src[1].ssa, 0);
+                           CHECK(nir_scalar_is_const(off));
+                           CHECK(nir_scalar_as_uint(off) == 16);
+                           bounded_loads++;
+                        }
+                     }
+                  }
+               }
+               CHECK(bounded_loads >= 1);
+               /* When Gen 9 sparse residency is enabled, .w must remain live
+                * for lower_sparse_buffer_deref() rather than folding away the
+                * residency check. */
+               if (sparse && gens[g] == AGX_DESCRIPTOR_GENERATION_9)
+                  CHECK(sparse_ifs > 0);
+               else
+                  CHECK(sparse_ifs == 0);
+
+               ralloc_free(b.shader);
+               free(layout);
+            }
+         }
+      }
+   }
+}
+
+
+static void
 check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
                                      bool partially_bound)
 {
@@ -777,6 +886,7 @@ main(int argc, char **argv)
    check_binding_accepted(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, true);
    check_packed_uvec4_refused(false);
    check_packed_uvec4_refused(true);
+   check_mutable_and_complex_ssbo_zero_offset();
    glsl_type_singleton_decref();
    return 0;
 }
