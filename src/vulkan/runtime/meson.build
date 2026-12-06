@@ -383,7 +383,15 @@ if with_tests
     timeout : 10,
   )
   vk_queue_wrap_args = ['-Wl,--wrap=thrd_create,--wrap=cnd_signal,--wrap=cnd_wait,--wrap=mtx_lock']
-  with_vk_queue_wrap_tests = host_machine.system() == 'linux' and cc.has_link_argument(vk_queue_wrap_args[0])
+  # LTO resolves the shim's thread calls before the linker applies --wrap,
+  # so the wrapped cases only work in a build without LTO.
+  vk_queue_lto = get_option('b_lto')
+  foreach a : get_option('c_args') + get_option('c_link_args')
+    if a.startswith('-flto')
+      vk_queue_lto = true
+    endif
+  endforeach
+  with_vk_queue_wrap_tests = host_machine.system() == 'linux' and not vk_queue_lto and cc.has_link_argument(vk_queue_wrap_args[0])
   vk_queue_pending_wait_test = executable(
     'vk_queue_pending_wait_test',
     'tests/vk_queue_pending_wait_test.c',
