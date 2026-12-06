@@ -10,6 +10,7 @@
 #include "asahi/lib/agx_ioto_state_core.h"
 #include "asahi/lib/agx_tilebuffer.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2390,9 +2391,207 @@ test_g17p_compute_large_cprog_inputs(void)
    return 0;
 }
 
-int
-main(void)
+static int
+test_format_bounds_guards(void)
 {
+   /* Out-of-range enum pipe_format (including negative signed-enum values)
+    * must fail closed without indexing util_format_descriptions[] out of bounds. */
+   CHECK(hk_agx3_format_needs_shader_resolve((enum pipe_format)-1));
+   CHECK(hk_agx3_format_needs_shader_resolve(PIPE_FORMAT_COUNT));
+   CHECK(hk_agx3_format_needs_shader_resolve((enum pipe_format)(PIPE_FORMAT_COUNT + 7)));
+   CHECK(!hk_agx3_format_needs_shader_resolve(PIPE_FORMAT_NONE));
+
+   const enum pipe_format rgba[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout(rgba, 1, 4, false);
+
+   /* Direct colour resolve must refuse PIPE_FORMAT_NONE and out-of-range formats. */
+   struct agx_tilebuffer_layout bad_tib = tib;
+   bad_tib.logical_format[0] = (enum pipe_format)-1;
+   CHECK(!hk_agx3_g17p_direct_color_resolve_supported(&bad_tib, 1, true, true,
+                                                       false, true));
+   CHECK(!hk_agx3_g17p_rt0_tile_layout_supported(&bad_tib));
+
+   bad_tib = tib;
+   bad_tib.logical_format[0] = PIPE_FORMAT_COUNT;
+   CHECK(!hk_agx3_g17p_direct_color_resolve_supported(&bad_tib, 1, true, true,
+                                                       false, true));
+   CHECK(!hk_agx3_g17p_rt0_tile_layout_supported(&bad_tib));
+
+   const enum pipe_format none[AGX_MAX_RENDER_TARGETS] = {PIPE_FORMAT_NONE};
+   struct agx_tilebuffer_layout empty_ms =
+      agx_build_tilebuffer_layout(none, 0, 4, false);
+   CHECK(!hk_agx3_g17p_direct_color_resolve_supported(&empty_ms, 1, true, true,
+                                                       false, true));
+
+   /* Mixed direct colour resolve must reject out-of-range format/view_format. */
+   struct hk_agx3_g17p_mixed_resolve_target target = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .view_format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .has_resolve_target = true,
+      .average_resolve = true,
+      .store_source = false,
+      .resolve_pbe_valid = true,
+      .resolve_format_matches = true,
+      .resolve_samples = 1,
+   };
+   target.format = (enum pipe_format)-1;
+   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &target, 1, false, false, false, false, 2));
+   target.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   target.view_format = PIPE_FORMAT_COUNT;
+   CHECK(!hk_agx3_g17p_mixed_direct_color_resolve_supported(
+      &tib, &target, 1, false, false, false, false, 2));
+
+   /* Store-and-resolve must reject out-of-range logical_format[0]. */
+   const struct hk_agx3_g17p_store_and_resolve_target sr = {
+      .color_attachment_count = 1,
+      .final_store = true,
+      .whole_attachments = true,
+      .store_source = true,
+      .has_resolve_target = true,
+      .average_resolve = true,
+      .source_samples = 4,
+      .resolve_samples = 1,
+      .resolve_format_matches = true,
+      .source_pbe_valid = true,
+      .resolve_pbe_valid = true,
+   };
+   bad_tib = tib;
+   bad_tib.logical_format[0] = (enum pipe_format)-1;
+   CHECK(!hk_agx3_g17p_store_and_resolve_supported(&bad_tib, &sr));
+   bad_tib.logical_format[0] = PIPE_FORMAT_COUNT;
+   CHECK(!hk_agx3_g17p_store_and_resolve_supported(&bad_tib, &sr));
+   return 0;
+}
+
+static int
+test_live_set_count_null_guard(void)
+{
+   /* NULL uniform-read bitmask with valid=true must conservatively keep set_count. */
+   const uint64_t *volatile null_halfs = NULL;
+   CHECK(hk_agx3_g17p_graphics_live_set_count(null_halfs, 8, true, 12, 2) == 2);
+   CHECK(hk_agx3_g17p_graphics_live_set_count(null_halfs, 8, true, 12, 0) == 0);
+   return 0;
+}
+
+static int
+test_live_set_count_overflow_wrap(void)
+{
+   uint64_t zero_halfs[8] = {0};
+   uint64_t ones_halfs[8];
+   memset(ones_halfs, 0xff, sizeof(ones_halfs));
+
+   /* root_uniform + 4 wraps to 0 in 32-bit unsigned arithmetic. */
+   CHECK(hk_agx3_g17p_graphics_live_set_count(zero_halfs, ARRAY_SIZE(zero_halfs),
+                                              true, UINT_MAX - 3u, 2) == 2);
+   /* first + 4 * set_count wraps below first, skipping the bitmask scan. */
+   CHECK(hk_agx3_g17p_graphics_live_set_count(ones_halfs, ARRAY_SIZE(ones_halfs),
+                                              true, UINT_MAX - 7u, 4) == 4);
+   /* 64 * words overflows 32-bit unsigned at words = 1 << 26. */
+   CHECK(hk_agx3_g17p_graphics_live_set_count(zero_halfs, 1u << 26, true, 0,
+                                              1) == 0);
+   return 0;
+}
+
+static int
+test_root_range_bounds_and_va(void)
+{
+   struct agx3_ioto_uniform_range range = {0};
+   CHECK(hk_agx3_g17p_root_range(508, 0, UINT64_C(0x10000024000), 8, &range));
+   CHECK(range.start_halfs == 508 && range.size_halfs == 4);
+   CHECK(hk_agx3_g17p_root_range(12, 0, UINT64_MAX - 7, 8, &range));
+   CHECK(range.address == UINT64_MAX - 7);
+
+   const struct agx3_ioto_uniform_range before = range;
+   /* Exceeding the 512-half uniform file must be rejected. */
+   CHECK(!hk_agx3_g17p_root_range(508, 1, UINT64_C(0x10000024000), 4096,
+                                  &range));
+   CHECK(memcmp(&range, &before, sizeof(range)) == 0);
+   CHECK(!hk_agx3_g17p_root_range(512, 0, UINT64_C(0x10000024000), 4096,
+                                  &range));
+   CHECK(memcmp(&range, &before, sizeof(range)) == 0);
+   /* Misaligned root VA must be rejected. */
+   CHECK(!hk_agx3_g17p_root_range(12, 0, UINT64_C(0x10000024002), 8, &range));
+   CHECK(memcmp(&range, &before, sizeof(range)) == 0);
+   /* 64-bit VA + loaded bytes wrap must be rejected. */
+   CHECK(!hk_agx3_g17p_root_range(12, 0, UINT64_MAX - 3, 8, &range));
+   CHECK(memcmp(&range, &before, sizeof(range)) == 0);
+   return 0;
+}
+
+static int
+test_rodata_and_blend_va_bounds(void)
+{
+   struct agx3_ioto_uniform_range rodata = {0};
+   /* Exact top-of-address-space 4-byte rodata load fits [UINT64_MAX-3..UINT64_MAX]. */
+   CHECK(hk_agx3_g17p_rodata_range(8, 2, UINT64_MAX - 3, 0, 4096, &rodata));
+   const struct agx3_ioto_uniform_range rodata_before = rodata;
+   /* 8-byte rodata load at UINT64_MAX-3 wraps past UINT64_MAX. */
+   CHECK(!hk_agx3_g17p_rodata_range(8, 4, UINT64_MAX - 3, 0, 4096, &rodata));
+   CHECK(memcmp(&rodata, &rodata_before, sizeof(rodata)) == 0);
+
+   struct agx3_ioto_uniform_range blend = {0};
+   CHECK(hk_agx3_g17p_fragment_blend_constants_range(4, UINT64_MAX - 15,
+                                                     &blend));
+   const struct agx3_ioto_uniform_range blend_before = blend;
+   /* Misaligned or wrapping blend-constant VA must be rejected. */
+   CHECK(!hk_agx3_g17p_fragment_blend_constants_range(
+      4, UINT64_C(0x10000028042), &blend));
+   CHECK(memcmp(&blend, &blend_before, sizeof(blend)) == 0);
+   CHECK(!hk_agx3_g17p_fragment_blend_constants_range(4, UINT64_MAX - 11,
+                                                      &blend));
+   CHECK(memcmp(&blend, &blend_before, sizeof(blend)) == 0);
+   return 0;
+}
+
+static int
+test_indexed_storage_va_wrap(void)
+{
+   const struct hk_agx3_g17p_indexed_storage_heap base = {
+      .texture_heap_va = UINT64_C(0x9000000000),
+      .sampler_heap_va = UINT64_C(0x9100000000),
+      .pbe_descriptor_set_va = UINT64_C(0x9200000000),
+      .write_control_va = UINT64_C(0x9300000000),
+      .pbe_offset_B = 176,
+   };
+   uint64_t four[4] = {1, 2, 3, 4};
+   const uint64_t before[4] = {1, 2, 3, 4};
+
+   struct hk_agx3_g17p_indexed_storage_heap bad = base;
+   bad.texture_heap_va = UINT64_MAX - 15;
+   CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad, four));
+   CHECK(memcmp(four, before, sizeof(four)) == 0);
+
+   bad = base;
+   bad.sampler_heap_va = UINT64_MAX - 15;
+   CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad, four));
+   CHECK(memcmp(four, before, sizeof(four)) == 0);
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-format-bounds") == 0)
+         return test_format_bounds_guards();
+      if (strcmp(argv[1], "--check-live-set-null") == 0)
+         return test_live_set_count_null_guard();
+      if (strcmp(argv[1], "--check-live-set-wrap") == 0)
+         return test_live_set_count_overflow_wrap();
+      if (strcmp(argv[1], "--check-root-range-bounds") == 0)
+         return test_root_range_bounds_and_va();
+      if (strcmp(argv[1], "--check-rodata-and-blend-va") == 0)
+         return test_rodata_and_blend_va_bounds();
+      if (strcmp(argv[1], "--check-indexed-storage-va") == 0)
+         return test_indexed_storage_va_wrap();
+      fprintf(stderr, "unknown argument: %s\n", argv[1]);
+      return 2;
+   }
+
    if (test_g17p_constant_program_binary_extent() ||
        test_g17p_graphics_constant_program() ||
        test_g17p_precompiled_data_layout() ||
@@ -2407,9 +2606,12 @@ main(void)
        test_g17p_root_range() ||
        test_g17p_single_layer_rt0_layout() ||
        test_stk_advanced_pipeline_framebuffers() ||
-       test_g17p_mixed_direct_color_resolve() || test_g17p_store_and_resolve())
+       test_g17p_mixed_direct_color_resolve() || test_g17p_store_and_resolve() ||
+       test_format_bounds_guards() || test_live_set_count_null_guard() ||
+       test_live_set_count_overflow_wrap() || test_root_range_bounds_and_va() ||
+       test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap())
       return 1;
 
-   printf("Honeykrisp AGX3 Ioto program core: %u checks passed\n", checks);
+   printf("Borealis AGX3 Ioto program core: %u checks passed\n", checks);
    return 0;
 }

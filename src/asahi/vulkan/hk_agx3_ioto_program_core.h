@@ -168,12 +168,15 @@ hk_agx3_g17p_graphics_live_set_count(const uint64_t *halfs, unsigned words,
                                      bool valid, unsigned root_uniform,
                                      uint8_t set_count)
 {
-   const unsigned first = root_uniform + 4;
-   const unsigned end = first + 4u * set_count;
-   if (!valid || !set_count || end > 64u * words)
+   if (!valid || !set_count || !halfs)
       return set_count;
-   for (unsigned h = first; h < end; ++h) {
-      if (halfs[h / 64] & (UINT64_C(1) << (h % 64)))
+   const uint64_t total_bits = (uint64_t)words * 64u;
+   const uint64_t first = (uint64_t)root_uniform + 4u;
+   const uint64_t end = first + 4u * (uint64_t)set_count;
+   if (end > total_bits)
+      return set_count;
+   for (uint64_t h = first; h < end; ++h) {
+      if (halfs[h / 64u] & (UINT64_C(1) << (h % 64u)))
          return set_count;
    }
    return 0;
