@@ -89,6 +89,7 @@ agx3_g17p_compute_program_generate(
       return false;
 
    struct agx3_g17p_compute_program staged = {0};
+   struct agx_ioto_load_relocation staged_relocs[AGX3_G17P_COMPUTE_MAX_LOAD_CHUNKS];
    size_t written = 0;
    size_t relocation_count = 0;
    if (!desc->uniform_range_count) {
@@ -128,8 +129,10 @@ agx3_g17p_compute_program_generate(
          .sort_capacity = ARRAY_SIZE(sort),
          .cache = cache,
          .cache_capacity = ARRAY_SIZE(cache),
-         .relocations = desc->relocations,
-         .relocation_capacity = desc->relocation_capacity,
+         .relocations = desc->relocations ? staged_relocs : NULL,
+         .relocation_capacity = desc->relocations
+            ? MIN2(desc->relocation_capacity, ARRAY_SIZE(staged_relocs))
+            : 0,
          .relocation_count = desc->relocations ? &relocation_count : NULL,
       };
       size_t body_size, copy_offset;
@@ -148,7 +151,7 @@ agx3_g17p_compute_program_generate(
          return false;
 
       for (size_t r = 0; r < relocation_count; ++r) {
-         const struct agx_ioto_load_relocation *rel = &desc->relocations[r];
+         const struct agx_ioto_load_relocation *rel = &staged_relocs[r];
          if (rel->offset > copy_offset ||
              rel->low_length > copy_offset - rel->offset ||
              rel->high_length > copy_offset - rel->offset - rel->low_length)
@@ -189,6 +192,9 @@ agx3_g17p_compute_program_generate(
 
    staged.length = written;
    *program = staged;
+   if (desc->relocations && relocation_count)
+      memcpy(desc->relocations, staged_relocs,
+             relocation_count * sizeof(staged_relocs[0]));
    if (desc->relocation_count)
       *desc->relocation_count = relocation_count;
    return true;

@@ -2647,6 +2647,7 @@ test_compute_relocation_transactional_guards(void)
 
    /* Patchable compute program with valid relocation workspace succeeds. */
    struct agx_ioto_load_relocation relocs[8];
+   memset(relocs, 0x5a, sizeof(relocs));
    size_t rel_count = 77;
    struct agx3_g17p_compute_program_desc patchable = base;
    patchable.patchable = true;
@@ -2654,19 +2655,41 @@ test_compute_relocation_transactional_guards(void)
    patchable.relocation_capacity = ARRAY_SIZE(relocs);
    patchable.relocation_count = &rel_count;
    struct agx3_g17p_compute_program patch_prog;
+   memset(&patch_prog, 0xa5, sizeof(patch_prog));
    CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &patchable,
                                             &patch_prog));
    CHECK(rel_count > 0);
+   CHECK(relocs[0].address == range.address);
 
-   /* Late failure after uniform body generation (invalid launch_sources) must
-    * leave both *program and *relocation_count untouched. */
-   rel_count = 77;
+   /* Late failure after uniform body generation (reusing the previous
+    * successful program, relocation array, and count with a different valid
+    * uniform range address and invalid launch_sources) must leave *program,
+    * *relocation_count, AND the relocation records completely untouched. */
+   const struct agx3_g17p_compute_program patch_prog_before = patch_prog;
+   struct agx_ioto_load_relocation relocs_before[8];
+   memcpy(relocs_before, relocs, sizeof(relocs_before));
+   const size_t rel_count_before = rel_count;
+
+   const struct agx3_ioto_uniform_range alt_range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000040000),
+   };
    struct agx3_g17p_compute_program_desc late_fail = patchable;
+   late_fail.uniform_ranges = &alt_range;
    late_fail.launch_sources.ti_spill_bytes = UINT32_MAX;
    CHECK(!agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &late_fail,
-                                             &program));
-   CHECK(memcmp(&program, &before, sizeof(program)) == 0);
-   CHECK(rel_count == 77);
+                                             &patch_prog));
+   CHECK(memcmp(&patch_prog, &patch_prog_before, sizeof(patch_prog)) == 0);
+   CHECK(rel_count == rel_count_before);
+   CHECK(memcmp(relocs, relocs_before, sizeof(relocs)) == 0);
+
+   /* Positive control: fixing launch_sources with alt_range commits the new
+    * relocation address into relocs[0]. */
+   late_fail.launch_sources = sources;
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &late_fail,
+                                            &patch_prog));
+   CHECK(rel_count > 0 && relocs[0].address == alt_range.address);
 
    /* Inconsistent relocation descriptors must also fail closed when
     * uniform_range_count == 0, without clobbering *relocation_count. */
