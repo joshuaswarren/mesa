@@ -88,10 +88,14 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(m5_chips[i], 0, 8, 8));
    }
 
-   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x, wide stays off. */
+   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x; G15S wide merges at 2x,
+    * while G15S 4x and G15G/G15C wide stay off. */
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 8));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0, 4, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 2, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 16));
 
    /* Non-AGX3B/non-M5 chips stay off. */
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G13G, 0, 2, 8));
