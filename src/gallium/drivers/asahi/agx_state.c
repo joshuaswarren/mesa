@@ -3220,7 +3220,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
     * can qualify (agx_m5_uniform_blend_main()). A main that runs per sample or
     * reads the tile itself always keeps its split epilog. */
    if (((agx_chip_native_agx3(dev->chip) &&
-         agx_chip_native_preamble(dev->chip)) ||
+         agx_dev_native_graphics_preamble(dev)) ||
         (agx_chip_g17_m5(dev->chip) && agx_m5_uniform_blend_main(nir))) &&
        stage == MESA_SHADER_FRAGMENT &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !terminal && !secondary &&
@@ -3234,7 +3234,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
     * admits it; anything else compiles as before, without a preamble. */
    bool cprog_done = false;
    const bool try_fs_cprog =
-      agx_chip_native_preamble(dev->chip) && stage == MESA_SHADER_FRAGMENT &&
+      agx_dev_native_graphics_preamble(dev) && stage == MESA_SHADER_FRAGMENT &&
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
@@ -5814,7 +5814,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     */
    const bool m5 = agx_chip_g17_m5(dev->chip);
    if (!((agx_chip_native_agx3(dev->chip) &&
-          agx_chip_native_preamble(dev->chip)) ||
+          agx_dev_native_graphics_preamble(dev)) ||
          (m5 && MAX2(ekey->nr_samples, 1) == 1)) ||
        !main->inline_blend_nir ||
        main->failed || main->g17g_samples_unrolled ||
@@ -6230,7 +6230,7 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    struct asahi_gs_shader_key key = {0};
-   if (agx_chip_native_hal200(dev->chip) || agx_chip_hal300_path(dev->chip)) {
+   if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
          key.flat_varyings = fs->info.inputs_flat_shaded;

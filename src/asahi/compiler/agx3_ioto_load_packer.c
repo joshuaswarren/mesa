@@ -39,7 +39,7 @@ agx3_ioto_pack_cprog_copy(enum agx_chip chip,
                          const struct agx3_ioto_cprog_copy_desc *desc,
                          struct agx3_ioto_cprog_copy_output *output)
 {
-   if (!agx_chip_native_hal200(chip) || desc == NULL || output == NULL ||
+   if (!agx_chip_supports_cprog(chip) || desc == NULL || output == NULL ||
        spans_overlap(desc, sizeof(*desc), output, sizeof(*output)) ||
        (desc->destination_bytes & 1) || desc->source_half >= 256 ||
        (desc->source_half & 1) || desc->lane_mask < 1 || desc->lane_mask > 3 ||
@@ -304,7 +304,7 @@ cprog_lanes(const struct agx3_ioto_load_packer *packer,
       return false;
    if (packer->cprog_inputs == NULL)
       return true;
-   if (!agx_chip_native_hal200(packer->chip) || !packer->cprog_inputs->known)
+   if (!agx_chip_supports_cprog(packer->chip) || !packer->cprog_inputs->known)
       return false;
 
    const unsigned uniform = load->native_slot_half + 2u * dword;

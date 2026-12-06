@@ -507,7 +507,25 @@ test_cprog_program_body(void)
       CHECK(length == base_length && copy_offset == base_copy_offset);
       CHECK(memcmp(f.body, baseline.body, length) == 0);
 
+      size_t g15_bytes, g15_chunks, g17_bytes, g17_chunks;
+      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
+         AGX_CHIP_G15S, ranges, ARRAY_SIZE(ranges), &inputs, &g15_bytes,
+         &g15_chunks));
+      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
+         AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &g17_bytes,
+         &g17_chunks));
+      CHECK(g15_bytes == g17_bytes && g15_chunks == g17_chunks);
+
       desc.preshader_inputs = &inputs;
+      struct fixture fg15;
+      size_t g15_len, g15_copy_off;
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         AGX_CHIP_G15S, &desc, workspace(&fg15), &g15_len, &g15_copy_off));
+      ws = workspace(&f);
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
+      CHECK(g15_len == length && g15_copy_off == copy_offset);
+      CHECK(memcmp(fg15.body, f.body, length) == 0);
       size_t bound, chunks;
       CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
          AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &bound, &chunks));
