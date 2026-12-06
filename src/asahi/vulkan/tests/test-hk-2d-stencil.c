@@ -1662,14 +1662,381 @@ test_fast9_matcher_and_builder(void)
    printf("hk_2d_stencil: fast9 matcher/builder/validator tests passed\n");
 }
 
+static void
+check_hoist_jump(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_hoist_jump");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 16;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   /* Entry block ends in a jump terminator, followed by a dead block with a
+    * constant that hoist_matcher_invariants() hoists into the start block. */
+   nir_def *cond = nir_imm_true(&b);
+   nir_jump(&b, nir_jump_return);
+   nir_push_if(&b, cond);
+   nir_def *c = nir_imm_int(&b, 42);
+   nir_load_push_constant(&b, 1, 32, c, .base = 0, .range = 4);
+   nir_pop_if(&b, NULL);
+   nir_validate_shader(b.shader, "check_hoist_jump input");
+
+   struct hk_2d_stencil_plan plan = {0};
+   assert(!hk_nir_match_2d_stencil(b.shader, 1, layouts, &plan));
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_push_wrap(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Case 1: negative nir_intrinsic_base (-4) + src[0] (4) wraps to 0. */
+   {
+      nir_shader *s = build_box_blur_shader(BV_NONE, 16, 16);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      bool patched = false;
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+                nir_intrinsic_base(intr) == 0) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_intrinsic_set_base(intr, -4);
+               nir_src_rewrite(&intr->src[0], nir_imm_int(&b, 4));
+               patched = true;
+               break;
+            }
+         }
+         if (patched)
+            break;
+      }
+      assert(patched);
+
+      struct hk_2d_stencil_plan plan = {0};
+      assert(!hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+      ralloc_free(s);
+   }
+
+   /* Case 2: 64-bit unsigned addition wrap (base=4, src[0]=UINT64_MAX - 3). */
+   {
+      nir_shader *s = build_box_blur_shader(BV_NONE, 16, 16);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      bool patched = false;
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+                nir_intrinsic_base(intr) == 0) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_intrinsic_set_base(intr, 4);
+               nir_src_rewrite(&intr->src[0],
+                               nir_imm_int64(&b, (int64_t)(UINT64_MAX - 3ull)));
+               patched = true;
+               break;
+            }
+         }
+         if (patched)
+            break;
+      }
+      assert(patched);
+
+      struct hk_2d_stencil_plan plan = {0};
+      assert(!hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+      ralloc_free(s);
+   }
+
+   free(layout);
+}
+
+static void
+check_push_vec_oob(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Wide (>4 component) load_push_constant used via scalar ALU swizzle >= 4,
+    * plus a vector-input scalar-output ball_iequal3 on global_invocation_id. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_push_vec_oob");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 16;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint_type(), 4);
+   nir_def *pc16 = nir_load_push_constant(&b, 16, 32, nir_imm_int(&b, 0),
+                                          .base = 0, .range = 64);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *eq = nir_ball_iequal3(&b, gid, nir_imm_ivec3(&b, 0, 0, 0));
+   nir_def *hi = nir_iadd_imm(&b, nir_channel(&b, pc16, 15), 1);
+   nir_push_if(&b, eq);
+   nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, dst, nir_imm_int(&b, 0)), hi,
+                   1);
+   nir_pop_if(&b, NULL);
+
+   struct hk_2d_stencil_plan plan = {0};
+   assert(!hk_nir_match_2d_stencil(b.shader, 1, layouts, &plan));
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_unary_cmp_oob(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_unary_cmp_oob");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 16;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .base = 0, .range = 4);
+   /* 1-input ALU op (nir_op_i2b) as a conjunction leaf fed into
+    * decompose_cmp_term(), which must not read alu->src[1]. */
+   nir_def *u1 = nir_i2b(&b, x);
+   nir_def *cond = nir_iand(&b, u1, nir_ilt(&b, y, w));
+   nir_push_if(&b, cond);
+   nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, dst, x),
+                   nir_imm_intN_t(&b, 1, 8), 1);
+   nir_pop_if(&b, NULL);
+
+   struct hk_2d_stencil_plan plan = {0};
+   assert(!hk_nir_match_2d_stencil(b.shader, 1, layouts, &plan));
+
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+static void
+check_resolve_binding(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *s = build_box_blur_shader(BV_NONE, 16, 16);
+   struct hk_2d_stencil_plan plan = {0};
+   assert(hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+
+   struct hk_buffer_address bufs[2] = {
+      {.base_addr = 0x1000000, .size = 1024 * 1024},
+      {.base_addr = 0x2000000, .size = 1024 * 1024},
+   };
+   struct hk_descriptor_set ds = {
+      .layout = layout,
+      .mapped_ptr = bufs,
+      .size = sizeof(bufs),
+   };
+   struct hk_descriptor_state desc = {0};
+   desc.sets[0] = &ds;
+   int32_t pc[4] = {1024, 1024, 1024, 2};
+   memcpy(desc.root.push, pc, sizeof(pc));
+   desc.push_written_dwords = 0xf;
+
+   uint32_t gx = 0, gy = 0;
+   assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                               64, 64, 1, &gx, &gy));
+
+   /* array_size == 0 must be rejected. */
+   layout->binding[0].array_size = 0;
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, &gx, &gy));
+
+   /* array_size == 2 must be rejected. */
+   layout->binding[0].array_size = 2;
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, &gx, &gy));
+   layout->binding[0].array_size = 1;
+
+   /* VARIABLE_DESCRIPTOR_COUNT_BIT must be rejected. */
+   layout->binding[0].flags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, &gx, &gy));
+   layout->binding[0].flags = 0;
+
+   /* DESCRIPTOR_BUFFER_BIT_EXT layout flag must be rejected. */
+   layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, &gx, &gy));
+   layout->vk.flags = 0;
+
+   ralloc_free(s);
+   free(layout);
+}
+
+static void
+check_null_args(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   nir_shader *s = build_box_blur_shader(BV_NONE, 16, 16);
+   struct hk_2d_stencil_plan plan = {0};
+   assert(hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+
+   /* NULL plan_out */
+   assert(!hk_nir_match_2d_stencil(s, 1, layouts, NULL));
+
+   /* NULL orig_nir / plan in builders */
+   assert(!hk_nir_build_tiled_2d_stencil(NULL, NULL, &plan,
+                                         nir_address_format_64bit_bounded_global));
+   assert(!hk_nir_build_tiled_2d_stencil(NULL, s, NULL,
+                                         nir_address_format_64bit_bounded_global));
+
+   struct hk_2d_stencil_plan sobel = {
+      .kind = HK_2D_STENCIL_SOBEL_3X3_U8,
+      .tile_w = 128,
+      .tile_h = 8,
+   };
+   assert(!hk_nir_build_sobel_nms(NULL, NULL, &sobel,
+                                  nir_address_format_64bit_bounded_global));
+
+   /* NULL out_groups_x / out_groups_y */
+   struct hk_buffer_address bufs[2] = {
+      {.base_addr = 0x1000000, .size = 1024 * 1024},
+      {.base_addr = 0x2000000, .size = 1024 * 1024},
+   };
+   struct hk_descriptor_set ds = {
+      .layout = layout,
+      .mapped_ptr = bufs,
+      .size = sizeof(bufs),
+   };
+   struct hk_descriptor_state desc = {0};
+   desc.sets[0] = &ds;
+   int32_t pc[4] = {1024, 1024, 1024, 2};
+   memcpy(desc.root.push, pc, sizeof(pc));
+   desc.push_written_dwords = 0xf;
+   uint32_t gx = 0, gy = 0;
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, NULL, &gy));
+   assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
+                                                64, 64, 1, &gx, NULL));
+
+   ralloc_free(s);
+   free(layout);
+}
+
+static void
+check_empty_entrypoint(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *s = nir_shader_create(NULL, MESA_SHADER_COMPUTE,
+                                     &test_nir_options);
+   s->info.internal = false;
+   s->info.workgroup_size[0] = 16;
+   s->info.workgroup_size[1] = 16;
+   s->info.workgroup_size[2] = 1;
+   s->info.num_ssbos = 2;
+   nir_function *fn = nir_function_create(s, "main");
+   fn->is_entrypoint = true;
+
+   struct hk_2d_stencil_plan plan = {0};
+   assert(!hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+
+   ralloc_free(s);
+   free(layout);
+}
+
+static void
+check_fast9_volatile_atomic(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(4, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *s = build_fast9_shader(FAST9_NONE);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_deref_atomic) {
+            nir_intrinsic_set_access(intr, ACCESS_VOLATILE);
+            patched = true;
+         }
+      }
+   }
+   assert(patched);
+
+   struct hk_2d_stencil_plan plan = {0};
+   assert(!hk_nir_match_2d_stencil(s, 1, layouts, &plan));
+
+   ralloc_free(s);
+   free(layout);
+}
+
+static void
+test_hardening_regressions(void)
+{
+   check_hoist_jump();
+   check_push_wrap();
+   check_push_vec_oob();
+   check_unary_cmp_oob();
+   check_resolve_binding();
+   check_null_args();
+   check_empty_entrypoint();
+   check_fast9_volatile_atomic();
+   printf("hk_2d_stencil: hardening regression tests passed\n");
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc == 2) {
+      if (strcmp(argv[1], "--check-hoist-jump") == 0) {
+         check_hoist_jump();
+      } else if (strcmp(argv[1], "--check-push-wrap") == 0) {
+         check_push_wrap();
+      } else if (strcmp(argv[1], "--check-push-vec-oob") == 0) {
+         check_push_vec_oob();
+      } else if (strcmp(argv[1], "--check-unary-cmp-oob") == 0) {
+         check_unary_cmp_oob();
+      } else if (strcmp(argv[1], "--check-resolve-binding") == 0) {
+         check_resolve_binding();
+      } else if (strcmp(argv[1], "--check-null-args") == 0) {
+         check_null_args();
+      } else if (strcmp(argv[1], "--check-empty-entrypoint") == 0) {
+         check_empty_entrypoint();
+      } else if (strcmp(argv[1], "--check-fast9-volatile-atomic") == 0) {
+         check_fast9_volatile_atomic();
+      } else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
    test_box_blur_matcher_and_builder();
    test_stereo_sad_matcher_and_builder();
    test_sobel_3x3_matcher_and_builder();
    test_fast9_matcher_and_builder();
+   test_hardening_regressions();
    glsl_type_singleton_decref();
    return 0;
 }
