@@ -399,17 +399,20 @@ agx3_g17p_graphics_program_template_generate(
    if (!program)
       return false;
 
+   struct agx3_g17p_graphics_program_template staged = {0};
    size_t written, relocation_count, suffix_offset;
    if (!graphics_program_write_unpublished(
-          chip, desc, program->program.bytes,
-          sizeof(program->program.bytes), &written, program->relocations,
-          ARRAY_SIZE(program->relocations), &relocation_count, &suffix_offset) ||
-       written > UINT16_MAX || relocation_count > UINT16_MAX)
+          chip, desc, staged.program.bytes, sizeof(staged.program.bytes),
+          &written, staged.relocations, ARRAY_SIZE(staged.relocations),
+          &relocation_count, &suffix_offset) ||
+       written > UINT16_MAX || relocation_count > UINT16_MAX ||
+       suffix_offset > UINT16_MAX)
       return false;
 
-   program->program.length = (uint16_t)written;
-   program->relocation_count = (uint16_t)relocation_count;
-   program->constant_suffix_offset = (uint16_t)suffix_offset;
+   staged.program.length = (uint16_t)written;
+   staged.relocation_count = (uint16_t)relocation_count;
+   staged.constant_suffix_offset = (uint16_t)suffix_offset;
+   *program = staged;
    return true;
 }
 
@@ -498,6 +501,9 @@ graphics_range_components(
    const struct agx3_ioto_uniform_range *ranges, size_t count,
    unsigned parent[AGX3_G17P_GRAPHICS_MAX_RANGES])
 {
+   if (count > AGX3_G17P_GRAPHICS_MAX_RANGES || (count && !ranges))
+      return false;
+
    uint64_t ends[AGX3_G17P_GRAPHICS_MAX_RANGES];
    unsigned order[AGX3_G17P_GRAPHICS_MAX_RANGES];
    for (unsigned i = 0; i < count; ++i) {
@@ -538,9 +544,11 @@ graphics_program_shape_equal(
 {
    if (!a || !b || a->preshader || b->preshader ||
        a->uniform_range_count != b->uniform_range_count ||
+       a->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
        a->shader_va != b->shader_va ||
        a->shader_binary_size != b->shader_binary_size ||
        a->scratch_size != b->scratch_size || a->nr_gprs != b->nr_gprs ||
+       a->threadgroup_memory_size_B != b->threadgroup_memory_size_B ||
        a->compiler_d_valid != b->compiler_d_valid ||
        a->compiler_d != b->compiler_d || a->fragment != b->fragment ||
        a->preloaded_root != b->preloaded_root ||
@@ -566,6 +574,8 @@ graphics_program_shape_equal(
 
    if (!a->uniform_range_count)
       return true;
+   if (!a->uniform_ranges || !b->uniform_ranges)
+      return false;
 
    /* Common case: every range translates by the exact same non-wrapping delta
     * (e.g. a batch pool moving forward between draws). Translation preserves
@@ -933,6 +943,7 @@ g18g_graphics_program_generate(
    struct agx_ioto_inflight_load loads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+   struct agx_ioto_load_relocation relocations[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    size_t relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
       .program_va = desc->program_va,
@@ -945,8 +956,8 @@ g18g_graphics_program_generate(
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
       .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
       .cache = cache, .cache_capacity = ARRAY_SIZE(cache),
-      .relocations = template ? template->relocations : NULL,
-      .relocation_capacity = template ? ARRAY_SIZE(template->relocations) : 0,
+      .relocations = template ? relocations : NULL,
+      .relocation_capacity = template ? ARRAY_SIZE(relocations) : 0,
       .relocation_count = &relocation_count,
    };
    size_t body_size, copy_offset, written;
@@ -964,19 +975,31 @@ g18g_graphics_program_generate(
        * starts (agx_ioto_g17g_resource_program_compose_classes()): move the
        * address materializations after it past the prefix. */
       size_t suffix;
-      if (!agx_ioto_program_copy_suffix_offset(chip, body, body_size, &suffix))
+      if (relocation_count > ARRAY_SIZE(template->relocations) ||
+          relocation_count > UINT16_MAX ||
+          written < AGX_IOTO_PROGRAM_TERMINATE_SIZE ||
+          !agx_ioto_program_copy_suffix_offset(chip, body, body_size, &suffix))
          return false;
       const size_t prefix = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                             AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
       for (size_t i = 0; i < relocation_count; ++i) {
-         struct agx_ioto_load_relocation *r = &template->relocations[i];
-         if (r->offset >= suffix)
+         struct agx_ioto_load_relocation *r = &relocations[i];
+         if (r->offset >= suffix) {
+            if (r->offset > SIZE_MAX - prefix)
+               return false;
             r->offset += prefix;
-         else if (r->offset + r->low_length + r->high_length > suffix)
+         } else if (r->low_length > suffix ||
+                    r->high_length > suffix - r->low_length ||
+                    r->offset > suffix - r->low_length - r->high_length) {
             return false;
+         }
       }
-      template->relocation_count = relocation_count;
-      template->constant_suffix_offset = written - AGX_IOTO_PROGRAM_TERMINATE_SIZE;
+      if (relocation_count)
+         memcpy(template->relocations, relocations,
+                relocation_count * sizeof(relocations[0]));
+      template->relocation_count = (uint16_t)relocation_count;
+      template->constant_suffix_offset =
+         (uint16_t)(written - AGX_IOTO_PROGRAM_TERMINATE_SIZE);
    }
    staged.length = written;
    *program = staged;
@@ -1059,7 +1082,7 @@ agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                         unsigned occupied_halfs,
                                         uint16_t *base)
 {
-   if (!agx_chip_native_or_m5(chip) || !base)
+   if (!agx_chip_native_or_m5(chip) || !base || occupied_halfs > 512 - 8)
       return false;
 
    const unsigned start = ALIGN_POT(MAX2(occupied_halfs, 8), 2);

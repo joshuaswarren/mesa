@@ -9,6 +9,7 @@
 #include "asahi/lib/agx_ioto_preshader_core.h"
 #include "util/macros.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -636,9 +637,171 @@ test_vertex_inline_imm_programs(void)
    return 0;
 }
 
+static int
+test_relocate_and_template_validation(void)
+{
+   /* 1. Positive and negative control for threadgroup_memory_size_B in
+    * graphics_program_shape_equal() / template_relocate(). */
+   struct agx3_ioto_uniform_range base_range = {
+      .start_halfs = 8,
+      .size_halfs = 4,
+      .address = UINT64_C(0x4000001000),
+   };
+   struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = UINT64_C(0x10000100000),
+      .shader_va = UINT64_C(0x100002003c0),
+      .uniform_ranges = &base_range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 128,
+      .nr_gprs = 16,
+      .threadgroup_memory_size_B = 1024,
+   };
+   struct agx3_g17p_graphics_program_template tmpl;
+   CHECK(agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &desc, &tmpl));
+
+   struct agx3_ioto_uniform_range moved_range = base_range;
+   moved_range.address = UINT64_C(0x4000021000);
+   struct agx3_g17p_graphics_program_desc same_tg = desc;
+   same_tg.uniform_ranges = &moved_range;
+
+   struct agx3_g17p_graphics_program fresh_same = {0};
+   CHECK(agx3_g17p_graphics_program_generate(
+      AGX_CHIP_G17P, &same_tg, &fresh_same));
+
+   uint8_t out[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   uint16_t written = 0;
+   CHECK(agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &same_tg, &tmpl, out, sizeof(out), &written));
+   CHECK(written == fresh_same.length);
+   CHECK(memcmp(out, fresh_same.bytes, written) == 0);
+
+   struct agx3_g17p_graphics_program_desc diff_tg = same_tg;
+   diff_tg.threadgroup_memory_size_B = 4096;
+   struct agx3_g17p_graphics_program fresh_diff = {0};
+   CHECK(agx3_g17p_graphics_program_generate(
+      AGX_CHIP_G17P, &diff_tg, &fresh_diff));
+   CHECK(fresh_diff.length == fresh_same.length);
+   CHECK(memcmp(fresh_diff.bytes, fresh_same.bytes, fresh_diff.length) != 0);
+
+   uint8_t before[sizeof(out)];
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 0x1234;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &diff_tg, &tmpl, out, sizeof(out), &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 2. NULL uniform_ranges with non-zero count must fail closed without
+    * dereferencing NULL. */
+   struct agx3_g17p_graphics_program_desc null_ranges = desc;
+   null_ranges.uniform_ranges = NULL;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &null_ranges, &same_tg, &tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &null_ranges, &tmpl, out, sizeof(out), &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 3. uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES must fail closed
+    * on both uniform-shift and non-uniform-shift paths without overflowing
+    * stack arrays. */
+   struct agx3_ioto_uniform_range many_a[AGX3_G17P_GRAPHICS_MAX_RANGES + 1];
+   struct agx3_ioto_uniform_range many_b[AGX3_G17P_GRAPHICS_MAX_RANGES + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(many_a); ++i) {
+      many_a[i] = (struct agx3_ioto_uniform_range){
+         .start_halfs = (uint16_t)(2 * i),
+         .size_halfs = 2,
+         .address = UINT64_C(0x4000001000) + (uint64_t)i * 0x10000,
+      };
+      many_b[i] = many_a[i];
+      many_b[i].address += 0x100;
+   }
+   struct agx3_g17p_graphics_program_desc over_a = desc;
+   over_a.uniform_ranges = many_a;
+   over_a.uniform_range_count = ARRAY_SIZE(many_a);
+   struct agx3_g17p_graphics_program_desc over_b = desc;
+   over_b.uniform_ranges = many_b;
+   over_b.uniform_range_count = ARRAY_SIZE(many_b);
+   struct agx3_g17p_graphics_program_template empty_reloc_tmpl = tmpl;
+   empty_reloc_tmpl.relocation_count = 0;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &over_a, &over_b, &empty_reloc_tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+   many_b[1].address += 0x100;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &over_a, &over_b, &empty_reloc_tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 4. Transactional preservation on late failure in template_generate()
+    * (G17P and G18G). */
+   struct agx3_g17p_graphics_program_desc cprog_desc = desc;
+   cprog_desc.threadgroup_memory_size_B = 0;
+   cprog_desc.constant_program = (struct agx_ioto_constant_program){
+      .code = NULL,
+      .code_size = 8,
+      .code_va = UINT64_C(0x90000),
+      .force_external = true,
+   };
+   struct agx3_g17p_graphics_program_template good_tmpl;
+   CHECK(agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &cprog_desc, &good_tmpl));
+
+   cprog_desc.constant_program.code_va = 1;
+   struct agx3_g17p_graphics_program_template sentinel_tmpl, before_tmpl;
+   memset(&sentinel_tmpl, 0xa5, sizeof(sentinel_tmpl));
+   sentinel_tmpl.program.length = 123;
+   sentinel_tmpl.relocation_count = 7;
+   before_tmpl = sentinel_tmpl;
+   CHECK(!agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &cprog_desc, &sentinel_tmpl));
+   CHECK(memcmp(&sentinel_tmpl, &before_tmpl, sizeof(sentinel_tmpl)) == 0);
+
+   struct agx3_g17p_graphics_program_desc g18_desc = {
+      .program_va = UINT64_C(0x10000100000),
+      .shader_va = UINT64_C(0x10000000480),
+      .uniform_ranges = &base_range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 128,
+      .nr_gprs = 16,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+   };
+   CHECK(agx3_g18g_graphics_program_template_generate(&g18_desc, &good_tmpl));
+
+   g18_desc.program_va = UINT64_C(0xffffffffffc0);
+   memset(&sentinel_tmpl, 0x5a, sizeof(sentinel_tmpl));
+   sentinel_tmpl.program.length = 77;
+   sentinel_tmpl.relocation_count = 3;
+   before_tmpl = sentinel_tmpl;
+   CHECK(!agx3_g18g_graphics_program_template_generate(
+      &g18_desc, &sentinel_tmpl));
+   CHECK(memcmp(&sentinel_tmpl, &before_tmpl, sizeof(sentinel_tmpl)) == 0);
+
+   /* 5. agx3_g17p_fragment_blend_constant_base() unsigned wraparound on
+    * UINT_MAX (positive control at 504, negative controls at 505 & UINT_MAX). */
+   uint16_t blend_base = 0;
+   CHECK(agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, 504, &blend_base));
+   CHECK(blend_base == 504);
+   blend_base = 0xdead;
+   CHECK(!agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, 505, &blend_base));
+   CHECK(blend_base == 0xdead);
+   CHECK(!agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, UINT_MAX, &blend_base));
+   CHECK(blend_base == 0xdead);
+
+   return 0;
+}
+
 int
 main(void)
 {
+   CHECK(test_relocate_and_template_validation() == 0);
    CHECK(test_g17g_programs() == 0);
    CHECK(test_vertex_inline_imm_programs() == 0);
    /* Glamor's instanced rectangle needs six independent VS ranges: VBO
