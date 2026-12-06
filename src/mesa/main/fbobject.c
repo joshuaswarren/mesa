@@ -1189,7 +1189,13 @@ do_validate_attachment(struct gl_context *ctx,
    if (!stObj || !stObj->pt)
       return GL_FALSE;
 
-   format = stObj->pt->format;
+   const struct pipe_resource *pt = att->Renderbuffer->TexImage->pt;
+   if (!pt || !(pt->bind & bindings)) {
+      fbo_invalid("Texture resource lacks the required framebuffer binding");
+      return GL_FALSE;
+   }
+
+   format = pt->format;
    texFormat = att->Renderbuffer->TexImage->TexFormat;
 
    /* If the encoding is sRGB and sRGB rendering cannot be enabled,
@@ -1202,19 +1208,14 @@ do_validate_attachment(struct gl_context *ctx,
 
    valid = screen->is_format_supported(screen, format,
                                        PIPE_TEXTURE_2D,
-                                       stObj->pt->nr_samples,
-                                       stObj->pt->nr_storage_samples,
+                                       pt->nr_samples,
+                                       pt->nr_storage_samples,
                                        bindings);
    if (!valid) {
-      /* this is the actual texture, so check the bind flags for more info */
-      if (stObj->pt->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) {
-         if (_mesa_is_format_srgb(texFormat))
-            fbo_invalid("Invalid format: linear format supported for rendering but not sRGB");
-         else
-            fbo_invalid("Invalid format");
-      } else {
-         fbo_invalid("Format unsupported for rendering: RENDER_TARGET bind not applied");
-      }
+      if (_mesa_is_format_srgb(texFormat))
+         fbo_invalid("Invalid format: linear format supported for rendering but not sRGB");
+      else
+         fbo_invalid("Invalid format");
    }
 
    return valid;

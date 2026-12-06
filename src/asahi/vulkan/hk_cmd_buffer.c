@@ -1768,19 +1768,22 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
 
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
-                         const VkDependencyInfo *info, uint8_t *dst_kinds)
+                         const VkDependencyInfo *info, uint8_t ax03_src,
+                         uint8_t *dst_kinds)
 {
    /* A valid dependency inside a render pass instance keeps every layout. */
    if (cmd->sync.in_pass)
       return false;
 
    uint8_t src_kinds = 0;
-   bool any = false;
+   bool any = false, ax03 = false;
    *dst_kinds = 0;
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
-      if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
+      if (hk_ax03_barrier_acquires(cmd, bar))
+         acquire = ax03 = true;
+      else if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
       brl_sync_transition_kinds(info, bar, hk_sync_image_class(cmd), acquire,
@@ -1791,6 +1794,8 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
 
    if (!any)
       return false;
+   if (ax03)
+      src_kinds |= ax03_src;
 
    /* A deferred clear was recorded before the dependency: it belongs to
     * the first scope like any other earlier work. */
@@ -1813,6 +1818,14 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
+
+      /* An AX03 import's acquire decodes the frame into its shadow. */
+      if (hk_ax03_barrier_acquires(cmd, bar)) {
+         VK_FROM_HANDLE(hk_image, image, bar->image);
+         hk_ax03_record_decode(cmd, image);
+         continue;
+      }
+
       if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
@@ -1949,7 +1962,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the conservative HK_SYNC_ALL barrier. */
       uint8_t init_dst;
       const bool init =
-         brl_discard_init_prepare(cmd, pDependencyInfo, &init_dst);
+         brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
       if (agx_chip_command_stream_generation(dev->dev.chip) ==
           AGX_CS_GENERATION_AGX2)
          hk_sync_barrier(cmd, src_kinds, dst_kinds);
@@ -2012,7 +2025,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Metadata initialization of discarded compressed storage images: its
     * first scope is taken before this dependency is recorded. */
    uint8_t init_dst;
-   const bool init = brl_discard_init_prepare(cmd, pDependencyInfo, &init_dst);
+   const bool init =
+      brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
 
    uint8_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),

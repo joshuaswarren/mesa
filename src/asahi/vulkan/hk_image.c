@@ -868,6 +868,16 @@ hk_interchange_create_info(struct hk_device *dev, const VkImageCreateInfo *info)
           info->extent.height <= 16384;
 }
 
+/* An AX03 image is only ever imported, and its memory is never exported
+ * again: the image reads a decoded shadow, not the imported dma-buf. A
+ * client that needs the producer fd for implicit sync keeps its own dup
+ * (zink does).
+ */
+static const VkExternalMemoryProperties hk_ax03_mem_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+};
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetPhysicalDeviceImageFormatProperties2(
    VkPhysicalDevice physicalDevice,
@@ -1026,7 +1036,18 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
       drm_mod_info &&
       drm_mod_info->drmFormatModifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
-   if (interchange &&
+   /* AX03 imports (hk_ax03.c): sampled dma-buf imports only. */
+   const bool ax03 =
+      interchange && hk_ax03_format(&pdev->dev, pImageFormatInfo->format);
+   if (ax03 &&
+       (!hk_ax03_supported(&pdev->dev, pImageFormatInfo->format,
+                           pImageFormatInfo->type, pImageFormatInfo->flags,
+                           pImageFormatInfo->usage) ||
+        !external_info ||
+        external_info->handleType !=
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (interchange && !ax03 &&
        !hk_interchange_supported(&pdev->dev, pImageFormatInfo->format,
                                  pImageFormatInfo->type, pImageFormatInfo->flags,
                                  pImageFormatInfo->usage, pImageFormatInfo->pNext))
@@ -1178,7 +1199,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                              "requires VK_IMAGE_TILING_LINEAR or "
                              "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
          }
-         ext_mem_props = &hk_dma_buf_mem_props;
+         ext_mem_props = ax03 ? &hk_ax03_mem_props : &hk_dma_buf_mem_props;
          break;
 
       default:
@@ -1530,11 +1551,21 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
       !(info->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
       hk_interchange_create_info(dev, info);
 
+   /* AX03 (hk_ax03.c): only a list of just the Interchange modifier, the
+    * import form whose plane layout the driver picks. The driver never
+    * produces AX03, so it is never chosen among other candidates.
+    */
+   if (hk_ax03_format(&dev->dev, info->format)) {
+      if (modifier_count == 1 &&
+          modifiers[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
+         return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+   }
+
    for (uint32_t i = 0; i < modifier_count; ++i) {
       if (!can_compress &&
           modifiers[i] == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED)
          continue;
-      if (!interchange &&
+      if ((!interchange || hk_ax03_format(&dev->dev, info->format)) &&
           modifiers[i] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
          continue;
 
@@ -1631,6 +1662,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
          "DRM modifier provides %u planes for a %u-plane image",
          mod_explicit_info->drmFormatModifierPlaneCount, image->plane_count);
    }
+
+   /* Import supported AX03 video formats into a linear shadow. */
+   if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       hk_ax03_format(&dev->dev, pCreateInfo->format))
+      return hk_ax03_image_init(dev, image, pCreateInfo, mod_explicit_info);
 
    if (image->vk.drm_format_mod == DRM_FORMAT_MOD_APPLE_INTERCHANGE) {
       if (!hk_interchange_create_info(dev, pCreateInfo))
@@ -1930,6 +1966,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
       hk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
                             pAllocator);
    }
+   hk_ax03_image_finish(dev, image);
 
    vk_image_finish(&image->vk);
 }
@@ -1953,6 +1990,8 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    result = hk_image_init(dev, image, pCreateInfo);
+   if (result == VK_SUCCESS && image->ax03)
+      result = hk_ax03_image_create_shadow(dev, image);
    if (result != VK_SUCCESS) {
       hk_image_finish(dev, image, pAllocator);
       vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -2038,8 +2077,9 @@ hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
    assert(util_is_power_of_two_or_zero64(plane_align_B));
 
    *align_B = MAX2(*align_B, plane_align_B);
-   assert(plane->offset_B <= UINT64_MAX - plane->layout.size_B);
-   *size_B = MAX2(*size_B, plane->offset_B + plane->layout.size_B);
+   const uint64_t plane_size_B = hk_ax03_plane_size_B(plane);
+   assert(plane->offset_B <= UINT64_MAX - plane_size_B);
+   *size_B = MAX2(*size_B, plane->offset_B + plane_size_B);
 }
 
 /* All of G17P's memory is one unified heap, and DXVK suballocates every
@@ -2299,6 +2339,15 @@ hk_get_image_subresource_layout(UNUSED struct hk_device *dev,
       .depthPitch = is_3d ? plane->layout.layer_stride_B : 0,
    };
 
+   /* An AX03 plane's memory holds the exporter's payload and metadata. */
+   if (plane->ax03.enabled) {
+      pLayout->subresourceLayout = (VkSubresourceLayout){
+         .offset = plane->offset_B,
+         .size = hk_ax03_plane_size_B(plane),
+         .rowPitch = plane->ax03.pitch_B,
+      };
+   }
+
    VkSubresourceHostMemcpySizeEXT *memcpy_size =
       vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE_EXT);
    if (memcpy_size) {
@@ -2338,6 +2387,9 @@ static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
+   if (plane->ax03.enabled)
+      return hk_ax03_plane_bind(plane, mem, memory_offset_B);
+
    if (plane->va) {
 #if 0
       agx_bo_bind_vma(dev->ws_dev,

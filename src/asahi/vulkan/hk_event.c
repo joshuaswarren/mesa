@@ -545,12 +545,15 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * the polls recorded so far, so the legacy route below, whose image
        * barriers come in a pipeline barrier after the last wait, stays
        * ordered after every event it waits for. Without a poll it follows
-       * the wait's first scope as the stage history has it now. A host
+       * the wait's first scope as the stage history has it now; an AX03
+       * acquire, whose own source stages the ownership transfer drops, gets
+       * that scope passed in so its decode waits for the set's work. A host
        * operation there needs no GPU wait: the host sets the event before it
        * submits the wait (VUID-vkSetEvent-event-09543). */
       uint8_t init_dst;
-      const bool init =
-         brl_discard_init_prepare(cmd, &pDependencyInfos[i], &init_dst);
+      const bool init = brl_discard_init_prepare(
+         cmd, &pDependencyInfos[i],
+         hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
 
       /* AGX2 has no polling wait; this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the

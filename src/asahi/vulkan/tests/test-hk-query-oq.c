@@ -206,9 +206,10 @@ hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
 
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
-                         uint8_t *dst_kinds)
+                         uint8_t ax03_src, uint8_t *dst_kinds)
 {
    (void)cmd;
+   (void)ax03_src;
    (void)dst_kinds;
    if (info->imageMemoryBarrierCount)
       abort();
