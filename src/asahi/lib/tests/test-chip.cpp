@@ -43,17 +43,17 @@ TEST(AGXChip, G16GRequiresExactKernelContract)
    }
 }
 
-TEST(AGXChip, TextureDescriptorSpareWordIsG16GG17PAndM5Gen10)
+TEST(AGXChip, TextureDescriptorSpareWordIsG15GG16GG17PAndM5Gen10)
 {
    for (enum agx_chip chip :
-        {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
-         AGX_CHIP_G17C})
+        {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+         AGX_CHIP_G17S, AGX_CHIP_G17C})
       EXPECT_TRUE(agx_chip_texture_descriptor_spare_word(chip));
-   /* AGX2 has 24-byte descriptors; G15, other G16 parts and G18G are not shown
+   /* AGX2 has 24-byte descriptors; other G15/G16 parts and G18G are not shown
     * to ignore the word. */
-   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15S,
-                              AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G18G,
-                              AGX_CHIP_UNKNOWN})
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15S, AGX_CHIP_G15C,
+         AGX_CHIP_G16S, AGX_CHIP_G16C, AGX_CHIP_G18G, AGX_CHIP_UNKNOWN})
       EXPECT_FALSE(agx_chip_texture_descriptor_spare_word(chip));
 }
 
