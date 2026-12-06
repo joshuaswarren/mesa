@@ -42,6 +42,10 @@ static unsigned fail_alloc_at;
 static unsigned fail_map_at;
 static unsigned fail_va_at;
 static unsigned high_va_at;
+static uint64_t high_va_addr;
+static unsigned zero_va_at;
+static unsigned short_va_at;
+static unsigned misalign_va_at;
 static bool fail_compile;
 
 enum fake_compile_mode {
@@ -53,6 +57,7 @@ enum fake_compile_mode {
 };
 static enum fake_compile_mode compile_mode;
 static uint32_t synth_main_size;
+static uint16_t synth_nr_gprs = 4;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
@@ -73,9 +78,14 @@ reset_fakes(unsigned alloc_fail, unsigned map_fail, bool compile_fail)
    fail_map_at = map_fail;
    fail_va_at = 0;
    high_va_at = 0;
+   high_va_addr = (UINT64_C(1) << 48) - 32u;
+   zero_va_at = 0;
+   short_va_at = 0;
+   misalign_va_at = 0;
    fail_compile = compile_fail;
    compile_mode = compile_fail ? FAKE_COMPILE_FAIL : FAKE_COMPILE_REAL;
    synth_main_size = 0;
+   synth_nr_gprs = 4;
 }
 
 struct agx_bo *
@@ -93,10 +103,16 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    memset(slot, 0, sizeof(*slot));
 
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
-   slot->va.addr = (high_va_at && call == high_va_at)
-                      ? (UINT64_MAX - 32u)
-                      : (uint64_t)call * 0x1000000u;
-   slot->va.size_B = alloc_size;
+   uint64_t addr = (uint64_t)call * 0x1000000u;
+   if (high_va_at && call == high_va_at)
+      addr = high_va_addr;
+   else if (zero_va_at && call == zero_va_at)
+      addr = 0;
+   else if (misalign_va_at && call == misalign_va_at)
+      addr += 32u;
+   slot->va.addr = addr;
+   slot->va.size_B =
+      (short_va_at && call == short_va_at) ? (alloc_size - 64u) : alloc_size;
    slot->bo.dev = dev;
    slot->bo.va = (fail_va_at && call == fail_va_at) ? NULL : &slot->va;
    slot->bo.size = alloc_size;
@@ -164,7 +180,8 @@ __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       out->info.binary_size = synth_main_size;
       out->info.main_offset = 0;
       out->info.main_size = synth_main_size;
-      out->info.nr_gprs = 4;
+      out->info.nr_gprs = synth_nr_gprs;
+      out->info.agx3_staging_known = true;
       return true;
    }
    return __real_agx_compile_shader_nir(nir, key, out);
@@ -282,9 +299,53 @@ check_m5_rt_upload_overflow(void)
    CHECK(dev.m5_rt.code_used == HK_M5_RT_CODE_B);
    ralloc_free(nop_nir);
 
+   /* 7. nr_gprs pre-narrowing / range checks: 0 and 257 must fail cleanly
+    * without moving code_used; 256 must succeed without uint8_t truncation. */
+   dev.m5_rt.code_used = after_real_used;
+   compile_mode = FAKE_COMPILE_SYNTH_SIZE;
+   synth_main_size = 64;
+
+   synth_nr_gprs = 0;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == after_real_used);
+   ralloc_free(nop_nir);
+
+   synth_nr_gprs = 257;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == after_real_used);
+   ralloc_free(nop_nir);
+
+   synth_nr_gprs = 256;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   CHECK(hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(out.nr_gprs == 256);
+   CHECK(hk_m5_rt_upload_entry(&dev, &out) != 0);
+   ralloc_free(nop_nir);
+
+   /* hk_m5_rt_upload_entry() rejects 0 VA, 48-bit VA span overflow, and
+    * out-of-range nr_gprs. */
+   struct hk_m5_rt_program bad_body = valid_body;
+   bad_body.va = 0;
+   CHECK(hk_m5_rt_upload_entry(&dev, &bad_body) == 0);
+   bad_body = valid_body;
+   bad_body.va = (UINT64_C(1) << 48) - 16u;
+   bad_body.size = 64;
+   CHECK(hk_m5_rt_upload_entry(&dev, &bad_body) == 0);
+   bad_body = valid_body;
+   bad_body.nr_gprs = 0;
+   CHECK(hk_m5_rt_upload_entry(&dev, &bad_body) == 0);
+   bad_body.nr_gprs = 257;
+   CHECK(hk_m5_rt_upload_entry(&dev, &bad_body) == 0);
+
    /* Valid entry upload at exact remaining room. */
    dev.m5_rt.code_used = after_real_used;
    compile_mode = FAKE_COMPILE_REAL;
+   synth_nr_gprs = 4;
    const uint64_t entry_va = hk_m5_rt_upload_entry(&dev, &valid_body);
    CHECK(entry_va == dev.m5_rt.code->va->addr +
                         ALIGN_POT(after_real_used, HK_M5_RT_CODE_ALIGN));
@@ -342,10 +403,42 @@ check_m5_rt_init_va_and_nulls(void)
          CHECK(fake_bo_live == 0);
       }
 
-      /* BO VA near UINT64_MAX causing VA span wraparound on code/uniform. */
-      for (unsigned which = 2; which <= 3; ++which) {
+      /* BO VA near/past 48-bit GPU VA ceiling on ALL 3 BOs (pool, code, uniform). */
+      const uint64_t bad_addrs[] = {
+         (UINT64_C(1) << 48) - 32u,
+         UINT64_C(1) << 48,
+         UINT64_MAX - 32u,
+      };
+      for (unsigned a = 0; a < ARRAY_SIZE(bad_addrs); ++a) {
+         for (unsigned which = 1; which <= 3; ++which) {
+            reset_fakes(0, 0, false);
+            high_va_at = which;
+            high_va_addr = bad_addrs[a];
+            init_m5_dev(&dev, true, rt_pipe != 0);
+            CHECK(hk_m5_rt_init(&dev) == expected);
+            CHECK(!dev.m5_rt.enabled);
+            CHECK(fake_bo_live == 0);
+         }
+      }
+
+      /* va->addr == 0, va->size_B < required, and misaligned va->addr on all 3 BOs. */
+      for (unsigned which = 1; which <= 3; ++which) {
          reset_fakes(0, 0, false);
-         high_va_at = which;
+         zero_va_at = which;
+         init_m5_dev(&dev, true, rt_pipe != 0);
+         CHECK(hk_m5_rt_init(&dev) == expected);
+         CHECK(!dev.m5_rt.enabled);
+         CHECK(fake_bo_live == 0);
+
+         reset_fakes(0, 0, false);
+         short_va_at = which;
+         init_m5_dev(&dev, true, rt_pipe != 0);
+         CHECK(hk_m5_rt_init(&dev) == expected);
+         CHECK(!dev.m5_rt.enabled);
+         CHECK(fake_bo_live == 0);
+
+         reset_fakes(0, 0, false);
+         misalign_va_at = which;
          init_m5_dev(&dev, true, rt_pipe != 0);
          CHECK(hk_m5_rt_init(&dev) == expected);
          CHECK(!dev.m5_rt.enabled);

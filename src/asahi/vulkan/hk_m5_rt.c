@@ -780,6 +780,25 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
    return b.shader;
 }
 
+#define HK_M5_RT_VA_LIMIT (UINT64_C(1) << 48)
+
+static bool
+hk_m5_rt_va_span_ok(uint64_t addr, uint64_t len, uint64_t align)
+{
+   return addr != 0 && len != 0 &&
+          (align <= 1u || (addr & (align - 1u)) == 0) &&
+          len <= HK_M5_RT_VA_LIMIT &&
+          addr <= HK_M5_RT_VA_LIMIT - len;
+}
+
+static bool
+hk_m5_rt_bo_va_ok(const struct agx_bo *bo, uint64_t required, uint64_t align)
+{
+   return bo && bo->va && bo->size >= required &&
+          bo->va->size_B >= required &&
+          hk_m5_rt_va_span_ok(bo->va->addr, required, align);
+}
+
 static bool
 hk_m5_rt_code_reserve(const struct hk_m5_rt *rt, uint32_t size,
                       uint32_t *at_out, uint8_t **map_out, uint64_t *va_out)
@@ -787,7 +806,9 @@ hk_m5_rt_code_reserve(const struct hk_m5_rt *rt, uint32_t size,
    if (!rt || !rt->code || !rt->code->va || size == 0)
       return false;
 
-   const uint64_t code_limit = MIN2((uint64_t)HK_M5_RT_CODE_B, rt->code->size);
+   const uint64_t code_limit =
+      MIN3((uint64_t)HK_M5_RT_CODE_B, (uint64_t)rt->code->size,
+           rt->code->va->size_B);
    if (rt->code_used > code_limit ||
        rt->code_used > UINT32_MAX - (HK_M5_RT_CODE_ALIGN - 1u))
       return false;
@@ -795,8 +816,8 @@ hk_m5_rt_code_reserve(const struct hk_m5_rt *rt, uint32_t size,
    const uint32_t at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
    if (at > code_limit || size > code_limit - at)
       return false;
-   if (rt->code->va->addr > UINT64_MAX - at ||
-       size > UINT64_MAX - (rt->code->va->addr + at))
+   if (!hk_m5_rt_va_span_ok(rt->code->va->addr, (uint64_t)at + size,
+                            HK_M5_RT_CODE_ALIGN))
       return false;
 
    uint8_t *map = agx_bo_map(rt->code);
@@ -847,7 +868,9 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
    uint32_t at = 0;
    uint8_t *code_map = NULL;
    uint64_t code_va = 0;
-   bool ok = part.binary && size && main_off <= part.info.binary_size &&
+   bool ok = part.binary && size && part.info.nr_gprs &&
+             part.info.nr_gprs <= 256u &&
+             main_off <= part.info.binary_size &&
              size <= part.info.binary_size - main_off &&
              hk_m5_rt_code_reserve(rt, size, &at, &code_map, &code_va);
    if (ok) {
@@ -868,7 +891,9 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
 uint64_t
 hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body)
 {
-   if (!dev || !body || !body->size)
+   if (!dev || !body || !body->size || !body->nr_gprs ||
+       body->nr_gprs > 256u ||
+       !hk_m5_rt_va_span_ok(body->va, body->size, 1u))
       return 0;
 
    struct hk_m5_rt *rt = &dev->m5_rt;
@@ -1012,12 +1037,9 @@ hk_m5_rt_init(struct hk_device *dev)
    rt->as_table_uniform =
       agx_bo_create(&dev->dev, 4096, 4096, AGX_BO_WRITEBACK,
                     "M5 RT AS table uniform");
-   if (!rt->pool || !rt->code || !rt->as_table_uniform ||
-       !rt->pool->va || !rt->code->va || !rt->as_table_uniform->va ||
-       rt->pool->size < rt->pool_B || rt->code->size < HK_M5_RT_CODE_B ||
-       rt->as_table_uniform->size < 4096u ||
-       rt->code->va->addr > UINT64_MAX - HK_M5_RT_CODE_B ||
-       rt->as_table_uniform->va->addr > UINT64_MAX - 4096u ||
+   if (!hk_m5_rt_bo_va_ok(rt->pool, rt->pool_B, HK_M5_RT_POOL_B) ||
+       !hk_m5_rt_bo_va_ok(rt->code, HK_M5_RT_CODE_B, HK_M5_RT_CODE_ALIGN) ||
+       !hk_m5_rt_bo_va_ok(rt->as_table_uniform, 4096u, 4096u) ||
        !agx_bo_map(rt->pool) || !agx_bo_map(rt->code) ||
        !agx_bo_map(rt->as_table_uniform)) {
       hk_m5_rt_finish(dev);

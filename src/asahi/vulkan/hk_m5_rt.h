@@ -265,7 +265,7 @@ void hk_m5_rt_finish(struct hk_device *dev);
 struct hk_m5_rt_program {
    uint64_t va;
    uint32_t size;
-   uint8_t nr_gprs;
+   uint16_t nr_gprs;
    bool staging_known;
    uint16_t staging_halfs;
 };
