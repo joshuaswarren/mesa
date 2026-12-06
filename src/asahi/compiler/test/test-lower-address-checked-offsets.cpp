@@ -1083,6 +1083,296 @@ TEST(LowerAddressCheckedOffsets, ShiftedIndexBindingRangeBound)
    }
 }
 
+TEST(LowerAddressCheckedOffsets, ShiftedIndexRefusesDynamicAndWrappingOuterOffsets)
+{
+   /* Sibling byte offsets outside amul() can cancel the 32-bit wrap across
+    * (y + 0) >> 5 and (y + 64) >> 5: at y = 0xffffffc0, s0 * 18 = 0x8fffffdc
+    * and s1 * 18 = 0, so adding 0x70000024 puts access 0 at byte 0 while
+    * access 1 is at byte 0 (or 0x70000024 < 2^31) — both in bounds. */
+   enum outer_kind {
+      OUTER_DYNAMIC,
+      OUTER_WRAPPING_CONST_ONE,
+      OUTER_WRAPPING_CONST_BOTH,
+      OUTER_SMALL_FIELD_DIFF,
+   };
+   struct {
+      outer_kind kind;
+      bool expect;
+   } cases[] = {
+      {OUTER_DYNAMIC, false},
+      {OUTER_WRAPPING_CONST_ONE, false},
+      {OUTER_WRAPPING_CONST_BOTH, false},
+      {OUTER_SMALL_FIELD_DIFF, true},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-outer");
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *dyn_off = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+         .align_mul = 16);
+      nir_def *base =
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1));
+      nir_def *s0 = nir_ushr_imm(&b, y, 5);
+      nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 64), 5);
+      nir_def *m0 = nir_amul(&b, s0, nir_imm_int(&b, 18));
+      nir_def *m1 = nir_amul(&b, s1, nir_imm_int(&b, 18));
+
+      nir_def *off0 = m0;
+      nir_def *off1 = m1;
+      switch (tc.kind) {
+      case OUTER_DYNAMIC:
+         off0 = nir_iadd(&b, dyn_off, m0);
+         break;
+      case OUTER_WRAPPING_CONST_ONE:
+         off0 = nir_iadd_imm(&b, m0, 0x70000024);
+         break;
+      case OUTER_WRAPPING_CONST_BOTH:
+         off0 = nir_iadd_imm(&b, m0, 0x70000024);
+         off1 = nir_iadd_imm(&b, m1, 0x70000024);
+         break;
+      case OUTER_SMALL_FIELD_DIFF:
+         off1 = nir_iadd_imm(&b, m1, 4);
+         break;
+      }
+
+      nir_def *v0 =
+         nir_load_global(&b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                         .align_mul = 1);
+      nir_def *v1 =
+         nir_load_global(&b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, off1)),
+                         .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       out, .align_mul = 4);
+
+      bool progress = agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31);
+      nir_validate_shader(b.shader, "shifted-outer");
+      EXPECT_EQ(progress, tc.expect) << "kind=" << tc.kind;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerAddressCheckedOffsets, ShiftedIndexChainedRewriteEliminatesMiddleShift)
+{
+   /* Rewriting s1 -> s0 + 2 in group r0 must update later candidates sharing
+    * s1 (in group r1) so s2 rewrites to s0 + 4 instead of resurrecting s1. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-chain");
+   nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *r0 = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_def *r1 = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *desc = nir_load_global_constant(
+      &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+      .align_mul = 16);
+   nir_def *base =
+      nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                             nir_channel(&b, desc, 1));
+   nir_def *s0 = nir_ushr_imm(&b, y, 5);
+   nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 64), 5);
+   nir_def *s2 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 128), 5);
+
+   nir_def *a0 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r0, s0), nir_imm_int(&b, 18))));
+   nir_def *a1 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r0, s1), nir_imm_int(&b, 18))));
+   nir_def *a2 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r1, s1), nir_imm_int(&b, 18))));
+   nir_def *a3 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r1, s2), nir_imm_int(&b, 18))));
+
+   nir_def *v0 = nir_load_global(&b, 1, 8, a0, .align_mul = 1);
+   nir_def *v1 = nir_load_global(&b, 1, 8, a1, .align_mul = 1);
+   nir_def *v2 = nir_load_global(&b, 1, 8, a2, .align_mul = 1);
+   nir_def *v3 = nir_load_global(&b, 1, 8, a3, .align_mul = 1);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                           nir_iadd(&b, nir_u2u32(&b, v2), nir_u2u32(&b, v3)));
+   nir_store_global(&b, sum, out, .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "shifted-chain");
+
+   unsigned ushr_count = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ushr)
+            ushr_count++;
+      }
+   }
+   EXPECT_EQ(ushr_count, 1u);
+
+   /* Verify the rewritten addresses evaluate identically for a concrete input. */
+   b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+   nir_def_rewrite_uses(y, nir_imm_int(&b, 1024));
+   nir_def_rewrite_uses(r0, nir_imm_int(&b, 10));
+   nir_def_rewrite_uses(r1, nir_imm_int(&b, 20));
+   nir_def_rewrite_uses(base, nir_imm_int64(&b, 0x100000));
+   nir_opt_constant_folding(b.shader);
+   const uint64_t expected_addrs[4] = {
+      0x100000 + (10 + 32) * 18,
+      0x100000 + (10 + 34) * 18,
+      0x100000 + (20 + 34) * 18,
+      0x100000 + (20 + 36) * 18,
+   };
+   unsigned idx = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global)
+            continue;
+         ASSERT_LT(idx, 4u);
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+         EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected_addrs[idx])
+            << "load " << idx;
+         idx++;
+      }
+   }
+   EXPECT_EQ(idx, 4u);
+   ralloc_free(b.shader);
+}
+
+TEST(LowerAddressCheckedOffsets, ShiftedIndexChainedRewriteKeepsTrueDeltaBound)
+{
+   /* s0 = y >> 14, s1 = (y + 49152) >> 14, s2 = (y - 16384) >> 14.
+    * Group r0 rewrites s1 -> s0 + 3. Group r1 accesses s1 and s2, whose true
+    * delta is -65536 (-0x10000, outside (-0x10000, 0x10000)), so s2 must NOT
+    * be rewritten as if group r1 had constant 0 instead of 49152. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-delta-bound");
+   nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *r0 = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_def *r1 = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *desc = nir_load_global_constant(
+      &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+      .align_mul = 16);
+   nir_def *base =
+      nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                             nir_channel(&b, desc, 1));
+   nir_def *s0 = nir_ushr_imm(&b, y, 14);
+   nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 49152), 14);
+   nir_def *s2 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, -16384), 14);
+
+   nir_def *a0 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r0, s0), nir_imm_int(&b, 8196))));
+   nir_def *a1 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r0, s1), nir_imm_int(&b, 8196))));
+   nir_def *a2 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r1, s1), nir_imm_int(&b, 8196))));
+   nir_def *a3 = nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, nir_iadd(&b, r1, s2), nir_imm_int(&b, 8196))));
+
+   nir_def *v0 = nir_load_global(&b, 1, 8, a0, .align_mul = 1);
+   nir_def *v2 = nir_load_global(&b, 1, 8, a2, .align_mul = 1);
+   nir_def *v1 = nir_load_global(&b, 1, 8, a1, .align_mul = 1);
+   nir_def *v3 = nir_load_global(&b, 1, 8, a3, .align_mul = 1);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                           nir_iadd(&b, nir_u2u32(&b, v2), nir_u2u32(&b, v3)));
+   nir_store_global(&b, sum, out, .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "shifted-delta-bound");
+
+   unsigned ushr_count = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ushr)
+            ushr_count++;
+      }
+   }
+   /* s0 and s2 must remain; only s1 is eliminated. */
+   EXPECT_EQ(ushr_count, 2u);
+   ralloc_free(b.shader);
+}
+
+TEST(LowerAddressCheckedOffsets, ShiftedIndexShift31AndNegativeDelta)
+{
+   /* Shift 31 must not invoke signed 1 << 31 UB, and negative delta must
+    * compute the exact unsigned-shifted negative step. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-s31");
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+         .align_mul = 16);
+      nir_def *base =
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1));
+      nir_def *s0 = nir_ushr_imm(&b, y, 31);
+      nir_def *s1 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 1), 31);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, s0, nir_imm_int(&b, 16)))),
+         .align_mul = 1);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, s1, nir_imm_int(&b, 16)))),
+         .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       out, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31));
+      nir_validate_shader(b.shader, "shifted-s31");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shifted-neg");
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = ACCESS_BUFFER_BINDING_AGX,
+         .align_mul = 16);
+      nir_def *base =
+         nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                nir_channel(&b, desc, 1));
+      nir_def *s0 = nir_ushr_imm(&b, nir_iadd_imm(&b, y, 64), 5);
+      nir_def *s1 = nir_ushr_imm(&b, y, 5);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, s0, nir_imm_int(&b, 18)))),
+         .align_mul = 1);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 8, nir_iadd(&b, base, nir_u2u64(&b, nir_amul(&b, s1, nir_imm_int(&b, 18)))),
+         .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       out, .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shifted-neg");
+
+      b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+      nir_def_rewrite_uses(y, nir_imm_int(&b, 1024));
+      nir_def_rewrite_uses(base, nir_imm_int64(&b, 0x200000));
+      nir_opt_constant_folding(b.shader);
+      const uint64_t expected[2] = {0x200000 + 34 * 18, 0x200000 + 32 * 18};
+      unsigned idx = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global)
+               continue;
+            ASSERT_LT(idx, 2u);
+            ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+            EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected[idx]);
+            idx++;
+         }
+      }
+      EXPECT_EQ(idx, 2u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(LowerAddressCheckedOffsets, TrailingZeroAndUshrElisionUnderCheckedOffsets)
 {
    auto run_case = [&](unsigned shift, uint32_t addend, bool use_ushr,
