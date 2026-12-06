@@ -248,12 +248,17 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
           (!I->join_class && (I->join_limit || I->prefer_join)))
          goto out_free;
       const uint16_t valid_slots = (uint16_t)((1u << nslots) - 1u);
+      const unsigned cap =
+         I->max_slot && I->max_slot < nslots ? I->max_slot : nslots;
+      const uint16_t cap_slots = (uint16_t)((1u << cap) - 1u);
       if ((I->nr_srcs < 32 && (I->late_src_mask >> I->nr_srcs)) ||
           (!I->is_async && I->late_src_mask))
          goto out_free;
       if ((I->transient_slots & ~valid_slots) ||
           (I->preferred_slot &&
-           (I->transient_slots & (1u << (I->preferred_slot - 1)))))
+           (I->transient_slots & (1u << (I->preferred_slot - 1)))) ||
+          (I->is_async && !I->preferred_slot &&
+           !(cap_slots & ~I->transient_slots)))
          goto out_free;
 
       out[i].pending_before = pending;
@@ -326,11 +331,15 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             const unsigned slot = b + 1;
             const uint16_t bit = (uint16_t)(1u << b);
             const bool live_slot =
-               slot_reg_count[slot] != 0 || slot_reader_count[slot] != 0;
+               slot_reg_count[slot] != 0 || slot_reader_count[slot] != 0 ||
+               (pending & bit) != 0;
             AGX3_CLEAR_REG_SLOT(slot);
             if (live_slot && !slot_waited[slot])
                wait_mask |= bit;
             slot_waited[slot] = true;
+            slot_reissuable[slot] = false;
+            slot_join_class[slot] = 0;
+            slot_join_count[slot] = 0;
             pending &= (uint16_t)~bit;
          }
       }
@@ -356,8 +365,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
           * when every slot is in that state it takes the next one as before.
           */
          uint8_t slot = I->preferred_slot;
-         const unsigned cap =
-            I->max_slot && I->max_slot < nslots ? I->max_slot : nslots;
          if (!slot) {
             if (I->coalesce_src) {
                const unsigned source = I->src[I->coalesce_src - 1];
@@ -374,7 +381,10 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             if (I->prefer_join && !slot) {
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
-                  if (candidate <= cap && !slot_waited[candidate] &&
+                  if (candidate > cap ||
+                      (I->transient_slots & (1u << (candidate - 1))))
+                     continue;
+                  if (!slot_waited[candidate] &&
                       slot_join_class[candidate] == I->join_class &&
                       slot_join_count[candidate] < I->join_limit)
                      slot = candidate;
@@ -385,7 +395,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
              * unnecessarily serialize onto a single scoreboard slot. */
             for (unsigned t = 0; t < nslots && !slot; ++t) {
                const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
-               if (candidate > cap)
+               if (candidate > cap ||
+                   (I->transient_slots & (1u << (candidate - 1))))
                   continue;
                if (slot_waited[candidate] ||
                    (slot_reg_count[candidate] == 0 &&
@@ -395,7 +406,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             if (!slot && (I->reissues_live_slot || I->join_class)) {
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
-                  if (candidate > cap)
+                  if (candidate > cap ||
+                      (I->transient_slots & (1u << (candidate - 1))))
                      continue;
                   if ((I->reissues_live_slot && slot_reissuable[candidate]) ||
                       (I->join_class &&
@@ -405,9 +417,15 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                }
             }
             if (!slot) {
-               slot = (uint8_t)(next + 1);
-               if (slot > cap)
-                  slot = 1;
+               for (unsigned t = 0; t < nslots && !slot; ++t) {
+                  const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
+                  if (candidate > cap ||
+                      (I->transient_slots & (1u << (candidate - 1))))
+                     continue;
+                  slot = candidate;
+               }
+               if (!slot)
+                  goto out_free;
                if (!I->reissues_live_slot) {
                   wait_mask |= (uint16_t)(1u << (slot - 1));
                   slot_waited[slot] = true;
