@@ -568,6 +568,75 @@ agx_rt_bvh_gen1_child_bounds(const struct agx_rt_bvh_gen1_header *header,
  * and silently drops intersections.
  */
 static inline bool
+agx_rt_bvh_gen1_quantize_axis(float origin, uint8_t exponent, float minimum,
+                              float maximum, uint32_t *qmin_out,
+                              uint32_t *qmax_out)
+{
+   const float step = agx_rt_bvh_gen1_axis_step(exponent);
+
+   if (!agx_rt_bvh_is_finite(minimum) || !agx_rt_bvh_is_finite(maximum) ||
+       !agx_rt_bvh_is_finite(origin) || exponent == 255)
+      return false;
+   if (!(minimum <= maximum))
+      return false;
+   if (minimum < origin)
+      return false;
+
+   if (!(step > 0.0f)) {
+      /* Degenerate axis: the frame carries no extent, so the box must not
+       * need any. */
+      if (minimum != origin || maximum != origin)
+         return false;
+
+      *qmin_out = 0;
+      *qmax_out = 0;
+      return true;
+   }
+
+   const float low = agx_rt_bvh_floor_nonneg((minimum - origin) / step);
+   const float high = agx_rt_bvh_ceil_nonneg((maximum - origin) / step);
+
+   if (!(low >= 0.0f) || !(high >= 0.0f))
+      return false;
+
+   /* Float32 rounding at the top of the grid can push (maximum - origin) / step
+    * to 128 even when origin + 127 * step == maximum, and division/subtraction
+    * can round an off-grid coordinate onto an integer. Clamp initial estimates
+    * to the 7-bit range and verify containment and finiteness against the
+    * actual reconstructed floats. */
+   uint32_t qmax = (!agx_rt_bvh_is_finite(high) || high > 127.0f)
+                      ? 127u
+                      : (uint32_t)high;
+   while (qmax > 0 && !agx_rt_bvh_is_finite(origin + (float)qmax * step))
+      --qmax;
+   while (agx_rt_bvh_is_finite(origin + (float)qmax * step) &&
+          origin + (float)qmax * step < maximum) {
+      if (qmax == 127)
+         return false;
+      if (!agx_rt_bvh_is_finite(origin + (float)(qmax + 1) * step))
+         return false;
+      ++qmax;
+   }
+   if (!agx_rt_bvh_is_finite(origin + (float)qmax * step) ||
+       origin + (float)qmax * step < maximum)
+      return false;
+
+   uint32_t qmin = (!agx_rt_bvh_is_finite(low) || low > (float)qmax)
+                      ? qmax
+                      : (uint32_t)low;
+   while (!agx_rt_bvh_is_finite(origin + (float)qmin * step) ||
+          origin + (float)qmin * step > minimum) {
+      if (!qmin)
+         return false;
+      --qmin;
+   }
+
+   *qmin_out = qmin;
+   *qmax_out = qmax;
+   return true;
+}
+
+static inline bool
 agx_rt_bvh_gen1_quantize_child_bounds(
    const struct agx_rt_bvh_gen1_quantization_frame *frame,
    const float minimum[3], const float maximum[3],
@@ -579,52 +648,13 @@ agx_rt_bvh_gen1_quantize_child_bounds(
    struct agx_rt_bvh_gen1_quantized_bounds result;
 
    for (unsigned axis = 0; axis < 3; ++axis) {
-      const float step = agx_rt_bvh_gen1_axis_step(frame->exponent[axis]);
+      uint32_t qmin, qmax;
 
-      if (!agx_rt_bvh_is_finite(minimum[axis]) ||
-          !agx_rt_bvh_is_finite(maximum[axis]) ||
-          !agx_rt_bvh_is_finite(frame->origin[axis]) ||
-          frame->exponent[axis] == 255)
-         return false;
-      if (!(minimum[axis] <= maximum[axis]))
-         return false;
-      if (minimum[axis] < frame->origin[axis])
+      if (!agx_rt_bvh_gen1_quantize_axis(frame->origin[axis],
+                                         frame->exponent[axis], minimum[axis],
+                                         maximum[axis], &qmin, &qmax))
          return false;
 
-      if (!(step > 0.0f)) {
-         /* Degenerate axis: the frame carries no extent, so the box must not
-          * need any. */
-         if (minimum[axis] != frame->origin[axis] ||
-             maximum[axis] != frame->origin[axis])
-            return false;
-
-         result.component[axis] = 0;
-         result.component[3 + axis] = 0;
-         continue;
-      }
-
-      const float low =
-         agx_rt_bvh_floor_nonneg((minimum[axis] - frame->origin[axis]) / step);
-      const float high =
-         agx_rt_bvh_ceil_nonneg((maximum[axis] - frame->origin[axis]) / step);
-
-      if (!agx_rt_bvh_is_finite(low) || !agx_rt_bvh_is_finite(high) ||
-          low < 0.0f || high > 127.0f)
-         return false;
-
-      uint32_t qmin = (uint32_t)low, qmax = (uint32_t)high;
-      /* Division may round an off-grid coordinate onto an integer. Check
-       * the actual reconstructed float before accepting either boundary. */
-      while (frame->origin[axis] + (float)qmin * step > minimum[axis]) {
-         if (!qmin)
-            return false;
-         --qmin;
-      }
-      while (frame->origin[axis] + (float)qmax * step < maximum[axis]) {
-         if (qmax == 127)
-            return false;
-         ++qmax;
-      }
       result.component[axis] = qmin;
       result.component[3 + axis] = qmax;
    }
@@ -1148,13 +1178,14 @@ agx_rt_bvh_gen1_quantization_frame_fit(
          return false;
 
       /* Verify rather than trust the exponent arithmetic: bump the step until
-       * the maximum corner actually quantises inside the grid.  This settles
-       * the boundary cases frexpf alone does not. */
+       * the box actually quantises inside the grid with finite reconstructed
+       * bounds.  This settles the boundary cases frexpf alone does not. */
       for (;;) {
-         const float step = agx_rt_bvh_gen1_axis_step((uint8_t)exponent);
+         uint32_t qmin, qmax;
 
-         if (step > 0.0f &&
-             agx_rt_bvh_ceil_nonneg((maximum[axis] - origin) / step) <= 127.0f)
+         if (agx_rt_bvh_gen1_quantize_axis(origin, (uint8_t)exponent,
+                                           minimum[axis], maximum[axis], &qmin,
+                                           &qmax))
             break;
 
          if (++exponent > 254)

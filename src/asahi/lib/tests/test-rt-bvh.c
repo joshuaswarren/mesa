@@ -1560,6 +1560,115 @@ test_gen3_qtb_native_frames(void)
            "fixed point overflow rejected without modifying destination");
 }
 
+static void
+test_gen1_quantization_boundary_cases(void)
+{
+   /* Case 1: maximum - origin rounds down to 127 * step even though
+    * origin + 127 * step < maximum. frame_fit() must bump the exponent so
+    * quantize_child_bounds() succeeds on the fitted frame. */
+   const struct {
+      float min_val;
+      uint32_t max_bits;
+   } round_down_cases[] = {
+      { -128.0f, 0xbf7fffffu },  /* -1.0f + 1 ULP */
+      { -1.0f, 0xbbffffffu },    /* -1/128 + 1 ULP */
+      { -8192.0f, 0xc27fffffu }, /* -64.0f + 1 ULP */
+   };
+
+   for (unsigned i = 0; i < sizeof(round_down_cases) / sizeof(round_down_cases[0]); ++i) {
+      const float minimum[3] = { round_down_cases[i].min_val, 0.0f, 0.0f };
+      const float maximum[3] = {
+         agx_rt_bvh_bitcast_u32_to_f32(round_down_cases[i].max_bits),
+         0.0f,
+         0.0f,
+      };
+      struct agx_rt_bvh_gen1_quantization_frame frame;
+      struct agx_rt_bvh_gen1_quantized_bounds bounds;
+      struct agx_rt_bvh_gen1_header header = {0};
+      float decoded_min[3], decoded_max[3];
+
+      require(agx_rt_bvh_gen1_quantization_frame_fit(minimum, maximum, &frame),
+              "frame_fit accepts finite box where maximum - origin rounds down");
+      require(agx_rt_bvh_gen1_quantize_child_bounds(&frame, minimum, maximum, &bounds),
+              "quantize_child_bounds succeeds on its own fitted frame");
+      require(agx_rt_bvh_gen1_quantization_frame_pack(&header, &frame) &&
+                 agx_rt_bvh_gen1_header_set_quantized_child_bounds(&header, 0, &bounds) &&
+                 agx_rt_bvh_gen1_child_bounds(&header, 0, decoded_min, decoded_max),
+              "fitted and quantized box packs and decodes");
+      require(agx_rt_bvh_is_finite(decoded_min[0]) &&
+                 agx_rt_bvh_is_finite(decoded_max[0]) &&
+                 decoded_min[0] <= minimum[0] && decoded_max[0] >= maximum[0],
+              "decoded bounds are finite and contain the source box");
+   }
+
+   /* Case 2: exact top-of-grid point where (top - origin) / step rounds up to
+    * 128.0f in float32 even though origin + 127 * step == top. */
+   {
+      const struct agx_rt_bvh_gen1_quantization_frame frame = {
+         .origin = { 1.0f, 0.0f, 0.0f },
+         .exponent = { 102, 127, 127 },
+      };
+      const float step = agx_rt_bvh_gen1_axis_step(frame.exponent[0]);
+      const float top = frame.origin[0] + 127.0f * step;
+      const float above_top =
+         agx_rt_bvh_bitcast_u32_to_f32(agx_rt_bvh_bitcast_f32_to_u32(top) + 1u);
+      struct agx_rt_bvh_gen1_quantized_bounds bounds;
+
+      const float span_min[3] = { frame.origin[0], 0.0f, 0.0f };
+      const float span_max[3] = { top, 0.0f, 0.0f };
+      require(agx_rt_bvh_gen1_quantize_child_bounds(&frame, span_min, span_max, &bounds) &&
+                 bounds.component[0] == 0 && bounds.component[3] == 127,
+              "quantize_child_bounds accepts [origin, origin + 127*step] when ratio rounds to 128");
+
+      const float point_min[3] = { top, 0.0f, 0.0f };
+      const float point_max[3] = { top, 0.0f, 0.0f };
+      require(agx_rt_bvh_gen1_quantize_child_bounds(&frame, point_min, point_max, &bounds) &&
+                 bounds.component[0] == 127 && bounds.component[3] == 127,
+              "quantize_child_bounds accepts point box at q = 127 when ratio rounds to 128");
+
+      const float oob_max[3] = { above_top, 0.0f, 0.0f };
+      require(!agx_rt_bvh_gen1_quantize_child_bounds(&frame, span_min, oob_max, &bounds),
+              "quantize_child_bounds still rejects coordinates strictly above q = 127");
+   }
+
+   /* Case 3: reconstructed upper bound overflow to +inf must be rejected,
+    * while large boxes whose actual qmax stays finite must remain accepted. */
+   {
+      const float ovf_min[3] = { 0.0f, 0.0f, 0.0f };
+      const float ovf_max[3] = { 3.4e38f, 0.0f, 0.0f };
+      struct agx_rt_bvh_gen1_quantization_frame frame;
+      struct agx_rt_bvh_gen1_quantized_bounds bounds;
+
+      require(!agx_rt_bvh_gen1_quantization_frame_fit(ovf_min, ovf_max, &frame),
+              "frame_fit rejects box whose quantized upper bound overflows to +inf");
+
+      const struct agx_rt_bvh_gen1_quantization_frame ovf_frame = {
+         .origin = { 0.0f, 0.0f, 0.0f },
+         .exponent = { 249, 0, 0 },
+      };
+      require(!agx_rt_bvh_gen1_quantize_child_bounds(&ovf_frame, ovf_min, ovf_max, &bounds),
+              "quantize_child_bounds rejects qmax that reconstructs to +inf");
+
+      const float large_min[3] = { 1.0e38f, 0.0f, 0.0f };
+      const float large_max[3] = { 3.0e38f, 0.0f, 0.0f };
+      struct agx_rt_bvh_gen1_header header = {0};
+      float decoded_min[3], decoded_max[3];
+
+      require(agx_rt_bvh_gen1_quantization_frame_fit(large_min, large_max, &frame),
+              "frame_fit accepts large box whose actual qmax stays finite");
+      require(agx_rt_bvh_gen1_quantize_child_bounds(&frame, large_min, large_max, &bounds),
+              "quantize_child_bounds succeeds on large finite box");
+      require(agx_rt_bvh_gen1_quantization_frame_pack(&header, &frame) &&
+                 agx_rt_bvh_gen1_header_set_quantized_child_bounds(&header, 0, &bounds) &&
+                 agx_rt_bvh_gen1_child_bounds(&header, 0, decoded_min, decoded_max),
+              "large finite box packs and decodes");
+      require(agx_rt_bvh_is_finite(decoded_min[0]) &&
+                 agx_rt_bvh_is_finite(decoded_max[0]) &&
+                 decoded_min[0] <= large_min[0] && decoded_max[0] >= large_max[0],
+              "large finite box decodes to finite enclosing bounds");
+   }
+}
+
 int
 main(void)
 {
@@ -1580,6 +1689,7 @@ main(void)
    test_gen1_quantization_contains_off_grid_boxes();
    test_gen1_quantization_rounding_direction();
    test_gen1_near_grid_rounding();
+   test_gen1_quantization_boundary_cases();
    test_gen1_hw_triangle_leaf();
    test_gen1_hw_aabb_leaf();
    test_gen1_randomized_assembly_equivalence();
