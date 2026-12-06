@@ -379,4 +379,8 @@ uint32_t hk_queue_independent_budget(struct hk_device *dev);
 
 bool hk_pack_atomics_allowed(struct hk_device *dev, struct hk_queue *queue);
 
+enum drm_asahi_priority hk_queue_resolve_drm_priority(
+   enum agx_chip chip, const VkDeviceQueueCreateInfo *pCreateInfo,
+   uint32_t index_in_family);
+
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
