@@ -681,6 +681,24 @@ test_uniform_cbuf_unbind_and_bounds(struct pipe_screen *pscreen)
    CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] ==
          batch->zero_sink);
 
+   /* 2b. OpenGL st_bind_ubos() unbinds a UBO by passing a non-NULL empty
+    * pipe_constant_buffer (buffer == NULL, user_buffer == NULL), leaving the
+    * cb_mask bit set. That path must also land on batch->zero_sink (never GPU
+    * VA 0x0) without marking the batch pool failed. */
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 1, &cb);
+   agx_set_cbuf_uniforms(batch, MESA_SHADER_FRAGMENT);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] == bo_va);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_size[1] == 64);
+
+   struct pipe_constant_buffer empty_cb = {0};
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 1, &empty_cb);
+   agx_set_cbuf_uniforms(batch, MESA_SHADER_FRAGMENT);
+   CHECK(!batch->pool.failed);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_size[1] == 0);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] != 0);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] ==
+         batch->zero_sink);
+
    /* 3. An out-of-range offset/size in st->cb[] must clamp to the resource
     * bounds (or zero sink when past the end). */
    pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 2, &cb);

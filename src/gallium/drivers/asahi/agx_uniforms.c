@@ -76,12 +76,17 @@ agx_const_buffer_ptr(struct agx_batch *batch, mesa_shader_stage stage,
 
    /* agx_set_constant_buffer() could not upload a user buffer: the shader
     * would read address 0, so drop the batch (agx_batch_alloc_failed).
+    * Otherwise (e.g. OpenGL st_bind_ubos() unbinding a UBO by passing a
+    * non-NULL empty pipe_constant_buffer), point the slot at the zero sink
+    * so robust_buffer_access_behavior never faults GPU VA 0x0.
     */
    *size_out = 0;
-   if (cb->user_buffer)
+   if (cb->user_buffer) {
       batch->pool.failed = true;
+      return 0;
+   }
 
-   return 0;
+   return agx_batch_zero_sink(batch);
 }
 
 static bool
