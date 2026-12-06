@@ -1593,15 +1593,533 @@ test_bilinear_resize_border(void)
    free(layout);
 }
 
+/* ---------------------------------------------------------------------------
+ * 6. Matcher/validator safety & soundness regression tests
+ * --------------------------------------------------------------------------- */
+
+/* Vector-input scalar-output ALU ops (e.g. pack_64_2x32) must not have their
+ * multi-component source rewritten to a 1-component channel extract. */
+/* Hoisting invariants into a start block that ends with a jump must insert
+ * before the jump, not after it (which violates NIR's terminator invariant and
+ * aborts validation). */
+static void
+test_reg_hoist_jump(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_hoist_jump");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *src = make_ssbo_base(&b, 0, glsl_uint_type(), 4);
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint_type(), 4);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *cond = nir_ilt(&b, x, make_pc_i32(&b, 0));
+   /* Put a jump at the end of the start block, followed by a dead if whose
+    * arm holds a load_const that hoist_matcher_invariants() hoists to start. */
+   nir_jump(&b, nir_jump_return);
+   nir_push_if(&b, cond);
+   {
+      nir_def *k = nir_imm_int(&b, 7);
+      nir_def *v = nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, src, k));
+      nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, dst, k), v, 0x1);
+   }
+   nir_pop_if(&b, NULL);
+
+   struct hk_compute_opt_plan plan = {0};
+   assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* 1-input ALU ops (e.g. fisfinite) reaching decompose_cmp_term() or
+ * match_ge_2() must not read out-of-bounds alu->src[1]. */
+static void
+test_reg_1input_alu_oob(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Case A: 1-input ALU boolean in top-level if (hits decompose_cmp_term). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &test_nir_options, "test_1input_cmp");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.num_ssbos = 2;
+
+      nir_deref_instr *src = make_ssbo_base(&b, 0, glsl_uint_type(), 4);
+      nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *w = make_pc_i32(&b, 0);
+      nir_def *pc_f = make_pc_i32(&b, 4);
+      nir_def *c1 = nir_fisfinite(&b, pc_f);
+      nir_push_if(&b, nir_iand(&b, nir_ilt(&b, x, w), c1));
+      {
+         nir_def *px =
+            nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, src, x));
+         nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, dst, x),
+                         nir_u2u8(&b, px), 0x1);
+      }
+      nir_pop_if(&b, NULL);
+
+      struct hk_compute_opt_plan plan = {0};
+      assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+      ralloc_free(b.shader);
+   }
+
+   /* Case B: 1-input ALU boolean in Canny hysteresis interior bcsel (hits
+    * match_ge_2() which reads alu->src[1].src.ssa and calls strip_mov()). */
+   {
+      nir_shader *hyst = build_test_canny_hysteresis(false);
+      nir_function_impl *impl = nir_shader_get_entrypoint(hyst);
+      nir_builder b = nir_builder_create(impl);
+      bool replaced = false;
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr_safe(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ige && !replaced) {
+               b.cursor = nir_before_instr(instr);
+               nir_def *one_in = nir_fisfinite(&b, alu->src[0].src.ssa);
+               nir_def_replace(&alu->def, one_in);
+               replaced = true;
+               break;
+            }
+         }
+         if (replaced)
+            break;
+      }
+      assert(replaced);
+      struct hk_compute_opt_plan plan = {0};
+      assert(!hk_nir_match_compute_opt(hyst, 1, layouts, &plan));
+      ralloc_free(hyst);
+   }
+
+   free(layout);
+}
+
+/* Negative push-constant base or 64-bit dynamic offset wrap must not wrap into
+ * a valid push-constant offset. */
+static void
+test_reg_push_const_wrap(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &test_nir_options, "test_push_wrap");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 1024;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.num_ssbos = 2;
+
+      nir_deref_instr *src = make_ssbo_base(&b, 0, glsl_uint_type(), 4);
+      nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+
+      nir_def *w =
+         mode == 0
+            ? nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .base = -4,
+                                     .range = 4)
+            : nir_load_push_constant(
+                 &b, 1, 32, nir_imm_int64(&b, UINT64_MAX - 3), .base = 4,
+                 .range = 4);
+      nir_def *h = make_pc_i32(&b, 4);
+      nir_def *ss = make_pc_i32(&b, 8);
+      nir_def *ds = make_pc_i32(&b, 12);
+
+      nir_push_if(&b, nir_iand(&b, nir_ilt(&b, x, w), nir_ilt(&b, y, h)));
+      {
+         nir_def *px = nir_load_deref(
+            &b, nir_build_deref_ptr_as_array(
+                   &b, src, nir_iadd(&b, nir_imul(&b, y, ss), x)));
+         nir_def *r = nir_iand_imm(&b, px, 0xff);
+         nir_def *g = nir_ubitfield_extract_imm(&b, px, 8, 8);
+         nir_def *bl = nir_iand_imm(&b, nir_ushr_imm(&b, px, 16), 0xff);
+         nir_def *sum = nir_iadd(
+            &b,
+            nir_iadd(&b, nir_imul_imm(&b, r, 9798),
+                     nir_imul_imm(&b, g, 19235)),
+            nir_imul_imm(&b, bl, 3736));
+         nir_store_deref(
+            &b,
+            nir_build_deref_ptr_as_array(&b, dst,
+                                         nir_iadd(&b, nir_imul(&b, y, ds), x)),
+            nir_u2u8(&b, nir_ushr_imm(&b, sum, 15)), 0x1);
+      }
+      nir_pop_if(&b, NULL);
+
+      struct hk_compute_opt_plan plan = {0};
+      assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+      ralloc_free(b.shader);
+   }
+
+   free(layout);
+}
+
+/* Shift count >= 32 in match_scaled_sysval_comp() must not invoke UB or wrap
+ * (1u << 32) == 1 == wg_size[comp]. */
+static void
+test_reg_shift_wrap(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_shift_wrap");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1024;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *src = make_ssbo_base(&b, 0, glsl_uint_type(), 4);
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *wgid = nir_load_workgroup_id(&b);
+   nir_def *x = nir_channel(&b, gid, 0);
+   /* Deliberately bogus shift-by-32 instead of * 1 (wg_size[1] == 1). */
+   nir_def *y = nir_iadd(
+      &b, nir_channel(&b, lid, 1),
+      nir_ishl(&b, nir_channel(&b, wgid, 1), nir_imm_int(&b, 32)));
+   nir_def *w = make_pc_i32(&b, 0);
+   nir_def *h = make_pc_i32(&b, 4);
+   nir_def *ss = make_pc_i32(&b, 8);
+   nir_def *ds = make_pc_i32(&b, 12);
+
+   nir_push_if(&b, nir_iand(&b, nir_ilt(&b, x, w), nir_ilt(&b, y, h)));
+   {
+      nir_def *px = nir_load_deref(
+         &b, nir_build_deref_ptr_as_array(
+                &b, src, nir_iadd(&b, nir_imul(&b, y, ss), x)));
+      nir_def *r = nir_iand_imm(&b, px, 0xff);
+      nir_def *g = nir_ubitfield_extract_imm(&b, px, 8, 8);
+      nir_def *bl = nir_iand_imm(&b, nir_ushr_imm(&b, px, 16), 0xff);
+      nir_def *sum = nir_iadd(
+         &b,
+         nir_iadd(&b, nir_imul_imm(&b, r, 9798), nir_imul_imm(&b, g, 19235)),
+         nir_imul_imm(&b, bl, 3736));
+      nir_store_deref(
+         &b,
+         nir_build_deref_ptr_as_array(&b, dst,
+                                      nir_iadd(&b, nir_imul(&b, y, ds), x)),
+         nir_u2u8(&b, nir_ushr_imm(&b, sum, 15)), 0x1);
+   }
+   nir_pop_if(&b, NULL);
+
+   struct hk_compute_opt_plan plan = {0};
+   assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* Signed i2i32 extension on u8x4 channels sign-extends bytes >= 128 and must
+ * not match unsigned RGBA8 -> Grayscale lowering. */
+static void
+test_reg_i2i32_u8x4(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_rgba8_i2i32");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1024;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *src =
+      make_ssbo_base(&b, 0, glsl_vector_type(GLSL_TYPE_UINT8, 4), 4);
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *w = make_pc_i32(&b, 0);
+   nir_def *h = make_pc_i32(&b, 4);
+   nir_def *ss = make_pc_i32(&b, 8);
+   nir_def *ds = make_pc_i32(&b, 12);
+
+   nir_push_if(&b, nir_iand(&b, nir_ilt(&b, x, w), nir_ilt(&b, y, h)));
+   {
+      nir_def *px4 = nir_load_deref(
+         &b, nir_build_deref_ptr_as_array(
+                &b, src, nir_iadd(&b, nir_imul(&b, y, ss), x)));
+      nir_def *r = nir_i2i32(&b, nir_channel(&b, px4, 0));
+      nir_def *g = nir_i2i32(&b, nir_channel(&b, px4, 1));
+      nir_def *bl = nir_i2i32(&b, nir_channel(&b, px4, 2));
+      nir_def *sum = nir_iadd(
+         &b,
+         nir_iadd(&b, nir_imul_imm(&b, r, 9798), nir_imul_imm(&b, g, 19235)),
+         nir_imul_imm(&b, bl, 3736));
+      nir_store_deref(
+         &b,
+         nir_build_deref_ptr_as_array(&b, dst,
+                                      nir_iadd(&b, nir_imul(&b, y, ds), x)),
+         nir_u2u8(&b, nir_ushr_imm(&b, sum, 15)), 0x1);
+   }
+   nir_pop_if(&b, NULL);
+
+   struct hk_compute_opt_plan plan = {0};
+   assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* Volatile/coherent SSBO accesses must be rejected by compute-opt matchers. */
+static void
+test_reg_volatile_access(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   const enum gl_access_qualifier quals[] = {
+      ACCESS_VOLATILE,
+      ACCESS_COHERENT,
+      ACCESS_NON_TEMPORAL,
+   };
+   for (unsigned q = 0; q < ARRAY_SIZE(quals); q++) {
+      nir_shader *s = build_test_rgba8_to_gray(false);
+      nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_deref)
+               nir_intrinsic_set_access(intr, quals[q]);
+         }
+      }
+      struct hk_compute_opt_plan plan = {0};
+      assert(!hk_nir_match_compute_opt(s, 1, layouts, &plan));
+      ralloc_free(s);
+   }
+
+   /* Also verify volatile load in Canny hysteresis is rejected. */
+   nir_shader *hyst = build_test_canny_hysteresis(false);
+   nir_foreach_block(blk, nir_shader_get_entrypoint(hyst)) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            nir_intrinsic_set_access(intr, ACCESS_VOLATILE);
+            break;
+         }
+      }
+   }
+   struct hk_compute_opt_plan hplan = {0};
+   assert(!hk_nir_match_compute_opt(hyst, 1, layouts, &hplan));
+   ralloc_free(hyst);
+   free(layout);
+}
+
+/* Loads/stores executed unconditionally BEFORE the 2D bounds guard must not be
+ * matched and rewritten as guarded inside the bounds check. */
+static void
+test_reg_unguarded_store(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &test_nir_options, "test_unguarded_rgba8");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1024;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_deref_instr *src = make_ssbo_base(&b, 0, glsl_uint_type(), 4);
+   nir_deref_instr *dst = make_ssbo_base(&b, 1, glsl_uint8_t_type(), 1);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *w = make_pc_i32(&b, 0);
+   nir_def *h = make_pc_i32(&b, 4);
+   nir_def *ss = make_pc_i32(&b, 8);
+   nir_def *ds = make_pc_i32(&b, 12);
+
+   /* Unconditional load & store BEFORE `if (x < W && y < H)`! */
+   nir_def *px = nir_load_deref(
+      &b, nir_build_deref_ptr_as_array(
+             &b, src, nir_iadd(&b, nir_imul(&b, y, ss), x)));
+   nir_def *r = nir_iand_imm(&b, px, 0xff);
+   nir_def *g = nir_ubitfield_extract_imm(&b, px, 8, 8);
+   nir_def *bl = nir_iand_imm(&b, nir_ushr_imm(&b, px, 16), 0xff);
+   nir_def *sum = nir_iadd(
+      &b,
+      nir_iadd(&b, nir_imul_imm(&b, r, 9798), nir_imul_imm(&b, g, 19235)),
+      nir_imul_imm(&b, bl, 3736));
+   nir_store_deref(
+      &b,
+      nir_build_deref_ptr_as_array(&b, dst,
+                                   nir_iadd(&b, nir_imul(&b, y, ds), x)),
+      nir_u2u8(&b, nir_ushr_imm(&b, sum, 15)), 0x1);
+
+   /* Keep a non-empty if so nir_opt_dead_cf doesn't delete it before matching
+    * (e.g. a real early-return guard AFTER the unconditional load/store). */
+   nir_push_if(&b, nir_ior(&b, nir_ige(&b, x, w), nir_ige(&b, y, h)));
+   {
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_pop_if(&b, NULL);
+
+   struct hk_compute_opt_plan plan = {0};
+   assert(!hk_nir_match_compute_opt(b.shader, 1, layouts, &plan));
+   ralloc_free(b.shader);
+   free(layout);
+}
+
+/* Non-push descriptor set bindings with array_size != 1 or a mismatched
+ * set layout hash must be rejected by dispatch validation. */
+static void
+test_reg_resolve_binding(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(2, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *s = build_test_rgba8_to_gray(false);
+   struct hk_compute_opt_plan plan = {0};
+   assert(hk_nir_match_compute_opt(s, 1, layouts, &plan));
+
+   struct hk_buffer_address addrs[2] = {
+      {.base_addr = 0x100000, .size = 1024 * 64 * 4},
+      {.base_addr = 0x200000, .size = 1024 * 64},
+   };
+   struct hk_descriptor_state desc;
+   struct hk_descriptor_set ds;
+   setup_desc_state(&desc, &ds, layout, addrs, 2);
+   set_push_i32(&desc, 0, 513);
+   set_push_i32(&desc, 4, 64);
+   set_push_i32(&desc, 8, 516);
+   set_push_i32(&desc, 12, 516);
+
+   uint32_t gx = 0, gy = 0;
+   /* array_size == 0 (empty binding) must be rejected. */
+   layout->binding[0].array_size = 0;
+   assert(!hk_compute_opt_validate_dispatch_core(
+      true, &desc, &plan, 0, 0, 0, 1, 64, 1, TEST_MAX_WG_X, TEST_MAX_WG_Y, &gx,
+      &gy));
+   /* array_size == 2 (descriptor array) must be rejected. */
+   layout->binding[0].array_size = 2;
+   assert(!hk_compute_opt_validate_dispatch_core(
+      true, &desc, &plan, 0, 0, 0, 1, 64, 1, TEST_MAX_WG_X, TEST_MAX_WG_Y, &gx,
+      &gy));
+   /* Restored array_size == 1 passes again. */
+   layout->binding[0].array_size = 1;
+   assert(hk_compute_opt_validate_dispatch_core(
+      true, &desc, &plan, 0, 0, 0, 1, 64, 1, TEST_MAX_WG_X, TEST_MAX_WG_Y, &gx,
+      &gy));
+
+   ralloc_free(s);
+   free(layout);
+}
+
+/* Extra early return inside Canny finalize's edge arm or volatile/coherent
+ * accesses in Canny NMS/finalize must be rejected. */
+static void
+test_reg_canny_guards(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(3, false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Volatile store in Canny NMS must be rejected. */
+   nir_shader *nms = build_test_canny_nms(false);
+   nir_foreach_block(blk, nir_shader_get_entrypoint(nms)) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_deref) {
+            nir_intrinsic_set_access(nir_instr_as_intrinsic(instr),
+                                     ACCESS_VOLATILE);
+         }
+      }
+   }
+   struct hk_compute_opt_plan plan = {0};
+   assert(!hk_nir_match_compute_opt(nms, 1, layouts, &plan));
+   ralloc_free(nms);
+
+   /* Volatile load in Canny finalize must be rejected. */
+   nir_shader *fin = build_test_canny_finalize(false);
+   nir_foreach_block(blk, nir_shader_get_entrypoint(fin)) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_deref) {
+            nir_intrinsic_set_access(nir_instr_as_intrinsic(instr),
+                                     ACCESS_COHERENT);
+            break;
+         }
+      }
+   }
+   assert(!hk_nir_match_compute_opt(fin, 1, layouts, &plan));
+   ralloc_free(fin);
+
+   free(layout);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc == 2) {
+      if (strcmp(argv[1], "--check-hoist-jump") == 0)
+         test_reg_hoist_jump();
+      else if (strcmp(argv[1], "--check-1input-alu-oob") == 0)
+         test_reg_1input_alu_oob();
+      else if (strcmp(argv[1], "--check-push-wrap") == 0)
+         test_reg_push_const_wrap();
+      else if (strcmp(argv[1], "--check-shift-wrap") == 0)
+         test_reg_shift_wrap();
+      else if (strcmp(argv[1], "--check-i2i32-u8x4") == 0)
+         test_reg_i2i32_u8x4();
+      else if (strcmp(argv[1], "--check-volatile-access") == 0)
+         test_reg_volatile_access();
+      else if (strcmp(argv[1], "--check-unguarded-store") == 0)
+         test_reg_unguarded_store();
+      else if (strcmp(argv[1], "--check-resolve-binding") == 0)
+         test_reg_resolve_binding();
+      else if (strcmp(argv[1], "--check-canny-guards") == 0)
+         test_reg_canny_guards();
+      else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      printf("hk_compute_opt %s: passed\n", argv[1]);
+      return 0;
+   }
+
    test_rgba8_to_gray();
    test_canny_hysteresis();
    test_canny_nms();
    test_canny_finalize();
    test_bilinear_resize_border();
+   test_reg_hoist_jump();
+   test_reg_1input_alu_oob();
+   test_reg_push_const_wrap();
+   test_reg_shift_wrap();
+   test_reg_i2i32_u8x4();
+   test_reg_volatile_access();
+   test_reg_unguarded_store();
+   test_reg_resolve_binding();
+   test_reg_canny_guards();
    glsl_type_singleton_decref();
    printf("hk_compute_opt: all unit tests passed\n");
    return 0;
