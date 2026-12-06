@@ -8011,10 +8011,17 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
 
       if (e->from_gfx) {
          hk_cmd_buffer_end_compute(cmd);
+         const struct list_head *before_fill = cmd->control_streams.prev;
          cmd->sync.kind_override = HK_SYNC_GFX;
          hk_clear_image(cmd, e->image, PIPE_FORMAT_NONE, colour, &range, true);
          if (cmd->current_cs.cs) {
             hk_sync_apply_dep(cmd, cmd->current_cs.cs, e->gfx_dep);
+            /* The saved dependencies are those of a render: they hold no
+             * wait on an earlier complete write of the image, which a
+             * compute fill needs. */
+            hk_sync_flushed_fill(cmd, before_fill, &e->image->vk,
+                                 e->image->vk.extent.width,
+                                 e->image->vk.extent.height);
             hk_cmd_buffer_end_compute(cmd);
          }
          cmd->sync.kind_override = 0;

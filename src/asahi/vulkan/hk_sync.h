@@ -1044,6 +1044,13 @@ bool hk_sync_load_hazard_frag(const struct hk_device *dev);
  * take over its waits and its place in the instance's footprints. */
 void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
                             const struct list_head *after);
+/* The compute fills recorded after the position `after` of the control
+ * stream list write the whole of a single-level, single-layer image for a
+ * clear-only pass instance that has ended (a deferred clear recorded as a
+ * fill). Orders them against the other writers of the image's tiles. */
+void hk_sync_flushed_fill(struct hk_cmd_buffer *cmd,
+                          const struct list_head *after, const void *image,
+                          uint32_t width, uint32_t height);
 void hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                        const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 /* Whether a submission records tile-hazard footprints, and whether the

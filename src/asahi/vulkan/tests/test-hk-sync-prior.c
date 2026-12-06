@@ -1817,6 +1817,110 @@ test_compute_clear_fill_layers(void)
      waits_on_nothing(fill, HK_SYNC_VDM));
 }
 
+/* A whole-image clear-only instance whose clear is deferred: its render is
+ * dropped when the instance ends, and when nothing takes the clear it is
+ * recorded as a compute fill later, outside any instance, followed by the
+ * barrier that orders later work after it. */
+static struct hk_cs *
+deferred_clear_fill(struct hk_cmd_buffer *cmd, const void *image)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, 0, 1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+
+   const struct list_head *after = cmd->control_streams.prev;
+   struct hk_cs *fill = test_alloc(sizeof(*fill));
+   fill->type = HK_CS_CDM;
+   fill->stats.cmds = 1;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, fill, &cmd->current_cs.cs, true);
+   list_addtail(&fill->node, &cmd->control_streams);
+   cmd->sync.kind_override = 0;
+   hk_sync_flushed_fill(cmd, after, image, 32, 32);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+   return fill;
+}
+
+/* Such a fill is a compute write of tiles earlier instances wrote: it waits
+ * for them like a fill recorded inside its instance, complete writes
+ * included. */
+static void
+test_deferred_clear_fill(void)
+{
+   const void *image = (void *)0x5791;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *write = render_pass(cmd, image, 1, false);
+   struct hk_cs *fill = deferred_clear_fill(cmd, image);
+   T("deferred fill waits on the earlier complete write of its image",
+     fill->sync.dep[HK_SYNC_VDM].cut == write);
+   struct hk_cs *later = render_pass(cmd, image, 1, false);
+   T("complete write after a deferred fill waits on it",
+     later->sync.dep[HK_SYNC_CDM].cut == fill &&
+     later->sync.dep_ta[HK_SYNC_CDM].cut == fill);
+   struct hk_queue *queue = new_queue(true);
+   T("deferred fill submit", submit(queue, cmd));
+   T("deferred fill names the earlier render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   cmd = new_cmd();
+   render_pass(cmd, (void *)0x5792, 1, false);
+   fill = deferred_clear_fill(cmd, image);
+   T("deferred fill does not wait on a write of another image",
+     !fill->sync.dep[HK_SYNC_VDM].cut);
+
+   cmd = new_cmd();
+   fill = deferred_clear_fill(cmd, image);
+   T("deferred fill in an empty command buffer waits on nothing in it",
+     !fill->sync.dep[HK_SYNC_VDM].cut && !fill->sync.dep[HK_SYNC_CDM].cut);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   write = render_pass(a, image, 1, false);
+   fill = deferred_clear_fill(b, image);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("complete write then deferred fill across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("deferred fill in a later command buffer names the render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   fill = deferred_clear_fill(a, image);
+   write = render_pass(b, image, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("deferred fill then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the deferred fill",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == fill->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        fill->sync.resolved.index);
+
+   /* Against an earlier submission that may still run. */
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, image, 1, false);
+   fill = deferred_clear_fill(b, image);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write before a deferred fill queue submission",
+     submit(queue, a));
+   queue->drm.timeline_value = 2;
+   const uint64_t start = queue->sync.submitted[HK_SYNC_VDM];
+   T("deferred fill later queue submission", submit(queue, b));
+   T("deferred fill waits on the running complete write",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     fill->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+}
+
 /* XFB counter copies can precede creation of their consuming render stream.
  * A self-dependency between captures must order both physical engines, and
  * must end with the pass rather than turn into a queue-wide requirement. */
@@ -4097,6 +4201,7 @@ main(void)
    test_compute_clear_complete_writes();
    test_compute_clear_fill_streams();
    test_compute_clear_fill_layers();
+   test_deferred_clear_fill();
    test_resume_after_compute_clear();
    test_loaded_color_preservation();
    test_history_tile_hazard_split();

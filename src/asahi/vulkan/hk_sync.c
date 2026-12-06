@@ -2178,6 +2178,48 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 }
 
 void
+hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
+                     const void *image, uint32_t width, uint32_t height)
+{
+   struct hk_cs *last, *first = chain_fills(cmd, after, &last);
+   if (!first || !width || !height)
+      return;
+
+   /* The instance this fill clears for has ended and its render is gone,
+    * with its footprints: the fill gets one of its own, the whole of the
+    * single level and layer it writes, preserving like any fill's
+    * (hk_sync_pass_fill()). It waits for the earlier instances of this
+    * command buffer that share a tile, complete writes included, and
+    * submission orders it against earlier command buffers and against
+    * submissions that may still run. What is recorded after the fill is
+    * ordered by the barrier that follows the flush. */
+   const struct hk_sync_footprint fp = {
+      .preserve = true,
+      .image = image,
+      .layer1 = 1,
+      .cx1 = (int32_t)((width - 1) >> HK_SYNC_TILE_CELL_LOG2),
+      .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
+   };
+   struct hk_sync_dep wait[HK_SYNC_NUM_SQ] = {0};
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                         rec) {
+      if (rec->last && footprints_share_tile(&rec->fp, &fp)) {
+         const unsigned sq = hk_sync_sq(rec->last);
+         wait[sq].cut = hk_sync_later(wait[sq].cut, rec->last);
+      }
+   }
+   cmd->sync.epoch++;
+   hk_sync_stream_wait(first, wait);
+
+   const struct hk_sync_pass_record rec = {
+      .fp = fp,
+      .first = first,
+      .last = last,
+   };
+   util_dynarray_append(&cmd->sync_pass_records, rec);
+}
+
+void
 hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                   const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 {
