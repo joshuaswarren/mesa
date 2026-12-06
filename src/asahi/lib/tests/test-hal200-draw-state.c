@@ -99,13 +99,41 @@ check_region_clip_min(void)
    CHECK(agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
    CHECK(packed.viewport_count == state.viewport_count);
 
+   /* Empty viewport at the right/bottom framebuffer edge (min == max == 16384)
+    * alongside a valid viewport must succeed and preserve the valid viewport. */
    state = vectors[0].state;
-   state.viewports[0].min_x = 16384;
+   state.viewport_count = 2;
+   state.viewports[0].min_x = 0;
+   state.viewports[0].max_x = 256;
+   state.viewports[0].min_y = 0;
+   state.viewports[0].max_y = 256;
+   state.viewports[1] = state.viewports[0];
+   state.viewports[1].min_x = 16384;
+   state.viewports[1].max_x = 16384;
+   CHECK(agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
+   CHECK(packed.viewport_count == 2);
+
+   state.viewports[1] = state.viewports[0];
+   state.viewports[1].min_y = 16384;
+   state.viewports[1].max_y = 16384;
+   CHECK(agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
+   CHECK(packed.viewport_count == 2);
+
+   /* Genuinely out-of-range coordinates (> 16384 or nonempty min >= 16384) must
+    * still be rejected. */
+   state = vectors[0].state;
+   state.viewports[0].min_x = 16385;
    CHECK(!agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
    CHECK(packed.viewport_count == 0);
 
    state = vectors[0].state;
-   state.viewports[0].min_y = 16384;
+   state.viewports[0].min_y = 16385;
+   CHECK(!agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
+   CHECK(packed.viewport_count == 0);
+
+   state = vectors[0].state;
+   state.viewports[0].min_x = 16384;
+   state.viewports[0].max_x = 16385;
    CHECK(!agx_hal200_draw_state_pack_viewports(vectors[0].chip, &state, &packed));
    CHECK(packed.viewport_count == 0);
 }

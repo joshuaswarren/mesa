@@ -92,18 +92,26 @@ agx_hal200_draw_state_pack_viewports(enum agx_chip chip,
       /* Region Clip encodes 32x32 tile coordinates in 9-bit fields: min in
        * [0, 511] (pixels < 16384) and max minus(1) in [1, 512] (pixels <=
        * 16384). Checking up front also avoids 32-bit wraparound in
-       * DIV_ROUND_UP near UINT32_MAX. */
-      if (vp->min_x >= 16384u || vp->min_y >= 16384u ||
-          vp->max_x > 16384u || vp->max_y > 16384u)
+       * DIV_ROUND_UP near UINT32_MAX.
+       *
+       * An empty viewport/scissor intersection at the framebuffer edge
+       * (min_x == 16384 or min_y == 16384 with min >= max) can arise from
+       * Gallium viewport/scissor clamping alongside another valid viewport;
+       * preserve the draw by clamping the empty viewport's coarse region-clip
+       * min tile to 511 while keeping exact empty pixel scissor bounds. */
+      const bool empty = vp->min_x >= vp->max_x || vp->min_y >= vp->max_y;
+      if (vp->max_x > 16384u || vp->max_y > 16384u ||
+          (!empty && (vp->min_x >= 16384u || vp->min_y >= 16384u)) ||
+          (empty && (vp->min_x > 16384u || vp->min_y > 16384u)))
          return false;
 
       uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
       agx_pack(region_clip, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = vp->min_x / 32;
-         cfg.min_y = vp->min_y / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(vp->max_x, 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(vp->max_y, 1), 32);
+         cfg.min_x = MIN2(vp->min_x / 32u, 511u);
+         cfg.min_y = MIN2(vp->min_y / 32u, 511u);
+         cfg.max_x = DIV_ROUND_UP(MAX2(vp->max_x, 1u), 32u);
+         cfg.max_y = DIV_ROUND_UP(MAX2(vp->max_y, 1u), 32u);
       }
       memcpy(&viewport_fields.region_clip_raw[i], region_clip,
              sizeof(region_clip));
