@@ -20435,7 +20435,9 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
    }
 
    if (!desc || desc->intrinsic != nir_intrinsic_load_constant_agx ||
-       desc->def.bit_size != 32)
+       desc->def.bit_size != 32 ||
+       !(nir_intrinsic_access(desc) &
+         (ACCESS_BUFFER_DESCRIPTOR_AGX | ACCESS_BUFFER_BINDING_AGX)))
       return false;
 
    const int pointer =
