@@ -397,6 +397,25 @@ if with_tests
   )
 
   test(
+    'agx3_tile_core',
+    executable(
+      'agx3_tile_core_test',
+      files(
+        'agx3_tile_core.c',
+        'agx3_sr_core.c',
+        'agx3_binder.c',
+        'test/test-agx3-tile-core.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG',
+                '-DAGX3_HAVE_AGX3D_TABLE'],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_mem_core',
     executable(
       'agx3_mem_core_test',
