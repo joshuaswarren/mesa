@@ -174,7 +174,12 @@ TEST(Gen1Mesh, G16GPacksG17PRecords)
    ASSERT_TRUE(agx_vdm_mesh_dispatch_pack(AGX_CHIP_G16G, &dispatch, d16));
    EXPECT_EQ(memcmp(d17, d16, sizeof(d17)), 0);
 
-   for (agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G13G}) {
+   for (agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C}) {
+      EXPECT_TRUE(agx_chip_gen1_mesh(chip));
+      ASSERT_TRUE(agx_vdm_mesh_dispatch_pack(chip, &dispatch, d16));
+      EXPECT_EQ(memcmp(d17, d16, sizeof(d17)), 0);
+   }
+   for (agx_chip chip : {AGX_CHIP_G15P, AGX_CHIP_G16S, AGX_CHIP_G13G}) {
       EXPECT_FALSE(agx_vdm_mesh_dispatch_pack(chip, &dispatch, d16));
       EXPECT_FALSE(agx_chip_gen1_mesh(chip));
    }

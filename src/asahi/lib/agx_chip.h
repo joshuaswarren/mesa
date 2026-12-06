@@ -981,7 +981,7 @@ agx_chip_has_native_render_context(enum agx_chip chip)
 static inline bool
 agx_chip_gen1_mesh(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G;
+   return agx_chip_native_agx3(chip);
 }
 
 /* Whether the chip can run the GEN1 hardware ray-tracing runtime: the AGX3B
