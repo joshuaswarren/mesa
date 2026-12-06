@@ -29,30 +29,33 @@ agx_vdm_state_update_pack(enum agx_chip chip,
                           const struct agx_vdm_state_update_info *info,
                           struct agx_vdm_state_update *out)
 {
-   struct agx_vdm_state_vertex_pipeline_pair pair;
-
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !info || !agx_vdm_state_vertex_pipeline_pair_pack(
-                           chip, info->pipeline, info->raw_pipeline_template,
-                           &pair))
+   if (!out)
       return false;
+
+   if (!info) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   const struct agx_vdm_state_update_info in = *info;
+   struct agx_vdm_state_vertex_pipeline_pair pair;
+   if (!agx_vdm_state_vertex_pipeline_pair_pack(
+          chip, in.pipeline, in.raw_pipeline_template, &pair)) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
 
    _Static_assert(sizeof(pair.bytes) == 8,
                   "AGX3 VDM pipeline pair must occupy two words");
-   agx_store_le32(&out->bytes[0],
-                                   AGX_VDM_STATE_UPDATE_HEADER);
-   agx_store_le32(&out->bytes[4],
-                                   info->raw_vertex_shader_word0);
-   memcpy(&out->bytes[8], pair.bytes, sizeof(pair.bytes));
-   agx_store_le32(&out->bytes[16],
-                                   info->raw_vertex_outputs[0]);
-   agx_store_le32(&out->bytes[20],
-                                   info->raw_vertex_outputs[1]);
-   agx_store_le32(&out->bytes[24],
-                                   info->raw_vertex_unknown);
-   out->length = AGX_VDM_STATE_UPDATE_LENGTH;
+   struct agx_vdm_state_update staged = {0};
+   agx_store_le32(&staged.bytes[0], AGX_VDM_STATE_UPDATE_HEADER);
+   agx_store_le32(&staged.bytes[4], in.raw_vertex_shader_word0);
+   memcpy(&staged.bytes[8], pair.bytes, sizeof(pair.bytes));
+   agx_store_le32(&staged.bytes[16], in.raw_vertex_outputs[0]);
+   agx_store_le32(&staged.bytes[20], in.raw_vertex_outputs[1]);
+   agx_store_le32(&staged.bytes[24], in.raw_vertex_unknown);
+   staged.length = AGX_VDM_STATE_UPDATE_LENGTH;
+   *out = staged;
    return true;
 }
 
@@ -60,29 +63,36 @@ bool
 agx_vdm_state_update_unpack(enum agx_chip chip, const void *bytes, size_t size,
                             struct agx_vdm_state_update_info *info)
 {
-   if (info)
-      memset(info, 0, sizeof(*info));
-
-   if (!bytes || !info || size != AGX_VDM_STATE_UPDATE_LENGTH ||
-       !agx_vdm_state_update_supported(chip))
+   if (!info)
       return false;
 
-   const uint8_t *raw = bytes;
-   if (agx_load_le32(&raw[0]) !=
-       AGX_VDM_STATE_UPDATE_HEADER)
-      return false;
-
-   if (!agx_vdm_state_vertex_pipeline_pair_unpack(
-          chip, &raw[8], AGX_VDM_STATE_VERTEX_PIPELINE_PAIR_LENGTH,
-          &info->pipeline, &info->raw_pipeline_template)) {
+   if (!bytes || size != AGX_VDM_STATE_UPDATE_LENGTH ||
+       !agx_vdm_state_update_supported(chip)) {
       memset(info, 0, sizeof(*info));
       return false;
    }
 
-   info->raw_vertex_shader_word0 = agx_load_le32(&raw[4]);
-   info->raw_vertex_outputs[0] = agx_load_le32(&raw[16]);
-   info->raw_vertex_outputs[1] = agx_load_le32(&raw[20]);
-   info->raw_vertex_unknown = agx_load_le32(&raw[24]);
+   uint8_t raw[AGX_VDM_STATE_UPDATE_LENGTH];
+   memcpy(raw, bytes, sizeof(raw));
+
+   if (agx_load_le32(&raw[0]) != AGX_VDM_STATE_UPDATE_HEADER) {
+      memset(info, 0, sizeof(*info));
+      return false;
+   }
+
+   struct agx_vdm_state_update_info staged = {0};
+   if (!agx_vdm_state_vertex_pipeline_pair_unpack(
+          chip, &raw[8], AGX_VDM_STATE_VERTEX_PIPELINE_PAIR_LENGTH,
+          &staged.pipeline, &staged.raw_pipeline_template)) {
+      memset(info, 0, sizeof(*info));
+      return false;
+   }
+
+   staged.raw_vertex_shader_word0 = agx_load_le32(&raw[4]);
+   staged.raw_vertex_outputs[0] = agx_load_le32(&raw[16]);
+   staged.raw_vertex_outputs[1] = agx_load_le32(&raw[20]);
+   staged.raw_vertex_unknown = agx_load_le32(&raw[24]);
+   *info = staged;
    return true;
 }
 
@@ -96,37 +106,48 @@ agx_vdm_state_update_template_materialize(
    enum agx_chip chip, const struct agx_vdm_state_update_template_info *info,
    struct agx_vdm_state_update_info *raw)
 {
-   if (raw)
-      memset(raw, 0, sizeof(*raw));
-
-   if (!raw || !info || !agx_vdm_state_update_supported(chip) ||
-       info->raw_state_load_count_12 > UINT16_C(0x0fff) ||
-       info->raw_state_load_count_18 > UINT32_C(0x0003ffff) ||
-       info->variant < AGX_VDM_STATE_UPDATE_TEMPLATE_00 ||
-       info->variant > AGX_VDM_STATE_UPDATE_TEMPLATE_21)
+   if (!raw)
       return false;
+
+   if (!info) {
+      memset(raw, 0, sizeof(*raw));
+      return false;
+   }
+
+   const struct agx_vdm_state_update_template_info in = *info;
+
+   if (!agx_vdm_state_update_supported(chip) ||
+       in.raw_state_load_count_12 > UINT16_C(0x0fff) ||
+       in.raw_state_load_count_18 > UINT32_C(0x0003ffff) ||
+       in.variant < AGX_VDM_STATE_UPDATE_TEMPLATE_00 ||
+       in.variant > AGX_VDM_STATE_UPDATE_TEMPLATE_21) {
+      memset(raw, 0, sizeof(*raw));
+      return false;
+   }
 
    const bool hal300 = agx_chip_hal300_path(chip);
-   if (hal300 && (info->pre_hal300_flag_group_nonzero ||
-                  info->pre_hal300_flag_bit_4))
+   if (hal300 && (in.pre_hal300_flag_group_nonzero ||
+                  in.pre_hal300_flag_bit_4)) {
+      memset(raw, 0, sizeof(*raw));
       return false;
+   }
 
    uint32_t vertex_shader_word0 =
-      (uint32_t)info->raw_state_load_count_12 << 8;
+      (uint32_t)in.raw_state_load_count_12 << 8;
 
-   if (!hal300 && (!info->pre_hal300_flag_group_nonzero ||
-                   info->pre_hal300_flag_bit_4))
+   if (!hal300 && (!in.pre_hal300_flag_group_nonzero ||
+                   in.pre_hal300_flag_bit_4))
       vertex_shader_word0 |= UINT32_C(1) << 31;
 
    const uint32_t output_count_1 =
-      ((uint32_t)info->raw_vs_output_count_0 +
-       (uint32_t)info->raw_vs_output_count_2 +
-       (info->raw_vs_output_count_1_extra ? 1u : 0u)) &
+      ((uint32_t)in.raw_vs_output_count_0 +
+       (uint32_t)in.raw_vs_output_count_2 +
+       (in.raw_vs_output_count_1_extra ? 1u : 0u)) &
       UINT32_C(0xff);
 
    const uint32_t vertex_outputs_word0 =
-      (uint32_t)info->raw_vs_output_count_0 | (output_count_1 << 8) |
-      ((uint32_t)info->raw_vs_output_count_2 << 16);
+      (uint32_t)in.raw_vs_output_count_0 | (output_count_1 << 8) |
+      ((uint32_t)in.raw_vs_output_count_2 << 16);
 
    static const uint8_t pre_hal300_variant_bits[6] = {
       0x30, 0x00, 0x31, 0x01, 0x32, 0x02,
@@ -138,25 +159,27 @@ agx_vdm_state_update_template_materialize(
       hal300 ? hal300_variant_bits : pre_hal300_variant_bits;
 
    const uint32_t vertex_outputs_word1 =
-      ((uint32_t)info->raw_vs_output_selector << 2) |
-      (info->raw_vs_output_flag_6 ? UINT32_C(0x40) : 0) |
-      variant_bits[info->variant];
+      ((uint32_t)in.raw_vs_output_selector << 2) |
+      (in.raw_vs_output_flag_6 ? UINT32_C(0x40) : 0) |
+      variant_bits[in.variant];
 
    const struct agx_vdm_state_update_info candidate = {
       .raw_vertex_shader_word0 = vertex_shader_word0,
-      .pipeline = info->pipeline,
-      .raw_pipeline_template = info->raw_state_load_count_18 << 3,
+      .pipeline = in.pipeline,
+      .raw_pipeline_template = in.raw_state_load_count_18 << 3,
       .raw_vertex_outputs = {vertex_outputs_word0, vertex_outputs_word1},
       .raw_vertex_unknown =
-         info->raw_active_context_selector == UINT32_MAX
+         in.raw_active_context_selector == UINT32_MAX
             ? 0
-            : (info->raw_active_context_selector - 1) & UINT32_C(0x7),
+            : (in.raw_active_context_selector - 1) & UINT32_C(0x7),
    };
    struct agx_vdm_state_update validation;
 
    /* Reuse the raw packer's address and target validation. */
-   if (!agx_vdm_state_update_pack(chip, &candidate, &validation))
+   if (!agx_vdm_state_update_pack(chip, &candidate, &validation)) {
+      memset(raw, 0, sizeof(*raw));
       return false;
+   }
 
    *raw = candidate;
    return true;
@@ -167,14 +190,26 @@ agx_vdm_state_update_template_pack(
    enum agx_chip chip, const struct agx_vdm_state_update_template_info *info,
    struct agx_vdm_state_update *out)
 {
-   struct agx_vdm_state_update_info raw;
+   if (!out)
+      return false;
 
-   if (out)
+   if (!info) {
       memset(out, 0, sizeof(*out));
+      return false;
+   }
 
-   return out &&
-          agx_vdm_state_update_template_materialize(chip, info, &raw) &&
-          agx_vdm_state_update_pack(chip, &raw, out);
+   const struct agx_vdm_state_update_template_info in = *info;
+   struct agx_vdm_state_update_info raw;
+   struct agx_vdm_state_update staged;
+
+   if (!agx_vdm_state_update_template_materialize(chip, &in, &raw) ||
+       !agx_vdm_state_update_pack(chip, &raw, &staged)) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   *out = staged;
+   return true;
 }
 
 /*
@@ -210,30 +245,39 @@ agx_vdm_state_update_draw_pack(
    enum agx_chip chip, const struct agx_vdm_state_update_draw_info *info,
    struct agx_vdm_state_update *out)
 {
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !info ||
-       info->source_layout !=
-          AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT ||
-       info->raw_provoking_selector > 2)
+   if (!out)
       return false;
 
-   switch (info->draw_path) {
+   if (!info) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   const struct agx_vdm_state_update_draw_info in = *info;
+
+   if (in.source_layout !=
+          AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT ||
+       in.raw_provoking_selector > 2) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   switch (in.draw_path) {
    case AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED:
    case AGX_VDM_STATE_UPDATE_DRAW_DIRECT_INDEXED:
    case AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED:
    case AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED:
       break;
    default:
+      memset(out, 0, sizeof(*out));
       return false;
    }
 
-   struct agx_vdm_state_update_template_info selected = info->template_info;
+   struct agx_vdm_state_update_template_info selected = in.template_info;
    selected.variant =
       (enum agx_vdm_state_update_template_variant)(
-         (info->rasterization_enabled ? 1u : 0u) |
-         ((uint32_t)info->raw_provoking_selector << 1));
+         (in.rasterization_enabled ? 1u : 0u) |
+         ((uint32_t)in.raw_provoking_selector << 1));
 
    return agx_vdm_state_update_template_pack(chip, &selected, out);
 }
@@ -244,58 +288,55 @@ agx_g17p_vertex_program_info(
    const struct agx_g17p_vertex_compile_info *compiler_info,
    struct agx_vdm_state_update_program_info *program)
 {
-   if (program)
-      memset(program, 0, sizeof(*program));
+   if (!program)
+      return false;
 
-   const bool writes_psiz =
-      compiler_info &&
-      compiler_info->layer_viewport_off == compiler_info->psiz_off + 1;
-   const bool writes_layer_viewport =
-      compiler_info &&
-      compiler_info->clip_off == compiler_info->layer_viewport_off + 1;
+   if (!compiler_info) {
+      memset(program, 0, sizeof(*program));
+      return false;
+   }
+
+   const struct agx_g17p_vertex_compile_info in = *compiler_info;
+
+   const bool writes_psiz = in.layer_viewport_off == in.psiz_off + 1;
+   const bool writes_layer_viewport = in.clip_off == in.layer_viewport_off + 1;
    /* Derive this from the final UVS layout. Vulkan I/O lowering clears
     * outputs_written before backend compilation, so a separate semantic bit
     * can be stale even when the emitted position-only layout is complete. */
    const bool position_only =
-      compiler_info && compiler_info->user_size == 0 && !writes_psiz &&
-      !writes_layer_viewport;
+      in.user_size == 0 && !writes_psiz && !writes_layer_viewport;
 
    /* A constant program needs its register allocation, a known staging
     * footprint and a caller that built it as a native CProg; without a
     * preamble there must be no preamble resources at all. */
    const bool preamble_ok =
-      compiler_info &&
-      (compiler_info->has_preamble
-          ? agx_chip_native_or_m5(chip) &&
-               compiler_info->constant_program_allowed &&
-               compiler_info->preamble_staging_known &&
-               compiler_info->nr_preamble_gprs != 0 &&
-               compiler_info->nr_preamble_gprs <= 256
-          : compiler_info->nr_preamble_gprs == 0 &&
-               compiler_info->preamble_scratch_size == 0);
+      in.has_preamble
+         ? agx_chip_native_or_m5(chip) && in.constant_program_allowed &&
+              in.preamble_staging_known && in.nr_preamble_gprs != 0 &&
+              in.nr_preamble_gprs <= 256
+         : in.nr_preamble_gprs == 0 && in.preamble_scratch_size == 0 &&
+              in.preamble_staging_halfs == 0;
 
-   if (!agx_chip_agx3_path(chip) ||
-       !compiler_info || !program ||
-       !compiler_info->hardware_vertex || !preamble_ok ||
-       compiler_info->position_off != 0 || compiler_info->varyings_off != 4 ||
-       compiler_info->psiz_off != 4 + compiler_info->user_size ||
-       (compiler_info->layer_viewport_off != compiler_info->psiz_off &&
-        compiler_info->layer_viewport_off != compiler_info->psiz_off + 1) ||
-       (compiler_info->clip_off != compiler_info->layer_viewport_off &&
-        compiler_info->clip_off != compiler_info->layer_viewport_off + 1) ||
-       compiler_info->uvs_size < compiler_info->clip_off ||
-       compiler_info->uvs_size - compiler_info->clip_off > 8 ||
-       (position_only && compiler_info->uvs_written != 0) ||
-       compiler_info->user_size > 125u ||
+   if (!agx_chip_agx3_path(chip) || !in.hardware_vertex || !preamble_ok ||
+       in.position_off != 0 || in.varyings_off != 4 ||
+       in.psiz_off != 4 + in.user_size ||
+       (in.layer_viewport_off != in.psiz_off &&
+        in.layer_viewport_off != in.psiz_off + 1) ||
+       (in.clip_off != in.layer_viewport_off &&
+        in.clip_off != in.layer_viewport_off + 1) ||
+       in.uvs_size < in.clip_off || in.uvs_size - in.clip_off > 8 ||
+       (position_only && in.uvs_written != 0) || in.user_size > 125u ||
        /* Besides the 128 API components, unlinked G17P shaders reserve a
         * default Layer varying and PointSize, eight fixed clip distances,
         * and one packed layer/viewport word. UVSW and the native state counts
         * both have eight-bit indices; the fragment coefficient bound is
         * checked separately when linking.
         */
-       compiler_info->uvs_size > 139u ||
-       __builtin_popcountll(compiler_info->uvs_written) > compiler_info->user_size)
+       in.uvs_size > 139u ||
+       __builtin_popcountll(in.uvs_written) > in.user_size) {
+      memset(program, 0, sizeof(*program));
       return false;
+   }
 
    struct agx_vdm_state_update_program_info staged = {
       .source_layout =
@@ -309,7 +350,7 @@ agx_g17p_vertex_program_info(
             .raw_state_load_count_18 = 0,
             /* Total f32 UVS footprint (position + user outputs); count_2 stays
              * zero in this all-f32 path. */
-            .raw_vs_output_count_0 = compiler_info->uvs_size,
+            .raw_vs_output_count_0 = in.uvs_size,
             .raw_vs_output_count_2 = 0,
             .raw_vs_output_count_1_extra = false,
             .raw_vs_output_selector = 0,
@@ -325,12 +366,14 @@ agx_g17p_vertex_program_info(
    /* Native CProg inputs live at the start of the preamble's TPS frame, so
     * the preamble scratch size is the thread-invariant spill-buffer size
     * (Apple's terrain VS: eight imported words, 32 bytes). */
-   if (compiler_info->has_preamble &&
+   if (in.has_preamble &&
        !agx_vdm_state_update_vertex_ti_resources(
-          chip, compiler_info->preamble_scratch_size,
-          (uint32_t)compiler_info->preamble_staging_halfs * 2u,
-          &staged.template_info))
+          chip, in.preamble_scratch_size,
+          (uint32_t)in.preamble_staging_halfs * 2u,
+          &staged.template_info)) {
+      memset(program, 0, sizeof(*program));
       return false;
+   }
 
    *program = staged;
    return true;

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "../agx_vdm_state_core.h"
 #include "../agx_vdm_state_update_core.h"
 
 #include <stdio.h>
@@ -741,6 +742,229 @@ check_vertex_ti_resources(void)
    return 0;
 }
 
+static int
+check_template_info_equal(const struct agx_vdm_state_update_template_info *a,
+                          const struct agx_vdm_state_update_template_info *b)
+{
+   CHECK(a->pipeline == b->pipeline);
+   CHECK(a->raw_state_load_count_12 == b->raw_state_load_count_12);
+   CHECK(a->raw_state_load_count_18 == b->raw_state_load_count_18);
+   CHECK(a->raw_vs_output_count_0 == b->raw_vs_output_count_0);
+   CHECK(a->raw_vs_output_count_2 == b->raw_vs_output_count_2);
+   CHECK(a->raw_vs_output_count_1_extra == b->raw_vs_output_count_1_extra);
+   CHECK(a->raw_vs_output_selector == b->raw_vs_output_selector);
+   CHECK(a->raw_vs_output_flag_6 == b->raw_vs_output_flag_6);
+   CHECK(a->pre_hal300_flag_group_nonzero == b->pre_hal300_flag_group_nonzero);
+   CHECK(a->pre_hal300_flag_bit_4 == b->pre_hal300_flag_bit_4);
+   CHECK(a->variant == b->variant);
+   CHECK(a->raw_active_context_selector == b->raw_active_context_selector);
+   return 0;
+}
+
+static int
+check_program_info_equal(const struct agx_vdm_state_update_program_info *a,
+                         const struct agx_vdm_state_update_program_info *b)
+{
+   CHECK(a->source_layout == b->source_layout);
+   return check_template_info_equal(&a->template_info, &b->template_info);
+}
+
+static int
+check_aliasing_and_preamble_guards(void)
+{
+   /* 1. agx_vdm_state_vertex_pipeline_pair_unpack output overlap & in-place
+    * bytes aliasing. */
+   {
+      const uint64_t want_pipe = UINT64_C(0x123456789a80);
+      const uint32_t want_tmpl = UINT32_C(0x2abcde);
+      struct agx_vdm_state_vertex_pipeline_pair pair;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_pack(AGX_CHIP_G17P, want_pipe,
+                                                    want_tmpl, &pair));
+
+      /* Overlapping pipeline and raw_template must fail without mutating
+       * either output. */
+      union {
+         uint64_t pipeline;
+         uint32_t halves[2];
+      } overlap;
+      overlap.pipeline = UINT64_C(0xdeadbeefcafebabe);
+      CHECK(!agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, pair.bytes, sizeof(pair.bytes), &overlap.pipeline,
+         &overlap.halves[0]));
+      CHECK(overlap.pipeline == UINT64_C(0xdeadbeefcafebabe));
+
+      overlap.pipeline = UINT64_C(0xdeadbeefcafebabe);
+      CHECK(!agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, pair.bytes, sizeof(pair.bytes), &overlap.pipeline,
+         &overlap.halves[1]));
+      CHECK(overlap.pipeline == UINT64_C(0xdeadbeefcafebabe));
+
+      /* Adjacent non-overlapping outputs must succeed. */
+      struct {
+         uint64_t pipeline;
+         uint32_t raw_template;
+      } adj = {0, 0};
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, pair.bytes, sizeof(pair.bytes), &adj.pipeline,
+         &adj.raw_template));
+      CHECK(adj.pipeline == want_pipe);
+      CHECK(adj.raw_template == want_tmpl);
+
+      /* In-place unpack where bytes aliases pipeline or raw_template must
+       * succeed losslessly. */
+      union {
+         uint8_t bytes[AGX_VDM_STATE_VERTEX_PIPELINE_PAIR_LENGTH];
+         uint64_t pipeline;
+         uint32_t raw_template;
+      } inplace;
+      uint32_t tmpl = 0;
+      memcpy(inplace.bytes, pair.bytes, sizeof(pair.bytes));
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, inplace.bytes, sizeof(pair.bytes), &inplace.pipeline,
+         &tmpl));
+      CHECK(inplace.pipeline == want_pipe);
+      CHECK(tmpl == want_tmpl);
+
+      uint64_t pipe = 0;
+      memcpy(inplace.bytes, pair.bytes, sizeof(pair.bytes));
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, inplace.bytes, sizeof(pair.bytes), &pipe,
+         &inplace.raw_template));
+      CHECK(pipe == want_pipe);
+      CHECK(inplace.raw_template == want_tmpl);
+
+      /* NULL output clears the non-NULL peer and returns false. */
+      pipe = UINT64_C(0x1122334455667788);
+      tmpl = UINT32_C(0x12345678);
+      CHECK(!agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, pair.bytes, sizeof(pair.bytes), &pipe, NULL));
+      CHECK(pipe == 0);
+      CHECK(!agx_vdm_state_vertex_pipeline_pair_unpack(
+         AGX_CHIP_G17P, pair.bytes, sizeof(pair.bytes), NULL, &tmpl));
+      CHECK(tmpl == 0);
+   }
+
+   /* 2. Typed-union input/output aliasing across all six
+    * agx_vdm_state_update_core functions. */
+   {
+      union {
+         struct agx_vdm_state_update_info info;
+         struct agx_vdm_state_update out;
+      } u;
+      u.info = witness_info;
+      CHECK(agx_vdm_state_update_pack(AGX_CHIP_G17P, &u.info, &u.out));
+      CHECK(u.out.length == sizeof(witness));
+      CHECK(memcmp(u.out.bytes, witness, sizeof(witness)) == 0);
+   }
+
+   {
+      union {
+         uint8_t bytes[AGX_VDM_STATE_UPDATE_LENGTH];
+         struct agx_vdm_state_update_info info;
+      } u;
+      memcpy(u.bytes, witness, sizeof(witness));
+      CHECK(agx_vdm_state_update_unpack(AGX_CHIP_G17P, u.bytes, sizeof(witness),
+                                        &u.info));
+      if (check_info_equal(&u.info, &witness_info))
+         return 1;
+   }
+
+   {
+      struct agx_vdm_state_update_info expected_raw;
+      CHECK(agx_vdm_state_update_template_materialize(
+         AGX_CHIP_G17P, &template_witness_info, &expected_raw));
+
+      union {
+         struct agx_vdm_state_update_template_info info;
+         struct agx_vdm_state_update_info raw;
+      } u;
+      u.info = template_witness_info;
+      CHECK(agx_vdm_state_update_template_materialize(AGX_CHIP_G17P, &u.info,
+                                                      &u.raw));
+      if (check_info_equal(&u.raw, &expected_raw))
+         return 1;
+   }
+
+   {
+      union {
+         struct agx_vdm_state_update_template_info info;
+         struct agx_vdm_state_update out;
+      } u;
+      u.info = template_witness_info;
+      CHECK(agx_vdm_state_update_template_pack(AGX_CHIP_G17P, &u.info, &u.out));
+      CHECK(u.out.length == sizeof(pre_hal300_template_witness));
+      CHECK(memcmp(u.out.bytes, pre_hal300_template_witness,
+                   sizeof(pre_hal300_template_witness)) == 0);
+   }
+
+   {
+      const struct agx_vdm_state_update_draw_info draw_info = {
+         .source_layout =
+            AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT,
+         .draw_path = AGX_VDM_STATE_UPDATE_DRAW_DIRECT_INDEXED,
+         .rasterization_enabled = true,
+         .raw_provoking_selector = 2,
+         .template_info = template_witness_info,
+      };
+      struct agx_vdm_state_update expected;
+      CHECK(agx_vdm_state_update_draw_pack(AGX_CHIP_G17P, &draw_info,
+                                           &expected));
+
+      union {
+         struct agx_vdm_state_update_draw_info info;
+         struct agx_vdm_state_update out;
+      } u;
+      u.info = draw_info;
+      CHECK(agx_vdm_state_update_draw_pack(AGX_CHIP_G17P, &u.info, &u.out));
+      CHECK(u.out.length == expected.length);
+      CHECK(memcmp(u.out.bytes, expected.bytes, expected.length) == 0);
+   }
+
+   {
+      const struct agx_g17p_vertex_compile_info ci = {
+         .hardware_vertex = true,
+         .has_preamble = false,
+         .position_off = 0,
+         .varyings_off = 4,
+         .psiz_off = 4,
+         .layer_viewport_off = 4,
+         .clip_off = 4,
+         .uvs_size = 4,
+         .user_size = 0,
+      };
+      struct agx_vdm_state_update_program_info expected;
+      CHECK(agx_g17p_vertex_program_info(AGX_CHIP_G17P, &ci, &expected));
+
+      union {
+         struct agx_g17p_vertex_compile_info ci;
+         struct agx_vdm_state_update_program_info prog;
+      } u;
+      u.ci = ci;
+      CHECK(agx_g17p_vertex_program_info(AGX_CHIP_G17P, &u.ci, &u.prog));
+      if (check_program_info_equal(&u.prog, &expected))
+         return 1;
+
+      /* Nonzero preamble_staging_halfs with has_preamble == false must be
+       * rejected and zero the output program info. */
+      struct agx_g17p_vertex_compile_info bad_ci = ci;
+      bad_ci.preamble_staging_halfs = 16;
+      struct agx_vdm_state_update_program_info bad_prog;
+      memset(&bad_prog, 0xa5, sizeof(bad_prog));
+      CHECK(!agx_g17p_vertex_program_info(AGX_CHIP_G17P, &bad_ci, &bad_prog));
+      const struct agx_vdm_state_update_program_info zero_prog = {0};
+      if (check_program_info_equal(&bad_prog, &zero_prog))
+         return 1;
+
+      /* Aliased invalid input must fail and zero the output. */
+      u.ci = bad_ci;
+      CHECK(!agx_g17p_vertex_program_info(AGX_CHIP_G17P, &u.ci, &u.prog));
+      if (check_program_info_equal(&u.prog, &zero_prog))
+         return 1;
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -750,7 +974,8 @@ main(void)
        check_template_variants_and_selectors() ||
        check_template_ranges_and_rejections() ||
        check_native_draw_template_producer() || check_field_domains() ||
-       check_every_bit_classification() || check_rejections())
+       check_every_bit_classification() || check_rejections() ||
+       check_aliasing_and_preamble_guards())
       return 1;
 
    printf("agx_vdm_state_update_core: %u checks passed\n", checks);
