@@ -2147,9 +2147,21 @@ TEST(AGX3VisionOpts, SharedIndexSortNegativeNonSort)
    ralloc_free(b.shader);
 }
 
+enum shared_sort_j_guard_mode {
+   SHARED_SORT_J_GUARD_NONE,
+   SHARED_SORT_J_GUARD_VALID_NE0,
+   SHARED_SORT_J_GUARD_VALID_K_GE2,
+   SHARED_SORT_J_GUARD_ARBITRARY_FLAG,
+   SHARED_SORT_J_GUARD_INVERTED_EQ0,
+   SHARED_SORT_J_GUARD_WRONG_THRESHOLD_J_GE2,
+   SHARED_SORT_J_GUARD_WRONG_THRESHOLD_K_GE4,
+};
+
 static nir_shader *
 build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
-                               bool unary_swap_cmp, bool vec_bool_bcsel)
+                               bool unary_swap_cmp, bool vec_bool_bcsel,
+                               enum shared_sort_j_guard_mode j_guard =
+                                  SHARED_SORT_J_GUARD_NONE)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "shared_sort");
@@ -2162,6 +2174,8 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
    nir_def *key_base = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 24);
    nir_def *out_addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 8), .range = 24);
    nir_def *n_def = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 16), .range = 24);
+   nir_def *guard_flag =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 20), .range = 24);
    nir_def *wg_x = nir_channel(&b, nir_load_workgroup_id(&b), 0);
 
    nir_if *p_ge2_if = NULL;
@@ -2233,7 +2247,35 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
 
          /* j_loop: for (j = k >> 1; j != 0; j >>= 1) */
          nir_variable *j_var = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
-         nir_store_var(&b, j_var, nir_ushr_imm(&b, kv, 1), 0x1);
+         nir_def *j_init = nir_ushr_imm(&b, kv, 1);
+         nir_store_var(&b, j_var, j_init, 0x1);
+         nir_if *j_guard_if = NULL;
+         if (j_guard != SHARED_SORT_J_GUARD_NONE) {
+            nir_def *gcond = NULL;
+            switch (j_guard) {
+            case SHARED_SORT_J_GUARD_VALID_NE0:
+               gcond = nir_ine_imm(&b, j_init, 0);
+               break;
+            case SHARED_SORT_J_GUARD_VALID_K_GE2:
+               gcond = nir_uge_imm(&b, kv, 2);
+               break;
+            case SHARED_SORT_J_GUARD_ARBITRARY_FLAG:
+               gcond = nir_ine_imm(&b, guard_flag, 0);
+               break;
+            case SHARED_SORT_J_GUARD_INVERTED_EQ0:
+               gcond = nir_ieq_imm(&b, j_init, 0);
+               break;
+            case SHARED_SORT_J_GUARD_WRONG_THRESHOLD_J_GE2:
+               gcond = nir_uge_imm(&b, j_init, 2);
+               break;
+            case SHARED_SORT_J_GUARD_WRONG_THRESHOLD_K_GE4:
+               gcond = nir_uge_imm(&b, kv, 4);
+               break;
+            default:
+               UNREACHABLE("invalid j_guard mode");
+            }
+            j_guard_if = nir_push_if(&b, gcond);
+         }
          nir_loop *j_loop = nir_push_loop(&b);
          {
             nir_def *jv = nir_load_var(&b, j_var);
@@ -2323,6 +2365,8 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
             nir_store_var(&b, j_var, nir_ushr_imm(&b, jv, 1), 0x1);
          }
          nir_pop_loop(&b, j_loop);
+         if (j_guard_if)
+            nir_pop_if(&b, j_guard_if);
 
          nir_store_var(&b, k_var, nir_ishl_imm(&b, kv, 1), 0x1);
       }
@@ -2882,6 +2926,55 @@ TEST(AGX3VisionOpts, SharedIndexSortSplatMovInAddressClone)
    EXPECT_TRUE(agx_nir_opt_shared_index_sort(s));
    nir_validate_shader(s, "shared_index_sort_splat_mov_after");
    ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortValidJGuardRewrites)
+{
+   for (enum shared_sort_j_guard_mode mode :
+        {SHARED_SORT_J_GUARD_VALID_NE0, SHARED_SORT_J_GUARD_VALID_K_GE2}) {
+      SCOPED_TRACE(mode);
+      nir_shader *s = build_shared_index_sort_shader(false, false, false, false, mode);
+      EXPECT_TRUE(agx_nir_opt_shared_index_sort(s));
+      nir_validate_shader(s, "shared_index_sort_valid_j_guard");
+      EXPECT_EQ(s->info.shared_size, 512u);
+      ralloc_free(s);
+   }
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortArbitraryJGuardRefused)
+{
+   /* An optional if wrapping j_loop whose condition is an unrelated predicate
+    * rather than (k >> 1) != 0 must not be dropped by the rewrite. */
+   nir_shader *s = build_shared_index_sort_shader(
+      false, false, false, false, SHARED_SORT_J_GUARD_ARBITRARY_FLAG);
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_arbitrary_j_guard");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortInvertedJGuardRefused)
+{
+   /* An inverted guard `if ((k >> 1) == 0) { j_loop }` must be refused. */
+   nir_shader *s = build_shared_index_sort_shader(
+      false, false, false, false, SHARED_SORT_J_GUARD_INVERTED_EQ0);
+   EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+   nir_validate_shader(s, "shared_index_sort_inverted_j_guard");
+   ralloc_free(s);
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortWrongThresholdJGuardRefused)
+{
+   /* Tighter thresholds like `(k >> 1) >= 2` or `k >= 4` skip the k == 2 sort
+    * stage and are not equivalent to `(k >> 1) != 0`. */
+   for (enum shared_sort_j_guard_mode mode :
+        {SHARED_SORT_J_GUARD_WRONG_THRESHOLD_J_GE2,
+         SHARED_SORT_J_GUARD_WRONG_THRESHOLD_K_GE4}) {
+      SCOPED_TRACE(mode);
+      nir_shader *s = build_shared_index_sort_shader(false, false, false, false, mode);
+      EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
+      nir_validate_shader(s, "shared_index_sort_wrong_threshold_j_guard");
+      ralloc_free(s);
+   }
 }
 
 TEST(AGX3VisionOpts, FoldAlignedLowMaskAndDisjointMaskSum)
