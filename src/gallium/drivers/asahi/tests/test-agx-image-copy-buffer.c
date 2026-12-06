@@ -866,6 +866,12 @@ check_blit_invalid_format_bounds(void)
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_NONE) == PIPE_FORMAT_NONE);
    CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_COUNT) == PIPE_FORMAT_NONE);
    CHECK(agx_g17p_block_buf2img_format((enum pipe_format)-1) == PIPE_FORMAT_NONE);
+   /* Unsupported / zero-initialized ail_pixel_format[] entries must not match
+    * AGX_CHANNELS_R8 (0) and return PIPE_FORMAT_R8_UINT. */
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R3G3B2_UNORM) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_USCALED) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_NV12) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_P010) == PIPE_FORMAT_NONE);
 
    struct ail_layout bad_fmt = {
       .width_px = 64,
@@ -1107,6 +1113,19 @@ check_compute_blit_z_bounds_and_copy_guards(void)
       pctx->resource_copy_region(pctx, b1, 0, 0, 0, 0, b0, 0, &valid_copy);
       CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) != NULL);
       pctx->flush(pctx, NULL, 0);
+
+      /* Positive control: untyped PIPE_BUFFER (PIPE_FORMAT_NONE, as created by
+       * Rusticl) must still record a GPU copy via resource_copy_region(). */
+      struct pipe_resource untyped_templ = buf_templ;
+      untyped_templ.format = PIPE_FORMAT_NONE;
+      struct pipe_resource *u0 = screen->resource_create(screen, &untyped_templ);
+      struct pipe_resource *u1 = screen->resource_create(screen, &untyped_templ);
+      CHECK(u0 && u1);
+      pctx->resource_copy_region(pctx, u1, 0, 0, 0, 0, u0, 0, &valid_copy);
+      CHECK(agx_writer_get(ctx, agx_resource(u1)->bo->handle) != NULL);
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&u1, NULL);
+      pipe_resource_reference(&u0, NULL);
    }
 
    pipe_resource_reference(&b1, NULL);

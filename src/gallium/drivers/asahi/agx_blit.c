@@ -1141,7 +1141,8 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
       assert(dst->format == src->format);
-      if (dst->format != src->format || !agx_pipe_format_valid(dst->format) ||
+      if (dst->format != src->format ||
+          (unsigned)dst->format >= PIPE_FORMAT_COUNT ||
           src_box->x < 0 || src_box->width <= 0 || src_box->height <= 0 ||
           src_box->depth <= 0)
          return;
@@ -2503,6 +2504,7 @@ agx_g17p_block_buf2img_slot(enum pipe_format format,
                             enum pipe_format *tex_out)
 {
    if (!agx_pipe_format_valid(format) ||
+       !ail_is_valid_pixel_format(format) ||
        util_format_is_depth_or_stencil(format) ||
        util_format_is_compressed(format))
       return -1;
