@@ -93,6 +93,32 @@ main(void)
    assert(!accepts(blob.data, blob.size, MESA_SHADER_FRAGMENT));
    blob_finish(&blob);
 
+   /* Compressed round-trip, stage check, truncation and bit-flip refusal. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "nested-compressed");
+      nir_def *v = nir_imm_int(&b, 1);
+      for (unsigned i = 0; i < 64; ++i)
+         v = nir_iadd(&b, v, nir_imm_int(&b, i + 1));
+
+      void *packed = NULL;
+      size_t packed_size = 0;
+      assert(hk_serialize_nested_nir(b.shader, &packed, &packed_size));
+      ralloc_free(b.shader);
+
+      assert(accepts(packed, packed_size, MESA_SHADER_FRAGMENT));
+      assert(!accepts(packed, packed_size, MESA_SHADER_COMPUTE));
+      for (size_t cut = 0; cut < packed_size; ++cut)
+         assert(!accepts(packed, cut, MESA_SHADER_FRAGMENT));
+
+      uint8_t *bytes = packed;
+      bytes[packed_size - 1] ^= 0xff;
+      assert(!accepts(packed, packed_size, MESA_SHADER_FRAGMENT));
+      bytes[packed_size - 1] ^= 0xff;
+      assert(accepts(packed, packed_size, MESA_SHADER_FRAGMENT));
+      free(packed);
+   }
+
    glsl_type_singleton_decref();
    printf("hk_nested_nir: ok\n");
    return 0;

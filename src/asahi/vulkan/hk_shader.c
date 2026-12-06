@@ -59,6 +59,8 @@
 #include "nir.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
+#include "util/compress.h"
+#include "util/crc32.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "nir_deref.h"
@@ -1012,6 +1014,92 @@ struct hk_mesh_fs_twin {
    struct hk_api_shader *shader;
    struct hk_mesh_fs_twin *next;
 };
+
+/* Header for compressed nested NIR blobs stored in hk_api_shader for deferred
+ * twins and inline blending. Magic "ZNIR" exceeds any valid nir_serialize
+ * object-table count so raw uncompressed blobs remain directly accepted. */
+#define HK_NESTED_NIR_COMPRESSED_MAGIC 0x5A4E4952u
+#define HK_NESTED_NIR_MAX_RAW_BYTES (64u * 1024u * 1024u)
+
+struct hk_nested_nir_header {
+   uint32_t magic;
+   uint32_t raw_size;
+   uint32_t stage;
+   uint32_t crc32;
+};
+
+static bool
+hk_pack_nested_nir_bytes(const void *raw, size_t raw_size,
+                         mesa_shader_stage stage, void **out_data,
+                         size_t *out_size)
+{
+   *out_data = NULL;
+   *out_size = 0;
+   if (!raw || !raw_size)
+      return false;
+
+#ifdef HAVE_COMPRESSION
+   if (raw_size <= HK_NESTED_NIR_MAX_RAW_BYTES && raw_size > 256) {
+      const size_t max_comp = util_compress_max_compressed_len(raw_size);
+      uint8_t *buf = malloc(sizeof(struct hk_nested_nir_header) + max_comp);
+      if (buf) {
+         const size_t comp_size = util_compress_deflate(
+            raw, raw_size, buf + sizeof(struct hk_nested_nir_header), max_comp);
+         if (comp_size > 0 &&
+             sizeof(struct hk_nested_nir_header) + comp_size < raw_size) {
+            struct hk_nested_nir_header hdr = {
+               .magic = HK_NESTED_NIR_COMPRESSED_MAGIC,
+               .raw_size = (uint32_t)raw_size,
+               .stage = (uint32_t)stage,
+               .crc32 = util_hash_crc32(
+                  buf + sizeof(struct hk_nested_nir_header), comp_size),
+            };
+            memcpy(buf, &hdr, sizeof(hdr));
+            const size_t total = sizeof(hdr) + comp_size;
+            uint8_t *shrunk = realloc(buf, total);
+            *out_data = shrunk ? shrunk : buf;
+            *out_size = total;
+            return true;
+         }
+         free(buf);
+      }
+   }
+#endif
+
+   void *copy = malloc(raw_size);
+   if (!copy)
+      return false;
+   memcpy(copy, raw, raw_size);
+   *out_data = copy;
+   *out_size = raw_size;
+   return true;
+}
+
+bool
+hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
+                        size_t *out_size)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      *out_data = NULL;
+      *out_size = 0;
+      return false;
+   }
+#ifdef HAVE_COMPRESSION
+   if (blob.size <= HK_NESTED_NIR_MAX_RAW_BYTES && blob.size > 256) {
+      const bool ok = hk_pack_nested_nir_bytes(blob.data, blob.size,
+                                               nir->info.stage, out_data,
+                                               out_size);
+      blob_finish(&blob);
+      return ok;
+   }
+#endif
+   blob_finish_get_buffer(&blob, out_data, out_size);
+   return true;
+}
 
 static enum hk_feature_key
 hk_make_feature_key(const struct vk_features *feats)
@@ -14075,19 +14163,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       (!(key && key->fs.output_interface_later) || g17p_early_z_mono_candidate);
 
    if (preserve_raw_mono) {
-      struct blob blob;
-      blob_init(&blob);
-      nir_serialize(&blob, nir, false);
-      if (!blob.out_of_memory) {
-         shader->g17p_mono_nir = malloc(blob.size);
-         if (shader->g17p_mono_nir) {
-            memcpy(shader->g17p_mono_nir, blob.data, blob.size);
-            shader->g17p_mono_nir_size = blob.size;
-            shader->g17p_mono_key = backend_key;
-            shader->g17p_mono_preoptimized = false;
-         }
+      if (hk_serialize_nested_nir(nir, &shader->g17p_mono_nir,
+                                  &shader->g17p_mono_nir_size)) {
+         shader->g17p_mono_key = backend_key;
+         shader->g17p_mono_preoptimized = false;
       }
-      blob_finish(&blob);
       if (shader->info.fs.m5_inline_sample_shading) {
          if (!shader->g17p_mono_nir) {
             ralloc_free(nir);
@@ -14209,10 +14289,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
    if (capture_g17p_preopt_mono) {
       if (compiled && mono_blob.size && !mono_blob.out_of_memory) {
-         shader->g17p_mono_nir = malloc(mono_blob.size);
-         if (shader->g17p_mono_nir) {
-            memcpy(shader->g17p_mono_nir, mono_blob.data, mono_blob.size);
-            shader->g17p_mono_nir_size = mono_blob.size;
+         if (hk_pack_nested_nir_bytes(mono_blob.data, mono_blob.size,
+                                      MESA_SHADER_FRAGMENT,
+                                      &shader->g17p_mono_nir,
+                                      &shader->g17p_mono_nir_size)) {
             shader->g17p_mono_postopt_nir = post_opt_mono;
             post_opt_mono = NULL;
             shader->g17p_mono_key = backend_key;
@@ -15258,26 +15338,14 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
    if (!src)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   struct blob blob;
-   blob_init(&blob);
-   nir_serialize(&blob, nir, false);
-   if (blob.out_of_memory) {
-      blob_finish(&blob);
+   if (!hk_serialize_nested_nir(nir, &src->nir, &src->nir_size)) {
       free(src);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
-   blob_finish_get_buffer(&blob, &src->nir, &src->nir_size);
 
    if (lr_nir && lr_info && lr_info->ia_mask) {
-      struct blob lr_blob;
-      blob_init(&lr_blob);
-      nir_serialize(&lr_blob, lr_nir, false);
-      if (!lr_blob.out_of_memory) {
-         blob_finish_get_buffer(&lr_blob, &src->lr_nir, &src->lr_nir_size);
+      if (hk_serialize_nested_nir(lr_nir, &src->lr_nir, &src->lr_nir_size))
          src->lr_info = *lr_info;
-      } else {
-         blob_finish(&lr_blob);
-      }
    }
    src->has_input_attachments = has_input_attachments;
 
@@ -15307,9 +15375,41 @@ nir_shader *
 hk_deserialize_nested_nir(void *mem_ctx, const void *data, size_t size,
                           mesa_shader_stage stage)
 {
+   void *uncompressed = NULL;
+   const void *nir_data = data;
+   size_t nir_size = size;
+
+#ifdef HAVE_COMPRESSION
+   if (size >= sizeof(struct hk_nested_nir_header)) {
+      struct hk_nested_nir_header hdr;
+      memcpy(&hdr, data, sizeof(hdr));
+      if (hdr.magic == HK_NESTED_NIR_COMPRESSED_MAGIC) {
+         const size_t comp_size = size - sizeof(hdr);
+         const uint8_t *comp = (const uint8_t *)data + sizeof(hdr);
+         if (!comp_size || !hdr.raw_size ||
+             hdr.raw_size > HK_NESTED_NIR_MAX_RAW_BYTES ||
+             hdr.stage != (uint32_t)stage ||
+             util_hash_crc32(comp, comp_size) != hdr.crc32)
+            return NULL;
+
+         uncompressed = malloc(hdr.raw_size);
+         if (!uncompressed)
+            return NULL;
+         if (!util_compress_inflate(comp, comp_size, uncompressed,
+                                    hdr.raw_size)) {
+            free(uncompressed);
+            return NULL;
+         }
+         nir_data = uncompressed;
+         nir_size = hdr.raw_size;
+      }
+   }
+#endif
+
    struct blob_reader reader;
-   blob_reader_init(&reader, data, size);
+   blob_reader_init(&reader, nir_data, nir_size);
    nir_shader *nir = nir_deserialize(mem_ctx, &agx_nir_options, &reader);
+   free(uncompressed);
    if (nir && (reader.overrun || reader.current != reader.end ||
                nir->info.stage != stage || !nir_shader_get_entrypoint(nir))) {
       ralloc_free(nir);
@@ -15326,6 +15426,20 @@ hk_deserialize_nested_nir(void *mem_ctx, const void *data, size_t size,
 static bool
 hk_nested_nir_valid(const void *data, size_t size, mesa_shader_stage stage)
 {
+#ifdef HAVE_COMPRESSION
+   if (size >= sizeof(struct hk_nested_nir_header)) {
+      struct hk_nested_nir_header hdr;
+      memcpy(&hdr, data, sizeof(hdr));
+      if (hdr.magic == HK_NESTED_NIR_COMPRESSED_MAGIC) {
+         const size_t comp_size = size - sizeof(hdr);
+         const uint8_t *comp = (const uint8_t *)data + sizeof(hdr);
+         return comp_size > 0 && hdr.raw_size > 0 &&
+                hdr.raw_size <= HK_NESTED_NIR_MAX_RAW_BYTES &&
+                hdr.stage == (uint32_t)stage &&
+                util_hash_crc32(comp, comp_size) == hdr.crc32;
+      }
+   }
+#endif
    nir_shader *nir = hk_deserialize_nested_nir(NULL, data, size, stage);
    ralloc_free(nir);
    return nir != NULL;
@@ -16673,16 +16787,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       need_post_tex = true;
       lower_sparse_texel = true;
    } else if (deferred_sparse_bda) {
-      struct blob blob;
-      blob_init(&blob);
-      nir_serialize(&blob, nir, false);
-      if (blob.out_of_memory) {
-         blob_finish(&blob);
+      if (!hk_serialize_nested_nir(nir, &sparse_bda_nir,
+                                   &sparse_bda_nir_size)) {
          ralloc_free(lr_nir);
          ralloc_free(nir);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
-      blob_finish_get_buffer(&blob, &sparse_bda_nir, &sparse_bda_nir_size);
       hk_lower_nir_post_sparse(dev, nir, info->robustness, false);
       lower_sparse_texel = false;
       need_post_tex = true;
@@ -16708,17 +16818,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                lower_sparse_texel, false);
          min_lod_emulating = true;
       } else {
-         struct blob blob;
-         blob_init(&blob);
-         nir_serialize(&blob, nir, false);
-         if (blob.out_of_memory) {
-            blob_finish(&blob);
+         if (!hk_serialize_nested_nir(nir, &min_lod_nir, &min_lod_nir_size)) {
             free(sparse_bda_nir);
             ralloc_free(lr_nir);
             ralloc_free(nir);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
-         blob_finish_get_buffer(&blob, &min_lod_nir, &min_lod_nir_size);
          hk_lower_nir_post_tex(dev, nir, info->robustness, false,
                                lower_sparse_texel, false);
       }
@@ -16740,18 +16845,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       nir_shader_intrinsics_pass(nir, hk_fs_reads_primitive_input,
                                  nir_metadata_all, &reads_primitive_input);
    if (reads_primitive_input) {
-      struct blob blob;
-      blob_init(&blob);
-      nir_serialize(&blob, nir, false);
-      if (blob.out_of_memory) {
-         blob_finish(&blob);
+      if (!hk_serialize_nested_nir(nir, &mesh_nir, &mesh_nir_size)) {
          free(sparse_bda_nir);
          free(min_lod_nir);
          ralloc_free(lr_nir);
          ralloc_free(nir);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
-      blob_finish_get_buffer(&blob, &mesh_nir, &mesh_nir_size);
    }
    /* M5 mesh shaders export per-primitive words on private vertices. */
    if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -16767,9 +16867,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * and keep this NIR to compile the emulating twin from. A shader whose
     * emulation lost the shape it was built with keeps it. On AGX2, shaders
     * whose layout permits late sampled/sampler descriptor updates keep the
-    * emulation in so already-recorded command buffers remain valid. */
+    * emulation in so already-recorded command buffers remain valid. When
+    * min_lod_nir was already saved right before texture lowering,
+    * hk_border_twin() derives its NIR from min_lod_source instead of keeping
+    * a second copy here. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
+   bool need_border_source = false;
    bool border_emulating = false;
    const bool allow_lazy_border =
       agx_chip_native_or_m5(dev->dev.chip) ||
@@ -16788,11 +16892,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (twin_of || p_atomic_read(&pdev->border_emulation)) {
             border_emulating = true;
          } else {
-            struct blob blob;
-            blob_init(&blob);
-            nir_serialize(&blob, nir, false);
-            if (blob.out_of_memory) {
-               blob_finish(&blob);
+            need_border_source = true;
+            if (!min_lod_nir &&
+                !hk_serialize_nested_nir(nir, &border_nir, &border_nir_size)) {
                util_dynarray_fini(&ifs);
                free(sparse_bda_nir);
                free(min_lod_nir);
@@ -16801,7 +16903,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                ralloc_free(nir);
                return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
             }
-            blob_finish_get_buffer(&blob, &border_nir, &border_nir_size);
             hk_drop_border_emulation(&ifs);
          }
       }
@@ -16842,11 +16943,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    size_t fbl_nir_size = 0;
    if (info->stage == MESA_SHADER_FRAGMENT && !mesh_fs &&
        key_tmp.fs.dynamic_zs_self_dep && !key_tmp.fs.zs_self_dep) {
-      struct blob blob;
-      blob_init(&blob);
-      nir_serialize(&blob, nir, false);
-      if (blob.out_of_memory) {
-         blob_finish(&blob);
+      if (!hk_serialize_nested_nir(nir, &fbl_nir, &fbl_nir_size)) {
          free(border_nir);
          free(sparse_bda_nir);
          free(min_lod_nir);
@@ -16855,7 +16952,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          ralloc_free(nir);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
-      blob_finish_get_buffer(&blob, &fbl_nir, &fbl_nir_size);
    }
 
    /* Per-primitive inputs read zero without a mesh shader's records: a mesh
@@ -16937,7 +17033,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                        ? dev->vk.enabled_features.depthClipControl
                        : hk_clip_m1_1(dev, features);
 
-   if (border_nir) {
+   if (need_border_source) {
       obj->border_source = hk_compile_source_create(
          border_nir, border_nir_size, &key_tmp, has_key, info, features,
          static_set_mask);
@@ -16974,7 +17070,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (!obj->fbl_source)
          free(fbl_nir);
    }
-   if ((border_nir && !obj->border_source) ||
+   if ((need_border_source && !obj->border_source) ||
        (min_lod_nir && !obj->min_lod_source) ||
        (sparse_bda_nir && !obj->sparse_bda_source) ||
        (mesh_nir && !obj->mesh_source) ||
@@ -17901,8 +17997,19 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 enum hk_twin_kind twin_kind, struct hk_api_shader **built)
 {
    *built = NULL;
-   nir_shader *nir =
-      hk_deserialize_nested_nir(NULL, src->nir, src->nir_size, obj->vk.stage);
+   nir_shader *nir = NULL;
+   if (src->nir) {
+      nir = hk_deserialize_nested_nir(NULL, src->nir, src->nir_size,
+                                      obj->vk.stage);
+   } else if (src == obj->border_source && obj->min_lod_source &&
+              obj->min_lod_source->nir) {
+      nir = hk_deserialize_nested_nir(NULL, obj->min_lod_source->nir,
+                                      obj->min_lod_source->nir_size,
+                                      obj->vk.stage);
+      if (nir)
+         hk_lower_nir_post_tex(dev, nir, &src->robustness, false,
+                               obj->sparse_bda_source == NULL, false);
+   }
    if (!nir)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -19724,7 +19831,8 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
 
 static VkResult
 hk_border_source_deserialize(struct hk_border_source **out,
-                             struct blob_reader *blob, mesa_shader_stage stage)
+                             struct blob_reader *blob, mesa_shader_stage stage,
+                             bool allow_empty_nir)
 {
    struct hk_border_source *src = calloc(1, sizeof(*src));
    if (!src)
@@ -19739,6 +19847,15 @@ hk_border_source_deserialize(struct hk_border_source **out,
    src->set_layout_count = blob_read_uint32(blob);
    src->static_set_mask = blob_read_uint8(blob);
    src->nir_size = blob_read_uint32(blob);
+   if (src->nir_size == 0) {
+      if (blob->overrun || !allow_empty_nir) {
+         free(src);
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      }
+      simple_mtx_init(&src->lock, mtx_plain);
+      *out = src;
+      return VK_SUCCESS;
+   }
    const void *nir = blob_read_bytes(blob, src->nir_size);
    if (blob->overrun || !hk_nested_nir_valid(nir, src->nir_size, stage)) {
       free(src);
@@ -20486,8 +20603,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
 
    if (has_border_source) {
-      VkResult result =
-         hk_border_source_deserialize(&obj->border_source, blob, stage);
+      VkResult result = hk_border_source_deserialize(&obj->border_source, blob,
+                                                     stage, has_min_lod_source);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -20496,7 +20613,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_mesh_source) {
       VkResult result =
-         hk_border_source_deserialize(&obj->mesh_source, blob, stage);
+         hk_border_source_deserialize(&obj->mesh_source, blob, stage, false);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -20505,7 +20622,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_fbl_source) {
       VkResult result =
-         hk_border_source_deserialize(&obj->fbl_source, blob, stage);
+         hk_border_source_deserialize(&obj->fbl_source, blob, stage, false);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -20514,7 +20631,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_min_lod_source) {
       VkResult result =
-         hk_border_source_deserialize(&obj->min_lod_source, blob, stage);
+         hk_border_source_deserialize(&obj->min_lod_source, blob, stage, false);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -20522,8 +20639,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
 
    if (has_sparse_bda_source) {
-      VkResult result =
-         hk_border_source_deserialize(&obj->sparse_bda_source, blob, stage);
+      VkResult result = hk_border_source_deserialize(&obj->sparse_bda_source,
+                                                     blob, stage, false);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -20696,13 +20813,18 @@ static struct hk_border_source *
 hk_border_source_clone(const struct hk_border_source *from)
 {
    struct hk_border_source *src = calloc(1, sizeof(*src));
-   void *nir = src ? malloc(from->nir_size) : NULL;
-   if (!nir) {
-      free(src);
+   if (!src)
       return NULL;
+   void *nir = NULL;
+   if (from->nir_size) {
+      nir = malloc(from->nir_size);
+      if (!nir) {
+         free(src);
+         return NULL;
+      }
+      memcpy(nir, from->nir, from->nir_size);
    }
    *src = *from;
-   memcpy(nir, from->nir, from->nir_size);
    src->nir = nir;
    src->twin = NULL;
    simple_mtx_init(&src->lock, mtx_plain);
@@ -21371,7 +21493,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       blob_write_uint32(blob, sources[i]->set_layout_count);
       blob_write_uint8(blob, sources[i]->static_set_mask);
       blob_write_uint32(blob, sources[i]->nir_size);
-      blob_write_bytes(blob, sources[i]->nir, sources[i]->nir_size);
+      if (sources[i]->nir_size)
+         blob_write_bytes(blob, sources[i]->nir, sources[i]->nir_size);
    }
 
    if (obj->byte_stencil) {

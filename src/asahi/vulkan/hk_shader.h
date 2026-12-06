@@ -690,6 +690,11 @@ struct hk_api_shader {
    struct hk_shader variants[];
 };
 
+/* Serialize NIR that a shader keeps in a blob of its own, compressing when
+ * smaller. Caller owns *out_data (free()). */
+bool hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
+                             size_t *out_size);
+
 /* Deserialize NIR that a shader keeps in a blob of its own (from the shader
  * binary or the cache) to build from later. NULL unless the blob holds exactly
  * one shader of `stage` with an entrypoint. */
