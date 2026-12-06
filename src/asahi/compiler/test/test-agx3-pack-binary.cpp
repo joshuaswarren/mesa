@@ -238,6 +238,102 @@ TEST_F(AGX3PackBinary, InPlaceNotWaitingOnTwoSlotsPacks)
    EXPECT_FALSE(pack(b).empty());
 }
 
+TEST_F(AGX3PackBinary, BittestSelectRetiresMultiSlotWaits)
+{
+   for (bool negate : {false, true}) {
+      SCOPED_TRACE(negate);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index quad = agx_register(94, AGX_SIZE_32);
+      const agx_index a = agx_register(90, AGX_SIZE_32);
+      const agx_index c = agx_register(92, AGX_SIZE_32);
+      const agx_index dst = agx_register(98, AGX_SIZE_32);
+
+      /* Three coherent device loads stay on distinct scoreboard slots (not
+       * batched), giving bittest_select_agx3 a 3-slot wait that ep 22/27
+       * cannot carry natively without retiring the extra slots. */
+      agx_instr *l0 = agx_device_load_to(b, quad, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l0->coherent = true;
+      agx_instr *l1 = agx_device_load_to(b, a, base, agx_immediate(4),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l1->coherent = true;
+      agx_instr *l2 = agx_device_load_to(b, c, base, agx_immediate(8),
+                                         AGX_FORMAT_I32, 1, 0, false);
+      l2->coherent = true;
+      agx_bittest_select_agx3_to(b, dst, quad, negate ? agx_neg(a) : a, c, 1);
+      agx_device_store(b, dst, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+
+      /* Both retired slots (bit 0 for quad, bit 1 for a) must emit single-bit
+       * 32-bit identity carriers before bittest_select_agx3 carries bit 2. */
+      const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+      const uint16_t s0[] = {(uint16_t)quad.value, (uint16_t)quad.value};
+      const uint16_t s1[] = {(uint16_t)a.value, (uint16_t)a.value};
+      uint8_t id0[AGX3_ALU_MAX_LENGTH], id1[AGX3_ALU_MAX_LENGTH];
+      uint8_t len0 = 0, len1 = 0;
+      ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                   quad.value, s0, hints, 1u << 0, id0, &len0));
+      ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                   a.value, s1, hints, 1u << 1, id1, &len1));
+      EXPECT_NE(std::search(code.begin(), code.end(), id0, id0 + len0),
+                code.end());
+      EXPECT_NE(std::search(code.begin(), code.end(), id1, id1 + len1),
+                code.end());
+   }
+}
+
+TEST_F(AGX3PackBinary, BittestSelectSplitHalfProducersNarrowCarrier)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   const agx_index base = agx_register(8, AGX_SIZE_64);
+   const agx_index quad = agx_register(94, AGX_SIZE_32);
+   const agx_index a_lo = agx_register(90, AGX_SIZE_16);
+   const agx_index a_hi = agx_register(91, AGX_SIZE_16);
+   const agx_index a = agx_register(90, AGX_SIZE_32);
+   const agx_index c = agx_register(92, AGX_SIZE_32);
+   const agx_index dst = agx_register(98, AGX_SIZE_32);
+
+   /* Two independent coherent 16-bit loads write the two halves of 32-bit `a`
+    * on distinct scoreboard slots (slot 1 -> h90, slot 2 -> h91). Retiring
+    * slot 1 must emit a 16-bit carrier on h90 alone, never a 32-bit carrier
+    * touching h91 while slot 2 is still pending. */
+   agx_instr *l0 = agx_device_load_to(b, a_lo, base, agx_immediate(0),
+                                      AGX_FORMAT_I16, 1, 0, false);
+   l0->coherent = true;
+   agx_instr *l1 = agx_device_load_to(b, a_hi, base, agx_immediate(2),
+                                      AGX_FORMAT_I16, 1, 0, false);
+   l1->coherent = true;
+   agx_bittest_select_agx3_to(b, dst, quad, a, c, 1);
+   agx_device_store(b, dst, base, agx_immediate(16),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty());
+
+   const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   const uint16_t s_lo[] = {(uint16_t)a_lo.value, (uint16_t)a_lo.value};
+   uint8_t id16[AGX3_ALU_MAX_LENGTH], id32[AGX3_ALU_MAX_LENGTH];
+   uint8_t len16 = 0, len32 = 0;
+   ASSERT_TRUE(agx3_alu_bit_reg16(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                  a_lo.value, s_lo, hints, 1u << 0, id16, &len16));
+   ASSERT_TRUE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND,
+                                a.value, s_lo, hints, 1u << 0, id32, &len32));
+   EXPECT_NE(std::search(code.begin(), code.end(), id16, id16 + len16),
+             code.end());
+   EXPECT_EQ(std::search(code.begin(), code.end(), id32, id32 + len32),
+             code.end());
+}
+
 TEST_F(AGX3PackBinary, MeshExportFenceDrainsBothPendingR0Halves)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
