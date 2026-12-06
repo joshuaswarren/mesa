@@ -65,7 +65,8 @@ struct agx_hal200_draw_state {
    uint32_t conservative_depth;
    bool early_fragment_tests;
    bool fragment_writes_memory;
-   /* Driver policy: Gallium never sets thread-invariant resources. */
+   /* Thread-invariant spill and staging storage for a fragment constant
+    * program (shared by Borealis and Gallium). */
    bool fragment_ti_resources;
    uint32_t fragment_ti_spill_bytes;
    uint32_t fragment_ti_largest_ipr_bytes;
