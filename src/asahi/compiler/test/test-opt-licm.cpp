@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <chrono>
+#include <vector>
 #include <gtest/gtest.h>
 #include "agx_debug.h"
 #include "agx_test.h"
@@ -1411,5 +1413,391 @@ TEST(OptLicm, Agx3bOrderedMrtRespects16HalfHighGprFloor)
 
    EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 160, 160));
    EXPECT_EQ(count_uniform_mov(b2), 1u);
+   ralloc_free(mem);
+}
+
+namespace {
+
+struct LivenessSnapshot {
+   struct BlockSnap {
+      std::vector<bool> live_in;
+      std::vector<bool> live_out;
+      std::vector<bool> kills;
+   };
+   std::vector<BlockSnap> blocks;
+};
+
+LivenessSnapshot
+capture_liveness(const agx_context *ctx)
+{
+   LivenessSnapshot snap;
+   agx_foreach_block(ctx, block) {
+      LivenessSnapshot::BlockSnap bs;
+      bs.live_in.resize(ctx->alloc, false);
+      bs.live_out.resize(ctx->alloc, false);
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+         if (v < ctx->alloc)
+            bs.live_in[v] = true;
+      }
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+         if (v < ctx->alloc)
+            bs.live_out[v] = true;
+      }
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_src(I, s)
+            bs.kills.push_back(I->src[s].kill);
+      }
+      snap.blocks.push_back(std::move(bs));
+   }
+   return snap;
+}
+
+void
+expect_liveness_matches_fresh(agx_context *ctx)
+{
+   LivenessSnapshot got = capture_liveness(ctx);
+   agx_compute_liveness(ctx);
+   LivenessSnapshot expected = capture_liveness(ctx);
+
+   ASSERT_EQ(got.blocks.size(), expected.blocks.size());
+   for (size_t bi = 0; bi < got.blocks.size(); ++bi) {
+      EXPECT_EQ(got.blocks[bi].live_in, expected.blocks[bi].live_in)
+         << "live_in mismatch at block slot " << bi;
+      EXPECT_EQ(got.blocks[bi].live_out, expected.blocks[bi].live_out)
+         << "live_out mismatch at block slot " << bi;
+      EXPECT_EQ(got.blocks[bi].kills, expected.blocks[bi].kills)
+         << "src.kill mismatch at block slot " << bi;
+   }
+}
+
+} // namespace
+
+/* Verify that incremental liveness/demand/bank tracking in agx_opt_licm()
+ * matches fresh whole-program liveness bit-for-bit across nested loops,
+ * PACK_SAMPLER_LOD_AGX3 (both killing and preserving its preheader source),
+ * greedy partial hoisting, and escaping merged values. */
+TEST(OptLicm, IncrementalLicmMatchesFreshLivenessAndDemand)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->has_spill_pcopy_reserved = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *outer_hdr = agx_test_block(b->shader);
+   agx_block *inner_pre = agx_test_block(b->shader);
+   agx_block *inner_body = agx_test_block(b->shader);
+   agx_block *outer_latch = agx_test_block(b->shader);
+   agx_block *mid = agx_test_block(b->shader);
+   agx_block *greedy_body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+
+   outer_hdr->loop_header = true;
+   inner_body->loop_header = true;
+   greedy_body->loop_header = true;
+
+   agx_block_add_successor(entry, outer_hdr);
+   agx_block_add_successor(outer_hdr, inner_pre);
+   agx_block_add_successor(inner_pre, inner_body);
+   agx_block_add_successor(inner_body, inner_body);
+   agx_block_add_successor(inner_body, outer_latch);
+   agx_block_add_successor(outer_latch, outer_hdr);
+   agx_block_add_successor(outer_latch, mid);
+   agx_block_add_successor(mid, greedy_body);
+   agx_block_add_successor(greedy_body, greedy_body);
+   agx_block_add_successor(greedy_body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_index coords_reg = agx_register(8, AGX_SIZE_32);
+   coords_reg.channels_m1 = 1;
+   agx_preload_to(b, coords, coords_reg);
+   agx_index lod_entry = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+   b->cursor = agx_after_block(inner_pre);
+   agx_index lod_pre = agx_mov(b, agx_uniform(16, AGX_SIZE_16));
+
+   /* Inner loop: repeated mov_imm, mov u*, and two PACK_SAMPLER_LOD_AGX3
+    * (one consuming lod_pre which dies in inner_pre once hoisted, one
+    * consuming lod_entry defined before inner_pre). */
+   b->cursor = agx_after_block(inner_body);
+   agx_index k1 = agx_mov_imm(b, 32, 0x3333);
+   agx_index k2 = agx_mov_imm(b, 32, 0x3333);
+   agx_index u1 = agx_mov(b, agx_uniform(20, AGX_SIZE_32));
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_pack_sampler_lod_agx3_to(b, p1, lod_pre);
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_pack_sampler_lod_agx3_to(b, p2, lod_entry);
+   agx_index s1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *t1 = agx_texture_sample_to(
+      b, s1, coords, p1, agx_zero(), agx_immediate(0), agx_zero(), agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+      AGX_GATHER_NONE, false);
+   t1->memory_is_packed = true;
+   agx_index s2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *t2 = agx_texture_sample_to(
+      b, s2, coords, p2, agx_zero(), agx_immediate(1), agx_zero(), agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+      AGX_GATHER_NONE, false);
+   t2->memory_is_packed = true;
+   agx_index inner_sum =
+      agx_iadd(b, agx_iadd(b, seed, k1, 0), agx_iadd(b, k2, u1, 0), 0);
+
+   b->cursor = agx_after_block(outer_latch);
+   /* Use k2 outside inner_body (escaping merged value) and another u1 copy. */
+   agx_index u2 = agx_mov(b, agx_uniform(20, AGX_SIZE_32));
+   agx_index outer_sum =
+      agx_iadd(b, agx_iadd(b, inner_sum, k2, 0), u2, 0);
+
+   /* Mid block: peak demand sets the budget tightly so inner_body hoists cleanly
+    * (including its 8-half vec4 sample width) while greedy_body fails batch
+    * hoisting (too many groups) and accepts one repeated group greedily. */
+   b->cursor = agx_after_block(mid);
+   agx_index mid_acc = outer_sum;
+   agx_index mid_live[18];
+   for (unsigned i = 0; i < 18; ++i)
+      mid_live[i] = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   for (unsigned i = 0; i < 18; ++i)
+      mid_acc = agx_iadd(b, mid_acc, mid_live[i], 0);
+
+   b->cursor = agx_after_block(greedy_body);
+   agx_index g_acc = mid_acc;
+   agx_index g_live[15];
+   for (unsigned i = 0; i < 15; ++i)
+      g_live[i] = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   /* High-frequency repeated constant (count = 3) + 5 distinct constants. */
+   agx_index hot1 = agx_mov_imm(b, 32, 0x7777);
+   agx_index hot2 = agx_mov_imm(b, 32, 0x7777);
+   agx_index hot3 = agx_mov_imm(b, 32, 0x7777);
+   g_acc = agx_iadd(b, g_acc, hot1, 0);
+   g_acc = agx_iadd(b, g_acc, hot2, 0);
+   g_acc = agx_iadd(b, g_acc, hot3, 0);
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_index cold = agx_mov_imm(b, 32, 0x8000 + i);
+      g_acc = agx_iadd(b, g_acc, cold, 0);
+   }
+   for (unsigned i = 0; i < 15; ++i)
+      g_acc = agx_iadd(b, g_acc, g_live[i], 0);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, g_acc);
+   agx_unit_test(b, s1);
+   agx_unit_test(b, s2);
+   agx_unit_test(b, lod_entry);
+
+   agx_compute_liveness(b->shader);
+   unsigned base = agx_calc_register_demand(b->shader, false);
+
+   EXPECT_TRUE(agx_opt_licm(b->shader, base, base + 2));
+   expect_liveness_matches_fresh(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), base);
+   /* Inner loop hoisted its constants/packs; greedy_body hoisted hot group. */
+   EXPECT_EQ(count(inner_body, AGX_OPCODE_MOV_IMM), 0u);
+   EXPECT_EQ(count(inner_body, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 0u);
+   EXPECT_LT(count(greedy_body, AGX_OPCODE_MOV_IMM), 8u);
+   ralloc_free(mem);
+}
+
+/* Verify that incremental dominator uniform CSE rejects merging a 64-half
+ * constrained copy into an unconstrained copy already live across a sibling
+ * block whose 64-half bank is full, while accepting an independent safe group
+ * in greedy fallback and leaving liveness exact bit-for-bit. */
+TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->has_spill_pcopy_reserved = true;
+
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b_sib = agx_test_block(b->shader);
+   agx_block *b_use = agx_test_block(b->shader);
+   agx_block *b_merge = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b_sib);
+   agx_block_add_successor(b0, b_use);
+   agx_block_add_successor(b_sib, b_merge);
+   agx_block_add_successor(b_use, b_merge);
+
+   /* b0 defines c0 = mov u0 (used only by ALU in b_sib -> limit 128 on G18G)
+    * and safe0 = mov u2 (safe to merge). Also 27 G18G 64-half-constrained
+    * coords (54 halves + 8 reserved = 62 halves live in b_sib; + width 2 = 64). */
+   b->cursor = agx_after_block(b0);
+   agx_index c0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index safe0 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index coords[27];
+   for (unsigned i = 0; i < 27; ++i)
+      coords[i] = agx_mov(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+
+   /* b_sib uses c0 as plain ALU (so c0 is already live across b_sib) and uses
+    * all 27 64-half coords as G18G texture loads (filling the 64-half bank). */
+   b->cursor = agx_after_block(b_sib);
+   agx_index sib_acc = agx_iadd(b, c0, safe0, 0);
+   for (unsigned i = 0; i < 27; ++i) {
+      agx_index t = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, t, coords[i], agx_immediate(0), agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_null(),
+                          AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_instr *sp = agx_split(b, 4, t);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_null();
+      sib_acc = agx_iadd(b, sib_acc, sp->dest[0], 0);
+   }
+   agx_unit_test(b, sib_acc);
+
+   /* b_use repeats mov u0 as a 64-half-constrained texture coord (merging into
+    * c0 would tighten c0's limit from 128 to 64 and overflow b_sib's 64-half
+    * bank!) AND repeats mov u2 as plain ALU (must still merge via greedy). */
+   b->cursor = agx_after_block(b_use);
+   agx_index c2 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index t2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_load_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
+                       agx_immediate(0), agx_immediate(0), agx_null(),
+                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_instr *sp2 = agx_split(b, 4, t2);
+   sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   for (unsigned c = 1; c < 4; ++c)
+      sp2->dest[c] = agx_null();
+   agx_index safe1 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_unit_test(b, agx_iadd(b, sp2->dest[0], safe1, 0));
+
+   b->cursor = agx_after_block(b_merge);
+   agx_index safe2 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_unit_test(b, safe2);
+
+   EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, 160, 160));
+   expect_liveness_matches_fresh(b->shader);
+   /* c2 in b_use must stay unmerged (1 uniform mov left in b_use), while safe1
+    * and safe2 must both be merged into safe0 (0 uniform movs in b_merge). */
+   EXPECT_EQ(count_uniform_mov(b_use), 1u);
+   EXPECT_EQ(count_uniform_mov(b_merge), 0u);
+   ralloc_free(mem);
+}
+
+/* Negative control for issue #1917: post-spill LICM and dominator uniform CSE
+ * on a large multi-loop compute shader must evaluate trials locally rather than
+ * recomputing whole-program liveness, demand, and bank limits per trial. */
+TEST(OptLicm, LargeMultiLoopPostSpillLicmAndDomCseScaleLocally)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->has_spill_pcopy_reserved = true;
+
+   const unsigned nr_filler_blocks = 120;
+   const unsigned instrs_per_filler = 500;
+   const unsigned nr_loops = 80;
+
+   agx_block *prev_blk = agx_start_block(b->shader);
+   b->cursor = agx_after_block(prev_blk);
+   agx_index base_u = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index acc = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   acc = agx_iadd(b, acc, base_u, 0);
+
+   /* Background body (~60k instructions across 120 blocks with uniform copies
+    * and a 192-half file ceiling matching #1917's large spilling compute
+    * shaders, activating full bank-limit checks and sparse liveness). */
+   for (unsigned fb = 0; fb < nr_filler_blocks; ++fb) {
+      agx_block *blk = agx_test_block(b->shader);
+      agx_block_add_successor(prev_blk, blk);
+      b->cursor = agx_after_block(blk);
+      agx_index u = agx_mov(b, agx_uniform(2 + (fb % 16) * 2, AGX_SIZE_32));
+      acc = agx_iadd(b, acc, u, 0);
+      for (unsigned i = 0; i < instrs_per_filler; ++i)
+         acc = agx_iadd(b, acc, agx_immediate(1), 0);
+      prev_blk = blk;
+   }
+
+   /* 80 sequential loops: even loops hoist cleanly in batch; odd loops exceed
+    * file_regs on batch hoist and trigger greedy fallback trials. */
+   std::vector<agx_block *> hoist_bodies;
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      agx_block *pre = agx_test_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(prev_blk, pre);
+      agx_block_add_successor(pre, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(latch, body);
+
+      b->cursor = agx_after_block(body);
+      if ((l & 1) == 0) {
+         agx_index k1 = agx_mov_imm(b, 32, 0x1000 + l);
+         agx_index k2 = agx_mov_imm(b, 32, 0x1000 + l);
+         agx_index u = agx_mov(b, agx_uniform(64 + (l % 8) * 2, AGX_SIZE_32));
+         acc = agx_iadd(b, acc, agx_iadd(b, k1, k2, 0), 0);
+         acc = agx_iadd(b, acc, u, 0);
+         hoist_bodies.push_back(body);
+      } else {
+         /* Fill near the 192-half ceiling so batch hoist fails and greedy
+          * trials run for repeated constants/uniforms. */
+         agx_index live[87];
+         for (unsigned i = 0; i < 87; ++i)
+            live[i] = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+         for (unsigned g = 0; g < 6; ++g) {
+            agx_index a = agx_mov_imm(b, 32, 0x2000 + l * 16 + g);
+            agx_index c = agx_mov_imm(b, 32, 0x2000 + l * 16 + g);
+            acc = agx_iadd(b, acc, agx_iadd(b, a, c, 0), 0);
+         }
+         for (unsigned i = 0; i < 87; ++i)
+            acc = agx_iadd(b, acc, live[i], 0);
+      }
+
+      agx_block *after = agx_test_block(b->shader);
+      agx_block_add_successor(body, after);
+      prev_blk = after;
+   }
+
+   /* Dominated uniform copies at the tail for agx_opt_cse_uniform_dom(). */
+   agx_block *tail = agx_test_block(b->shader);
+   agx_block_add_successor(prev_blk, tail);
+   b->cursor = agx_after_block(tail);
+   for (unsigned i = 0; i < 16; ++i) {
+      agx_index u = agx_mov(b, agx_uniform(2 + i * 2, AGX_SIZE_32));
+      acc = agx_iadd(b, acc, u, 0);
+   }
+   agx_unit_test(b, acc);
+
+   agx_compute_liveness(b->shader);
+   unsigned base_demand = agx_calc_register_demand(b->shader, false);
+
+   auto t0 = std::chrono::steady_clock::now();
+   bool licm_changed = agx_opt_licm(b->shader, base_demand, base_demand + 2);
+   bool cse_changed =
+      agx_opt_cse_uniform_dom(b->shader, base_demand, base_demand + 2);
+   auto t1 = std::chrono::steady_clock::now();
+   auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+   EXPECT_TRUE(licm_changed);
+   EXPECT_TRUE(cse_changed);
+   for (agx_block *body : hoist_bodies) {
+      EXPECT_EQ(count(body, AGX_OPCODE_MOV_IMM), 0u);
+      EXPECT_EQ(count_uniform_mov(body), 0u);
+   }
+   expect_liveness_matches_fresh(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), base_demand);
+
+   RecordProperty("elapsed_ms", (int)elapsed_ms);
+   /* On unmodified aurora-wip (whole-program liveness + demand + bank limits
+    * per trial), this takes ~2 seconds; with incremental local tracking it
+    * finishes in tens of milliseconds. */
+   EXPECT_LT(elapsed_ms, 750) << "LICM + dom-CSE took " << elapsed_ms << " ms";
    ralloc_free(mem);
 }
