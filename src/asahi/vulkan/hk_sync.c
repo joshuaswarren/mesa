@@ -1801,6 +1801,24 @@ query_cs(struct hk_cmd_buffer *cmd, uint8_t scope)
    hk_sync_flush_stamp_copies(cmd);
    hk_sync_end_cs_if_timestamped(cmd);
 
+   /* A deferred clear can replace its render stream with compute fills.
+    * Take the query dependency after the streams it names are final.
+    */
+   if (unlikely(cmd->state.deferred_clear_count) &&
+       !cmd->state.deferred_clear_flushing && !cmd->state.deferred_clear_hold) {
+      /* Record the fills outside the scope of a query reset. */
+      const uint8_t kind = cmd->sync.kind_override;
+      const bool reset = cmd->state.query_reset_recording;
+      cmd->sync.kind_override = 0;
+      cmd->state.query_reset_recording = false;
+      hk_flush_deferred_clears(cmd);
+      cmd->sync.kind_override = kind;
+      cmd->state.query_reset_recording = reset;
+
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
