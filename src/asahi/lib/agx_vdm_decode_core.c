@@ -18,12 +18,16 @@ bool
 agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
                    struct agx_vdm_decoded_record *record)
 {
-   if (record)
-      memset(record, 0, sizeof(*record));
-
-   if (!bytes || !record || available < sizeof(uint32_t))
+   if (!record)
       return false;
 
+   if (!bytes || available < sizeof(uint32_t)) {
+      memset(record, 0, sizeof(*record));
+      return false;
+   }
+
+   struct agx_vdm_decoded_record staged;
+   memset(&staged, 0, sizeof(staged));
    const uint32_t word0 = agx_load_le32(bytes);
    const uint8_t block_type = word0 >> 29;
 
@@ -32,21 +36,23 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
    if (word0 == AGX_VDM_MESH_STATE_HEADER) {
       if (available < AGX_VDM_MESH_STATE_LENGTH ||
           !agx_vdm_mesh_state_unpack(chip, bytes, AGX_VDM_MESH_STATE_LENGTH,
-                                    &record->data.mesh_state))
-         return false;
-      record->kind = AGX_VDM_RECORD_MESH_STATE;
-      record->length = AGX_VDM_MESH_STATE_LENGTH;
-      record->chip = chip;
+                                    &staged.data.mesh_state))
+         goto fail;
+      staged.kind = AGX_VDM_RECORD_MESH_STATE;
+      staged.length = AGX_VDM_MESH_STATE_LENGTH;
+      staged.chip = chip;
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
    if ((word0 & ~UINT32_C(0xff00)) == AGX_VDM_MESH_DISPATCH_BASE) {
       if (available < AGX_VDM_MESH_DISPATCH_LENGTH ||
           !agx_vdm_mesh_dispatch_unpack(chip, bytes, AGX_VDM_MESH_DISPATCH_LENGTH,
-                                       &record->data.mesh_dispatch))
-         return false;
-      record->kind = AGX_VDM_RECORD_MESH_DISPATCH;
-      record->length = AGX_VDM_MESH_DISPATCH_LENGTH;
-      record->chip = chip;
+                                       &staged.data.mesh_dispatch))
+         goto fail;
+      staged.kind = AGX_VDM_RECORD_MESH_DISPATCH;
+      staged.length = AGX_VDM_MESH_DISPATCH_LENGTH;
+      staged.chip = chip;
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
 
@@ -57,13 +63,14 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if (available < AGX_VDM_PPP_STATE_CORE_LENGTH ||
           !agx_vdm_ppp_state_core_unpack(
              chip, bytes, AGX_VDM_PPP_STATE_CORE_LENGTH, &pointer, &size_words))
-         return false;
+         goto fail;
 
-      record->kind = AGX_VDM_RECORD_PPP_STATE_UPDATE;
-      record->length = AGX_VDM_PPP_STATE_CORE_LENGTH;
-      record->chip = chip;
-      record->data.ppp_state_update.pointer = pointer;
-      record->data.ppp_state_update.size_words = size_words;
+      staged.kind = AGX_VDM_RECORD_PPP_STATE_UPDATE;
+      staged.length = AGX_VDM_PPP_STATE_CORE_LENGTH;
+      staged.chip = chip;
+      staged.data.ppp_state_update.pointer = pointer;
+      staged.data.ppp_state_update.size_words = size_words;
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
 
@@ -71,11 +78,12 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if (available < AGX_VDM_BARRIER_CORE_LENGTH ||
           !agx_vdm_barrier_core_unpack(chip, bytes,
                                        AGX_VDM_BARRIER_CORE_LENGTH))
-         return false;
+         goto fail;
 
-      record->kind = AGX_VDM_RECORD_BARRIER;
-      record->length = AGX_VDM_BARRIER_CORE_LENGTH;
-      record->chip = chip;
+      staged.kind = AGX_VDM_RECORD_BARRIER;
+      staged.length = AGX_VDM_BARRIER_CORE_LENGTH;
+      staged.chip = chip;
+      memcpy(record, &staged, sizeof(*record));
       return true;
 
    case 2: {
@@ -108,22 +116,23 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if ((unsigned)is_state_update + (unsigned)is_indirect_indexed +
              (unsigned)is_tessellation_state !=
           1)
-         return false;
+         goto fail;
 
-      record->chip = chip;
+      staged.chip = chip;
       if (is_tessellation_state) {
-         record->kind = AGX_VDM_RECORD_TESSELLATION_STATE;
-         record->length = AGX_VDM_TESSELLATION_STATE_LENGTH;
-         record->data.tessellation_state = tessellation_state;
+         staged.kind = AGX_VDM_RECORD_TESSELLATION_STATE;
+         staged.length = AGX_VDM_TESSELLATION_STATE_LENGTH;
+         staged.data.tessellation_state = tessellation_state;
       } else if (is_state_update) {
-         record->kind = AGX_VDM_RECORD_STATE_UPDATE;
-         record->length = AGX_VDM_STATE_UPDATE_LENGTH;
-         record->data.state_update = state_update;
+         staged.kind = AGX_VDM_RECORD_STATE_UPDATE;
+         staged.length = AGX_VDM_STATE_UPDATE_LENGTH;
+         staged.data.state_update = state_update;
       } else {
-         record->kind = AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED;
-         record->length = (uint8_t)indirect_indexed_length;
-         record->data.index_list_indirect_indexed = indirect_indexed;
+         staged.kind = AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED;
+         staged.length = (uint8_t)indirect_indexed_length;
+         staged.data.index_list_indirect_indexed = indirect_indexed;
       }
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
 
@@ -157,22 +166,23 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if ((unsigned)is_indexed + (unsigned)is_nonindexed +
              (unsigned)is_indirect_nonindexed !=
           1)
-         return false;
+         goto fail;
 
-      record->chip = chip;
+      staged.chip = chip;
       if (is_indexed) {
-         record->kind = AGX_VDM_RECORD_INDEX_LIST_INDEXED;
-         record->length = (uint8_t)indexed_length;
-         record->data.index_list_indexed = indexed;
+         staged.kind = AGX_VDM_RECORD_INDEX_LIST_INDEXED;
+         staged.length = (uint8_t)indexed_length;
+         staged.data.index_list_indexed = indexed;
       } else if (is_nonindexed) {
-         record->kind = AGX_VDM_RECORD_INDEX_LIST_NONINDEXED;
-         record->length = (uint8_t)nonindexed_length;
-         record->data.index_list_nonindexed = nonindexed;
+         staged.kind = AGX_VDM_RECORD_INDEX_LIST_NONINDEXED;
+         staged.length = (uint8_t)nonindexed_length;
+         staged.data.index_list_nonindexed = nonindexed;
       } else {
-         record->kind = AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED;
-         record->length = (uint8_t)indirect_nonindexed_length;
-         record->data.index_list_indirect_nonindexed = indirect_nonindexed;
+         staged.kind = AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED;
+         staged.length = (uint8_t)indirect_nonindexed_length;
+         staged.data.index_list_indirect_nonindexed = indirect_nonindexed;
       }
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
 
@@ -181,12 +191,13 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if (available < AGX_VDM_STREAM_LINK_CORE_LENGTH ||
           !agx_vdm_stream_link_core_unpack(
              chip, bytes, AGX_VDM_STREAM_LINK_CORE_LENGTH, &target))
-         return false;
+         goto fail;
 
-      record->kind = AGX_VDM_RECORD_STREAM_LINK;
-      record->length = AGX_VDM_STREAM_LINK_CORE_LENGTH;
-      record->chip = chip;
-      record->data.stream_link.target = target;
+      staged.kind = AGX_VDM_RECORD_STREAM_LINK;
+      staged.length = AGX_VDM_STREAM_LINK_CORE_LENGTH;
+      staged.chip = chip;
+      staged.data.stream_link.target = target;
+      memcpy(record, &staged, sizeof(*record));
       return true;
    }
 
@@ -194,35 +205,41 @@ agx_vdm_decode_one(enum agx_chip chip, const void *bytes, size_t available,
       if (available >= AGX_VDM_TESSELLATE_DIRECT_LENGTH &&
           agx_vdm_tessellate_direct_unpack(
              chip, bytes, AGX_VDM_TESSELLATE_DIRECT_LENGTH,
-             &record->data.tessellate_direct)) {
-         record->kind = AGX_VDM_RECORD_TESSELLATE_DIRECT;
-         record->length = AGX_VDM_TESSELLATE_DIRECT_LENGTH;
+             &staged.data.tessellate_direct)) {
+         staged.kind = AGX_VDM_RECORD_TESSELLATE_DIRECT;
+         staged.length = AGX_VDM_TESSELLATE_DIRECT_LENGTH;
       } else if (available >= AGX_VDM_TESSELLATE_INDIRECT_CORE_LENGTH &&
                  agx_vdm_tessellate_indirect_unpack(
                     chip, bytes, AGX_VDM_TESSELLATE_INDIRECT_CORE_LENGTH,
-                    &record->data.tessellate_indirect)) {
-         record->kind = AGX_VDM_RECORD_TESSELLATE_INDIRECT;
-         record->length = AGX_VDM_TESSELLATE_INDIRECT_CORE_LENGTH;
+                    &staged.data.tessellate_indirect)) {
+         staged.kind = AGX_VDM_RECORD_TESSELLATE_INDIRECT;
+         staged.length = AGX_VDM_TESSELLATE_INDIRECT_CORE_LENGTH;
       } else {
-         return false;
+         goto fail;
       }
 
-      record->chip = chip;
+      staged.chip = chip;
+      memcpy(record, &staged, sizeof(*record));
       return true;
 
    case 6:
       if (available < AGX_VDM_STREAM_TERMINATE_CORE_LENGTH ||
           !agx_vdm_stream_terminate_core_unpack(
              chip, bytes, AGX_VDM_STREAM_TERMINATE_CORE_LENGTH))
-         return false;
+         goto fail;
 
-      record->kind = AGX_VDM_RECORD_STREAM_TERMINATE;
-      record->length = AGX_VDM_STREAM_TERMINATE_CORE_LENGTH;
-      record->chip = chip;
+      staged.kind = AGX_VDM_RECORD_STREAM_TERMINATE;
+      staged.length = AGX_VDM_STREAM_TERMINATE_CORE_LENGTH;
+      staged.chip = chip;
+      memcpy(record, &staged, sizeof(*record));
       return true;
 
    case 7:
    default:
-      return false;
+      goto fail;
    }
+
+fail:
+   memset(record, 0, sizeof(*record));
+   return false;
 }
