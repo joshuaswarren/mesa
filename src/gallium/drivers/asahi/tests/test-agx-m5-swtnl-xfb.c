@@ -22,6 +22,8 @@
 #include "compiler/nir/nir_serialize.h"
 #include "draw/draw_context.h"
 #include "draw/draw_private.h"
+#include "draw/draw_vbuf.h"
+#include "tgsi/tgsi_exec.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -1127,6 +1129,482 @@ check_swtnl_null_guards(struct pipe_context *pipe, void *vs)
    CHECK(!agx_swtnl_lower_for_draw(NULL));
 }
 
+/* Negative + positive control: swtnl_map_texture() must validate view->format
+ * before indexing util_format_description() and reject PIPE_BUFFER vs
+ * non-buffer target mismatches instead of union-aliasing u.buf / u.tex. */
+static void
+check_swtnl_tex_format_and_target(struct pipe_context *pipe,
+                                  struct pipe_screen *screen,
+                                  void *orig_vs, void *orig_fs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   void *vs_tex = create_vs_tex_sample(pipe);
+   void *fs_const = create_fs_const(pipe);
+   pipe->bind_vs_state(pipe, vs_tex);
+   pipe->bind_fs_state(pipe, fs_const);
+
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 4,
+      .height0 = 4,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 0,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *tex = screen->resource_create(screen, &templ);
+   CHECK(tex);
+
+   struct pipe_sampler_state samp = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   void *samp_state = pipe->create_sampler_state(pipe, &samp);
+   CHECK(samp_state);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_VERTEX, 0, 1, &samp_state);
+
+   struct pipe_sampler_view sv_tmpl;
+   u_sampler_view_default_template(&sv_tmpl, tex, tex->format);
+   struct pipe_sampler_view *sv =
+      pipe->create_sampler_view(pipe, tex, &sv_tmpl);
+   CHECK(sv);
+   pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   /* Negative control A: out-of-range pipe_format must fail closed without
+    * reading past util_format_descriptions[] (OOB / SIGSEGV). */
+   pipe->flush(pipe, NULL, 0);
+   sv->format = (enum pipe_format)PIPE_FORMAT_COUNT;
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(!ctx->batch || ctx->batch->draws == 0);
+
+   /* Negative control B: PIPE_FORMAT_NONE must fail closed cleanly. */
+   sv->format = PIPE_FORMAT_NONE;
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(!ctx->batch || ctx->batch->draws == 0);
+   sv->format = PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   /* Negative control C: view->target == PIPE_BUFFER on a 2D texture resource
+    * must fail closed instead of union-aliasing u.buf and mapping the 2D
+    * texture through pipe_buffer_map_range(). */
+   pipe->flush(pipe, NULL, 0);
+   sv->target = PIPE_BUFFER;
+   sv->u.buf.offset = 0;
+   sv->u.buf.size = 64;
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(!ctx->batch || ctx->batch->draws == 0);
+
+   /* Positive control: valid 2D texture view still maps and draws cleanly. */
+   sv->target = PIPE_TEXTURE_2D;
+   sv->u.tex.first_level = 0;
+   sv->u.tex.last_level = 0;
+   sv->u.tex.first_layer = 0;
+   sv->u.tex.last_layer = 0;
+   agx_swtnl_draw(ctx, &info, &range);
+   CHECK(ctx->batch && ctx->batch->draws == 1);
+
+   pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_VERTEX, 0, 1,
+                             (void *[]){NULL});
+   pipe_sampler_view_reference(&sv, NULL);
+   pipe->delete_sampler_state(pipe, samp_state);
+   pipe_resource_reference(&tex, NULL);
+   pipe->flush(pipe, NULL, 0);
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_vs_state(pipe, vs_tex);
+   pipe->delete_fs_state(pipe, fs_const);
+}
+
+static unsigned vbuf_probe_calls;
+static void (*vbuf_probe_orig_draw_vbo)(struct pipe_context *,
+                                        const struct pipe_draw_info *,
+                                        unsigned,
+                                        const struct pipe_draw_indirect_info *,
+                                        const struct pipe_draw_start_count_bias *,
+                                        unsigned);
+
+static void
+vbuf_probe_draw_vbo(struct pipe_context *pipe,
+                    const struct pipe_draw_info *info,
+                    unsigned drawid_offset,
+                    const struct pipe_draw_indirect_info *indirect,
+                    const struct pipe_draw_start_count_bias *draws,
+                    unsigned num_draws)
+{
+   vbuf_probe_calls++;
+   vbuf_probe_orig_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                            num_draws);
+}
+
+/* Negative + positive control: swtnl_collect() must reject wrapping
+ * start + count ranges, out-of-range vertex indices, and NULL indices in
+ * draw_elements(), and handle NULL r->vertices safely on primitive switches. */
+static void
+check_swtnl_vbuf_wrap_and_nulls(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   /* Prime ctx->swtnl_render and r->vinfo with one valid draw. */
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(ctx->swtnl_render != NULL);
+
+   struct vbuf_render *render = ctx->swtnl_render;
+   vbuf_probe_calls = 0;
+   vbuf_probe_orig_draw_vbo = pipe->draw_vbo;
+   pipe->draw_vbo = vbuf_probe_draw_vbo;
+
+   /* Allocate and unmap 3 vertices of 32 bytes each. */
+   CHECK(render->allocate_vertices(render, 32, 3));
+   void *vmap = render->map_vertices(render);
+   CHECK(vmap != NULL);
+   memset(vmap, 0, 32 * 3);
+   render->unmap_vertices(render, 0, 2);
+
+   /* Negative control A: wrapping start + count (UINT32_MAX - 1 + 3 wraps to 0)
+    * must be rejected without emitting wrapped indices or flushing a draw. */
+   render->set_primitive(render, MESA_PRIM_TRIANGLES);
+   render->draw_arrays(render, UINT32_MAX - 1u, 3);
+   render->set_primitive(render, MESA_PRIM_LINES);
+   render->draw_arrays(render, UINT32_MAX - 1u, 2);
+   CHECK(vbuf_probe_calls == 0);
+
+   /* Negative control B: draw_elements() with NULL indices must be ignored,
+    * not treated as draw_arrays(0, count). */
+   render->set_primitive(render, MESA_PRIM_TRIANGLES);
+   render->draw_elements(render, NULL, 3);
+   render->set_primitive(render, MESA_PRIM_LINES);
+   render->draw_arrays(render, 100, 2);
+   CHECK(vbuf_probe_calls == 0);
+
+   /* Positive control: valid in-bounds triangles flush cleanly when switching
+    * to lines. */
+   render->set_primitive(render, MESA_PRIM_TRIANGLES);
+   render->draw_arrays(render, 0, 3);
+   render->set_primitive(render, MESA_PRIM_LINES);
+   render->draw_arrays(render, 0, 2);
+   CHECK(vbuf_probe_calls == 1);
+
+   /* Clear accumulated lines cleanly via a normal draw. */
+   pipe->draw_vbo = vbuf_probe_orig_draw_vbo;
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+}
+
+static void *
+create_vs_tgsi_sample_coord_attr(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl tgsi sample coord VS");
+
+   nir_variable *in_coord = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "coord");
+   in_coord->data.location = VERT_ATTRIB_GENERIC0;
+   in_coord->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+   out_pos->data.explicit_xfb_buffer = 1;
+   out_pos->data.xfb.buffer = 0;
+   out_pos->data.xfb.stride = 16;
+   out_pos->data.explicit_offset = 1;
+   out_pos->data.offset = 0;
+
+   nir_def *coord = nir_load_var(&b, in_coord);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_trim_vector(&b, coord, 2));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, coord, 2));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   b.shader->info.num_textures = 1;
+   BITSET_SET(b.shader->info.textures_used, 0);
+   nir_store_var(&b, out_pos, &tex->def, 0xf);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 4;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+      .stream_output = {
+         .num_outputs = 1,
+         .stride = {4, 0, 0, 0},
+         .output = {
+            {
+               .register_index = 0,
+               .start_component = 0,
+               .num_components = 4,
+               .output_buffer = 0,
+               .dst_offset = 0,
+               .stream = 0,
+            },
+         },
+      },
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+/* Negative + positive control: non-LLVM TGSI linear texture sampling
+ * (swtnl_sample_level / swtnl_tgsi_get_samples) must sanitize non-finite or
+ * out-of-int-range coordinates and LODs instead of overflowing (int)floorf()
+ * into INT_MIN and producing NaN or out-of-range linear interpolation weights. */
+static void
+check_swtnl_tgsi_linear_inf_and_nan(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+   struct agx_context *tctx = agx_context(tpipe);
+
+   void *vs_samp = create_vs_tgsi_sample_coord_attr(tpipe);
+   void *fs_const = create_fs_const(tpipe);
+   tpipe->bind_vs_state(tpipe, vs_samp);
+   tpipe->bind_fs_state(tpipe, fs_const);
+
+   struct pipe_vertex_element ve = {
+      .src_offset = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .src_stride = 16,
+      .vertex_buffer_index = 0,
+   };
+   void *velems = tpipe->create_vertex_elements_state(tpipe, 1, &ve);
+   struct pipe_rasterizer_state rast = {
+      .rasterizer_discard = true,
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .clip_halfz = true,
+   };
+   void *rast_state = tpipe->create_rasterizer_state(tpipe, &rast);
+   CHECK(velems && rast_state);
+   tpipe->bind_vertex_elements_state(tpipe, velems);
+   tpipe->bind_rasterizer_state(tpipe, rast_state);
+
+   /* 4x1 RGBA8 texture with distinct texels: R = 64/255, 128/255, 192/255, 255/255. */
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 4,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 0,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *tex = screen->resource_create(screen, &templ);
+   CHECK(tex);
+   const uint8_t pixels[4 * 4] = {
+      64,  0, 0, 255,
+      128, 0, 0, 255,
+      192, 0, 0, 255,
+      255, 0, 0, 255,
+   };
+   struct pipe_box box = {.x = 0, .y = 0, .z = 0, .width = 4, .height = 1, .depth = 1};
+   tpipe->texture_subdata(tpipe, tex, 0, PIPE_MAP_WRITE, &box, pixels,
+                          sizeof(pixels), sizeof(pixels));
+
+   struct pipe_sampler_state samp = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+      .min_lod = 0.0f,
+      .max_lod = 4.0f,
+   };
+   void *samp_state = tpipe->create_sampler_state(tpipe, &samp);
+   CHECK(samp_state);
+   tpipe->bind_sampler_states(tpipe, MESA_SHADER_VERTEX, 0, 1, &samp_state);
+
+   struct pipe_sampler_view sv_tmpl;
+   u_sampler_view_default_template(&sv_tmpl, tex, tex->format);
+   struct pipe_sampler_view *sv =
+      tpipe->create_sampler_view(tpipe, tex, &sv_tmpl);
+   CHECK(sv);
+   tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+   /* 4 vertices (drawn as points):
+    *   v0: +1e20f (huge positive -> must clamp to right edge 1.0f)
+    *   v1: +INFINITY (must clamp to right edge 1.0f, never NaN)
+    *   v2: NAN coord + NAN lod (must produce finite result in [0, 1])
+    *   v3: 0.5f, 0.5f, 0.0f (positive control: exact midpoint (128+192)/(2*255)) */
+   const float coords[4 * 4] = {
+      1e20f,     0.5f, 0.0f, 0.0f,
+      INFINITY,  0.5f, 0.0f, 0.0f,
+      NAN,       NAN,  NAN,  0.0f,
+      0.5f,      0.5f, 0.0f, 0.0f,
+   };
+   struct pipe_resource *vb_rsrc = pipe_buffer_create(
+      screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(coords));
+   struct pipe_resource *xfb = pipe_buffer_create(
+      screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, sizeof(coords));
+   CHECK(vb_rsrc && xfb);
+   pipe_buffer_write(tpipe, vb_rsrc, 0, sizeof(coords), coords);
+   const float zeros[4 * 4] = {0};
+   pipe_buffer_write(tpipe, xfb, 0, sizeof(zeros), zeros);
+
+   struct pipe_vertex_buffer vb = {.buffer.resource = vb_rsrc};
+   tpipe->set_vertex_buffers(tpipe, 1, &vb);
+
+   struct pipe_stream_output_target *so =
+      tpipe->create_stream_output_target(tpipe, xfb, 0, sizeof(coords));
+   CHECK(so);
+   uint32_t off = 0;
+   tpipe->set_stream_output_targets(tpipe, 1, &so, &off, MESA_PRIM_POINTS);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_POINTS,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 4};
+   agx_swtnl_draw(tctx, &info, &range);
+   CHECK(tctx->swtnl_draw != NULL && tctx->swtnl_draw->llvm == NULL);
+   tpipe->flush(tpipe, NULL, 0);
+
+   float out[4 * 4] = {0};
+   pipe_buffer_read(tpipe, xfb, 0, sizeof(out), out);
+
+   /* v0 (+1e20f) and v1 (+Inf) must clamp cleanly to right edge 1.0f. */
+   CHECK(isfinite(out[0]) && fabsf(out[0] - 1.0f) < 0.01f);
+   CHECK(isfinite(out[4]) && fabsf(out[4] - 1.0f) < 0.01f);
+   /* v2 (NaN coord + NaN lod) must remain finite within [0, 1]. */
+   CHECK(isfinite(out[8]) && out[8] >= 0.0f && out[8] <= 1.0f);
+   /* v3 (0.5f positive control) must interpolate pixels 1 and 2 = 160/255. */
+   CHECK(isfinite(out[12]) && fabsf(out[12] - (160.0f / 255.0f)) < 0.01f);
+
+   tpipe->set_stream_output_targets(tpipe, 0, NULL, NULL, MESA_PRIM_POINTS);
+   pipe_so_target_reference(&so, NULL);
+   tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+   tpipe->bind_sampler_states(tpipe, MESA_SHADER_VERTEX, 0, 1, (void *[]){NULL});
+   pipe_sampler_view_reference(&sv, NULL);
+   tpipe->delete_sampler_state(tpipe, samp_state);
+   pipe_resource_reference(&tex, NULL);
+   pipe_resource_reference(&vb_rsrc, NULL);
+   pipe_resource_reference(&xfb, NULL);
+   tpipe->set_vertex_buffers(tpipe, 0, NULL);
+   tpipe->bind_vertex_elements_state(tpipe, NULL);
+   tpipe->bind_rasterizer_state(tpipe, NULL);
+   tpipe->bind_vs_state(tpipe, NULL);
+   tpipe->bind_fs_state(tpipe, NULL);
+   tpipe->delete_vertex_elements_state(tpipe, velems);
+   tpipe->delete_rasterizer_state(tpipe, rast_state);
+   tpipe->delete_vs_state(tpipe, vs_samp);
+   tpipe->delete_fs_state(tpipe, fs_const);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
+/* Negative control: non-LLVM TGSI sampler/buffer callbacks must guard NULL
+ * arguments and signed integer offset overflow without crashing or UB. */
+static void
+check_swtnl_tgsi_null_guards(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+   struct agx_context *tctx = agx_context(tpipe);
+
+   void *vs_samp = create_vs_tgsi_sample_coord_attr(tpipe);
+   void *fs_const = create_fs_const(tpipe);
+   struct pipe_vertex_element ve = {
+      .src_offset = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .src_stride = 16,
+      .vertex_buffer_index = 0,
+   };
+   void *velems = tpipe->create_vertex_elements_state(tpipe, 1, &ve);
+   struct pipe_rasterizer_state rast = {.rasterizer_discard = true};
+   void *rast_state = tpipe->create_rasterizer_state(tpipe, &rast);
+   CHECK(velems && rast_state);
+   tpipe->bind_vs_state(tpipe, vs_samp);
+   tpipe->bind_fs_state(tpipe, fs_const);
+   tpipe->bind_vertex_elements_state(tpipe, velems);
+   tpipe->bind_rasterizer_state(tpipe, rast_state);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_POINTS,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 0};
+   agx_swtnl_draw(tctx, &info, &range);
+   CHECK(tctx->swtnl_draw != NULL && tctx->swtnl_draw->llvm == NULL);
+
+   struct tgsi_buffer *tb = tctx->swtnl_draw->vs.tgsi.buffer;
+   struct tgsi_sampler *ts = tctx->swtnl_draw->vs.tgsi.sampler;
+   CHECK(tb && ts);
+
+   uint32_t sz = 0x5555u;
+   CHECK(tb->lookup(NULL, 0, &sz) == NULL && sz == 0);
+   CHECK(tb->lookup(tb, 0, NULL) == NULL);
+
+   int dims[4] = {1, 2, 3, 4};
+   ts->get_dims(NULL, 0, 0, dims);
+   CHECK(dims[0] == 0 && dims[1] == 0 && dims[2] == 0 && dims[3] == 0);
+   ts->get_dims(ts, 0, 0, NULL);
+
+   int zi[TGSI_QUAD_SIZE] = {INT32_MAX, INT32_MIN, 0, 0};
+   int8_t off[3] = {1, -1, 1};
+   float zf[TGSI_QUAD_SIZE] = {0};
+   float rgba[TGSI_NUM_CHANNELS][TGSI_QUAD_SIZE];
+   memset(rgba, 0x7f, sizeof(rgba));
+   ts->get_texel(NULL, 0, zi, zi, zi, zi, off, rgba);
+   CHECK(rgba[0][0] == 0.0f && rgba[3][3] == 0.0f);
+   ts->get_texel(ts, 0, NULL, zi, zi, zi, off, rgba);
+   ts->get_texel(ts, 0, zi, zi, zi, zi, NULL, rgba);
+   ts->get_texel(ts, 0, zi, zi, zi, zi, off, NULL);
+
+   memset(rgba, 0x7f, sizeof(rgba));
+   ts->get_samples(NULL, 0, 0, zf, zf, zf, NULL, NULL, NULL, off, 0, rgba);
+   CHECK(rgba[0][0] == 0.0f && rgba[3][3] == 0.0f);
+   ts->get_samples(ts, 0, 0, NULL, zf, zf, NULL, NULL, NULL, off, 0, rgba);
+   ts->get_samples(ts, 0, 0, zf, zf, zf, NULL, NULL, NULL, NULL, 0, rgba);
+   ts->get_samples(ts, 0, 0, zf, zf, zf, NULL, NULL, NULL, off, 0, NULL);
+
+   ts->query_lod(ts, 0, 0, zf, zf, zf, NULL, 0, NULL, NULL);
+
+   tpipe->bind_vertex_elements_state(tpipe, NULL);
+   tpipe->bind_rasterizer_state(tpipe, NULL);
+   tpipe->bind_vs_state(tpipe, NULL);
+   tpipe->bind_fs_state(tpipe, NULL);
+   tpipe->delete_vertex_elements_state(tpipe, velems);
+   tpipe->delete_rasterizer_state(tpipe, rast_state);
+   tpipe->delete_vs_state(tpipe, vs_samp);
+   tpipe->delete_fs_state(tpipe, fs_const);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1271,6 +1749,14 @@ main(int argc, char **argv)
          check_swtnl_bad_index_size(pipe);
       else if (!strcmp(argv[1], "--check-swtnl-null-guards"))
          check_swtnl_null_guards(pipe, vs);
+      else if (!strcmp(argv[1], "--check-swtnl-tex-format-and-target"))
+         check_swtnl_tex_format_and_target(pipe, screen, vs, fs);
+      else if (!strcmp(argv[1], "--check-swtnl-vbuf-wrap-and-nulls"))
+         check_swtnl_vbuf_wrap_and_nulls(pipe);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-linear-inf-and-nan"))
+         check_swtnl_tgsi_linear_inf_and_nan(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-null-guards"))
+         check_swtnl_tgsi_null_guards(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -1581,6 +2067,18 @@ main(int argc, char **argv)
 
    /* Case 18: NULL guards across public agx_swtnl_* entry points. */
    check_swtnl_null_guards(pipe, vs);
+
+   /* Case 19: Out-of-range view format and PIPE_BUFFER target mismatch. */
+   check_swtnl_tex_format_and_target(pipe, screen, vs, fs);
+
+   /* Case 20: vbuf_render draw_arrays wraparound and NULL draw_elements. */
+   check_swtnl_vbuf_wrap_and_nulls(pipe);
+
+   /* Case 21: Non-LLVM TGSI linear sampling with huge/Inf/NaN coordinates. */
+   check_swtnl_tgsi_linear_inf_and_nan(screen);
+
+   /* Case 22: Non-LLVM TGSI sampler/buffer NULL guards. */
+   check_swtnl_tgsi_null_guards(screen);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};
