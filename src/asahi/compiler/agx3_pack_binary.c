@@ -8775,7 +8775,11 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
          continue;
 
       const unsigned halves = agx_index_size_16(operand);
-      for (unsigned h = operand.value; h < operand.value + halves; ++h) {
+      assert(halves <= 2);
+      uint8_t half_slot[2] = {0, 0};
+      int match_idx = -1;
+      for (unsigned k = 0; k < halves; ++k) {
+         const unsigned h = operand.value + k;
          for (unsigned j = consumer; j-- > 0;) {
             bool writes = false;
             for (unsigned d = 0; d < sl[j].nr_dsts; ++d)
@@ -8783,12 +8787,26 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
             if (!writes)
                continue;
 
-            if (res[j].slot == slot) {
-               *out = operand;
-               return true;
-            }
+            half_slot[k] = res[j].slot;
+            if (res[j].slot == slot && match_idx < 0)
+               match_idx = (int)k;
             break;
          }
+      }
+
+      if (match_idx >= 0) {
+         bool all_same_slot = true;
+         for (unsigned k = 0; k < halves; ++k)
+            all_same_slot &= half_slot[k] == slot;
+
+         /* Keep the identity carrier strictly within halves produced by
+          * `slot`: a 32-bit operand whose halves come from distinct async
+          * producers must not touch the sibling half while its producer is
+          * still pending on another scoreboard slot. */
+         *out = all_same_slot
+                   ? operand
+                   : agx_register(operand.value + match_idx, AGX_SIZE_16);
+         return true;
       }
    }
 
@@ -19041,6 +19059,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (s)
                   d.negate[s - 1] = I->src[s].neg;
             }
+            /* The 10-byte G17P isel forms (ep 22 / ep 27) carry at most one
+             * scoreboard wait bit. Retire any extra wait slots through operand
+             * identities before encoding. */
+            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index, I,
+                                         &d.wait_mask))
+               AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
             if (!agx3_bittest_encode(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
