@@ -127,6 +127,22 @@ hk_gen1_mesh_exposed(const struct agx_device *dev)
            (dev->params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT));
 }
 
+/* Task/mesh stages reported in requiredSubgroupSizeStages: the hardware
+ * subgroup size is always 32 on both GEN1 mesh chips (G15, G16G, G17P) and
+ * M5, so every exposed task or mesh stage satisfies a required subgroup size
+ * of 32. Task and mesh are gated independently because M5 can expose
+ * meshShader without taskShader when TASK_MESH_STORAGE is absent. */
+static inline VkShaderStageFlags
+hk_required_subgroup_size_mesh_stages(enum agx_chip chip, bool task_shader,
+                                      bool mesh_shader)
+{
+   if (!agx_chip_gen1_mesh(chip) && !agx_chip_g17_m5(chip))
+      return 0;
+
+   return (task_shader ? VK_SHADER_STAGE_TASK_BIT_EXT : 0) |
+          (mesh_shader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0);
+}
+
 /* Native ray tracing on the GEN1 runtime: G17P and G16G, decided from the
  * kernel feature bits. The name predates G16G; the kernel contract is the same
  * on both. */

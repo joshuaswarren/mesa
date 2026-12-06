@@ -73,6 +73,30 @@ main(void)
    assert(!hk_m5_task_record(0));
    assert(hk_m5_task_record(DRM_ASAHI_FEATURE_TASK_MESH_STORAGE));
 
+   /* requiredSubgroupSizeStages includes TASK/MESH for both GEN1 mesh chips
+    * and M5 when the corresponding feature bit is enabled, and omits TASK on
+    * M5 when meshShader is exposed without taskShader. */
+   const VkShaderStageFlags task_and_mesh =
+      VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   static const enum agx_chip subgroup_mesh_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(subgroup_mesh_chips); ++i) {
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   false, false) == 0);
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   false, true) ==
+             VK_SHADER_STAGE_MESH_BIT_EXT);
+      assert(hk_required_subgroup_size_mesh_stages(subgroup_mesh_chips[i],
+                                                   true, true) ==
+             task_and_mesh);
+   }
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G13G, true, true) == 0);
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G14X, true, true) == 0);
+   assert(hk_required_subgroup_size_mesh_stages(AGX_CHIP_G18G, true, true) == 0);
+
    /* Application compute dispatch barrier elision defaults on for every chip
     * sharing the native AGX3 CDM dispatch paths (G15, G16G/G17P HAL200, and
     * M5 G17G/G17S/G17C HAL300), and off on AGX2 and bring-up G18G. */
