@@ -332,6 +332,25 @@ struct arm_cost {
    bool has_const_global;
 };
 
+/* Whether an ALU op may be speculated across an untaken branch or hoisted out
+ * of conditional arms. Integer division/modulo can trap or produce UB on a
+ * zero divisor (or INT_MIN / -1), and nir_instr_can_speculate() admits all ALU
+ * ops unconditionally. */
+static bool
+alu_op_can_speculate(nir_op op)
+{
+   switch (op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return false;
+   default:
+      return true;
+   }
+}
+
 /* Whether every instruction of `block` may run with its if's condition false
  * once its loads are redirected. Adds its instructions, memory reads and
  * loads to redirect to `cost`. */
@@ -345,6 +364,8 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
          break;
 
       case nir_instr_type_alu:
+         if (!alu_op_can_speculate(nir_instr_as_alu(instr)->op))
+            return false;
          cost->count++;
          break;
 
@@ -446,15 +467,17 @@ alu_op_is_commutative_int(nir_op op)
 }
 
 static bool
-same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
-               nir_block *else_block, unsigned depth, unsigned *budget)
+same_pure_expr(nir_def *a, nir_def *b, nir_block *prev_block,
+               nir_block *then_block, nir_block *else_block, unsigned depth,
+               unsigned *budget)
 {
    if (*budget == 0)
       return false;
    (*budget)--;
 
    if (a == b)
-      return def_outside_if_arms(a, then_block, else_block);
+      return def_outside_if_arms(a, then_block, else_block) &&
+             nir_block_dominates(nir_def_block(a), prev_block);
 
    if (depth == 0 || a->bit_size != b->bit_size ||
        a->num_components != b->num_components)
@@ -481,7 +504,8 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
 
    nir_alu_instr *aa = nir_instr_as_alu(ia);
    nir_alu_instr *ab = nir_instr_as_alu(ib);
-   if (aa->op != ab->op || aa->fp_math_ctrl != ab->fp_math_ctrl ||
+   if (!alu_op_can_speculate(aa->op) || aa->op != ab->op ||
+       aa->fp_math_ctrl != ab->fp_math_ctrl ||
        aa->no_signed_wrap != ab->no_signed_wrap ||
        aa->no_unsigned_wrap != ab->no_unsigned_wrap)
       return false;
@@ -491,8 +515,8 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
    for (unsigned i = 0; i < n; ++i) {
       unsigned comps = nir_ssa_alu_instr_src_components(aa, i);
       if (memcmp(aa->src[i].swizzle, ab->src[i].swizzle, comps) != 0 ||
-          !same_pure_expr(aa->src[i].src.ssa, ab->src[i].src.ssa, then_block,
-                          else_block, depth - 1, budget)) {
+          !same_pure_expr(aa->src[i].src.ssa, ab->src[i].src.ssa, prev_block,
+                          then_block, else_block, depth - 1, budget)) {
          direct = false;
          break;
       }
@@ -506,10 +530,10 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
       if (c0 == c1 &&
           memcmp(aa->src[0].swizzle, ab->src[1].swizzle, c0) == 0 &&
           memcmp(aa->src[1].swizzle, ab->src[0].swizzle, c1) == 0 &&
-          same_pure_expr(aa->src[0].src.ssa, ab->src[1].src.ssa, then_block,
-                         else_block, depth - 1, budget) &&
-          same_pure_expr(aa->src[1].src.ssa, ab->src[0].src.ssa, then_block,
-                         else_block, depth - 1, budget))
+          same_pure_expr(aa->src[0].src.ssa, ab->src[1].src.ssa, prev_block,
+                         then_block, else_block, depth - 1, budget) &&
+          same_pure_expr(aa->src[1].src.ssa, ab->src[0].src.ssa, prev_block,
+                         then_block, else_block, depth - 1, budget))
          return true;
    }
 
@@ -571,7 +595,7 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_if *nif = nir_cf_node_as_if(prev_node);
@@ -612,8 +636,8 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
       return false;
 
    unsigned expr_budget = 64;
-   if (!same_pure_expr(ts->src[1].ssa, es->src[1].ssa, then_block, else_block,
-                       8, &expr_budget))
+   if (!same_pure_expr(ts->src[1].ssa, es->src[1].ssa, prev_block, then_block,
+                       else_block, 8, &expr_budget))
       return false;
 
    b->cursor = nir_before_cf_node(&nif->cf_node);
@@ -657,7 +681,7 @@ is_divergent_burst_if(nir_shader *shader, nir_if *nif,
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_block *then_block = nir_if_first_then_block(nif);
@@ -1011,7 +1035,7 @@ flatten_block(nir_builder *b, nir_block *block,
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_if *nif = nir_cf_node_as_if(prev_node);
@@ -1041,6 +1065,7 @@ flatten_block(nir_builder *b, nir_block *block,
    nir_def *cond = nif->condition.ssa;
    b->cursor = nir_after_block(prev_block);
    nir_def *not_cond = nir_inot(b, cond);
+   not_cond->divergent = cond->divergent;
    redirect_loads(b, then_block, cond);
    redirect_loads(b, else_block, not_cond);
 
@@ -1065,8 +1090,11 @@ flatten_block(nir_builder *b, nir_block *block,
             else_def = src->src.ssa;
       }
 
+      const bool divergent = phi->def.divergent;
       b->cursor = nir_after_block(prev_block);
-      nir_def_replace(&phi->def, nir_bcsel(b, cond, then_def, else_def));
+      nir_def *sel = nir_bcsel(b, cond, then_def, else_def);
+      sel->divergent = divergent;
+      nir_def_replace(&phi->def, sel);
    }
 
    nir_cf_node_remove(&nif->cf_node);
@@ -1081,6 +1109,7 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl, nir_metadata_dominance);
       nir_builder b = nir_builder_create(impl);
       bool sunk = false;
       nir_foreach_block_safe(block, impl)
@@ -1089,6 +1118,7 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
          nir_progress(true, impl, nir_metadata_control_flow);
 
       nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance |
                                     nir_metadata_divergence |
                                     nir_metadata_live_defs);
       uint8_t *def_hgprs = calloc(impl->ssa_alloc, sizeof(*def_hgprs));
@@ -1171,7 +1201,7 @@ flatten_short_circuit_uniform_load_block(nir_builder *b, nir_block *block)
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_if *nif = nir_cf_node_as_if(prev_node);
@@ -1269,8 +1299,11 @@ flatten_short_circuit_uniform_load_block(nir_builder *b, nir_block *block)
          else
             else_def = src->src.ssa;
       }
+      const bool divergent = phi->def.divergent;
       b->cursor = nir_after_block(prev_block);
-      nir_def_replace(&phi->def, nir_bcsel(b, cond, then_def, else_def));
+      nir_def *sel = nir_bcsel(b, cond, then_def, else_def);
+      sel->divergent = divergent;
+      nir_def_replace(&phi->def, sel);
    }
 
    nir_cf_node_remove(&nif->cf_node);
@@ -1283,7 +1316,8 @@ agx_nir_opt_flatten_short_circuit_uniform_loads(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_divergence);
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                    nir_metadata_divergence);
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 

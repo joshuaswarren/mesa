@@ -1272,3 +1272,248 @@ TEST_F(FlattenLoadsKeeps, DivergentBurstLeavesMixedSpeculatableConstGlobalGuarde
    nir_validate_shader(b.shader, "burst_mixed_spec_const");
    ralloc_free(b.shader);
 }
+
+TEST_F(FlattenLoadsKeeps, RefusesNonSpeculatableDivModAlu)
+{
+   /* Guarded integer division/modulo must not be speculated out of an if arm
+    * by either agx_nir_opt_flatten_loads() or
+    * agx_nir_opt_flatten_short_circuit_uniform_loads(). */
+   const nir_op ops[] = {
+      nir_op_idiv, nir_op_udiv, nir_op_imod, nir_op_umod, nir_op_irem,
+   };
+   for (nir_op op : ops) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "flatten_divmod_arm");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *denom = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+      nir_def *cond = nir_ine_imm(&b, denom, 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *v = nir_load_global(&b, 1, 32, base, .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_def *q = nir_build_alu2(&b, op, v, denom);
+      nir_push_else(&b, nif);
+      nir_def *z = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_if_phi(&b, q, z), out, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before flatten divmod");
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after flatten divmod");
+      ralloc_free(b.shader);
+   }
+
+   /* Short-circuit uniform-load flattening must likewise refuse div/mod. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "short_circuit_divmod_arm");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+      nir_def *cond = nir_ine_imm(&b, gid, 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *v = nir_load_global(&b, 1, 32, base, .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_def *q = nir_udiv(&b, v, gid);
+      nir_def *ok = nir_ine_imm(&b, q, 0);
+      nir_push_else(&b, nif);
+      nir_def *f = nir_imm_false(&b);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_b2i32(&b, nir_if_phi(&b, ok, f)), out,
+                       .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before short_circuit divmod");
+      EXPECT_FALSE(agx_nir_opt_flatten_short_circuit_uniform_loads(b.shader));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after short_circuit divmod");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(FlattenLoadsKeeps, SinkCommonStoreSharedRefusesDivModAndUnreachable)
+{
+   /* Case 1: sink_common_store_shared() must not hoist an integer division out
+    * of the if arms into the preheader. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink_store_shared_udiv");
+      b.shader->info.shared_size = 256;
+      b.shader->info.shared_element_index_agx = true;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *denom = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+      nir_def *cond = nir_ine_imm(&b, denom, 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *a1 = nir_udiv(&b, gid, denom);
+      nir_store_shared(&b, nir_imm_int(&b, 1), a1, .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_def *a2 = nir_udiv(&b, gid, denom);
+      nir_store_shared(&b, nir_imm_int(&b, 2), a2, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_validate_shader(b.shader, "before sink store_shared udiv");
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after sink store_shared udiv");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: sink_common_store_shared() must not transform an unreachable if
+    * after a no-exit loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink_store_shared_unreachable");
+      b.shader->info.shared_size = 256;
+      b.shader->info.shared_element_index_agx = true;
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = SLOT_COND), 0);
+
+      nir_loop *inf = nir_push_loop(&b);
+      nir_pop_loop(&b, inf);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_store_shared(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, x, 4), .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_store_shared(&b, nir_imm_int(&b, 2), nir_iadd_imm(&b, x, 4), .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_validate_shader(b.shader, "before sink store_shared unreachable");
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after sink store_shared unreachable");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(FlattenLoadsKeeps, ChainedUniformIfsPreserveUniformDivergence)
+{
+   /* Two chained uniform ifs where the first flattened phi feeds the second's
+    * condition must propagate phi->def.divergent (false) onto the replacement
+    * bcsel so the second uniform if is also flattened in the same pass instead
+    * of being misclassified as divergent. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "chained_uniform_ifs");
+   nir_def *base1 = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+   nir_def *base2 = nir_load_preamble(&b, 1, 64, .base = 12);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+   nir_def *ucond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = SLOT_COND), 0);
+
+   nir_if *if1 = nir_push_if(&b, ucond);
+   nir_def *v1 = nir_load_global(&b, 1, 32, base1,
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   nir_def *ok1 = nir_ine_imm(&b, v1, 0);
+   nir_push_else(&b, if1);
+   nir_def *f1 = nir_imm_false(&b);
+   nir_pop_if(&b, if1);
+   nir_def *p1 = nir_if_phi(&b, ok1, f1);
+
+   nir_if *if2 = nir_push_if(&b, p1);
+   nir_def *v2 = nir_load_global(&b, 1, 32, base2,
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   nir_push_else(&b, if2);
+   nir_def *z2 = nir_imm_int(&b, 0);
+   nir_pop_if(&b, if2);
+   nir_def *p2 = nir_if_phi(&b, v2, z2);
+
+   nir_store_global(&b, p2, out, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before chained uniform ifs");
+   EXPECT_TRUE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   EXPECT_EQ(count_ifs(b.shader), 0u);
+   nir_validate_shader(b.shader, "after chained uniform ifs");
+   ralloc_free(b.shader);
+}
+
+TEST_F(FlattenLoadsKeeps, RefusesUnreachableIfAfterTerminatingBranches)
+{
+   /* An unreachable if following an if/else where both arms break out of an
+    * enclosing loop has a non-jump-terminated unreachable preheader and must
+    * not be transformed by sink_common_store_shared() or flattened. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unreachable_after_breaks");
+   b.shader->info.shared_size = 256;
+   b.shader->info.shared_element_index_agx = true;
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+   nir_def *gate = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = SLOT_COND), 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = SLOT_I);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_if *brk_if = nir_push_if(&b, gate);
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, brk_if);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk_if);
+
+   /* Unreachable merge block (no jump at end of this block). */
+   nir_if *dead_if = nir_push_if(&b, gate);
+   nir_def *v = nir_load_global(&b, 1, 32, base,
+                                .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   nir_store_shared(&b, v, nir_iadd_imm(&b, x, 4), .align_mul = 4);
+   nir_push_else(&b, dead_if);
+   nir_store_shared(&b, nir_imm_int(&b, 0), nir_iadd_imm(&b, x, 4), .align_mul = 4);
+   nir_pop_if(&b, dead_if);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before unreachable after breaks");
+   EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+   EXPECT_EQ(count_ifs(b.shader), 2u);
+   nir_validate_shader(b.shader, "after unreachable after breaks");
+   ralloc_free(b.shader);
+}
+
+TEST_F(FlattenLoadsKeeps, RefusesUnreachableIfAfterNoExitLoop)
+{
+   /* An unreachable if after a no-exit loop must not be modified by
+    * agx_nir_opt_flatten_loads() or
+    * agx_nir_opt_flatten_short_circuit_uniform_loads(). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "flatten_unreachable_if");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = SLOT_COND), 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+
+      nir_loop *inf = nir_push_loop(&b);
+      nir_pop_loop(&b, inf);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *v = nir_load_global(&b, 1, 32, base, .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_push_else(&b, nif);
+      nir_def *z = nir_imm_int(&b, 0);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_if_phi(&b, v, z), out, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before flatten unreachable if");
+      EXPECT_FALSE(agx_nir_opt_flatten_loads(b.shader, 64, 4));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after flatten unreachable if");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "short_circuit_unreachable_if");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+
+      nir_loop *inf = nir_push_loop(&b);
+      nir_pop_loop(&b, inf);
+
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, gid, 16));
+      nir_def *v = nir_load_global(&b, 1, 32, base, .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_def *ok = nir_ine_imm(&b, v, 0);
+      nir_push_else(&b, nif);
+      nir_def *f = nir_imm_false(&b);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_b2i32(&b, nir_if_phi(&b, ok, f)), out,
+                       .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before short_circuit unreachable if");
+      EXPECT_FALSE(agx_nir_opt_flatten_short_circuit_uniform_loads(b.shader));
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      nir_validate_shader(b.shader, "after short_circuit unreachable if");
+      ralloc_free(b.shader);
+   }
+}
