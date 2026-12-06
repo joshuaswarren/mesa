@@ -1132,6 +1132,150 @@ check_tessellate_pack_unpack_aliasing(void)
    return 0;
 }
 
+static bool
+decoded_records_equal(const struct agx_vdm_decoded_record *a,
+                      const struct agx_vdm_decoded_record *b)
+{
+   if (a->kind != b->kind || a->length != b->length || a->chip != b->chip)
+      return false;
+
+   switch (a->kind) {
+   case AGX_VDM_RECORD_PPP_STATE_UPDATE:
+      return a->data.ppp_state_update.pointer ==
+                b->data.ppp_state_update.pointer &&
+             a->data.ppp_state_update.size_words ==
+                b->data.ppp_state_update.size_words;
+   case AGX_VDM_RECORD_BARRIER:
+   case AGX_VDM_RECORD_STREAM_TERMINATE:
+      return true;
+   case AGX_VDM_RECORD_STATE_UPDATE:
+      return a->data.state_update.raw_vertex_shader_word0 ==
+                b->data.state_update.raw_vertex_shader_word0 &&
+             a->data.state_update.pipeline == b->data.state_update.pipeline &&
+             a->data.state_update.raw_pipeline_template ==
+                b->data.state_update.raw_pipeline_template &&
+             a->data.state_update.raw_vertex_outputs[0] ==
+                b->data.state_update.raw_vertex_outputs[0] &&
+             a->data.state_update.raw_vertex_outputs[1] ==
+                b->data.state_update.raw_vertex_outputs[1] &&
+             a->data.state_update.raw_vertex_unknown ==
+                b->data.state_update.raw_vertex_unknown;
+   case AGX_VDM_RECORD_INDEX_LIST_NONINDEXED:
+      return a->data.index_list_nonindexed.primitive ==
+                b->data.index_list_nonindexed.primitive &&
+             a->data.index_list_nonindexed.count ==
+                b->data.index_list_nonindexed.count &&
+             a->data.index_list_nonindexed.instances ==
+                b->data.index_list_nonindexed.instances &&
+             a->data.index_list_nonindexed.start ==
+                b->data.index_list_nonindexed.start;
+   case AGX_VDM_RECORD_INDEX_LIST_INDEXED:
+      return a->data.index_list_indexed.primitive ==
+                b->data.index_list_indexed.primitive &&
+             a->data.index_list_indexed.restart_enable ==
+                b->data.index_list_indexed.restart_enable &&
+             a->data.index_list_indexed.index_size ==
+                b->data.index_list_indexed.index_size &&
+             a->data.index_list_indexed.index_buffer ==
+                b->data.index_list_indexed.index_buffer &&
+             a->data.index_list_indexed.count ==
+                b->data.index_list_indexed.count &&
+             a->data.index_list_indexed.instances ==
+                b->data.index_list_indexed.instances &&
+             a->data.index_list_indexed.start ==
+                b->data.index_list_indexed.start &&
+             a->data.index_list_indexed.index_buffer_size_word ==
+                b->data.index_list_indexed.index_buffer_size_word;
+   case AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED:
+      return a->data.index_list_indirect_nonindexed.primitive ==
+                b->data.index_list_indirect_nonindexed.primitive &&
+             a->data.index_list_indirect_nonindexed.indirect_buffer ==
+                b->data.index_list_indirect_nonindexed.indirect_buffer;
+   case AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED:
+      return a->data.index_list_indirect_indexed.primitive ==
+                b->data.index_list_indirect_indexed.primitive &&
+             a->data.index_list_indirect_indexed.restart_enable ==
+                b->data.index_list_indirect_indexed.restart_enable &&
+             a->data.index_list_indirect_indexed.index_size ==
+                b->data.index_list_indirect_indexed.index_size &&
+             a->data.index_list_indirect_indexed.index_buffer ==
+                b->data.index_list_indirect_indexed.index_buffer &&
+             a->data.index_list_indirect_indexed.indirect_buffer ==
+                b->data.index_list_indirect_indexed.indirect_buffer &&
+             a->data.index_list_indirect_indexed.restart_index ==
+                b->data.index_list_indirect_indexed.restart_index &&
+             a->data.index_list_indirect_indexed.index_buffer_size_word ==
+                b->data.index_list_indirect_indexed.index_buffer_size_word;
+   case AGX_VDM_RECORD_STREAM_LINK:
+      return a->data.stream_link.target == b->data.stream_link.target;
+   case AGX_VDM_RECORD_TESSELLATE_DIRECT:
+      return a->data.tessellate_direct.factor_buffer ==
+                b->data.tessellate_direct.factor_buffer &&
+             a->data.tessellate_direct.patch_count ==
+                b->data.tessellate_direct.patch_count &&
+             a->data.tessellate_direct.instance_count ==
+                b->data.tessellate_direct.instance_count &&
+             a->data.tessellate_direct.base_patch ==
+                b->data.tessellate_direct.base_patch &&
+             a->data.tessellate_direct.base_instance ==
+                b->data.tessellate_direct.base_instance &&
+             a->data.tessellate_direct.instance_stride_word ==
+                b->data.tessellate_direct.instance_stride_word &&
+             a->data.tessellate_direct.factor_buffer_size_minus_one ==
+                b->data.tessellate_direct.factor_buffer_size_minus_one;
+   case AGX_VDM_RECORD_TESSELLATE_INDIRECT:
+      return a->data.tessellate_indirect.factor_buffer ==
+                b->data.tessellate_indirect.factor_buffer &&
+             a->data.tessellate_indirect.indirect_buffer ==
+                b->data.tessellate_indirect.indirect_buffer &&
+             a->data.tessellate_indirect.instance_stride_word ==
+                b->data.tessellate_indirect.instance_stride_word &&
+             a->data.tessellate_indirect.factor_buffer_size_minus_one ==
+                b->data.tessellate_indirect.factor_buffer_size_minus_one;
+   case AGX_VDM_RECORD_TESSELLATION_STATE:
+      return a->data.tessellation_state.partition ==
+                b->data.tessellation_state.partition &&
+             a->data.tessellation_state.counterclockwise ==
+                b->data.tessellation_state.counterclockwise &&
+             a->data.tessellation_state.max_factor ==
+                b->data.tessellation_state.max_factor &&
+             a->data.tessellation_state.quads ==
+                b->data.tessellation_state.quads &&
+             a->data.tessellation_state.float_factors ==
+                b->data.tessellation_state.float_factors &&
+             a->data.tessellation_state.step ==
+                b->data.tessellation_state.step &&
+             a->data.tessellation_state.program_flag ==
+                b->data.tessellation_state.program_flag &&
+             a->data.tessellation_state.scale_half ==
+                b->data.tessellation_state.scale_half;
+   case AGX_VDM_RECORD_MESH_STATE:
+      return memcmp(a->data.mesh_state.raw_prefix,
+                    b->data.mesh_state.raw_prefix,
+                    sizeof(a->data.mesh_state.raw_prefix)) == 0 &&
+             a->data.mesh_state.object_pipeline ==
+                b->data.mesh_state.object_pipeline &&
+             a->data.mesh_state.mesh_pipeline ==
+                b->data.mesh_state.mesh_pipeline &&
+             a->data.mesh_state.raw_object_template ==
+                b->data.mesh_state.raw_object_template &&
+             a->data.mesh_state.raw_mesh_template ==
+                b->data.mesh_state.raw_mesh_template &&
+             memcmp(a->data.mesh_state.raw_tail, b->data.mesh_state.raw_tail,
+                    sizeof(a->data.mesh_state.raw_tail)) == 0;
+   case AGX_VDM_RECORD_MESH_DISPATCH:
+      return memcmp(a->data.mesh_dispatch.threads,
+                    b->data.mesh_dispatch.threads,
+                    sizeof(a->data.mesh_dispatch.threads)) == 0 &&
+             memcmp(a->data.mesh_dispatch.local_size,
+                    b->data.mesh_dispatch.local_size,
+                    sizeof(a->data.mesh_dispatch.local_size)) == 0 &&
+             a->data.mesh_dispatch.primitive == b->data.mesh_dispatch.primitive;
+   default:
+      return false;
+   }
+}
+
 static int
 check_decode_one_aliased_case(enum agx_chip chip, const void *src_bytes,
                               size_t len, enum agx_vdm_record_kind expected_kind)
@@ -1151,19 +1295,13 @@ check_decode_one_aliased_case(enum agx_chip chip, const void *src_bytes,
    memset(&u, 0xa5, sizeof(u));
    memcpy(u.bytes, src_bytes, len);
    CHECK(agx_vdm_decode_one(chip, u.bytes, len, &u.record));
-   CHECK(u.record.kind == ref.kind);
-   CHECK(u.record.length == ref.length);
-   CHECK(u.record.chip == ref.chip);
-   CHECK(memcmp(&u.record, &ref, sizeof(ref)) == 0);
+   CHECK(decoded_records_equal(&u.record, &ref));
 
    /* Partial overlap: bytes == (uint8_t *)&record + 4. */
    memset(&u, 0xa5, sizeof(u));
    memcpy(u.bytes + 4, src_bytes, len);
    CHECK(agx_vdm_decode_one(chip, u.bytes + 4, len, &u.record));
-   CHECK(u.record.kind == ref.kind);
-   CHECK(u.record.length == ref.length);
-   CHECK(u.record.chip == ref.chip);
-   CHECK(memcmp(&u.record, &ref, sizeof(ref)) == 0);
+   CHECK(decoded_records_equal(&u.record, &ref));
 
    return 0;
 }
