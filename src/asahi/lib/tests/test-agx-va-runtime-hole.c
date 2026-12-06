@@ -726,6 +726,138 @@ test_extra_user_heap_layout(void)
    }
 }
 
+static void
+test_hardening_guards_and_rollback(void)
+{
+   /* Shift-by-64 boundary, UINT64_MAX wrap, and aliased output guards in
+    * agx_va_split_user_window(). */
+   uint64_t out_start = UINT64_C(0x1111);
+   uint64_t out_size = UINT64_C(0x2222);
+   assert(!agx_va_split_user_window((UINT64_C(1) << 63) + 1, UINT64_C(1) << 30,
+                                    &out_start, &out_size));
+   assert(out_start == UINT64_C(0x1111) && out_size == UINT64_C(0x2222));
+
+   assert(agx_va_split_user_window(UINT64_C(0x2000000000), UINT64_C(1) << 63,
+                                   &out_start, &out_size));
+   assert(out_start == UINT64_C(0x2000000000) &&
+          out_size == UINT64_C(0x1000000000));
+
+   assert(agx_va_split_user_window(UINT64_C(0x2000000000), UINT64_MAX,
+                                   &out_start, &out_size));
+   assert(out_start == UINT64_C(0x2000000000) &&
+          out_size == UINT64_C(0x1000000000));
+
+   assert(agx_va_split_user_window(UINT64_C(1) << 63, UINT64_C(1) << 63,
+                                   &out_start, &out_size));
+   assert(out_start == (UINT64_C(1) << 63) &&
+          out_size == (UINT64_C(1) << 62));
+
+   uint64_t aliased = UINT64_C(0xdeadbeef);
+   assert(!agx_va_split_user_window(UINT64_C(0x2000000000),
+                                    UINT64_C(0x4000000000), &aliased,
+                                    &aliased));
+   assert(aliased == UINT64_C(0xdeadbeef));
+
+   /* Inline compact helper rejects NULL offset without crashing. */
+   uint32_t *volatile null_offset = NULL;
+   assert(!agx_g17p_vdm_alias_compact_inline(AGX_G17P_VDM_ALIAS_BASE,
+                                             null_offset));
+
+   /* NULL and aliased heap guards on agx_va_reserve_runtime_graph_hole(). */
+   {
+      struct util_vma_heap main_h, usc;
+      const uint64_t main_start = UINT64_C(0x4000000000);
+      const uint64_t main_size = UINT64_C(0x2000000000);
+      const uint64_t usc_start = UINT64_C(0x10000000000);
+      const uint64_t usc_size = UINT64_C(0x100000000);
+      util_vma_heap_init(&main_h, main_start, main_size);
+      util_vma_heap_init(&usc, usc_start, usc_size);
+
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G17P, NULL, main_start, main_size, main_size, &usc,
+         usc_start, usc_size));
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G17P, &main_h, main_start, main_size, main_size, NULL,
+         usc_start, usc_size));
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G14X, NULL, main_start, main_size, main_size, &usc,
+         usc_start, usc_size));
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G17P, &main_h, main_start, main_size, main_size, &main_h,
+         main_start, main_size));
+      assert(main_h.free_size == main_size);
+      assert(usc.free_size == usc_size);
+
+      /* Cross-heap rollback: if USC reservation fails after main_heap succeeds,
+       * main_heap must be restored completely untouched. */
+      assert(util_vma_heap_alloc_addr(&usc, AGX_G17P_RENDER_AUX_ALIAS_START,
+                                      PAGE));
+      const uint64_t usc_free_before = usc.free_size;
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G17P, &main_h, main_start, main_size, main_size, &usc,
+         usc_start, usc_size));
+      assert(main_h.free_size == main_size);
+      assert(usc.free_size == usc_free_before);
+      const uint64_t shadow_start = AGX_G17_RUNTIME_GRAPH_VA_START - main_size;
+      assert(util_vma_heap_alloc_addr(&main_h, shadow_start, PAGE));
+      util_vma_heap_free(&main_h, shadow_start, PAGE);
+
+      util_vma_heap_finish(&usc);
+      util_vma_heap_finish(&main_h);
+   }
+
+   /* Intra-heap multi-interval rollback: if the second reserved interval in
+    * main_heap fails, the first interval must be freed back to main_heap. */
+   {
+      struct util_vma_heap main_h, usc;
+      const uint64_t main_start = UINT64_C(0x4000000000);
+      const uint64_t main_size = UINT64_C(0x4000000000);
+      const uint64_t sparse_ro_offset = UINT64_C(0x2000000000);
+      const uint64_t usc_start = UINT64_C(0x20000000000);
+      const uint64_t usc_size = UINT64_C(0x100000000);
+      util_vma_heap_init(&main_h, main_start, main_size);
+      util_vma_heap_init(&usc, usc_start, usc_size);
+
+      /* main_heap intersects both shadow preimage [0x50_0000_0000, 0x51_0000_0000)
+       * and runtime graph [0x70_0000_0000, 0x71_0000_0000). Block the second. */
+      assert(util_vma_heap_alloc_addr(&main_h, AGX_G17_RUNTIME_GRAPH_VA_START,
+                                      PAGE));
+      const uint64_t main_free_before = main_h.free_size;
+      assert(!agx_va_reserve_runtime_graph_hole(
+         AGX_CHIP_G17P, &main_h, main_start, main_size, sparse_ro_offset,
+         &usc, usc_start, usc_size));
+      assert(main_h.free_size == main_free_before);
+      const uint64_t shadow_start =
+         AGX_G17_RUNTIME_GRAPH_VA_START - sparse_ro_offset;
+      assert(util_vma_heap_alloc_addr(&main_h, shadow_start, PAGE));
+      util_vma_heap_free(&main_h, shadow_start, PAGE);
+
+      util_vma_heap_finish(&usc);
+      util_vma_heap_finish(&main_h);
+   }
+
+   /* raw_start == 0 must be rejected instead of triggering util_vma_heap's
+    * offset > 0 assertion. */
+   {
+      struct util_vma_heap extra;
+      assert(!agx_extra_user_heap_init(AGX_CHIP_G14X, &extra, 0,
+                                       UINT64_C(0x77ffff8000),
+                                       UINT64_C(0x2000000000),
+                                       UINT64_C(0x1000000000)));
+   }
+
+   /* Aliased main_heap == replay_heap must be rejected without mutating or
+    * leaking main_heap. */
+   {
+      struct util_vma_heap main_h;
+      const uint64_t user_size = UINT64_C(0x2000000000);
+      util_vma_heap_init(&main_h, UINT64_C(0x4000000000), user_size);
+      assert(!agx_capture_replay_heap_init(&main_h, &main_h, user_size));
+      assert(main_h.free_size == user_size);
+      util_vma_heap_finish(&main_h);
+   }
+}
+
 int
 main(void)
 {
@@ -743,6 +875,7 @@ main(void)
    test_g17p_vdm_payload_context_address();
    test_capture_replay_region_isolated_even_when_full();
    test_extra_user_heap_layout();
+   test_hardening_guards_and_rollback();
    puts("AGX VA layout: user-window split and G17 kernel reservations passed");
    return 0;
 }
