@@ -7,6 +7,7 @@
  * public G17 Outputs/aggregate contract, including failures before publication.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -44,6 +45,8 @@ enum mode {
    POLL_WAIT_ERROR,
    SYNC_EINTR,
    ALL_QUARANTINED,
+   POLL_EINTR,
+   ANCHOR_RESET_EINTR,
    SUCCESS,
 };
 enum completion { ABSENT, PENDING, COMPLETE };
@@ -53,11 +56,23 @@ static struct {
    bool live;
 } fences[256];
 static unsigned fence_count, calls, blocking_waits, resets, interruptions;
+static unsigned timeline_waits, timeline_interruptions;
 static enum mode mode;
-static bool split, wait_error;
+static bool split, wait_error, use_libdrm_errno;
 static struct agx_device *device;
 static struct agx_bo *probe, *during_wait;
 static uint32_t compute_fence, private_fence, aggregate_batch;
+static uint32_t anchor_handle;
+
+static int
+drm_err(int err)
+{
+   if (use_libdrm_errno) {
+      errno = err;
+      return -1;
+   }
+   return -err;
+}
 
 static unsigned
 track(uint32_t handle)
@@ -101,6 +116,38 @@ drmSyncobjDestroy(int fd, uint32_t handle)
 }
 
 int
+drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                       unsigned num_points, int64_t timeout_nsec,
+                       unsigned flags, uint32_t *first_signaled)
+{
+   if (anchor_handle && num_points == 1 && handles[0] == anchor_handle) {
+      timeline_waits++;
+      if (mode == ANCHOR_RESET_EINTR && !timeline_interruptions++)
+         return drm_err(EINTR);
+      if (first_signaled)
+         *first_signaled = 0;
+      return 0;
+   }
+   int (*real_wait)(int, uint32_t *, uint64_t *, unsigned, int64_t, unsigned,
+                    uint32_t *) = dlsym(RTLD_NEXT, "drmSyncobjTimelineWait");
+   CHECK(real_wait);
+   return real_wait(fd, handles, points, num_points, timeout_nsec, flags,
+                    first_signaled);
+}
+
+int
+drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points,
+                         uint32_t handle_count)
+{
+   if (mode == ANCHOR_RESET_EINTR)
+      return 0;
+   int (*real_sig)(int, const uint32_t *, uint64_t *, uint32_t) =
+      dlsym(RTLD_NEXT, "drmSyncobjTimelineSignal");
+   CHECK(real_sig);
+   return real_sig(fd, handles, points, handle_count);
+}
+
+int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
                unsigned flags, uint32_t *first_signaled)
 {
@@ -110,9 +157,14 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
          if (!fences[i].live || fences[i].handle != handles[j])
             continue;
          if (fences[i].state == ABSENT)
-            return -EINVAL;
-         if (fences[i].state == COMPLETE)
+            return drm_err(EINVAL);
+         if (fences[i].state == COMPLETE) {
+            if (!timeout && mode == POLL_EINTR && interruptions == 0) {
+               interruptions++;
+               return drm_err(EINTR);
+            }
             continue;
+         }
          if (mode != ALL_QUARANTINED) {
             CHECK(count == 1);
             CHECK(probe && probe->refcnt == 1);
@@ -125,18 +177,24 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
          }
          if (!timeout) {
             if (mode == PROBE_WAIT_ERROR)
-               return -ENOMEM;
+               return drm_err(ENOMEM);
             if (mode == POLL_WAIT_ERROR)
-               return !interruptions++ ? -EINTR : -EIO;
-            return -ETIME;
+               return !interruptions++ ? drm_err(EINTR) : drm_err(EIO);
+            if (mode == INTERRUPTED_WAIT && use_libdrm_errno &&
+                interruptions == 0) {
+               interruptions++;
+               return drm_err(EINTR);
+            }
+            return drm_err(ETIME);
          }
          CHECK(timeout == INT64_MAX);
          blocking_waits++;
          if (wait_error)
-            return -EIO;
-         if ((mode == INTERRUPTED_WAIT || mode == SYNC_EINTR) &&
-             !interruptions++)
-            return -EINTR;
+            return drm_err(EIO);
+         if ((mode == INTERRUPTED_WAIT &&
+              (!use_libdrm_errno ? !interruptions++ : interruptions++ == 1)) ||
+             (mode == SYNC_EINTR && !interruptions++))
+            return drm_err(EINTR);
          fences[i].state = COMPLETE;
          if (handles[j] == private_fence && aggregate_batch)
             fences[track(aggregate_batch)].state = COMPLETE;
@@ -156,7 +214,8 @@ submit(struct agx_device *dev, struct drm_asahi_submit *s,
    calls++;
    const struct drm_asahi_sync *out =
       (const void *)((uintptr_t)s->syncs + s->in_sync_count * sizeof(*out));
-   CHECK(s->out_sync_count == 1 || s->out_sync_count == 3);
+   CHECK(s->out_sync_count == 1 || s->out_sync_count == 3 ||
+         (mode == ANCHOR_RESET_EINTR && s->out_sync_count == 4));
    unsigned idx;
    if (s->out_sync_count == 1) {
       CHECK(split && calls == 1);
@@ -171,18 +230,20 @@ submit(struct agx_device *dev, struct drm_asahi_submit *s,
    CHECK(mode == ALL_QUARANTINED ||
          fences[idx].state == ABSENT); /* fresh, never a prior generation */
    if (mode == SUCCESS || mode == POLL_WAIT_ERROR || mode == SYNC_EINTR ||
-       mode == ALL_QUARANTINED) {
+       mode == ALL_QUARANTINED || mode == POLL_EINTR) {
       enum completion st = mode == SUCCESS ? COMPLETE : PENDING;
       fences[idx].state = st;
-      if (s->out_sync_count == 3)
+      if (s->out_sync_count >= 3)
          fences[track(out[0].handle)].state = st;
       return 0;
    }
+   if (mode == ANCHOR_RESET_EINTR)
+      return drm_err(524); /* ENOTSUPP refusal with active sibling anchor */
    if (mode == SPLIT_REFUSED && split && calls == 2)
       return -524; /* ENOTSUPP after split compute was accepted */
    if (mode == FIRST_FAILURE || mode == PREPUBLICATION ||
        mode == STALE_GENERATION || (split && calls == 2))
-      return -EINVAL; /* no output published by this ioctl */
+      return drm_err(EINVAL); /* no output published by this ioctl */
 
    CHECK(s->out_sync_count == 1 || calls == 1);
    fences[idx].state = (mode == SPLIT_COMPLETE || mode == MIXED_COMPLETE ||
@@ -194,7 +255,7 @@ submit(struct agx_device *dev, struct drm_asahi_submit *s,
    /* Split compute succeeds; modern mixed returns an error after publishing
     * the actual aggregate and enqueueing compute, before render enqueue.
     */
-   return split && mode != FIRST_PARTIAL ? 0 : -ENOMEM;
+   return split && mode != FIRST_PARTIAL ? 0 : drm_err(ENOMEM);
 }
 
 static void
@@ -681,6 +742,267 @@ check_all_quarantined(struct pipe_screen *screen)
 }
 
 static void
+check_errno_sync_eintr(struct pipe_screen *screen)
+{
+   mode = SYNC_EINTR;
+   use_libdrm_errno = true;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+   struct agx_batch *batch = agx_get_batch(ctx);
+
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "errno sync eintr probe");
+   CHECK(probe && probe->refcnt == 1);
+   agx_batch_add_bo(batch, probe);
+   agx_bo_unreference(device, probe);
+
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, batch, NULL, &r);
+   CHECK(agx_batch_is_submitted(batch));
+
+   /* Standard libdrm returns -1 with errno == EINTR on signal interruption;
+    * agx_sync_batch() must retry instead of quarantining the context. */
+   agx_sync_batch(ctx, batch);
+   CHECK(blocking_waits == 2);
+   CHECK(!agx_batch_is_submitted(batch));
+   CHECK(!batch->submit_quarantined && !ctx->submit_quarantined);
+   CHECK(!ctx->any_faults && resets == 0);
+
+   pctx->destroy(pctx);
+   agx_bo_unreference(device, during_wait);
+   during_wait = NULL;
+   probe = NULL;
+   use_libdrm_errno = false;
+   mode = SUCCESS;
+}
+
+static void
+check_errno_prepub_einval(struct pipe_screen *screen)
+{
+   mode = PREPUBLICATION;
+   use_libdrm_errno = true;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+   agx_bo_cache_evict_all(device);
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+   struct agx_batch *batch = agx_get_batch(ctx);
+
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "errno prepub einval probe");
+   CHECK(probe && probe->refcnt == 1);
+   uintptr_t original = (uintptr_t)probe;
+   agx_batch_add_bo(batch, probe);
+   agx_bo_unreference(device, probe);
+
+   struct drm_asahi_cmd_compute c = {0};
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, batch, &c, &r);
+
+   /* Standard libdrm returns -1 with errno == EINVAL when the private syncobj
+    * has no fence (pre-publication refusal). Must retire cleanly without
+    * quarantining the context or screen. */
+   CHECK(!batch->submit_quarantined && !ctx->submit_quarantined);
+   CHECK(!p_atomic_read(&agx_screen(screen)->submit_quarantined));
+   CHECK(!agx_batch_is_submitted(batch));
+   CHECK(blocking_waits == 0);
+   struct agx_bo *next = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                                       "prepub reuse probe");
+   CHECK(next && (uintptr_t)next == original);
+
+   pctx->destroy(pctx);
+   agx_bo_unreference(device, next);
+   probe = NULL;
+   use_libdrm_errno = false;
+   mode = SUCCESS;
+}
+
+static void
+check_errno_failed_pending_etime(struct pipe_screen *screen)
+{
+   mode = INTERRUPTED_WAIT;
+   use_libdrm_errno = true;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+   agx_bo_cache_evict_all(device);
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+   struct agx_batch *batch = agx_get_batch(ctx);
+
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "errno pending etime probe");
+   CHECK(probe && probe->refcnt == 1);
+   uintptr_t original = (uintptr_t)probe;
+   agx_batch_add_bo(batch, probe);
+   agx_bo_unreference(device, probe);
+
+   struct drm_asahi_cmd_compute c = {0};
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, batch, &c, &r);
+
+   /* Zero-timeout poll returns -1/EINTR then -1/ETIME, followed by a blocking
+    * wait that returns -1/EINTR then 0. Must wait for completion and retire
+    * cleanly instead of quarantining on -1/ETIME. */
+   CHECK(!batch->submit_quarantined && !ctx->submit_quarantined);
+   CHECK(!p_atomic_read(&agx_screen(screen)->submit_quarantined));
+   CHECK(!agx_batch_is_submitted(batch));
+   CHECK(blocking_waits == 2 && during_wait != NULL);
+   struct agx_bo *next = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                                       "pending reuse probe");
+   CHECK(next && (uintptr_t)next == original);
+
+   pctx->destroy(pctx);
+   agx_bo_unreference(device, next);
+   agx_bo_unreference(device, during_wait);
+   during_wait = NULL;
+   probe = NULL;
+   use_libdrm_errno = false;
+   mode = SUCCESS;
+}
+
+static void
+check_errno_anchor_reset_eintr(struct pipe_screen *screen)
+{
+   mode = ANCHOR_RESET_EINTR;
+   use_libdrm_errno = true;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   timeline_waits = timeline_interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+
+   uint32_t old_anchor = 0;
+   CHECK(drmSyncobjCreate(device->fd, 0, &old_anchor) == 0);
+   anchor_handle = old_anchor;
+   ctx->sib.anchor = old_anchor;
+   ctx->sib.anchor_point = 2;
+   ctx->sib.anchor_signalled = 1;
+   ctx->sib.anchored = true;
+
+   struct agx_batch *batch = agx_get_batch(ctx);
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, batch, NULL, &r);
+
+   /* Refused batch with an active sibling anchor calls
+    * agx_reset_sibling_anchor(); drmSyncobjTimelineWait returning -1 with
+    * errno == EINTR must retry instead of quarantining the context. */
+   CHECK(timeline_waits == 2);
+   CHECK(!batch->submit_quarantined && !ctx->submit_quarantined);
+   CHECK(!p_atomic_read(&agx_screen(screen)->submit_quarantined));
+   CHECK(!ctx->any_faults && resets == 0);
+   CHECK(!ctx->sib.anchored && ctx->sib.anchor != old_anchor &&
+         ctx->sib.anchor_point == 1);
+
+   anchor_handle = 0;
+   ctx->sib.anchor = 0;
+   pctx->destroy(pctx);
+   use_libdrm_errno = false;
+   mode = SUCCESS;
+}
+
+static void
+check_errno_poll_and_cleanup_eintr(struct pipe_screen *screen)
+{
+   mode = POLL_EINTR;
+   use_libdrm_errno = true;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+
+   /* Case 1: agx_poll_batch() must retry on -1 / errno == EINTR. */
+   struct agx_batch *b1 = agx_get_batch(ctx);
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "poll eintr probe 1");
+   CHECK(probe && probe->refcnt == 1);
+   agx_batch_add_bo(b1, probe);
+   agx_bo_unreference(device, probe);
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, b1, NULL, &r);
+   CHECK(agx_batch_is_submitted(b1));
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   interruptions = 0;
+   CHECK(agx_poll_batch(ctx, b1));
+   CHECK(!agx_batch_is_submitted(b1));
+   CHECK(interruptions == 1);
+
+   /* Case 2: agx_cleanup_batches() must retry on -1 / errno == EINTR. */
+   struct agx_batch *b2 = agx_get_batch(ctx);
+   probe = agx_bo_create(device, probe_size, 0x4000, probe_flags,
+                         "poll eintr probe 2");
+   CHECK(probe && probe->refcnt == 1);
+   agx_batch_add_bo(b2, probe);
+   agx_bo_unreference(device, probe);
+   agx_batch_submit(ctx, b2, NULL, &r);
+   CHECK(agx_batch_is_submitted(b2));
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   interruptions = 0;
+   int freed = agx_cleanup_batches(ctx);
+   CHECK(freed == (int)agx_batch_idx(b2));
+   CHECK(!agx_batch_is_submitted(b2));
+   CHECK(interruptions == 1);
+
+   pctx->destroy(pctx);
+   agx_bo_unreference(device, during_wait);
+   during_wait = NULL;
+   probe = NULL;
+   use_libdrm_errno = false;
+   mode = SUCCESS;
+}
+
+static void
 run_batch_hardening_checks(struct pipe_screen *screen)
 {
    check_split_refused(screen);
@@ -691,8 +1013,13 @@ run_batch_hardening_checks(struct pipe_screen *screen)
    check_tile_prog_null(screen);
    check_poll_wait_err(screen);
    check_sync_eintr(screen);
+   check_errno_sync_eintr(screen);
+   check_errno_prepub_einval(screen);
+   check_errno_failed_pending_etime(screen);
+   check_errno_anchor_reset_eintr(screen);
+   check_errno_poll_and_cleanup_eintr(screen);
    check_all_quarantined(screen);
-   printf("batch hardening checks: 9/9 PASS\n");
+   printf("batch hardening checks: 14/14 PASS\n");
 }
 
 int
@@ -730,6 +1057,16 @@ main(int argc, char **argv)
          check_sync_eintr(screen);
       else if (strcmp(argv[1], "--check-all-quarantined") == 0)
          check_all_quarantined(screen);
+      else if (strcmp(argv[1], "--check-errno-sync-eintr") == 0)
+         check_errno_sync_eintr(screen);
+      else if (strcmp(argv[1], "--check-errno-prepub-einval") == 0)
+         check_errno_prepub_einval(screen);
+      else if (strcmp(argv[1], "--check-errno-failed-pending-etime") == 0)
+         check_errno_failed_pending_etime(screen);
+      else if (strcmp(argv[1], "--check-errno-anchor-reset-eintr") == 0)
+         check_errno_anchor_reset_eintr(screen);
+      else if (strcmp(argv[1], "--check-errno-poll-and-cleanup-eintr") == 0)
+         check_errno_poll_and_cleanup_eintr(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 2;

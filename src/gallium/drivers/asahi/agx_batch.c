@@ -26,14 +26,33 @@
    BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES)
 
 static int
+agx_drm_error(int ret)
+{
+   if (ret >= 0)
+      return 0;
+   if (ret == -1)
+      return errno ? errno : EIO;
+   return -ret;
+}
+
+static void
+agx_batch_mark_context_fault(struct agx_context *ctx)
+{
+   const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
+   if (first_fault && ctx->reset.reset)
+      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+}
+
+static int
 agx_syncobj_wait_retry(int fd, uint32_t *handles, unsigned count,
                        int64_t timeout, unsigned flags,
                        uint32_t *first_signaled)
 {
    int ret;
    do {
+      errno = 0;
       ret = drmSyncobjWait(fd, handles, count, timeout, flags, first_signaled);
-   } while (ret == -EINTR);
+   } while (ret < 0 && agx_drm_error(ret) == EINTR);
    return ret;
 }
 
@@ -754,16 +773,16 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
       return;
 
    struct sync_file_info info = {0};
-   int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
+   int ret;
+   do {
+      ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && errno == EINTR);
    close(fd);
    if (ret || info.status >= 0)
       return;
 
    agx_msg("batch failed after submission: %s\n", strerror(-info.status));
-   const bool first_fault = !p_atomic_read(&ctx->any_faults);
-   p_atomic_set(&ctx->any_faults, true);
-   if (first_fault && ctx->reset.reset)
-      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+   agx_batch_mark_context_fault(ctx);
 }
 
 static void
@@ -920,10 +939,7 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
       if (!batch) {
          ctx->submit_quarantined = true;
          p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
-         const bool first_fault = !p_atomic_read(&ctx->any_faults);
-         p_atomic_set(&ctx->any_faults, true);
-         if (first_fault && ctx->reset.reset)
-            ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+         agx_batch_mark_context_fault(ctx);
          return NULL;
       }
 
@@ -1581,10 +1597,11 @@ static int
 agx_submit_ioctl(struct agx_device *dev, struct drm_asahi_submit *submit,
                  struct agx_submit_virt *virt)
 {
+   errno = 0;
    int ret = dev->ops.submit(dev, submit, virt);
-   if (ret && agx_submit_refused_untouched(
-                 dev, ret < -1 ? -ret : (errno ? errno : EIO))) {
+   if (ret && agx_submit_refused_untouched(dev, agx_drm_error(ret))) {
       agx_bo_cache_evict_all(dev);
+      errno = 0;
       ret = dev->ops.submit(dev, submit, virt);
    }
    return ret;
@@ -1603,9 +1620,10 @@ agx_wait_failed_submit(struct agx_device *dev, uint32_t syncobj, bool accepted)
        * failure even when a fence exists.
        */
       int ret = agx_syncobj_wait_retry(dev->fd, &syncobj, 1, 0, 0, NULL);
-      if (ret == 0 || ret == -EINVAL)
+      const int err = agx_drm_error(ret);
+      if (ret == 0 || err == EINVAL)
          return true;
-      if (ret != -ETIME)
+      if (err != ETIME)
          return false;
    }
 
@@ -1645,13 +1663,14 @@ static bool
 agx_reset_sibling_anchor(struct agx_device *dev, struct agx_context *ctx)
 {
    uint64_t wait_point = ctx->sib.anchor_point;
-   if (wait_point > 1) {
+   if (wait_point > 1 && ctx->sib.anchor) {
       int ret;
       do {
+         errno = 0;
          ret = drmSyncobjTimelineWait(dev->fd, &ctx->sib.anchor, &wait_point, 1,
                                       INT64_MAX,
                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-      } while (ret == -EINTR);
+      } while (ret < 0 && agx_drm_error(ret) == EINTR);
       if (ret)
          return false;
    }
@@ -1665,7 +1684,8 @@ agx_reset_sibling_anchor(struct agx_device *dev, struct agx_context *ctx)
       return false;
    }
 
-   drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
+   if (ctx->sib.anchor)
+      drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
    ctx->sib.anchor = fresh;
    ctx->sib.anchor_point = first_point;
    ctx->sib.anchor_signalled = first_point;
@@ -1759,12 +1779,8 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
       mesa_loge("asahi: the kernel refused batch %u twice (%s); its work is "
                 "dropped, the context stays usable",
                 agx_batch_idx(batch), strerror(error));
-   if (!((refused || g17_refused || untouched) && complete)) {
-      const bool first_fault = !ctx->any_faults;
-      p_atomic_set(&ctx->any_faults, true);
-      if (first_fault && ctx->reset.reset)
-         ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
-   }
+   if (!((refused || g17_refused || untouched) && complete))
+      agx_batch_mark_context_fault(ctx);
 
    errno = error;
 }
@@ -3096,8 +3112,15 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (late_point && drmSyncobjTransfer(dev->fd, screen->flush_syncobj, seqid,
                                         batch->syncobj, 0, 0)) {
       agx_msg("timeline point transfer failed; waiting for the batch\n");
-      agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX,
-                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      int wait_ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1,
+                                            INT64_MAX,
+                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                            NULL);
+      if (wait_ret) {
+         agx_msg("timeline transfer fallback wait failed: %s\n",
+                 strerror(agx_drm_error(wait_ret)));
+         agx_batch_mark_context_fault(ctx);
+      }
       point_published = false;
    }
 
@@ -3138,11 +3161,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
          if (ret) {
             agx_msg("shared BO release-fence fallback wait failed: %s\n",
-                    strerror(ret < -1 ? -ret : (errno ? errno : EIO)));
-            const bool first_fault = !ctx->any_faults;
-            p_atomic_set(&ctx->any_faults, true);
-            if (first_fault && ctx->reset.reset)
-               ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+                    strerror(agx_drm_error(ret)));
+            agx_batch_mark_context_fault(ctx);
          }
       }
    }
@@ -3187,7 +3207,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       int ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX,
                                        0, NULL);
       if (ret)
-         agx_msg("sync batch wait failed: %s\n", strerror(-ret));
+         agx_msg("sync batch wait failed: %s\n", strerror(agx_drm_error(ret)));
 
       agx_batch_print_stats(dev, batch);
 
@@ -3297,12 +3317,8 @@ agx_retire_failed_pending(struct agx_context *ctx,
       mesa_loge("asahi: the kernel refused %u batches twice (%s); their work "
                 "is dropped, the context stays usable",
                 count, strerror(error));
-   if (!refused && !((g17_refused || untouched) && complete)) {
-      const bool first_fault = !ctx->any_faults;
-      p_atomic_set(&ctx->any_faults, true);
-      if (first_fault && ctx->reset.reset)
-         ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
-   }
+   if (!refused && !((g17_refused || untouched) && complete))
+      agx_batch_mark_context_fault(ctx);
 
    errno = error;
 }
@@ -3645,8 +3661,15 @@ agx_submit_pending(struct agx_context *ctx)
    if (late_point && drmSyncobjTransfer(dev->fd, screen->flush_syncobj, seqid,
                                         last_batch->syncobj, 0, 0)) {
       agx_msg("timeline point transfer failed; waiting for the batch\n");
-      agx_syncobj_wait_retry(dev->fd, &last_batch->syncobj, 1, INT64_MAX,
-                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      int wait_ret = agx_syncobj_wait_retry(dev->fd, &last_batch->syncobj, 1,
+                                            INT64_MAX,
+                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                            NULL);
+      if (wait_ret) {
+         agx_msg("timeline transfer fallback wait failed: %s\n",
+                 strerror(agx_drm_error(wait_ret)));
+         agx_batch_mark_context_fault(ctx);
+      }
       point_published = false;
    }
 
@@ -3677,12 +3700,8 @@ agx_submit_pending(struct agx_context *ctx)
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
          if (wait_ret) {
             agx_msg("shared BO release-fence fallback wait failed: %s\n",
-                    strerror(wait_ret < -1 ? -wait_ret
-                                           : (errno ? errno : EIO)));
-            const bool first_fault = !ctx->any_faults;
-            p_atomic_set(&ctx->any_faults, true);
-            if (first_fault && ctx->reset.reset)
-               ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+                    strerror(agx_drm_error(wait_ret)));
+            agx_batch_mark_context_fault(ctx);
          }
       }
    }
@@ -3844,15 +3863,12 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
       agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
    if (ret) {
       agx_msg("batch sync wait failed (%s); quarantining context resources\n",
-              strerror(ret < -1 ? -ret : (errno ? errno : EIO)));
+              strerror(agx_drm_error(ret)));
       batch->submit_quarantined = true;
       ctx->submit_quarantined = true;
       p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
       agx_publish_batch_query_state(ctx, batch, true);
-      const bool first_fault = !p_atomic_read(&ctx->any_faults);
-      p_atomic_set(&ctx->any_faults, true);
-      if (first_fault && ctx->reset.reset)
-         ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+      agx_batch_mark_context_fault(ctx);
       return;
    }
    agx_retire_batch(ctx, batch, true);
