@@ -211,6 +211,7 @@ struct spill_ctx {
    BITSET_WORD *pred_S;
    BITSET_WORD *phi_any_dests;
    BITSET_WORD *phi_raw_dests;
+   BITSET_WORD *remat_spilled;
 
    /* Current local IP relative to the start of the block */
    uint32_t ip;
@@ -1667,24 +1668,53 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          continue;
       }
 
-      bool spilled = BITSET_TEST(pred_S, I->src[s].value);
+      unsigned src_node = I->src[s].value;
+      const agx_instr *remat = ctx->remat[src_node];
 
-      if (!spilled) {
-         /* Spill the phi source. TODO: avoid redundant spills here */
-         agx_builder b =
-            agx_init_builder(ctx->shader, agx_after_block_logical(pred));
-
-         insert_spill(&b, ctx, I->src[s].value);
+      /* Rematerializable small immediates and non-written uniform moves can be
+       * written directly into the phi's spill slot on the edge by parallel copy
+       * lowering, avoiding a function-entry spill store and live stack slot. */
+      if (remat && agx_channels(I->dest[0]) == 1) {
+         if (remat->op == AGX_OPCODE_MOV_IMM && remat->imm < 256) {
+            record_spill(ctx);
+            I->src[s] = agx_immediate(remat->imm);
+            continue;
+         }
+         if (remat->op == AGX_OPCODE_MOV &&
+             remat->src[0].type == AGX_INDEX_UNIFORM &&
+             !ctx->shader->uniforms_written &&
+             remat->src[0].size == I->dest[0].size &&
+             agx_channels(remat->src[0]) == 1) {
+            record_spill(ctx);
+            I->src[s] = remat->src[0];
+            continue;
+         }
       }
 
-      if (ctx->remat[I->src[s].value]) {
-         unsigned node = I->src[s].value;
-         agx_index idx = reconstruct_index(ctx, node);
+      bool spilled = BITSET_TEST(pred_S, src_node);
+
+      if (!spilled && !remat) {
+         /* Spill the phi source once at the end of pred and record it in
+          * pred_S / sp->S_exit so shared phis, ss->S_entry, and sibling
+          * successors reuse the same spill store. */
+         agx_builder sb =
+            agx_init_builder(ctx->shader, agx_after_block_logical(pred));
+
+         insert_spill(&sb, ctx, src_node);
+         BITSET_SET(pred_S, src_node);
+         sp->S_exit = reralloc(ctx->memctx, sp->S_exit, unsigned,
+                               sp->nS_exit + 1);
+         sp->S_exit[sp->nS_exit++] = src_node;
+      }
+
+      if (remat && !BITSET_TEST(ctx->remat_spilled, src_node)) {
+         agx_index idx = reconstruct_index(ctx, src_node);
          agx_index tmp = agx_temp_like(ctx->shader, idx);
 
-         remat_to(&b, tmp, ctx, node);
+         remat_to(&b, tmp, ctx, src_node);
          agx_mov_to(&b, agx_index_as_mem(idx, ctx->spill_base), tmp);
          record_spill(ctx);
+         BITSET_SET(ctx->remat_spilled, src_node);
       }
 
       /* Use the spilled version */
@@ -3081,6 +3111,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *phi_raw_dests =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   BITSET_WORD *remat_spilled =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
 
    agx_foreach_block(ctx, block) {
       struct spill_ctx sctx = {
@@ -3096,6 +3128,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .pred_S = pred_S,
          .phi_any_dests = phi_any_dests,
          .phi_raw_dests = phi_raw_dests,
+         .remat_spilled = remat_spilled,
          .block = block,
          .blocks = blocks,
          .k = k,
