@@ -725,7 +725,7 @@ check_level_zero_extent_round_trip(void)
    AGX_TEXTURE_GEN10_pack(repacked, &gen10);
    assert(!memcmp(repacked, packed.opaque, sizeof(repacked)));
 
-   /* Gen9 (G16G, G17P) carries the same software word at byte 28. */
+   /* Gen9 (G15G, G16G, G17P) carries the same software word at byte 28. */
    assert(hk_pack_native_texture(9, &packed, &texture));
    hk_native_texture_set_level_zero_extent(&packed, 960, 540);
    assert(packed.opaque[AGX_GEN10_IMAGE_EXTENT_OFFSET / 4] ==
