@@ -4162,6 +4162,407 @@ g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
    reset(f);
 }
 
+/* Native AGX3 fast base_vertex/base_instance (draw_params) regression tests:
+ * 1. Path A (inline LDIMM push + draw_params): same params elide Ioto/VDM
+ *    state; changed params patch LDIMM with zero main-uploader traffic and
+ *    clear g17p_draw_params_host_valid; simultaneous push + draw_params and
+ *    indexed negative vertexOffset work; indirect draw (!host_valid) skips
+ *    inline_push_loader and falls back to LDDEV launch->loader.
+ * 2. Path B (general reloc template with HK_ROOT_READS_ADDRESS): same params
+ *    elide; changed params upload 8 B, patch reloc, and sync loader_ranges;
+ *    main-uploader exhaustion triggers atomic fail_ppp_rollback. */
+static void
+g17p_fast_base_instance_correctness(struct fixture *f)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   const uint64_t shader_base = UINT64_C(0x1000000000);
+   const size_t ioto_capacity = 64 * 1024;
+   const size_t vdm_pool_capacity = 16 * 1024;
+   uint8_t *ioto_map = calloc(1, ioto_capacity);
+   uint8_t *vdm_pool = calloc(1, vdm_pool_capacity);
+   uint8_t *vdm_buf = calloc(1, 16384);
+   CHECK(ioto_map && vdm_pool && vdm_buf);
+
+   struct agx_va arena_va = {.addr = shader_base + 0x20000, .size_B = ioto_capacity};
+   struct agx_bo arena_bo = {
+      .dev = &f->dev.dev,
+      .va = &arena_va,
+      .size = ioto_capacity,
+      .refcnt = 1,
+   };
+   struct agx_va shader_va = {.addr = shader_base + 0x40000, .size_B = 4096};
+   struct agx_bo shader_bo = {
+      .dev = &f->dev.dev,
+      .va = &shader_va,
+      .size = 4096,
+      .refcnt = 1,
+   };
+
+   struct vk_instance inst = {0};
+   list_inithead(&inst.debug_utils.callbacks);
+   list_inithead(&inst.debug_utils.instance_callbacks);
+   mtx_init(&inst.debug_utils.callbacks_mutex, mtx_plain);
+   struct vk_instance *const saved_instance = f->pdev.vk.instance;
+   f->pdev.vk.instance = &inst;
+
+   const enum agx_chip saved_chip = f->dev.dev.chip;
+   const unsigned saved_clusters = f->dev.dev.params.num_clusters_total;
+   const uint64_t saved_shader_base = f->dev.dev.shader_base;
+   f->dev.dev.chip = AGX_CHIP_G17P;
+   f->dev.dev.params.num_clusters_total = 1;
+   f->dev.dev.shader_base = shader_base;
+
+   struct hk_shader *hw_vs = &f->vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &f->fs_api->variants[0];
+   const struct hk_shader saved_vs = *hw_vs;
+   const struct hk_shader saved_fs = *fs;
+
+   /* --- Part 1: Path A (inline LDIMM push constants + draw_params) --- */
+   memset(hw_vs, 0, sizeof(*hw_vs));
+   hw_vs->compiled = true;
+   hw_vs->info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.uses_base_param = true;
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.agx3_root_uniform = 8;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = false;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 24,
+      .halfs = 8,
+   };
+   hw_vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+   memset(fs, 0, sizeof(*fs));
+   fs->compiled = true;
+   fs->info.stage = MESA_SHADER_FRAGMENT;
+   fs->b.info.stage = MESA_SHADER_FRAGMENT;
+   fs->info.agx3_root_uniform = 8;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+
+   struct hk_linked_shader linked_vs = {0};
+   linked_vs.b.bo = &shader_bo;
+   linked_vs.b.entry_offset = 0x80;
+   linked_vs.b.size = 256;
+   linked_vs.b.nr_gprs = 8;
+   linked_vs.b.g17p_compiler_d_valid = true;
+   linked_vs.b.g17p_compiler_d = 8;
+   linked_vs.b.uses_base_param = true;
+
+   struct hk_linked_shader linked_fs = {0};
+   linked_fs.b.bo = &shader_bo;
+   linked_fs.b.entry_offset = 0x200;
+   linked_fs.b.size = 128;
+   linked_fs.b.nr_gprs = 4;
+   linked_fs.b.g17p_compiler_d_valid = true;
+   linked_fs.b.g17p_compiler_d = 4;
+
+   reset(f);
+   cmd->vk.record_result = VK_SUCCESS;
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = ioto_map,
+      .base = arena_va.addr,
+      .capacity = ioto_capacity,
+   };
+   cmd->uploader.vdm = (struct hk_uploader){
+      .map = vdm_pool,
+      .base = 0x40000000,
+      .vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000,
+      .capacity = vdm_pool_capacity,
+      .offset = 0,
+   };
+   list_inithead(&cmd->uploader.vdm.bos);
+
+   gfx->linked[MESA_SHADER_VERTEX] = &linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->render.area = (VkRect2D){{0, 0}, {64, 64}};
+   gfx->render.cr.width = 64;
+   gfx->render.cr.height = 64;
+   gfx->render.layer_count = 1;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+   memset(dyn, 0, sizeof(*dyn));
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.line.width = 1.0f;
+   dyn->ms.rasterization_samples = 1;
+
+   uint32_t push0[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+   memcpy(desc->root.push, push0, sizeof(push0));
+   const uint64_t root0 =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(root0 != 0);
+   gfx->root = root0;
+   hk_root_mark_clean(desc);
+   hk_cmd_upload_draw_params(cmd, 0, 0);
+   CHECK(gfx->draw_params != 0 && gfx->g17p_draw_params_host_valid);
+
+   const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &linked_fs);
+   CHECK(vs_prog0 != 0 && fs_prog0 != 0);
+
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &linked_vs, fast));
+   CHECK(fast->push_inline_imm && fast->draw_params_inline_imm &&
+         fast->draw_params_ready && fast->push_bypass_ready &&
+         fast->push_inline_count == 4);
+
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.start = vdm_buf;
+   cs.current = vdm_buf;
+   cs.end = vdm_buf + 16384;
+   cs.chunk.cpu = vdm_buf;
+   cs.chunk.gpu = 0x900000;
+   cs.g17p_bind_tail.valid = true;
+   cs.g17p_bind_tail.state_compact = 0x12340;
+   cs.g17p_bind_tail.fs_program = fs_prog0;
+   cs.g17p_bind_tail.viewport_count = 1;
+   cs.g17p_primitive_bound = 16;
+   cmd->current_cs.gfx = &cs;
+
+   fast->cs = &cs;
+   fast->cs_chunk_gpu = cs.chunk.gpu;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = root0;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->root_growth_ok = true;
+   fast->uses_base_param = true;
+   fast->last_base_vertex = 0;
+   fast->last_base_instance = 0;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word =
+      (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+      ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->valid = true;
+
+   /* 1a. Identical (0, 0) draw elides Ioto + VDM State Update (16 B only). */
+   const uint8_t *v0 = cs.current;
+   const uint32_t progs0 = cmd->ioto.programs;
+   const uint32_t up0 = cmd->uploader.main.offset;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - v0) == 16u);
+   CHECK(cmd->ioto.programs == progs0);
+   CHECK(cmd->uploader.main.offset == up0);
+
+   /* 1b. Changed firstInstance=5 patches inline LDIMM with 0 uploader bytes. */
+   const uint8_t *v1 = cs.current;
+   hk_CmdDraw(cb, 6, 1, 0, 5);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - v1) ==
+         AGX_VDM_STATE_UPDATE_LENGTH + 16u);
+   CHECK(cmd->ioto.programs == progs0 + 1u);
+   CHECK(cmd->uploader.main.offset == up0);
+   CHECK(fast->last_base_vertex == 0 && fast->last_base_instance == 5);
+   CHECK(!gfx->g17p_draw_params_host_valid);
+   CHECK(gfx->g17p_ioto[0].inline_push_loader == fast->inline_push_loader);
+   CHECK(gfx->g17p_ioto[0].inline_draw_params[0] == 0 &&
+         gfx->g17p_ioto[0].inline_draw_params[1] == 5);
+
+   /* 1c. Simultaneous push + (firstVertex=3, firstInstance=9) update. */
+   uint32_t push1[4] = {0xaaaa0001u, 0xbbbb0002u, 0xcccc0003u, 0xdddd0004u};
+   memcpy(desc->root.push, push1, sizeof(push1));
+   hk_root_mark_push_dirty(desc);
+   const uint8_t *v2 = cs.current;
+   hk_CmdDraw(cb, 6, 1, 3, 9);
+   CHECK(fast->valid && desc->root_change.bypass_launched);
+   CHECK((size_t)((uint8_t *)cs.current - v2) ==
+         AGX_VDM_STATE_UPDATE_LENGTH + 16u);
+   CHECK(cmd->uploader.main.offset == up0);
+   CHECK(memcmp(gfx->g17p_ioto[0].inline_push_values, push1, sizeof(push1)) == 0);
+   CHECK(gfx->g17p_ioto[0].inline_draw_params[0] == 3 &&
+         gfx->g17p_ioto[0].inline_draw_params[1] == 9);
+
+   /* 1d. Subsequent draw_params-only change keeps updated push1 in cache. */
+   hk_CmdDraw(cb, 6, 1, 3, 12);
+   CHECK(fast->valid);
+   CHECK(memcmp(gfx->g17p_ioto[0].inline_push_values, push1, sizeof(push1)) == 0);
+   CHECK(gfx->g17p_ioto[0].inline_draw_params[0] == 3 &&
+         gfx->g17p_ioto[0].inline_draw_params[1] == 12);
+
+   /* 1e. Indexed draw with negative vertexOffset=-3 and firstInstance=17. */
+   gfx->index.buffer = (struct hk_addr_range){.addr = 0x500000, .range = 1024};
+   gfx->index.size = AGX_INDEX_SIZE_U32;
+   cs.restart_index_set = true;
+   cs.restart_index = UINT32_MAX;
+   fast->indexed = true;
+   fast->index_buffer = gfx->index.buffer;
+   fast->index_size = AGX_INDEX_SIZE_U32;
+   fast->restart_index = UINT32_MAX;
+   fast->restart_enable = false;
+   fast->draw_header_word =
+      UINT32_C(0x61f00000) | ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8) |
+      ((uint32_t)AGX_INDEX_SIZE_U32 << 17);
+   hk_CmdDrawIndexed(cb, 6, 1, 0, -3, 17);
+   CHECK(fast->valid);
+   CHECK(fast->last_base_vertex == (uint32_t)-3 && fast->last_base_instance == 17);
+   CHECK(gfx->g17p_ioto[0].inline_draw_params[0] == (uint32_t)-3 &&
+         gfx->g17p_ioto[0].inline_draw_params[1] == 17);
+
+   /* 1f. Indirect draw (!host_valid) skips inline_push_loader -> LDDEV loader. */
+   gfx->draw_params = 0x700000;
+   gfx->g17p_draw_params_host_valid = false;
+   const uint64_t indirect_prog = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
+   CHECK(indirect_prog != 0);
+   CHECK(gfx->g17p_ioto[0].inline_push_loader == NULL);
+   CHECK(gfx->g17p_ioto[0].loader != NULL);
+
+   /* --- Part 2: Path B (general reloc with HK_ROOT_READS_ADDRESS) --- */
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+   memset(&linked_vs, 0, sizeof(linked_vs));
+   linked_vs.b.bo = &shader_bo;
+   linked_vs.b.entry_offset = 0x80;
+   linked_vs.b.size = 256;
+   linked_vs.b.nr_gprs = 8;
+   linked_vs.b.g17p_compiler_d_valid = true;
+   linked_vs.b.g17p_compiler_d = 8;
+   linked_vs.b.uses_base_param = true;
+
+   memset(hw_vs, 0, sizeof(*hw_vs));
+   hw_vs->compiled = true;
+   hw_vs->info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.stage = MESA_SHADER_VERTEX;
+   hw_vs->b.info.uses_base_param = true;
+   hw_vs->info.agx3_uses_root = true;
+   hw_vs->info.agx3_root_uniform = 8;
+   hw_vs->info.agx3_root_reads = HK_ROOT_READS_ADDRESS;
+   hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+   hw_vs->b.info.agx3_main_uses_root_uniform = true;
+   hw_vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+
+   hk_root_mark_clean(desc);
+   gfx->g17p_ioto[0] = (struct hk_g17p_graphics_ioto_cache_entry){0};
+   memset(gfx->g17p_launch[0], 0, sizeof(gfx->g17p_launch[0]));
+   hk_cmd_upload_draw_params(cmd, 0, 0);
+   CHECK(hk_upload_usc_words(cmd, hw_vs, &linked_vs) != 0);
+
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &linked_vs, fast));
+   CHECK(!fast->push_inline_imm && !fast->draw_params_inline_imm &&
+         !fast->push_bypass_ready && fast->draw_params_ready &&
+         fast->draw_params_reloc_count > 0);
+
+   uint32_t cull0 = 0;
+   CHECK(agx_ppp_hal200_cull_mode_pack(AGX_CHIP_G17P, dyn->rs.cull_mode, true,
+                                       0, &cull0));
+   gfx->g17p_bind_tail_memo.valid = true;
+   gfx->g17p_bind_tail_memo.state_compact = cs.g17p_bind_tail.state_compact;
+   gfx->g17p_bind_tail_memo.cull_word = cull0;
+   cs.g17p_bind_tail.cull_word = cull0;
+
+   fast->cs = &cs;
+   fast->cs_chunk_gpu = cs.chunk.gpu;
+   fast->dyn_generation = dyn->generation;
+   fast->non_dynbuf_generation = desc->non_dynbuf_generation;
+   fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   fast->root = root0;
+   fast->sync_epoch = cmd->sync.epoch;
+   fast->bind_tail_compact = cs.g17p_bind_tail.state_compact;
+   fast->is_native_agx3 = true;
+   fast->root_growth_ok = true;
+   fast->uses_base_param = true;
+   fast->last_base_vertex = 0;
+   fast->last_base_instance = 0;
+   fast->indexed = false;
+   fast->topology = (uint8_t)AGX_PRIMITIVE_TRIANGLES;
+   fast->draw_header_word =
+      (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+      ((uint32_t)AGX_PRIMITIVE_TRIANGLES << 8);
+   fast->vdm_words[0] = AGX_VDM_STATE_UPDATE_HEADER;
+   fast->valid = true;
+
+   /* 2a. Identical (0, 0) draw elides Ioto + uploader (16 B). */
+   const uint8_t *b0 = cs.current;
+   const uint32_t up_b0 = cmd->uploader.main.offset;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   CHECK(fast->valid && (size_t)((uint8_t *)cs.current - b0) == 16u &&
+         cmd->uploader.main.offset == up_b0);
+
+   /* 2b. Changed (2, 11) uploads 8 B, patches reloc, syncs loader_ranges. */
+   const uint8_t *b1 = cs.current;
+   const uint64_t dp_before = gfx->draw_params;
+   hk_CmdDraw(cb, 6, 1, 2, 11);
+   CHECK(fast->valid);
+   CHECK((size_t)((uint8_t *)cs.current - b1) ==
+         AGX_VDM_STATE_UPDATE_LENGTH + 16u);
+   CHECK(gfx->draw_params != dp_before && gfx->g17p_draw_params_host_valid);
+   CHECK(gfx->g17p_draw_params_value[0] == 2 &&
+         gfx->g17p_draw_params_value[1] == 11);
+   CHECK(gfx->g17p_ioto[0].loader_ranges[fast->draw_params_range].address ==
+         gfx->draw_params);
+   const uint32_t *uploaded_dp =
+      (const uint32_t *)((const uint8_t *)f->main_map +
+                         (gfx->draw_params - cmd->uploader.main.base));
+   CHECK(uploaded_dp[0] == 2 && uploaded_dp[1] == 11);
+
+   /* 2c. Main-uploader exhaustion triggers atomic fail_ppp_rollback. */
+   gfx->linked[MESA_SHADER_VERTEX] = NULL;
+   cmd->uploader.main.offset = cmd->uploader.main.capacity - 4u;
+   const void *rb_cur = cs.current;
+   const uint32_t rb_cull = cs.g17p_bind_tail.cull_word;
+   const uint32_t rb_up = cmd->uploader.main.offset;
+   const uint64_t rb_dp = gfx->draw_params;
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dyn->generation++;
+   hk_CmdDraw(cb, 6, 1, 2, 19);
+   CHECK(!fast->valid);
+   CHECK(cs.current == rb_cur);
+   CHECK(cs.g17p_bind_tail.cull_word == rb_cull);
+   CHECK(cmd->uploader.main.offset == rb_up);
+   CHECK(gfx->draw_params == rb_dp);
+   CHECK(fast->last_base_instance == 11);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   cmd->current_cs.gfx = NULL;
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_vs);
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked_fs);
+   *hw_vs = saved_vs;
+   *fs = saved_fs;
+   f->dev.dev.chip = saved_chip;
+   f->dev.dev.params.num_clusters_total = saved_clusters;
+   f->dev.dev.shader_base = saved_shader_base;
+   f->pdev.vk.instance = saved_instance;
+   mtx_destroy(&inst.debug_utils.callbacks_mutex);
+   free(ioto_map);
+   free(vdm_pool);
+   free(vdm_buf);
+   reset(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4178,6 +4579,7 @@ main(int argc, char **argv)
    cached_root_snapshot_elision_correctness(f);
    direct_draw_fast_path_correctness(f);
    g17p_fast_dyn_and_blend_restore_correctness(f);
+   g17p_fast_base_instance_correctness(f);
    agx2_indirect_multi_null_index_correctness(f);
    run(f, "identical", 16, batches);
    run(f, "change_every_4", 4, batches);
