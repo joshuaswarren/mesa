@@ -274,6 +274,18 @@ int main(void){
                                           true, 1, aliased, &aliased[0]);
       for (unsigned i = 0; i < sizeof(aliased); ++i)
          ok &= aliased[i] == 0xaa;
+
+      /* AGX3D ldcfr encodes a 14-byte form (> AGX3_VARY_MAX_LENGTH); staging
+       * must accommodate AGX3_MAX_WORDS * 2 bytes and fail closed cleanly
+       * without overflowing the stack or mutating out/len. */
+      uint8_t oversized[AGX3_VARY_MAX_LENGTH];
+      uint8_t oversized_len = 0x55;
+      memset(oversized, 0xaa, sizeof(oversized));
+      ok &= !agx3_vary_ldcf(AGX_ISA_ENCODING_AGX3D, 0, 0, 1, oversized,
+                            &oversized_len);
+      ok &= oversized_len == 0x55;
+      for (unsigned i = 0; i < sizeof(oversized); ++i)
+         ok &= oversized[i] == 0xaa;
       if (ok) pass++; else fail++;
    }
    {

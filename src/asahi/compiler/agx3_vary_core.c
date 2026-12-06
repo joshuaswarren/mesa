@@ -11,6 +11,7 @@
 #include "agx3_binder.h"
 
 static_assert(sizeof(struct agx3_uvs_reloc) == AGX3_UVS_RELOC_SIZE, "packed");
+static_assert(AGX3_MAX_WORDS * 2 >= AGX3_VARY_MAX_LENGTH, "staging size");
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 
@@ -59,7 +60,7 @@ agx3_vary_compose(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
        agx3_vary_ranges_overlap(out, AGX3_VARY_MAX_LENGTH, len, sizeof(*len)))
       return false;
 
-   uint8_t staged[AGX3_VARY_MAX_LENGTH];
+   uint8_t staged[AGX3_MAX_WORDS * 2];
    uint8_t staged_len = 0;
    if (!agx3_bind_compose(enc, mnemonic, ep, baseline, nbaseline, overrides,
                           noverrides, staged, &staged_len) ||
