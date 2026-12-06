@@ -2457,6 +2457,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sparse_buffer_residency,
                             bool sparse_soft_unmapped,
                             bool defer_sparse_ssbo,
+                            bool ssbo_addr_has_map,
                             uint64_t sparse_ro_offset, bool scaled_sampling,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
@@ -2504,6 +2505,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
 
    ctx.ssbo_addr_format = hk_buffer_addr_format(
       rs->storage_buffers, rs->null_storage_buffer_descriptor,
+      ssbo_addr_has_map ||
       ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10);
 
    /* First lower everything but complex SSBOs, then lower complex SSBOs.
@@ -2564,7 +2566,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
 {
    return hk_nir_lower_descriptors_ex(
       nir, rs, set_layout_count, set_layouts, sparse_buffer_residency,
-      sparse_soft_unmapped, false, sparse_ro_offset, scaled_sampling,
+      sparse_soft_unmapped, false, false, sparse_ro_offset, scaled_sampling,
       sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
       m5_store_window, lower_array_cube_lod_query,
       gen5_shadow_gather_border);

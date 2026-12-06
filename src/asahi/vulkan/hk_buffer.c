@@ -137,9 +137,9 @@ hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
 uint32_t
 hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
 {
-   /* Only M5 lowers storage loads through this word (get_buffer_address()).
+   /* G17P and M5 lower storage buffers through this word (hk_ssbo_addr_has_map).
     * Elsewhere it is the address format's byte offset and must stay zero. */
-   if (!agx_chip_g17_m5(dev->dev.chip) ||
+   if (!agx_chip_g17p_or_m5(dev->dev.chip) ||
        !hk_sparse_map_may_contain(dev, address))
       return 0;
 
@@ -432,12 +432,12 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       buffer->vk.device_address = buffer->va->addr;
 
       /* Binding-only sparse buffers must be fully bound before GPU use.
-       * On M5, reserve their VA without eagerly populating both views with
+       * On G17P and M5, reserve their VA without eagerly populating both views with
        * scratch pages through SPTM. Partially resident buffers still need
        * safe unbound accesses.
        */
       const bool binding_only =
-         agx_chip_g17_m5(dev->dev.chip) &&
+         agx_chip_g17p_or_m5(dev->dev.chip) &&
          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
       if (!binding_only) {
@@ -449,7 +449,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
             return result;
          }
          buffer->sparse_scratch_B =
-            agx_chip_g17_m5(dev->dev.chip) ? vma_size_B : 0;
+            agx_chip_g17p_or_m5(dev->dev.chip) ? vma_size_B : 0;
          result = hk_bind_unbound_sparse_buffer(dev, buffer->va, vma_size_B);
          if (result != VK_SUCCESS) {
             hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);
@@ -611,7 +611,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
-   if (agx_chip_g17_m5(dev->dev.chip) &&
+   if (agx_chip_g17p_or_m5(dev->dev.chip) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&
