@@ -204,8 +204,8 @@ test_gen9_interchange(void)
                      c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_2D_COMPRESSION) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
    }
 }
