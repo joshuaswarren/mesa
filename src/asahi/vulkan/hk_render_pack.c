@@ -25,6 +25,9 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
                          const struct hk_render_pack_pass *b, bool ordered,
                          bool non_local_src, bool att_visible)
 {
+   if (!a || !b)
+      return "null";
+
    const bool a_susp = (a->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
    const bool b_res = (b->flags & VK_RENDERING_RESUMING_BIT) != 0;
    const bool b_susp = (b->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
@@ -32,7 +35,8 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
       return "flags";
    if (memcmp(&a->area, &b->area, sizeof(a->area)) ||
        a->layer_count != b->layer_count || a->view_mask != b->view_mask ||
-       a->color_count != b->color_count)
+       a->color_count != b->color_count ||
+       a->color_count > HK_RENDER_PACK_COLORS)
       return "geometry";
    /* The in-buffer continuation keeps multiview passes apart too
     * (hk_m5_pass_merge_candidate()). */
@@ -264,6 +268,9 @@ static bool
 attachment_sets_equal(const struct hk_drm_attachment_set *a,
                       const struct hk_drm_attachment_set *b)
 {
+   if (!a || !b || a->count > ARRAY_SIZE(a->list) ||
+       b->count > ARRAY_SIZE(b->list))
+      return false;
    return a->count == b->count && a->complete == b->complete &&
           !memcmp(a->list, b->list, a->count * sizeof(a->list[0]));
 }
@@ -272,6 +279,9 @@ static bool
 attachment_set_merge(struct hk_drm_attachment_set *dst,
                      const struct hk_drm_attachment_set *src, bool apply)
 {
+   if (!dst || !src || dst->count > ARRAY_SIZE(dst->list) ||
+       src->count > ARRAY_SIZE(src->list))
+      return false;
    struct hk_drm_attachment_set merged;
    hk_drm_attachment_set_init(&merged);
    merged.complete = dst->complete && src->complete;
@@ -294,6 +304,8 @@ static const char *
 render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
                           bool eot_changes, bool resolving)
 {
+   if (!a || !b)
+      return "null";
    if (memcmp(&a->tib, &b->tib, sizeof(a->tib)))
       return "tilebuffer";
    if (resolving && (!a->cr.whole_attachments || !b->cr.whole_attachments))
@@ -368,6 +380,12 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
                          const struct hk_cmd_buffer *cmd,
                          const struct hk_cs *cs)
 {
+   if (!run)
+      return;
+   if (!cmd || !cs) {
+      memset(run, 0, sizeof(*run));
+      return;
+   }
    *run = (struct hk_render_pack_run_state){
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
@@ -439,6 +457,9 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                         const struct hk_cmd_buffer *b, const struct hk_cs *bs,
                         const struct hk_cs *first)
 {
+   if (!run || !a || !b || !bs || !first)
+      return "null";
+
    const struct hk_render_pack_edges *ea = &a->render_pack;
    const struct hk_render_pack_edges *eb = &b->render_pack;
    if (!ea->tail)
@@ -477,6 +498,8 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    }
 
    bool eot_changes = false, resolving = false;
+   if (eb->head_pass.color_count > HK_RENDER_PACK_COLORS)
+      return "geometry";
    for (unsigned i = 0; i < eb->head_pass.color_count; ++i) {
       const struct hk_render_pack_att *y = &eb->head_pass.att[i];
       if (!y->iview)
@@ -507,7 +530,7 @@ bool
 hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
                              const struct hk_cs *cs)
 {
-   if (!cs || list_is_empty(&cmd->control_streams))
+   if (!cmd || !cs || list_is_empty(&cmd->control_streams))
       return false;
    if (list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs)
       return true;
@@ -542,6 +565,8 @@ hk_render_pack_pre_cs_refusal(
 {
    if (!bs_pre)
       return NULL;
+   if (!state || !run_vdm_tail_req || (run_post > 0 && !run_post_tail_req))
+      return "null";
 
    /* Every hoisted pre_cs runs before the packed render stream while every
     * earlier member's post_cs runs after it. Hoisting past an earlier post_cs
@@ -555,7 +580,8 @@ hk_render_pack_pre_cs_refusal(
       if (!post_heap_only || bs_pre->sync.kind != post_kinds)
          return "pre-graphics after post-graphics";
       if (bs_pre->sync.heap_slot &&
-          (post_heap_slots & BITFIELD_BIT(bs_pre->sync.heap_slot - 1)))
+          (bs_pre->sync.heap_slot > 8 ||
+           (post_heap_slots & BITFIELD_BIT(bs_pre->sync.heap_slot - 1))))
          return "pre-graphics after post-graphics";
       if ((bs_pre->sync.dep[HK_SYNC_CDM].prior & post_kinds) ||
           (bs_pre->sync.dep_ta[HK_SYNC_CDM].prior & post_kinds))
@@ -593,6 +619,8 @@ hk_render_pack_run_join(struct hk_render_pack_run_state *run,
                         const struct hk_cmd_buffer *a,
                         const struct hk_cmd_buffer *b, const struct hk_cs *bs)
 {
+   if (!run || !a || !b || !bs)
+      return;
    run->ordered = run_ordered(run, a, b, bs);
    run->non_local_src = run_non_local_src(run, a, b, bs);
    run->att_available = run_att_available(run, a, b, bs);
@@ -607,9 +635,11 @@ hk_render_pack_array_prefix(const struct util_dynarray *a,
                             const struct util_dynarray *b,
                             const struct util_dynarray **longer)
 {
+   if (!a || !b || !longer)
+      return false;
    const struct util_dynarray *lo = a->size <= b->size ? a : b;
    const struct util_dynarray *hi = lo == a ? b : a;
-   if (lo->size && memcmp(lo->data, hi->data, lo->size))
+   if (lo->size && (!lo->data || !hi->data || memcmp(lo->data, hi->data, lo->size)))
       return false;
    *longer = hi;
    return true;
@@ -625,7 +655,7 @@ hk_render_pack_find_vdm(const struct hk_cmd_buffer *cmd,
    if (post_out)
       *post_out = NULL;
 
-   if (list_is_empty(&cmd->control_streams))
+   if (!cmd || list_is_empty(&cmd->control_streams))
       return NULL;
 
    if (list_is_singular(&cmd->control_streams)) {
@@ -735,6 +765,9 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
       *pre_out = NULL;
    if (post_out)
       *post_out = NULL;
+
+   if (!cmd)
+      return "null";
 
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return "secondary";
@@ -895,6 +928,8 @@ hk_render_pack_member_streams(const struct hk_cmd_buffer *cmd, bool first,
 unsigned
 hk_render_pack_stamp_slots(const struct hk_cs *cs)
 {
+   if (!cs)
+      return 0;
    return (cs->timestamp.vtx_end.handle ? 1 : 0) |
           (cs->timestamp.end.handle ? 2 : 0);
 }
@@ -913,7 +948,7 @@ hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
    if (is_suspend)
       *is_suspend = false;
 
-   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   if (!cmd || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        !list_is_empty(&cmd->control_streams) || cmd->state.uses_events ||
        cmd->uses_heap || cmd->sync.pending_start_ts.handle ||
        cmd->sync.has_unordered_start_ts || cmd->sync.has_gpu_query_reset ||
@@ -944,10 +979,13 @@ bool
 hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
                              const struct hk_render_pack_pass *other)
 {
+   if (!fixup || !other)
+      return false;
    if (memcmp(&fixup->area, &other->area, sizeof(fixup->area)) ||
        fixup->layer_count != other->layer_count ||
        fixup->view_mask != other->view_mask ||
-       fixup->color_count != other->color_count || fixup->view_mask)
+       fixup->color_count != other->color_count ||
+       fixup->color_count > HK_RENDER_PACK_COLORS || fixup->view_mask)
       return false;
 
    unsigned attachments = 0;
@@ -973,6 +1011,8 @@ hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
 bool
 hk_render_pack_tail_writable(const struct hk_cmd_buffer *cmd)
 {
+   if (!cmd)
+      return false;
    return !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
           cmd->render_pack.terminate != NULL;
 }
@@ -981,7 +1021,7 @@ bool
 hk_render_pack_write_tail(enum agx_chip chip, struct hk_render_pack_edges *e,
                           uint64_t target)
 {
-   if (!e->terminate || e->linked == target)
+   if (!e || !e->terminate || e->linked == target)
       return false;
 
    if (target) {
@@ -1003,9 +1043,34 @@ void
 hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                     struct hk_cmd_buffer *const *members, unsigned count)
 {
-   const struct hk_cs *first = hk_render_pack_find_vdm(members[0], NULL, NULL);
-   if (!first)
-      first = list_first_entry(&members[0]->control_streams, struct hk_cs, node);
+   if (!packet || !cs)
+      return;
+
+   struct util_dynarray resources = cs->render_resources;
+   util_dynarray_clear(&resources);
+
+   const struct hk_cs *first = NULL;
+   if (members) {
+      for (unsigned m = 0; m < count; ++m) {
+         if (!members[m] || list_is_empty(&members[m]->control_streams))
+            continue;
+         first = hk_render_pack_find_vdm(members[m], NULL, NULL);
+         if (!first)
+            first = list_first_entry(&members[m]->control_streams, struct hk_cs,
+                                     node);
+         break;
+      }
+   }
+   if (!first) {
+      memset(cs, 0, sizeof(*cs));
+      cs->render_resources = resources;
+      list_inithead(&cs->node);
+      cs->cmd = packet;
+      hk_sync_reset(packet);
+      list_inithead(&packet->control_streams);
+      return;
+   }
+
    uint8_t kinds = 0;
    bool vtx_images = false;
    bool elided_diff = false;
@@ -1013,7 +1078,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint64_t att_bloom = 0;
    uint64_t vtx_img_bloom = 0;
    for (unsigned m = 0; m < count; ++m) {
-      if (list_is_empty(&members[m]->control_streams))
+      if (!members[m] || list_is_empty(&members[m]->control_streams))
          continue;
       const struct hk_cs *item = hk_render_pack_find_vdm(members[m], NULL, NULL);
       if (!item)
@@ -1029,8 +1094,6 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    /* The packet keeps its own resource list across submissions; the rest of
     * the stream is the first member's, which the packet only reads. */
-   struct util_dynarray resources = cs->render_resources;
-   util_dynarray_clear(&resources);
    memcpy(cs, first, sizeof(*cs));
    cs->render_resources = resources;
    if (elided_diff) {
@@ -1144,6 +1207,47 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                    const struct hk_cmd_buffer *source, const struct hk_cs *item,
                    bool first, bool last, uint8_t *preceding_kinds)
 {
+   if (!packet || !cs || !source || !item || !preceding_kinds)
+      return false;
+
+   /* Validate and stage all fallible operations (attachment-set merge and
+    * dynamic-array growth) before mutating cs, packet->sync, or
+    * *preceding_kinds so failure leaves the packet untouched. */
+   struct hk_drm_attachment_set merged_attachments;
+   if (last) {
+      merged_attachments = cs->fragment_attachments;
+      if (!attachment_set_merge(&merged_attachments,
+                                &item->fragment_attachments, true))
+         return false;
+   }
+
+   const unsigned orig_res_size = cs->render_resources.size;
+   void *res_dst = NULL;
+   if (item->render_resources.size) {
+      if (!item->render_resources.data)
+         return false;
+      res_dst = util_dynarray_grow_bytes(&cs->render_resources, 1,
+                                         item->render_resources.size);
+      if (!res_dst)
+         return false;
+   }
+
+   const unsigned rec_count = util_dynarray_num_elements(
+      &source->sync_pass_records, struct hk_sync_pass_record);
+   struct hk_sync_pass_record *rec_dst = NULL;
+   if (rec_count) {
+      if (!source->sync_pass_records.data) {
+         cs->render_resources.size = orig_res_size;
+         return false;
+      }
+      rec_dst = util_dynarray_grow(&packet->sync_pass_records,
+                                   struct hk_sync_pass_record, rec_count);
+      if (!rec_dst) {
+         cs->render_resources.size = orig_res_size;
+         return false;
+      }
+   }
+
    cs->render_pack_members++;
    cs->stats.calls += item->stats.calls;
    cs->stats.cmds += item->stats.cmds;
@@ -1195,9 +1299,7 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             ? item->render_pack_full_eot_main
             : item->cr.eot.main;
       cs->g17p_pass_ends = item->g17p_pass_ends;
-      if (!attachment_set_merge(&cs->fragment_attachments,
-                                &item->fragment_attachments, true))
-         return false;
+      cs->fragment_attachments = merged_attachments;
    }
 
    /* A member's vertex-end or fragment-end timestamp becomes the merged
@@ -1213,13 +1315,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    /* The kernel folds the list into one demand with a per-field maximum, so
     * the union of the members' lists is the merged render's. */
-   if (item->render_resources.size) {
-      void *dst = util_dynarray_grow_bytes(&cs->render_resources, 1,
-                                           item->render_resources.size);
-      if (!dst)
-         return false;
-      memcpy(dst, item->render_resources.data, item->render_resources.size);
-   }
+   if (res_dst)
+      memcpy(res_dst, item->render_resources.data, item->render_resources.size);
 
    /* A packet waits for everything any member waits for. The members after
     * one wait for its tail, as separate command buffers would: the resolver
@@ -1259,19 +1356,16 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    /* Tile footprints: a later command buffer that shares a tile with any
     * member waits for the packet. Hazards between the members are inside
     * the one tile pass. */
-   util_dynarray_foreach(&source->sync_pass_records,
-                         struct hk_sync_pass_record, rec) {
-      const struct hk_sync_pass_record copy = {
-         .fp = rec->fp,
-         .first = rec->first ? cs : NULL,
-         .last = rec->last ? cs : NULL,
-      };
-      struct hk_sync_pass_record *dst =
-         util_dynarray_grow(&packet->sync_pass_records,
-                            struct hk_sync_pass_record, 1);
-      if (!dst)
-         return false;
-      *dst = copy;
+   if (rec_dst) {
+      const struct hk_sync_pass_record *src_recs =
+         source->sync_pass_records.data;
+      for (unsigned i = 0; i < rec_count; ++i) {
+         rec_dst[i] = (struct hk_sync_pass_record){
+            .fp = src_recs[i].fp,
+            .first = src_recs[i].first ? cs : NULL,
+            .last = src_recs[i].last ? cs : NULL,
+         };
+      }
    }
    return true;
 }
@@ -1287,6 +1381,9 @@ hk_render_pack_pre_cdm_cut(const struct hk_cmd_buffer *packet,
                            const struct hk_cs *pre,
                            struct hk_cs *const last[HK_SYNC_NUM_KINDS])
 {
+   if (!packet || !pre || !last)
+      return NULL;
+
    struct hk_cs *cut = NULL;
    const uint8_t prior = pre->sync.dep[HK_SYNC_CDM].prior |
                          pre->sync.dep_ta[HK_SYNC_CDM].prior;
@@ -1304,6 +1401,9 @@ hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
                             struct hk_cs *packed_pre, struct hk_cs *packed_post,
                             struct hk_cs *last[HK_SYNC_NUM_KINDS])
 {
+   if (!packet || !source || !last)
+      return;
+
    /* Like the submit resolver, resolve prior kinds against earlier members
     * only. The explicit cut can name this member's pre or post stream.
     * Choose the latest required stream in packed order, where all pre
@@ -1312,9 +1412,13 @@ hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
       const struct hk_sync_dep *src = &source->sync.req[k][HK_SYNC_CDM];
       struct hk_cs **cut = &packet->sync.req[k][HK_SYNC_CDM].cut;
       if (src->cut) {
-         assert(src->cut == pre || src->cut == post);
-         struct hk_cs *mapped = src->cut == pre ? packed_pre : packed_post;
-         *cut = later_cdm_cut(*cut, mapped);
+         struct hk_cs *mapped = NULL;
+         if (pre && src->cut == pre)
+            mapped = packed_pre;
+         else if (post && src->cut == post)
+            mapped = packed_post;
+         if (mapped)
+            *cut = later_cdm_cut(*cut, mapped);
       }
       u_foreach_bit(kind, src->prior)
          *cut = later_cdm_cut(*cut, last[kind]);
@@ -1333,6 +1437,8 @@ hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
 void
 hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs)
 {
+   if (!packet || !cs)
+      return;
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][HK_SYNC_VDM] = cs;
    packet->sync.last_any[HK_SYNC_VDM] = cs;

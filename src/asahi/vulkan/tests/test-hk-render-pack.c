@@ -1770,12 +1770,376 @@ test_tail_cs_alive(void)
      hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
 }
 
+static void
+test_color_and_attachment_bounds(void)
+{
+   /* Negative control: color_count > HK_RENDER_PACK_COLORS must be rejected
+    * before treating depth/stencil slots as colour attachments or reading
+    * past att[HK_RENDER_PACK_SLOTS]. */
+   struct hk_render_pack_pass a, b;
+   gbuffer(&a);
+   gbuffer(&b);
+   a.color_count = HK_RENDER_PACK_COLORS + 2;
+   b.color_count = HK_RENDER_PACK_COLORS + 2;
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   b.att[HK_RENDER_PACK_DEPTH].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+   T("continues: color_count > HK_RENDER_PACK_COLORS rejected",
+     hk_render_pack_continues(&a, &b, false, false, false) != NULL);
+
+   gbuffer(&a);
+   gbuffer(&b);
+   a.color_count = HK_RENDER_PACK_COLORS + 1;
+   b.color_count = HK_RENDER_PACK_COLORS + 1;
+   T("fixup_matches: color_count > HK_RENDER_PACK_COLORS rejected",
+     !hk_render_pack_fixup_matches(&a, &b));
+
+   struct hk_cmd_buffer *ca = split(2), *cb = split(2);
+   struct hk_cs *as = first_cs(ca), *bs = first_cs(cb);
+   ca->render_pack.tail_pass.color_count = 200;
+   cb->render_pack.head_pass.color_count = 200;
+   struct hk_render_pack_run_state run;
+   hk_render_pack_run_start(&run, ca, as);
+   T("boundary: oversized color_count rejected before att[] loop",
+     hk_render_pack_boundary(&run, ca, cb, bs, as) != NULL);
+
+   /* Negative control: oversized attachment set count must be rejected without
+    * out-of-bounds memcmp or array reads. */
+   struct hk_cmd_buffer *sa = split(1), *sb = split(1);
+   struct hk_cs *sas = first_cs(sa), *sbs = first_cs(sb);
+   sas->fragment_attachments.count = ARRAY_SIZE(sas->fragment_attachments.list) + 4;
+   sbs->fragment_attachments.count = ARRAY_SIZE(sbs->fragment_attachments.list) + 4;
+   T("streams_match: oversized attachment_set count rejected",
+     hk_render_pack_streams_match(sas, sbs) != NULL);
+
+   /* Positive boundary control: exactly HK_RENDER_PACK_COLORS (8) colour
+    * attachments with slot 7 STORE -> DONT_CARE + resolve, plus valid depth. */
+   gbuffer(&a);
+   gbuffer(&b);
+   a.color_count = HK_RENDER_PACK_COLORS;
+   b.color_count = HK_RENDER_PACK_COLORS;
+   for (unsigned i = 0; i < HK_RENDER_PACK_COLORS; ++i) {
+      set_att(&a.att[i], i % ARRAY_SIZE(views));
+      set_att(&b.att[i], i % ARRAY_SIZE(views));
+   }
+   b.att[HK_RENDER_PACK_COLORS - 1].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   b.att[HK_RENDER_PACK_COLORS - 1].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+   T("continues: max valid color_count (8) with slot 7 drop/resolve accepted",
+     hk_render_pack_continues(&a, &b, false, false, false) == NULL);
+
+   gbuffer(&a);
+   gbuffer(&b);
+   a.color_count = HK_RENDER_PACK_COLORS;
+   b.color_count = HK_RENDER_PACK_COLORS;
+   for (unsigned i = 0; i < HK_RENDER_PACK_COLORS; ++i) {
+      set_att(&a.att[i], i % ARRAY_SIZE(views));
+      set_att(&b.att[i], i % ARRAY_SIZE(views));
+   }
+   T("fixup_matches: max valid color_count (8) accepted",
+     hk_render_pack_fixup_matches(&a, &b));
+
+   /* Positive boundary control: max valid attachment set count (16) matches. */
+   struct hk_cmd_buffer *ma = split(1), *mb = split(1);
+   struct hk_cs *mas = first_cs(ma), *mbs = first_cs(mb);
+   hk_drm_attachment_set_init(&mas->fragment_attachments);
+   hk_drm_attachment_set_init(&mbs->fragment_attachments);
+   for (unsigned i = 0; i < ARRAY_SIZE(mas->fragment_attachments.list); ++i) {
+      const uint64_t ptr = UINT64_C(0x5000000) + i * 0x10000;
+      hk_drm_attachment_set_add(&mas->fragment_attachments, ptr, 0x1000);
+      hk_drm_attachment_set_add(&mbs->fragment_attachments, ptr, 0x1000);
+   }
+   T("streams_match: max valid attachment_set count (20) accepted",
+     hk_render_pack_streams_match(mas, mbs) == NULL);
+}
+
+static void
+test_shift_ub_and_mask_bounds(void)
+{
+   /* Negative control: heap_slot >= 33 triggers shift UB in BITFIELD_BIT(slot - 1)
+    * under -fsanitize=shift, and heap_slot in [9..32] exceeds uint8_t
+    * post_heap_slots width and must be refused conservatively. */
+   struct hk_render_pack_run_state state = {0};
+   struct hk_cmd_buffer *c = new_cmd();
+   struct hk_cs *pre = add_stream(c, true);
+   pre->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   uint8_t zero_req[HK_SYNC_NUM_KINDS] = {0};
+
+   pre->sync.heap_slot = 33;
+   T("pre_cs_refusal: heap_slot=33 refused without shift UB",
+     hk_render_pack_pre_cs_refusal(&state, pre, 1, BITFIELD_BIT(0), true,
+                                   HK_SYNC_GFX, zero_req, zero_req) != NULL);
+
+   pre->sync.heap_slot = 9;
+   T("pre_cs_refusal: heap_slot=9 (>8-bit mask) refused conservatively",
+     hk_render_pack_pre_cs_refusal(&state, pre, 1, BITFIELD_BIT(0), true,
+                                   HK_SYNC_GFX, zero_req, zero_req) != NULL);
+
+   /* Positive boundary control: heap_slot=8 fits the 8-bit post_heap_slots mask. */
+   pre->sync.heap_slot = 8;
+   T("pre_cs_refusal: heap_slot=8 disjoint from slot 7 accepted",
+     hk_render_pack_pre_cs_refusal(&state, pre, 1, BITFIELD_BIT(6), true,
+                                   HK_SYNC_GFX, zero_req, zero_req) == NULL);
+   T("pre_cs_refusal: heap_slot=8 colliding with slot 8 refused",
+     hk_render_pack_pre_cs_refusal(&state, pre, 1, BITFIELD_BIT(7), true,
+                                   HK_SYNC_GFX, zero_req, zero_req) != NULL);
+
+   /* Negative control: note_image_unique with slot index >= 8 or >= 32 must
+    * not trigger shift UB or silently truncate undef_alias_mask (uint8_t);
+    * it must set undef_alias_overflow instead. */
+   const struct vk_image *big_list[40] = {0};
+   uintptr_t fake[40];
+   for (unsigned i = 0; i < ARRAY_SIZE(fake); ++i) {
+      fake[i] = i + 1;
+      big_list[i] = (const struct vk_image *)&fake[i];
+   }
+   uint8_t count = 32;
+   uint8_t mask = 0;
+   bool overflow = false;
+   bool ua_overflow = false;
+   hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
+                                    &overflow, &mask, &ua_overflow, true,
+                                    (const struct vk_image *)&fake[32]);
+   T("note_image_unique: slot 32 sets undef_alias_overflow without shift UB",
+     count == 33 && !overflow && mask == 0 && ua_overflow);
+
+   count = 8;
+   mask = 0;
+   overflow = false;
+   ua_overflow = false;
+   hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
+                                    &overflow, &mask, &ua_overflow, true,
+                                    (const struct vk_image *)&fake[8]);
+   T("note_image_unique: slot 8 (>uint8_t mask) sets undef_alias_overflow",
+     count == 9 && !overflow && mask == 0 && ua_overflow);
+
+   /* Duplicate at slot 8 must also set undef_alias_overflow without truncating. */
+   ua_overflow = false;
+   hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
+                                    &overflow, &mask, &ua_overflow, true,
+                                    (const struct vk_image *)&fake[8]);
+   T("note_image_unique: duplicate at slot 8 sets undef_alias_overflow",
+     count == 9 && !overflow && mask == 0 && ua_overflow);
+
+   /* Corrupted count > cap on entry must clamp without OOB read. */
+   const struct vk_image *small_list[2] = {
+      (const struct vk_image *)&fake[0],
+      (const struct vk_image *)&fake[1],
+   };
+   count = 10;
+   mask = 0;
+   overflow = false;
+   ua_overflow = false;
+   hk_render_pack_note_image_unique(small_list, &count, ARRAY_SIZE(small_list),
+                                    &overflow, &mask, &ua_overflow, true,
+                                    (const struct vk_image *)&fake[2]);
+   T("note_image_unique: count > cap clamped to cap with overflow set",
+     count == 2 && overflow && ua_overflow);
+
+   /* Positive boundary control: slot 7 (highest bit of uint8_t) fits cleanly. */
+   count = 7;
+   mask = 0;
+   overflow = false;
+   ua_overflow = false;
+   hk_render_pack_note_image_unique(big_list, &count, 8, &overflow, &mask,
+                                    &ua_overflow, true,
+                                    (const struct vk_image *)&fake[7]);
+   T("note_image_unique: slot 7 sets bit 7 cleanly without overflow",
+     count == 8 && !overflow && mask == BITFIELD_BIT(7) && !ua_overflow);
+}
+
+static void
+test_empty_init_and_invalid_cdm_cut(void)
+{
+   /* Negative control: leading empty fixup command buffer in members[0] must
+    * not dereference &members[0]->control_streams as a struct hk_cs. */
+   struct hk_cmd_buffer *empty = new_cmd();
+   struct hk_cmd_buffer *real = split(5);
+   struct hk_cs *rs = first_cs(real);
+   rs->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   struct hk_cmd_buffer *members[2] = {empty, real};
+   struct hk_cmd_buffer pkt = {0};
+   struct hk_cs pcs = {0};
+   hk_render_pack_init(&pkt, &pcs, members, 2);
+   T("init: skips leading empty fixup member and selects first real VDM",
+     pcs.cr.width == 3024 && pcs.cr.height == 1964 &&
+        pcs.stream_owner == real &&
+        pcs.sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+        !list_is_empty(&pkt.control_streams));
+   util_dynarray_fini(&pcs.render_resources);
+   util_dynarray_fini(&pkt.sync_pass_records);
+
+   /* All-empty members list must reset packet safely without dereferencing. */
+   struct hk_cmd_buffer *only_empty[1] = {empty};
+   memset(&pkt, 0, sizeof(pkt));
+   memset(&pcs, 0, sizeof(pcs));
+   hk_render_pack_init(&pkt, &pcs, only_empty, 1);
+   T("init: all-empty members leaves packet control_streams empty cleanly",
+     list_is_empty(&pkt.control_streams));
+   util_dynarray_fini(&pcs.render_resources);
+   util_dynarray_fini(&pkt.sync_pass_records);
+
+   /* Negative control: unrecognized src->cut in hk_render_pack_add_cdm_tail()
+    * must not abort (SIGABRT) or mis-map to packed_post. */
+   struct hk_cmd_buffer *src = new_cmd();
+   struct hk_cs *pre = add_stream(src, true);
+   struct hk_cs *post = add_stream(src, true);
+   struct hk_cmd_buffer *other = new_cmd();
+   struct hk_cs *stray = add_stream(other, true);
+   struct hk_cmd_buffer *dst_pkt = new_cmd();
+   struct hk_cs *packed_pre = test_alloc(sizeof(*packed_pre));
+   struct hk_cs *packed_post = test_alloc(sizeof(*packed_post));
+   packed_pre->sync.seq = 1;
+   packed_pre->sync.kind = HK_SYNC_COMPUTE;
+   packed_post->sync.seq = 3;
+   packed_post->sync.kind = HK_SYNC_GFX;
+   src->sync.req[0][HK_SYNC_CDM].cut = stray;
+   src->sync.req[1][HK_SYNC_CDM].cut = pre;
+   src->sync.req[2][HK_SYNC_CDM].cut = post;
+   struct hk_cs *last[HK_SYNC_NUM_KINDS] = {0};
+   hk_render_pack_add_cdm_tail(dst_pkt, src, pre, post, packed_pre,
+                               packed_post, last);
+   T("add_cdm_tail: unrecognized cut ignored while pre/post cuts map properly",
+     dst_pkt->sync.req[0][HK_SYNC_CDM].cut == NULL &&
+        dst_pkt->sync.req[1][HK_SYNC_CDM].cut == packed_pre &&
+        dst_pkt->sync.req[2][HK_SYNC_CDM].cut == packed_post);
+}
+
+static void
+test_transactional_add_and_null_guards(void)
+{
+   /* Negative control: failing hk_render_pack_add() (attachment set overflow
+    * on last member: 11 + 11 = 22 > HK_DRM_MAX_FRAGMENT_ATTACHMENTS) must
+    * leave cs, packet->sync, render_resources, sync_pass_records, and
+    * preceding_kinds completely unchanged. */
+   struct hk_cmd_buffer *a = split(2), *b = split(7);
+   struct hk_cs *as = first_cs(a), *bs = first_cs(b);
+   hk_drm_attachment_set_init(&as->fragment_attachments);
+   hk_drm_attachment_set_init(&bs->fragment_attachments);
+   const unsigned half_over = HK_DRM_MAX_FRAGMENT_ATTACHMENTS / 2 + 1;
+   for (unsigned i = 0; i < half_over; ++i) {
+      hk_drm_attachment_set_add(&as->fragment_attachments,
+                                UINT64_C(0x1000000) + i * 0x10000, 0x1000);
+      hk_drm_attachment_set_add(&bs->fragment_attachments,
+                                UINT64_C(0x2000000) + i * 0x10000, 0x1000);
+   }
+   bs->m5_shader_writes_memory = true;
+   bs->uses_sampler_heap = true;
+   bs->cr.eot.main.rsrc_spec = 0x999;
+   bs->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   uint32_t res_word = 0x12345678;
+   util_dynarray_append(&bs->render_resources, res_word);
+   struct hk_sync_pass_record prec = {.first = bs, .last = bs};
+   util_dynarray_append(&b->sync_pass_records, prec);
+
+   struct hk_cmd_buffer *pkt = new_cmd();
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   struct hk_cmd_buffer *members[2] = {a, b};
+   hk_render_pack_init(pkt, pcs, members, 2);
+   uint8_t preceding = 0;
+   T("transactional: first member add succeeds",
+     hk_render_pack_add(pkt, pcs, a, as, true, false, &preceding));
+
+   const struct hk_cs cs_before = *pcs;
+   const uint32_t res_size_before = pcs->render_resources.size;
+   const uint32_t rec_size_before = pkt->sync_pass_records.size;
+   const uint8_t preceding_before = preceding;
+   struct hk_sync_dep req_before[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   memcpy(req_before, pkt->sync.req, sizeof(req_before));
+
+   T("transactional: overflowing attachment merge returns false",
+     !hk_render_pack_add(pkt, pcs, b, bs, false, true, &preceding));
+   T("transactional: failed add preserves cs, packet sync, resources, and preceding_kinds",
+     pcs->render_pack_members == cs_before.render_pack_members &&
+        pcs->stats.cmds == cs_before.stats.cmds &&
+        pcs->stats.calls == cs_before.stats.calls &&
+        pcs->m5_shader_writes_memory == cs_before.m5_shader_writes_memory &&
+        pcs->uses_sampler_heap == cs_before.uses_sampler_heap &&
+        pcs->cr.eot.main.rsrc_spec == cs_before.cr.eot.main.rsrc_spec &&
+        pcs->render_resources.size == res_size_before &&
+        pkt->sync_pass_records.size == rec_size_before &&
+        preceding == preceding_before &&
+        memcmp(pkt->sync.req, req_before, sizeof(req_before)) == 0);
+
+   /* Positive boundary control: exactly HK_DRM_MAX_FRAGMENT_ATTACHMENTS
+    * (10 + 10 = 20) succeeds and commits all fields. */
+   hk_drm_attachment_set_init(&as->fragment_attachments);
+   hk_drm_attachment_set_init(&bs->fragment_attachments);
+   const unsigned half_exact = HK_DRM_MAX_FRAGMENT_ATTACHMENTS / 2;
+   for (unsigned i = 0; i < half_exact; ++i) {
+      hk_drm_attachment_set_add(&as->fragment_attachments,
+                                UINT64_C(0x1000000) + i * 0x10000, 0x1000);
+      hk_drm_attachment_set_add(&bs->fragment_attachments,
+                                UINT64_C(0x2000000) + i * 0x10000, 0x1000);
+   }
+   hk_render_pack_init(pkt, pcs, members, 2);
+   preceding = 0;
+   T("transactional: exact max attachments (20) commits cleanly",
+     hk_render_pack_add(pkt, pcs, a, as, true, false, &preceding) &&
+        hk_render_pack_add(pkt, pcs, b, bs, false, true, &preceding) &&
+        pcs->fragment_attachments.count == HK_DRM_MAX_FRAGMENT_ATTACHMENTS &&
+        pcs->render_pack_members == 2 && pcs->stats.cmds == 9 &&
+        pcs->render_resources.size == sizeof(res_word) &&
+        pkt->sync_pass_records.size == sizeof(prec));
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pkt->sync_pass_records);
+
+   /* Negative control: NULL pointers across public entry points must not crash. */
+   const struct util_dynarray *longer = NULL;
+   struct util_dynarray bad_arr = {.data = NULL, .size = 8};
+   struct util_dynarray empty_arr = {.data = NULL, .size = 0};
+   bool is_res = true, is_susp = true;
+   T("null guards: continues/streams_match/boundary/member/fixup/array/write_tail",
+     hk_render_pack_continues(NULL, NULL, false, false, false) != NULL &&
+        hk_render_pack_streams_match(NULL, NULL) != NULL &&
+        hk_render_pack_boundary(NULL, NULL, NULL, NULL, NULL) != NULL &&
+        !hk_render_pack_tail_cs_alive(NULL, NULL) &&
+        hk_render_pack_pre_cs_refusal(NULL, as, 0, 0, false, 0, NULL, NULL) !=
+           NULL &&
+        !hk_render_pack_array_prefix(NULL, &empty_arr, &longer) &&
+        !hk_render_pack_array_prefix(&bad_arr, &bad_arr, &longer) &&
+        hk_render_pack_find_vdm(NULL, NULL, NULL) == NULL &&
+        hk_render_pack_member_refusal_for(NULL, false) != NULL &&
+        hk_render_pack_stamp_slots(NULL) == 0 &&
+        !hk_render_pack_is_empty_fixup(NULL, &is_res, &is_susp) && !is_res &&
+        !is_susp && !hk_render_pack_fixup_matches(NULL, NULL) &&
+        !hk_render_pack_tail_writable(NULL) &&
+        !hk_render_pack_write_tail(chip, NULL, 0) &&
+        !hk_render_pack_add(NULL, NULL, NULL, NULL, false, false, NULL) &&
+        hk_render_pack_pre_cdm_cut(NULL, NULL, NULL) == NULL);
+   hk_render_pack_run_start(NULL, NULL, NULL);
+   hk_render_pack_run_join(NULL, NULL, NULL, NULL);
+   hk_render_pack_init(NULL, NULL, NULL, 0);
+   hk_render_pack_add_cdm_tail(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+   hk_render_pack_finish(NULL, NULL);
+   hk_render_pack_note_image_unique(NULL, NULL, 0, NULL, NULL, NULL, false,
+                                    NULL);
+   T("null guards: void entry points survived NULL arguments", true);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    test_context = ralloc_context(NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(views); ++i)
       views[i] = test_alloc(64);
+
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-render-pack-color-and-att-bounds")) {
+         test_color_and_attachment_bounds();
+      } else if (!strcmp(argv[1], "--check-render-pack-shift-ub")) {
+         test_shift_ub_and_mask_bounds();
+      } else if (!strcmp(argv[1], "--check-render-pack-empty-init-and-cdm-cut")) {
+         test_empty_init_and_invalid_cdm_cut();
+      } else if (!strcmp(argv[1], "--check-render-pack-transactional-and-nulls")) {
+         test_transactional_add_and_null_guards();
+      } else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         ralloc_free(test_context);
+         return EXIT_FAILURE;
+      }
+      ralloc_free(test_context);
+      printf("%u tests, %u failures\n", tests, failures);
+      return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+   }
 
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
@@ -1799,6 +2163,10 @@ main(void)
       test_fold(true);
       test_pregfx_and_union_elision();
       test_vtx_img_bloom();
+      test_color_and_attachment_bounds();
+      test_shift_ub_and_mask_bounds();
+      test_empty_init_and_invalid_cdm_cut();
+      test_transactional_add_and_null_guards();
    }
 
    ralloc_free(test_context);
