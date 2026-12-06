@@ -183,9 +183,12 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
                                        save->set_dynamic_buffer_start);
 
    /* Restore the dynamic state */
+   cmd->vk.last_graphics_pipeline = NULL;
    assert(save->dynamic.vi == &cmd->state.gfx._dynamic_vi);
    assert(save->dynamic.ms.sample_locations == &cmd->state.gfx._dynamic_sl);
+   const uint64_t generation = cmd->vk.dynamic_graphics_state.generation;
    cmd->vk.dynamic_graphics_state = save->dynamic;
+   cmd->vk.dynamic_graphics_state.generation = generation + 1;
    cmd->state.gfx._dynamic_vi = save->_dynamic_vi;
    cmd->state.gfx._dynamic_sl = save->_dynamic_sl;
    memcpy(cmd->vk.dynamic_graphics_state.dirty,

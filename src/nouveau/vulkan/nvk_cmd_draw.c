@@ -861,12 +861,14 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
       }
    }
 
+   cmd->vk.last_graphics_pipeline = NULL;
    cmd->state.gfx.shaders_dirty = ~0;
 }
 
 void
 nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
 {
+   cmd->vk.last_graphics_pipeline = NULL;
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 
    /* From the Vulkan 1.3.275 spec:
@@ -1912,6 +1914,7 @@ nvk_cmd_bind_graphics_shader(struct nvk_cmd_buffer *cmd,
                              struct nvk_shader *shader)
 {
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
+   cmd->vk.last_graphics_pipeline = NULL;
    if (cmd->state.gfx.shaders[stage] == shader)
       return;
 
