@@ -366,3 +366,74 @@ TEST(MRTTerminalTail, SparseMultisampleBlendGroups)
       ralloc_free(b.shader);
    }
 }
+
+TEST(MRTTerminalTail, SpillingPrefixRetainsReconvergedColourTail)
+{
+   {
+      TailFixture f;
+      f.op(f.prefix, AGX_OPCODE_STACK_STORE);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+   }
+   {
+      TailFixture f;
+      f.before_stop(AGX_OPCODE_STACK_STORE);
+      EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+   }
+
+   /* End-to-end spilling multi-block MRT fragment shader on AGX3B. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "spilling 5-MRT");
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 8);
+   nir_def *cond = nir_ilt_imm(&b, agx_test_load_preamble(&b, 1, 32, 4), 8);
+   nir_def *vals[130];
+   for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i) {
+      nir_def *ld = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4 * i));
+      vals[i] = nir_fcos(&b, ld);
+   }
+
+   nir_push_if(&b, cond);
+   nir_def *t_sum = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i)
+      t_sum = nir_fadd(&b, t_sum, vals[i]);
+   nir_push_else(&b, NULL);
+   nir_def *f_sum = nir_imm_float(&b, 1.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i)
+      f_sum = nir_fmul(&b, f_sum, vals[i]);
+   nir_pop_if(&b, NULL);
+
+   nir_def *res = nir_if_phi(&b, t_sum, f_sum);
+   for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i)
+      res = nir_fadd(&b, res, vals[i]);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *v = nir_fadd_imm(&b, res, (float)i);
+      agx_test_store_local_pixel_agx(
+         &b, nir_vec4(&b, v, v, v, v), nir_imm_intN_t(&b, 0xff, 16),
+         nir_undef(&b, 2, 16), int(4 * i), 0xf, PIPE_FORMAT_R8_UNORM);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+      BITSET_SET(key.g17p_tile_partitions, 4 * i);
+   }
+   {
+      nir_def *v = nir_f2f16(&b, nir_fadd_imm(&b, res, 4.0f));
+      agx_test_store_local_pixel_agx(
+         &b, nir_vec2(&b, v, v), nir_imm_intN_t(&b, 0xff, 16),
+         nir_undef(&b, 2, 16), 16, 0x3, PIPE_FORMAT_R16_FLOAT);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA4);
+      BITSET_SET(key.g17p_tile_partitions, 16);
+   }
+
+   agx_preprocess_nir(b.shader);
+   agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.stats.spills, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
