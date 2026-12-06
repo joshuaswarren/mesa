@@ -4508,7 +4508,7 @@ hk_xfer_match_descriptors(const struct hk_cmd_buffer *cmd, struct hk_cs *best)
    const unsigned sampled_stride = hk_sampled_image_descriptor_layout(9).stride;
    unsigned budget = HK_XFER_MAX_DESCRIPTORS;
 
-   if (!latest || (best && best->sync.seq >= latest->sync.seq))
+   if (!latest || (best && hk_sync_later(best, latest) == best))
       return best;
 
    if (desc->push_active || desc->buffer_active)

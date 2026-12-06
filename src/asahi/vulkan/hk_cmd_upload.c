@@ -184,6 +184,9 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
                           (const uint8_t *)root_bo->map);
             hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)root_size);
             cmd->uploader.root.needs_clean = true;
+         } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
+            /* Main uploader BOs are cleaned in full at command-buffer publish. */
+            cmd->uploader.main.needs_clean = true;
          } else {
             util_flush_range_no_fence(root_ptr.cpu, root_size);
          }

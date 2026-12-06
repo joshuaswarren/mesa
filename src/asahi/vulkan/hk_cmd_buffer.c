@@ -1090,6 +1090,15 @@ hk_cmd_buffer_mark_stream_linked_cpu(struct hk_cmd_buffer *cmd, const void *ptr)
    if (!ptr || !cmd->uploader.main.bos.next)
       return;
    const uintptr_t p = (uintptr_t)ptr;
+   struct hk_cmd_bo *cur = cmd->uploader.main.current_bo;
+   if (cur) {
+      const uintptr_t base = (uintptr_t)cur->map;
+      if (cur->size <= UINTPTR_MAX - base && p >= base && p < base + cur->size) {
+         if (cur->stream_only)
+            cur->stream_linked = true;
+         return;
+      }
+   }
    list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
       if (!bo->stream_only || bo->stream_linked)
          continue;
@@ -1106,6 +1115,13 @@ hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
 {
    if (!gpu || !cmd->uploader.main.bos.next)
       return;
+   struct hk_cmd_bo *cur = cmd->uploader.main.current_bo;
+   if (cur && cur->size <= UINT64_MAX - cur->addr && gpu >= cur->addr &&
+       gpu < cur->addr + cur->size) {
+      if (cur->stream_only)
+         cur->stream_linked = true;
+      return;
+   }
    list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
       if (!bo->stream_only || bo->stream_linked)
          continue;
