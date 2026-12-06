@@ -1287,6 +1287,9 @@ static bool
 reassociate_eq_in_block(nir_builder *b, nir_block *block,
                         nir_loop *loop, unsigned *hoisted_in_loop)
 {
+   if (nir_block_is_unreachable(block))
+      return false;
+
    bool progress = false;
    nir_block *pre = nir_loop_predecessor_block(loop);
    const bool top_level = block->cf_node.parent == &loop->cf_node;
@@ -1448,27 +1451,19 @@ agx_nir_reassociate_loop_invariant_eq(nir_shader *shader)
 }
 
 static bool
-loop_has_unreachable_block_with_non_dom_src(nir_loop *loop)
+loop_has_unreachable_block_in_no_exit_loop(nir_loop *loop)
 {
-   nir_block *pre = nir_loop_predecessor_block(loop);
+   if (!nir_block_is_unreachable(nir_loop_successor_block(loop)))
+      return false;
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
-      if (!nir_block_is_unreachable(block))
-         continue;
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_load_const ||
-             instr->type == nir_instr_type_undef ||
-             instr->type == nir_instr_type_phi ||
-             instr->type == nir_instr_type_jump)
-            continue;
-         if (!nir_foreach_src(instr, src_dominates_block, pre))
-            return true;
-      }
+      if (nir_block_is_unreachable(block))
+         return true;
    }
    return false;
 }
 
 static bool
-cf_list_has_unsafe_preheader_loop(struct exec_list *list, bool check_unreach_srcs)
+cf_list_has_unsafe_preheader_loop(struct exec_list *list, bool check_unreach_no_exit)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_loop) {
@@ -1476,21 +1471,21 @@ cf_list_has_unsafe_preheader_loop(struct exec_list *list, bool check_unreach_src
          if (nir_loop_has_back_edge(loop)) {
             if (!loop_preheader_is_reachable(loop))
                return true;
-            if (check_unreach_srcs &&
-                loop_has_unreachable_block_with_non_dom_src(loop))
+            if (check_unreach_no_exit &&
+                loop_has_unreachable_block_in_no_exit_loop(loop))
                return true;
          }
          if (cf_list_has_unsafe_preheader_loop(&loop->body,
-                                               check_unreach_srcs) ||
+                                               check_unreach_no_exit) ||
              cf_list_has_unsafe_preheader_loop(&loop->continue_list,
-                                               check_unreach_srcs))
+                                               check_unreach_no_exit))
             return true;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          if (cf_list_has_unsafe_preheader_loop(&nif->then_list,
-                                               check_unreach_srcs) ||
+                                               check_unreach_no_exit) ||
              cf_list_has_unsafe_preheader_loop(&nif->else_list,
-                                               check_unreach_srcs))
+                                               check_unreach_no_exit))
             return true;
       }
    }
@@ -1848,7 +1843,8 @@ check_sink_remat_def(nir_def *def, struct sink_remat_ctx *ctx)
    if (_mesa_hash_table_search(ctx->visited, def))
       return true;
    nir_instr *instr = nir_def_instr(def);
-   if (instr->block->index > ctx->pre_limit_block_idx) {
+   if (instr->block->index > ctx->pre_limit_block_idx ||
+       nir_block_is_unreachable(instr->block)) {
       ctx->ok = false;
       return false;
    }
@@ -2034,7 +2030,8 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
                bool all_after = true;
                nir_foreach_use_including_if(use, def) {
                   nir_block *ub = nir_src_get_block(use);
-                  if (!nir_block_dominates(after, ub)) {
+                  if (nir_block_is_unreachable(ub) ||
+                      !nir_block_dominates(after, ub)) {
                      all_after = false;
                      break;
                   }
@@ -2060,6 +2057,8 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
          nir_foreach_block(blk, impl) {
             if (blk->index > pre_limit)
                break;
+            if (nir_block_is_unreachable(blk))
+               continue;
             nir_foreach_instr(instr, blk) {
                nir_def *def = nir_instr_def(instr);
                if (!def || def->index >= est.ssa_alloc ||
@@ -2068,7 +2067,8 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
                bool has_after_use = false;
                nir_foreach_use_including_if(use, def) {
                   nir_block *ub = nir_src_get_block(use);
-                  if (nir_block_dominates(after, ub)) {
+                  if (!nir_block_is_unreachable(ub) &&
+                      nir_block_dominates(after, ub)) {
                      has_after_use = true;
                      break;
                   }
@@ -2092,7 +2092,8 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
                nir_def *rep = clone_sink_remat_def(shader, def, clone_map);
                nir_foreach_use_including_if_safe(use, def) {
                   nir_block *ub = nir_src_get_block(use);
-                  if (nir_block_dominates(after, ub))
+                  if (!nir_block_is_unreachable(ub) &&
+                      nir_block_dominates(after, ub))
                      nir_src_rewrite(use, rep);
                }
                impl_progress = true;

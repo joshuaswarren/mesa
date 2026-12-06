@@ -580,3 +580,179 @@ TEST(PreambleModifiers, LicmLiveLoopWithDeadUnreachablePreheaderLoopRefused)
    nir_validate_shader(b.shader, "licm dead unreachable preheader post");
    ralloc_free(b.shader);
 }
+
+/* Under high register pressure (> 48 halves live across the loop, budget = 128),
+ * agx_nir_opt_licm falls back to LICM_SPEC_NONE (nir_opt_licm(shader, NULL)).
+ * In a live no-exit loop, nir_loop_successor_block() is unreachable so every
+ * unreachable block inside the loop vacuously dominates the exit; LICM_SPEC_NONE
+ * must refuse the loop so neither a non-dominating-source op nor a faulting
+ * dominating-source op (e.g. udiv by 0) in dead code is hoisted into live pre. */
+TEST(PreambleModifiers, LicmSpecNoneNoExitUnreachableBodyRefused)
+{
+   /* mode 0: control without unreachable block (proves LICM_SPEC_NONE runs and
+    *         hoists live_inv);
+    * mode 1: unreachable block with non-dominating SSA source;
+    * mode 2: unreachable block with dominating-source faulting udiv. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "licm spec none no-exit unreachable body");
+
+      nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+      nir_def *inv = NULL;
+      nir_push_if(&b, nir_ine_imm(&b, wgid, 0));
+      inv = nir_iadd_imm(&b, wgid, 7);
+      nir_pop_if(&b, NULL);
+
+      /* Exceed LICM_SPEC_ALL's 48-half cap (32 * 32-bit = 64 halves live across
+       * the loop) while staying well inside budget = 128 so LICM_SPEC_NONE runs. */
+      nir_def *live[32];
+      for (unsigned i = 0; i < 32; ++i)
+         live[i] = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x4000 + i * 4));
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_loop_add_continue_construct(loop);
+
+      nir_def *live_inv = nir_imul(&b, wgid, wgid);
+      nir_def *sum = live_inv;
+      for (unsigned i = 0; i < 32; ++i)
+         sum = nir_iadd(&b, sum, live[i]);
+      nir_intrinsic_instr *lst =
+         nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000));
+      nir_intrinsic_set_align(lst, 4, 0);
+      nir_intrinsic_set_write_mask(lst, 1);
+
+      nir_def *dead_def = NULL;
+      if (mode != 0) {
+         nir_push_if(&b, nir_ieq_imm(&b, wgid, 2));
+         nir_jump(&b, nir_jump_continue);
+         nir_push_else(&b, NULL);
+         nir_jump(&b, nir_jump_continue);
+         nir_pop_if(&b, NULL);
+
+         if (mode == 1)
+            dead_def = nir_imul(&b, inv, inv);
+         else
+            dead_def = nir_udiv(&b, wgid, nir_imm_int(&b, 0));
+         nir_intrinsic_instr *dst =
+            nir_store_global(&b, dead_def, nir_imm_int64(&b, 0x2000));
+         nir_intrinsic_set_align(dst, 4, 0);
+         nir_intrinsic_set_write_mask(dst, 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "licm spec none no-exit setup");
+
+      bool progress = agx_nir_opt_licm(b.shader, 128, false);
+      if (mode == 0) {
+         EXPECT_TRUE(progress);
+      } else {
+         EXPECT_FALSE(progress);
+         EXPECT_NE(nir_def_block(dead_def), nir_loop_predecessor_block(loop));
+      }
+      nir_validate_shader(b.shader, "licm spec none no-exit post");
+      ralloc_free(b.shader);
+   }
+}
+
+/* agx_nir_reassociate_loop_invariant_eq must skip unreachable blocks inside a
+ * live loop so dead unreachable blocks neither rewrite invalid orderings nor
+ * hoist dead computations into the live loop preheader. */
+TEST(PreambleModifiers, ReassociateLoopEqUnreachableBodyRefused)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "reassociate eq unreachable body");
+
+   nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *inv = nir_iadd_imm(&b, wgid, 9);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_loop_add_continue_construct(loop);
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 1));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   /* Terminate live loop body so the trailing top-level block is unreachable. */
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 2));
+   nir_jump(&b, nir_jump_continue);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_continue);
+   nir_pop_if(&b, NULL);
+
+   nir_def *x = nir_iadd_imm(&b, wgid, 1);
+   nir_def *add = nir_iadd_imm(&b, x, 32);
+   nir_def *ne = nir_ine(&b, add, inv);
+   nir_intrinsic_instr *dst =
+      nir_store_global(&b, nir_b2i32(&b, ne), nir_imm_int64(&b, 0x2000));
+   nir_intrinsic_set_align(dst, 4, 0);
+   nir_intrinsic_set_write_mask(dst, 1);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "reassociate eq unreachable body setup");
+
+   EXPECT_FALSE(agx_nir_reassociate_loop_invariant_eq(b.shader));
+   nir_validate_shader(b.shader, "reassociate eq unreachable body post");
+   ralloc_free(b.shader);
+}
+
+/* agx_nir_opt_sink_past_loops must ignore unreachable pre-region blocks and
+ * unreachable uses (where nir_block_dominates(after, ub) holds vacuously). */
+TEST(PreambleModifiers, SinkPastLoopsUnreachablePreRegionRefused)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "sink past loops unreachable pre-region");
+
+   nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+
+   /* Unreachable pre-region blocks: b1 defines %a, unreachable b2 uses %a.
+    * Since b2 is unreachable, nir_block_dominates(after, b2) holds vacuously;
+    * Pass B must not rematerialize dead %a into live after. */
+   nir_push_if(&b, nir_ine_imm(&b, wgid, 0));
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 2));
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+   nir_def *a = nir_iadd_imm(&b, wgid, 1);
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 3));
+   nir_def *b_def = nir_iadd_imm(&b, a, 2);
+   nir_intrinsic_instr *dead_st =
+      nir_store_global(&b, b_def, nir_imm_int64(&b, 0x4000));
+   nir_intrinsic_set_align(dead_st, 4, 0);
+   nir_intrinsic_set_write_mask(dead_st, 1);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   /* High-peak live loop (>= 96 half-registers) with reachable after block. */
+   nir_loop *loop = nir_push_loop(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 1));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *vals[56];
+   for (unsigned i = 0; i < 56; ++i)
+      vals[i] = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000 + i * 4));
+   nir_def *sum = vals[0];
+   for (unsigned i = 1; i < 56; ++i)
+      sum = nir_iadd(&b, sum, vals[i]);
+   nir_intrinsic_instr *lst =
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x2000));
+   nir_intrinsic_set_align(lst, 4, 0);
+   nir_intrinsic_set_write_mask(lst, 1);
+   nir_pop_loop(&b, loop);
+
+   /* Reachable after block so Pass A and Pass B run (use a constant so Pass B
+    * has no legitimate reachable pre-region def to rematerialize). */
+   nir_intrinsic_instr *est =
+      nir_store_global(&b, nir_imm_int(&b, 42), nir_imm_int64(&b, 0x3000));
+   nir_intrinsic_set_align(est, 4, 0);
+   nir_intrinsic_set_write_mask(est, 1);
+
+   nir_validate_shader(b.shader, "sink past loops unreachable pre-region setup");
+
+   EXPECT_FALSE(agx_nir_opt_sink_past_loops(b.shader));
+   nir_validate_shader(b.shader, "sink past loops unreachable pre-region post");
+   ralloc_free(b.shader);
+}
