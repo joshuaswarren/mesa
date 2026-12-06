@@ -17,20 +17,26 @@
  *    (including all sibling groups anchored at cmin). The unrolled iterations
  *    of a loop over buf[i], buf[i + 1], ... all index with i.
  *
- * 2. Other offsets X + c (M5 only; skipped when full_u32_range is true), such
- *    as byte buffers addressed by the shader itself or array elements whose
- *    stride is not a power of two (the 18-byte blocks of a quantized matrix,
- *    read 16 bits at a time), indexed in bytes. zext(X + c) = zext(X + c0) +
- *    (c - c0) unless X + c wraps between them; then one of the two offsets is
- *    past 2^32 - 2^16, outside every M5 buffer. When accesses at X + c0 and
- *    X + c run together (one block, nothing between them that ends the
- *    invocation), a shader that executes them on such offsets has undefined
- *    behaviour, so all of them may share the index X + c0 with byte offsets
- *    c - c0.
+ * 2. Other offsets X + c, such as byte buffers addressed by the shader itself
+ *    or array elements whose stride is not a power of two (the 18-byte blocks
+ *    of a quantized matrix, read 16 bits at a time), indexed in bytes. On M5
+ *    (INT32_MAX bindings), zext(X + c) = zext(X + c0) + (c - c0) unless X + c
+ *    wraps between them; then one of the two offsets is past 2^32 - 2^16,
+ *    outside every M5 buffer. When accesses at X + c0 and X + c run together
+ *    (one block, nothing between them that ends the invocation), a shader that
+ *    executes them on such offsets has undefined behaviour, so all of them may
+ *    share the index X + c0 with byte offsets c - c0. On AGX3B (full_u32_range
+ *    = true, UINT32_MAX bindings), fold byte-indexed siblings with a
+ *    zero-extended shared index only when (uint64_t)(uint32_t)(X + c0) +
+ *    (cmax - c0) <= UINT32_MAX is proven unconditionally (either via
+ *    nir_unsigned_upper_bound() or a modular no-carry proof from power-of-two
+ *    term alignment), guaranteeing zero 32-bit wrap even on speculative lanes.
  */
 
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 
 #include "agx_nir_linear.h"
@@ -247,9 +253,204 @@ ends_invocation(nir_instr *instr)
    }
 }
 
+/* Largest power-of-two alignment 2^k (up to 2^31) guaranteed for 32-bit
+ * scalar s in Z / 2^32 Z, or 1 if unaligned. */
+static uint32_t
+scalar_pow2_align(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return 1;
+   if (nir_scalar_is_const(s)) {
+      uint32_t c = (uint32_t)nir_scalar_as_uint(s);
+      return c == 0 ? (1u << 31) : (c & (~c + 1u));
+   }
+   if (!depth || !nir_scalar_is_alu(s))
+      return 1;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_amul:
+   case nir_op_imul: {
+      uint32_t a0 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      uint64_t prod = (uint64_t)a0 * (uint64_t)a1;
+      return prod >= (1ull << 31) ? (1u << 31) : (uint32_t)prod;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 1;
+      unsigned k = nir_scalar_as_uint(sh) & 31;
+      uint32_t a0 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t shifted = (uint64_t)a0 << k;
+      return shifted >= (1ull << 31) ? (1u << 31) : (uint32_t)shifted;
+   }
+   case nir_op_iand: {
+      uint32_t a0 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      return MAX2(a0, a1);
+   }
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior: {
+      uint32_t a0 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 = scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      return MIN2(a0, a1);
+   }
+   default:
+      return 1;
+   }
+}
+
+/* Decompose additive 32-bit expression s (mod 2^32) into multiples of power-of-
+ * two align plus an unsigned remainder bounded above by *rem_ub.
+ * Since every multiple of align in Z / 2^32 Z is <= 2^32 - align, if the
+ * accumulated remainder bound satisfies *rem_ub + span < align, then
+ * (uint64_t)(uint32_t)(s) + span <= UINT32_MAX holds unconditionally for all
+ * runtime inputs (zero carry across bit log2(align), hence zero 32-bit wrap). */
+static bool
+split_aligned_and_rem_ub(nir_shader *shader, struct hash_table *ranges,
+                         nir_scalar s, uint32_t align, unsigned depth,
+                         uint64_t *rem_ub)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      uint32_t c = (uint32_t)nir_scalar_as_uint(s);
+      *rem_ub += c & (align - 1);
+      return true;
+   }
+
+   if (scalar_pow2_align(s, 8) >= align)
+      return true;
+
+   if (depth > 0 && nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         return split_aligned_and_rem_ub(shader, ranges,
+                                         nir_scalar_chase_alu_src(s, 0), align,
+                                         depth - 1, rem_ub) &&
+                split_aligned_and_rem_ub(shader, ranges,
+                                         nir_scalar_chase_alu_src(s, 1), align,
+                                         depth - 1, rem_ub);
+      }
+      if (op == nir_op_ior) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         if (scalar_pow2_align(s0, 8) >= align) {
+            uint32_t ub1 = nir_unsigned_upper_bound(shader, ranges, s1);
+            if (ub1 < align) {
+               *rem_ub += ub1;
+               return true;
+            }
+         }
+         if (scalar_pow2_align(s1, 8) >= align) {
+            uint32_t ub0 = nir_unsigned_upper_bound(shader, ranges, s0);
+            if (ub0 < align) {
+               *rem_ub += ub0;
+               return true;
+            }
+         }
+      }
+      if (op == nir_op_amul || op == nir_op_imul) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar sc = nir_scalar_chase_alu_src(s, i);
+            nir_scalar idx = nir_scalar_chase_alu_src(s, 1 - i);
+            if (!nir_scalar_is_const(sc))
+               continue;
+            uint64_t stride = nir_scalar_as_uint(sc);
+            if (stride == 0)
+               return true;
+            uint32_t idx_ub = nir_unsigned_upper_bound(shader, ranges, idx);
+            uint64_t prod = (uint64_t)idx_ub * stride;
+            if (prod < align) {
+               *rem_ub += prod;
+               return true;
+            }
+            uint32_t s_align = (uint32_t)(stride & (~stride + 1ull));
+            if (depth > 1 && s_align >= 2 && align >= s_align &&
+                (align % s_align) == 0 && nir_scalar_is_alu(idx) &&
+                nir_scalar_alu_op(idx) == nir_op_iadd) {
+               uint32_t sub_align = align / s_align;
+               if (sub_align == 1)
+                  return true;
+               uint64_t sub_rem = 0;
+               if (split_aligned_and_rem_ub(shader, ranges, idx, sub_align,
+                                            depth - 1, &sub_rem) &&
+                   sub_rem <= UINT32_MAX / stride) {
+                  uint64_t scaled = sub_rem * stride;
+                  if (scaled < align) {
+                     *rem_ub += scaled;
+                     return true;
+                  }
+               }
+            }
+            return false;
+         }
+      }
+   }
+
+   uint32_t ub = nir_unsigned_upper_bound(shader, ranges, s);
+   if (ub < align) {
+      *rem_ub += ub;
+      return true;
+   }
+   return false;
+}
+
+static uint64_t
+scalar_u64_ub(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
+              unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+   uint64_t ub = nir_unsigned_upper_bound(shader, ranges, s);
+   if (ub < UINT32_MAX || !depth || !nir_scalar_is_alu(s))
+      return ub;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_amul || op == nir_op_imul) {
+      uint64_t a = scalar_u64_ub(shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t b = scalar_u64_ub(shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if (a == 0 || b == 0)
+         return 0;
+      if (a <= UINT32_MAX / b)
+         return a * b;
+   } else if (op == nir_op_iadd) {
+      uint64_t a = scalar_u64_ub(shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t b = scalar_u64_ub(shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if (a <= UINT32_MAX - b)
+         return a + b;
+   }
+   return UINT32_MAX;
+}
+
+/* Prove unconditionally that (uint64_t)(uint32_t)(off_min) + span <= UINT32_MAX
+ * for every possible runtime value of off_min (even on speculative lanes and
+ * full 4 GiB bindings). */
+static bool
+byte_offset_cannot_wrap(nir_shader *shader, struct hash_table *ranges,
+                        nir_scalar off_min, uint64_t span)
+{
+   uint64_t ub = scalar_u64_ub(shader, ranges, off_min, 8);
+   if (span <= UINT32_MAX && ub <= UINT32_MAX - span)
+      return true;
+
+   for (uint32_t align = 4; align <= 65536; align <<= 1) {
+      if (span >= align)
+         continue;
+      uint64_t rem_ub = 0;
+      if (split_aligned_and_rem_ub(shader, ranges, off_min, align, 8, &rem_ub) &&
+          rem_ub + span < align)
+         return true;
+   }
+   return false;
+}
+
 static bool
 fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
-           bool soft_fault, bool full_u32_range)
+           struct hash_table *ranges, bool soft_fault, bool full_u32_range)
 {
    bool progress = false;
    util_dynarray_clear(list);
@@ -391,21 +592,42 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
       }
 
-      /* Byte-indexed siblings rely on offsets staying below 2^31 (when
-       * sign-extended) or 2^32 - 2^16 (when zero-extended), which holds on M5's
-       * 2 GiB binding limit but not on full 4 GiB AGX3B bindings. */
-      if (full_u32_range)
-         continue;
-
-      /* The shared index X + cmin, computed at the first access (i): its
-       * offset value dominates every later one in the block. Sign-extend the
-       * shared index when any member is speculatable so a hoisted earlier
-       * sibling (e.g. X = -1 while X + 1 = 0 executes) cannot wrap the
-       * executed lane past 2^32. */
       bool any_speculative = false;
       for (unsigned k = 0; k < m; ++k)
          any_speculative |=
             (nir_intrinsic_access(acc[members[k]].intr) & ACCESS_CAN_SPECULATE) != 0;
+
+      /* On full 4 GiB AGX3B bindings, byte-indexed siblings cannot be
+       * sign-extended (valid offsets reach >= 2^31) and arbitrary wrapping
+       * byte offsets (x + k) can cross 2^32. Fold them with a zero-extended
+       * shared index only when the minimum sibling offset plus the group span
+       * is unconditionally proven <= UINT32_MAX (no 32-bit carry possible). */
+      if (full_u32_range) {
+         uint64_t span = 0;
+         int min_idx = -1;
+         for (unsigned k = 0; k < m; ++k) {
+            uint32_t disp = (uint32_t)(acc[members[k]].lin.constant - cmin);
+            if (disp > span)
+               span = disp;
+            if (min_idx < 0 && acc[members[k]].lin.constant == cmin)
+               min_idx = (int)members[k];
+         }
+         nir_def *min_base = NULL, *min_offset = NULL;
+         if (min_idx < 0 ||
+             !split_address(address_src(acc[min_idx].intr)->ssa, &min_base,
+                            &min_offset) ||
+             !byte_offset_cannot_wrap(b->shader, ranges,
+                                      nir_get_scalar(min_offset, 0), span))
+            continue;
+      }
+
+      /* The shared index X + cmin, computed at the first access (i): its
+       * offset value dominates every later one in the block. On M5 (2 GiB
+       * bindings), sign-extend the shared index when any member is speculatable
+       * so a hoisted earlier sibling (e.g. X = -1 while X + 1 = 0 executes)
+       * cannot wrap the executed lane past 2^32; under full_u32_range, the
+       * modular/range check above guarantees zero 32-bit wrap unconditionally,
+       * keeping the shared index zero-extended for all 4 GiB offsets. */
       b->cursor = nir_before_instr(&acc[i].intr->instr);
       nir_def *index = nir_iadd_imm(b, acc[i].offset,
                                     (uint32_t)(cmin - acc[i].lin.constant));
@@ -414,7 +636,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          emit_native(b, a->intr, acc[i].base, index,
                      access_bit_size(a->intr) == 8 ? 0
                                                    : AGX_NIR_MEMORY_INDEX_BYTES,
-                     (int32_t)(a->lin.constant - cmin), any_speculative);
+                     (int32_t)(a->lin.constant - cmin),
+                     full_u32_range ? false : any_speculative);
       }
       progress = true;
    }
@@ -435,9 +658,14 @@ agx_nir_fold_m5_offsets_ex(nir_shader *shader, bool soft_fault,
    nir_foreach_function_impl(impl, shader) {
       nir_index_ssa_defs(impl);
       nir_builder b = nir_builder_create(impl);
+      struct hash_table *ranges =
+         full_u32_range ? _mesa_pointer_hash_table_create(NULL) : NULL;
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= fold_block(&b, block, &list, soft_fault, full_u32_range);
+         progress |=
+            fold_block(&b, block, &list, ranges, soft_fault, full_u32_range);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
