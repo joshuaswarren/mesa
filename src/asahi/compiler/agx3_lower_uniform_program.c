@@ -244,6 +244,29 @@ agx3_lower_uniform_half_exports(agx_context *ctx)
    return progress;
 }
 
+static bool
+phys_reg_clobbered_between(const agx_block *block, const agx_instr *alu,
+                           const agx_instr *store, unsigned reg_base,
+                           unsigned reg_halves)
+{
+   for (const struct list_head *link = alu->link.next; link != &store->link;
+        link = link->next) {
+      if (link == &block->instructions)
+         return true;
+      const agx_instr *cur = list_entry(link, agx_instr, link);
+      agx_foreach_dest(cur, d) {
+         const agx_index dst = cur->dest[d];
+         if (dst.type != AGX_INDEX_REGISTER)
+            continue;
+         const unsigned dst_halves = agx_index_size_16(dst);
+         if (dst.value < reg_base + reg_halves &&
+             reg_base < dst.value + dst_halves)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Select the constant program's native destination domain before scheduling
  * and RA. Only fold a same-block, single-use scalar value into its uniform
  * export. Native AIR-NT add/mul/fma witnesses ground plain f32 inputs and
@@ -330,12 +353,18 @@ agx3_lower_uniform_program(agx_context *ctx)
             unsigned registers = 0, immediates = 0;
             agx_foreach_src(alu, s) {
                const agx_index src = alu->src[s];
-               const bool reg = src.type == AGX_INDEX_NORMAL ||
-                                src.type == AGX_INDEX_REGISTER;
+               const bool phys_reg = src.type == AGX_INDEX_REGISTER;
+               const bool reg = src.type == AGX_INDEX_NORMAL || phys_reg;
                const bool immediate = src.type == AGX_INDEX_IMMEDIATE;
+               const bool phys_ok =
+                  !phys_reg ||
+                  (!(src.value & 1u) && src.value < (m5 ? 252u : 256u) &&
+                   !phys_reg_clobbered_between(block, alu, I, src.value, 2));
                admitted &= !src.abs && !src.neg && !src.memory &&
-                  ((reg && src.size == AGX_SIZE_32 && agx_channels(src) == 1) ||
-                   (immediate && src.value <= 255));
+                  ((reg && src.size == AGX_SIZE_32 && agx_channels(src) == 1 &&
+                    !(src.cache && src.discard) && phys_ok) ||
+                   (immediate && src.value <= 255 && !src.cache &&
+                    !src.discard));
                has_register |= reg;
                registers += reg;
                immediates += immediate;

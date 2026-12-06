@@ -223,3 +223,126 @@ TEST(MixedUniformALU, AGX2ControlFlowComparesKeepUniforms)
       ralloc_free(mem);
    }
 }
+
+static unsigned
+count_opcode(agx_context *ctx, enum agx_opcode op)
+{
+   unsigned n = 0;
+   agx_foreach_instr_global(ctx, I)
+      n += I->op == op;
+   return n;
+}
+
+TEST(MixedUniformALU, LowerUniformProgramRefusesClobberedPhysicalRegister)
+{
+   struct clobber_case {
+      const char *name;
+      unsigned dst_reg;
+      enum agx_size dst_size;
+      bool should_fold;
+   };
+   const clobber_case cases[] = {
+      /* Positive control: write to an unrelated physical register (r4). */
+      {"unrelated_r4", 8, AGX_SIZE_32, true},
+      /* Negative controls: intervening writes that overlap source r1 (2..3). */
+      {"exact_r1_32", 2, AGX_SIZE_32, false},
+      {"low_half_r1l_16", 2, AGX_SIZE_16, false},
+      {"high_half_r1h_16", 3, AGX_SIZE_16, false},
+      {"wide_enclosing_r0_64", 0, AGX_SIZE_64, false},
+   };
+
+   for (auto encoding : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (const auto &tc : cases) {
+         SCOPED_TRACE(tc.name);
+         SCOPED_TRACE(encoding);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = encoding;
+         b->shader->key = &key;
+         b->shader->is_preamble = true;
+
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index phys_r1 = agx_register(2, AGX_SIZE_32);
+         if (encoding == AGX_ISA_ENCODING_AGX3B) {
+            agx_fadd_to(b, dst, phys_r1, agx_immediate(0x3c));
+         } else {
+            agx_fmul_to(b, dst, phys_r1, agx_immediate(0x3c));
+         }
+
+         /* Intervening physical-register write between the ALU and store. */
+         agx_mov_imm_to(b, agx_register(tc.dst_reg, tc.dst_size), 0);
+         agx_uniform_store(b, dst, agx_immediate(0), 1);
+
+         const bool progress = agx3_lower_uniform_program(b->shader);
+         EXPECT_EQ(progress, tc.should_fold);
+         const enum agx_opcode native_op =
+            encoding == AGX_ISA_ENCODING_AGX3B ? AGX_OPCODE_UNIFORM_FADD_AGX3
+                                               : AGX_OPCODE_UNIFORM_FMUL_AGX3;
+         EXPECT_EQ(count_opcode(b->shader, native_op), tc.should_fold ? 1u : 0u);
+         EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_UNIFORM_STORE),
+                   tc.should_fold ? 0u : 1u);
+         ralloc_free(mem);
+      }
+   }
+}
+
+TEST(MixedUniformALU, LowerUniformProgramValidatesPhysicalRegisterEncoding)
+{
+   struct reg_case {
+      const char *name;
+      enum agx_isa_encoding encoding;
+      unsigned reg_value;
+      bool cache;
+      bool discard;
+      bool should_fold;
+   };
+   const reg_case cases[] = {
+      /* Positive controls: highest valid aligned 32-bit GPR per ISA. */
+      {"agx3b_max_r127", AGX_ISA_ENCODING_AGX3B, 254, false, false, true},
+      {"agx3c_max_r125", AGX_ISA_ENCODING_AGX3C, 250, false, false, true},
+      /* Negative controls: unencodable register alignment, range, or hints. */
+      {"agx3b_odd_reg", AGX_ISA_ENCODING_AGX3B, 1, false, false, false},
+      {"agx3c_oob_r126", AGX_ISA_ENCODING_AGX3C, 252, false, false, false},
+      {"agx3b_cache_and_discard", AGX_ISA_ENCODING_AGX3B, 0, true, true, false},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.name);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = tc.encoding;
+      b->shader->key = &key;
+      b->shader->is_preamble = true;
+
+      agx_index src = agx_register(tc.reg_value, AGX_SIZE_32);
+      src.cache = tc.cache;
+      src.discard = tc.discard;
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, dst, src, agx_immediate(0x3c));
+      agx_uniform_store(b, dst, agx_immediate(0), 1);
+
+      const bool progress = agx3_lower_uniform_program(b->shader);
+      EXPECT_EQ(progress, tc.should_fold);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_UNIFORM_FMUL_AGX3),
+                tc.should_fold ? 1u : 0u);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_UNIFORM_STORE),
+                tc.should_fold ? 0u : 1u);
+
+      if (tc.should_fold) {
+         agx3_uniform_float_src enc_src[3] = {};
+         enc_src[0].kind = AGX3_FLOAT_REGISTER;
+         enc_src[0].value = tc.reg_value;
+         enc_src[0].cache = tc.cache;
+         enc_src[0].discard = tc.discard;
+         enc_src[1].kind = AGX3_FLOAT_IMMEDIATE;
+         enc_src[1].value = 0x3c;
+         uint8_t bytes[16], length = 0;
+         EXPECT_TRUE(agx3_uniform_float_store_encode(
+            tc.encoding, AGX3_UNIFORM_FMUL, 0, enc_src, 0, bytes, &length));
+         EXPECT_GT(length, 0u);
+      }
+      ralloc_free(mem);
+   }
+}
