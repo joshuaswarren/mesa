@@ -136,8 +136,8 @@ Gates kept, with evidence
      - Gen5 sampler only (M5, G18G)
      - Earlier samplers have no reduction mode.
    * - Strict sparse residency
-     - M5
-     - Needs soft faults, which only M5 has.
+     - G17P, M5
+     - Needs soft faults, which G17P and M5 advertise.
    * - Colour compression of 16-byte formats on G17P
      - Off
      - Tilebuffer spill corrupts them (15 CTS failures).

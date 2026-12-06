@@ -563,7 +563,8 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_texel,
-      ] + (chip == 'g17s' ? ['m5'] : []),
+        'strict',
+      ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),

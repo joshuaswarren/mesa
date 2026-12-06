@@ -273,13 +273,13 @@ check_packed_uvec4_refused(bool from_ubo)
 static void
 check_ssbo_addr_format_matches_descriptor_gen(void)
 {
-   /* Gen10 parts (M5 and G18G) all use the 5-component SSBO address format
-    * with the map slot, matching hk_nir_lower_descriptors(). */
+   /* G17P and Gen10 parts (M5 and G18G) use the 5-component SSBO address format
+    * with the map slot, matching hk_nir_lower_descriptors_ex(). */
    CHECK(hk_ssbo_addr_has_map(AGX_CHIP_G17G));
    CHECK(hk_ssbo_addr_has_map(AGX_CHIP_G17S));
    CHECK(hk_ssbo_addr_has_map(AGX_CHIP_G17C));
    CHECK(hk_ssbo_addr_has_map(AGX_CHIP_G18G));
-   CHECK(!hk_ssbo_addr_has_map(AGX_CHIP_G17P));
+   CHECK(hk_ssbo_addr_has_map(AGX_CHIP_G17P));
    CHECK(!hk_ssbo_addr_has_map(AGX_CHIP_G16G));
    CHECK(!hk_ssbo_addr_has_map(AGX_CHIP_G13G));
 

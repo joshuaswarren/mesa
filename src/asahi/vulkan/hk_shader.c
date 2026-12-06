@@ -8822,7 +8822,7 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
 static bool
 hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
 {
-   return agx_chip_g17_m5(dev->dev.chip) &&
+   return agx_chip_g17p_or_m5(dev->dev.chip) &&
           dev->vk.enabled_features.sparseResidencyBuffer &&
           !nir->info.internal;
 }
@@ -9647,7 +9647,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    bool lowered_desc = false;
    NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
             set_layout_count, set_layouts, sparse_store_guards,
-            sparse_store_guards, defer_sparse_bda, dev->dev.sparse_ro_offset,
+            sparse_store_guards, defer_sparse_bda,
+            hk_ssbo_addr_has_map(dev->dev.chip), dev->dev.sparse_ro_offset,
             hk_device_physical(dev)->scaled_sampling,
             agx_chip_sampler_has_lod_bias(dev->dev.chip),
             instance->drirc.misc.d3d_nearest_mip,

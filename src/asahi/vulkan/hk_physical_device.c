@@ -1852,16 +1852,20 @@ hk_get_device_properties(const struct agx_device *dev,
       .activeComputeUnitCount = agx_get_num_cores(dev),
    };
 
-   /* Strict residency on M5 relies on soft faults; see
-    * hk_sparse_buffer_unmapped(). */
-   if (agx_chip_g17_m5(dev->chip))
-      properties->sparseResidencyNonResidentStrict = agx_has_soft_fault(dev);
+   /* Strict residency on G17P and M5 relies on soft faults; see
+    * hk_sparse_buffer_unmapped(). On an older kernel without soft faults,
+    * G17P falls back to the driconf override (vkd3d-proton). */
+   if (agx_chip_g17p_or_m5(dev->chip))
+      properties->sparseResidencyNonResidentStrict =
+         agx_has_soft_fault(dev) ||
+         (dev->chip == AGX_CHIP_G17P &&
+          instance->drirc.misc.sparse_strict_residency);
 
-   /* G17P and G15S map unbound pages to a zeroed fill page, so they read zero,
+   /* G15S maps unbound pages to a zeroed fill page, so they read zero,
     * but the page is writable: a store or copy into an unbound page is read
     * back afterwards, which strict residency forbids. Report it only where the
     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
-   if (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G15S)
+   if (dev->chip == AGX_CHIP_G15S)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 

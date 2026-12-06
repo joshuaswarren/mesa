@@ -1295,12 +1295,13 @@ hk_ubo_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
              : nir_address_format_64bit_bounded_global;
 }
 
-/* Gen10 descriptor sets carry the 5-component SSBO address format with the
- * sparse residency map slot (matching hk_nir_lower_descriptors()). */
+/* G17P and Gen10 descriptor sets carry the 5-component SSBO address format
+ * with the sparse residency map slot (matching hk_nir_lower_descriptors_ex()). */
 static inline bool
 hk_ssbo_addr_has_map(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+   return agx_chip_g17p_or_m5(chip) ||
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 static inline nir_address_format
@@ -1351,6 +1352,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sparse_buffer_residency,
                             bool sparse_soft_unmapped,
                             bool defer_sparse_ssbo,
+                            bool ssbo_addr_has_map,
                             uint64_t sparse_ro_offset, bool scaled_sampling,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
