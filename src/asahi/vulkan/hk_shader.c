@@ -14867,7 +14867,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          nir->info.per_primitive_outputs &
          (agx_chip_g17_m5(dev->dev.chip) ? nir->info.outputs_written : ~UINT64_C(0)) &
          ~VARYING_BIT_PRIMITIVE_INDICES;
-      
+      /* As for a hardware vertex shader (hk_lower_hw_vs()). Taken before the
+       * M5 default-layer stores below, which write layer 0. */
+      shader->info.default_layer_zero =
+         !nir->info.layer_viewport_relative &&
+         !(nir->info.outputs_written & VARYING_BIT_LAYER);
+
 
 
 

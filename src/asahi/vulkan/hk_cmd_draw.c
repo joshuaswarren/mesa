@@ -18201,24 +18201,33 @@ refused:
 /* Capture the selected last producer and active hardware scissor bounds at
  * each successful emission, never infer them from the command buffer's final
  * bindings. Only attachmentless passes inspect these counters at submit time.
+ * Every emitter that adds to stats.cmds notes the same number of draws here:
+ * a draw it does not note makes the pass keep its full size and layer count.
  */
 static void
-hk_note_attachmentless_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_note_attachmentless_draws(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint32_t draws)
 {
    if (!hk_attachmentless_render(cs))
       return;
 
-   if (cmd->state.gfx.render.view_mask) {
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   bool layer_zero;
+   if (gfx->render.view_mask)
+      layer_zero = false;
+   else if (vs && vs->info.default_layer_zero)
+      layer_zero = true;
+   else
+      /* The root field forces layer 0 only in programs hk_lower_hw_vs()
+       * lowered; a mesh program stores its own layer. */
+      layer_zero = gfx->descriptors.root.draw.no_attachments &&
+                   !gfx->shaders[MESA_SHADER_MESH];
+
+   if (layer_zero)
+      cs->layer_zero_draws += draws;
+   else
       cs->layer_zero_unknown = true;
-   } else if (cmd->state.gfx.descriptors.root.draw.no_attachments) {
-      cs->layer_zero_draws++;
-   } else {
-      const struct hk_shader *vs = hk_bound_hw_vs(&cmd->state.gfx);
-      if (vs && vs->info.default_layer_zero)
-         cs->layer_zero_draws++;
-      else
-         cs->layer_zero_unknown = true;
-   }
 
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -18236,7 +18245,7 @@ hk_note_attachmentless_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          }
       }
    }
-   cs->attachmentless_bounded_draws++;
+   cs->attachmentless_bounded_draws += draws;
 }
 
 /* An upper bound of the primitives one view of an API draw submits, or
@@ -19070,6 +19079,8 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->stats.calls++;
    cs->stats.cmds++;
+   if (unlikely(hk_attachmentless_render(cs)))
+      hk_note_attachmentless_draws(cmd, cs, 1);
    hk_upload_stat(cmd, draws, 1);
 }
 
@@ -19615,7 +19626,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       }
 
       if (unlikely(hk_attachmentless_render(cs)))
-         hk_note_attachmentless_draw(cmd, cs);
+         hk_note_attachmentless_draws(cmd, cs, 1);
       hk_note_pre_raster_images(cmd, cs);
       hk_m5_note_render_resources(cmd, cs);
       if (unlikely(dev->frame_anatomy)) {
@@ -19681,6 +19692,7 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
+   hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
    hk_m5_note_render_resources(cmd, cs);
    cs->stats.cmds++;
@@ -20055,6 +20067,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    }
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
+   hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
    cs->stats.cmds++;
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -20483,7 +20496,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       if (agx_chip_hal300_path(dev->dev.chip) && draw.indexed)
          cs->restart_index_set = false;
    }
-   hk_note_attachmentless_draw(cmd, cs);
+   hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
@@ -21021,7 +21034,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       cs->stats.cmds += emitted;
       hk_upload_stat(cmd, draws, emitted);
       if (unlikely(hk_attachmentless_render(cs)))
-         hk_note_attachmentless_draw(cmd, cs);
+         hk_note_attachmentless_draws(cmd, cs, emitted);
       hk_note_pre_raster_images(cmd, cs);
       hk_m5_note_render_resources(cmd, cs);
    }
@@ -21618,7 +21631,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->stats.calls++;
    cs->stats.cmds++;
    hk_upload_stat(cmd, draws, max_draw_count);
-   hk_note_attachmentless_draw(cmd, cs);
+   hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
@@ -22492,7 +22505,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          if (agx_chip_native_agx3(dev->dev.chip) ||
              (agx_chip_g17_m5(dev->dev.chip) && indexed))
             cs->restart_index_set = false;
-         hk_note_attachmentless_draw(cmd, cs);
+         hk_note_attachmentless_draws(cmd, cs, remaining);
          hk_note_pre_raster_images(cmd, cs);
          hk_m5_note_render_resources(cmd, cs);
          if (unlikely(dev->frame_anatomy)) {
