@@ -280,6 +280,211 @@ check_other_mnemonic(void)
    return true;
 }
 
+static void
+check_out_len_aliasing(void)
+{
+   /* AGX3B is never touched by the g17g/g18g corpus above, so distinct AGX3B
+    * copy instructions start guaranteed cold in the global memo table. */
+   const agx3_table *t = &agx3b_table;
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
+   const enum agx3_mnemonic mn = AGX3_MN_copy;
+   const int32_t ep0_form = agx3_form_index(t, mn, 0);
+   checks++;
+   if (ep0_form < 0) {
+      fail("missing AGX3B copy ep0 form", "alias", 0, mn);
+      return;
+   }
+   const uint8_t ref_len = t->forms[ep0_form].size;
+
+   /* Three distinct field vectors: explicit ep, apple order, and ep_range. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const uint16_t dest = (uint16_t)(mode * 2u);
+      const struct agx3_field_kv kv[] = {
+         {2, dest}, {9, 2}, {10, 2}, {17, 4}, {23, 3}, {24, 2},
+      };
+      const unsigned nkv = (unsigned)(sizeof(kv) / sizeof(kv[0]));
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      for (unsigned i = 0; i < nkv; ++i)
+         fields[kv[i].field] = kv[i].value;
+
+      uint8_t ref[2 * AGX3_MAX_WORDS];
+      checks++;
+      if (!agx3_compose(t, (uint32_t)ep0_form, fields, ref)) {
+         fail("reference agx3_compose failed", "alias", mode, mn);
+         continue;
+      }
+
+      /* 1. Cold-cache aliased out/len (first and last output byte) must fail
+       *    closed, preserve canary bytes, and NOT poison the memo cache. */
+      uint8_t buf[2 * AGX3_MAX_WORDS];
+      uint8_t canary[2 * AGX3_MAX_WORDS];
+      memset(canary, 0xa5, sizeof(canary));
+
+      const unsigned alias_offsets[2] = {0u, (unsigned)(ref_len - 1u)};
+      for (unsigned a = 0; a < 2; ++a) {
+         memcpy(buf, canary, sizeof(buf));
+         bool ok;
+         if (mode == 0)
+            ok = agx3_bind_compose(enc, mn, 0, kv, nkv, NULL, 0, buf,
+                                   &buf[alias_offsets[a]]);
+         else if (mode == 1)
+            ok = agx3_bind_compose(enc, mn, AGX3_BIND_APPLE_ORDER, kv, nkv,
+                                   NULL, 0, buf, &buf[alias_offsets[a]]);
+         else
+            ok = agx3_bind_compose_ep_range(enc, mn, 0, 1, -1, 0, false, kv,
+                                            nkv, NULL, 0, buf,
+                                            &buf[alias_offsets[a]]);
+         checks++;
+         if (ok)
+            fail("accepted cold-cache aliased out/len", "alias_cold", mode, mn);
+         checks++;
+         if (memcmp(buf, canary, sizeof(buf)) != 0)
+            fail("mutated output buffer on cold-cache aliased out/len",
+                 "alias_cold", mode, mn);
+      }
+
+      /* 2. Clean non-overlapping call immediately after must match ref
+       *    byte-for-byte (proving the global memo cache was NOT poisoned). */
+      uint8_t clean_out[2 * AGX3_MAX_WORDS];
+      uint8_t clean_len = 0;
+      memset(clean_out, 0x5a, sizeof(clean_out));
+      bool clean_ok;
+      if (mode == 0)
+         clean_ok = agx3_bind_compose(enc, mn, 0, kv, nkv, NULL, 0, clean_out,
+                                      &clean_len);
+      else if (mode == 1)
+         clean_ok = agx3_bind_compose(enc, mn, AGX3_BIND_APPLE_ORDER, kv, nkv,
+                                      NULL, 0, clean_out, &clean_len);
+      else
+         clean_ok = agx3_bind_compose_ep_range(enc, mn, 0, 1, -1, 0, false, kv,
+                                               nkv, NULL, 0, clean_out,
+                                               &clean_len);
+      checks++;
+      if (!clean_ok || clean_len != ref_len ||
+          memcmp(clean_out, ref, ref_len) != 0)
+         fail("clean call after aliased attempt differed (memo poisoned)",
+              "alias_post_clean", mode, mn);
+
+      /* 3. Warm-cache aliased out/len (entry now resident in memo table) must
+       *    also fail closed and preserve canary bytes. */
+      for (unsigned a = 0; a < 2; ++a) {
+         memcpy(buf, canary, sizeof(buf));
+         bool ok;
+         if (mode == 0)
+            ok = agx3_bind_compose(enc, mn, 0, kv, nkv, NULL, 0, buf,
+                                   &buf[alias_offsets[a]]);
+         else if (mode == 1)
+            ok = agx3_bind_compose(enc, mn, AGX3_BIND_APPLE_ORDER, kv, nkv,
+                                   NULL, 0, buf, &buf[alias_offsets[a]]);
+         else
+            ok = agx3_bind_compose_ep_range(enc, mn, 0, 1, -1, 0, false, kv,
+                                            nkv, NULL, 0, buf,
+                                            &buf[alias_offsets[a]]);
+         checks++;
+         if (ok)
+            fail("accepted warm-cache aliased out/len", "alias_warm", mode, mn);
+         checks++;
+         if (memcmp(buf, canary, sizeof(buf)) != 0)
+            fail("mutated output buffer on warm-cache aliased out/len",
+                 "alias_warm", mode, mn);
+      }
+
+      /* 4. Positive control: adjacent non-overlapping len immediately before
+       *    (out - 1) and immediately after (out + ref_len) must succeed. */
+      struct {
+         uint8_t before;
+         uint8_t bytes[2 * AGX3_MAX_WORDS];
+         uint8_t after;
+      } adj;
+      memset(&adj, 0xcc, sizeof(adj));
+      bool adj_before_ok;
+      if (mode == 0)
+         adj_before_ok = agx3_bind_compose(enc, mn, 0, kv, nkv, NULL, 0,
+                                           adj.bytes, &adj.before);
+      else if (mode == 1)
+         adj_before_ok = agx3_bind_compose(enc, mn, AGX3_BIND_APPLE_ORDER, kv,
+                                           nkv, NULL, 0, adj.bytes, &adj.before);
+      else
+         adj_before_ok = agx3_bind_compose_ep_range(enc, mn, 0, 1, -1, 0, false,
+                                                    kv, nkv, NULL, 0, adj.bytes,
+                                                    &adj.before);
+      checks++;
+      if (!adj_before_ok || adj.before != ref_len ||
+          memcmp(adj.bytes, ref, ref_len) != 0 || adj.after != 0xcc)
+         fail("adjacent len immediately before out failed", "alias_adj_before",
+              mode, mn);
+
+      memset(&adj, 0xcc, sizeof(adj));
+      bool adj_after_ok;
+      if (mode == 0)
+         adj_after_ok = agx3_bind_compose(enc, mn, 0, kv, nkv, NULL, 0,
+                                          adj.bytes, &adj.bytes[ref_len]);
+      else if (mode == 1)
+         adj_after_ok = agx3_bind_compose(enc, mn, AGX3_BIND_APPLE_ORDER, kv,
+                                          nkv, NULL, 0, adj.bytes,
+                                          &adj.bytes[ref_len]);
+      else
+         adj_after_ok = agx3_bind_compose_ep_range(enc, mn, 0, 1, -1, 0, false,
+                                                   kv, nkv, NULL, 0, adj.bytes,
+                                                   &adj.bytes[ref_len]);
+      checks++;
+      if (!adj_after_ok || adj.bytes[ref_len] != ref_len ||
+          memcmp(adj.bytes, ref, ref_len) != 0 || adj.before != 0xcc)
+         fail("adjacent len immediately after out failed", "alias_adj_after",
+              mode, mn);
+   }
+
+   /* 5. Typed union input/output aliasing: out overlapping baseline kv array
+    *    with non-overlapping len succeeds cleanly because fields are populated
+    *    before staged bytes commit. */
+   union {
+      struct agx3_field_kv kvs[6];
+      uint8_t raw[sizeof(struct agx3_field_kv) * 6];
+   } u;
+   memset(&u, 0, sizeof(u));
+   u.kvs[0] = (struct agx3_field_kv){2, 6};
+   u.kvs[1] = (struct agx3_field_kv){9, 2};
+   u.kvs[2] = (struct agx3_field_kv){10, 2};
+   u.kvs[3] = (struct agx3_field_kv){17, 4};
+   u.kvs[4] = (struct agx3_field_kv){23, 3};
+   u.kvs[5] = (struct agx3_field_kv){24, 2};
+   uint64_t ufields[AGX3_MAX_FIELDS] = {0};
+   for (unsigned i = 0; i < 6; ++i)
+      ufields[u.kvs[i].field] = u.kvs[i].value;
+   uint8_t uref[2 * AGX3_MAX_WORDS];
+   checks++;
+   if (agx3_compose(t, (uint32_t)ep0_form, ufields, uref)) {
+      uint8_t ulen = 0;
+      checks++;
+      if (!agx3_bind_compose(enc, mn, 0, u.kvs, 6, NULL, 0, u.raw, &ulen) ||
+          ulen != ref_len || memcmp(u.raw, uref, ref_len) != 0)
+         fail("staged baseline/out overlap failed", "alias_kv_out", 0, mn);
+   } else {
+      fail("reference agx3_compose failed for union test", "alias_kv_out", 0, mn);
+   }
+
+   /* 6. NULL output / invalid mnemonic fail closed without mutating outputs. */
+   uint8_t guard_out[2 * AGX3_MAX_WORDS];
+   uint8_t guard_len = 0x77;
+   memset(guard_out, 0xee, sizeof(guard_out));
+   const struct agx3_field_kv kv0[] = {{2, 0}, {9, 2}};
+   checks++;
+   if (agx3_bind_compose(enc, mn, 0, kv0, 2, NULL, 0, NULL, &guard_len) ||
+       guard_len != 0x77)
+      fail("NULL out mutated len or succeeded", "null_guard", 0, mn);
+   checks++;
+   if (agx3_bind_compose(enc, mn, 0, kv0, 2, NULL, 0, guard_out, NULL) ||
+       guard_out[0] != 0xee)
+      fail("NULL len mutated out or succeeded", "null_guard", 0, mn);
+   checks++;
+   if (agx3_bind_compose(enc, (enum agx3_mnemonic)-1, 0, kv0, 2, NULL, 0,
+                         guard_out, &guard_len) ||
+       agx3_bind_compose(enc, (enum agx3_mnemonic)99999, 0, kv0, 2, NULL, 0,
+                         guard_out, &guard_len) ||
+       guard_len != 0x77 || guard_out[0] != 0xee)
+      fail("invalid mnemonic succeeded or mutated outputs", "invalid_mn", 0, mn);
+}
+
 static unsigned
 check_corpus(const char *dir)
 {
@@ -335,6 +540,7 @@ main(int argc, char **argv)
       fprintf(stderr, "no agx3c sample for the reused name check\n");
       return 1;
    }
+   check_out_len_aliasing();
 
    printf("%u native texts, %lu compositions, %lu failures\n", texts, checks,
           failures);
