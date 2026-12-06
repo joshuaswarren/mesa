@@ -1775,6 +1775,25 @@ m5_load_uniform_windows(struct m5_word_read *r, unsigned g, unsigned g_end,
    return progress;
 }
 
+/* Whether adding `delta` to r's 32-bit offset cannot wrap 2^32. */
+static bool
+m5_word_read_delta_no_wrap(const struct m5_word_read *r, uint32_t delta)
+{
+   if (delta == 0)
+      return true;
+   const uint32_t c0 = r->offset.constant;
+   if (c0 > UINT32_MAX - delta)
+      return false;
+   if (!r->offset.term.def || r->offset.scale == 0)
+      return true;
+
+   const uint32_t diff = c0 ^ (c0 + delta);
+   const uint32_t mask = UINT32_MAX >> (32 - util_last_bit(diff));
+   const uint32_t scale = r->offset.scale;
+   const unsigned tz = util_last_bit(scale & -scale) - 1;
+   return m5_offset_aligned(r->offset.term, mask >> tz, 12);
+}
+
 /* Merge up to four consecutive 32-bit reads of one record (one base, size and
  * offset term) into a single vector load.
  *
@@ -1785,9 +1804,13 @@ m5_load_uniform_windows(struct m5_word_read *r, unsigned g, unsigned g_end,
  * that start + 4 * j cannot wrap 2^32 for any lane j < count, so every lane's
  * 64-bit address and exclusive-end check
  *
- *    word j of a load at X: bounds_agx(v.j, uadd_sat(X, 4 * (j + 1)), size)
+ *    word j of a load at X: bounds_agx(v.j, 4 * (j + 1), usub_sat(size, X))
  *
- * are exact matches for the original separate loads.
+ * are exact matches for (uint64_t)X + 4 * (j + 1) <= size for every 32-bit X
+ * and size (including size == UINT32_MAX), sharing one remaining-bytes
+ * computation across the merged words instead of per-word uadd_sat. When
+ * subsequent units in the same record stay within 255 bytes of x_min without
+ * wrapping, they reuse usub_sat(size, x_min) too.
  *
  * Robust uniform buffer reads at constant offsets reach this pass as single
  * words too: the vectorizer cannot prove that their offsets do not wrap. Their
@@ -1900,6 +1923,23 @@ hk_nir_merge_buffer_words(nir_shader *nir)
             nir_builder b = nir_builder_at(nir_before_instr(&r[earliest].load->instr));
             nir_def *x_min = nir_iadd_imm(&b, r[earliest].offset_def,
                (uint32_t)(r[g].offset.constant - r[earliest].offset.constant));
+            const bool is_const = !r[g].offset.term.def || r[g].offset.scale == 0;
+            bool need_rem_min = false;
+            if (r[g].bound && !is_const) {
+               for (unsigned u = 0; u < nr_units; u++) {
+                  const unsigned i = units[u][0], count = units[u][1];
+                  if (count < 2)
+                     continue;
+                  const uint32_t delta = r[i].offset.constant - r[g].offset.constant;
+                  if (delta <= 255u - 4u * count &&
+                      m5_word_read_delta_no_wrap(&r[g], delta)) {
+                     need_rem_min = true;
+                     break;
+                  }
+               }
+            }
+            nir_def *rem_min =
+               need_rem_min ? nir_usub_sat(&b, r[g].bound, x_min) : NULL;
 
             for (unsigned u = 0; u < nr_units; u++) {
                const unsigned i = units[u][0], count = units[u][1];
@@ -1934,11 +1974,27 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   : nir_load_global(&b, count, 32, addr,
                        .align_mul = align_mul, .align_offset = align_offset,
                        .access = access);
+               nir_def *rem = NULL;
+               uint32_t rem_base = 0;
+               if (r[i].bound && !is_const) {
+                  if (rem_min && delta <= 255u - 4u * count &&
+                      m5_word_read_delta_no_wrap(&r[g], delta)) {
+                     rem = rem_min;
+                     rem_base = delta;
+                  } else {
+                     rem = nir_usub_sat(&b, r[i].bound, x);
+                  }
+               }
                for (unsigned j = 0; j < count; j++) {
                   nir_def *word = nir_channel(&b, v, j);
-                  if (r[i].bound) {
-                     nir_def *end = nir_uadd_sat(&b, x, nir_imm_int(&b, 4 * (j + 1)));
-                     word = nir_bounds_agx(&b, word, end, r[i].bound);
+                  if (rem) {
+                     word = nir_bounds_agx(
+                        &b, word, nir_imm_int(&b, rem_base + 4u * (j + 1)), rem);
+                  } else if (r[i].bound) {
+                     word = nir_bounds_agx(
+                        &b, word,
+                        nir_imm_int(&b, r[i].offset.constant + 4u * (j + 1)),
+                        r[i].bound);
                   }
                   struct m5_word_replace rep = {
                      .load = r[i + j].load,
