@@ -899,6 +899,143 @@ test_xfer_write_order(void)
 }
 
 static void
+test_xfer_bounds_and_fast_reject(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+
+   /* Empty state: bounds [0, 0) and latest == NULL; normal, empty, and wrapped
+    * ranges all fast-reject and match slow scan identically. */
+   T("xfer bounds empty init",
+     cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+   T("xfer empty rejects all shapes",
+     hk_sync_xfer_match(cmd, 0, UINT64_MAX, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x1000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x2000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match_all(cmd, NULL) == NULL);
+
+   /* Record three disjoint writes; verify tight [xfer_min_lo, xfer_max_hi) and
+    * xfer_latest_cs. */
+   struct hk_cs *w1 = xfer_write(cmd, 0x20000, 0x30000, false);
+   struct hk_cs *w2 = xfer_write(cmd, 0x80000, 0x90000, false);
+   struct hk_cs *w3 = xfer_write(cmd, 0x10000, 0x18000, false);
+   T("xfer bounds enclose all three writes",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0x90000 &&
+        cmd->sync.xfer_latest_cs == w3);
+
+   /* Fast-reject outside bounding box, including touching half-open boundaries,
+    * empty ranges, and wrapped [hi < lo) ranges; compare inline vs slow scan. */
+   struct {
+      uint64_t lo, hi;
+      struct hk_cs *expect;
+   } cases[] = {
+      /* Below / touching min_lo */
+      {0x0, 0x10000, NULL},
+      {0x0, 0xffff, NULL},
+      /* Above / touching max_hi */
+      {0x90000, 0xa0000, NULL},
+      {UINT64_MAX - 16, UINT64_MAX, NULL},
+      /* Gap inside bounding box between writes */
+      {0x18000, 0x20000, NULL},
+      {0x30000, 0x80000, NULL},
+      /* Exact boundary overlaps */
+      {0xffff, 0x10001, w3},
+      {0x17fff, 0x18000, w3},
+      {0x20000, 0x20001, w1},
+      {0x2ffff, 0x30001, w1},
+      {0x80000, 0x80001, w2},
+      {0x8ffff, 0x90001, w2},
+      /* Multi-write span selects highest seq */
+      {0x10000, 0x90000, w3},
+      {0x25000, 0x85000, w2},
+      /* Empty ranges inside and outside writes */
+      {0x10000, 0x10000, NULL},
+      {0x14000, 0x14000, NULL},
+      {0x50000, 0x50000, NULL},
+      {0x90000, 0x90000, NULL},
+      /* Wrapped ranges (lo > hi): conservatively match latest transfer stream */
+      {0x90000, 0x10000, w3},
+      {0x25000, 0x15000, w3},
+      {0x12000, 0x10000, w3},
+      {0x12000, 0x11000, w3},
+      {UINT64_MAX, 0, w3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_cs *fast = hk_sync_xfer_match(cmd, cases[i].lo, cases[i].hi, NULL);
+      struct hk_cs *slow =
+         hk_sync_xfer_match_slow(cmd, cases[i].lo, cases[i].hi, NULL);
+      T("xfer match parity with slow scan",
+        fast == slow && fast == cases[i].expect);
+   }
+
+   /* Existing `best` earlier or later than a match is preserved on fast-reject. */
+   T("xfer fast-reject preserves caller best",
+     hk_sync_xfer_match(cmd, 0x0, 0x10000, w2) == w2);
+   T("xfer match_all returns latest",
+     hk_sync_xfer_match_all(cmd, NULL) == w3 &&
+        hk_sync_xfer_match_all(cmd, w1) == w3);
+
+   /* Widening an existing note updates bounding box. */
+   cmd->sync.xfer_depth = 1;
+   cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){
+      .lo = 0x90000, .hi = 0xa0000, .valid = true};
+   hk_sync_note_xfer_write(cmd, w2);
+   cmd->sync.xfer_depth = 0;
+   T("xfer widen updates xfer_max_hi",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0xa0000 &&
+        hk_sync_xfer_match(cmd, 0x98000, 0x98001, NULL) == w2);
+
+   /* Partial forget shrinks bounding box to remaining writes. */
+   hk_sync_order_xfer(cmd, w2);
+   T("xfer partial forget shrinks bounds to w3 only",
+     cmd->sync.xfer_write_count == 1 && cmd->sync.xfer_min_lo == 0x10000 &&
+        cmd->sync.xfer_max_hi == 0x18000 && cmd->sync.xfer_latest_cs == w3 &&
+        hk_sync_xfer_match(cmd, 0x20000, 0xa0000, NULL) == NULL);
+
+   /* xfer_any alongside xfer_writes: fast-reject outside bounds STILL returns
+    * xfer_any and xfer_latest_cs tracks max(xfer_writes, xfer_any). */
+   struct hk_cs *any = xfer_write(cmd, 0x500000, 0x501000, true);
+   T("xfer_any updates latest and survives fast-reject",
+     cmd->sync.xfer_any == any && cmd->sync.xfer_latest_cs == any &&
+        hk_sync_xfer_match(cmd, 0x0, 0x1000, NULL) == any &&
+        hk_sync_xfer_match(cmd, 0x14000, 0x14001, NULL) == any &&
+        hk_sync_xfer_match_all(cmd, NULL) == any);
+
+   /* Ordering latest clears bounds and xfer_latest_cs back to empty. */
+   hk_sync_order_xfer(cmd, any);
+   T("xfer full forget resets bounds to empty",
+     cmd->sync.xfer_write_count == 0 && cmd->sync.xfer_any == NULL &&
+        cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+
+   /* Merging / forgetting streams updates xfer_latest_cs and bounds:
+    * 1) forgetting a non-first stream moves its notes onto its predecessor;
+    * 2) forgetting the first stream drops all notes and resets bounds. */
+   struct hk_cs *m1 = xfer_write(cmd, 0x40000, 0x50000, false);
+   struct hk_cs *m2 = xfer_write(cmd, 0x60000, 0x70000, false);
+   T("xfer before merge", cmd->sync.xfer_latest_cs == m2 &&
+                             cmd->sync.xfer_min_lo == 0x40000 &&
+                             cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_merge(cmd, m1, m2);
+   T("xfer after merge updates latest to m1",
+     cmd->sync.xfer_latest_cs == m1 && cmd->sync.xfer_min_lo == 0x40000 &&
+        cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_forget_stream(cmd, m1);
+   T("xfer after forget moves latest to predecessor",
+     cmd->sync.xfer_write_count == 2 && cmd->sync.xfer_latest_cs == any &&
+        cmd->sync.xfer_min_lo == 0x40000 && cmd->sync.xfer_max_hi == 0x70000);
+
+   struct hk_cmd_buffer *fresh = new_cmd();
+   struct hk_cs *f1 = xfer_write(fresh, 0x40000, 0x50000, false);
+   struct hk_cs *f2 = xfer_write(fresh, 0x60000, 0x70000, false);
+   hk_sync_merge(fresh, f1, f2);
+   hk_sync_forget_stream(fresh, f1);
+   T("xfer after forgetting first stream resets bounds",
+     fresh->sync.xfer_write_count == 0 && fresh->sync.xfer_min_lo == 0 &&
+        fresh->sync.xfer_max_hi == 0 && fresh->sync.xfer_latest_cs == NULL);
+}
+
+static void
 test_multiview_layer_preservation(void)
 {
    const void *image = (void *)0x1234;
@@ -3437,6 +3574,7 @@ main(void)
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
+   test_xfer_bounds_and_fast_reject();
    test_draw_indirect_scope();
    test_m5_as_update_barrier();
    test_barrier_chains_without_work();
