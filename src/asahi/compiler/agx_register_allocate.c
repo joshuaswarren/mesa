@@ -3756,6 +3756,28 @@ agx3_tile_store_bank(agx_context *ctx)
  * operand of a plain cube sample both have seven-bit source fields.
  * Keep the allocation budget aligned to the largest SSA vector, so rounding
  * demand for live-range splitting cannot exceed the reduced file. */
+/* Non-cube texture instructions that reserve agx3_pack_binary's 2-half
+ * ms_array_scratch transient word above observed_max_reg on AGX3B (leaving at
+ * most 184 aligned halves below the 190-half packer ceiling). */
+static bool
+agx3b_instr_needs_packed_array_scratch(const agx_instr *I)
+{
+   if ((I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD) &&
+       I->dim == AGX_DIM_2D_MS_ARRAY)
+      return true;
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+      return false;
+   if (I->dim == AGX_DIM_2D_ARRAY &&
+       ((I->offset && !I->offset_xyz) ||
+        (I->shadow && I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN)))
+      return true;
+   if (I->dim == AGX_DIM_3D &&
+       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN && I->offset &&
+       !I->offset_xyz)
+      return true;
+   return false;
+}
+
 static unsigned
 agx3_cube_register_budget(agx_context *ctx)
 {
@@ -3766,6 +3788,11 @@ agx3_cube_register_budget(agx_context *ctx)
       agx_foreach_ssa_dest(I, d)
          alignment = MAX2(alignment,
                          util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         budget = MIN2(budget, AGX3B_NUM_REGS - 8);
+         packed_layer = true;
+         continue;
+      }
       if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
           (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
          continue;
@@ -3777,27 +3804,67 @@ agx3_cube_register_budget(agx_context *ctx)
        * (agx3_reserve_cube_scratch) where it has one. The bias with
        * minimum also places a packed word above the allocation. */
       const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
-      /* With its own scratch, nothing of a cube sample sits above the
-       * allocation but a cube array's packed layer word. Its budget keeps
-       * the shader at 576 threads: Counter-Strike 2's register-heavy
-       * cube-array material passes ran faster at 177 halves than at 185
-       * (512 threads), though they spill a little more. */
       const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      const bool packed_layer_i =
+         own_scratch && I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      /* With its own scratch, nothing sits above the allocation unless a
+       * cube-array register-LOD sample packs its layer word above
+       * observed_max_reg (2 halves <= 190, leaving 184 aligned halves). */
       budget = MIN2(budget,
                     ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
                        ? AGX3B_CUBE_ARRAY_MAX_REGS
-                       : own_scratch ? AGX3B_NUM_REGS - 16
-                                     : AGX3B_CUBE_MAX_REGS);
+                       : own_scratch
+                          ? (packed_layer_i ? AGX3B_NUM_REGS - 8 : AGX3B_NUM_REGS)
+                          : AGX3B_CUBE_MAX_REGS);
       shared_cem |= !own_scratch;
-      packed_layer |= own_scratch && I->src[1].type != AGX_INDEX_IMMEDIATE &&
-                      (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-                       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      packed_layer |= packed_layer_i;
    }
-   /* The shared CEM scratch and a cube array's prepacked layer word both sit
+   /* The shared CEM scratch and any prepacked array/layer word both sit
     * above the allocation, below half 191. */
    if (shared_cem && packed_layer)
       budget = MIN2(budget, AGX3B_NUM_REGS - 16);
    return ROUND_DOWN_TO(budget, alignment);
+}
+
+/* Optional 576-thread occupancy cap for AGX3B own-scratch cube/cube-array
+ * shaders. Keeps moderate-spill passes at <= 184 total halves (including any
+ * 2-half ms_array_scratch transient word), while letting heavy-spilling shaders
+ * fall back to agx3_cube_register_budget()'s full hardware file via
+ * agx_sampled_cap_spills_excessive(). */
+static unsigned
+agx3_cube_optional_cap(agx_context *ctx)
+{
+   unsigned alignment = 8;
+   bool has_cube_own = false, has_packed_layer = false;
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         alignment = MAX2(alignment,
+                         util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         has_packed_layer = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
+          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
+         continue;
+      const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+      const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      if (!own_scratch || bias_min)
+         continue;
+      has_cube_own = true;
+      has_packed_layer |=
+         I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+   }
+   if (!has_cube_own)
+      return 0;
+   return ROUND_DOWN_TO(
+      has_packed_layer ? AGX3B_NUM_REGS - 16 : AGX3B_NUM_REGS - 8, alignment);
 }
 
 static bool
@@ -4231,6 +4298,24 @@ agx_ra(agx_context *ctx)
     */
    agx_compute_liveness(ctx);
    unsigned effective_demand = agx_calc_register_demand(ctx, false);
+
+   /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
+    * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
+    * and spill storms on heavy-spilling shaders whose demand far exceeds the cap). */
+   if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
+       !ctx->is_preamble && !ctx->key->is_helper && ctx->key->has_scratch &&
+       ctx->key->optional_spills) {
+      unsigned cube_cap = agx3_cube_optional_cap(ctx);
+      if (cube_cap && cube_cap < max_possible_regs &&
+          effective_demand <= cube_cap + 24) {
+         max_possible_regs = cube_cap;
+         ctx->sampled_cap_applied = true;
+         ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      }
+   }
+
    bool spilling = (effective_demand > max_possible_regs);
 
    /* A program that fits can keep loop-invariant operands out of its loops,

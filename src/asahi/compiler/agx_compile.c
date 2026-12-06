@@ -23838,7 +23838,12 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       if (narrow_ok &&
           (narrow_occ > first ||
            (agx3b_over_half && narrow_occ >= first &&
-            (!ok || narrow.info.nr_gprs < out->info.nr_gprs)))) {
+            (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
+             (narrow.info.nr_gprs == out->info.nr_gprs &&
+              (agx_spill_ops(&narrow.info.stats) < agx_spill_ops(&out->info.stats) ||
+               (agx_spill_ops(&narrow.info.stats) == agx_spill_ops(&out->info.stats) &&
+                agx_effective_scratch_B(&narrow.info) <
+                   agx_effective_scratch_B(&out->info)))))))) {
          if (ok)
             free(out->binary);
          *out = narrow;
@@ -23880,7 +23885,12 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
              post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
              false, 1, NULL, opt_select_shifted_half, shifted_index,
              shifted_index_fired) &&
-          (!ok || compact.info.nr_gprs < out->info.nr_gprs)) {
+          (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
+           (compact.info.nr_gprs == out->info.nr_gprs &&
+            (agx_spill_ops(&compact.info.stats) < agx_spill_ops(&out->info.stats) ||
+             (agx_spill_ops(&compact.info.stats) == agx_spill_ops(&out->info.stats) &&
+              agx_effective_scratch_B(&compact.info) <
+                 agx_effective_scratch_B(&out->info)))))) {
          if (ok)
             free(out->binary);
          *out = compact;
