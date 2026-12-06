@@ -70,10 +70,10 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G17P, id, 4, 16));
    }
 
-   /* G16G (M4) HAL200: 1-8 B/sample merges at 2x/4x, wide stays off. */
+   /* G16G (M4) HAL200: 1-8 B/sample merges at 2x/4x; wide merges at 2x, 4x stays off. */
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 2, 8));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 4, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 2, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 2, 16));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G16G, 0x8132, 4, 16));
 
    /* M5 (HAL300): merges 2x/4x at any sample size (no uncovered-tile defect). */
