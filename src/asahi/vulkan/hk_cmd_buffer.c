@@ -2114,7 +2114,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * host, which can only observe it at the end of the submission or
     * through an event, gets it there (hk_sync_defer_host_flush()) instead of
     * from a compute command of its own between the work around it. */
-   if (hk_cdm_memory_scope_form(dev)) {
+   if (hk_cdm_host_flush_needed(dev)) {
       struct hk_cs *flush = hk_sync_host_flush(cmd, pDependencyInfo);
       if (flush) {
          hk_ensure_cs_has_space(cmd, flush, AGX3_CDM_BARRIER_SIZE);
