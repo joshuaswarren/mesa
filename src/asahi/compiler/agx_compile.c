@@ -22544,10 +22544,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
 
       const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
+      /* Plain compute shaders keep their first schedule: trading registers
+       * for an occupancy tier there turned buffer reuse into reloads and made
+       * a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896 threads).
+       * Ray traversal shaders still try the next tier, and spilling compute
+       * shaders still try split remat below.
+       */
       unsigned remat_cap = 0;
       if (threads < max_threads &&
-          ((m5_compute && out->uses_ray_traversal) ||
-           !agx_effective_scratch_B(out))) {
+          (m5_compute ? out->uses_ray_traversal
+                      : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          if (gprs > next && gprs - next <= 16)
             remat_cap = next;
