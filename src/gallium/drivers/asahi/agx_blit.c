@@ -52,6 +52,58 @@ agx_pipe_format_valid(enum pipe_format format)
    return format > PIPE_FORMAT_NONE && (unsigned)format < PIPE_FORMAT_COUNT;
 }
 
+#define AGX_BLIT_GPU_VA_LIMIT (UINT64_C(1) << 48)
+
+static bool
+agx_blit_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
+                          uint64_t len, uint64_t *addr_out)
+{
+   if (!rsrc || !rsrc->bo || !rsrc->bo->va || len == 0)
+      return false;
+
+   const struct agx_bo *bo = rsrc->bo;
+   const uint64_t va_addr = bo->va->addr;
+   const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
+   const uint64_t base_off = rsrc->layout.level_offsets_B[0];
+   uint64_t start_off = 0, end_off = 0, gpu_end = 0;
+
+   if (va_addr == 0 ||
+       __builtin_add_overflow(base_off, offset, &start_off) ||
+       __builtin_add_overflow(start_off, len, &end_off) ||
+       end_off > bo_limit ||
+       __builtin_add_overflow(va_addr, end_off, &gpu_end) ||
+       gpu_end > AGX_BLIT_GPU_VA_LIMIT)
+      return false;
+
+   if (addr_out)
+      *addr_out = va_addr + start_off;
+   return true;
+}
+
+static bool
+agx_blit_raw_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
+                              uint64_t len, uint64_t *base_va_out)
+{
+   if (!rsrc || !rsrc->bo || !rsrc->bo->va || len == 0)
+      return false;
+
+   const struct agx_bo *bo = rsrc->bo;
+   const uint64_t va_addr = bo->va->addr;
+   const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
+   uint64_t end_off = 0, gpu_end = 0;
+
+   if (va_addr == 0 ||
+       __builtin_add_overflow(offset, len, &end_off) ||
+       end_off > bo_limit ||
+       __builtin_add_overflow(va_addr, end_off, &gpu_end) ||
+       gpu_end > AGX_BLIT_GPU_VA_LIMIT)
+      return false;
+
+   if (base_va_out)
+      *base_va_out = va_addr;
+   return true;
+}
+
 static enum pipe_format
 effective_format(enum pipe_format format)
 {
@@ -71,6 +123,22 @@ effective_format(enum pipe_format format)
 static void *
 asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
 {
+   if (!ctx || !ctx->screen || !key ||
+       !agx_pipe_format_valid(key->src_format) ||
+       !agx_pipe_format_valid(key->dst_format))
+      return NULL;
+
+   const int first_chan =
+      util_format_get_first_non_void_channel(key->dst_format);
+   const enum pipe_format eff_dst = effective_format(key->dst_format);
+   if (first_chan < 0 || !agx_pipe_format_valid(eff_dst) ||
+       !ail_is_valid_pixel_format(eff_dst))
+      return NULL;
+
+   const enum pipe_format tib_format = ail_pixel_format[eff_dst].renderable;
+   if (tib_format == PIPE_FORMAT_NONE)
+      return NULL;
+
    const nir_shader_compiler_options *options =
       ctx->screen->nir_options[MESA_SHADER_COMPUTE];
 
@@ -184,16 +252,16 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
     */
    const struct util_format_description *desc =
       util_format_description(key->dst_format);
-   unsigned c = util_format_get_first_non_void_channel(key->dst_format);
+   const unsigned fallback_bits = desc->channel[first_chan].size;
 
-   if (desc->channel[c].size <= 16 &&
+   if (fallback_bits > 0 && fallback_bits <= 16 &&
        util_format_is_pure_integer(key->dst_format)) {
 
       unsigned bits[4] = {
-         desc->channel[0].size ?: desc->channel[0].size,
-         desc->channel[1].size ?: desc->channel[0].size,
-         desc->channel[2].size ?: desc->channel[0].size,
-         desc->channel[3].size ?: desc->channel[0].size,
+         desc->channel[0].size ?: fallback_bits,
+         desc->channel[1].size ?: fallback_bits,
+         desc->channel[2].size ?: fallback_bits,
+         desc->channel[3].size ?: fallback_bits,
       };
 
       if (util_format_is_pure_sint(key->dst_format))
@@ -210,9 +278,6 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
     * the destination format, which must exist along this path. This mirrors the
     * flow of fragment and end-of-tile shaders.
     */
-   enum pipe_format tib_format =
-      ail_pixel_format[effective_format(key->dst_format)].renderable;
-
    nir_store_local_pixel_agx(b, color, nir_imm_intN_t(b, 1, 16), lid, .base = 0,
                              .write_mask = 0xf, .format = tib_format,
                              .explicit_coord = true);
@@ -252,6 +317,14 @@ asahi_compute_blit_supported(enum agx_chip chip,
    if (!info || !info->src.resource || !info->dst.resource ||
        !agx_pipe_format_valid(info->src.format) ||
        !agx_pipe_format_valid(info->dst.format))
+      return false;
+
+   const enum pipe_format eff_src = effective_format(info->src.format);
+   const enum pipe_format eff_dst = effective_format(info->dst.format);
+   if (!agx_pipe_format_valid(eff_src) || !ail_is_valid_pixel_format(eff_src) ||
+       !agx_pipe_format_valid(eff_dst) || !ail_is_valid_pixel_format(eff_dst) ||
+       ail_pixel_format[eff_dst].renderable == PIPE_FORMAT_NONE ||
+       util_format_get_first_non_void_channel(info->dst.format) < 0)
       return false;
 
    if (info->src.level > info->src.resource->last_level ||
@@ -319,9 +392,11 @@ asahi_compute_save(struct agx_context *ctx)
       &blitter->saved_sampler_view,
       stage->textures[0] ? &stage->textures[0]->base : NULL);
 
-   blitter->saved_num_sampler_states = stage->sampler_count;
+   const unsigned num_samplers =
+      MIN2(stage->sampler_count, (unsigned)ARRAY_SIZE(blitter->saved_sampler_states));
+   blitter->saved_num_sampler_states = num_samplers;
    memcpy(blitter->saved_sampler_states, stage->samplers,
-          stage->sampler_count * sizeof(void *));
+          num_samplers * sizeof(void *));
 
    blitter->saved_cs = stage->shader;
    blitter->active = true;
@@ -497,12 +572,19 @@ asahi_compute_blit(struct pipe_context *ctx, const struct pipe_blit_info *info,
       cs = ent->data;
    } else {
       cs = asahi_blit_compute_shader(ctx, &key);
-      _mesa_hash_table_insert(
-         blitter->blit_cs, ralloc_memdup(blitter->blit_cs, &key, sizeof(key)),
-         cs);
+      if (!cs) {
+         ctx->set_shader_images(ctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+         ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, NULL);
+         ctx->set_sampler_views(ctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+         asahi_compute_restore(agx_context(ctx));
+         return;
+      }
+      struct asahi_blit_key *key_dup =
+         ralloc_memdup(blitter->blit_cs, &key, sizeof(key));
+      if (key_dup)
+         _mesa_hash_table_insert(blitter->blit_cs, key_dup, cs);
    }
 
-   assert(cs != NULL);
    ctx->bind_compute_state(ctx, cs);
 
    struct pipe_grid_info grid_info = {
@@ -649,10 +731,12 @@ agx_g17p_direct_resolve_blit_shape(const struct pipe_blit_info *info,
           !info->src.box.y && !info->src.box.z && !info->dst.box.x &&
           !info->dst.box.y && !info->dst.box.z &&
           info->src.box.depth == 1 && info->dst.box.depth == 1 &&
-          info->src.box.width == (int)src->width0 &&
-          info->src.box.height == (int)src->height0 &&
-          info->dst.box.width == (int)dst->width0 &&
-          info->dst.box.height == (int)dst->height0 &&
+          info->src.box.width > 0 && info->src.box.height > 0 &&
+          info->dst.box.width > 0 && info->dst.box.height > 0 &&
+          (uint32_t)info->src.box.width == src->width0 &&
+          (uint32_t)info->src.box.height == src->height0 &&
+          (uint32_t)info->dst.box.width == dst->width0 &&
+          (uint32_t)info->dst.box.height == dst->height0 &&
           src->width0 == dst->width0 && src->height0 == dst->height0 &&
           info->src.format == info->dst.format &&
           info->src.format == src->format && info->mask == PIPE_MASK_RGBA &&
@@ -790,6 +874,11 @@ agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info)
 void
 agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
+   if (!pipe || !pipe->screen || !info || !info->src.resource ||
+       !info->dst.resource || !agx_pipe_format_valid(info->src.format) ||
+       !agx_pipe_format_valid(info->dst.format))
+      return;
+
    struct agx_context *ctx = agx_context(pipe);
 
    /* G17P does not have a grounded fragment ABI for exporting stencil. That
@@ -910,6 +999,11 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 void
 agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
+   if (!pipe || !pipe->screen || !info || !info->src.resource ||
+       !info->dst.resource || !agx_pipe_format_valid(info->src.format) ||
+       !agx_pipe_format_valid(info->dst.format))
+      return;
+
    struct agx_context *ctx = agx_context(pipe);
 
    if (info->src.box.width == 0 || info->src.box.height == 0 ||
@@ -981,10 +1075,10 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 
    if (!util_blitter_is_blit_supported(ctx->blitter, info)) {
-      fprintf(stderr, "\n");
-      util_dump_blit_info(stderr, info);
-      fprintf(stderr, "\n\n");
-      UNREACHABLE("Unsupported blit");
+      mesa_loge("asahi: unsupported blit %s -> %s",
+                util_format_name(info->src.format),
+                util_format_name(info->dst.format));
+      return;
    }
 
    /* Handle self-blits */
@@ -1077,13 +1171,26 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
                       unsigned dst_offset, struct pipe_resource *src,
                       unsigned src_offset, unsigned size)
 {
+   if (!pctx || !dst || !src || size == 0)
+      return;
+
+   if ((uint64_t)dst_offset > dst->width0 ||
+       (uint64_t)size > (uint64_t)dst->width0 - dst_offset ||
+       (uint64_t)src_offset > src->width0 ||
+       (uint64_t)size > (uint64_t)src->width0 - src_offset)
+      return;
+
+   uint64_t dst_addr = 0, src_addr = 0;
+   if (!agx_blit_bo_va_span_valid(agx_resource(dst), dst_offset, size,
+                                  &dst_addr) ||
+       !agx_blit_bo_va_span_valid(agx_resource(src), src_offset, size,
+                                  &src_addr))
+      return;
+
    struct agx_batch *batch = agx_get_compute_batch(agx_context(pctx));
    if (unlikely(!batch))
       return;
    agx_batch_init_state(batch);
-
-   uint64_t dst_addr = agx_map_gpu(agx_resource(dst)) + dst_offset;
-   uint64_t src_addr = agx_map_gpu(agx_resource(src)) + src_offset;
 
    agx_batch_reads(batch, agx_resource(src));
    agx_batch_writes_range(batch, agx_resource(dst), dst_offset, size);
@@ -1125,7 +1232,7 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                          unsigned dstz, struct pipe_resource *src,
                          unsigned src_level, const struct pipe_box *src_box)
 {
-   if (!pctx || !dst || !src || !src_box)
+   if (!pctx || !pctx->screen || !dst || !src || !src_box)
       return;
 
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip)) {
@@ -1189,6 +1296,11 @@ agx_generate_mipmap_g17g(struct pipe_context *pctx, struct pipe_resource *prsc,
                          unsigned last_level, unsigned first_layer,
                          unsigned last_layer)
 {
+   if (!pctx || !prsc || !agx_pipe_format_valid(format) ||
+       base_level >= last_level || last_level > prsc->last_level ||
+       first_layer > last_layer)
+      return false;
+
    const struct util_format_unpack_description *unpack =
       util_format_unpack_description(format);
    const struct util_format_pack_description *pack =
@@ -1254,8 +1366,9 @@ agx_generate_mipmap_g17g(struct pipe_context *pctx, struct pipe_resource *prsc,
                            float px[4];
                            util_format_unpack_rgba(
                               format, px,
-                              src + sz * src_xfer->layer_stride +
-                                 sy * src_xfer->stride + sx * bs,
+                              src + (size_t)sz * src_xfer->layer_stride +
+                                 (size_t)sy * src_xfer->stride +
+                                 (size_t)sx * bs,
                               1);
                            for (unsigned c = 0; c < 4; ++c)
                               acc[c] += px[c];
@@ -1266,8 +1379,10 @@ agx_generate_mipmap_g17g(struct pipe_context *pctx, struct pipe_resource *prsc,
                   for (unsigned c = 0; c < 4; ++c)
                      acc[c] /= n;
                   util_format_pack_rgba(format,
-                                        dst + z * dst_xfer->layer_stride +
-                                           y * dst_xfer->stride + x * bs,
+                                        dst +
+                                           (size_t)z * dst_xfer->layer_stride +
+                                           (size_t)y * dst_xfer->stride +
+                                           (size_t)x * bs,
                                         acc, 1);
                }
             }
@@ -1730,6 +1845,9 @@ bool
 agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
                                       const struct pipe_resource *templ)
 {
+   if (!dev || !templ)
+      return false;
+
    return agx_chip_gen9_color_compression(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
           templ->array_size <= 1 && templ->nr_samples <= 1 &&
@@ -2421,6 +2539,12 @@ agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
                     unsigned last_level, unsigned first_layer,
                     unsigned last_layer)
 {
+   if (!pctx || !pctx->screen || !prsc || !agx_pipe_format_valid(format) ||
+       base_level >= last_level || last_level > prsc->last_level ||
+       first_layer > last_layer ||
+       (prsc->target != PIPE_TEXTURE_3D && last_layer >= prsc->array_size))
+      return false;
+
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
    if (agx_generate_mipmap_sampled(pctx, agx_resource(prsc), format, base_level,
                                    last_level, first_layer, last_layer))
@@ -2807,7 +2931,9 @@ agx_g17p_tiled_buf2img_plan(const struct ail_layout *layout, unsigned level,
                             unsigned row_stride, unsigned layer_stride,
                             uint32_t groups[3], uint32_t *per_thread_out)
 {
-   if (!layout || !box || !groups || !per_thread_out)
+   if (!layout || !box || !groups || !per_thread_out ||
+       per_thread_out == &groups[0] || per_thread_out == &groups[1] ||
+       per_thread_out == &groups[2])
       return false;
 
    if (layout->tiling != AIL_TILING_GPU || level >= layout->levels ||
@@ -2943,18 +3069,33 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
    const uint32_t mip_h = u_minify(dst->height0, level);
    if (box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
        box->height <= 0 || box->depth <= 0 ||
-       (uint32_t)box->x + (uint32_t)box->width > mip_w ||
-       (uint32_t)box->y + (uint32_t)box->height > mip_h ||
-       (unsigned)box->z + (unsigned)box->depth > dst->array_size)
+       (uint64_t)box->x + (uint32_t)box->width > mip_w ||
+       (uint64_t)box->y + (uint32_t)box->height > mip_h ||
+       (uint64_t)box->z + (uint32_t)box->depth > dst->array_size)
       return false;
 
    const unsigned block_B = util_format_get_blocksize(pbe_format);
    if (((buffer_offset | row_stride | layer_stride) & (block_B - 1u)) != 0)
       return false;
 
-   const uint64_t slice_span = (uint64_t)(box->height - 1) * row_stride +
-                               (uint64_t)box->width * block_B;
-   if (slice_span > UINT32_MAX)
+   uint64_t slice_rows = 0, slice_row_B = 0, slice_span = 0;
+   uint64_t depth_span = 0, total_src_span = 0;
+   if (__builtin_mul_overflow((uint64_t)(box->height - 1), (uint64_t)row_stride,
+                              &slice_rows) ||
+       __builtin_mul_overflow((uint64_t)box->width, (uint64_t)block_B,
+                              &slice_row_B) ||
+       __builtin_add_overflow(slice_rows, slice_row_B, &slice_span) ||
+       slice_span > UINT32_MAX ||
+       __builtin_mul_overflow((uint64_t)(box->depth - 1),
+                              (uint64_t)layer_stride, &depth_span) ||
+       __builtin_add_overflow(depth_span, slice_span, &total_src_span))
+      return false;
+
+   uint64_t base_src = 0;
+   if (!agx_blit_bo_va_span_valid(src_rsrc, buffer_offset, total_src_span,
+                                  &base_src) ||
+       !agx_blit_raw_bo_va_span_valid(dst_rsrc, 0, MAX2(layout->size_B, 1u),
+                                      NULL))
       return false;
 
    const bool aligned = agx_g17p_block_buf2img_aligned(box, mip_w, mip_h);
@@ -2995,7 +3136,6 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
                              &ctx->compute_blitter.sampler[0]);
    pctx->bind_compute_state(pctx, *cs_slot);
 
-   const uint64_t base_src = agx_map_gpu(src_rsrc) + buffer_offset;
    for (unsigned z = 0; z < (unsigned)box->depth; ++z) {
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);
@@ -3106,9 +3246,45 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
 
    const struct ail_tile tile = layout->tilesize_el[level];
    struct agx_tile_address_config cfg;
-   ASSERTED const bool cfg_ok = agx_tile_address_config_init(
-      layout->stride_el[level], tile.width_el, tile.height_el, &cfg);
-   assert(cfg_ok);
+   if (!agx_tile_address_config_init(layout->stride_el[level], tile.width_el,
+                                     tile.height_el, &cfg))
+      return false;
+
+   uint64_t src_rows = 0, src_row_bytes = 0, src_slice_span = 0;
+   uint64_t src_depth_span = 0, total_src_span = 0;
+   if (__builtin_mul_overflow((uint64_t)(h_el - 1u), (uint64_t)row_stride,
+                              &src_rows) ||
+       __builtin_mul_overflow((uint64_t)w_el, (uint64_t)block_B,
+                              &src_row_bytes) ||
+       __builtin_add_overflow(src_rows, src_row_bytes, &src_slice_span) ||
+       __builtin_mul_overflow((uint64_t)(box->depth - 1),
+                              (uint64_t)layer_stride, &src_depth_span) ||
+       __builtin_add_overflow(src_depth_span, src_slice_span,
+                              &total_src_span))
+      return false;
+
+   const uint64_t x1_el = (uint64_t)x0_el + w_el - 1u;
+   const uint64_t y1_el = (uint64_t)y0_el + h_el - 1u;
+   const uint32_t area_log2 = cfg.tile_width_log2 + cfg.tile_height_log2;
+   uint64_t tile_rows = 0, tile_end = 0, dst_elems = 0, dst_slice_end = 0;
+   if (__builtin_mul_overflow((uint64_t)(y1_el >> cfg.tile_height_log2),
+                              (uint64_t)cfg.tiles_per_row, &tile_rows) ||
+       __builtin_add_overflow(tile_rows, (x1_el >> cfg.tile_width_log2) + 1u,
+                              &tile_end) ||
+       __builtin_mul_overflow(tile_end, 1ull << area_log2, &dst_elems) ||
+       __builtin_mul_overflow(dst_elems, (uint64_t)block_B, &dst_slice_end))
+      return false;
+
+   const unsigned last_layer = (unsigned)box->z + (unsigned)box->depth - 1u;
+   const uint64_t last_layer_off =
+      ail_get_layer_level_B(layout, last_layer, level);
+
+   uint64_t base_src = 0, base_dst = 0;
+   if (!agx_blit_bo_va_span_valid(src_rsrc, buffer_offset, total_src_span,
+                                  &base_src) ||
+       !agx_blit_raw_bo_va_span_valid(dst_rsrc, last_layer_off, dst_slice_end,
+                                      &base_dst))
+      return false;
 
    const struct pipe_grid_info grid = {
       .block = {64, 1, 1},
@@ -3129,8 +3305,6 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
 
    pctx->bind_compute_state(pctx, *cs_slot);
 
-   const uint64_t base_src = agx_map_gpu(src_rsrc) + buffer_offset;
-   const uint64_t base_dst = dst_rsrc->bo->va->addr;
    for (unsigned z = 0; z < (unsigned)box->depth; ++z) {
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);

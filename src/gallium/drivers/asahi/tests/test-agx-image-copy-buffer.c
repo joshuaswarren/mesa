@@ -1137,6 +1137,376 @@ check_compute_blit_z_bounds_and_copy_guards(void)
    close(fd);
 }
 
+static void
+check_blit_plan_aliasing_and_resolve_bounds(void)
+{
+   /* 1. agx_g17p_tiled_buf2img_plan() must reject output aliasing between
+    * groups[0..2] and per_thread_out without modifying caller state. */
+   struct ail_layout layout = {
+      .width_px = 128,
+      .height_px = 128,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&layout);
+
+   struct pipe_box box = {.x = 0, .y = 0, .z = 0, .width = 128, .height = 128, .depth = 1};
+   for (unsigned idx = 0; idx < 3; ++idx) {
+      uint32_t groups[3] = {0x1111u, 0x2222u, 0x3333u};
+      CHECK(!agx_g17p_tiled_buf2img_plan(&layout, 0, &box, 0, 128 * 4,
+                                         128 * 128 * 4, groups, &groups[idx]));
+      CHECK(groups[0] == 0x1111u && groups[1] == 0x2222u &&
+            groups[2] == 0x3333u);
+   }
+
+   /* Positive control: non-aliased plan succeeds. */
+   uint32_t ok_groups[3] = {0};
+   uint32_t ok_pt = 0;
+   CHECK(agx_g17p_tiled_buf2img_plan(&layout, 0, &box, 0, 128 * 4,
+                                     128 * 128 * 4, ok_groups, &ok_pt));
+   CHECK(ok_groups[0] > 0 && ok_groups[1] > 0 && ok_groups[2] > 0 && ok_pt > 0);
+
+   /* 2. agx_g17p_direct_resolve_blit_shape() must reject negative box extents
+    * that would match (int)src->width0 via signed truncation. */
+   struct pipe_resource msaa = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 0x80000001u,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 0,
+      .nr_samples = 4,
+      .nr_storage_samples = 4,
+   };
+   struct pipe_resource single = msaa;
+   single.nr_samples = 1;
+   single.nr_storage_samples = 1;
+
+   struct pipe_blit_info wrap_info = {
+      .src = {
+         .resource = &msaa,
+         .level = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .box = {.x = 0, .y = 0, .z = 0, .width = -2147483647, .height = 64, .depth = 1},
+      },
+      .dst = {
+         .resource = &single,
+         .level = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .box = {.x = 0, .y = 0, .z = 0, .width = -2147483647, .height = 64, .depth = 1},
+      },
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   CHECK(!agx_g17p_direct_resolve_blit_shape(&wrap_info, true));
+
+   /* Positive control: valid positive extent passes. */
+   msaa.width0 = 64;
+   single.width0 = 64;
+   wrap_info.src.box.width = 64;
+   wrap_info.dst.box.width = 64;
+   CHECK(agx_g17p_direct_resolve_blit_shape(&wrap_info, true));
+
+   /* 3. NULL guards on agx_g17p_compressed_mip_chain_allowed(), agx_blit(),
+    * agx_blit_render(), and agx_generate_mipmap(). */
+   struct agx_device *fake_dev = calloc(1, sizeof(*fake_dev));
+   CHECK(fake_dev != NULL);
+   fake_dev->chip = AGX_CHIP_G17P;
+   CHECK(!agx_g17p_compressed_mip_chain_allowed(NULL, &single));
+   CHECK(!agx_g17p_compressed_mip_chain_allowed(fake_dev, NULL));
+   free(fake_dev);
+
+   agx_blit(NULL, NULL);
+   agx_blit_render(NULL, NULL);
+   CHECK(!agx_generate_mipmap(NULL, NULL, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, 0));
+}
+
+static void
+check_compute_blit_format_and_null_guards(void)
+{
+   int fd = -1;
+   struct pipe_screen *screen = NULL;
+   driOptionCache info, cache;
+   struct pipe_context *pctx = open_shim_ctx(&fd, &screen, &info, &cache);
+   struct agx_device *dev = agx_device(screen);
+   struct agx_context *ctx = agx_context(pctx);
+
+   /* 1. NULL and invalid-format guards on agx_blit() / agx_blit_render() /
+    * agx_generate_mipmap(). */
+   agx_blit(pctx, NULL);
+   agx_blit_render(pctx, NULL);
+   CHECK(!agx_generate_mipmap(pctx, NULL, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, 0));
+
+   struct pipe_resource tex_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *src = screen->resource_create(screen, &tex_templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &tex_templ);
+   CHECK(src && dst);
+
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_NONE, 0, 1, 0, 0));
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_COUNT, 0, 1, 0, 0));
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_R8G8B8A8_UNORM, 1, 1, 0, 0));
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 4, 0, 0));
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 1, 0));
+   CHECK(!agx_generate_mipmap(pctx, dst, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, 2));
+
+   struct pipe_blit_info bad_fmt = {
+      .src = {
+         .resource = src,
+         .level = 0,
+         .format = PIPE_FORMAT_NONE,
+         .box = {.x = 0, .y = 0, .z = 0, .width = 16, .height = 16, .depth = 1},
+      },
+      .dst = {
+         .resource = dst,
+         .level = 0,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .box = {.x = 0, .y = 0, .z = 0, .width = 16, .height = 16, .depth = 1},
+      },
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   agx_blit(pctx, &bad_fmt);
+   agx_blit_render(pctx, &bad_fmt);
+   CHECK(agx_writer_get(ctx, agx_resource(dst)->bo->handle) == NULL);
+
+   /* 2. Non-renderable void-channel-0 pure-integer format (A8_SINT) and
+    * non-renderable compressed format (DXT1_RGBA) must be declined by both
+    * asahi_compute_blit_supported() and agx_blit_render() instead of crashing
+    * in u_intN_max(0) / tib_format == PIPE_FORMAT_NONE / UNREACHABLE. */
+   {
+      struct pipe_resource a8_templ = tex_templ;
+      a8_templ.format = PIPE_FORMAT_A8_SINT;
+      a8_templ.last_level = 0;
+      a8_templ.bind = PIPE_BIND_SAMPLER_VIEW;
+      struct pipe_resource *a8_src = screen->resource_create(screen, &a8_templ);
+      struct pipe_resource *a8_dst = screen->resource_create(screen, &a8_templ);
+      CHECK(a8_src && a8_dst);
+
+      struct pipe_blit_info a8_blit = {
+         .src = {
+            .resource = a8_src,
+            .level = 0,
+            .format = PIPE_FORMAT_A8_SINT,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .dst = {
+            .resource = a8_dst,
+            .level = 0,
+            .format = PIPE_FORMAT_A8_SINT,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .mask = util_format_get_mask(PIPE_FORMAT_A8_SINT),
+         .filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      pctx->blit(pctx, &a8_blit);
+      CHECK(agx_writer_get(ctx, agx_resource(a8_dst)->bo->handle) == NULL);
+      pipe_resource_reference(&a8_dst, NULL);
+      pipe_resource_reference(&a8_src, NULL);
+   }
+
+   {
+      struct pipe_resource dxt_templ = tex_templ;
+      dxt_templ.format = PIPE_FORMAT_DXT1_RGBA;
+      dxt_templ.last_level = 0;
+      dxt_templ.bind = PIPE_BIND_SAMPLER_VIEW;
+      struct pipe_resource *dxt_src = screen->resource_create(screen, &dxt_templ);
+      struct pipe_resource *dxt_dst = screen->resource_create(screen, &dxt_templ);
+      CHECK(dxt_src && dxt_dst);
+
+      struct pipe_blit_info dxt_blit = {
+         .src = {
+            .resource = dxt_src,
+            .level = 0,
+            .format = PIPE_FORMAT_DXT1_RGBA,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .dst = {
+            .resource = dxt_dst,
+            .level = 0,
+            .format = PIPE_FORMAT_DXT1_RGBA,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .mask = util_format_get_mask(PIPE_FORMAT_DXT1_RGBA),
+         .filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      pctx->blit(pctx, &dxt_blit);
+      CHECK(agx_writer_get(ctx, agx_resource(dxt_dst)->bo->handle) == NULL);
+      pipe_resource_reference(&dxt_dst, NULL);
+      pipe_resource_reference(&dxt_src, NULL);
+   }
+
+   /* Positive control on AGX2: valid renderable integer blit (R8G8B8A8_SINT)
+    * still takes the compute blit path cleanly. */
+   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2) {
+      struct pipe_resource sint_templ = tex_templ;
+      sint_templ.format = PIPE_FORMAT_R8G8B8A8_SINT;
+      sint_templ.last_level = 0;
+      struct pipe_resource *s_src = screen->resource_create(screen, &sint_templ);
+      struct pipe_resource *s_dst = screen->resource_create(screen, &sint_templ);
+      CHECK(s_src && s_dst);
+
+      struct pipe_blit_info ok_sint = {
+         .src = {
+            .resource = s_src,
+            .level = 0,
+            .format = PIPE_FORMAT_R8G8B8A8_SINT,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .dst = {
+            .resource = s_dst,
+            .level = 0,
+            .format = PIPE_FORMAT_R8G8B8A8_SINT,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 1},
+         },
+         .mask = PIPE_MASK_RGBA,
+         .filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      pctx->blit(pctx, &ok_sint);
+      struct agx_batch *writer = agx_writer_get(ctx, agx_resource(s_dst)->bo->handle);
+      CHECK(writer != NULL && agx_batch_is_compute(writer));
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&s_dst, NULL);
+      pipe_resource_reference(&s_src, NULL);
+   }
+
+   pipe_resource_reference(&dst, NULL);
+   pipe_resource_reference(&src, NULL);
+   pctx->destroy(pctx);
+   screen->destroy(screen);
+   close(fd);
+}
+
+static void
+check_copy_buffer_va_bounds_and_image_copy_va(void)
+{
+   int fd = -1;
+   struct pipe_screen *screen = NULL;
+   driOptionCache info, cache;
+   struct pipe_context *pctx = open_shim_ctx(&fd, &screen, &info, &cache);
+   struct agx_device *dev = agx_device(screen);
+   struct agx_context *ctx = agx_context(pctx);
+
+   struct pipe_resource buf_templ = {
+      .target = PIPE_BUFFER,
+      .format = PIPE_FORMAT_R8_UNORM,
+      .width0 = 256,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *b0 = screen->resource_create(screen, &buf_templ);
+   struct pipe_resource *b1 = screen->resource_create(screen, &buf_templ);
+   CHECK(b0 && b1);
+
+   /* 1. NULL, zero-size, and out-of-bounds agx_copy_buffer_range() calls must
+    * return cleanly without creating a batch. */
+   agx_copy_buffer_range(NULL, b1, 0, b0, 0, 16);
+   agx_copy_buffer_range(pctx, NULL, 0, b0, 0, 16);
+   agx_copy_buffer_range(pctx, b1, 0, NULL, 0, 16);
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 0);
+   CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+
+   agx_copy_buffer_range(pctx, b1, 248, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+   agx_copy_buffer_range(pctx, b1, 0, b0, 248, 16);
+   CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+
+   /* 2. Missing BO, missing VA, zero VA, truncated va->size_B, and >48-bit GPU
+    * VA ceiling breaches must fail closed before agx_get_compute_batch(). */
+   struct agx_resource *r_src = agx_resource(b0);
+   struct agx_resource *r_dst = agx_resource(b1);
+   struct agx_bo *saved_bo = r_src->bo;
+   struct agx_va *saved_va = r_src->bo->va;
+   const uint64_t saved_addr = saved_va->addr;
+   const uint64_t saved_va_size = saved_va->size_B;
+
+   r_src->bo = NULL;
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, r_dst->bo->handle) == NULL);
+   r_src->bo = saved_bo;
+
+   r_src->bo->va = NULL;
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, r_dst->bo->handle) == NULL);
+   r_src->bo->va = saved_va;
+
+   saved_va->addr = 0;
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, r_dst->bo->handle) == NULL);
+
+   saved_va->addr = (UINT64_C(1) << 48) - 8u;
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, r_dst->bo->handle) == NULL);
+
+   saved_va->addr = saved_addr;
+   saved_va->size_B = 8;
+   agx_copy_buffer_range(pctx, b1, 0, b0, 0, 16);
+   CHECK(agx_writer_get(ctx, r_dst->bo->handle) == NULL);
+   saved_va->size_B = saved_va_size;
+
+   /* Positive control: valid buffer copy succeeds. */
+   if (!agx_chip_g17_m5(dev->chip)) {
+      agx_copy_buffer_range(pctx, b1, 0, b0, 0, 64);
+      CHECK(agx_writer_get(ctx, r_dst->bo->handle) != NULL);
+      pctx->flush(pctx, NULL, 0);
+   }
+
+   /* 3. On G17P native AGX3, agx_image_copy_buffer() with a >48-bit source VA
+    * must NOT emit a GPU compute upload batch. */
+   if (agx_chip_native_agx3(dev->chip)) {
+      struct pipe_resource tex_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = 1,
+         .last_level = 0,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      struct pipe_resource *tex = screen->resource_create(screen, &tex_templ);
+      struct pipe_resource big_buf_templ = buf_templ;
+      big_buf_templ.width0 = 64 * 64 * 4;
+      struct pipe_resource *big_buf =
+         screen->resource_create(screen, &big_buf_templ);
+      CHECK(tex && big_buf);
+
+      struct agx_va *bva = agx_resource(big_buf)->bo->va;
+      const uint64_t orig_bva = bva->addr;
+      bva->addr = (UINT64_C(1) << 48) - 64u;
+      struct pipe_box box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1};
+      agx_image_copy_buffer(pctx, tex, big_buf, 0, 64 * 4, 0, 0, &box);
+      bva->addr = orig_bva;
+
+      struct agx_batch *writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
+      CHECK(!writer || !agx_batch_is_compute(writer));
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&big_buf, NULL);
+      pipe_resource_reference(&tex, NULL);
+   }
+
+   pipe_resource_reference(&b1, NULL);
+   pipe_resource_reference(&b0, NULL);
+   pctx->destroy(pctx);
+   screen->destroy(screen);
+   close(fd);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1176,6 +1546,18 @@ main(int argc, char **argv)
       check_image_copy_stride_wrap();
       return 0;
    }
+   if (argc > 1 && !strcmp(argv[1], "--check-blit-plan-aliasing-and-resolve-bounds")) {
+      check_blit_plan_aliasing_and_resolve_bounds();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-compute-blit-format-and-null-guards")) {
+      check_compute_blit_format_and_null_guards();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-copy-buffer-va-bounds-and-image-copy-va")) {
+      check_copy_buffer_va_bounds_and_image_copy_va();
+      return 0;
+   }
 
    check_block_buf2img_formats();
    check_alignment_and_tiled_plan();
@@ -1183,6 +1565,7 @@ main(int argc, char **argv)
    check_tiled_plan_overflow_and_transactional();
    check_blit_invalid_format_bounds();
    check_aligned_box_and_nulls();
+   check_blit_plan_aliasing_and_resolve_bounds();
 
    if (argc > 1 && !strcmp(argv[1], "--unit-only"))
       return 0;
@@ -1193,5 +1576,7 @@ main(int argc, char **argv)
    check_compute_blit_z_bounds_and_copy_guards();
    check_image_copy_bounds();
    check_image_copy_stride_wrap();
+   check_compute_blit_format_and_null_guards();
+   check_copy_buffer_va_bounds_and_image_copy_va();
    return 0;
 }
