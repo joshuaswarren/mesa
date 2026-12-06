@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "agx_chip.h"
+#include "agx_zls_pixels.h"
 #include "agx3_compute_program_core.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 
@@ -108,4 +109,29 @@ TEST(AGXChip, G16GSharedComputeLaunchBytes)
    EXPECT_FALSE(agx3_g17p_native_indirect_compute_launch_append(
       &program, UINT64_C(0x4000008000), 5, &sink));
    EXPECT_EQ(sink.length, 0u);
+}
+
+TEST(AGXChip, ZlsPixelsAgx3Path)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+         AGX_CHIP_G17P}) {
+      EXPECT_TRUE(agx_chip_agx3_path(chip));
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0, 0, 0), 0u);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0x1000, 0, 0, 0), 0x007f80ffu);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0x2000, 0, 0), 0x007f80ffu);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0, 0x3000, 0), 0x007f80ffu);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0, 0, 0x4000), 0x007f80ffu);
+   }
+   for (enum agx_chip chip :
+        {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+         AGX_CHIP_G18G}) {
+      EXPECT_TRUE(agx_chip_agx3_path(chip));
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0, 0, 0), 0u);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0x1000, 0, 0, 0), 0x00ff00ffu);
+      EXPECT_EQ(agx_zls_pixels(chip, 256, 256, 0, 0, 0x3000, 0), 0x00ff00ffu);
+   }
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G14X, AGX_CHIP_UNKNOWN})
+      EXPECT_FALSE(agx_chip_agx3_path(chip));
 }
