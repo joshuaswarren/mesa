@@ -98,14 +98,25 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
    const bool extended = semantic->extended || has_levels;
 
    if ((semantic->address & 0xf) || semantic->address >> 48 ||
+       semantic->first_level > 15u || semantic->last_level > 15u ||
+       (unsigned)semantic->mode > 3u ||
        (semantic->compressed &&
         ((semantic->acceleration_buffer & 0xf) ||
          semantic->acceleration_buffer >> 48)))
       return false;
 
+   if (semantic->layout == AGX_LAYOUT_LINEAR && semantic->extended &&
+       (!semantic->depth_linear || semantic->depth_linear > 0x800u ||
+        (semantic->layer_stride_linear & 0x7f)))
+      return false;
+
    if (generation == AGX_DESCRIPTOR_GENERATION_9) {
+      if (semantic->compression > 3u)
+         return false;
+
       if (semantic->compressed &&
           (!extended || !semantic->acceleration_buffer ||
+           semantic->layout == AGX_LAYOUT_LINEAR ||
            (multisampled && semantic->samples == AGX_SAMPLE_COUNT_8)))
          return false;
 
@@ -115,14 +126,18 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
 
       /* Stride and Depth share word1[61:46], sixteen bits, and the genxml
        * modifiers put stride >> 4 and depth - 1 there. util_bitpack_uint()
-       * shifts without masking, so an out-of-range value would run into
-       * "Page-aligned layers" (126) and "Extended" (127). Refuse instead.
+       * shifts without masking, so an out-of-range or unaligned value would
+       * trip genxml assertions or clobber adjacent bits. Refuse instead.
        * On Gen9, Interchange uses the row-stride field just like Linear.
        */
       const bool strided = semantic->layout == AGX_LAYOUT_LINEAR ||
                            semantic->layout == AGX_LAYOUT_INTERCHANGE;
-      if (strided ? ((semantic->stride >> 4) > 0xffffu)
-                  : (semantic->depth > 0x10000u))
+      if (strided ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
+                  : (!semantic->depth || semantic->depth > 0x10000u))
+         return false;
+
+      if (semantic->layout == AGX_LAYOUT_LINEAR && semantic->extended &&
+          (semantic->layer_stride_linear >> 7) > 0x7ffffffull)
          return false;
 
       /* Interchange images are single-layer, single-level 2D; the layered
@@ -203,8 +218,21 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
    if (generation == AGX_DESCRIPTOR_GENERATION_10) {
       if (semantic->layout == AGX_LAYOUT_INTERCHANGE)
          return false;
+      if (semantic->compressed &&
+          (!extended || !semantic->acceleration_buffer ||
+           semantic->layout == AGX_LAYOUT_LINEAR))
+         return false;
       if (!semantic->width || semantic->width > 32768 || !semantic->height ||
           semantic->height > 32768)
+         return false;
+
+      const bool linear = semantic->layout == AGX_LAYOUT_LINEAR;
+      if (linear ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
+                 : (!semantic->depth || semantic->depth > 0x10000u))
+         return false;
+
+      if (linear && semantic->extended &&
+          (semantic->layer_stride_linear >> 7) > 0xfffffffull)
          return false;
 
       struct AGX_TEXTURE_GEN10 cfg = {
