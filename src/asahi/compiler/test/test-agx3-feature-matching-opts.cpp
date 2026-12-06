@@ -2046,3 +2046,62 @@ TEST(FeatureMatchingOpts, GuardSelectedLoadsSkipsUnreachableBlock)
    nir_validate_shader(b.shader, "after guard_selected_loads unreachable");
    ralloc_free(b.shader);
 }
+
+/* Non-buffer 64-bit descriptors at 16-byte-aligned static-set offsets (such as
+ * VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, which is an 8-byte GPU VA
+ * with no trailing size dword and carries neither ACCESS_BUFFER_DESCRIPTOR_AGX
+ * nor ACCESS_BUFFER_BINDING_AGX) must never promote to AGX3_UNIFORM_DMA_BUFFER;
+ * otherwise hk_g17p_dma_buffer_in() reads size == 0 from trailing padding and
+ * redirects BVH loads to AGX_ZERO_PAGE_ADDRESS. Buffer descriptors tagged with
+ * ACCESS_BUFFER_BINDING_AGX at the same offset still promote. */
+TEST(FeatureMatchingOpts, UniformDmaBufferRequiresBufferDescriptorAccess)
+{
+   for (int tagged = 0; tagged < 2; ++tagged) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options,
+         tagged ? "agx3-dma-tagged-buf-desc" : "agx3-dma-untagged-as-desc");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 4);
+      enum gl_access_qualifier acc = (enum gl_access_qualifier)(
+         ACCESS_CAN_SPECULATE | (tagged ? ACCESS_BUFFER_BINDING_AGX : 0));
+      nir_def *desc = nir_load_global_constant(
+         &b, tagged ? 4 : 2, 32, nir_iadd_imm(&b, set0, 32),
+         .access = acc, .align_mul = 16);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *hdr = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 0x20),
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER |
+                                         ACCESS_CAN_SPECULATE),
+         .align_mul = 4);
+      nir_def *x = nir_u2f32(&b, hdr);
+      nir_def *pos[4] = {x, nir_imm_float(&b, 0.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)};
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G16G;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_set_mask = 1;
+      key.g17p_dma_static_set_mask = 1;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      bool has_buf_dma = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i)
+         has_buf_dma |=
+            part.info.agx3_uniform_dma[i].source == AGX3_UNIFORM_DMA_BUFFER;
+      EXPECT_EQ(has_buf_dma, tagged != 0) << "tagged=" << tagged;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
