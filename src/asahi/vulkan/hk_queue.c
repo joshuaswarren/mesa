@@ -9594,6 +9594,35 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
    vk_queue_set_emulated(&queue->vk, backing);
 }
 
+enum drm_asahi_priority
+hk_queue_resolve_drm_priority(enum agx_chip chip,
+                              const VkDeviceQueueCreateInfo *pCreateInfo,
+                              uint32_t index_in_family)
+{
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+   const VkQueueGlobalPriorityKHR priority =
+      priority_info ? priority_info->globalPriority
+                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+   enum drm_asahi_priority drm_priority = translate_priority(priority);
+
+   /* On G17P and M5, quantize relative priorities to the two unprivileged
+    * classes; both backends map LOW, MEDIUM and HIGH to distinct firmware
+    * scheduling policies. Vulkan queues of one class past the device's budget
+    * share kernel queues (hk_queue_share()), and the class is then the only
+    * scheduling distinction left between them. Elsewhere relative priorities
+    * stay a hint, as the spec allows. An explicit global class takes
+    * precedence. No scheduling work is needed during submission.
+    */
+   if (agx_chip_g17p_or_m5(chip) && !priority_info &&
+       pCreateInfo->pQueuePriorities &&
+       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+
+   return drm_priority;
+}
+
 static VkResult
 hk_queue_create(struct hk_device *dev,
                 const VkDeviceQueueCreateInfo *pCreateInfo,
@@ -9611,36 +9640,19 @@ hk_queue_create(struct hk_device *dev,
 
    list_inithead(&queue->cmd_pending);
 
-   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
-      vk_find_struct_const(pCreateInfo->pNext,
-                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
-   const VkQueueGlobalPriorityKHR priority =
-      priority_info ? priority_info->globalPriority
-                    : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
-
    /* The kernel reserves REALTIME on every GPU, so refuse it up front. HIGH
     * goes to the kernel on every chip: whether the GPU backend schedules it
     * and whether the caller may use it (CAP_SYS_NICE or DRM master) are the
     * kernel's decisions, and hk_queue_ensure_drm reports a refusal as
     * VK_ERROR_NOT_PERMITTED.
     */
-   enum drm_asahi_priority drm_priority = translate_priority(priority);
+   const enum drm_asahi_priority drm_priority =
+      hk_queue_resolve_drm_priority(dev->dev.chip, pCreateInfo,
+                                    index_in_family);
    if (drm_priority == DRM_ASAHI_PRIORITY_REALTIME) {
       vk_free(&dev->vk.alloc, queue);
       return VK_ERROR_NOT_PERMITTED_KHR;
    }
-
-   /* On M5, quantize relative priorities to the two unprivileged classes;
-    * this mapping was qualified with the M5 snapshot. Vulkan queues of one
-    * class past the device's budget share kernel queues (hk_queue_share()),
-    * and the class is then the only scheduling distinction left between
-    * them. Elsewhere relative priorities stay a hint, as the spec allows. An
-    * explicit global class takes precedence. No scheduling work is needed
-    * during submission.
-    */
-   if (agx_chip_g17_m5(dev->dev.chip) && !priority_info &&
-       pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
-      drm_priority = DRM_ASAHI_PRIORITY_LOW;
 
    /* Only the kicker thread submits to a kick queue. Keep it out of
     * application queue walks, including while it is being initialized. */
