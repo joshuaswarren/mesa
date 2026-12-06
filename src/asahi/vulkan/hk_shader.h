@@ -1435,6 +1435,10 @@ bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
 
+/* Canonicalize usub_sat(bound, 3) limits and rewrite sibling main-program
+ * bounds checks to reuse them so the raw descriptor size can die. */
+bool hk_nir_share_bound_limits(nir_shader *nir);
+
 /* Merge adjacent buffer loads on G16G without soft faults. */
 bool hk_nir_g16_merge_bounded_loads(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,

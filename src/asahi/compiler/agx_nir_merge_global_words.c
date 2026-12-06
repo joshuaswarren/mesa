@@ -150,7 +150,7 @@ load_feeds_bounds_check(nir_intrinsic_instr *load, nir_scalar offset_scalar)
       nir_instr *use = nir_src_use_instr(src);
       if (use->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(use);
-         if (alu->op == nir_op_bounds_agx)
+         if (alu->op == nir_op_bounds_agx || alu->op == nir_op_bounds_lt_agx)
             return true;
          if (alu->op == nir_op_bcsel) {
             nir_scalar s1 =

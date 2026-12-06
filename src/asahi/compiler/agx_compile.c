@@ -10191,6 +10191,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_bounds_agx:
       /* end offset > bound ? 0 : data */
       return agx_icmpsel_to(b, dst, s1, s2, agx_zero(), s0, AGX_ICOND_UGT);
+   case nir_op_bounds_lt_agx:
+      /* offset < limit ? data : 0 */
+      return agx_icmpsel_to(b, dst, s1, s2, s0, agx_zero(), AGX_ICOND_ULT);
 
    case nir_op_iadd:
       return agx_iadd_to(b, dst, s0, s1, 0);
@@ -20581,6 +20584,36 @@ agx3_uniform_dma_is_size(const struct agx3_uniform_dma_candidate *c,
           offset_B + 4 * size.comp == c->descriptor_B + 8;
 }
 
+static bool
+agx3_uniform_dma_matches_bounds(const struct agx3_uniform_dma_candidate *c,
+                                const nir_alu_instr *bounds,
+                                uint32_t offset_B, unsigned comp_B)
+{
+   if (!nir_src_is_const(bounds->src[1].src))
+      return false;
+   nir_scalar bound =
+      nir_get_scalar(bounds->src[2].src.ssa, bounds->src[2].swizzle[0]);
+   if (bounds->op == nir_op_bounds_agx) {
+      return nir_alu_src_as_uint(bounds->src[1]) == offset_B + comp_B &&
+             agx3_uniform_dma_is_size(c, bound);
+   }
+   if (bounds->op == nir_op_bounds_lt_agx) {
+      if (nir_alu_src_as_uint(bounds->src[1]) != offset_B)
+         return false;
+      if (comp_B == 1)
+         return agx3_uniform_dma_is_size(c, bound);
+      bound = nir_scalar_resolved(bound.def, bound.comp);
+      if (!nir_scalar_is_alu(bound) ||
+          nir_scalar_alu_op(bound) != nir_op_usub_sat)
+         return false;
+      nir_scalar rhs = nir_scalar_chase_alu_src(bound, 1);
+      return nir_scalar_is_const(rhs) &&
+             nir_scalar_as_uint(rhs) == comp_B - 1 &&
+             agx3_uniform_dma_is_size(c, nir_scalar_chase_alu_src(bound, 0));
+   }
+   return false;
+}
+
 /* A buffer load's per-component bounds checks against its own descriptor's
  * size are exactly what the span's zero fill gives (see
  * AGX3_UNIFORM_DMA_BUFFER): drop those of the loads in `copied` (load ->
@@ -20594,7 +20627,8 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir, struct hash_table *copied)
             if (instr->type != nir_instr_type_alu)
                continue;
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (alu->op != nir_op_bounds_agx ||
+            if ((alu->op != nir_op_bounds_agx &&
+                 alu->op != nir_op_bounds_lt_agx) ||
                 !nir_src_is_const(alu->src[1].src))
                continue;
 
@@ -20608,11 +20642,8 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir, struct hash_table *copied)
 
             const struct agx3_uniform_dma_candidate *c = entry->data;
             const unsigned comp_B = load->def.bit_size / 8;
-            if (nir_alu_src_as_uint(alu->src[1]) !=
-                   c->offset_B + (data.comp + 1) * comp_B ||
-                !agx3_uniform_dma_is_size(
-                   c, nir_get_scalar(alu->src[2].src.ssa,
-                                     alu->src[2].swizzle[0])))
+            if (!agx3_uniform_dma_matches_bounds(
+                   c, alu, c->offset_B + data.comp * comp_B, comp_B))
                continue;
 
             nir_builder b = nir_builder_at(nir_before_instr(instr));
@@ -20883,7 +20914,9 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
          for (unsigned c = 0; c < value->num_components && e->copy; ++c) {
             nir_scalar s = nir_scalar_resolved(value, c);
             nir_alu_instr *bounds = nir_def_as_alu_or_null(s.def);
-            if (bounds && bounds->op == nir_op_bounds_agx &&
+            if (bounds &&
+                (bounds->op == nir_op_bounds_agx ||
+                 bounds->op == nir_op_bounds_lt_agx) &&
                 nir_src_is_const(bounds->src[1].src))
                s = nir_scalar_resolved(bounds->src[0].src.ssa,
                                        bounds->src[0].swizzle[0]);
@@ -20917,10 +20950,8 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
                            offset_B == first_B + c * comp_B)) &&
                (!bounds ||
                 (cand->source == AGX3_UNIFORM_DMA_BUFFER &&
-                 nir_alu_src_as_uint(bounds->src[1]) == offset_B + comp_B &&
-                 agx3_uniform_dma_is_size(
-                    cand, nir_get_scalar(bounds->src[2].src.ssa,
-                                         bounds->src[2].swizzle[0]))));
+                 agx3_uniform_dma_matches_bounds(cand, bounds, offset_B,
+                                                 comp_B)));
             if (e->copy) {
                if (c == 0) {
                   first = cand;
@@ -21376,6 +21407,7 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
                case nir_op_unpack_64_2x32_split_y:
                case nir_op_iand:
                case nir_op_bounds_agx:
+               case nir_op_bounds_lt_agx:
                   continue;
                default:
                   if (agx3_is_cheap_vertex_preamble_alu(op))

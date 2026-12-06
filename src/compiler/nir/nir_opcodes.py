@@ -1637,6 +1637,14 @@ opcode("bounds_agx", 0, tint, [0, 0, 0],
        [tint, tuint, tuint], False,
        "", "src1 <= src2 ? src0 : 0")
 
+# Strict-less-than bounds check instruction.
+#
+# Sources: <data, unsigned offset, unsigned exclusive byte limit>.
+# Data is an arbitrary bit pattern; only the address comparison is unsigned.
+opcode("bounds_lt_agx", 0, tint, [0, 0, 0],
+       [tint, tuint, tuint], False,
+       "", "src1 < src2 ? src0 : 0")
+
 binop_convert("interleave", tuint32, tuint, "", """
       dst = 0;
       for (unsigned bit = 0; bit < 16; bit++) {

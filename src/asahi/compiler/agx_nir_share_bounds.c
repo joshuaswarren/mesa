@@ -166,18 +166,47 @@ iadd_no_wrap(nir_scalar s)
  * iadd is peeled only when it carries no_unsigned_wrap so wrapping additions
  * are never turned into saturating bases. */
 static bool
-match_end(nir_scalar end, bool size_below_u32_max, nir_scalar *x, uint32_t *c,
-          uint32_t *n, bool *saturating)
+match_end(nir_scalar end, bool strict_lt, bool size_below_u32_max,
+          nir_scalar *x, uint32_t *c, uint32_t *n, bool *saturating)
 {
    uint32_t k = 0;
    if (scalar_const(end, &k)) {
       if (k <= SHARE_BOUNDS_MAX_IMM)
          return false;
       *x = (nir_scalar){0};
-      *c = k - 1;
+      *c = strict_lt ? k : k - 1;
       *n = 1;
       *saturating = false;
       return true;
+   }
+
+   if (strict_lt) {
+      /* bounds_lt_agx(data, off, limit): off < limit <=> 1 <= usub_sat(limit, off).
+       * Because UINT32_MAX < limit is always false for every uint32_t limit,
+       * uadd_sat(X, c) < limit <=> c + 1 <= usub_sat(limit, X) holds even when
+       * limit == UINT32_MAX. */
+      *x = end;
+      *c = 0;
+      *n = 1;
+      *saturating = false;
+      if (nir_scalar_is_alu(end) && end.def->bit_size == 32) {
+         nir_op op = nir_scalar_alu_op(end);
+         if (op == nir_op_uadd_sat || iadd_no_wrap(end)) {
+            nir_scalar a = nir_scalar_chase_alu_src(end, 0);
+            nir_scalar b = nir_scalar_chase_alu_src(end, 1);
+            uint32_t c0 = 0;
+            if (scalar_const(b, &c0) && !nir_scalar_is_const(a)) {
+               *x = a;
+               *c = c0;
+               *saturating = op == nir_op_uadd_sat;
+            } else if (scalar_const(a, &c0) && !nir_scalar_is_const(b)) {
+               *x = b;
+               *c = c0;
+               *saturating = op == nir_op_uadd_sat;
+            }
+         }
+      }
+      return !nir_scalar_is_const(*x);
    }
 
    if (!nir_scalar_is_alu(end) || end.def->bit_size != 32)
@@ -286,6 +315,7 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
 
       uint32_t c_min = reads[i].c;
       unsigned win_count = 0;
+      unsigned alu_reads = 0;
       bool any_sat = false;
       for (unsigned j = i; j < count; j++) {
          if (BITSET_TEST(done, j))
@@ -294,11 +324,13 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
             break;
          if ((uint64_t)reads[j].c - c_min + reads[j].n <= SHARE_BOUNDS_MAX_IMM) {
             win[win_count++] = j;
+            alu_reads +=
+               reads[j].alu->op == nir_op_bounds_agx || reads[j].c > 0;
             any_sat |= reads[j].saturating;
          }
       }
 
-      if (win_count < 2)
+      if (win_count < 2 || alu_reads < 2)
          continue;
 
       unsigned earliest = win[0];
@@ -329,6 +361,7 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
          unsigned idx = win[k];
          uint64_t imm = (uint64_t)reads[idx].c - c_min + reads[idx].n;
          b->cursor = nir_before_instr(&reads[idx].alu->instr);
+         reads[idx].alu->op = nir_op_bounds_agx;
          nir_src_rewrite(&reads[idx].alu->src[1].src, nir_imm_int(b, imm));
          reads[idx].alu->src[1].swizzle[0] = 0;
          nir_src_rewrite(&reads[idx].alu->src[2].src, rest);
@@ -354,8 +387,9 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
       if (instr->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (alu->op != nir_op_bounds_agx || alu->def.bit_size != 32 ||
-          alu->def.num_components != 1)
+      const bool strict_lt = alu->op == nir_op_bounds_lt_agx;
+      if ((alu->op != nir_op_bounds_agx && !strict_lt) ||
+          alu->def.bit_size != 32 || alu->def.num_components != 1)
          continue;
 
       nir_scalar end = nir_scalar_resolved(alu->src[1].src.ssa,
@@ -367,7 +401,7 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
 
       struct bound_read read = {.alu = alu};
       nir_scalar x;
-      if (!match_end(end, size_below_u32_max, &x, &read.c, &read.n,
+      if (!match_end(end, strict_lt, size_below_u32_max, &x, &read.c, &read.n,
                      &read.saturating))
          continue;
 
