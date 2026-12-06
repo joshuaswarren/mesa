@@ -97,6 +97,13 @@ fixup_cast_deref_mode(nir_deref_instr *deref)
    }
 }
 
+static bool
+renumber_inlined_def(nir_def *def, void *impl)
+{
+   def->index = ((nir_function_impl *)impl)->ssa_alloc++;
+   return true;
+}
+
 nir_def *
 nir_inline_function_impl(struct nir_builder *b,
                          const nir_function_impl *impl,
@@ -183,6 +190,14 @@ nir_inline_function_impl(struct nir_builder *b,
    }
 
    bool nest_if = function_ends_in_jump(copy);
+
+   /* The copy numbered its defs on its own: number them after the caller's,
+    * so they stay unique without renumbering the whole caller.
+    */
+   nir_foreach_block(block, copy) {
+      nir_foreach_instr(instr, block)
+         nir_foreach_def(instr, renumber_inlined_def, b->impl);
+   }
 
    /* Pluck the body out of the function and place it here */
    nir_cf_list body;
