@@ -537,14 +537,15 @@ enum hk_perftest {
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
 
-/* Whether the GPU caches are tagged by virtual address (G17P and M5): a
- * strong CDM flush then makes a write visible only to reads through the same
- * mapping, and a read through a second address of the same memory needs the
- * memory-scope flush (hk_cdm_alias_scope()). */
+/* Whether the GPU caches are tagged by virtual address (G16G, G17P and M5): a
+ * plain strong CDM flush (0x60001560) then makes a write visible only to reads
+ * through the same mapping, and a read through a second address of the same
+ * memory needs the memory-scope flush (hk_cdm_alias_scope()). */
 static inline bool
 hk_va_tagged_caches(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
+   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G ||
+          agx_chip_g17_m5(chip);
 }
 
 /* With VA-tagged caches, when memory may be mapped at more than one GPU VA an
@@ -581,14 +582,15 @@ hk_cdm_alias_scope(const struct hk_device *dev)
 
 /* Whether the CDM strong flush has a memory-scoped form, which memory
  * reached through a second address needs (hk_cdm_alias_scope()). Keyed on
- * the chip table's AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY capability (G17P
- * and M5); G16 has only the plain strong flush and G17A's caches are not
- * known (hk_cdm_caches_pending()). */
+ * AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY (G17P and M5, 0x6000157c) and on G16G
+ * the grounded AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY record (0x600215fe).
+ * G17A's caches are not known (hk_cdm_caches_pending()). */
 static inline bool
 hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) ||
+          dev->dev.chip == AGX_CHIP_G16G;
 }
 
 /* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
@@ -632,10 +634,9 @@ hk_cdm_visible_completion(const struct hk_device *dev)
 }
 
 /* Whether it is still unknown if the GPU's caches are tagged by virtual
- * address, as on G17P and M5, so that a plain strong flush may not make
+ * address, as on G16G, G17P and M5, so that a plain strong flush may not make
  * memory visible through a second address. G17A sits between those two and
- * its caches have not been checked: it is pending until they are. G16 is
- * known to be untagged. */
+ * its caches have not been checked: it is pending until they are. */
 static inline bool
 hk_cdm_caches_pending(const struct hk_device *dev)
 {

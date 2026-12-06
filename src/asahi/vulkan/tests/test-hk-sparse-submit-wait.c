@@ -148,11 +148,13 @@ run(unsigned mode)
    vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
    dev->_lost.reported = true;
    /* G17P's GPU can poll for a host vkSetEvent, so binds there must not
-    * wait for their inputs on the submitting thread. M5 and G15S do not poll
-    * on host events and wait for input completion before updating mappings. */
+    * wait for their inputs on the submitting thread. M5, G16G, and G15S do not
+    * poll on host events and wait for input completion before updating
+    * mappings. */
    no_wait = mode == 4;
    f.dev->dev.chip = no_wait     ? AGX_CHIP_G17P
                      : mode == 5 ? AGX_CHIP_G15S
+                     : mode == 6 ? AGX_CHIP_G16G
                                  : AGX_CHIP_G17C;
    f.dev->dev.ops.bo_bind = bo_bind;
    f.dev->dev.sparse_ro_offset = 1ull << 38;
@@ -183,11 +185,11 @@ run(unsigned mode)
    CHECK(thrd_create(&thread, submit, &f) == thrd_success);
    if (!no_wait)
       await(&entered);
-   if (mode < 2 || mode == 5) {
+   if (mode < 2 || mode >= 5) {
       /* The bind thread is inside the completion wait, and the wait cannot
        * return until this thread lets it: nothing may be bound yet. */
       CHECK(!p_atomic_read(&binds));
-      if (mode == 0 || mode == 5) {
+      if (mode == 0 || mode >= 5) {
          set(&complete);
       } else {
          /* Lose the device, then end the bounded wait in progress: the bind
@@ -215,7 +217,7 @@ main(void)
 {
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
-   for (unsigned mode = 0; mode < 6; mode++)
+   for (unsigned mode = 0; mode < 7; mode++)
       run(mode);
    cnd_destroy(&cond);
    mtx_destroy(&lock);
