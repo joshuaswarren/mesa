@@ -184,24 +184,36 @@ test_vdm_vertex_state_dedup_and_invalidation(void)
       CHECK(hk_cs_should_emit_agx2_vdm_vs(&f->cs, agx2_b, sizeof(agx2_b)));
 
       /* Real VDM chunk link via hk_ensure_cs_has_space() must invalidate
-       * latched VDM vertex state (when enough space exists in main uploader
-       * for a 64 KiB continuation chunk). */
-      if (chips[c] == AGX_CHIP_G17S || chips[c] == AGX_CHIP_G13G) {
+       * latched VDM vertex state (and native AGX3 g17p_bind_tail.valid) when
+       * enough space exists in main uploader for a 64 KiB continuation chunk. */
+      if (chips[c] == AGX_CHIP_G17P || chips[c] == AGX_CHIP_G17S ||
+          chips[c] == AGX_CHIP_G13G) {
          uint8_t *big_pool = calloc(1, 0x30000);
          CHECK(big_pool != NULL);
          f->cmd.uploader.main.map = big_pool;
          f->cmd.uploader.main.base = chips[c] == AGX_CHIP_G17S ? AGX_M5_DRIVER_BASE + 0x100000 : UINT64_C(0x40000000);
          f->cmd.uploader.main.capacity = 0x30000;
          f->cmd.uploader.main.offset = 0;
+         struct hk_vdm_allocation vdm_alias = {
+            .addr = UINT64_C(0x40000000),
+            .size = 0x30000,
+            .alias = AGX_G17P_VDM_ALIAS_BASE,
+         };
+         if (chips[c] == AGX_CHIP_G17P)
+            f->cmd.g17p_vdm_last_allocation = &vdm_alias;
          f->cs.current = f->cs.end - 0x400; /* Forces link for 0x2000 request */
+         f->cs.g17p_bind_tail.valid = true;
          CHECK(f->cs.agx3_vdm_vs_emitted_valid);
          CHECK(f->cs.agx2_vdm_vs_emitted_valid);
          hk_ensure_cs_has_space(&f->cmd, &f->cs, 0x2000);
          CHECK(f->cs.stream_linked);
          CHECK(!f->cs.agx3_vdm_vs_emitted_valid);
          CHECK(!f->cs.agx2_vdm_vs_emitted_valid);
+         if (chips[c] == AGX_CHIP_G17P)
+            CHECK(!f->cs.g17p_bind_tail.valid);
          CHECK(hk_cs_should_emit_agx3_vdm_vs(&f->cs, vdm_a, sizeof(vdm_a)));
          CHECK(hk_cs_should_emit_agx2_vdm_vs(&f->cs, agx2_b, sizeof(agx2_b)));
+         f->cmd.g17p_vdm_last_allocation = NULL;
          free(big_pool);
       }
 

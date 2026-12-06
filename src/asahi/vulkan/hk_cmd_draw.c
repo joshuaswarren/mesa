@@ -15978,7 +15978,14 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
 
-   if (!hk_gfx_republishes_render_state(cmd))
+   /* hk_ensure_cs_has_space() clears cs->g17p_bind_tail.valid across a VDM
+    * chunk link so native AGX3 streams republish their VDM vertex state and
+    * full HAL200 bind tail in the continuation chunk. Honor that even on a
+    * clean draw so the new chunk latches a valid bind tail and re-arms
+    * direct_draw_fast instead of falling back on every subsequent draw. */
+   const bool need_g17p_bind_tail =
+      agx_chip_native_agx3(dev->dev.chip) && !cs->g17p_bind_tail.valid;
+   if (!hk_gfx_republishes_render_state(cmd) && !need_g17p_bind_tail)
       return;
    if (unlikely(dev->frame_anatomy))
       cs->anatomy_republish++;
