@@ -566,7 +566,9 @@ agx_rt_bvh_gen1_quantization_frame_unpack(
    const struct agx_rt_bvh_gen1_header *header,
    struct agx_rt_bvh_gen1_quantization_frame *frame)
 {
-   if (!header || !frame)
+   if (!header || !frame ||
+       agx_rt_bvh_spans_overlap(header, sizeof(*header), frame,
+                                sizeof(*frame)))
       return false;
 
    struct agx_rt_bvh_gen1_quantization_frame staged;
@@ -1179,7 +1181,9 @@ agx_rt_bvh_gen1_quantization_frame_pack(
    struct agx_rt_bvh_gen1_header *header,
    const struct agx_rt_bvh_gen1_quantization_frame *frame)
 {
-   if (!header || !frame)
+   if (!header || !frame ||
+       agx_rt_bvh_spans_overlap(header, sizeof(*header), frame,
+                                sizeof(*frame)))
       return false;
 
    uint32_t origin_bits[3];

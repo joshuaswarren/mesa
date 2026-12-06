@@ -1833,65 +1833,77 @@ test_null_and_aliasing_safety(void)
 
    /* Forward-overlapping Gen1 and Gen5 header unpacks. */
    {
-      struct {
-         struct agx_rt_bvh_gen1_header hdr;
-         uint64_t tail;
+      union {
+         uint8_t raw[64 + 8];
+         struct {
+            uint64_t lead;
+            struct agx_rt_bvh_gen1_header dst;
+         } shifted;
       } u1;
       memset(&u1, 0, sizeof(u1));
       struct agx_rt_bvh_gen1_header expected1;
       for (unsigned i = 0; i < 8; ++i)
          expected1.words[i] = UINT64_C(0x1122334455667700) + i;
-      require(agx_rt_bvh_gen1_header_pack(&u1.hdr, sizeof(u1.hdr), &expected1),
+      require(agx_rt_bvh_gen1_header_pack(u1.raw, 64, &expected1),
               "Gen1 header packs for overlap test");
-      struct agx_rt_bvh_gen1_header *dst1 =
-         (struct agx_rt_bvh_gen1_header *)&u1.hdr.words[1];
-      require(agx_rt_bvh_gen1_header_unpack(&u1.hdr, dst1) &&
-                 memcmp(dst1, &expected1, sizeof(expected1)) == 0,
+      require(agx_rt_bvh_gen1_header_unpack(u1.raw, &u1.shifted.dst) &&
+                 memcmp(&u1.shifted.dst, &expected1, sizeof(expected1)) == 0,
               "forward-overlapping Gen1 header unpack preserves all eight words");
 
-      struct {
-         struct agx_rt_bvh_gen5_header hdr;
-         uint64_t tail;
+      union {
+         uint8_t raw[64 + 8];
+         struct {
+            uint64_t lead;
+            struct agx_rt_bvh_gen5_header dst;
+         } shifted;
       } u5;
       memset(&u5, 0, sizeof(u5));
       struct agx_rt_bvh_gen5_header expected5;
-      uint8_t *raw5 = (uint8_t *)&u5.hdr;
       for (unsigned i = 0; i < 8; ++i) {
          expected5.words[i] = UINT64_C(0x8877665544332200) + i;
-         agx_store_le64(raw5 + i * 8, expected5.words[i]);
+         agx_store_le64(u5.raw + i * 8, expected5.words[i]);
       }
-      struct agx_rt_bvh_gen5_header *dst5 =
-         (struct agx_rt_bvh_gen5_header *)&u5.hdr.words[1];
-      require(agx_rt_bvh_gen5_header_unpack(&u5.hdr, dst5) &&
-                 memcmp(dst5, &expected5, sizeof(expected5)) == 0,
+      require(agx_rt_bvh_gen5_header_unpack(u5.raw, &u5.shifted.dst) &&
+                 memcmp(&u5.shifted.dst, &expected5, sizeof(expected5)) == 0,
               "forward-overlapping Gen5 header unpack preserves all eight words");
    }
 
-   /* Overlapping quantization-frame pack/unpack. */
+   /* Overlapping quantization-frame pack/unpack must be rejected without
+    * mutating either argument. */
    {
       union {
          struct agx_rt_bvh_gen1_header hdr;
          struct agx_rt_bvh_gen1_quantization_frame frame;
+         struct {
+            uint64_t lead;
+            struct agx_rt_bvh_gen1_quantization_frame frame;
+         } shifted;
+         uint8_t raw[sizeof(struct agx_rt_bvh_gen1_header)];
       } u;
-      memset(&u, 0, sizeof(u));
+      memset(&u, 0x5a, sizeof(u));
       u.frame.origin[0] = -4.0f;
       u.frame.origin[1] = 2.0f;
       u.frame.origin[2] = 8.0f;
       u.frame.exponent[0] = 127;
       u.frame.exponent[1] = 128;
       u.frame.exponent[2] = 129;
-      const struct agx_rt_bvh_gen1_quantization_frame ref = u.frame;
-      require(agx_rt_bvh_gen1_quantization_frame_pack(&u.hdr, &u.frame),
-              "overlapping quantization_frame_pack succeeds");
-      require(agx_rt_bvh_gen1_quantization_frame_unpack(&u.hdr, &u.frame),
-              "overlapping quantization_frame_unpack succeeds");
-      require(u.frame.origin[0] == ref.origin[0] &&
-                 u.frame.origin[1] == ref.origin[1] &&
-                 u.frame.origin[2] == ref.origin[2] &&
-                 u.frame.exponent[0] == ref.exponent[0] &&
-                 u.frame.exponent[1] == ref.exponent[1] &&
-                 u.frame.exponent[2] == ref.exponent[2],
-              "overlapping quantization_frame pack/unpack preserves origin and exponents");
+      uint8_t saved[sizeof(u)];
+      memcpy(saved, u.raw, sizeof(saved));
+      require(!agx_rt_bvh_gen1_quantization_frame_pack(&u.hdr, &u.frame) &&
+                 !agx_rt_bvh_gen1_quantization_frame_pack(&u.hdr,
+                                                          &u.shifted.frame) &&
+                 memcmp(u.raw, saved, sizeof(saved)) == 0,
+              "overlapping quantization_frame_pack rejects without mutating header");
+
+      memset(&u, 0x3c, sizeof(u));
+      for (unsigned i = 0; i < 8; ++i)
+         u.hdr.words[i] = UINT64_C(0x2233445566778800) + i;
+      memcpy(saved, u.raw, sizeof(saved));
+      require(!agx_rt_bvh_gen1_quantization_frame_unpack(&u.hdr, &u.frame) &&
+                 !agx_rt_bvh_gen1_quantization_frame_unpack(&u.hdr,
+                                                            &u.shifted.frame) &&
+                 memcmp(u.raw, saved, sizeof(saved)) == 0,
+              "overlapping quantization_frame_unpack rejects without mutating frame");
    }
 
    /* Overlapping minimum/maximum outputs in child_bounds and node_bounds. */
