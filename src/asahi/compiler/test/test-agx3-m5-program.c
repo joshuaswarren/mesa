@@ -763,7 +763,7 @@ test_load_completion_wait(enum agx_chip chip)
 }
 
 static int
-test_unused_vertex_outputs(void)
+test_unused_vertex_outputs_chip(enum agx_chip chip)
 {
    struct agx_ppp_hal300_graphics_fields fields = {
       .fragment_program = 0x1000,
@@ -773,16 +773,16 @@ test_unused_vertex_outputs(void)
       .layer_output = true,
    };
    struct agx_ppp_hal300_graphics_core state;
-   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+   CHECK(agx_ppp_hal300_graphics_core_pack(chip, &fields, &state));
    const uint8_t words22[] = {22, 0, 0, 0};
    CHECK(!memcmp(state.bytes + state.offsets[3] + 16, words22, 4));
    fields.point_size_output = true;
    fields.vertex_varying_components = 125;
-   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+   CHECK(agx_ppp_hal300_graphics_core_pack(chip, &fields, &state));
    const uint8_t words139[] = {139, 0, 0, 0};
    CHECK(!memcmp(state.bytes + state.offsets[3] + 16, words139, 4));
    fields.vertex_varying_components = 126;
-   CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+   CHECK(!agx_ppp_hal300_graphics_core_pack(chip, &fields, &state));
 
    /* Exercise the same 125/139 acceptance and 126/140 rejection bounds on the
     * general_varyings path. */
@@ -799,13 +799,13 @@ test_unused_vertex_outputs(void)
    gen.varying_table = 0x1000;
    gen.uvs_words = 139;
    gen.output_select = 0x40000 | 0x180000 | 0x10000 | 0xff;
-   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &gen, &state));
+   CHECK(agx_ppp_hal300_graphics_core_pack(chip, &gen, &state));
    CHECK(!memcmp(state.bytes + state.offsets[3] + 16, words139, 4));
    gen.vertex_varying_components = 126;
    gen.fragment_varying_components = 126;
    gen.varying_counts_32 = 126;
    gen.uvs_words = 140;
-   CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &gen, &state));
+   CHECK(!agx_ppp_hal300_graphics_core_pack(chip, &gen, &state));
 
    fields.point_size_output = false;
    fields.vertex_varying_components = 9;
@@ -813,9 +813,20 @@ test_unused_vertex_outputs(void)
    fields.cf_binding_count = 1;
    fields.cf_register_count = 1;
    fields.varying_table = 0x2000;
-   CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+   CHECK(!agx_ppp_hal300_graphics_core_pack(chip, &fields, &state));
    fields.vertex_varying_components = 8;
-   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &fields, &state));
+   CHECK(agx_ppp_hal300_graphics_core_pack(chip, &fields, &state));
+   return 0;
+}
+
+static int
+test_unused_vertex_outputs(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G17D};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      if (test_unused_vertex_outputs_chip(chips[i]))
+         return 1;
+   }
    return 0;
 }
 

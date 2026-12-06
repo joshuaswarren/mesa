@@ -98,18 +98,36 @@ test_isa_predicates(void)
    }
 }
 
-/* G17D partitions AGX_CAPS_M5 into measured and excluded capabilities so any
- * new M5 capability fails this test until assigned to one set. */
+/* All M5 parts (G17G, G17S, G17C, G17D) share AGX_CAPS_M5, with G17D exposing
+ * the full shared M5 capability set directly (no per-SKU exclusion mask) while
+ * leaving AGX_CAP_PBE_QUEUED_BUFFER_COPY off until measured. */
 static void
-test_g17d_partitions_m5(void)
+test_m5_shared_caps(void)
 {
-   CHECK((AGX_CAPS_G17D_MEASURED & AGX_CAPS_G17D_EXCLUDED) == 0);
-   CHECK((AGX_CAPS_G17D_MEASURED | AGX_CAPS_G17D_EXCLUDED) == AGX_CAPS_M5);
+   const unsigned expected_m5 =
+      AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |
+      AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128;
+   const enum agx_chip m5[] = {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+                               AGX_CHIP_G17D};
+
+   CHECK(AGX_CAPS_M5 == expected_m5);
+   for (unsigned i = 0; i < sizeof(m5) / sizeof(m5[0]); ++i) {
+      const enum agx_chip c = m5[i];
+      for (unsigned bit = 1; bit; bit <<= 1) {
+         if (!(expected_m5 & bit))
+            continue;
+         CHECK_CHIP(agx_chip_has_cap(c, bit), c);
+      }
+      CHECK_CHIP(agx_chip_max_vgt_output_components(c) == 128, c);
+      CHECK_CHIP(agx_chip_max_uvs_user_words(c) == 125, c);
+      CHECK_CHIP(agx_chip_max_uvs_words(c) == 139, c);
+   }
+
    for (unsigned bit = 1; bit; bit <<= 1) {
       if (!(all_caps & bit))
          continue;
       CHECK_CHIP(agx_chip_has_cap(AGX_CHIP_G17D, bit) ==
-                    ((AGX_CAPS_G17D_MEASURED & bit) != 0),
+                    ((expected_m5 & bit) != 0),
                  AGX_CHIP_G17D);
    }
 }
@@ -191,7 +209,7 @@ main(void)
    test_table_covers_every_chip();
    test_unknown_has_none();
    test_isa_predicates();
-   test_g17d_partitions_m5();
+   test_m5_shared_caps();
    test_sparse_binding();
    test_zls_full_render_bounds();
    test_native_mixed_epilog();
