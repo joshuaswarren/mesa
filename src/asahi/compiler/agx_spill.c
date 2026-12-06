@@ -1499,6 +1499,9 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
       return (right->node > left->node) - (right->node < left->node);
 }
 
+static agx_cursor agx_before_instr_logical(const agx_context *ctx,
+                                           agx_block *block, agx_instr *I);
+
 /*
  * Limit the register file W to maximum size m by evicting registers.
  */
@@ -1550,7 +1553,9 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
           * another use
           */
          if (!BITSET_TEST(ctx->S, v) && candidates[i].dist < DIST_INFINITY) {
-            agx_builder b = agx_init_builder(ctx->shader, agx_before_instr(I));
+            agx_builder b = agx_init_builder(
+               ctx->shader,
+               agx_before_instr_logical(ctx->shader, ctx->block, I));
             insert_spill(&b, ctx, v);
             BITSET_SET(ctx->S, v);
          }
@@ -1825,17 +1830,28 @@ calculate_local_next_use(struct spill_ctx *ctx, struct util_dynarray *out)
    }
 }
 
-static agx_cursor
-agx_before_instr_logical(agx_block *block, agx_instr *I)
+static bool
+agx_spill_hoist_st_tile(const agx_context *ctx, const agx_instr *I)
 {
-   if (I->op == AGX_OPCODE_EXPORT) {
+   /* Ordered single-sample MRT fragments require all terminal ST_TILE
+    * instructions to remain contiguous right before STOP, with no intervening
+    * spills, reloads, or rematerialized ALU. */
+   return ctx->agx3_mrt_tile_ops_ordered && I->op == AGX_OPCODE_ST_TILE &&
+          ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt;
+}
+
+static agx_cursor
+agx_before_instr_logical(const agx_context *ctx, agx_block *block, agx_instr *I)
+{
+   if (I->op == AGX_OPCODE_EXPORT || agx_spill_hoist_st_tile(ctx, I)) {
+      enum agx_opcode op = I->op;
       agx_instr *first = agx_first_instr(block);
 
-      while (I != first && I->op == AGX_OPCODE_EXPORT) {
+      while (I != first && I->op == op) {
          I = agx_prev_op(I);
       }
 
-      if (I == first && first->op == AGX_OPCODE_EXPORT) {
+      if (I == first && first->op == op) {
          return agx_before_block(block);
       } else {
          return agx_after_instr(I);
@@ -1954,8 +1970,11 @@ min_algorithm(struct spill_ctx *ctx)
        * are all live there, so they do not get that room, and there is none
        * while W exceeds k, which a remat-only pass allows.
        */
+      const bool hoist_group =
+         I->op == AGX_OPCODE_EXPORT ||
+         agx_spill_hoist_st_tile(ctx->shader, I);
       const unsigned room =
-         I->op == AGX_OPCODE_EXPORT || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
+         hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
       bool by_repeat[AGX_MAX_NORMAL_SOURCES];
       struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
       for (unsigned i = 0; i < nR; ++i) {
@@ -2016,8 +2035,8 @@ min_algorithm(struct spill_ctx *ctx)
          for (unsigned i = 0; i < nR; ++i) {
             if (by_repeat[i] == (pass == 1)) {
                insert_reload(ctx, ctx->block,
-                             agx_before_instr_logical(ctx->block, I), R[i],
-                             by_repeat[i], &plan[i]);
+                             agx_before_instr_logical(ctx->shader, ctx->block, I),
+                             R[i], by_repeat[i], &plan[i]);
             }
          }
       }

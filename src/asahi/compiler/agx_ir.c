@@ -99,6 +99,7 @@ agx_reconverged_mrt_tail(agx_context *ctx)
                return NULL;
             }
             break;
+         case AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3:
          case AGX_OPCODE_PUBLISH_TEXTURE_AGX3:
             /* RA publishes the prefix's texture results into the staging
              * file. This compiler-generated operation has no pixel class. */
