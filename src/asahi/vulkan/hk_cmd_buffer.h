@@ -29,6 +29,7 @@
 #include "asahi/lib/agx_ppp_hal300_graphics_core.h"
 #include "asahi/lib/agx_ppp_viewport_payload_core.h"
 #include "asahi/lib/agx_vdm_hal200_bind_tail_core.h"
+#include "asahi/lib/agx_vdm_mesh_core.h"
 #include "asahi/lib/agx_va_runtime_hole.h"
 #include "asahi/libagx/query.h"
 #include "hk_query_oq.h"
@@ -1154,6 +1155,7 @@ enum hk_dirty {
    HK_DIRTY_OCCLUSION = BITFIELD_BIT(1),
    HK_DIRTY_PROVOKING = BITFIELD_BIT(2),
    HK_DIRTY_VARYINGS = BITFIELD_BIT(3),
+   HK_DIRTY_MESH_LAUNCH = BITFIELD_BIT(4),
 };
 
 /* Where a G17P graphics uniform range's source address comes from. */
@@ -2487,9 +2489,10 @@ struct hk_cs {
       uint8_t avail_size;
    } oq_pending[3];
 
-   /* Last VDM vertex-state record emitted into this VDM stream; guarded by
-    * agx3_vdm_vs_emitted_valid / agx2_vdm_vs_emitted_valid above. */
-   uint8_t agx3_vdm_vs_emitted[AGX_VDM_STATE_UPDATE_LENGTH];
+   /* Last VDM vertex-state or mesh-state record emitted into this VDM stream;
+    * guarded by agx3_vdm_vs_emitted_valid / agx2_vdm_vs_emitted_valid above. */
+   uint8_t agx3_vdm_vs_emitted[MAX2(AGX_VDM_STATE_UPDATE_LENGTH,
+                                    AGX_VDM_MESH_STATE_LENGTH)];
    uint32_t agx2_vdm_vs_emitted[6];
 
    /* Snapshot of the writable image ranges for this exact VDM command. Render
