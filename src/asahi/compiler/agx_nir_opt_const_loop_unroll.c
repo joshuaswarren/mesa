@@ -302,7 +302,9 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    nir_block *preheader = nir_loop_predecessor_block(loop);
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
-   if (nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
+   if (nir_block_ends_in_jump(preheader) ||
+       nir_block_is_unreachable(preheader) ||
+       nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
       return false;
 
    /* Innermost loops only. */
@@ -409,6 +411,7 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
             nir_scalar other =
                nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 1 - k));
             if (nir_scalar_is_const(kk) && other.comp == 0 &&
+                other.def->num_components == 1 &&
                 nir_def_instr(other.def)->type == nir_instr_type_phi) {
                c = nir_scalar_as_int(kk);
                x = other;
@@ -416,7 +419,8 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
             }
          }
       }
-      if (x.comp == 0 && nir_def_instr(x.def)->type == nir_instr_type_phi &&
+      if (x.comp == 0 && x.def->num_components == 1 &&
+          nir_def_instr(x.def)->type == nir_instr_type_phi &&
           nir_def_instr(x.def)->block == header && x.def->bit_size == 32 &&
           c >= -0x10000 && c <= 0x10000) {
          ivs = x;
@@ -670,12 +674,14 @@ match_ior_bit(nir_scalar s, nir_def *iv_def, int64_t expected_off,
 
    nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
    nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
-   if (match_bit_mask_for_offset(b, iv_def, expected_off) && a.comp == 0) {
+   if (match_bit_mask_for_offset(b, iv_def, expected_off) &&
+       a.comp == 0 && a.def->num_components == 1) {
       *prev_out = a.def;
       *ior_out = ior;
       return true;
    }
-   if (match_bit_mask_for_offset(a, iv_def, expected_off) && b.comp == 0) {
+   if (match_bit_mask_for_offset(a, iv_def, expected_off) &&
+       b.comp == 0 && b.def->num_components == 1) {
       *prev_out = b.def;
       *ior_out = ior;
       return true;
@@ -749,7 +755,7 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
       if (!block_in_loop(body_blk, loop))
          continue;
 
-      nir_def *conds[16];
+      nir_scalar conds[16];
       bool invert[16];
       nir_alu_instr *sels[16];
       nir_alu_instr *iors[16];
@@ -775,7 +781,7 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
             nir_get_scalar(sel->src[1].src.ssa, sel->src[1].swizzle[0]));
          nir_scalar f = nir_scalar_chase_movs(
             nir_get_scalar(sel->src[2].src.ssa, sel->src[2].swizzle[0]));
-         if (c.def->bit_size != 1 || c.comp != 0) {
+         if (c.def->bit_size != 1) {
             ok = false;
             break;
          }
@@ -821,7 +827,7 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
                break;
          }
 
-         conds[k] = c.def;
+         conds[k] = c;
          invert[k] = inv;
          sels[k] = sel;
          iors[k] = ior;
@@ -871,17 +877,19 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
          continue;
 
       b.cursor = nir_before_instr(&sels[0]->instr);
+      nir_def *c0 = nir_mov_scalar(&b, conds[0]);
       nir_def *chunk = invert[0]
-                          ? nir_bcsel(&b, conds[0], nir_imm_int(&b, 0),
+                          ? nir_bcsel(&b, c0, nir_imm_int(&b, 0),
                                       nir_imm_int(&b, 1))
-                          : nir_bcsel(&b, conds[0], nir_imm_int(&b, 1),
+                          : nir_bcsel(&b, c0, nir_imm_int(&b, 1),
                                       nir_imm_int(&b, 0));
       for (unsigned k = 1; k < factor; ++k) {
          b.cursor = nir_before_instr(&sels[k]->instr);
+         nir_def *ck = nir_mov_scalar(&b, conds[k]);
          nir_def *bit = invert[k]
-                           ? nir_bcsel(&b, conds[k], nir_imm_int(&b, 0),
+                           ? nir_bcsel(&b, ck, nir_imm_int(&b, 0),
                                        nir_imm_int(&b, 1u << k))
-                           : nir_bcsel(&b, conds[k], nir_imm_int(&b, 1u << k),
+                           : nir_bcsel(&b, ck, nir_imm_int(&b, 1u << k),
                                        nir_imm_int(&b, 0));
          chunk = nir_ior(&b, chunk, bit);
       }
@@ -929,7 +937,8 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
       nir_index_ssa_defs(impl);
 
       unsigned n = 0;
@@ -958,7 +967,8 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
          unroll_const_loop_in_place(&cl, f);
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
-         nir_metadata_require(impl, nir_metadata_block_index);
+         nir_metadata_require(impl, nir_metadata_block_index |
+                                       nir_metadata_dominance);
          nir_index_ssa_defs(impl);
 
          if (maybe_bitpack)
