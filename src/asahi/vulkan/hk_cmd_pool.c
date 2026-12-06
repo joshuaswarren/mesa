@@ -524,6 +524,7 @@ hk_CreateCommandPool(VkDevice _device,
       return result;
    }
 
+   list_inithead(&pool->dirty_cmds);
    for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
       list_inithead(&pool->free_bos[type]);
       pool->num_free_bos[type] = 0;
@@ -686,15 +687,23 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    hk_device_quiesce_lost_submissions(dev);
 
    bool reaped = false;
+   if (!release_resources) {
+      list_for_each_entry_safe(struct hk_cmd_buffer, cmd,
+                               &pool->dirty_cmds, dirty_link) {
+         if (!reaped) {
+            hk_cmd_pending_reap(dev);
+            reaped = true;
+         }
+         hk_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
+      }
+      assert(list_is_empty(&pool->dirty_cmds));
+      return VK_SUCCESS;
+   }
+
    list_for_each_entry_safe(struct vk_command_buffer, vk_cmd,
                             &pool->vk.command_buffers, pool_link) {
       struct hk_cmd_buffer *cmd =
          container_of(vk_cmd, struct hk_cmd_buffer, vk);
-
-      if (cmd->g17p_pristine &&
-          vk_cmd->state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
-          !release_resources)
-         continue;
 
       if (!reaped) {
          hk_cmd_pending_reap(dev);
@@ -702,11 +711,10 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
       }
       hk_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
    }
+   assert(list_is_empty(&pool->dirty_cmds));
 
-   if (release_resources) {
-      vk_command_pool_trim(&pool->vk, 0);
-      hk_cmd_pool_destroy_bos(pool);
-   }
+   vk_command_pool_trim(&pool->vk, 0);
+   hk_cmd_pool_destroy_bos(pool);
 
    return VK_SUCCESS;
 }

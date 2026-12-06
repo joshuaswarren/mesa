@@ -44,7 +44,7 @@ size_t
 util_cache_granularity(void)
 {
    static uint32_t cached_size = 0;
-   uint32_t size = p_atomic_read(&cached_size);
+   uint32_t size = p_atomic_read_relaxed(&cached_size);
    if (likely(size > 0))
       return size;
 
@@ -70,7 +70,7 @@ static size_t
 get_dmin_line(void)
 {
    static uint32_t cached_size = 0;
-   uint32_t size = p_atomic_read(&cached_size);
+   uint32_t size = p_atomic_read_relaxed(&cached_size);
    if (likely(size > 0))
       return size;
 

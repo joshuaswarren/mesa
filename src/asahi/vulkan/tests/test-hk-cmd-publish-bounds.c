@@ -514,6 +514,72 @@ test_root_bo_inline_vs_deferred_bounds(void)
    printf("PASS test_root_bo_inline_vs_deferred_bounds\n");
 }
 
+/* 5. Root BO small-hole deferral: when tail_B < root_size and hole_B <= 256,
+ *    hk_cmd_buffer_upload_root_for_shader() defers cleaning via
+ *    hk_cmd_bo_mark_dirty(root_bo, rel_off, root_size) instead of two inline
+ *    flushes; holes > 256 B keep two inline flushes without widening dirty. */
+static void
+test_root_bo_small_hole_deferred_bounds(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   const size_t full_root = sizeof(struct hk_root_descriptor_table);
+   const size_t dyn_elem = sizeof(f.cmd.state.cs.descriptors.root.dynamic_buffers[0]);
+   assert(dyn_elem == 16);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16 -> hole_B == 256 (deferred). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16;
+   f.cmd.state.cs.descriptors.generation = 1;
+   uint64_t r_256 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_256 != 0);
+   struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   assert(root_bo);
+   const uint32_t off_256 = (uint32_t)(r_256 - root_bo->addr);
+   assert(flush_count == 0);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_256 + full_root);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS -> hole_B == 0 (deferred, coalesces). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f.cmd.state.cs.descriptors.generation = 2;
+   uint64_t r_0 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_0 != 0);
+   assert(f.cmd.uploader.root.current_bo == root_bo);
+   const uint32_t off_0 = (uint32_t)(r_0 - root_bo->addr);
+   assert(flush_count == 0);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_0 + full_root);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17 -> hole_B == 272 > 256
+    * (2 inline flushes, must NOT widen dirty_end). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
+   f.cmd.state.cs.descriptors.generation = 3;
+   uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_272 != 0);
+   assert(f.cmd.uploader.root.current_bo == root_bo);
+   assert(flush_count == 2);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_0 + full_root);
+
+   /* Publish cleans ONLY the deferred [off_256, off_0 + full_root) span once. */
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count == 1);
+   assert(find_flush((const uint8_t *)root_bo->map + off_256,
+                     off_0 + full_root - off_256));
+   assert(root_bo->dirty_start == 0 && root_bo->dirty_end == 0);
+   assert(!f.cmd.uploader.root.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_root_bo_small_hole_deferred_bounds\n");
+}
+
 int
 main(void)
 {
@@ -521,5 +587,6 @@ main(void)
    test_retired_vdm_span_bounds();
    test_per_bo_stream_linked_isolation();
    test_root_bo_inline_vs_deferred_bounds();
+   test_root_bo_small_hole_deferred_bounds();
    return 0;
 }
