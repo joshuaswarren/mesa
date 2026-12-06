@@ -7,6 +7,7 @@
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_graphics_program.h"
 #include "agx3_pixel_core.h"
+#include "agx_bg_eot_key.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
@@ -57,6 +58,60 @@ test_r11g11b10_mrt_layout(void)
    bad = tib;
    bad.logical_format[2] = PIPE_FORMAT_R11G11B10_FLOAT;
    return agx_g17p_classify_mrt(&bad) == AGX_G17P_MRT_NONE;
+}
+
+static bool
+test_bgrx8_mrt_eot_selectors(void)
+{
+   static const struct {
+      enum pipe_format format;
+      uint8_t selector;
+   } cases[] = {
+      /* Positive controls: sibling 8-bit BGRA/RGBX spellings. */
+      {PIPE_FORMAT_B8G8R8A8_SNORM, 0x75},
+      {PIPE_FORMAT_R8G8B8X8_SNORM, 0x75},
+      {PIPE_FORMAT_B8G8R8A8_UINT, 0x55},
+      {PIPE_FORMAT_R8G8B8X8_UINT, 0x55},
+      {PIPE_FORMAT_B8G8R8A8_SINT, 0x55},
+      {PIPE_FORMAT_R8G8B8X8_SINT, 0x55},
+      /* Regression cases: BGRX8 SNORM/UINT/SINT share the exact same
+       * R8G8B8A8 tile format and IMGWBLK selector as their siblings. */
+      {PIPE_FORMAT_B8G8R8X8_SNORM, 0x75},
+      {PIPE_FORMAT_B8G8R8X8_UINT, 0x55},
+      {PIPE_FORMAT_B8G8R8X8_SINT, 0x55},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const enum pipe_format fmt = cases[i].format;
+      const uint8_t expected = cases[i].selector;
+      if (agx_g17p_mrt_eot_selector(fmt) != expected ||
+          agx_mrt_eot_selector(AGX_CHIP_G17P, fmt) != expected ||
+          agx_mrt_eot_selector(AGX_CHIP_G17G, fmt) != expected) {
+         fprintf(stderr,
+                 "MRT EOT selector mismatch for format %u: got 0x%02x want 0x%02x\n",
+                 fmt, agx_g17p_mrt_eot_selector(fmt), expected);
+         return false;
+      }
+
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         fmt,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(formats, 2, 1, false);
+      if (agx_g17p_classify_mrt(&tib) != AGX_G17P_MRT_MIXED ||
+          !agx_g17p_rt0_tile_layout_supported(&tib)) {
+         fprintf(stderr, "Mixed MRT rejected format %u\n", fmt);
+         return false;
+      }
+   }
+
+   /* Unsupported formats must still fail closed. */
+   if (agx_g17p_mrt_eot_selector(PIPE_FORMAT_NONE) != 0 ||
+       agx_g17p_mrt_eot_selector(PIPE_FORMAT_R32G32B32_FLOAT) != 0)
+      return false;
+
+   return true;
 }
 
 static bool
@@ -887,6 +942,9 @@ int
 main(void)
 {
    if (!test_r11g11b10_mrt_layout())
+      return 1;
+
+   if (!test_bgrx8_mrt_eot_selectors())
       return 1;
 
    if (!test_g18g_rgb565_msaa_epilogs())
