@@ -519,12 +519,17 @@ same_base_ptr(nir_def *a, nir_def *b)
 static bool
 instr_may_alias_or_sync(const nir_instr *instr)
 {
-   if (instr->type == nir_instr_type_call)
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
       return true;
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return true;
+
    switch (intr->intrinsic) {
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_constant_agx:
@@ -546,8 +551,21 @@ static bool
 is_raw_forwarding_format(enum pipe_format fmt, unsigned bit_size,
                          unsigned num_components)
 {
-   return util_format_is_pure_integer(fmt) &&
-          util_format_get_blocksizebits(fmt) == bit_size * num_components;
+   if (!util_format_is_pure_integer(fmt) ||
+       util_format_get_blocksizebits(fmt) != bit_size * num_components)
+      return false;
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->nr_channels != num_components)
+      return false;
+
+   for (unsigned c = 0; c < num_components; ++c) {
+      if (desc->channel[c].size != bit_size ||
+          desc->channel[c].type == UTIL_FORMAT_TYPE_VOID)
+         return false;
+   }
+   return true;
 }
 
 static bool
@@ -556,9 +574,9 @@ store_matches_load(const nir_intrinsic_instr *store,
 {
    enum pipe_format fmt = nir_intrinsic_format(load);
    return (nir_intrinsic_access(store) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           (nir_intrinsic_access(load) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           is_raw_forwarding_format(fmt, load->def.bit_size,
                                    load->def.num_components) &&
           nir_intrinsic_base(store) == nir_intrinsic_base(load) &&
@@ -643,7 +661,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
                      if (load->intrinsic == nir_intrinsic_load_agx &&
                          !(nir_intrinsic_access(load) &
-                           (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
                         if (is_raw_forwarding_format(
                                nir_intrinsic_format(load), load->def.bit_size,
                                load->def.num_components)) {
@@ -688,7 +706,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                   cur_store = NULL;
                   enum pipe_format fmt = nir_intrinsic_format(intr);
                   if (!(nir_intrinsic_access(intr) &
-                        (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+                        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) &&
                       is_raw_forwarding_format(
                          fmt, intr->src[0].ssa->bit_size,
                          intr->src[0].ssa->num_components))

@@ -1452,3 +1452,153 @@ TEST(FeatureMatchingOpts, GuardSelectedLoadsIgnoresUnrelatedDeadLoads)
    EXPECT_EQ(ifs, 0u);
    ralloc_free(b.shader);
 }
+
+/* Atomic stores/loads must not be forwarded (straight-line or across if/else
+ * merges), and intervening volatile or atomic loads must block forwarding. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsRespectsAtomicAndVolatileAccess)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = make_compute("forward-merge-atomic-volatile");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_iadd_imm(&b, idx, 7);
+
+      if (mode == 0) {
+         /* Straight-line atomic store/load pair must not be forwarded. */
+         nir_store_agx(&b, val, base, idx, .access = ACCESS_ATOMIC,
+                       .format = PIPE_FORMAT_R32_UINT);
+         nir_def *ld = nir_load_agx(&b, 1, 32, base, idx,
+                                    .access = ACCESS_ATOMIC,
+                                    .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, ld, base, nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      } else if (mode == 1 || mode == 2) {
+         /* Intervening volatile or atomic load must break forwarding. */
+         enum gl_access_qualifier barrier_acc =
+            mode == 1 ? ACCESS_VOLATILE : ACCESS_ATOMIC;
+         nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_def *obs = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, idx, 2),
+                                     .access = barrier_acc,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         nir_def *reloaded =
+            nir_load_agx(&b, 1, 32, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, nir_iadd(&b, obs, reloaded), base,
+                       nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      } else {
+         /* Merge-diamond atomic stores/load must not be forwarded. */
+         nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
+                          .access = ACCESS_ATOMIC,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 20), base, idx,
+                          .access = ACCESS_ATOMIC,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, NULL);
+         nir_def *ld = nir_load_agx(&b, 1, 32, base, idx,
+                                    .access = ACCESS_ATOMIC,
+                                    .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, ld, base, nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_validate_shader(b.shader, "before forward_merge_loads atomic/volatile");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after forward_merge_loads atomic/volatile");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Pure-integer formats whose per-channel widths do not match the SSA component
+ * width (such as R10G10B10A2_UINT or R8G8B8X8_UINT with 4x8-bit values, or
+ * R16G16_UINT with 1x32-bit values) are not lossless raw bit copies and must
+ * not be forwarded. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsRejectsLossyPackedIntegerFormat)
+{
+   struct {
+      enum pipe_format fmt;
+      unsigned num_components;
+      unsigned bit_size;
+   } cases[] = {
+      {PIPE_FORMAT_R10G10B10A2_UINT, 4, 8},
+      {PIPE_FORMAT_R8G8B8X8_UINT, 4, 8},
+      {PIPE_FORMAT_R16G16_UINT, 1, 32},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = make_compute("forward-merge-packed-int-format");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val;
+      if (tc.num_components == 4) {
+         val = nir_vec4(&b, nir_imm_intN_t(&b, 1, tc.bit_size),
+                        nir_imm_intN_t(&b, 2, tc.bit_size),
+                        nir_imm_intN_t(&b, 3, tc.bit_size),
+                        nir_imm_intN_t(&b, 255, tc.bit_size));
+      } else {
+         val = nir_imm_intN_t(&b, 0x12345678, tc.bit_size);
+      }
+
+      nir_store_agx(&b, val, base, idx, .format = tc.fmt);
+      nir_def *reloaded = nir_load_agx(&b, tc.num_components, tc.bit_size,
+                                       base, idx, .format = tc.fmt);
+      nir_store_agx(&b, reloaded, base, nir_iadd_imm(&b, idx, 1),
+                    .format = tc.fmt);
+
+      nir_validate_shader(b.shader, "before forward_merge_loads packed fmt");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader))
+         << "fmt=" << util_format_short_name(tc.fmt);
+      nir_validate_shader(b.shader, "after forward_merge_loads packed fmt");
+      ralloc_free(b.shader);
+   }
+}
+
+/* A cooperative-matrix call between store_agx and load_agx may read or write
+ * memory and must block both straight-line and merge-diamond forwarding. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = make_compute("forward-merge-cmat-call");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_iadd_imm(&b, idx, 5);
+      nir_function *callee = nir_function_create(b.shader, "cmat_cb");
+
+      if (mode == 0) {
+         nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+            b.shader, nir_cmat_call_op_per_element_op, callee);
+         nir_builder_instr_insert(&b, &call->instr);
+      } else {
+         nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
+                          .format = PIPE_FORMAT_R32_UINT);
+            nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+               b.shader, nir_cmat_call_op_per_element_op, callee);
+            nir_builder_instr_insert(&b, &call->instr);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 20), base, idx,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_def *reloaded =
+         nir_load_agx(&b, 1, 32, base, idx, .format = PIPE_FORMAT_R32_UINT);
+      nir_store_agx(&b, reloaded, base, nir_iadd_imm(&b, idx, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before forward_merge_loads cmat_call");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after forward_merge_loads cmat_call");
+      ralloc_free(b.shader);
+   }
+}
