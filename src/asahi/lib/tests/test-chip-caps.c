@@ -132,8 +132,8 @@ test_m5_shared_caps(void)
    }
 }
 
-/* AGX_CAP_SPARSE_BINDING is enabled on AGX2, G17P, and M5. G15, G16, and
- * G18G keep it off until sparse residency and SSTT flushing are qualified. */
+/* AGX_CAP_SPARSE_BINDING is enabled on AGX2, G15S, G17P, and M5. Other G15,
+ * G16, and G18G parts keep it off until sparse residency is qualified. */
 static void
 test_sparse_binding(void)
 {
@@ -141,9 +141,12 @@ test_sparse_binding(void)
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected =
          c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G ||
-         c == AGX_CHIP_G14X || c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
+         c == AGX_CHIP_G14X || c == AGX_CHIP_G15S || c == AGX_CHIP_G17P ||
+         c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
+         c == AGX_CHIP_G17D;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_BINDING) == expected, c);
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_RESIDENCY_3D) == expected,
+                 c);
    }
 }
 
