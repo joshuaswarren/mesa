@@ -27,9 +27,10 @@ struct tracked_image {
    bool array;
    nir_alu_type type;
    bool indexed;
+   bool has_lod;
    bool loaded, stored, unsupported;
 
-   nir_variable *valid, *coord, *index, *sample, *value;
+   nir_variable *valid, *coord, *index, *sample, *lod, *value;
 };
 
 struct forward_state {
@@ -39,9 +40,37 @@ struct forward_state {
 };
 
 static bool
+dim_supported(enum glsl_sampler_dim dim, bool array)
+{
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_CUBE:
+   case GLSL_SAMPLER_DIM_MS:
+      return true;
+   case GLSL_SAMPLER_DIM_3D:
+   case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_BUF:
+      return !array;
+   default:
+      return false;
+   }
+}
+
+static unsigned
+dim_coordinate_count(enum glsl_sampler_dim dim, bool array)
+{
+   const unsigned coords = glsl_get_sampler_dim_coordinate_components(dim);
+   if (dim == GLSL_SAMPLER_DIM_CUBE)
+      return coords;
+
+   return coords + (array ? 1 : 0);
+}
+
+static bool
 format_round_trips(enum pipe_format format)
 {
-   if (format == PIPE_FORMAT_NONE)
+   if (format == PIPE_FORMAT_NONE || (unsigned)format >= PIPE_FORMAT_COUNT)
       return false;
 
    if (format == PIPE_FORMAT_R11G11B10_FLOAT ||
@@ -51,18 +80,86 @@ format_round_trips(enum pipe_format format)
    const struct util_format_description *desc =
       util_format_description(format);
    if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
-       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       desc->block.depth != 1 || desc->nr_channels == 0 ||
+       desc->nr_channels > 4)
       return false;
 
    for (unsigned c = 0; c < desc->nr_channels; ++c) {
-      if (desc->channel[c].type == UTIL_FORMAT_TYPE_FIXED ||
-          desc->channel[c].size > 32 ||
-          (desc->channel[c].type == UTIL_FORMAT_TYPE_FLOAT &&
-           desc->channel[c].size != 16 && desc->channel[c].size != 32))
+      const struct util_format_channel_description *ch = &desc->channel[c];
+      if (ch->size == 0 || ch->size > 32)
          return false;
+
+      switch (ch->type) {
+      case UTIL_FORMAT_TYPE_VOID:
+      case UTIL_FORMAT_TYPE_UNSIGNED:
+      case UTIL_FORMAT_TYPE_SIGNED:
+         break;
+      case UTIL_FORMAT_TYPE_FLOAT:
+         if (ch->size != 16 && ch->size != 32)
+            return false;
+         break;
+      default:
+         return false;
+      }
+
+      if (c == 0) {
+         if (ch->shift != 0)
+            return false;
+      } else if (ch->shift != desc->channel[c - 1].shift +
+                                 desc->channel[c - 1].size) {
+         return false;
+      }
+   }
+
+   if (desc->block.bits > 32) {
+      const unsigned bits = desc->channel[0].size;
+      if (bits != 8 && bits != 16 && bits != 32)
+         return false;
+      for (unsigned c = 1; c < desc->nr_channels; ++c) {
+         if (desc->channel[c].size != bits)
+            return false;
+      }
    }
 
    return true;
+}
+
+static bool
+format_matches_type(enum pipe_format format, nir_alu_type type)
+{
+   const nir_alu_type base = nir_alu_type_get_base_type(type);
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT ||
+       format == PIPE_FORMAT_R9G9B9E5_FLOAT)
+      return base == nir_type_float;
+
+   const struct util_format_description *desc =
+      util_format_description(format);
+   bool has_int = false, has_uint = false, has_float = false;
+   for (unsigned c = 0; c < desc->nr_channels; ++c) {
+      const struct util_format_channel_description *ch = &desc->channel[c];
+      if (ch->type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+      if (ch->pure_integer) {
+         if (ch->type == UTIL_FORMAT_TYPE_SIGNED)
+            has_int = true;
+         else if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+            has_uint = true;
+         else
+            return false;
+      } else {
+         has_float = true;
+      }
+   }
+
+   if (has_int + has_uint + has_float != 1)
+      return false;
+   if (has_int)
+      return base == nir_type_int;
+   if (has_uint)
+      return base == nir_type_uint;
+   return base == nir_type_float;
 }
 
 /* The image variable and, for an array of images, the index into it. Deeper
@@ -72,6 +169,8 @@ image_access_variable(nir_intrinsic_instr *intr, nir_def **index)
 {
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    *index = NULL;
+   if (!deref)
+      return NULL;
 
    if (deref->deref_type == nir_deref_type_var)
       return deref->var;
@@ -131,29 +230,44 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
    if (load && (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
       t->unsupported = true;
 
+   const enum pipe_format format = nir_intrinsic_format(intr);
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool array = nir_intrinsic_image_array(intr);
    const nir_alu_type type = load ? nir_intrinsic_dest_type(intr)
                                   : nir_intrinsic_src_type(intr);
+   const nir_def *coord = intr->src[1].ssa;
+   const nir_def *sample = intr->src[2].ssa;
+   const unsigned lod_src = load ? 3 : 4;
+   const nir_def *lod = intr->src[lod_src].ssa;
    const nir_def *value = load ? &intr->def : intr->src[3].ssa;
-   if (value->num_components != 4 || value->bit_size != 32 ||
-       nir_alu_type_get_type_size(type) != 32 ||
-       (index && index->num_components != 1))
+
+   if (!dim_supported(dim, array) || value->num_components != 4 ||
+       value->bit_size != 32 || nir_alu_type_get_type_size(type) != 32 ||
+       (index && (index->num_components != 1 || index->bit_size != 32)) ||
+       coord->bit_size != 32 ||
+       coord->num_components < dim_coordinate_count(dim, array) ||
+       (dim == GLSL_SAMPLER_DIM_MS &&
+        (sample->num_components != 1 || sample->bit_size != 32)) ||
+       lod->num_components != 1 || lod->bit_size != 32)
       t->unsupported = true;
 
    if (!t->loaded && !t->stored) {
-      t->format = nir_intrinsic_format(intr);
-      t->dim = nir_intrinsic_image_dim(intr);
-      t->array = nir_intrinsic_image_array(intr);
+      t->format = format;
+      t->dim = dim;
+      t->array = array;
       t->type = type;
       t->indexed = index != NULL;
-   } else if (t->format != nir_intrinsic_format(intr) ||
-              t->dim != nir_intrinsic_image_dim(intr) ||
-              t->array != nir_intrinsic_image_array(intr) ||
+   } else if (t->format != format || t->dim != dim || t->array != array ||
               t->type != type || t->indexed != (index != NULL)) {
       t->unsupported = true;
    }
 
-   if (!format_round_trips(nir_intrinsic_format(intr)))
+   if (!format_round_trips(format) || !format_matches_type(format, type))
       t->unsupported = true;
+
+   if (!t->unsupported && (!nir_src_is_const(intr->src[lod_src]) ||
+                           nir_src_as_uint(intr->src[lod_src]) != 0))
+      t->has_lod = true;
 
    t->loaded |= load;
    t->stored |= store;
@@ -162,8 +276,7 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
 static unsigned
 coordinate_count(const struct tracked_image *t)
 {
-   return glsl_get_sampler_dim_coordinate_components(t->dim) +
-          (t->array ? 1 : 0);
+   return dim_coordinate_count(t->dim, t->array);
 }
 
 static const struct glsl_type *
@@ -246,6 +359,12 @@ record_store(nir_builder *b, const struct tracked_image *t,
                               nir_load_var(b, t->sample)),
                     0x1);
    }
+   if (t->has_lod) {
+      nir_store_var(b, t->lod,
+                    nir_bcsel(b, write, intr->src[4].ssa,
+                              nir_load_var(b, t->lod)),
+                    0x1);
+   }
 }
 
 static void
@@ -264,6 +383,10 @@ forward_load(nir_builder *b, const struct tracked_image *t,
       match = nir_iand(b, match,
                        nir_ieq(b, intr->src[2].ssa,
                                nir_load_var(b, t->sample)));
+   }
+   if (t->has_lod) {
+      match = nir_iand(b, match,
+                       nir_ieq(b, intr->src[3].ssa, nir_load_var(b, t->lod)));
    }
 
    nir_def *result = nir_bcsel(b, match, nir_load_var(b, t->value),
@@ -289,8 +412,28 @@ forward_impl(nir_function_impl *impl, bool robust_images)
          case nir_intrinsic_image_deref_store:
          case nir_intrinsic_image_deref_atomic:
          case nir_intrinsic_image_deref_atomic_swap:
+         case nir_intrinsic_image_deref_store_block_agx:
+         case nir_intrinsic_image_deref_texel_address:
             gather_access(&state, intr);
             break;
+         case nir_intrinsic_image_store:
+         case nir_intrinsic_image_atomic:
+         case nir_intrinsic_image_atomic_swap:
+         case nir_intrinsic_image_store_block_agx:
+         case nir_intrinsic_image_texel_address:
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_bindless_image_atomic:
+         case nir_intrinsic_bindless_image_atomic_swap:
+         case nir_intrinsic_bindless_image_store_block_agx:
+         case nir_intrinsic_bindless_image_texel_address:
+         case nir_intrinsic_image_heap_store:
+         case nir_intrinsic_image_heap_atomic:
+         case nir_intrinsic_image_heap_atomic_swap:
+         case nir_intrinsic_image_heap_store_block_agx:
+         case nir_intrinsic_image_heap_texel_address:
+            /* Non-deref image writes or address-taking ops may alias any
+             * tracked image variable. */
+            return false;
          default:
             break;
          }
@@ -321,6 +464,10 @@ forward_impl(nir_function_impl *impl, bool robust_images)
       if (t->dim == GLSL_SAMPLER_DIM_MS) {
          t->sample = nir_local_variable_create(impl, glsl_uint_type(),
                                                "image_store_sample");
+      }
+      if (t->has_lod) {
+         t->lod = nir_local_variable_create(impl, glsl_uint_type(),
+                                            "image_store_lod");
       }
       nir_store_var(&b, t->valid, nir_imm_false(&b), 0x1);
       any = true;
