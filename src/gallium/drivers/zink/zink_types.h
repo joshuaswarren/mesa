@@ -1243,6 +1243,11 @@ struct zink_resource_object {
    bool is_buffer;
    bool exportable;
    bool exportable_dmabuf;
+   /* An import whose driver only imports its modifier (no export from the
+    * imported memory): handle keeps a dup of the producer dma-buf, and
+    * every fd zink hands out is a dup of it, never vkGetMemoryFdKHR.
+    */
+   bool kept_dmabuf;
 
    /* TODO: this should be a union */
    int handle;

@@ -91,6 +91,7 @@ bool zink_tracing = false;
 
 #ifdef HAVE_LIBDRM
 #include "drm-uapi/dma-buf.h"
+#include "drm-uapi/drm_fourcc.h"
 #include <xf86drm.h>
 #endif
 
@@ -2348,6 +2349,89 @@ zink_internal_setup_moltenvk(struct zink_screen *screen)
    return true;
 }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+static const VkDrmFormatModifierPropertiesEXT *
+find_modifier_props(const struct zink_modifier_props *props, uint64_t modifier)
+{
+   for (unsigned i = 0; i < props->drmFormatModifierCount; i++) {
+      if (props->pDrmFormatModifierProperties[i].drmFormatModifier == modifier)
+         return &props->pDrmFormatModifierProperties[i];
+   }
+   return NULL;
+}
+#endif
+
+/* P010 and P030 have no Vulkan format here, so DRI imports them as one R16
+ * and one R16G16 image (dri2_yuv_dma_buf_supported()). Their modifier list
+ * is empty, which leaves non-linear dma-bufs of them unimportable. List
+ * DRM_FORMAT_MOD_APPLE_INTERCHANGE for them when both plane formats take it,
+ * with LINEAR first for P010 when both take that too. Drivers without the
+ * Interchange modifier keep the empty list.
+ *
+ * Runs once at screen creation, before the screen is published, so the
+ * tables are immutable afterwards and never replaced under a reader.
+ */
+static bool
+init_lowered_yuv_modifier_props(struct zink_screen *screen,
+                                enum pipe_format pformat)
+{
+#ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   return false;
+#else
+   assert(pformat == PIPE_FORMAT_P010 || pformat == PIPE_FORMAT_P030);
+   assert(!screen->format_props_init[pformat]);
+   if (!screen->info.have_EXT_image_drm_format_modifier)
+      return false;
+
+   const struct zink_modifier_props *y =
+      zink_get_modifier_props(screen, PIPE_FORMAT_R16_UNORM);
+   const struct zink_modifier_props *uv =
+      zink_get_modifier_props(screen, PIPE_FORMAT_R16G16_UNORM);
+   const uint64_t mods[] = {DRM_FORMAT_MOD_LINEAR,
+                            DRM_FORMAT_MOD_APPLE_INTERCHANGE};
+   VkDrmFormatModifierPropertiesEXT out[ARRAY_SIZE(mods)];
+   unsigned count = 0;
+   bool interchange = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
+      /* LINEAR only for P010: the R16/RG16 lowering reads a 16-bit
+       * container, which linear P030 (three 10-bit samples in 32 bits) is
+       * not. Interchange P030 is decoded to P010 samples by the driver.
+       */
+      if (mods[i] == DRM_FORMAT_MOD_LINEAR && pformat != PIPE_FORMAT_P010)
+         continue;
+      const VkDrmFormatModifierPropertiesEXT *py = find_modifier_props(y, mods[i]);
+      const VkDrmFormatModifierPropertiesEXT *puv = find_modifier_props(uv, mods[i]);
+      if (!py || !puv)
+         continue;
+      VkFormatFeatureFlags feats = py->drmFormatModifierTilingFeatures &
+                                   puv->drmFormatModifierTilingFeatures;
+      if (!(feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+         continue;
+      out[count++] = (VkDrmFormatModifierPropertiesEXT){
+         .drmFormatModifier = mods[i],
+         .drmFormatModifierPlaneCount = 2,
+         .drmFormatModifierTilingFeatures = feats,
+      };
+      interchange |= mods[i] == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+   }
+   if (!interchange)
+      return false;
+
+   screen->modifier_props[pformat].pDrmFormatModifierProperties =
+      ralloc_array(screen, VkDrmFormatModifierPropertiesEXT, count);
+   if (!screen->modifier_props[pformat].pDrmFormatModifierProperties) {
+      screen->modifier_props[pformat].drmFormatModifierCount = 0;
+      return false;
+   }
+   memcpy(screen->modifier_props[pformat].pDrmFormatModifierProperties, out,
+          count * sizeof(out[0]));
+   screen->modifier_props[pformat].drmFormatModifierCount = count;
+   screen->format_props_init[pformat] = true;
+   return true;
+#endif
+}
+
 void
 zink_init_format_props(struct zink_screen *screen, enum pipe_format pformat)
 {
@@ -2516,6 +2600,8 @@ static void
 populate_format_props(struct zink_screen *screen)
 {
    zink_init_format_props(screen, PIPE_FORMAT_A8_UNORM);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P010);
+   init_lowered_yuv_modifier_props(screen, PIPE_FORMAT_P030);
    check_vertex_formats(screen);
    VkImageFormatProperties image_props;
    VkResult ret = VKSCR(GetPhysicalDeviceImageFormatProperties)(screen->pdev, VK_FORMAT_D32_SFLOAT,
@@ -2619,7 +2705,7 @@ zink_create_exportable_semaphore(struct zink_screen *screen)
 static int
 zink_resource_get_dma_buf(struct zink_screen *screen, struct zink_resource *res)
 {
-   if (res->obj->is_aux) {
+   if (res->obj->is_aux || res->obj->kept_dmabuf) {
       return os_dupfd_cloexec(res->obj->handle);
    } else {
       VkMemoryGetFdInfoKHR fd_info = {0};
@@ -2816,7 +2902,10 @@ zink_query_dmabuf_modifiers(struct pipe_screen *pscreen, enum pipe_format format
 {
    struct zink_screen *screen = zink_screen(pscreen);
    const struct zink_modifier_props *props = zink_get_modifier_props(screen, format);
+   /* max == 0 asks for the count; otherwise report what was written */
    *count = props->drmFormatModifierCount;
+   if (max > 0)
+      *count = MIN2(max, *count);
    for (int i = 0; i < MIN2(max, *count); i++) {
       modifiers[i] = props->pDrmFormatModifierProperties[i].drmFormatModifier;
       if (external_only)
@@ -2829,9 +2918,15 @@ zink_is_dmabuf_modifier_supported(struct pipe_screen *pscreen, uint64_t modifier
 {
    struct zink_screen *screen = zink_screen(pscreen);
    const struct zink_modifier_props *props = zink_get_modifier_props(screen, format);
-   for (unsigned i = 0; i < props->drmFormatModifierCount; i++)
-      if (props->pDrmFormatModifierProperties[i].drmFormatModifier == modifier)
+   for (unsigned i = 0; i < props->drmFormatModifierCount; i++) {
+      const VkDrmFormatModifierPropertiesEXT *mp = &props->pDrmFormatModifierProperties[i];
+      if (mp->drmFormatModifier == modifier) {
+         /* same rule as zink_query_dmabuf_modifiers */
+         if (external_only)
+            *external_only = !(mp->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
          return true;
+      }
+   }
    return false;
 }
 
