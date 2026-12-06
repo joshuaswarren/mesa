@@ -398,6 +398,29 @@ check_cont_null_max_frame(void)
    assert(without_ptr == with_ptr);
 }
 
+static void
+check_total_scratch_overflow(void)
+{
+   uint32_t base = 0xdeadbeefu, total = 0xdeadbeefu;
+
+   /* Saturated UINT32_MAX stack plus existing scratch must be rejected instead
+    * of wrapping around 32-bit addition. */
+   assert(!hk_rt_total_scratch_size(64, UINT32_MAX, false, &base, &total));
+   assert(base == 0xdeadbeefu && total == 0xdeadbeefu);
+   assert(!hk_rt_total_scratch_size(0, UINT32_MAX, false, &base, &total));
+   assert(!hk_rt_total_scratch_size(0x80000000u, 0x80000000u, false, &base,
+                                    &total));
+   assert(!hk_rt_total_scratch_size(UINT32_MAX - 7u, 16, true, &base, &total));
+   assert(!hk_rt_total_scratch_size(UINT32_MAX - 16u, 32, true, &base, &total));
+
+   /* Valid aligned and unaligned combinations succeed without wraparound. */
+   assert(hk_rt_total_scratch_size(17, 64, true, &base, &total));
+   assert(base == 32 && total == 96);
+   assert(hk_rt_total_scratch_size(17, 64, false, &base, &total));
+   assert(base == 17 && total == 81);
+   assert(hk_rt_total_scratch_size(0x80000000u, 0x7ffffffeu, false, NULL, NULL));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -414,6 +437,8 @@ main(int argc, char **argv)
          check_cont_stack_overflow();
       else if (!strcmp(argv[1], "--check-cont-null-max-frame"))
          check_cont_null_max_frame();
+      else if (!strcmp(argv[1], "--check-total-scratch-overflow"))
+         check_total_scratch_overflow();
       else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -428,6 +453,7 @@ main(int argc, char **argv)
    check_pipeline_stack_overflow();
    check_cont_stack_overflow();
    check_cont_null_max_frame();
+   check_total_scratch_overflow();
 
    /* Zero dimensions produce zero workgroups on the zero axis. */
    check_groups(0, 0, 0, 0, 0, 0);

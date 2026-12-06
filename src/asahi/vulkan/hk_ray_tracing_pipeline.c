@@ -3987,19 +3987,33 @@ hk_compile_rt_kernel(
             nir_address_format_32bit_offset);
 
    /* Everything below the megakernel's own frame is the per-stage stack.
-    * Continuation frames move at run time, so keep them 16-byte aligned. */
-   if (compiler.continuation)
-      b->shader->scratch_size = ALIGN_POT(b->shader->scratch_size, 16);
-   NIR_PASS(_, b->shader, nir_inline_sysval,
-            nir_intrinsic_load_ray_tracing_stack_base_lvp,
-            b->shader->scratch_size);
-
-   /* Each kernel reserves exactly what its own raygen needs; the pipeline
+    * Continuation frames move at run time, so keep them 16-byte aligned.
+    * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
          &compiler.sizes, create_info->maxPipelineRayRecursionDepth);
-   b->shader->scratch_size += stack_size;
+   uint32_t stack_base = 0, total_scratch = 0;
+   if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
+                                 compiler.continuation, &stack_base,
+                                 &total_scratch)) {
+      const uint32_t own_scratch = b->shader->scratch_size;
+      for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
+         _mesa_hash_table_destroy(compiler.functions[depth], NULL);
+      _mesa_hash_table_destroy(compiler.function_depths, NULL);
+      _mesa_hash_table_destroy(compiler.callable_parts, NULL);
+      _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+      ralloc_free(b->shader);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
+                       own_scratch, stack_size);
+   }
+
+   b->shader->scratch_size = stack_base;
+   NIR_PASS(_, b->shader, nir_inline_sysval,
+            nir_intrinsic_load_ray_tracing_stack_base_lvp,
+            b->shader->scratch_size);
+   b->shader->scratch_size = total_scratch;
 
    pipeline->stack_sizes.raygen =
       MAX2(pipeline->stack_sizes.raygen, compiler.sizes.raygen);

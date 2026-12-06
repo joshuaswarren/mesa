@@ -207,6 +207,16 @@ uint32_t hk_rt_continuation_stack_size(const struct hk_rt_stack_sizes *sizes,
                                        uint32_t *max_frame);
 
 /*
+ * Combine a kernel's own scratch reservation with its ray-tracing stack
+ * reservation (optionally 16-byte aligning the base first for continuation
+ * frames).  Returns false when alignment overflows, when `stack_size` is the
+ * saturated UINT32_MAX sentinel, or when the combined total exceeds UINT32_MAX.
+ */
+bool hk_rt_total_scratch_size(uint32_t base_scratch, uint32_t stack_size,
+                              bool align_base_16, uint32_t *out_base,
+                              uint32_t *out_total);
+
+/*
  * vkGetRayTracingShaderGroupStackSizeKHR: the scratch one shader of one group
  * occupies.  Returns 0 for a shader the group does not have.
  */

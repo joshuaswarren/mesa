@@ -248,6 +248,28 @@ hk_rt_continuation_stack_size(const struct hk_rt_stack_sizes *sizes,
    return clamp_u32(total);
 }
 
+bool
+hk_rt_total_scratch_size(uint32_t base_scratch, uint32_t stack_size,
+                         bool align_base_16, uint32_t *out_base,
+                         uint32_t *out_total)
+{
+   uint64_t base = base_scratch;
+   if (align_base_16) {
+      if (base > UINT32_MAX - 15u)
+         return false;
+      base = (base + 15u) & ~UINT64_C(15);
+   }
+
+   if (stack_size == UINT32_MAX || base + (uint64_t)stack_size > UINT32_MAX)
+      return false;
+
+   if (out_base)
+      *out_base = (uint32_t)base;
+   if (out_total)
+      *out_total = (uint32_t)(base + (uint64_t)stack_size);
+   return true;
+}
+
 uint32_t
 hk_rt_group_stack_size(const struct hk_rt_stack_sizes *sizes,
                        const struct hk_ray_tracing_group *group,
