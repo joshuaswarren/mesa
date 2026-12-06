@@ -229,7 +229,7 @@ root_push_reads(nir_def *(*offset_of)(nir_builder *, uint32_t), uint32_t off)
    nir_validate_shader(b.shader, "root-reads");
 
    uint64_t dynbuf = 0, push = 0;
-   hk_nir_root_reads(b.shader, &dynbuf, &push);
+   hk_nir_root_reads(b.shader, &dynbuf, &push, NULL);
    ralloc_free(b.shader);
    return push;
 }
@@ -248,12 +248,45 @@ packed_offset(nir_builder *b, uint32_t off)
    return nir_pack_64_2x32(b, nir_imm_ivec2(b, off, 0));
 }
 
+static bool
+root_cs_reads_group_count(nir_def *(*offset_of)(nir_builder *, uint32_t),
+                          uint32_t off, unsigned size_B)
+{
+   nir_builder b = make_shader("root-cs-gc");
+   nir_def *addr =
+      nir_iadd(&b, nir_load_root_agx(&b), offset_of(&b, off));
+   nir_def *v = nir_load_global_constant(&b, size_B / 4, 32, addr,
+                                         .align_mul = 4);
+   nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 0),
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "root-cs-gc");
+
+   uint64_t dynbuf = 0, push = 0;
+   bool cs_reads_group_count = true;
+   hk_nir_root_reads(b.shader, &dynbuf, &push, &cs_reads_group_count);
+   ralloc_free(b.shader);
+   return cs_reads_group_count;
+}
+
 static void
 test_root_reads(void)
 {
    const uint32_t push_B = hk_root_descriptor_offset(push);
+   const uint32_t gc_B = hk_root_descriptor_offset(cs.group_count_addr);
+   const uint32_t bg_B = hk_root_descriptor_offset(cs.base_group);
+   const uint32_t set0_B = hk_root_descriptor_offset(sets);
    CHECK(root_push_reads(widened_sum, push_B + 8) == BITFIELD64_BIT(2));
    CHECK(root_push_reads(packed_offset, push_B + 8) == UINT64_MAX);
+
+   /* Pure compute reads of base_group, set pointers, or push constants must
+    * not mark cs_reads_group_count; reading cs.group_count_addr (directly or
+    * overlapping) or using an opaque root offset must mark it conservatively. */
+   CHECK(!root_cs_reads_group_count(widened_sum, bg_B, 12));
+   CHECK(!root_cs_reads_group_count(widened_sum, set0_B, 8));
+   CHECK(!root_cs_reads_group_count(widened_sum, push_B, 16));
+   CHECK(root_cs_reads_group_count(widened_sum, gc_B, 8));
+   CHECK(root_cs_reads_group_count(widened_sum, gc_B - 4, 8));
+   CHECK(root_cs_reads_group_count(packed_offset, bg_B, 4));
 }
 
 int

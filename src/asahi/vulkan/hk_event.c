@@ -379,7 +379,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    /* A host access in this dependency is made available before the status
     * the host polls is written (hk_event_write()). */
-   if (hk_cdm_memory_scope_form(dev))
+   if (hk_cdm_host_flush_needed(dev))
       hk_sync_defer_host_flush(cmd, pDependencyInfo);
 
    if (event->ts_handle) {
