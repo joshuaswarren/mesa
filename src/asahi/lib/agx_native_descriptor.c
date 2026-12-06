@@ -526,8 +526,17 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
          legacy->type == AGX_TEXTURE_TYPE_UINT ||
          legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb));
 
+   const uint32_t max_dimension = gen9 ? 16384u : 32768u;
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
+       legacy->width < 1u || legacy->width > max_dimension ||
+       legacy->height < 1u || legacy->height > max_dimension ||
+       (unsigned)legacy->channels > 0x7fu ||
+       (unsigned)legacy->type > AGX_TEXTURE_TYPE_XR ||
+       (unsigned)legacy->swizzle_r > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_g > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_b > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_a > AGX_CHANNEL_A ||
        (legacy->layout == AGX_LAYOUT_LINEAR &&
         (legacy->level != 0 || legacy->levels != 1 ||
          legacy->unk_mipmapped)) ||
@@ -635,6 +644,14 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
 
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
+       legacy->width < 1u || legacy->width > 32768u ||
+       legacy->height < 1u || legacy->height > 32768u ||
+       (unsigned)legacy->channels > 0x7fu ||
+       (unsigned)legacy->type > AGX_TEXTURE_TYPE_XR ||
+       (unsigned)legacy->swizzle_r > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_g > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_b > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_a > AGX_CHANNEL_A ||
        (legacy->layout == AGX_LAYOUT_LINEAR &&
         (legacy->level != 0 || legacy->levels != 1 ||
          legacy->unk_mipmapped)) ||

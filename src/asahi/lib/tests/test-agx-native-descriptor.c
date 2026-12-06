@@ -834,6 +834,64 @@ test_descriptor_aliasing_rejected(void)
    } adj_tex = {.tex = make_valid_base_texture()};
    assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &adj_tex.out,
                                   &adj_tex.tex));
+
+   /* Negative + positive controls: Gen9, Gen10, and G18 PBE packers must
+    * reject dimensions/enums that would silently narrow into uint16_t/uint8_t. */
+   const struct AGX_PBE base_pbe = {
+      AGX_PBE_header,
+      .dimension = AGX_TEXTURE_DIMENSION_2D,
+      .layout = AGX_LAYOUT_TWIDDLED,
+      .channels = AGX_CHANNELS_R8G8B8A8,
+      .type = AGX_TEXTURE_TYPE_UNORM,
+      .swizzle_r = AGX_CHANNEL_R,
+      .swizzle_g = AGX_CHANNEL_G,
+      .swizzle_b = AGX_CHANNEL_B,
+      .swizzle_a = AGX_CHANNEL_A,
+      .width = 64,
+      .height = 64,
+      .buffer = UINT64_C(0x100080000),
+   };
+   struct agx_native_pbe_descriptor pbe_out;
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &base_pbe));
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &base_pbe));
+   assert(agx_pack_g18_native_pbe(&pbe_out, &base_pbe));
+
+   struct AGX_PBE bad_pbe;
+   bad_pbe = base_pbe;
+   bad_pbe.width = 0x10040u;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
+
+   bad_pbe = base_pbe;
+   bad_pbe.height = 0x10040u;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
+
+   bad_pbe = base_pbe;
+   bad_pbe.channels = (enum agx_channels)0x128;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
+
+   bad_pbe = base_pbe;
+   bad_pbe.type = (enum agx_texture_type)0x100;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
+
+   bad_pbe = base_pbe;
+   bad_pbe.swizzle_r = (enum agx_channel)0x100;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
+
+   bad_pbe = base_pbe;
+   bad_pbe.swizzle_a = (enum agx_channel)0x103;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
+   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 }
 
 int
