@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 libagx_shader_files = files(
+  'ax03.cl',
   'compression.cl',
   'copy.cl',
   'as_properties.cl',
