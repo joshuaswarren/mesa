@@ -241,7 +241,9 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        face | fields->back_stencil_reference,
        fields->stencil_active ? fields->front_stencil : 0x0e000000,
        fields->stencil_active ? fields->back_stencil : 0x0e000000,
-       fields->occlusion_query_index << 17},
+       fields->occlusion_query_mode
+          ? (uint32_t)fields->occlusion_query_index << 17
+          : 0},
       /* On HAL300 (M5) the fragment pass type lives in bits 29..31 of this
        * secondary record's word1, and stays there unchanged across
        * render-state emission. They do not belong in the primary face record,
@@ -504,14 +506,22 @@ agx_ppp_hal300_graphics_core_patch_program(
    enum agx_chip chip, struct agx_ppp_hal300_graphics_core *core,
    uint64_t fragment_program)
 {
-   if (!core || !fragment_program)
+   if ((chip != AGX_CHIP_G18G && !agx_chip_g17_m5(chip)) || !core ||
+       !fragment_program)
+      return false;
+
+   const size_t min_len = AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+                          AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE;
+   const size_t rec_off = core->offsets[AGX_PPP_HAL300_PROGRAM_RECORD];
+   const size_t rec_len = core->lengths[AGX_PPP_HAL300_PROGRAM_RECORD];
+   if (rec_len < min_len || rec_off > sizeof(core->bytes) ||
+       rec_len > sizeof(core->bytes) - rec_off)
       return false;
 
    /* The pair's template bits belong to the layout the core was packed with
     * (the fragment TI spill on the G17G family, the depth-write bit on G18G),
     * so keep the ones already in the record and replace only the address. */
-   uint8_t *pair_bytes = core->bytes +
-                         core->offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
+   uint8_t *pair_bytes = core->bytes + rec_off +
                          AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET;
    uint64_t old_program;
    uint32_t raw_template;
@@ -519,6 +529,7 @@ agx_ppp_hal300_graphics_core_patch_program(
    if (!agx_vdm_state_vertex_pipeline_pair_unpack(
           chip, pair_bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE,
           &old_program, &raw_template) ||
+       !old_program ||
        !agx_vdm_state_vertex_pipeline_pair_pack(chip, fragment_program,
                                                 raw_template, &program))
       return false;
