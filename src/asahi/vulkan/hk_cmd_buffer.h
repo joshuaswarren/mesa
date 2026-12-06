@@ -420,6 +420,11 @@ enum hk_root_reads {
     * dispatches may launch in coalesced hardware workgroups up to 256/512
     * threads that evenly divide the thread grid. */
    HK_ROOT_PROVEN_WG_COALESCE_SAFE = BITFIELD_BIT(4),
+   /* Compute-only positive proof (inverted polarity so older cached binaries
+    * default to 0 = conservative): no root load can reach cs.group_count_addr
+    * (and HK_ROOT_READS_ADDRESS is clear), so direct zero-base dispatches need
+    * not upload or dirty cs.group_count_addr when the grid changes. */
+   HK_ROOT_PROVEN_CS_NO_GROUP_COUNT = BITFIELD_BIT(5),
 };
 
 /* Every root byte a draw may republish without the fragment stage observing
@@ -2862,6 +2867,7 @@ struct hk_g17p_compute_launch_cache {
    uint16_t range_count;
    uint16_t program_length;
    uint32_t root_range_mask;
+   uint32_t push_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -2871,6 +2877,70 @@ struct hk_g17p_compute_launch_cache {
    uint64_t non_push_generation;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+};
+
+/* Per-command-buffer cache for immutable native AGX3 compute control blocks
+ * and texture-pointer tables so repeated dispatches reuse the same device VA
+ * without redundant pool uploads or g17p_cs_cache misses. */
+struct hk_g17p_cs_tex_cache {
+   uint64_t write_control_va;
+   uint64_t rw_control_va;
+   uint64_t pointers[4];
+   uint64_t pointers_va;
+   uint8_t pointer_count;
+};
+
+/* Steady-state direct-dispatch fast path for native AGX3 compute streams.
+ * Armed after a standard direct dispatch on HAL200/G15-HAL200; consecutive
+ * zero-base dispatches of the same shader reuse the published Ioto program (or
+ * patch push-constant ranges inline without uploading the full root table) and
+ * pack the 40-byte CDM launch + 4-byte weak barrier directly over the prior
+ * dispatch's elidable weak barrier. */
+struct hk_agx3_direct_dispatch_fast {
+   const struct hk_api_shader *api_shader;
+   struct hk_shader *s;
+   struct hk_linked_shader *linked;
+   struct hk_cs *cs;
+   const void *loader;
+   uint64_t cs_chunk_gpu;
+   void *expected_cs_current;
+   uint64_t sync_epoch;
+   uint64_t non_push_generation;
+   uint64_t root_generation;
+   uint64_t last_root_ptr;
+   uint64_t program_va;
+   uint64_t wg_min_wgs;
+   uint64_t max_static_work;
+   uint32_t word0_base;
+   uint32_t word1_base;
+   uint32_t weak_barrier_word;
+   uint32_t last_groups[3];
+   uint32_t last_global[3];
+   uint32_t max_wg_size[3];
+   uint32_t wg_max_threads;
+   uint32_t wg_target_threads;
+   uint32_t num_cores;
+   uint32_t instrs;
+   uint16_t api_local[3];
+   uint16_t launch_local[3];
+   uint16_t last_local[3];
+   uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   struct hk_agx3_push_ioto_reloc ioto_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   uint16_t ioto_length;
+   uint16_t push_min_B;
+   uint16_t push_size_B;
+   uint8_t ioto_reloc_count;
+   bool valid;
+   bool no_group_count;
+   bool has_twin_sources;
+   bool wg_coalesce_eligible;
+   bool wg_render_dependent;
+   bool push_bypass_ready;
+   bool root_patch_ready;
+   bool root_inline_ioto;
+   bool cached_cmd_mem;
+   bool has_loops;
+   bool uses_global_atomics;
 };
 
 /*
@@ -2951,6 +3021,8 @@ struct hk_cmd_buffer {
    bool g17p_gfx_caches_used;
 
    struct hk_g17p_compute_launch_cache g17p_cs_cache;
+   struct hk_g17p_cs_tex_cache g17p_cs_tex_cache;
+   struct hk_agx3_direct_dispatch_fast g17p_cs_fast;
    bool g17p_cs_cache_used;
 
    /* Ray-tracing bind point state lives outside `state` so graphics and
