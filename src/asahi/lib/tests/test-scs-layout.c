@@ -47,21 +47,29 @@ int main(void)
     struct agx_scs_layout_gen2 layout;
     uint8_t parameters[48];
   } adj_after;
+  memset(&adj_after, 0, sizeof(adj_after));
   assert(agx_scs_layout_gen2_init(sample_packed, &adj_after.layout));
-  const struct agx_scs_layout_gen2 saved_after = adj_after.layout;
+  struct agx_scs_layout_gen2 saved_after;
+  memcpy(&saved_after, &adj_after.layout, sizeof(saved_after));
   agx_scs_layout_gen2_parameters(&adj_after.layout, adj_after.parameters);
   assert(!memcmp(adj_after.parameters, gen2_expected, 48));
-  assert(!memcmp(&adj_after.layout, &saved_after, sizeof(saved_after)));
+  assert(adj_after.layout.packed == saved_after.packed);
+  assert(!memcmp(adj_after.layout.end, saved_after.end,
+                 sizeof(saved_after.end)));
 
   struct {
     uint8_t parameters[48];
     struct agx_scs_layout_gen2 layout;
   } adj_before;
+  memset(&adj_before, 0, sizeof(adj_before));
   assert(agx_scs_layout_gen1_init(sample_packed, &adj_before.layout));
-  const struct agx_scs_layout_gen2 saved_before = adj_before.layout;
+  struct agx_scs_layout_gen2 saved_before;
+  memcpy(&saved_before, &adj_before.layout, sizeof(saved_before));
   agx_scs_layout_gen1_parameters(&adj_before.layout, adj_before.parameters);
   assert(!memcmp(adj_before.parameters, gen1_expected, 48));
-  assert(!memcmp(&adj_before.layout, &saved_before, sizeof(saved_before)));
+  assert(adj_before.layout.packed == saved_before.packed);
+  assert(!memcmp(adj_before.layout.end, saved_before.end,
+                 sizeof(saved_before.end)));
 
   /* Typed-union exact and partial overlap between layout and parameters. */
   static const size_t alias_offsets[] = {0, 8, 16, 32};
