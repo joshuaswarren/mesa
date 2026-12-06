@@ -5074,7 +5074,8 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
@@ -5137,7 +5138,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       tile_n == 32 ? api->gemm_cmat32 :
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
-       !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16))
+       !hk_compute_alt_supported(dev, alt))
       return normal;
 
    const uint64_t n_u = (uint32_t)n_i;
@@ -5240,8 +5241,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k64,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s64 &&
-             hk_g17p_compute_shader_supported(&dev->dev, s64,
-                                              s64->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s64)) {
             alt = s64;
             tile_n = 64u;
             chosen_kind = k64;
@@ -5252,8 +5252,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s48 &&
-             hk_g17p_compute_shader_supported(&dev->dev, s48,
-                                              s48->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s48)) {
             alt = s48;
             tile_n = 48u;
             chosen_kind = HK_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED;
@@ -5268,8 +5267,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k_small,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s_sm &&
-             hk_g17p_compute_shader_supported(&dev->dev, s_sm,
-                                              s_sm->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s_sm)) {
             alt = s_sm;
             tile_n = hk_compute_pair_alt_gemm_tile_n(k_small);
             chosen_kind = k_small;
@@ -5283,8 +5281,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (ug24 &&
-             hk_g17p_compute_shader_supported(&dev->dev, ug24,
-                                              ug24->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, ug24)) {
             alt = ug24;
             tile_n = 24u;
             chosen_kind = HK_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED;

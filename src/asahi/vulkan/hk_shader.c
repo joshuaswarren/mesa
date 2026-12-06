@@ -16618,6 +16618,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
           (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
            agx_chip_native_or_m5(dev->dev.chip))) {
          const bool native_or_m5 = agx_chip_native_or_m5(dev->dev.chip);
+         /* AGX2 runs the GEMM cmat alternates standalone: they are pure NIR
+          * whose only matrix op is the 8x8 f32 cmat_muladd_agx, which AGX2
+          * emits as simd_matrix_fmadd32 (agx_compile.c). The queue-level pair
+          * fusion stays native/M5 only (dispatch_grid_shader, hk_pack_runs). */
+         const bool gemm_cmat_ok =
+            native_or_m5 ||
+            agx_chip_cooperative_matrix_supported(dev->dev.chip);
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
          struct hk_compute_pair_info pair = {
@@ -16627,7 +16634,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              hk_nir_match_depthwise_output(nir, spirv.ssbo_addr_format,
                                            &pair.depthwise))
             pair.role = HK_COMPUTE_PAIR_DEPTHWISE;
-         else if (native_or_m5 &&
+         else if (gemm_cmat_ok &&
                   (nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
                   hk_nir_match_gemm_output(nir, spirv.ssbo_addr_format,
                                            &pair.gemm))
@@ -16643,7 +16650,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                  pair.role == HK_COMPUTE_PAIR_GEMM) &&
                 !hk_set_layouts_use_buffers(info->set_layout_count,
                                             info->set_layouts)) {
-               if (native_or_m5)
+               /* On AGX2 the producer only feeds hk_select_gemm_cmat()'s
+                * lazily compiled tile variants. */
+               if (native_or_m5 || pair.role == HK_COMPUTE_PAIR_GEMM)
                   compute_pair_producer = hk_compute_pair_producer_create(
                      dev, info, hk_features, &pair, nir);
                if (pair.role == HK_COMPUTE_PAIR_DEPTHWISE &&
