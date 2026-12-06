@@ -778,6 +778,319 @@ check_bounds_and_zero_alloc(void)
    env_destroy(&e);
 }
 
+static void
+check_so_target_bounds(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 64);
+   CHECK(rsrc);
+
+   struct pipe_stream_output_target *tgts[PIPE_MAX_SO_BUFFERS + 1];
+   unsigned offsets[PIPE_MAX_SO_BUFFERS + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(tgts); ++i) {
+      tgts[i] = e.pipe->create_stream_output_target(e.pipe, rsrc, 0, 64);
+      CHECK(tgts[i]);
+      offsets[i] = 0;
+   }
+
+   /* Exceeding PIPE_MAX_SO_BUFFERS must clamp instead of aborting/overflowing. */
+   e.pipe->set_stream_output_targets(e.pipe, ARRAY_SIZE(tgts), tgts, offsets,
+                                     MESA_PRIM_TRIANGLES);
+   CHECK(e.ctx->streamout.num_targets == PIPE_MAX_SO_BUFFERS);
+   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i)
+      CHECK(e.ctx->streamout.targets[i] == tgts[i]);
+
+   e.pipe->set_stream_output_targets(e.pipe, 0, NULL, NULL,
+                                     MESA_PRIM_TRIANGLES);
+   CHECK(e.ctx->streamout.num_targets == 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(tgts); ++i)
+      pipe_so_target_reference(&tgts[i], NULL);
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_set_targets_null(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 64);
+   CHECK(rsrc);
+   struct pipe_stream_output_target *tgt =
+      e.pipe->create_stream_output_target(e.pipe, rsrc, 0, 64);
+   CHECK(tgt);
+
+   /* NULL offsets array with non-zero num_targets must not dereference NULL. */
+   e.pipe->set_stream_output_targets(e.pipe, 1, &tgt, NULL,
+                                     MESA_PRIM_TRIANGLES);
+   CHECK(e.ctx->streamout.num_targets == 1);
+   CHECK(e.ctx->streamout.targets[0] == tgt);
+
+   /* NULL targets array with non-zero num_targets must unbind cleanly. */
+   unsigned offset0 = 0;
+   e.pipe->set_stream_output_targets(e.pipe, 1, NULL, &offset0,
+                                     MESA_PRIM_TRIANGLES);
+   CHECK(e.ctx->streamout.num_targets == 0);
+
+   /* Target with missing offset buffer must not crash tc_buffer_write. */
+   struct agx_streamout_target *atgt = agx_so_target(tgt);
+   struct pipe_resource *saved_offset = atgt->offset;
+   atgt->offset = NULL;
+   e.pipe->set_stream_output_targets(e.pipe, 1, &tgt, &offset0,
+                                     MESA_PRIM_TRIANGLES);
+   atgt->offset = saved_offset;
+
+   e.pipe->set_stream_output_targets(e.pipe, 0, NULL, NULL,
+                                     MESA_PRIM_TRIANGLES);
+   pipe_so_target_reference(&tgt, NULL);
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_create_destroy_null(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 64);
+   CHECK(rsrc);
+
+   CHECK(e.pipe->create_stream_output_target(e.pipe, NULL, 0, 64) == NULL);
+   CHECK(e.pipe->create_stream_output_target(NULL, rsrc, 0, 64) == NULL);
+   e.pipe->stream_output_target_destroy(e.pipe, NULL);
+   agx_init_streamout_functions(NULL);
+
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_batch_addr_empty_oob(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 48);
+   CHECK(rsrc);
+
+   /* Offset past end of buffer clamps buffer_size to 0: must return VA 0. */
+   struct pipe_stream_output_target *oob_tgt =
+      e.pipe->create_stream_output_target(e.pipe, rsrc, 64, 32);
+   CHECK(oob_tgt);
+   CHECK(oob_tgt->buffer_size == 0);
+
+   unsigned offset0 = 0;
+   e.pipe->set_stream_output_targets(e.pipe, 1, &oob_tgt, &offset0,
+                                     MESA_PRIM_TRIANGLES);
+
+   struct agx_batch *batch = agx_get_batch(e.ctx);
+   CHECK(batch);
+   agx_batch_init_state(batch);
+   uint32_t size = 0xdeadbeefu;
+   uint64_t addr = agx_batch_get_so_address(batch, 0, &size);
+   CHECK(addr == 0);
+   CHECK(size == 0);
+
+   /* Zero-size target at valid offset must also return VA 0 / size 0. */
+   struct pipe_stream_output_target *zero_tgt =
+      e.pipe->create_stream_output_target(e.pipe, rsrc, 0, 0);
+   CHECK(zero_tgt);
+   e.pipe->set_stream_output_targets(e.pipe, 1, &zero_tgt, &offset0,
+                                     MESA_PRIM_TRIANGLES);
+   size = 0xdeadbeefu;
+   addr = agx_batch_get_so_address(batch, 0, &size);
+   CHECK(addr == 0);
+   CHECK(size == 0);
+
+   e.pipe->set_stream_output_targets(e.pipe, 0, NULL, NULL,
+                                     MESA_PRIM_TRIANGLES);
+   pipe_so_target_reference(&zero_tgt, NULL);
+   pipe_so_target_reference(&oob_tgt, NULL);
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_batch_addr_null(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 64);
+   CHECK(rsrc);
+   struct pipe_stream_output_target *tgt =
+      e.pipe->create_stream_output_target(e.pipe, rsrc, 0, 64);
+   CHECK(tgt);
+   unsigned offset0 = 0;
+   e.pipe->set_stream_output_targets(e.pipe, 1, &tgt, &offset0,
+                                     MESA_PRIM_TRIANGLES);
+
+   struct agx_batch *batch = agx_get_batch(e.ctx);
+   CHECK(batch);
+   agx_batch_init_state(batch);
+
+   uint32_t size = 123;
+   CHECK(agx_batch_get_so_address(NULL, 0, &size) == 0);
+   CHECK(size == 0);
+   CHECK(agx_batch_get_so_address(batch, 0, NULL) == 0);
+
+   /* NULL target->buffer must fail closed instead of dereferencing NULL. */
+   struct pipe_resource *saved_buf = tgt->buffer;
+   tgt->buffer = NULL;
+   size = 123;
+   CHECK(agx_batch_get_so_address(batch, 0, &size) == 0);
+   CHECK(size == 0);
+   tgt->buffer = saved_buf;
+
+   /* Unbacked BO must fail closed instead of crashing in agx_map_gpu(). */
+   struct agx_resource *ar = agx_resource(rsrc);
+   struct agx_bo *saved_bo = ar->bo;
+   ar->bo = NULL;
+   size = 123;
+   CHECK(agx_batch_get_so_address(batch, 0, &size) == 0);
+   CHECK(size == 0);
+   ar->bo = saved_bo;
+
+   e.pipe->set_stream_output_targets(e.pipe, 0, NULL, NULL,
+                                     MESA_PRIM_TRIANGLES);
+   pipe_so_target_reference(&tgt, NULL);
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_draw_auto_null(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_indirect_info indirect = {0};
+
+   agx_draw_vbo_from_xfb(NULL, &info, 0, &indirect);
+   agx_draw_vbo_from_xfb(e.pipe, NULL, 0, &indirect);
+   agx_draw_vbo_from_xfb(e.pipe, &info, 0, NULL);
+   agx_draw_vbo_from_xfb(e.pipe, &info, 0, &indirect);
+
+   struct pipe_resource *rsrc = pipe_buffer_create(
+      e.screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, 64);
+   CHECK(rsrc);
+   struct pipe_stream_output_target *tgt =
+      e.pipe->create_stream_output_target(e.pipe, rsrc, 0, 64);
+   CHECK(tgt);
+   struct agx_streamout_target *atgt = agx_so_target(tgt);
+   struct pipe_resource *saved_offset = atgt->offset;
+   atgt->offset = NULL;
+   indirect.count_from_stream_output = tgt;
+   agx_draw_vbo_from_xfb(e.pipe, &info, 0, &indirect);
+   atgt->offset = saved_offset;
+
+   pipe_so_target_reference(&tgt, NULL);
+   pipe_resource_reference(&rsrc, NULL);
+   env_destroy(&e);
+}
+
+static void
+check_so_prims_direct_precond(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias draw = {.start = 0, .count = 6};
+
+   /* Missing query / active GS / NULL arguments must return cleanly instead of
+    * aborting or crashing. */
+   agx_primitives_update_direct(e.ctx, &info, &draw);
+   agx_primitives_update_direct(NULL, &info, &draw);
+   agx_primitives_update_direct(e.ctx, NULL, &draw);
+   agx_primitives_update_direct(e.ctx, &info, NULL);
+
+   struct pipe_query *q =
+      e.pipe->create_query(e.pipe, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(q);
+   CHECK(e.pipe->begin_query(e.pipe, q));
+   e.ctx->active_queries = true;
+
+   struct agx_uncompiled_shader dummy_gs = {0};
+   e.ctx->stage[MESA_SHADER_GEOMETRY].shader = &dummy_gs;
+   agx_primitives_update_direct(e.ctx, &info, &draw);
+   e.ctx->stage[MESA_SHADER_GEOMETRY].shader = NULL;
+
+   CHECK(e.pipe->end_query(e.pipe, q));
+   union pipe_query_result res = {0};
+   CHECK(e.pipe->get_query_result(e.pipe, q, true, &res));
+   CHECK(res.u64 == 0);
+
+   e.pipe->destroy_query(e.pipe, q);
+   env_destroy(&e);
+}
+
+static void
+check_so_prims_direct_mode(void)
+{
+   struct test_env e;
+   env_init(&e);
+
+   struct pipe_query *q =
+      e.pipe->create_query(e.pipe, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(q);
+   CHECK(e.pipe->begin_query(e.pipe, q));
+   e.ctx->active_queries = true;
+
+   struct pipe_draw_start_count_bias draw = {.start = 0, .count = 6};
+
+   /* Invalid signed-enum primitive modes must not hit UNREACHABLE(). */
+   struct pipe_draw_info bad_hi = {.mode = MESA_PRIM_COUNT, .instance_count = 1};
+   struct pipe_draw_info bad_neg = {
+      .mode = (enum mesa_prim)-1, .instance_count = 1};
+   agx_primitives_update_direct(e.ctx, &bad_hi, &draw);
+   agx_primitives_update_direct(e.ctx, &bad_neg, &draw);
+
+   /* Valid draws still count primitives accurately (6 verts * 3 inst = 6 tris;
+    * 8 verts * 2 inst = 4 quads = 8 decomposed triangles). */
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 3,
+   };
+   draw.count = 6;
+   agx_primitives_update_direct(e.ctx, &info, &draw);
+
+   info.mode = MESA_PRIM_QUADS;
+   info.instance_count = 2;
+   draw.count = 8;
+   agx_primitives_update_direct(e.ctx, &info, &draw);
+
+   /* High vertex counts (> INT_MAX) must not sign-convert negative in int. */
+   info.mode = MESA_PRIM_LINES;
+   info.instance_count = 1;
+   draw.count = 0x80000002u;
+   agx_primitives_update_direct(e.ctx, &info, &draw);
+
+   CHECK(e.pipe->end_query(e.pipe, q));
+   union pipe_query_result res = {0};
+   CHECK(e.pipe->get_query_result(e.pipe, q, true, &res));
+   CHECK(res.u64 == 14ull + 0x40000001ull);
+
+   e.pipe->destroy_query(e.pipe, q);
+   env_destroy(&e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -799,6 +1112,22 @@ main(int argc, char **argv)
          check_failed_map_preserves_so();
       } else if (strcmp(argv[1], "--check-bounds-and-zero-alloc") == 0) {
          check_bounds_and_zero_alloc();
+      } else if (strcmp(argv[1], "--check-so-target-bounds") == 0) {
+         check_so_target_bounds();
+      } else if (strcmp(argv[1], "--check-so-set-targets-null") == 0) {
+         check_so_set_targets_null();
+      } else if (strcmp(argv[1], "--check-so-create-destroy-null") == 0) {
+         check_so_create_destroy_null();
+      } else if (strcmp(argv[1], "--check-so-batch-addr-empty-oob") == 0) {
+         check_so_batch_addr_empty_oob();
+      } else if (strcmp(argv[1], "--check-so-batch-addr-null") == 0) {
+         check_so_batch_addr_null();
+      } else if (strcmp(argv[1], "--check-so-draw-auto-null") == 0) {
+         check_so_draw_auto_null();
+      } else if (strcmp(argv[1], "--check-so-prims-direct-precond") == 0) {
+         check_so_prims_direct_precond();
+      } else if (strcmp(argv[1], "--check-so-prims-direct-mode") == 0) {
+         check_so_prims_direct_mode();
       } else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 2;
@@ -815,6 +1144,14 @@ main(int argc, char **argv)
    check_dangling_vs_and_vb_ref();
    check_failed_map_preserves_so();
    check_bounds_and_zero_alloc();
+   check_so_target_bounds();
+   check_so_set_targets_null();
+   check_so_create_destroy_null();
+   check_so_batch_addr_empty_oob();
+   check_so_batch_addr_null();
+   check_so_draw_auto_null();
+   check_so_prims_direct_precond();
+   check_so_prims_direct_mode();
 
    printf("%s: M5 CPU transform feedback ok\n", chip);
    return 0;
