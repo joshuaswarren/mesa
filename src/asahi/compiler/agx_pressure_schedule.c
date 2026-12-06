@@ -5090,7 +5090,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             agx_instr *cloned =
                remat_clone_instr(&b, orig, next_dst, prev_orig, cur_val);
             /* If an auxiliary constant source died before best_gap_end, clone
-             * it locally right before `cloned` so we never extend its live range. */
+             * it locally right before `cloned` so we never extend its live range.
+             * Rewrite every matching SSA source on `cloned` to the same temp so
+             * tied-operand forms such as fmin/fmax fcmpsel(a, b, a, b, LTN/GTN)
+             * stay tied and do not duplicate the constant materialization. */
             agx_foreach_ssa_src(cloned, cs) {
                const unsigned cv = cloned->src[cs].value;
                if (cv == cur_val.value || cv >= orig_alloc)
@@ -5101,7 +5104,12 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                   agx_builder cb = agx_init_builder(ctx, agx_before_instr(cloned));
                   agx_index ctmp = agx_temp_like(ctx, def_instr[cv]->dest[0]);
                   remat_clone_instr(&cb, def_instr[cv], ctmp, ~0u, agx_null());
-                  cloned->src[cs].value = ctmp.value;
+                  agx_foreach_ssa_src(cloned, cs2) {
+                     if (cloned->src[cs2].value == cv) {
+                        cloned->src[cs2].value = ctmp.value;
+                        cloned->src[cs2].kill = false;
+                     }
+                  }
                }
             }
             prev_orig = orig->dest[0].value;
@@ -5549,6 +5557,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                         if (extended_remat) {
                            agx_foreach_ssa_src(clone, s) {
                               unsigned sv = clone->src[s].value;
+                              if (sv >= orig_alloc)
+                                 continue;
                               agx_instr *def = def_instr[sv];
                               if (!remat_is_imm_or_uniform(ctx, def,
                                                           uniforms_written))
@@ -5557,8 +5567,12 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                                  agx_init_builder(ctx, agx_before_instr(clone));
                               agx_index tmp = agx_temp_like(ctx, def->dest[0]);
                               remat_clone_instr(&cb, def, tmp, ~0u, agx_null());
-                              clone->src[s].value = tmp.value;
-                              clone->src[s].kill = false;
+                              agx_foreach_ssa_src(clone, s2) {
+                                 if (clone->src[s2].value == sv) {
+                                    clone->src[s2].value = tmp.value;
+                                    clone->src[s2].kill = false;
+                                 }
+                              }
                            }
                         }
 
