@@ -1588,6 +1588,245 @@ check_sysval_mixed_64_align_and_straddle(void)
    }
 }
 
+static void
+check_sysval_table_bounds_and_64_align(void)
+{
+   /* Case 1: OOB loads against PARAMS (8B), GRID (12B), and ROOT
+    * (sizeof(struct agx_draw_uniforms)) must be rejected instead of emitting
+    * OOB push ranges, while exact-boundary loads still lower cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_table_bounds");
+
+      nir_def *ok_params = nir_load_sysval_agx(&b, 1, 32,
+                                               .desc_set = AGX_SYSVAL_TABLE_PARAMS,
+                                               .binding = 4);
+      nir_def *bad_params = nir_load_sysval_agx(&b, 1, 32,
+                                                .desc_set = AGX_SYSVAL_TABLE_PARAMS,
+                                                .binding = 8);
+      nir_def *ok_grid = nir_load_sysval_agx(&b, 1, 32,
+                                             .desc_set = AGX_SYSVAL_TABLE_GRID,
+                                             .binding = 8);
+      nir_def *bad_grid = nir_load_sysval_agx(&b, 1, 32,
+                                              .desc_set = AGX_SYSVAL_TABLE_GRID,
+                                              .binding = 12);
+      nir_def *ok_root = nir_load_sysval_agx(
+         &b, 1, 32, .desc_set = AGX_SYSVAL_TABLE_ROOT,
+         .binding = sizeof(struct agx_draw_uniforms) - 4);
+      nir_def *bad_root = nir_load_sysval_agx(
+         &b, 1, 32, .desc_set = AGX_SYSVAL_TABLE_ROOT,
+         .binding = sizeof(struct agx_draw_uniforms));
+
+      nir_def *sum = nir_iadd(&b, ok_params, bad_params);
+      sum = nir_iadd(&b, sum, ok_grid);
+      sum = nir_iadd(&b, sum, bad_grid);
+      sum = nir_iadd(&b, sum, ok_root);
+      sum = nir_iadd(&b, sum, bad_root);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_COMPUTE};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+      nir_validate_shader(b.shader, "sysval_table_bounds");
+
+      for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+         const struct agx_push_range *r = &compiled.push[i];
+         size_t limit = sizeof(struct agx_stage_uniforms);
+         if (r->table == AGX_SYSVAL_TABLE_PARAMS)
+            limit = 2 * sizeof(uint32_t);
+         else if (r->table == AGX_SYSVAL_TABLE_GRID)
+            limit = 3 * sizeof(uint32_t);
+         else if (r->table == AGX_SYSVAL_TABLE_ROOT)
+            limit = sizeof(struct agx_draw_uniforms);
+         CHECK((size_t)r->offset + (size_t)r->length * 2 <= limit);
+      }
+
+      unsigned preambles = 0, sysvals = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble)
+               preambles++;
+            else if (intr->intrinsic == nir_intrinsic_load_sysval_agx)
+               sysvals++;
+         }
+      }
+      CHECK(preambles == 3 && sysvals == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: A 16x64-bit (64-half) load at 4-byte-aligned offset 4 (half 2)
+    * widens to aligned_start=0 under 8-byte alignment (span 66 halfs > 64).
+    * record_loads() must reject it cleanly instead of emitting split ranges
+    * that leave it unlowered. An 8-byte-aligned 16x64-bit load at offset 8
+    * (half 4) must still succeed in one 64-half range. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_64_align_overflow");
+      nir_def *bad64 = nir_load_sysval_agx(&b, 16, 64,
+                                           .desc_set = AGX_SYSVAL_TABLE_CS,
+                                           .binding = 4);
+      nir_store_global(&b, nir_channel(&b, bad64, 0), nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_COMPUTE};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+      CHECK(compiled.push_range_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_64_align_valid");
+      nir_def *ok64 = nir_load_sysval_agx(&b, 16, 64,
+                                          .desc_set = AGX_SYSVAL_TABLE_CS,
+                                          .binding = 8);
+      nir_store_global(&b, nir_channel(&b, ok64, 15), nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_COMPUTE};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+      CHECK(compiled.push_range_count == 1);
+      CHECK(compiled.push[0].offset == 8 && compiled.push[0].length == 64);
+
+      unsigned preambles = 0, sysvals = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble)
+               preambles++;
+            else if (intr->intrinsic == nir_intrinsic_load_sysval_agx)
+               sysvals++;
+         }
+      }
+      CHECK(preambles == 1 && sysvals == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_sysval_uniform_overflow_and_aliasing(void)
+{
+   /* Case 1: uniform_base >= 65536 or near UINT_MAX must not wrap/truncate
+    * into uint16_t push->uniform or exceed AGX_MAX_PUSH_RANGES (512). */
+   const unsigned bad_bases[] = {
+      AGX_MAX_PUSH_RANGES - 2,
+      AGX_MAX_PUSH_RANGES,
+      65536u,
+      UINT32_MAX - 1u,
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(bad_bases); ++k) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_uniform_overflow");
+      nir_def *v = nir_load_sysval_agx(&b, 1, 64,
+                                       .desc_set = AGX_SYSVAL_TABLE_CS,
+                                       .binding = 0);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_COMPUTE};
+      unsigned push_size = 0xdeadbeefu;
+      const bool ok = agx_nir_layout_uniforms(b.shader, &compiled, &push_size,
+                                              bad_bases[k], true);
+      for (unsigned i = 0; i < compiled.push_range_count; ++i) {
+         CHECK((uint32_t)compiled.push[i].uniform +
+                  (uint32_t)compiled.push[i].length <=
+               AGX_MAX_PUSH_RANGES);
+      }
+      CHECK(compiled.push_range_count == 0);
+      if (!ok)
+         CHECK(push_size == 0xdeadbeefu);
+      ralloc_free(b.shader);
+   }
+
+   /* Vertex shader with oversized uniform_base must also fail closed without
+    * truncating ABI uniform offsets to uint16_t. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "sysval_vs_uniform_overflow");
+      nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf,
+                       .io_semantics.location = VARYING_SLOT_POS);
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_VERTEX};
+      unsigned push_size = 0x12345678u;
+      CHECK(!agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 65536u,
+                                     true));
+      CHECK(compiled.push_range_count == 0);
+      CHECK(push_size == 0x12345678u);
+      ralloc_free(b.shader);
+   }
+
+   /* Positive control: exact top of 512-half uniform file (base=508, len=4)
+    * succeeds and lowers cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_uniform_exact_512");
+      nir_def *v = nir_load_sysval_agx(&b, 1, 64,
+                                       .desc_set = AGX_SYSVAL_TABLE_CS,
+                                       .binding = 0);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_COMPUTE};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size,
+                                    AGX_MAX_PUSH_RANGES - 4, true));
+      CHECK(compiled.push_range_count == 1);
+      CHECK(compiled.push[0].uniform == AGX_MAX_PUSH_RANGES - 4);
+      CHECK(compiled.push[0].length == 4);
+      CHECK(push_size == AGX_MAX_PUSH_RANGES);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: Pre-populated OOB compiled->push_range_count > ARRAY_SIZE(push)
+    * must fail closed without OOB reads in find_push_range_containing(). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_oob_push_count");
+      nir_def *v = nir_load_sysval_agx(&b, 1, 32,
+                                       .desc_set = AGX_SYSVAL_TABLE_CS,
+                                       .binding = 0);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x1000));
+
+      struct agx_compiled_shader compiled = {
+         .stage = MESA_SHADER_COMPUTE,
+         .push_range_count = AGX_MAX_PUSH_RANGES + 4,
+      };
+      unsigned push_size = 0xfeedfaceu;
+      CHECK(!agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+      CHECK(push_size == 0xfeedfaceu);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: push_size aliasing compiled must fail closed without clobbering
+    * compiled. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sysval_push_size_alias");
+      nir_def *v = nir_load_sysval_agx(&b, 1, 32,
+                                       .desc_set = AGX_SYSVAL_TABLE_CS,
+                                       .binding = 0);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x1000));
+
+      union {
+         struct agx_compiled_shader compiled;
+         unsigned aliased_push_size;
+      } u;
+      memset(&u, 0, sizeof(u));
+      u.compiled.stage = MESA_SHADER_COMPUTE;
+      u.aliased_push_size = 0x5a5a5a5au;
+      const struct agx_compiled_shader before = u.compiled;
+
+      CHECK(!agx_nir_layout_uniforms(b.shader, &u.compiled,
+                                     &u.aliased_push_size, 0, true));
+      CHECK(memcmp(&u.compiled, &before, sizeof(before)) == 0);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1626,6 +1865,10 @@ main(int argc, char **argv)
          check_sysval_push_cap();
       } else if (strcmp(single, "--check-sysval-mixed-64-align-and-straddle") == 0) {
          check_sysval_mixed_64_align_and_straddle();
+      } else if (strcmp(single, "--check-sysval-table-bounds-and-64-align") == 0) {
+         check_sysval_table_bounds_and_64_align();
+      } else if (strcmp(single, "--check-sysval-uniform-overflow-and-aliasing") == 0) {
+         check_sysval_uniform_overflow_and_aliasing();
       } else {
          fprintf(stderr, "unknown option: %s\n", single);
          return 2;
@@ -1652,6 +1895,8 @@ main(int argc, char **argv)
    check_sysval_orphan_bindless();
    check_sysval_push_cap();
    check_sysval_mixed_64_align_and_straddle();
+   check_sysval_table_bounds_and_64_align();
+   check_sysval_uniform_overflow_and_aliasing();
 
    if (nir_only) {
       glsl_type_singleton_decref();
