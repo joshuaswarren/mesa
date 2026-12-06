@@ -106,6 +106,14 @@ agx_reconverged_mrt_tail(agx_context *ctx)
             if (tile)
                return NULL;
             break;
+         case AGX_OPCODE_STACK_STORE:
+            /* Thread-private scratch and RA spill stores have no pixel-class,
+             * tilebuffer, or cross-invocation side effects, so they may
+             * precede the reconverged colour transaction just like
+             * STACK_LOAD and PUBLISH_TEXTURE_AGX3. */
+            if (tile)
+               return NULL;
+            break;
          case AGX_OPCODE_SAMPLE_MASK_AGX3:
             /* Pure kills do not acquire a pixel class. A testing update
              * acquires and releases class 1 within its own instruction, so
