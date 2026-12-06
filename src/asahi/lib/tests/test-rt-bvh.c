@@ -1669,6 +1669,266 @@ test_gen1_quantization_boundary_cases(void)
    }
 }
 
+static void
+test_null_and_aliasing_safety(void)
+{
+   /* Quantize-axis NULL and aliased output checks. */
+   {
+      uint32_t qmin = 0x55u, qmax = 0xaau;
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 127, 1.0f, 5.0f, NULL, &qmax) &&
+                 qmax == 0xaau,
+              "quantize_axis rejects NULL qmin_out on normal axis");
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 127, 1.0f, 5.0f, &qmin, NULL) &&
+                 qmin == 0x55u,
+              "quantize_axis rejects NULL qmax_out on normal axis");
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 0, 0.0f, 0.0f, NULL, &qmax) &&
+                 qmax == 0xaau,
+              "quantize_axis rejects NULL qmin_out on degenerate axis");
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 0, 0.0f, 0.0f, &qmin, NULL) &&
+                 qmin == 0x55u,
+              "quantize_axis rejects NULL qmax_out on degenerate axis");
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 127, 1.0f, 5.0f, &qmin, &qmin) &&
+                 qmin == 0x55u,
+              "quantize_axis rejects aliased qmin_out and qmax_out");
+      require(!agx_rt_bvh_gen1_quantize_axis(0.0f, 0, 0.0f, 0.0f, &qmin, &qmin) &&
+                 qmin == 0x55u,
+              "quantize_axis rejects aliased outputs on degenerate axis");
+
+      /* Positive boundary controls. */
+      require(agx_rt_bvh_gen1_quantize_axis(0.0f, 127, 1.0f, 5.0f, &qmin, &qmax) &&
+                 qmin == 1u && qmax == 5u,
+              "quantize_axis succeeds with distinct outputs on normal axis");
+      require(agx_rt_bvh_gen1_quantize_axis(0.0f, 0, 0.0f, 0.0f, &qmin, &qmax) &&
+                 qmin == 0u && qmax == 0u,
+              "quantize_axis succeeds with distinct outputs on degenerate axis");
+   }
+
+   /* NULL header guards across Gen1 and Gen5 header accessors. */
+   {
+      require(agx_rt_bvh_gen1_control(NULL) == 0u &&
+                 agx_rt_bvh_gen1_inner_child_count(NULL) == 0u &&
+                 agx_rt_bvh_gen1_leaf_box_count(NULL) == 0u &&
+                 !agx_rt_bvh_gen1_branching_layout_valid(NULL) &&
+                 !agx_rt_bvh_gen1_uses_indexed_leaf_counts(NULL) &&
+                 agx_rt_bvh_gen1_leaf_type(NULL) == 0u &&
+                 agx_rt_bvh_gen1_child_space_slot(NULL) == 0u &&
+                 agx_rt_bvh_gen1_leaf_slot_capacity(NULL) == 0u &&
+                 agx_rt_bvh_gen1_leaf_lane_end(NULL, 0) == 0u &&
+                 agx_rt_bvh_gen1_leaf_count(NULL) == 0u &&
+                 agx_rt_bvh_gen1_leaf_storage_slots(NULL) == 0u &&
+                 agx_rt_bvh_gen1_inner_child_offset(NULL) == 0u,
+              "Gen1 header accessors fail closed on NULL header");
+
+      uint32_t a = 7u, b = 8u, c = 9u;
+      agx_rt_bvh_gen5_qtb_occupancies(NULL, &a, &b, &c);
+      agx_rt_bvh_gen5_qtb_occupancies(NULL, NULL, NULL, NULL);
+      require(a == 0u && b == 0u && c == 0u,
+              "gen5_qtb_occupancies zeroes outputs on NULL header");
+      require(agx_rt_bvh_gen5_config(NULL) == 0u &&
+                 agx_rt_bvh_gen5_inner_child_boundary(NULL) == 0u &&
+                 !agx_rt_bvh_gen5_uses_indexed_leaf_counts(NULL) &&
+                 agx_rt_bvh_gen5_leaf_type(NULL) == 0u &&
+                 agx_rt_bvh_gen5_child_space_slot(NULL) == 0 &&
+                 agx_rt_bvh_gen5_slot(NULL, 0) == 0u &&
+                 agx_rt_bvh_gen5_leaf_count(NULL) == 0u &&
+                 agx_rt_bvh_gen5_inner_slots(NULL) == 0u &&
+                 agx_rt_bvh_gen5_qtb_count(NULL) ==
+                    AGX_RT_BVH_GEN5_INVALID_QTB_COUNT &&
+                 !agx_rt_bvh_gen5_qtb_layout_valid(NULL) &&
+                 agx_rt_bvh_gen5_vrb_size_bytes(NULL) == 0u &&
+                 agx_rt_bvh_gen5_base_slots(NULL) == 0 &&
+                 agx_rt_bvh_gen5_offset_child_qtbs_bytes(NULL) == 0 &&
+                 agx_rt_bvh_gen5_offset_child_hw_leaves_bytes(NULL) == 0 &&
+                 agx_rt_bvh_gen5_offset_vrbs_bytes(NULL) == 0 &&
+                 agx_rt_bvh_gen5_offset_lhb_bytes(NULL) == 0 &&
+                 agx_rt_bvh_gen5_offset_child_leaves_bytes(NULL) == 0,
+              "Gen5 header accessors fail closed on NULL header");
+   }
+
+   /* In-place / aliased AABB and triangle leaf unpacking. */
+   {
+      struct agx_rt_bvh_gen1_hw_aabb_leaf src = {0};
+      src.header = AGX_RT_BVH_GEN1_HW_AABB_LEAF_MARKER | (0x123u << 8);
+      src.minimum[0] = -1.5f;
+      src.minimum[1] = 2.0f;
+      src.minimum[2] = 3.25f;
+      src.maximum[0] = 4.5f;
+      src.maximum[1] = 5.0f;
+      src.maximum[2] = 6.75f;
+      src.packed_ids_and_flags =
+         UINT64_C(0x4000000780000005);
+      src.word36 = 0xdeadbeefu;
+      src.primitive_data_relative_word = UINT64_C(0xffffffffffffff80);
+
+      union {
+         uint8_t raw[sizeof(struct agx_rt_bvh_gen1_hw_aabb_leaf) + 8];
+         struct agx_rt_bvh_gen1_hw_aabb_leaf leaf;
+      } u;
+      memset(&u, 0, sizeof(u));
+      require(agx_rt_bvh_gen1_hw_aabb_leaf_pack(
+                 u.raw, AGX_RT_BVH_GEN1_HW_AABB_LEAF_SIZE, &src),
+              "AABB leaf packs into aliased union");
+      require(agx_rt_bvh_gen1_hw_aabb_leaf_unpack(
+                 u.raw, AGX_RT_BVH_GEN1_HW_AABB_LEAF_SIZE, &u.leaf),
+              "AABB leaf unpacks cleanly in place");
+      require(u.leaf.header == src.header &&
+                 u.leaf.minimum[0] == src.minimum[0] &&
+                 u.leaf.maximum[2] == src.maximum[2] &&
+                 u.leaf.packed_ids_and_flags == src.packed_ids_and_flags &&
+                 u.leaf.word36 == src.word36 &&
+                 u.leaf.primitive_data_relative == -128,
+              "in-place AABB leaf unpack preserves every field");
+
+      /* Partial overlap (packed starts 8 bytes into leaf). */
+      memset(&u, 0, sizeof(u));
+      require(agx_rt_bvh_gen1_hw_aabb_leaf_pack(
+                 u.raw + 8, AGX_RT_BVH_GEN1_HW_AABB_LEAF_SIZE, &src) &&
+                 agx_rt_bvh_gen1_hw_aabb_leaf_unpack(
+                    u.raw + 8, AGX_RT_BVH_GEN1_HW_AABB_LEAF_SIZE, &u.leaf) &&
+                 u.leaf.header == src.header &&
+                 u.leaf.primitive_data_relative == -128,
+              "partially overlapping AABB leaf unpack preserves every field");
+
+      /* Malformed in-place unpack still fails and zeroes leaf. */
+      u.raw[0] = 0x99u;
+      require(!agx_rt_bvh_gen1_hw_aabb_leaf_unpack(
+                 u.raw, AGX_RT_BVH_GEN1_HW_AABB_LEAF_SIZE, &u.leaf),
+              "malformed in-place AABB leaf unpack is rejected");
+      struct agx_rt_bvh_gen1_hw_aabb_leaf zero_aabb = {0};
+      require(memcmp(&u.leaf, &zero_aabb, sizeof(zero_aabb)) == 0,
+              "malformed AABB leaf unpack still zeroes output leaf");
+   }
+
+   {
+      struct agx_rt_bvh_gen1_hw_triangle_leaf src = {0};
+      for (unsigned axis = 0; axis < 3; ++axis)
+         for (unsigned lane = 0; lane < 4; ++lane)
+            src.coordinate[axis][lane] = (float)(axis * 10 + lane + 1);
+      src.geometry_word = 0x12345u;
+      src.primitive_word[0] = 0x222u;
+      src.primitive_word[1] = 0x333u;
+
+      union {
+         uint8_t raw[AGX_RT_BVH_GEN1_HW_TRIANGLE_LEAF_SIZE + 8];
+         struct agx_rt_bvh_gen1_hw_triangle_leaf leaf;
+      } u;
+      memset(&u, 0, sizeof(u));
+      require(agx_rt_bvh_gen1_hw_triangle_leaf_pack(
+                 u.raw, AGX_RT_BVH_GEN1_HW_TRIANGLE_LEAF_SIZE, &src),
+              "triangle leaf packs into aliased union");
+      require(agx_rt_bvh_gen1_hw_triangle_leaf_unpack(
+                 u.raw, AGX_RT_BVH_GEN1_HW_TRIANGLE_LEAF_SIZE, &u.leaf),
+              "triangle leaf unpacks cleanly in place");
+      require(memcmp(&u.leaf, &src, sizeof(src)) == 0,
+              "in-place triangle leaf unpack preserves every field");
+
+      memset(&u, 0, sizeof(u));
+      require(agx_rt_bvh_gen1_hw_triangle_leaf_pack(
+                 u.raw + 8, AGX_RT_BVH_GEN1_HW_TRIANGLE_LEAF_SIZE, &src) &&
+                 agx_rt_bvh_gen1_hw_triangle_leaf_unpack(
+                    u.raw + 8, AGX_RT_BVH_GEN1_HW_TRIANGLE_LEAF_SIZE, &u.leaf) &&
+                 memcmp(&u.leaf, &src, sizeof(src)) == 0,
+              "partially overlapping triangle leaf unpack preserves every field");
+   }
+
+   /* Forward-overlapping Gen1 and Gen5 header unpacks. */
+   {
+      struct {
+         struct agx_rt_bvh_gen1_header hdr;
+         uint64_t tail;
+      } u1;
+      memset(&u1, 0, sizeof(u1));
+      struct agx_rt_bvh_gen1_header expected1;
+      for (unsigned i = 0; i < 8; ++i)
+         expected1.words[i] = UINT64_C(0x1122334455667700) + i;
+      require(agx_rt_bvh_gen1_header_pack(&u1.hdr, sizeof(u1.hdr), &expected1),
+              "Gen1 header packs for overlap test");
+      struct agx_rt_bvh_gen1_header *dst1 =
+         (struct agx_rt_bvh_gen1_header *)&u1.hdr.words[1];
+      require(agx_rt_bvh_gen1_header_unpack(&u1.hdr, dst1) &&
+                 memcmp(dst1, &expected1, sizeof(expected1)) == 0,
+              "forward-overlapping Gen1 header unpack preserves all eight words");
+
+      struct {
+         struct agx_rt_bvh_gen5_header hdr;
+         uint64_t tail;
+      } u5;
+      memset(&u5, 0, sizeof(u5));
+      struct agx_rt_bvh_gen5_header expected5;
+      uint8_t *raw5 = (uint8_t *)&u5.hdr;
+      for (unsigned i = 0; i < 8; ++i) {
+         expected5.words[i] = UINT64_C(0x8877665544332200) + i;
+         agx_store_le64(raw5 + i * 8, expected5.words[i]);
+      }
+      struct agx_rt_bvh_gen5_header *dst5 =
+         (struct agx_rt_bvh_gen5_header *)&u5.hdr.words[1];
+      require(agx_rt_bvh_gen5_header_unpack(&u5.hdr, dst5) &&
+                 memcmp(dst5, &expected5, sizeof(expected5)) == 0,
+              "forward-overlapping Gen5 header unpack preserves all eight words");
+   }
+
+   /* Overlapping quantization-frame pack/unpack. */
+   {
+      union {
+         struct agx_rt_bvh_gen1_header hdr;
+         struct agx_rt_bvh_gen1_quantization_frame frame;
+      } u;
+      memset(&u, 0, sizeof(u));
+      u.frame.origin[0] = -4.0f;
+      u.frame.origin[1] = 2.0f;
+      u.frame.origin[2] = 8.0f;
+      u.frame.exponent[0] = 127;
+      u.frame.exponent[1] = 128;
+      u.frame.exponent[2] = 129;
+      const struct agx_rt_bvh_gen1_quantization_frame ref = u.frame;
+      require(agx_rt_bvh_gen1_quantization_frame_pack(&u.hdr, &u.frame),
+              "overlapping quantization_frame_pack succeeds");
+      require(agx_rt_bvh_gen1_quantization_frame_unpack(&u.hdr, &u.frame),
+              "overlapping quantization_frame_unpack succeeds");
+      require(u.frame.origin[0] == ref.origin[0] &&
+                 u.frame.origin[1] == ref.origin[1] &&
+                 u.frame.origin[2] == ref.origin[2] &&
+                 u.frame.exponent[0] == ref.exponent[0] &&
+                 u.frame.exponent[1] == ref.exponent[1] &&
+                 u.frame.exponent[2] == ref.exponent[2],
+              "overlapping quantization_frame pack/unpack preserves origin and exponents");
+   }
+
+   /* Overlapping minimum/maximum outputs in child_bounds and node_bounds. */
+   {
+      struct agx_rt_bvh_gen1_header header = {0};
+      header.words[0] = (uint64_t)127u << 8;
+      header.words[4] = ((uint64_t)127u << 8) | 127u;
+      struct agx_rt_bvh_gen1_quantized_bounds bounds = {{1, 2, 3, 10, 20, 30}};
+      require(agx_rt_bvh_gen1_header_set_quantized_child_bounds(&header, 0,
+                                                                &bounds),
+              "setup child bounds for alias check");
+
+      float buf[6] = {-1.0f, -2.0f, -3.0f, -4.0f, -5.0f, -6.0f};
+      const float saved[6] = {-1.0f, -2.0f, -3.0f, -4.0f, -5.0f, -6.0f};
+      require(!agx_rt_bvh_gen1_child_bounds(&header, 0, buf, buf) &&
+                 !agx_rt_bvh_gen1_child_bounds(&header, 0, buf, buf + 1) &&
+                 !agx_rt_bvh_gen1_child_bounds(&header, 0, buf + 1, buf) &&
+                 memcmp(buf, saved, sizeof(buf)) == 0,
+              "child_bounds rejects overlapping minimum/maximum without writing");
+      require(!agx_rt_bvh_gen1_node_bounds(&header, buf, buf) &&
+                 !agx_rt_bvh_gen1_node_bounds(&header, buf, buf + 2) &&
+                 !agx_rt_bvh_gen1_node_bounds(&header, buf + 2, buf) &&
+                 memcmp(buf, saved, sizeof(buf)) == 0,
+              "node_bounds rejects overlapping minimum/maximum without writing");
+
+      /* Positive boundary: adjacent non-overlapping minimum[0..2] and maximum[3..5]. */
+      require(agx_rt_bvh_gen1_child_bounds(&header, 0, buf, buf + 3) &&
+                 buf[0] == 1.0f && buf[1] == 2.0f && buf[2] == 3.0f &&
+                 buf[3] == 10.0f && buf[4] == 20.0f && buf[5] == 30.0f,
+              "child_bounds accepts adjacent non-overlapping outputs");
+      require(agx_rt_bvh_gen1_node_bounds(&header, buf, buf + 3) &&
+                 buf[0] == 0.0f && buf[1] == 0.0f && buf[2] == 0.0f &&
+                 buf[3] == 128.0f && buf[4] == 128.0f && buf[5] == 128.0f,
+              "node_bounds accepts adjacent non-overlapping outputs");
+   }
+}
+
 int
 main(void)
 {
@@ -1701,6 +1961,7 @@ main(void)
    test_gen3_qtb_type0_vertices();
    test_gen3_qtb_type2_vertices();
    test_gen3_qtb_native_frames();
+   test_null_and_aliasing_safety();
 
    printf("agx_rt_bvh: PASS (%u checks)\n", checks);
    return 0;
