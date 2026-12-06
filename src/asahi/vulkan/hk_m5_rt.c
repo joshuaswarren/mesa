@@ -60,6 +60,8 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 bool
 hk_m5_rt_supported(const struct agx_device *dev)
 {
+   if (!dev)
+      return false;
    return agx_chip_g17_m5(dev->chip) &&
           agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
@@ -271,6 +273,8 @@ rt_emit_return_token(nir_builder *b, nir_def *s1_base, nir_def *slane,
 nir_shader *
 hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_tri_cb");
@@ -573,6 +577,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 nir_shader *
 hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_aabb_cb");
@@ -740,6 +746,8 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
 nir_shader *
 hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
 {
+   if (!rt)
+      return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options,
                                                   "m5_rt_nop_cb");
@@ -772,11 +780,46 @@ hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt)
    return b.shader;
 }
 
+static bool
+hk_m5_rt_code_reserve(const struct hk_m5_rt *rt, uint32_t size,
+                      uint32_t *at_out, uint8_t **map_out, uint64_t *va_out)
+{
+   if (!rt || !rt->code || !rt->code->va || size == 0)
+      return false;
+
+   const uint64_t code_limit = MIN2((uint64_t)HK_M5_RT_CODE_B, rt->code->size);
+   if (rt->code_used > code_limit ||
+       rt->code_used > UINT32_MAX - (HK_M5_RT_CODE_ALIGN - 1u))
+      return false;
+
+   const uint32_t at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
+   if (at > code_limit || size > code_limit - at)
+      return false;
+   if (rt->code->va->addr > UINT64_MAX - at ||
+       size > UINT64_MAX - (rt->code->va->addr + at))
+      return false;
+
+   uint8_t *map = agx_bo_map(rt->code);
+   if (!map)
+      return false;
+
+   *at_out = at;
+   *map_out = map;
+   *va_out = rt->code->va->addr + at;
+   return true;
+}
+
 bool
 hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
                         struct hk_m5_rt_program *out)
 {
+   if (!dev || !nir || !out)
+      return false;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
+   if (!rt->code || !rt->code->va || !agx_bo_map(rt->code))
+      return false;
+
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(&dev->dev),
       .no_preamble = true,
@@ -799,16 +842,19 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
       return false;
    }
 
-   const unsigned size = part.info.main_size;
-   const unsigned at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
-   bool ok = size && part.info.main_offset + size <= part.info.binary_size &&
-             at + size <= HK_M5_RT_CODE_B;
+   const uint32_t size = part.info.main_size;
+   const uint32_t main_off = part.info.main_offset;
+   uint32_t at = 0;
+   uint8_t *code_map = NULL;
+   uint64_t code_va = 0;
+   bool ok = part.binary && size && main_off <= part.info.binary_size &&
+             size <= part.info.binary_size - main_off &&
+             hk_m5_rt_code_reserve(rt, size, &at, &code_map, &code_va);
    if (ok) {
-      memcpy((uint8_t *)agx_bo_map(rt->code) + at,
-             (const uint8_t *)part.binary + part.info.main_offset, size);
+      memcpy(code_map + at, (const uint8_t *)part.binary + main_off, size);
       rt->code_used = at + size;
       *out = (struct hk_m5_rt_program){
-         .va = rt->code->va->addr + at,
+         .va = code_va,
          .size = size,
          .nr_gprs = part.info.nr_gprs,
          .staging_known = part.info.agx3_staging_known,
@@ -822,10 +868,18 @@ hk_m5_rt_upload_program(struct hk_device *dev, nir_shader *nir,
 uint64_t
 hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body)
 {
+   if (!dev || !body || !body->size)
+      return 0;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
-   const unsigned at = ALIGN_POT(rt->code_used, HK_M5_RT_CODE_ALIGN);
+   uint32_t at = 0;
+   uint8_t *code_map = NULL;
+   uint64_t program_va = 0;
+   if (!hk_m5_rt_code_reserve(rt, 1u, &at, &code_map, &program_va))
+      return 0;
+
    const struct agx3_g17p_graphics_program_desc desc = {
-      .program_va = rt->code->va->addr + at,
+      .program_va = program_va,
       .shader_va = body->va,
       .shader_binary_size = body->size,
       .nr_gprs = body->nr_gprs,
@@ -835,11 +889,12 @@ hk_m5_rt_upload_entry(struct hk_device *dev, const struct hk_m5_rt_program *body
    };
    struct agx3_g17p_graphics_program program;
    if (!agx3_g17g_compute_program_generate(dev->dev.chip, &desc, &program) ||
-       at + program.length > HK_M5_RT_CODE_B)
+       !program.length ||
+       !hk_m5_rt_code_reserve(rt, program.length, &at, &code_map, &program_va))
       return 0;
-   memcpy((uint8_t *)agx_bo_map(rt->code) + at, program.bytes, program.length);
+   memcpy(code_map + at, program.bytes, program.length);
    rt->code_used = at + program.length;
-   return desc.program_va;
+   return program_va;
 }
 
 static bool
@@ -906,6 +961,9 @@ hk_m5_rt_init_table(struct hk_device *dev)
 VkResult
 hk_m5_rt_init(struct hk_device *dev)
 {
+   if (!dev)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
    memset(rt, 0, sizeof(*rt));
    if (!hk_m5_rt_supported(&dev->dev))
@@ -955,6 +1013,11 @@ hk_m5_rt_init(struct hk_device *dev)
       agx_bo_create(&dev->dev, 4096, 4096, AGX_BO_WRITEBACK,
                     "M5 RT AS table uniform");
    if (!rt->pool || !rt->code || !rt->as_table_uniform ||
+       !rt->pool->va || !rt->code->va || !rt->as_table_uniform->va ||
+       rt->pool->size < rt->pool_B || rt->code->size < HK_M5_RT_CODE_B ||
+       rt->as_table_uniform->size < 4096u ||
+       rt->code->va->addr > UINT64_MAX - HK_M5_RT_CODE_B ||
+       rt->as_table_uniform->va->addr > UINT64_MAX - 4096u ||
        !agx_bo_map(rt->pool) || !agx_bo_map(rt->code) ||
        !agx_bo_map(rt->as_table_uniform)) {
       hk_m5_rt_finish(dev);
@@ -980,6 +1043,9 @@ hk_m5_rt_init(struct hk_device *dev)
 void
 hk_m5_rt_finish(struct hk_device *dev)
 {
+   if (!dev)
+      return;
+
    struct hk_m5_rt *rt = &dev->m5_rt;
    agx_bo_unreference(&dev->dev, rt->pool);
    agx_bo_unreference(&dev->dev, rt->code);
@@ -991,8 +1057,13 @@ void
 hk_m5_rt_fill_compute(const struct hk_device *dev,
                       struct drm_asahi_cmd_compute_with_prior *cmd)
 {
+   if (!dev || !cmd)
+      return;
+
    const struct hk_m5_rt *rt = &dev->m5_rt;
-   assert(rt->enabled);
+   if (!rt->enabled || !rt->pool || !rt->pool->va)
+      return;
+
    cmd->scs_layout = rt->scs_layout;
    cmd->cdm_auxiliary_allocation = rt->auxiliary_pages;
    cmd->intersection_pool = rt->pool->va->addr;

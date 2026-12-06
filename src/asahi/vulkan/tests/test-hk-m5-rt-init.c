@@ -40,7 +40,19 @@ static unsigned fake_bo_calls;
 static unsigned fake_bo_live;
 static unsigned fail_alloc_at;
 static unsigned fail_map_at;
+static unsigned fail_va_at;
+static unsigned high_va_at;
 static bool fail_compile;
+
+enum fake_compile_mode {
+   FAKE_COMPILE_REAL = 0,
+   FAKE_COMPILE_FAIL,
+   FAKE_COMPILE_WRAP_MAIN_OFFSET,
+   FAKE_COMPILE_NULL_BINARY,
+   FAKE_COMPILE_SYNTH_SIZE,
+};
+static enum fake_compile_mode compile_mode;
+static uint32_t synth_main_size;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
@@ -59,7 +71,11 @@ reset_fakes(unsigned alloc_fail, unsigned map_fail, bool compile_fail)
    fake_bo_calls = 0;
    fail_alloc_at = alloc_fail;
    fail_map_at = map_fail;
+   fail_va_at = 0;
+   high_va_at = 0;
    fail_compile = compile_fail;
+   compile_mode = compile_fail ? FAKE_COMPILE_FAIL : FAKE_COMPILE_REAL;
+   synth_main_size = 0;
 }
 
 struct agx_bo *
@@ -77,10 +93,12 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    memset(slot, 0, sizeof(*slot));
 
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
-   slot->va.addr = (uint64_t)call * 0x1000000u;
+   slot->va.addr = (high_va_at && call == high_va_at)
+                      ? (UINT64_MAX - 32u)
+                      : (uint64_t)call * 0x1000000u;
    slot->va.size_B = alloc_size;
    slot->bo.dev = dev;
-   slot->bo.va = &slot->va;
+   slot->bo.va = (fail_va_at && call == fail_va_at) ? NULL : &slot->va;
    slot->bo.size = alloc_size;
    slot->bo.flags = flags | AGX_BO_HOST_PTR;
    if (!fail_map_at || call != fail_map_at) {
@@ -117,8 +135,38 @@ bool
 __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                               struct agx_shader_part *out)
 {
-   if (fail_compile)
+   if (fail_compile || compile_mode == FAKE_COMPILE_FAIL)
       return false;
+   if (compile_mode == FAKE_COMPILE_WRAP_MAIN_OFFSET) {
+      memset(out, 0, sizeof(*out));
+      out->binary = calloc(1, 64);
+      CHECK(out->binary != NULL);
+      out->info.binary_size = 64;
+      out->info.main_offset = 0xfffffff0u;
+      out->info.main_size = 32;
+      out->info.nr_gprs = 4;
+      return true;
+   }
+   if (compile_mode == FAKE_COMPILE_NULL_BINARY) {
+      memset(out, 0, sizeof(*out));
+      out->binary = NULL;
+      out->info.binary_size = 64;
+      out->info.main_offset = 0;
+      out->info.main_size = 64;
+      out->info.nr_gprs = 4;
+      return true;
+   }
+   if (compile_mode == FAKE_COMPILE_SYNTH_SIZE) {
+      memset(out, 0, sizeof(*out));
+      out->binary = calloc(1, synth_main_size);
+      CHECK(out->binary != NULL);
+      memset(out->binary, 0x5a, synth_main_size);
+      out->info.binary_size = synth_main_size;
+      out->info.main_offset = 0;
+      out->info.main_size = synth_main_size;
+      out->info.nr_gprs = 4;
+      return true;
+   }
    return __real_agx_compile_shader_nir(nir, key, out);
 }
 
@@ -134,10 +182,210 @@ init_m5_dev(struct hk_device *dev, bool compute_resources, bool rt_pipeline)
    dev->vk.enabled_features.rayTracingPipeline = rt_pipeline;
 }
 
+static void
+check_m5_rt_upload_overflow(void)
+{
+   struct hk_device dev;
+   reset_fakes(0, 0, false);
+   init_m5_dev(&dev, true, true);
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
+   CHECK(dev.m5_rt.enabled);
+
+   uint8_t *code_map = agx_bo_map(dev.m5_rt.code);
+   CHECK(code_map != NULL);
+   uint8_t saved_head[64];
+   memcpy(saved_head, code_map, sizeof(saved_head));
+
+   /* 1. main_offset + main_size 32-bit wraparound must be rejected cleanly
+    * without reading past part.binary. */
+   nir_shader *nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   struct hk_m5_rt_program out = {.va = 0xdeadbeefULL, .size = 0x1234u};
+   const uint32_t saved_used = dev.m5_rt.code_used;
+   compile_mode = FAKE_COMPILE_WRAP_MAIN_OFFSET;
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == saved_used);
+   CHECK(out.va == 0xdeadbeefULL && out.size == 0x1234u);
+   ralloc_free(nop_nir);
+
+   /* 2. Non-zero main_size with NULL part.binary must be rejected cleanly. */
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   compile_mode = FAKE_COMPILE_NULL_BINARY;
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == saved_used);
+   CHECK(out.va == 0xdeadbeefULL && out.size == 0x1234u);
+   ralloc_free(nop_nir);
+
+   /* 3. code_used near UINT32_MAX must NOT wrap ALIGN_POT() to 0 and overwrite
+    * existing intersection code at offset 0. */
+   dev.m5_rt.code_used = UINT32_MAX - 16u;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   compile_mode = FAKE_COMPILE_SYNTH_SIZE;
+   synth_main_size = 64;
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == UINT32_MAX - 16u);
+   CHECK(memcmp(code_map, saved_head, sizeof(saved_head)) == 0);
+   ralloc_free(nop_nir);
+
+   /* 4. at + size 32-bit wraparound must NOT pass <= HK_M5_RT_CODE_B. */
+   dev.m5_rt.code_used = 0xffffffc0u;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   compile_mode = FAKE_COMPILE_SYNTH_SIZE;
+   synth_main_size = 0x80u;
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == 0xffffffc0u);
+   ralloc_free(nop_nir);
+
+   /* 5. hk_m5_rt_upload_entry() must reject wrapping/OOB code_used and never
+    * overwrite offset 0. Compile a real nop body first so entry generation
+    * succeeds on the valid path below. */
+   dev.m5_rt.code_used = saved_used;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   compile_mode = FAKE_COMPILE_REAL;
+   struct hk_m5_rt_program valid_body = {0};
+   CHECK(hk_m5_rt_upload_program(&dev, nop_nir, &valid_body));
+   ralloc_free(nop_nir);
+   const uint32_t after_real_used = dev.m5_rt.code_used;
+   memcpy(saved_head, code_map, sizeof(saved_head));
+
+   dev.m5_rt.code_used = UINT32_MAX - 16u;
+   CHECK(hk_m5_rt_upload_entry(&dev, &valid_body) == 0);
+   CHECK(dev.m5_rt.code_used == UINT32_MAX - 16u);
+   CHECK(memcmp(code_map, saved_head, sizeof(saved_head)) == 0);
+
+   dev.m5_rt.code_used = HK_M5_RT_CODE_B;
+   CHECK(hk_m5_rt_upload_entry(&dev, &valid_body) == 0);
+   CHECK(dev.m5_rt.code_used == HK_M5_RT_CODE_B);
+
+   /* 6. Positive boundary controls: exact fit at end of HK_M5_RT_CODE_B
+    * succeeds; 1 byte tighter fails cleanly without moving code_used. */
+   dev.m5_rt.code_used = HK_M5_RT_CODE_B - 64u;
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   compile_mode = FAKE_COMPILE_SYNTH_SIZE;
+   synth_main_size = 64;
+   CHECK(hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == HK_M5_RT_CODE_B);
+   CHECK(out.va == dev.m5_rt.code->va->addr + HK_M5_RT_CODE_B - 64u);
+   CHECK(out.size == 64);
+   ralloc_free(nop_nir);
+
+   /* One more byte past the exact fit must be rejected. */
+   nop_nir = hk_m5_rt_build_nop_program(&dev.m5_rt);
+   CHECK(nop_nir != NULL);
+   synth_main_size = 64;
+   CHECK(!hk_m5_rt_upload_program(&dev, nop_nir, &out));
+   CHECK(dev.m5_rt.code_used == HK_M5_RT_CODE_B);
+   ralloc_free(nop_nir);
+
+   /* Valid entry upload at exact remaining room. */
+   dev.m5_rt.code_used = after_real_used;
+   compile_mode = FAKE_COMPILE_REAL;
+   const uint64_t entry_va = hk_m5_rt_upload_entry(&dev, &valid_body);
+   CHECK(entry_va == dev.m5_rt.code->va->addr +
+                        ALIGN_POT(after_real_used, HK_M5_RT_CODE_ALIGN));
+   CHECK(dev.m5_rt.code_used > ALIGN_POT(after_real_used, HK_M5_RT_CODE_ALIGN));
+
+   hk_m5_rt_finish(&dev);
+   CHECK(fake_bo_live == 0);
+}
+
+static void
+check_m5_rt_init_va_and_nulls(void)
+{
+   struct hk_device dev;
+
+   /* NULL pointer guards on public entry points. */
+   CHECK(!hk_m5_rt_supported(NULL));
+   CHECK(hk_m5_rt_init(NULL) == VK_ERROR_INITIALIZATION_FAILED);
+   hk_m5_rt_finish(NULL);
+   CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
+   CHECK(hk_m5_rt_build_aabb_program(NULL) == NULL);
+   CHECK(hk_m5_rt_build_nop_program(NULL) == NULL);
+
+   struct hk_m5_rt_program prog = {0};
+   CHECK(!hk_m5_rt_upload_program(NULL, NULL, &prog));
+   CHECK(hk_m5_rt_upload_entry(NULL, &prog) == 0);
+
+   struct drm_asahi_cmd_compute_with_prior cmd;
+   memset(&cmd, 0xa5, sizeof(cmd));
+   struct drm_asahi_cmd_compute_with_prior cmd_orig = cmd;
+   hk_m5_rt_fill_compute(NULL, &cmd);
+   CHECK(memcmp(&cmd, &cmd_orig, sizeof(cmd)) == 0);
+
+   /* Disabled RT must not abort or corrupt cmd in hk_m5_rt_fill_compute(). */
+   init_m5_dev(&dev, true, false);
+   hk_m5_rt_fill_compute(&dev, &cmd);
+   CHECK(memcmp(&cmd, &cmd_orig, sizeof(cmd)) == 0);
+   hk_m5_rt_fill_compute(&dev, NULL);
+
+   /* Upload helpers with uninitialized rt->code must fail cleanly. */
+   CHECK(!hk_m5_rt_upload_program(&dev, NULL, &prog));
+   CHECK(hk_m5_rt_upload_entry(&dev, &prog) == 0);
+   CHECK(hk_m5_rt_upload_entry(&dev, NULL) == 0);
+
+   /* BOs missing a VA mapping on any of the 3 allocations must fail cleanly
+    * and release every allocated BO without crashing. */
+   for (unsigned rt_pipe = 0; rt_pipe < 2; ++rt_pipe) {
+      const VkResult expected =
+         rt_pipe ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+      for (unsigned which = 1; which <= 3; ++which) {
+         reset_fakes(0, 0, false);
+         fail_va_at = which;
+         init_m5_dev(&dev, true, rt_pipe != 0);
+         CHECK(hk_m5_rt_init(&dev) == expected);
+         CHECK(!dev.m5_rt.enabled);
+         CHECK(fake_bo_live == 0);
+      }
+
+      /* BO VA near UINT64_MAX causing VA span wraparound on code/uniform. */
+      for (unsigned which = 2; which <= 3; ++which) {
+         reset_fakes(0, 0, false);
+         high_va_at = which;
+         init_m5_dev(&dev, true, rt_pipe != 0);
+         CHECK(hk_m5_rt_init(&dev) == expected);
+         CHECK(!dev.m5_rt.enabled);
+         CHECK(fake_bo_live == 0);
+      }
+   }
+
+   /* Positive control: valid init populates cmd fields via fill_compute(). */
+   reset_fakes(0, 0, false);
+   init_m5_dev(&dev, true, true);
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
+   CHECK(dev.m5_rt.enabled);
+   memset(&cmd, 0, sizeof(cmd));
+   hk_m5_rt_fill_compute(&dev, &cmd);
+   CHECK(cmd.scs_layout == dev.m5_rt.scs_layout);
+   CHECK(cmd.cdm_auxiliary_allocation == dev.m5_rt.auxiliary_pages);
+   CHECK(cmd.intersection_pool == dev.m5_rt.pool->va->addr);
+   CHECK(cmd.intersection_pool_bytes == HK_M5_RT_POOL_B);
+   CHECK(cmd.intersection_first == HK_M5_RT_FIRST_BLOCK);
+   CHECK(cmd.intersection_count == HK_M5_RT_BLOCKS);
+   CHECK(cmd.intersection_default_program == dev.m5_rt.default_program);
+   CHECK(cmd.intersection_default_control == HK_M5_RT_DEFAULT_CTRL);
+   hk_m5_rt_finish(&dev);
+   CHECK(fake_bo_live == 0);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc > 1 && !strcmp(argv[1], "--check-m5-rt-upload-overflow")) {
+      check_m5_rt_upload_overflow();
+      glsl_type_singleton_decref();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-m5-rt-init-va-and-nulls")) {
+      check_m5_rt_init_va_and_nulls();
+      glsl_type_singleton_decref();
+      return 0;
+   }
    struct hk_device dev;
 
    /* Without COMPUTE_RESOURCES the M5 intersector is unsupported and init is a
@@ -185,6 +433,9 @@ main(void)
    hk_m5_rt_finish(&dev);
    CHECK(!dev.m5_rt.enabled);
    CHECK(fake_bo_live == 0);
+
+   check_m5_rt_upload_overflow();
+   check_m5_rt_init_va_and_nulls();
 
    glsl_type_singleton_decref();
    printf("m5 rt init: ok\n");

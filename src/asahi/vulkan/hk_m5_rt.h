@@ -185,7 +185,9 @@ struct hk_m5_rt {
 static inline uint32_t
 hk_m5_rt_window_threads(const struct hk_m5_rt *rt)
 {
-   return rt->enabled ? rt->layout.cliques * HK_M5_RT_CLIQUE_THREADS : 0;
+   if (!rt || !rt->enabled || !rt->layout.cliques || rt->layout.cliques > 0xffu)
+      return 0;
+   return rt->layout.cliques * HK_M5_RT_CLIQUE_THREADS;
 }
 
 /* Whether a compute command keeps every workgroup inside the SCS window
@@ -215,10 +217,13 @@ bool hk_m5_rt_supported(const struct agx_device *dev);
 static inline uint64_t
 hk_m5_rt_pack_layout(const struct hk_m5_rt_layout *l)
 {
-   return (uint64_t)(l->depth & 0xffff) | ((uint64_t)(l->levels & 0xff) << 16) |
-          ((uint64_t)(l->cliques & 0xff) << 24) |
-          ((uint64_t)(l->user_B & 0xffff) << 32) |
-          ((uint64_t)(l->driver_B & 0xffff) << 48);
+   if (!l || !l->cliques || l->cliques > 0xffu || l->levels > 0xffu ||
+       l->depth > 0xffffu || l->user_B > 0xffffu || l->driver_B > 0xffffu)
+      return 0;
+
+   return (uint64_t)l->depth | ((uint64_t)l->levels << 16) |
+          ((uint64_t)l->cliques << 24) | ((uint64_t)l->user_B << 32) |
+          ((uint64_t)l->driver_B << 48);
 }
 
 static inline bool
@@ -244,9 +249,12 @@ hk_m5_rt_layout_ends(uint64_t packed, uint32_t *stacks_end,
    if (total > UINT32_MAX)
       return false;
 
-   *stacks_end = (uint32_t)stacks;
-   *driver_end = (uint32_t)driver;
-   *total_B = (uint32_t)total;
+   if (stacks_end)
+      *stacks_end = (uint32_t)stacks;
+   if (driver_end)
+      *driver_end = (uint32_t)driver;
+   if (total_B)
+      *total_B = (uint32_t)total;
    return true;
 }
 
