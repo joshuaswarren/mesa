@@ -373,6 +373,209 @@ test_disk_cache_validation(struct pipe_screen *pscreen, const char *submode)
       CHECK(bad == NULL);
    }
 
+   /* 6. Storing a geometry shader with NULL pre_gs must not crash. */
+   if (!submode || strcmp(submode, "cache-store-null-pre-gs") == 0) {
+      struct agx_uncompiled_shader gs_so = {
+         .type = MESA_SHADER_GEOMETRY,
+      };
+      memset(gs_so.nir_blake3, 0x31, sizeof(gs_so.nir_blake3));
+      struct agx_compiled_shader gs_bad = {
+         .stage = MESA_SHADER_GEOMETRY,
+         .so = &gs_so,
+         .pre_gs = NULL,
+      };
+      gs_bad.b.info.binary_size = sizeof(code);
+      gs_bad.b.binary = code;
+
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &gs_so, &key, &gs_bad);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+   }
+
+   /* 7. Storing a shader whose binary pointer is NULL despite non-zero
+    * binary_size must fail cleanly instead of memcpy(dst, NULL, size). */
+   if (!submode || strcmp(submode, "cache-store-null-binary") == 0) {
+      struct agx_compiled_shader bad = orig;
+      bad.b.binary = NULL;
+
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &so, &key, &bad);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+   }
+
+   /* 8. Storing a shader with non-zero inline_blend_nir_size and NULL
+    * inline_blend_nir must fail cleanly instead of crashing. */
+   if (!submode || strcmp(submode, "cache-store-null-inline-nir") == 0) {
+      struct agx_compiled_shader bad = orig;
+      bad.inline_blend_nir_size = 16;
+      bad.inline_blend_nir = NULL;
+
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &so, &key, &bad);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+   }
+
+   /* 9. Storing a failed shader (or failed GS sub-shader) must not poison the
+    * persistent disk cache (since `failed` is not serialized). */
+   if (!submode || strcmp(submode, "cache-store-failed") == 0) {
+      struct agx_compiled_shader bad = orig;
+      bad.failed = true;
+
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &so, &key, &bad);
+      disk_cache_wait_for_idle(cache);
+      struct agx_compiled_shader *hit_failed =
+         agx_disk_cache_retrieve(screen, &so, &key);
+      if (hit_failed)
+         destroy_cached_shader_test(&screen->dev, hit_failed);
+      CHECK(!mem_cache.valid && hit_failed == NULL);
+   }
+
+   /* 10. NULL arguments to store/retrieve must be rejected cleanly. */
+   if (!submode || strcmp(submode, "cache-store-null-args") == 0) {
+      mem_cache_clear();
+      agx_disk_cache_store(cache, NULL, &key, &orig);
+      agx_disk_cache_store(cache, &so, NULL, &orig);
+      agx_disk_cache_store(cache, &so, &key, NULL);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+      CHECK(agx_disk_cache_retrieve(NULL, &so, &key) == NULL);
+      CHECK(agx_disk_cache_retrieve(screen, NULL, &key) == NULL);
+      CHECK(agx_disk_cache_retrieve(screen, &so, NULL) == NULL);
+   }
+
+   /* 11. Corrupted stage byte (>= MESA_SHADER_STAGES or mismatched root stage)
+    * must be rejected before AGX_SYSVAL_STAGE(binary->stage) indexes OOB. */
+   if (!submode || strcmp(submode, "cache-bad-stage") == 0) {
+      uint8_t *corrupt = malloc(raw_size);
+      CHECK(corrupt != NULL);
+      memcpy(corrupt, raw, raw_size);
+      corrupt[0] = 0xff;
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      struct agx_compiled_shader *bad =
+         agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      corrupt[0] = MESA_SHADER_VERTEX;
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      free(corrupt);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Signed negative MESA_SHADER_NONE (-1) must be rejected on both
+       * store (root and GS sub-shader) and retrieve. */
+      struct agx_uncompiled_shader neg_so = so;
+      neg_so.type = MESA_SHADER_NONE;
+      struct agx_compiled_shader neg_bin = orig;
+      neg_bin.stage = MESA_SHADER_NONE;
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &neg_so, &key, &neg_bin);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+      CHECK(agx_disk_cache_retrieve(screen, &neg_so, &key) == NULL);
+
+      struct agx_uncompiled_shader gs_neg_so = so;
+      gs_neg_so.type = MESA_SHADER_GEOMETRY;
+      struct agx_compiled_shader gs_neg_pre = orig;
+      gs_neg_pre.stage = MESA_SHADER_NONE;
+      struct agx_compiled_shader gs_neg_bin = orig;
+      gs_neg_bin.stage = MESA_SHADER_GEOMETRY;
+      gs_neg_bin.pre_gs = &gs_neg_pre;
+      mem_cache_clear();
+      agx_disk_cache_store(cache, &gs_neg_so, &key, &gs_neg_bin);
+      disk_cache_wait_for_idle(cache);
+      CHECK(!mem_cache.valid);
+   }
+
+   /* 12. Corrupted push range (OOB table or offset+length past table size)
+    * must be rejected on retrieve instead of crashing later in uniform upload. */
+   if (!submode || strcmp(submode, "cache-bad-push-range") == 0) {
+      const size_t push_tail =
+         2 * sizeof(struct agx_push_range) + sizeof(uint32_t);
+      const size_t push_off = raw_size - push_tail;
+      uint8_t *corrupt = malloc(raw_size);
+      CHECK(corrupt != NULL);
+
+      /* Case A: table >= AGX_NUM_SYSVAL_TABLES */
+      memcpy(corrupt, raw, raw_size);
+      struct agx_push_range bad_pr = orig.push[0];
+      bad_pr.table = AGX_NUM_SYSVAL_TABLES + 7;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      struct agx_compiled_shader *bad =
+         agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Case B: ROOT push range extending past sizeof(struct agx_draw_uniforms) */
+      memcpy(corrupt, raw, raw_size);
+      bad_pr = orig.push[0];
+      bad_pr.table = AGX_SYSVAL_TABLE_ROOT;
+      bad_pr.offset = (uint16_t)sizeof(struct agx_draw_uniforms);
+      bad_pr.length = 8;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Case C: push->uniform + push->length exceeding 512-half uniform file */
+      memcpy(corrupt, raw, raw_size);
+      bad_pr = orig.push[0];
+      bad_pr.uniform = AGX_MAX_PUSH_RANGES - 12;
+      bad_pr.length = 20;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+
+      /* Case D: push->uniform == AGX_MAX_PUSH_RANGES (512) */
+      memcpy(corrupt, raw, raw_size);
+      bad_pr = orig.push[0];
+      bad_pr.uniform = AGX_MAX_PUSH_RANGES;
+      bad_pr.length = 2;
+      memcpy(corrupt + push_off, &bad_pr, sizeof(bad_pr));
+      disk_cache_put(cache, captured_key, corrupt, raw_size, NULL);
+      disk_cache_wait_for_idle(cache);
+      bad = agx_disk_cache_retrieve(screen, &so, &key);
+      free(corrupt);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+   }
+
+   /* 13. Trailing unexpected bytes after root shader must be rejected. */
+   if (!submode || strcmp(submode, "cache-trailing-garbage") == 0) {
+      uint8_t *corrupt = malloc(raw_size + 8);
+      CHECK(corrupt != NULL);
+      memcpy(corrupt, raw, raw_size);
+      memset(corrupt + raw_size, 0xaa, 8);
+      disk_cache_put(cache, captured_key, corrupt, raw_size + 8, NULL);
+      disk_cache_wait_for_idle(cache);
+      struct agx_compiled_shader *bad =
+         agx_disk_cache_retrieve(screen, &so, &key);
+      free(corrupt);
+      if (bad)
+         destroy_cached_shader_test(&screen->dev, bad);
+      CHECK(bad == NULL);
+   }
+
    free(raw);
    mem_cache_clear();
    screen->disk_cache = orig_cache;

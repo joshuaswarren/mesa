@@ -54,6 +54,95 @@ agx_disk_cache_compute_key(struct disk_cache *cache,
    disk_cache_compute_key(cache, data, hash_size + key_size, cache_key);
 }
 
+static size_t
+sysval_table_size(uint8_t table)
+{
+   switch (table) {
+   case AGX_SYSVAL_TABLE_ROOT:
+      return sizeof(struct agx_draw_uniforms);
+   case AGX_SYSVAL_TABLE_PARAMS:
+      return 2 * sizeof(uint32_t);
+   case AGX_SYSVAL_TABLE_GRID:
+      return 3 * sizeof(uint32_t);
+   case AGX_SYSVAL_TABLE_VS:
+   case AGX_SYSVAL_TABLE_TCS:
+   case AGX_SYSVAL_TABLE_TES:
+   case AGX_SYSVAL_TABLE_GS:
+   case AGX_SYSVAL_TABLE_FS:
+   case AGX_SYSVAL_TABLE_CS:
+      return sizeof(struct agx_stage_uniforms);
+   default:
+      return 0;
+   }
+}
+
+static bool
+push_ranges_valid(const struct agx_compiled_shader *binary)
+{
+   if (binary->push_range_count > ARRAY_SIZE(binary->push))
+      return false;
+
+   for (unsigned i = 0; i < binary->push_range_count; ++i) {
+      const struct agx_push_range *push = &binary->push[i];
+      const size_t table_size = sysval_table_size(push->table);
+      if (!table_size || push->length == 0 || push->length > 64 ||
+          (push->offset & 1u))
+         return false;
+      if ((size_t)push->offset + (size_t)push->length * 2 > table_size)
+         return false;
+      if ((uint32_t)push->uniform + (uint32_t)push->length >
+          AGX_MAX_PUSH_RANGES)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+shader_info_valid(const struct agx_compiled_shader *binary)
+{
+   if (binary->b.info.agx3_uniform_dma_count > AGX3_UNIFORM_DMA_MAX_SPANS)
+      return false;
+
+   if (binary->stage == MESA_SHADER_FRAGMENT &&
+       binary->b.info.varyings.fs.nr_bindings >
+          ARRAY_SIZE(binary->b.info.varyings.fs.bindings))
+      return false;
+
+   return true;
+}
+
+static bool
+can_serialize_shader(const struct agx_compiled_shader *binary, bool is_root_gs)
+{
+   if (!binary || binary->failed ||
+       (unsigned)binary->stage >= MESA_SHADER_STAGES)
+      return false;
+
+   if (!shader_info_valid(binary))
+      return false;
+
+   if (binary->b.info.binary_size && !binary->b.binary)
+      return false;
+
+   if (!push_ranges_valid(binary))
+      return false;
+
+   if (binary->inline_blend_nir_size && !binary->inline_blend_nir)
+      return false;
+
+   if (is_root_gs) {
+      if (!binary->pre_gs || !can_serialize_shader(binary->pre_gs, false))
+         return false;
+      if (binary->gs_copy && !can_serialize_shader(binary->gs_copy, false))
+         return false;
+      if (binary->gs_count && !can_serialize_shader(binary->gs_count, false))
+         return false;
+   }
+
+   return true;
+}
+
 static void
 write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
              bool is_root_gs)
@@ -131,10 +220,16 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
       return NULL;
 
    binary->stage = blob_read_uint8(blob);
-   binary->so = blob_read_uint8(blob) ? uncompiled : NULL;
+   const uint8_t has_so = blob_read_uint8(blob);
+   if (blob->overrun || (unsigned)binary->stage >= MESA_SHADER_STAGES ||
+       has_so > 1)
+      goto fail;
+   if (is_root && binary->stage != uncompiled->type)
+      goto fail;
+   binary->so = has_so ? uncompiled : NULL;
 
    blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
-   if (blob->overrun)
+   if (blob->overrun || !shader_info_valid(binary))
       goto fail;
 
    size_t size = binary->b.info.binary_size;
@@ -172,7 +267,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
 
    blob_copy_bytes(blob, binary->push,
                    sizeof(binary->push[0]) * binary->push_range_count);
-   if (blob->overrun)
+   if (blob->overrun || !push_ranges_valid(binary))
       goto fail;
    agx_compute_shader_upload_sizes(binary);
 
@@ -206,7 +301,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
          goto fail;
 
       const uint8_t has_gs_copy = blob_read_uint8(blob);
-      if (blob->overrun)
+      if (blob->overrun || has_gs_copy > 1)
          goto fail;
       if (has_gs_copy) {
          binary->gs_copy = read_shader(screen, blob, uncompiled, false);
@@ -215,7 +310,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
       }
 
       const uint8_t has_gs_count = blob_read_uint8(blob);
-      if (blob->overrun)
+      if (blob->overrun || has_gs_count > 1)
          goto fail;
       if (has_gs_count) {
          binary->gs_count = read_shader(screen, blob, uncompiled, false);
@@ -228,6 +323,9 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
                         (binary->gs_copy && binary->gs_copy->failed) ||
                         (binary->gs_count && binary->gs_count->failed);
    }
+
+   if (is_root && blob->current != blob->end)
+      goto fail;
 
    binary->upload_failed =
       size && !agx_upload_compiled_shader(&screen->dev, binary);
@@ -256,7 +354,13 @@ agx_disk_cache_store(struct disk_cache *cache,
                      const struct agx_compiled_shader *binary)
 {
 #ifdef ENABLE_SHADER_CACHE
-   if (!cache)
+   if (!cache || !uncompiled || !key || !binary ||
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
+      return;
+
+   const bool is_root_gs = uncompiled->type == MESA_SHADER_GEOMETRY;
+   if (binary->stage != uncompiled->type ||
+       !can_serialize_shader(binary, is_root_gs))
       return;
 
    cache_key cache_key;
@@ -265,7 +369,7 @@ agx_disk_cache_store(struct disk_cache *cache,
    struct blob blob;
    blob_init(&blob);
 
-   write_shader(&blob, binary, uncompiled->type == MESA_SHADER_GEOMETRY);
+   write_shader(&blob, binary, is_root_gs);
 
    if (!blob.out_of_memory)
       disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
@@ -282,6 +386,10 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
                         const union asahi_shader_key *key)
 {
 #ifdef ENABLE_SHADER_CACHE
+   if (!screen || !uncompiled || !key ||
+       (unsigned)uncompiled->type >= MESA_SHADER_STAGES)
+      return NULL;
+
    struct disk_cache *cache = screen->disk_cache;
    if (!cache)
       return NULL;
@@ -314,6 +422,9 @@ void
 agx_disk_cache_init(struct agx_screen *screen)
 {
 #ifdef ENABLE_SHADER_CACHE
+   if (!screen)
+      return;
+
    /* G18G keeps j873's persistent cache off: its compiler A/B gate
     * (agx_get_fs_structure_flags()) selects code paths that must never share
     * persistent shader entries. */
@@ -325,10 +436,12 @@ agx_disk_cache_init(struct agx_screen *screen)
 
    const struct build_id_note *note =
       build_id_find_nhdr_for_addr(agx_disk_cache_init);
-   assert(note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH);
+   if (!note || build_id_length(note) != BUILD_ID_EXPECTED_HASH_LENGTH)
+      return;
 
    const uint8_t *id_sha1 = build_id_data(note);
-   assert(id_sha1);
+   if (!id_sha1)
+      return;
 
    /* The cache identity is the build plus the kernel's feature bits, as for
     * Borealis's pipelineCacheUUID: a shader compiled under one kernel's
