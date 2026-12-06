@@ -1257,6 +1257,7 @@ struct hk_g17p_graphics_ioto_cache_entry {
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint32_t inline_draw_params[2];
 
    /* Inputs of the last admitted program (hk_upload_usc_words_internal()). */
    struct {
@@ -1375,14 +1376,22 @@ struct hk_agx3_direct_draw_fast {
    uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint64_t draw_params_inline_dest[2];
+   uint16_t draw_params_inline_offset[2];
+   struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint32_t last_base_vertex;
+   uint32_t last_base_instance;
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t push_reloc_count;
    uint8_t push_range_count;
    uint8_t push_inline_count;
+   uint8_t draw_params_reloc_count;
+   uint8_t draw_params_range;
    uint8_t dynbuf_reloc_count;
    uint8_t dynbuf_range_count;
    uint8_t topology;
@@ -1396,6 +1405,9 @@ struct hk_agx3_direct_draw_fast {
    bool vs_has_general_root;
    bool push_bypass_ready;
    bool push_inline_imm;
+   bool draw_params_inline_imm;
+   bool draw_params_ready;
+   bool uses_base_param;
    bool dynbuf_bypass_ready;
    bool root_growth_ok;
    bool uses_blend_constant;
