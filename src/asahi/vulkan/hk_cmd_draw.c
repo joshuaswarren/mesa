@@ -17095,23 +17095,32 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (unlikely(blend_needs_fs || blend_noop_dirty))
             desc->root_change.blend_const_launched = true;
          if (unlikely(any_dyn_dirty || cull_changed || stencil_ref_changed ||
-                      fs_blend_emit)) {
+                      blend_needs_fs)) {
             gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
             gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
             gfx->g17p_bind_tail_dyn.stencil_front.reference =
                dyn->ds.stencil.front.reference;
             gfx->g17p_bind_tail_dyn.stencil_back.reference =
                dyn->ds.stencil.back.reference;
-            prepared->fragment_program = new_fs_program;
             prepared->cull_word = new_cull_word;
             prepared->stencil_ref = new_stencil_ref;
-            prepared->dynamic_generation = dyn->generation;
-            prepared->fs_record_in_tail_valid =
-               prepared->valid &&
-               prepared->fragment_program ==
-                  gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
-               new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
-               new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+            if (blend_needs_fs) {
+               /* The narrow blend-constant launch reads blend constants from a
+                * separate pool slice rather than gfx->root. Invalidate prepared
+                * so any subsequent slow-path draw (including byte-identical root
+                * reuse restoring the original blend constants) re-publishes the
+                * root-backed fragment program via hk_upload_usc_words(). */
+               prepared->valid = false;
+               prepared->fs_record_in_tail_valid = false;
+            } else if (prepared->valid) {
+               prepared->dynamic_generation = dyn->generation;
+               prepared->fs_record_in_tail_valid =
+                  gfx->g17p_bind_tail_memo.valid &&
+                  prepared->fragment_program ==
+                     gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
+                  new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
+                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+            }
             if (any_dyn_dirty)
                vk_dynamic_graphics_state_clear_dirty(dyn);
          }

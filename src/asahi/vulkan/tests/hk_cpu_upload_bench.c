@@ -3944,6 +3944,69 @@ g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
    }
    CHECK(found_root_blend_range);
 
+   /* 2b. Un-armed flush_dynamic_state_fast() blend-constant narrow launch:
+    * when direct_draw_fast is bypassed (e.g. indexed/non-indexed transition),
+    * hk_g17p_flush_dynamic_state_fast() must also invalidate prepared->valid
+    * on blend_needs_fs so restoring blend_a via slow-path byte-identical root
+    * reuse (after hk_root_mark_dirty() clears blend_const_launched) cannot
+    * reuse stale prepared->fragment_program (= fs_prog_b2) against root_a. */
+   hk_root_mark_clean(desc);
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = root_a;
+   gfx->g17p_bind_tail.fragment_shader = fs;
+   gfx->g17p_bind_tail.fragment_program = fs_prog_restored;
+   gfx->g17p_bind_tail.linked_vs = &linked_vs;
+   gfx->g17p_bind_tail.linked_fs = &linked_fs;
+   gfx->g17p_bind_tail.render_samples = gfx->render.tilebuffer.nr_samples;
+   gfx->g17p_bind_tail.render_color_count = gfx->render.color_att_count;
+   gfx->g17p_bind_tail.render_view_mask = gfx->render.view_mask;
+   gfx->g17p_bind_tail.cull_word = cs.g17p_bind_tail.cull_word;
+   gfx->g17p_bind_tail.stencil_ref = cs.g17p_bind_tail.stencil_ref;
+   gfx->g17p_bind_tail.dynamic_generation = dyn->generation;
+   gfx->g17p_bind_tail_dyn.line_width_raw = 0x3f800000u; /* 1.0f */
+   gfx->g17p_bind_tail_dyn.stencil_test_enable = dyn->ds.stencil.test_enable;
+   gfx->g17p_bind_tail_dyn.rasterization_samples = dyn->ms.rasterization_samples;
+   gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
+   gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+   gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
+   gfx->g17p_bind_tail_dyn.stencil_back = dyn->ds.stencil.back;
+   gfx->g17p_bind_tail_dyn.viewport_count = 1;
+   gfx->g17p_bind_tail_dyn.scissor_count = 1;
+   gfx->g17p_bind_tail_dyn.viewports[0] = dyn->vp.viewports[0];
+   gfx->g17p_bind_tail_dyn.scissors[0] = dyn->vp.scissors[0];
+   gfx->fast_link_vs.valid = true;
+   gfx->fast_link_vs.key.prolog.hw = true;
+   gfx->fast_link_vs.key.prolog.adjacency = false;
+   gfx->fast_link_fs.valid = true;
+   gfx->fast_link_fs.key.prolog.statistics = false;
+   cs.g17p_bind_tail.fs_program = fs_prog_restored;
+   fast->valid = false;
+
+   memcpy(dyn->cb.blend_constants, blend_b, sizeof(blend_b));
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+   dyn->generation++;
+   hk_CmdDraw(cb, 6, 1, 0, 0);
+   const uint64_t fs_prog_b2 = cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog_b2 != 0 && fs_prog_b2 != fs_prog_restored);
+   CHECK(desc->root_change.blend_const_launched);
+   CHECK(!gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+
+   /* Slow-path restore of blend_a calls hk_root_mark_dirty(), which clears
+    * blend_const_launched before hk_cmd_buffer_upload_root() hits byte-identical
+    * reuse of root_a; prepared->valid must remain false. */
+   memcpy(desc->root.draw.blend_constant, blend_a, sizeof(blend_a));
+   hk_root_mark_dirty(desc);
+   CHECK(!desc->root_change.blend_const_launched);
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) ==
+         root_a);
+   CHECK(!gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+   gfx->fast_link_vs.valid = false;
+   gfx->fast_link_fs.valid = false;
+
    /* Belt-and-suspenders guard in hk_cmd_buffer_upload_root_for_shader():
     * reusing root_a while blend_const_launched is still set also invalidates
     * prepared->valid. */
