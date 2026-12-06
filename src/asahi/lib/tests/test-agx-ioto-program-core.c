@@ -1132,9 +1132,164 @@ test_m5_profile_loader_table_base(void)
 }
 
 
+static int
+test_g17p_aliasing_va_bounds_and_copy_offsets(void)
+{
+   /* 1. Aliasing in G17P resource program composers: composing from a single
+    * buffer holding pre_copy + copies directly into the same output buffer
+    * (matching the G17G aliasing contract) must match the non-aliased output. */
+   static const uint8_t tail_bytes[AGX_IOTO_STATE_TAIL_TYPE0_SIZE] = {
+      0x77, 0x00, 0x2a, 0x43, 0x4b, 0x00, 0x00, 0x00, 0x77, 0x01,
+      0x2a, 0x01, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0xf7, 0x00,
+      0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   };
+   static const uint8_t pre_copy[] = {
+      0x0c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x46, 0x00, 0x1c, 0x80,
+      0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x67, 0x00, 0x54, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x40, 0x22, 0x00,
+      0x06, 0x08, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   };
+   static const uint8_t copies[] = {
+      0x2b, 0x00, 0x01, 0x04, 0x3b, 0x02, 0x01, 0x04,
+      0x4b, 0x04, 0x01, 0x04, 0x5b, 0x06, 0x01, 0x04,
+   };
+   struct agx_ioto_state_tail_output tail = {
+      .length = sizeof(tail_bytes),
+   };
+   memcpy(tail.bytes, tail_bytes, sizeof(tail_bytes));
+
+   uint8_t expected[160];
+   size_t expected_written = 0;
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
+      sizeof(copies), &tail, expected, sizeof(expected), &expected_written));
+
+   uint8_t aliased[160];
+   memset(aliased, 0xcc, sizeof(aliased));
+   memcpy(aliased, pre_copy, sizeof(pre_copy));
+   memcpy(aliased + sizeof(pre_copy), copies, sizeof(copies));
+   size_t aliased_written = 0;
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), aliased, sizeof(pre_copy),
+      aliased + sizeof(pre_copy), sizeof(copies), &tail, aliased,
+      sizeof(aliased), &aliased_written));
+   CHECK(aliased_written == expected_written);
+   CHECK(memcmp(aliased, expected, expected_written) == 0);
+
+   /* Also verify copies-at-output-start aliasing with empty pre_copy_body. */
+   uint8_t expected_no_pre[160];
+   size_t expected_no_pre_written = 0;
+   CHECK(agx_ioto_g17p_program_compose_with_preshader(
+      UINT64_C(0x10001990240), NULL, 0, copies, sizeof(copies), &tail,
+      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, expected_no_pre,
+      sizeof(expected_no_pre), &expected_no_pre_written));
+   memset(aliased, 0xcc, sizeof(aliased));
+   memcpy(aliased, copies, sizeof(copies));
+   aliased_written = 0;
+   CHECK(agx_ioto_g17p_program_compose_with_preshader(
+      UINT64_C(0x10001990240), NULL, 0, aliased, sizeof(copies), &tail,
+      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, aliased, sizeof(aliased),
+      &aliased_written));
+   CHECK(aliased_written == expected_no_pre_written);
+   CHECK(memcmp(aliased, expected_no_pre, expected_no_pre_written) == 0);
+
+   /* 2. 48-bit GPU VA span bounds across G17P, G17S, and no-pixrel composers:
+    * positive control at the last fitting 64-byte-aligned VA, negative control
+    * when program_va + size crosses 2^48. */
+   uint8_t out[256], before[256];
+   size_t written = 0;
+   const uint64_t g17p_fit_va = UINT64_C(0xffffffffff80); /* 128 B remain */
+   const uint64_t g17p_wrap_va = UINT64_C(0xffffffffffc0); /* 64 B remain */
+   CHECK(agx_ioto_g17p_no_resource_program_compose_trusted(
+      g17p_fit_va, &tail, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
+      g17p_fit_va, &tail, 1, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17p_resource_program_compose_trusted(
+      UINT64_C(0xffffffffff40), pre_copy, sizeof(pre_copy), copies,
+      sizeof(copies), &tail, out, sizeof(out), &written));
+   CHECK(agx_ioto_g17s_minimal_compute_program_compose(
+      UINT64_C(0xffffffffff00), UINT64_C(0x100000006c0), out, sizeof(out),
+      &written));
+
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 99;
+   CHECK(!agx_ioto_g17p_no_resource_program_compose_trusted(
+      g17p_wrap_va, &tail, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
+      g17p_wrap_va, &tail, 1, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17p_resource_program_compose_trusted(
+      g17p_wrap_va, pre_copy, sizeof(pre_copy), copies, sizeof(copies), &tail,
+      out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx_ioto_g17s_minimal_compute_program_compose(
+      g17p_wrap_va, UINT64_C(0x100000006c0), out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+
+   const struct agx_ioto_state_tail g17g_tail =
+      make_tail(AGX_CHIP_G17G, AGX_IOTO_STATE_TAIL_TYPE0);
+   const struct agx_ioto_profile_control g17g_profile = {
+      .chip = AGX_CHIP_G17G,
+   };
+   uint8_t nops40[40];
+   for (size_t i = 0; i < sizeof(nops40); i += 2) {
+      nops40[i] = 0x06;
+      nops40[i + 1] = 0x00;
+   }
+   /* 40 + 28 + 6 + 4 = 78 bytes > 64 bytes remaining at 0xffffffffffc0. */
+   CHECK(agx_ioto_straight_line_program_compose(
+      AGX_CHIP_G17G, g17p_fit_va, nops40, sizeof(nops40), &g17g_tail,
+      &g17g_profile, out, sizeof(out), &written));
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 99;
+   CHECK(!agx_ioto_straight_line_program_compose(
+      AGX_CHIP_G17G, g17p_wrap_va, nops40, sizeof(nops40), &g17g_tail,
+      &g17g_profile, out, sizeof(out), &written));
+   CHECK(written == 99 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 3. agx_ioto_program_first_copy_offset(): GPU0 inline LDDEV handling,
+    * transactional *offset on late failure, and unsupported chip rejection on
+    * empty bodies. */
+   uint8_t gpu0_body[sizeof(pre_copy) + sizeof(copies)];
+   memcpy(gpu0_body, pre_copy, sizeof(pre_copy));
+   memcpy(gpu0_body + sizeof(pre_copy), copies, sizeof(copies));
+   size_t suffix_off = SIZE_MAX, first_off = SIZE_MAX;
+   CHECK(agx_ioto_program_copy_suffix_offset(
+      AGX_CHIP_G17P, gpu0_body, sizeof(gpu0_body), &suffix_off));
+   CHECK(suffix_off == sizeof(pre_copy));
+   CHECK(agx_ioto_program_first_copy_offset(
+      AGX_CHIP_G17P, gpu0_body, sizeof(gpu0_body), &first_off));
+   CHECK(first_off == sizeof(pre_copy));
+
+   /* Valid COPY followed by a truncated byte must fail without modifying
+    * *offset. */
+   static const uint8_t copy_then_bad[] = {0x2b, 0x00, 0x01, 0x04, 0x06};
+   first_off = 0x1234;
+   CHECK(!agx_ioto_program_first_copy_offset(
+      AGX_CHIP_G17G, copy_then_bad, sizeof(copy_then_bad), &first_off));
+   CHECK(first_off == 0x1234);
+
+   /* Unsupported chip must be rejected even when body_size == 0. */
+   suffix_off = 0x5678;
+   first_off = 0x9abc;
+   CHECK(!agx_ioto_program_copy_suffix_offset(AGX_CHIP_G14X, NULL, 0,
+                                              &suffix_off));
+   CHECK(suffix_off == 0x5678);
+   CHECK(!agx_ioto_program_first_copy_offset(AGX_CHIP_G14X, NULL, 0,
+                                             &first_off));
+   CHECK(first_off == 0x9abc);
+
+   return 0;
+}
+
+
 int
 main(void)
 {
+   CHECK(test_g17p_aliasing_va_bounds_and_copy_offsets() == 0);
    CHECK(test_exact_order() == 0);
    CHECK(test_terminal_suffix_modes() == 0);
    CHECK(test_fail_closed() == 0);

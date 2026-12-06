@@ -346,7 +346,8 @@ agx_ioto_program_compose_no_pixrel(
 
    const size_t total =
       body_size + packed_tail.length + profile_size + packed_preshader.length;
-   if (capacity < total)
+   if (capacity < total || total > UINT64_C(0x1000000000000) ||
+       program_va > UINT64_C(0x1000000000000) - total)
       return false;
 
    uint8_t *dst = output;
@@ -383,7 +384,9 @@ agx_ioto_g17p_no_resource_program_compose_trusted(
    void *output, size_t capacity, size_t *written)
 {
    if (!output || !written || !g17p_type0_tail_shape_valid(packed_tail) ||
-       program_va == 0 || program_va > UINT64_C(0xffffffffffff) ||
+       program_va == 0 ||
+       program_va >
+          UINT64_C(0x1000000000000) - AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        capacity < AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE)
       return false;
@@ -583,7 +586,9 @@ agx_ioto_g17p_fragment_no_resource_program_compose_trusted(
    uint8_t pixrel[G17P_FRAGMENT_PIXREL_SIZE];
    if (!g17p_fragment_pixrel_compose(colour_classes, false, pixrel) ||
        !output || !written || !g17p_type0_tail_shape_valid(packed_tail) ||
-       program_va == 0 || program_va > UINT64_C(0xffffffffffff) ||
+       program_va == 0 ||
+       program_va > UINT64_C(0x1000000000000) -
+                       AGX_IOTO_G17P_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        capacity < AGX_IOTO_G17P_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE)
       return false;
@@ -657,15 +662,18 @@ g17p_resource_program_compose(
                         sizeof(g17p_default_profile_prefix) + copies_size +
                         terminal_protocol_size +
                          suffix.length;
-   if (capacity < total)
+   if (capacity < total || total > UINT64_C(0x1000000000000) ||
+       program_va > UINT64_C(0x1000000000000) - total)
       return false;
 
-   uint8_t *dst = output;
+   uint8_t *staged = malloc(total);
+   if (!staged)
+      return false;
    size_t offset = 0;
 #define APPEND_SPAN(span, span_size)                                           \
    do {                                                                        \
       if ((span_size) != 0)                                                    \
-         memmove(dst + offset, (span), (span_size));                           \
+         memcpy(staged + offset, (span), (span_size));                         \
       offset += (span_size);                                                   \
    } while (0)
    APPEND_SPAN(pre_copy_body, pre_copy_body_size);
@@ -676,9 +684,13 @@ g17p_resource_program_compose(
    APPEND_SPAN(terminal_protocol, terminal_protocol_size);
    APPEND_SPAN(suffix.bytes, suffix.length);
 #undef APPEND_SPAN
-   if (offset != total)
+   if (offset != total) {
+      free(staged);
       return false;
+   }
 
+   memcpy(output, staged, total);
+   free(staged);
    *written = total;
    return true;
 }
@@ -817,7 +829,8 @@ agx_ioto_g17s_minimal_compute_program_compose_internal(
    void *output, size_t capacity, size_t *written)
 {
    if (!output || !written ||
-       program_va > UINT64_C(0xffffffffffff) ||
+       program_va >
+          UINT64_C(0x1000000000000) - AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
        capacity < AGX_IOTO_G17S_MINIMAL_COMPUTE_PROGRAM_SIZE ||
        (resources &&
@@ -915,7 +928,7 @@ bool
 agx_ioto_program_copy_suffix_offset(enum agx_chip chip, const void *body,
                                       size_t body_size, size_t *offset)
 {
-   if (!offset || (body_size && !body))
+   if (!offset || !agx_ioto_target_supported(chip) || (body_size && !body))
       return false;
 
    const uint8_t *bytes = body;
@@ -949,24 +962,29 @@ bool
 agx_ioto_program_first_copy_offset(enum agx_chip chip, const void *body,
                                     size_t body_size, size_t *offset)
 {
-   if (!offset || (body_size && !body))
+   if (!offset || !agx_ioto_target_supported(chip) || (body_size && !body))
       return false;
    const uint8_t *bytes = body;
-   size_t cursor = 0;
-   *offset = body_size;
+   size_t cursor = 0, first = body_size;
    while (cursor < body_size) {
+      if (agx_ioto_program_gpu0_inline_lddev(chip, bytes + cursor,
+                                             body_size - cursor)) {
+         cursor += AGX_IOTO_GPU0_INLINE_LDDEV_SIZE;
+         continue;
+      }
       struct agx_ioto_record record;
       size_t consumed = 0;
       if (!agx_ioto_decode_one(chip, bytes + cursor, body_size - cursor,
                                &record, &consumed) || !consumed ||
           !agx_ioto_straight_line_body_kind(record.kind))
          return false;
-      if (*offset == body_size &&
+      if (first == body_size &&
           (record.kind == AGX_IOTO_KIND_COPY_EP0 ||
            record.kind == AGX_IOTO_KIND_COPY_EP1))
-         *offset = cursor;
+         first = cursor;
       cursor += consumed;
    }
+   *offset = first;
    return true;
 }
 
