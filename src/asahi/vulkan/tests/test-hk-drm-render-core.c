@@ -425,9 +425,281 @@ test_g18_compute_resources_feature_gate(void)
    assert(out.resources.registers_16 == 32);
 }
 
-int
-main(void)
+static int
+check_null_guards(void)
 {
+   struct drm_asahi_cmd_render cmd;
+   memset(&cmd, 0x5a, sizeof(cmd));
+   const struct hk_drm_render_resource_specs specs = {
+      .bg = 0x100000001ULL,
+      .eot = 0x200000002ULL,
+   };
+   hk_drm_render_resource_specs_pack(NULL, &cmd);
+   hk_drm_render_resource_specs_pack(&specs, NULL);
+
+   struct drm_asahi_cmd_compute base = {0};
+   struct drm_asahi_cmd_compute_g18 out;
+   uint16_t size = 0xbeef;
+   if (hk_drm_compute_command_g18_pack(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES,
+                                       NULL, NULL, &out, &size) ||
+       hk_drm_compute_command_g18_pack(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES,
+                                       &base, NULL, NULL, &size) ||
+       hk_drm_compute_command_g18_pack(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES,
+                                       &base, NULL, &out, NULL)) {
+      fprintf(stderr, "FAIL: null pointers accepted by g18 compute pack\n");
+      return 1;
+   }
+
+   struct hk_drm_attachment_set set;
+   hk_drm_attachment_set_init(NULL);
+   hk_drm_attachment_set_init(&set);
+   hk_drm_attachment_set_copy(NULL, &set);
+   hk_drm_attachment_set_copy(&set, NULL);
+   if (hk_drm_attachment_set_add(NULL, 0x1000, 0x1000)) {
+      fprintf(stderr, "FAIL: NULL set accepted by attachment_set_add\n");
+      return 1;
+   }
+
+   const struct drm_asahi_attachment att = {0x1000, 0x1000};
+   if (hk_drm_attachment_set_can_add(NULL, &att, 1, 16) ||
+       hk_drm_attachment_set_can_add(&set, NULL, 1, 16)) {
+      fprintf(stderr, "FAIL: NULL args accepted by attachment_set_can_add\n");
+      return 1;
+   }
+
+   return 0;
+}
+
+static int
+check_zls_pixel_bounds(void)
+{
+   if (hk_drm_g17p_zls_pixels(0, 32, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_g17p_zls_pixels(32, 0, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_g17p_zls_pixels(0x8001, 32, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_g17p_zls_pixels(32, 0x8001, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_m5_zls_pixels(0, 32, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_m5_zls_pixels(32, 0, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_m5_zls_pixels(0x10001, 32, 0x1000, 0, 0, 0) != 0 ||
+       hk_drm_m5_zls_pixels(32, 0x10001, 0x1000, 0, 0, 0) != 0) {
+      fprintf(stderr, "FAIL: out-of-range ZLS pixels did not return 0\n");
+      return 1;
+   }
+
+   if (hk_drm_g17p_zls_pixels(0x8000, 0x8000, 0x1000, 0, 0, 0) !=
+          (UINT32_C(0x7fff) | (UINT32_C(0x7fff) << 15)) ||
+       hk_drm_m5_zls_pixels(0x10000, 0x10000, 0x1000, 0, 0, 0) !=
+          UINT32_C(0xffffffff)) {
+      fprintf(stderr, "FAIL: maximum ZLS pixel dimensions mismatch\n");
+      return 1;
+   }
+
+   return 0;
+}
+
+static int
+check_attachment_count_oob(void)
+{
+   const uint64_t src_canary_val = UINT64_C(0x1122334455667788);
+   const uint64_t canary_val = UINT64_C(0xdeadbeefcafebabe);
+   struct {
+      struct hk_drm_attachment_set set;
+      uint64_t canary[8];
+   } src_box, dst_box, add_box;
+
+   memset(&src_box, 0, sizeof(src_box));
+   memset(&dst_box, 0, sizeof(dst_box));
+   memset(&add_box, 0, sizeof(add_box));
+   for (unsigned i = 0; i < 8; ++i) {
+      src_box.canary[i] = src_canary_val;
+      dst_box.canary[i] = canary_val;
+      add_box.canary[i] = canary_val;
+   }
+
+   hk_drm_attachment_set_init(&src_box.set);
+   for (unsigned i = 0; i < HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++i)
+      src_box.set.list[i] =
+         (struct drm_asahi_attachment){0x10000 + i * 0x4000, 0x1000};
+   src_box.set.count = HK_DRM_MAX_FRAGMENT_ATTACHMENTS + 2;
+   src_box.set.complete = true;
+
+   hk_drm_attachment_set_copy(&dst_box.set, &src_box.set);
+   for (unsigned i = 0; i < 8; ++i) {
+      if (dst_box.canary[i] != canary_val) {
+         fprintf(stderr, "FAIL: attachment_set_copy overwrote past list\n");
+         return 1;
+      }
+   }
+   if (dst_box.set.count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS ||
+       dst_box.set.complete) {
+      fprintf(stderr, "FAIL: attachment_set_copy kept OOB count=%u complete=%d\n",
+              dst_box.set.count, dst_box.set.complete);
+      return 1;
+   }
+
+   add_box.set = src_box.set;
+   add_box.set.count = HK_DRM_MAX_FRAGMENT_ATTACHMENTS + 1;
+   add_box.set.complete = true;
+   if (hk_drm_attachment_set_add(&add_box.set, 0x900000, 0x1000)) {
+      fprintf(stderr, "FAIL: attachment_set_add succeeded with OOB count\n");
+      return 1;
+   }
+   for (unsigned i = 0; i < 8; ++i) {
+      if (add_box.canary[i] != canary_val) {
+         fprintf(stderr, "FAIL: attachment_set_add overwrote past list\n");
+         return 1;
+      }
+   }
+   if (add_box.set.count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS ||
+       add_box.set.complete) {
+      fprintf(stderr, "FAIL: attachment_set_add kept OOB count=%u complete=%d\n",
+              add_box.set.count, add_box.set.complete);
+      return 1;
+   }
+
+   return 0;
+}
+
+static int
+check_attachment_existing_wrap(void)
+{
+   struct hk_drm_attachment_set set;
+   hk_drm_attachment_set_init(&set);
+   set.count = 1;
+   set.complete = true;
+   set.list[0] = (struct drm_asahi_attachment){
+      .pointer = UINT64_MAX - UINT64_C(0xfff),
+      .size = UINT64_C(0x2000),
+   };
+   if (hk_drm_attachment_set_add(&set, 0x4000, 0x1000) || set.complete) {
+      fprintf(stderr, "FAIL: wrapping existing attachment accepted\n");
+      return 1;
+   }
+
+   hk_drm_attachment_set_init(&set);
+   set.count = 1;
+   set.complete = true;
+   set.list[0] = (struct drm_asahi_attachment){
+      .pointer = 0,
+      .size = 0x1000,
+   };
+   if (hk_drm_attachment_set_add(&set, 0x4000, 0x1000) || set.complete) {
+      fprintf(stderr, "FAIL: null-pointer existing attachment accepted\n");
+      return 1;
+   }
+
+   hk_drm_attachment_set_init(&set);
+   set.count = 1;
+   set.complete = true;
+   set.list[0] = (struct drm_asahi_attachment){
+      .pointer = 0x2000,
+      .size = 0,
+   };
+   if (hk_drm_attachment_set_add(&set, 0x4000, 0x1000) || set.complete) {
+      fprintf(stderr, "FAIL: zero-size existing attachment accepted\n");
+      return 1;
+   }
+
+   return 0;
+}
+
+static int
+check_attachment_can_add_incomplete(void)
+{
+   /* Best-effort compute attachment sets start with complete == false
+    * (hk_cs_create_at). can_add must still test coalescing against limit
+    * while rejecting wrapping spans and oversized counts. */
+   struct hk_drm_attachment_set set = {0};
+   set.complete = false;
+   assert(hk_drm_attachment_set_add(&set, 0x10000, 0x1000));
+   assert(!set.complete);
+
+   const struct drm_asahi_attachment one_new = {0x20000, 0x1000};
+   if (!hk_drm_attachment_set_can_add(&set, &one_new, 1, 2) ||
+       hk_drm_attachment_set_can_add(&set, &one_new, 1, 1)) {
+      fprintf(stderr, "FAIL: can_add mishandled incomplete best-effort set\n");
+      return 1;
+   }
+
+   const struct drm_asahi_attachment wrap_span = {UINT64_MAX - 0xfff, 0x2000};
+   if (hk_drm_attachment_set_can_add(&set, &wrap_span, 1, 16)) {
+      fprintf(stderr, "FAIL: can_add accepted 64-bit wrapping span\n");
+      return 1;
+   }
+
+   const struct drm_asahi_attachment skip_slots[] = {
+      {0, 0},
+      {0, 0x1000},
+      {0x20000, 0},
+   };
+   if (!hk_drm_attachment_set_can_add(&set, skip_slots, 3, 1)) {
+      fprintf(stderr, "FAIL: can_add failed to skip empty/zero-size slots\n");
+      return 1;
+   }
+
+   return 0;
+}
+
+static int
+check_command_span_failure_and_align(void)
+{
+   uint8_t buf[64] = {0};
+   size_t size = 0;
+   append_command(buf, &size, DRM_ASAHI_CMD_RENDER, 0);
+   /* Append truncated trailing header (4 bytes < 8-byte header). */
+   memset(buf + size, 0xff, 4);
+   size += 4;
+
+   struct hk_drm_command_span span;
+   if (hk_drm_next_command_span(buf, size, 0, 2, &span)) {
+      fprintf(stderr, "FAIL: truncated command span unexpectedly succeeded\n");
+      return 1;
+   }
+   if (span.hardware_count != 0 || span.render_count != 0 ||
+       span.compute_count != 0 || span.first_hardware_offset != SIZE_MAX ||
+       span.end_offset != 0) {
+      fprintf(stderr,
+              "FAIL: failed next_command_span left partial state "
+              "(hw=%u render=%u compute=%u first=%zu end=%zu)\n",
+              span.hardware_count, span.render_count, span.compute_count,
+              span.first_hardware_offset, span.end_offset);
+      return 1;
+   }
+
+   /* Odd-sized hardware payload leaves the following header unaligned. */
+   size = 0;
+   append_command(buf, &size, DRM_ASAHI_CMD_RENDER, 3);
+   append_command(buf, &size, DRM_ASAHI_CMD_COMPUTE, 0);
+   if (!hk_drm_next_command_span(buf, size, 0, 2, &span) ||
+       span.hardware_count != 2 || span.render_count != 1 ||
+       span.compute_count != 1 || span.first_hardware_offset != 0 ||
+       span.end_offset != size) {
+      fprintf(stderr, "FAIL: unaligned follow-on header span failed\n");
+      return 1;
+   }
+
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-null-guards"))
+         return check_null_guards();
+      if (!strcmp(argv[1], "--check-zls-pixel-bounds"))
+         return check_zls_pixel_bounds();
+      if (!strcmp(argv[1], "--check-attachment-count-oob"))
+         return check_attachment_count_oob();
+      if (!strcmp(argv[1], "--check-attachment-existing-wrap"))
+         return check_attachment_existing_wrap();
+      if (!strcmp(argv[1], "--check-attachment-can-add-incomplete"))
+         return check_attachment_can_add_incomplete();
+      if (!strcmp(argv[1], "--check-command-span-failure-and-align"))
+         return check_command_span_failure_and_align();
+      fprintf(stderr, "Unknown check: %s\n", argv[1]);
+      return 2;
+   }
+
    test_uapi_extension_layout();
    test_exact_g17p_specs();
    test_field_order_and_flag_clear();
@@ -439,6 +711,12 @@ main(void)
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();
    test_g18_compute_resources_feature_gate();
-   puts("Honeykrisp DRM render resource specs: all checks passed");
+   assert(check_null_guards() == 0);
+   assert(check_zls_pixel_bounds() == 0);
+   assert(check_attachment_count_oob() == 0);
+   assert(check_attachment_existing_wrap() == 0);
+   assert(check_attachment_can_add_incomplete() == 0);
+   assert(check_command_span_failure_and_align() == 0);
+   puts("Borealis DRM render resource specs: all checks passed");
    return 0;
 }

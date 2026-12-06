@@ -5,9 +5,6 @@
 
 #include "hk_drm_render_core.h"
 
-#include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static uint32_t
@@ -40,9 +37,10 @@ hk_drm_g17p_zls_pixels(uint32_t width, uint32_t height,
                                     stencil_meta))
       return 0;
 
-   assert(width >= 1 && width <= 0x8000);
-   assert(height >= 1 && height <= 0x8000);
-   return (width - 1) | ((height - 1) << 15);
+   if (width == 0 || width > 0x8000u || height == 0 || height > 0x8000u)
+      return 0;
+
+   return (width - 1u) | ((height - 1u) << 15);
 }
 
 uint32_t
@@ -53,9 +51,11 @@ hk_drm_m5_zls_pixels(uint32_t width, uint32_t height,
    if (!hk_drm_g17p_has_zls_storage(depth_base, depth_meta, stencil_base,
                                     stencil_meta))
       return 0;
-   assert(width >= 1 && width <= 0x10000);
-   assert(height >= 1 && height <= 0x10000);
-   return (width - 1) | ((height - 1) << 16);
+
+   if (width == 0 || width > 0x10000u || height == 0 || height > 0x10000u)
+      return 0;
+
+   return (width - 1u) | ((height - 1u) << 16);
 }
 
 uint32_t
@@ -74,6 +74,9 @@ hk_drm_render_resource_specs_pack(
    const struct hk_drm_render_resource_specs *specs,
    struct drm_asahi_cmd_render *cmd)
 {
+   if (!specs || !cmd)
+      return;
+
    cmd->bg.rsrc_spec = low32(specs->bg);
    cmd->eot.rsrc_spec = low32(specs->eot);
    cmd->partial_bg.rsrc_spec = low32(specs->partial_bg);
@@ -125,7 +128,8 @@ hk_drm_compute_command_g18_pack(
    const struct drm_asahi_g18_compute_resources *resources,
    struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
 {
-   if (!(kernel_features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES))
+   if (!(kernel_features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) || !base ||
+       !out || !size_out)
       return false;
 
    memset(out, 0, sizeof(*out));
@@ -142,6 +146,9 @@ hk_drm_compute_command_g18_pack(
 void
 hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 {
+   if (!set)
+      return;
+
    set->count = 0;
    set->complete = true;
 }
@@ -150,6 +157,15 @@ bool
 hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
                           uint64_t pointer, uint64_t size)
 {
+   if (!set)
+      return false;
+
+   if (set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
+      set->count = HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
+      set->complete = false;
+      return false;
+   }
+
    if (!pointer || !size || size > UINT64_MAX - pointer) {
       set->complete = false;
       return false;
@@ -163,7 +179,14 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
     * allocation, and the UAPI has a finite attachment count. */
    for (uint32_t i = 0; i < set->count;) {
       const uint64_t current_start = set->list[i].pointer;
-      const uint64_t current_end = current_start + set->list[i].size;
+      const uint64_t current_size = set->list[i].size;
+      if (!current_start || !current_size ||
+          current_size > UINT64_MAX - current_start) {
+         set->complete = false;
+         return false;
+      }
+
+      const uint64_t current_end = current_start + current_size;
       if (end < current_start || current_end < start) {
          i++;
          continue;
@@ -174,7 +197,7 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       set->list[i] = set->list[--set->count];
    }
 
-   if (set->count == HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
+   if (set->count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
       set->complete = false;
       return false;
    }
@@ -191,6 +214,10 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
                               const struct drm_asahi_attachment *attachments,
                               uint32_t count, uint32_t limit)
 {
+   if (!set || set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS ||
+       (count && !attachments))
+      return false;
+
    struct hk_drm_attachment_set trial;
    hk_drm_attachment_set_copy(&trial, set);
    for (uint32_t i = 0; i < count; ++i) {
@@ -224,44 +251,47 @@ hk_drm_next_command_span(const void *cmdbuf, size_t cmdbuf_size,
       .first_hardware_offset = SIZE_MAX,
    };
 
+   struct hk_drm_command_span result = *span;
    const uint8_t *bytes = cmdbuf;
    size_t offset = start_offset;
-   while (span->hardware_count < hardware_limit) {
+   while (result.hardware_count < hardware_limit) {
       if (cmdbuf_size - offset < sizeof(struct drm_asahi_cmd_header))
          return false;
 
-      const struct drm_asahi_cmd_header *header = (const void *)(bytes + offset);
-      const size_t command_size = sizeof(*header) + header->size;
-      if (command_size > cmdbuf_size - offset)
+      struct drm_asahi_cmd_header header;
+      memcpy(&header, bytes + offset, sizeof(header));
+      const size_t remaining = cmdbuf_size - offset - sizeof(header);
+      if (header.size > remaining)
          return false;
+      const size_t command_size = sizeof(header) + (size_t)header.size;
 
-      const bool render = header->cmd_type == DRM_ASAHI_CMD_RENDER;
-      const bool compute = header->cmd_type == DRM_ASAHI_CMD_COMPUTE;
+      const bool render = header.cmd_type == DRM_ASAHI_CMD_RENDER;
+      const bool compute = header.cmd_type == DRM_ASAHI_CMD_COMPUTE;
       if (render || compute) {
-         if (span->first_hardware_offset == SIZE_MAX)
-            span->first_hardware_offset = offset;
-         span->hardware_count++;
-         span->render_count += render;
-         span->compute_count += compute;
-      } else if (hk_drm_command_is_attachment(header->cmd_type)) {
-         if (header->vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->size % sizeof(struct drm_asahi_attachment) != 0)
+         if (result.first_hardware_offset == SIZE_MAX)
+            result.first_hardware_offset = offset;
+         result.hardware_count++;
+         result.render_count += render;
+         result.compute_count += compute;
+      } else if (hk_drm_command_is_attachment(header.cmd_type)) {
+         if (header.vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.size % sizeof(struct drm_asahi_attachment) != 0)
             return false;
-      } else if (header->cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES) {
-         if (header->vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->size % sizeof(struct drm_asahi_render_program) != 0)
+      } else if (header.cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES) {
+         if (header.vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.size % sizeof(struct drm_asahi_render_program) != 0)
             return false;
-      } else if (header->cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES_V2) {
-         if (header->vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->size % sizeof(struct drm_asahi_render_program_v2) != 0)
+      } else if (header.cmd_type == DRM_ASAHI_SET_RENDER_RESOURCES_V2) {
+         if (header.vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.size % sizeof(struct drm_asahi_render_program_v2) != 0)
             return false;
-      } else if (header->cmd_type == DRM_ASAHI_SET_COMPUTE_RESOURCES) {
-         if (header->vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-             header->size % sizeof(struct drm_asahi_compute_program) != 0)
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_RESOURCES) {
+         if (header.vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.cdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+             header.size % sizeof(struct drm_asahi_compute_program) != 0)
             return false;
       } else {
          return false;
@@ -270,6 +300,7 @@ hk_drm_next_command_span(const void *cmdbuf, size_t cmdbuf_size,
       offset += command_size;
    }
 
-   span->end_offset = offset;
+   result.end_offset = offset;
+   *span = result;
    return true;
 }
