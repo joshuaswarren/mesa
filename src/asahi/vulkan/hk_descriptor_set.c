@@ -147,11 +147,11 @@ hk_desc_publish_batch_bump(struct hk_desc_publish_batch *batch,
    p_atomic_inc(&set->update_seq);
 }
 
-/* Coalesce contiguous CPU-cached writes within the same descriptor set into a
- * single cache-clean. Disjoint writes (including mutable or partial-plane
- * slots) flush the prior span immediately to keep each clean scoped to the
- * bytes written (util_flush_range_no_fence is a clean, not an invalidate, so
- * cleaning gaps would be harmless, just extra cache traffic). */
+/* Coalesce CPU-cached writes within the same descriptor set when the next
+ * write falls on the same or immediately adjacent 64-byte cache line
+ * (ptr <= ALIGN_POT(batch_end, 64)), which cleans the exact union of cache
+ * lines without redundant per-write flushes. Larger gaps flush the prior span
+ * immediately to avoid cleaning untouched cache lines. */
 static inline void
 hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
                           const struct hk_descriptor_set *set, void *data,
@@ -165,8 +165,13 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
       batch->set = set;
       batch->start = ptr;
       batch->size = size;
-   } else if (batch->set == set && batch->start + batch->size == ptr) {
-      batch->size += size;
+   } else if (batch->set == set &&
+              (uintptr_t)ptr >= (uintptr_t)batch->start &&
+              (uintptr_t)ptr <= ALIGN_POT((uintptr_t)(batch->start + batch->size), 64)) {
+      const uintptr_t new_end = (uintptr_t)ptr + size;
+      const uintptr_t cur_end = (uintptr_t)(batch->start + batch->size);
+      if (new_end > cur_end)
+         batch->size = new_end - (uintptr_t)batch->start;
    } else {
       util_flush_range_no_fence(batch->start, batch->size);
       batch->cleaned = true;

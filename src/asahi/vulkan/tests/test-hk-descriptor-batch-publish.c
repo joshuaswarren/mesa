@@ -666,8 +666,9 @@ test_mutable_and_ycbcr_gap_safety(void)
 
    const uint32_t set_size = align64(layout->non_variable_descriptor_buffer_size,
                                      HK_MIN_UBO_ALIGNMENT);
-   uint8_t *buf = calloc(1, set_size);
+   uint8_t *buf = aligned_alloc(64, align64(set_size, 64));
    assert(buf);
+   memset(buf, 0, align64(set_size, 64));
    struct hk_descriptor_set set;
    init_set(&set, layout, buf, set_size, true);
 
@@ -696,7 +697,9 @@ test_mutable_and_ycbcr_gap_safety(void)
       accels[i] = vk_acceleration_structure_to_handle(&e->accels[i]);
    }
 
-   /* Mutable SAMPLED_IMAGE (72B in 96B stride): 4 separate 72B flushes. */
+   /* Mutable SAMPLED_IMAGE (72B in 96B stride): adjacent 96B elements share a
+    * 64B cache line (ALIGN_POT(72, 64) == 128 >= 96), so all 4 coalesce into
+    * one flush covering [0, 3 * 96 + 72). */
    VkWriteDescriptorSet w = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set),
@@ -707,11 +710,9 @@ test_mutable_and_ycbcr_gap_safety(void)
    };
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 4);
-   for (unsigned i = 0; i < 4; ++i) {
-      assert(flushes[i].start == buf + layout->binding[0].offset + i * 96);
-      assert(flushes[i].size == 72);
-   }
+   assert(flush_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset);
+   assert(flushes[0].size == 3 * 96 + 72);
 
    /* Mutable non-null UNIFORM_BUFFER (16B in 96B stride): 4 separate 16B flushes. */
    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1657,8 +1658,9 @@ test_gen10_mutable_and_null_descriptors(enum agx_chip chip, bool m5_native_as)
 
    const uint32_t set_size = align64(layout->non_variable_descriptor_buffer_size,
                                      HK_MIN_UBO_ALIGNMENT);
-   uint8_t *buf = calloc(1, set_size);
+   uint8_t *buf = aligned_alloc(64, align64(set_size, 64));
    assert(buf);
+   memset(buf, 0, align64(set_size, 64));
    struct hk_descriptor_set set;
    init_set(&set, layout, buf, set_size, true);
 
@@ -2670,6 +2672,107 @@ test_desc_set_null_and_pool_guards(void)
    destroy_env(e);
 }
 
+static void
+test_cacheline_coalescing(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   /* Array of 16 UBO descriptors (16B stride each -> 4 per 64B cache line). */
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 16,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, &binding, 1, NULL);
+   assert(layout->binding[0].stride == 16);
+
+   const uint32_t set_size =
+      align64(layout->non_variable_descriptor_buffer_size, 64);
+   uint8_t *buf = aligned_alloc(64, set_size);
+   assert(buf);
+   memset(buf, 0, set_size);
+
+   struct hk_descriptor_set set;
+   init_set(&set, layout, buf, set_size, true);
+
+   VkDescriptorBufferInfo buf_info = {
+      .buffer = hk_buffer_to_handle(&e->buffers[0]),
+      .offset = 0,
+      .range = 256,
+   };
+
+   /* 1. Same 64B cache line (elem 0 at +0, elem 2 at +32) + immediately
+    *    adjacent cache line start (elem 4 at +64 == ALIGN_POT(48, 64))
+    *    all coalesce into 1 flush [0, 80). */
+   VkWriteDescriptorSet same_and_adj[3] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &buf_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 0,
+         .dstArrayElement = 2,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &buf_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 0,
+         .dstArrayElement = 4,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &buf_info,
+      },
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 3, same_and_adj, 0, NULL);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset);
+   assert(flushes[0].size == 80);
+
+   /* 2. Disjoint gap past ALIGN_POT(end, 64): elem 0 [0, 16) -> ALIGN_POT=64,
+    *    elem 5 [80, 96) -> 80 > 64 -> 2 separate flushes. */
+   VkWriteDescriptorSet wide_gap[2] = { same_and_adj[0], same_and_adj[0] };
+   wide_gap[1].dstArrayElement = 5;
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, wide_gap, 0, NULL);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset);
+   assert(flushes[0].size == 16);
+   assert(flushes[1].start == buf + layout->binding[0].offset + 80);
+   assert(flushes[1].size == 16);
+
+   /* 3. Reverse-order writes on same cache line (elem 2 [32, 48) then elem 0
+    *    [0, 16)) must flush separately and never underflow size. */
+   VkWriteDescriptorSet reverse[2] = { same_and_adj[1], same_and_adj[0] };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, reverse, 0, NULL);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset + 32);
+   assert(flushes[0].size == 16);
+   assert(flushes[1].start == buf + layout->binding[0].offset);
+   assert(flushes[1].size == 16);
+
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   free(buf);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2736,6 +2839,7 @@ main(int argc, char **argv)
    test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G17S, true);
    test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G18G, false);
    test_mutable_and_ycbcr_gap_safety();
+   test_cacheline_coalescing();
    test_gen10_mutable_and_null_descriptors(AGX_CHIP_G17S, true);
    test_gen10_mutable_and_null_descriptors(AGX_CHIP_G18G, false);
    test_allocate_immutable_samplers_single_flush();

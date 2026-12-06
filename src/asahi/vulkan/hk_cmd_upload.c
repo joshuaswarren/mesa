@@ -173,12 +173,14 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
              root_size - tail_B);
 
    /* CPU write-back roots need explicit CPU-to-GPU publication. When the
-    * upload is contiguous (no unused dynamic_buffers hole), defer cleaning
-    * to hk_cmd_buffer_publish_cached_uploads() so adjacent roots clean each
-    * cache line once linearly after stores drain instead of stalling per
-    * upload. Uploads with a hole still clean only the written head/tail. */
+    * upload is contiguous (no unused dynamic_buffers hole) or the hole is
+    * small (<= 256 B), defer cleaning to hk_cmd_buffer_publish_cached_uploads()
+    * so adjacent roots clean each cache line once linearly after stores drain
+    * instead of issuing two inline flushes per upload. Larger holes still
+    * clean only the written head/tail inline. */
    if (root_cached && util_has_cache_ops()) {
-      if (tail_B >= root_size) {
+      const size_t hole_B = tail_B > head_B ? tail_B - head_B : 0;
+      if (tail_B >= root_size || hole_B <= 256) {
          struct hk_cmd_bo *root_bo =
             hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
          if (likely(root_bo != NULL)) {
