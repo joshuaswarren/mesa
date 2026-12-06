@@ -2095,8 +2095,10 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
-   if (layout->binding_count && !layout->vk.flags &&
-       agx_chip_native_or_m5(dev->dev.chip)) {
+   /* Record what backs each ordinary storage buffer binding on every chip:
+    * the compute alternates and pair fusion check it before they take a
+    * dispatch (hk_check_storage_backing()), and gate themselves per chip. */
+   if (layout->binding_count && !layout->vk.flags) {
       for (uint32_t b = 0; b < layout->binding_count; ++b) {
          const struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
          if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !binding->flags &&
