@@ -9,6 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* G18 uses four AGX3D helper tables in a larger leading block. */
 #define AGX3_G18G_CONTAINER_LEAD_SIZE 0x640u
 bool agx3_build_g18g_container_lead(void *image, size_t capacity);
@@ -55,3 +59,7 @@ bool agx3_build_code_block(void *image, size_t capacity, const void *main,
                           size_t main_size, size_t main_span,
                           const uint8_t *constant_program,
                           bool fragment);
+
+#ifdef __cplusplus
+}
+#endif
