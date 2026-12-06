@@ -225,11 +225,11 @@ get_accel_struct_addr(VkAccelerationStructureKHR _accel_struct)
    VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, _accel_struct);
    uint64_t addr =
       accel_struct ? vk_acceleration_structure_get_va(accel_struct) : 0;
-   if (accel_struct) {
+   if (accel_struct && addr) {
       struct hk_device *dev = container_of(accel_struct->base.device,
                                              struct hk_device, vk);
       if (dev->m5_native_as)
-         addr = ALIGN_POT(addr, UINT64_C(1024));
+         addr = addr <= UINT64_MAX - 1023 ? ALIGN_POT(addr, UINT64_C(1024)) : 0;
    }
    return addr;
 }
@@ -414,9 +414,9 @@ write_sampled_image_view_desc_agx3_single(
          immutable_samplers
             ? (elem < immutable_count ? immutable_samplers[elem] : NULL)
             : hk_sampler_from_handle(info->sampler);
-      if (!sampler || sampler->has_border || sampler->plane_count != 1)
+      if (!sampler || sampler->has_border || sampler->plane_count != 1 ||
+          !sampler->planes[0].hw || sampler->planes[0].hw->index >= (1 << 12))
          return false;
-      assert(sampler->planes[0].hw->index < (1 << 12));
 
       if (sizeof(struct hk_sampled_image_descriptor) > dst_size) {
          *written_out = 0;
@@ -451,9 +451,9 @@ write_sampled_image_view_desc_agx3_single(
       sampler = immutable_samplers
                    ? (elem < immutable_count ? immutable_samplers[elem] : NULL)
                    : hk_sampler_from_handle(info->sampler);
-      if (!sampler || sampler->has_border || sampler->plane_count != 1)
+      if (!sampler || sampler->has_border || sampler->plane_count != 1 ||
+          !sampler->planes[0].hw || sampler->planes[0].hw->index >= (1 << 12))
          return false;
-      assert(sampler->planes[0].hw->index < (1 << 12));
    }
 
    if (sizeof(struct hk_sampled_image_descriptor) > dst_size) {
@@ -523,56 +523,58 @@ write_sampled_image_view_desc_general(
        info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_image_view, view, info->imageView);
 
-      plane_count = view->plane_count;
-      view_planes = view->plane_count;
-      for (uint8_t plane = 0; plane < plane_count; plane++) {
-         desc[plane].tex =
-            ia ? view->planes[plane].ia : view->planes[plane].sampled;
-         desc[plane].sw.sampled_heap_index = ia ?
-            view->planes[plane].input_heap_index :
-            view->planes[plane].sampled_heap_index;
+      if (view->plane_count > 0 && view->plane_count <= ARRAY_SIZE(desc)) {
+         plane_count = view->plane_count;
+         view_planes = view->plane_count;
+         for (uint8_t plane = 0; plane < plane_count; plane++) {
+            desc[plane].tex =
+               ia ? view->planes[plane].ia : view->planes[plane].sampled;
+            desc[plane].sw.sampled_heap_index = ia ?
+               view->planes[plane].input_heap_index :
+               view->planes[plane].sampled_heap_index;
 
-         desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
-         desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
-         if (generation == 9 &&
-             descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
-            desc[plane].sw.border[0] = hk_border_swizzle_word(view);
-         const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
-         const enum pipe_format integer = hk_scaled_texture_format(logical);
-         if (generation == 9 && integer != PIPE_FORMAT_NONE)
-            desc[plane].sw.scaled_conversion =
-               util_format_is_pure_sint(integer) ? 1 : 2;
-         /* Pure tests, cheapest first: almost no format is USCALED. */
-         if (generation == 9 &&
-             hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE &&
-             view->planes[plane].filterable_valid &&
-             hk_scaled_view_filter(descriptor_type, binding_layout, elem,
-                                   info) == VK_FILTER_LINEAR) {
-            desc[plane].tex = view->planes[plane].sampled_filterable;
-            desc[plane].sw.sampled_heap_index =
-               view->planes[plane].filterable_heap_index;
-            const struct util_format_description *fmt =
-               util_format_description(logical);
-            const VkComponentSwizzle sw[4] = {
-               view->vk.swizzle.r, view->vk.swizzle.g,
-               view->vk.swizzle.b, view->vk.swizzle.a};
-            uint16_t kind = 3 | ((fmt->channel[0].size == 16) << 2) |
-                                ((fmt->channel[0].size == 10) << 7);
-            for (unsigned c = 0; c < 4; ++c) {
-               unsigned comp = sw[c] == VK_COMPONENT_SWIZZLE_IDENTITY ? c :
-                  sw[c] >= VK_COMPONENT_SWIZZLE_R ? sw[c] - VK_COMPONENT_SWIZZLE_R : 4;
-               if (comp < 4 && fmt->swizzle[comp] < PIPE_SWIZZLE_0) {
-                  kind |= BITFIELD_BIT(3 + c);
-                  if (fmt->channel[fmt->swizzle[comp]].size == 2)
-                     kind |= BITFIELD_BIT(8 + c);
+            desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
+            desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
+            if (generation == 9 &&
+                descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+               desc[plane].sw.border[0] = hk_border_swizzle_word(view);
+            const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
+            const enum pipe_format integer = hk_scaled_texture_format(logical);
+            if (generation == 9 && integer != PIPE_FORMAT_NONE)
+               desc[plane].sw.scaled_conversion =
+                  util_format_is_pure_sint(integer) ? 1 : 2;
+            /* Pure tests, cheapest first: almost no format is USCALED. */
+            if (generation == 9 &&
+                hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE &&
+                view->planes[plane].filterable_valid &&
+                hk_scaled_view_filter(descriptor_type, binding_layout, elem,
+                                      info) == VK_FILTER_LINEAR) {
+               desc[plane].tex = view->planes[plane].sampled_filterable;
+               desc[plane].sw.sampled_heap_index =
+                  view->planes[plane].filterable_heap_index;
+               const struct util_format_description *fmt =
+                  util_format_description(logical);
+               const VkComponentSwizzle sw[4] = {
+                  view->vk.swizzle.r, view->vk.swizzle.g,
+                  view->vk.swizzle.b, view->vk.swizzle.a};
+               uint16_t kind = 3 | ((fmt->channel[0].size == 16) << 2) |
+                                   ((fmt->channel[0].size == 10) << 7);
+               for (unsigned c = 0; c < 4; ++c) {
+                  unsigned comp = sw[c] == VK_COMPONENT_SWIZZLE_IDENTITY ? c :
+                     sw[c] >= VK_COMPONENT_SWIZZLE_R ? sw[c] - VK_COMPONENT_SWIZZLE_R : 4;
+                  if (comp < 4 && fmt->swizzle[comp] < PIPE_SWIZZLE_0) {
+                     kind |= BITFIELD_BIT(3 + c);
+                     if (fmt->channel[fmt->swizzle[comp]].size == 2)
+                        kind |= BITFIELD_BIT(8 + c);
+                  }
                }
+               desc[plane].sw.scaled_conversion = kind;
             }
-            desc[plane].sw.scaled_conversion = kind;
+            /* The normalized descriptor path -- sample a UNORM view and rescale
+             * per channel in the shader -- returned the wrong texel for every
+             * scaled format it was measured against, so scaled sampling uses the
+             * integer descriptor set above. */
          }
-         /* The normalized descriptor path -- sample a UNORM view and rescale
-          * per channel in the shader -- returned the wrong texel for every
-          * scaled format it was measured against, so scaled sampling uses the
-          * integer descriptor set above. */
       }
    }
 
@@ -586,27 +588,39 @@ write_sampled_image_view_desc_general(
          sampler = hk_sampler_from_handle(info->sampler);
       }
 
-      if (sampler) {
-         if (sampler->has_border)
-            assert(plane_count == 1);
-         else
+      const bool sampler_planes_valid =
+         sampler && sampler->plane_count > 0 &&
+         sampler->plane_count <= ARRAY_SIZE(desc) &&
+         (!sampler->has_border ||
+          (plane_count == 1 && sampler->plane_count == 2 &&
+           sampler->planes[1].hw != NULL &&
+           sampler->planes[1].hw->index < (1 << 12)));
+
+      if (sampler_planes_valid) {
+         if (!sampler->has_border)
             plane_count = MAX2(plane_count, sampler->plane_count);
 
          /* A null converted image and a standalone sampler each have a single
           * output record in vkGetDescriptorEXT, even with two filter modes.
           * Any converted sample of the null image stops at its first plane.
           */
-         if (view_planes == 0 && sampler->vk.ycbcr_conversion)
+         if (view_planes == 0 && sampler->vk.ycbcr_conversion &&
+             native.stride > 0)
             plane_count =
                MIN2(plane_count, binding_layout->stride / native.stride);
 
+         bool hw_valid = true;
          for (uint8_t plane = 0; plane < plane_count; plane++) {
             /* We need to replicate the last sampler plane out to all image
              * planes due to sampler table entry limitations. See
              * hk_CreateSampler in hk_sampler.c for more details.
              */
             uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
-            assert(sampler->planes[sampler_plane].hw->index < (1 << 12));
+            if (!sampler->planes[sampler_plane].hw ||
+                sampler->planes[sampler_plane].hw->index >= (1 << 12)) {
+               hw_valid = false;
+               continue;
+            }
 
             /* Publish the device's sampler-index ABI, including every replicated
              * image plane. G17P consumes the native heap index directly. */
@@ -620,8 +634,7 @@ write_sampled_image_view_desc_general(
             desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
          }
 
-         if (sampler->has_border) {
-            assert(sampler->plane_count == 2);
+         if (hw_valid && sampler->has_border) {
             desc[0].sw.clamp_0_sampler_index_or_negative =
                hk_sampler_descriptor_index(layout,
                                            sampler->planes[1].hw->index) |
@@ -656,8 +669,11 @@ write_sampled_image_view_desc_general(
       }
    }
 
+   if (plane_count == 0 || plane_count > ARRAY_SIZE(desc))
+      return 0;
+
    const size_t desc_size = (size_t)native.stride * plane_count;
-   if (desc_size > dst_size)
+   if (desc_size == 0 || desc_size > dst_size)
       return 0;
 
    for (unsigned plane = view_planes; plane < plane_count; ++plane)
@@ -675,7 +691,8 @@ write_sampled_image_view_desc_general(
 
    /* Only the written planes are read, so only they need zeroing. */
    uint8_t packed[3 * HK_MAX_DESCRIPTOR_SIZE];
-   assert(desc_size <= sizeof(packed));
+   if (desc_size > sizeof(packed))
+      return 0;
    memset(packed, 0, desc_size);
    for (unsigned plane = 0; plane < plane_count; ++plane) {
       uint8_t *plane_dst = packed + plane * native.stride;
@@ -801,7 +818,7 @@ write_storage_image_view_desc_one(
 
    bool supported = false;
    bool texture_supported = false;
-   if (view) {
+   if (view && view->plane_count == 1) {
       /* Gate on what the PBE packer accepts (storage_pbe_valid carries every
        * real constraint) plus the shape limits of this fallback; any
        * uncompressed channel layout packs. */
@@ -810,7 +827,7 @@ write_storage_image_view_desc_one(
        * 2D arrays), and 3D views the native 3D PBE. */
       const bool native_basic =
          ctx->native_pbe_hw &&
-         view->plane_count == 1 &&
+         view->vk.image != NULL &&
          view->vk.image->samples == VK_SAMPLE_COUNT_1_BIT &&
          view->planes[0].storage_pbe_valid;
       supported = ctx->native_pbe || native_basic;
@@ -821,11 +838,7 @@ write_storage_image_view_desc_one(
        * Keep imageLoad/imageSize bound to that view instead of replacing
        * both halves with a null descriptor because stores are unsupported.
        */
-      texture_supported = supported || (ctx->is_agx3 && view->plane_count == 1);
-      if (texture_supported) {
-         /* Storage images are always single plane */
-         assert(view->plane_count == 1);
-      }
+      texture_supported = supported || ctx->is_agx3;
    }
 
    /* The M5 store window record; zero (the native store) unless the view's
@@ -995,26 +1008,33 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 static struct hk_buffer_address
 get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
 {
+   if (!info)
+      return (struct hk_buffer_address){.base_addr = AGX_ZERO_PAGE_ADDRESS};
+
    VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
+   if (!buffer || info->range == 0 || info->offset >= buffer->vk.size)
+      return (struct hk_buffer_address){.base_addr = AGX_ZERO_PAGE_ADDRESS};
+
    const struct hk_addr_range addr_range =
       hk_buffer_addr_range(buffer, info->offset, info->range, read_only);
-   assert(addr_range.range <= UINT32_MAX);
+   const uint32_t clamped_size =
+      (uint32_t)MIN2(addr_range.range, (uint64_t)UINT32_MAX);
 
    /* Only M5 lowers storage loads through this word. Elsewhere the word is the
     * address format's byte offset and must stay zero. */
    uint32_t sparse_map_page = 0;
-   if (!read_only && buffer && buffer->sparse_map &&
+   if (!read_only && buffer->sparse_map &&
        agx_chip_g17_m5(
           ((const struct hk_device *)buffer->vk.base.device)->dev.chip)) {
       const uint64_t map_addr = hk_buffer_sparse_map_addr(buffer);
       assert((map_addr % AIL_PAGESIZE) == 0);
-      assert((map_addr / AIL_PAGESIZE) <= UINT32_MAX);
-      sparse_map_page = map_addr / AIL_PAGESIZE;
+      if ((map_addr / AIL_PAGESIZE) <= UINT32_MAX)
+         sparse_map_page = (uint32_t)(map_addr / AIL_PAGESIZE);
    }
 
    return (struct hk_buffer_address){
       .base_addr = addr_range.addr,
-      .size = addr_range.range,
+      .size = clamped_size,
       .sparse_map_page = sparse_map_page,
    };
 }
@@ -1022,7 +1042,8 @@ get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
 static bool
 ordinary_storage_binding(const struct hk_descriptor_set *set, uint32_t binding)
 {
-   if (!set || !set->storage_backings || binding >= set->layout->binding_count)
+   if (!set || !set->layout || !set->storage_backings ||
+       binding >= set->layout->binding_count)
       return false;
 
    const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
@@ -1034,7 +1055,7 @@ bool
 hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,
                                   uint32_t binding, struct hk_storage_backing *backing)
 {
-   if (!ordinary_storage_binding(set, binding))
+   if (!backing || !ordinary_storage_binding(set, binding))
       return false;
    if (!set->storage_backings[binding].handle)
       return false;
@@ -1374,6 +1395,9 @@ static ATTRIBUTE_NOINLINE void
 hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
+   if (descriptorCopyCount == 0 || !pDescriptorCopies)
+      return;
+
    struct hk_desc_publish_batch batch = {0};
 
    struct hk_descriptor_set *last_dst = NULL;
@@ -1391,26 +1415,11 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
-      /* Only singleton bindings have storage backing metadata. Any copy that
-       * crosses past the destination binding's array size can overwrite a
-       * later singleton binding and must invalidate cached backings. */
-      if (dst->storage_backings && copy->descriptorCount > 0 &&
-          (uint64_t)copy->dstArrayElement + copy->descriptorCount >
-             dst_binding_layout->array_size) {
-         hk_invalidate_storage_backings(dst);
-      } else if (copy->descriptorCount == 1 &&
-                 ordinary_storage_binding(dst, copy->dstBinding) && !copy->dstArrayElement) {
-         struct hk_storage_backing backing = {0};
-         if (!copy->srcArrayElement)
-            hk_descriptor_set_storage_backing(src, copy->srcBinding, &backing);
-         dst->storage_backings[copy->dstBinding] = backing;
-      }
-
       bool updated = false;
 
-      /* Equal strides make the existing per-record copies contiguous. Vulkan
-       * requires source and destination descriptor ranges not to overlap,
-       * including when they belong to the same descriptor set.
+      /* Equal strides make the existing per-record copies contiguous. Use
+       * memmove when copying within the same set so overlapping ranges do
+       * not trigger undefined behaviour.
        */
       if (dst_binding_layout->stride > 0 &&
           dst_binding_layout->stride == src_binding_layout->stride) {
@@ -1422,9 +1431,11 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const size_t size =
             (size_t)copy->descriptorCount * dst_binding_layout->stride;
          /* A range past the end of either set is not copied. */
-         if (copy->descriptorCount > 0 && size <= dst_max_size &&
-             size <= src_max_size) {
-            if (size == sizeof(struct hk_buffer_address))
+         if (copy->descriptorCount > 0 && dst_map && src_map &&
+             size <= dst_max_size && size <= src_max_size) {
+            if (src == dst)
+               memmove(dst_map, src_map, size);
+            else if (size == sizeof(struct hk_buffer_address))
                memcpy(dst_map, src_map, sizeof(struct hk_buffer_address));
             else
                memcpy(dst_map, src_map, size);
@@ -1441,7 +1452,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          const uint8_t *src_map = desc_ubo_data(
             src, copy->srcBinding, copy->srcArrayElement, &src_max_size);
 
-         if (copy->descriptorCount > 0 &&
+         if (copy->descriptorCount > 0 && dst_map && src_map &&
              copy_size <= dst_max_size && copy_size <= src_max_size) {
             /* The last record only needs copy_size bytes, even when the
              * source or destination stride includes padding. */
@@ -1456,7 +1467,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
 
             for (uint32_t j = 0; j < count; j++) {
                uint8_t *record = dst_map + (size_t)j * dst_stride;
-               memcpy(record, src_map + (size_t)j * src_stride, copy_size);
+               memmove(record, src_map + (size_t)j * src_stride, copy_size);
                if (publish_each)
                   hk_desc_publish_batch_add(&batch, dst, record, copy_size);
             }
@@ -1484,26 +1495,46 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             const uint32_t copy_count =
                (uint32_t)MIN2((uint64_t)copy->descriptorCount,
                               MIN2(dst_avail, src_avail));
-            typed_memcpy(&dst->dynamic_buffers[dst_dyn_start],
-                         &src->dynamic_buffers[src_dyn_start], copy_count);
-            updated |= copy_count > 0;
-         }
-      }
-
-      if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
-          hk_descriptor_type_is_image(dst_binding_layout->type)) {
-         if (src->layout->has_uab_vs_images ||
-             !(src_binding_layout->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) ||
-             __atomic_load_n(&src->vs_img_unsafe, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&dst->vs_img_unsafe, true, __ATOMIC_RELAXED);
-         } else {
-            uint64_t b = __atomic_load_n(&src->vs_img_bloom, __ATOMIC_RELAXED);
-            if (b)
-               __atomic_fetch_or(&dst->vs_img_bloom, b, __ATOMIC_RELAXED);
+            if (copy_count > 0) {
+               memmove(&dst->dynamic_buffers[dst_dyn_start],
+                       &src->dynamic_buffers[src_dyn_start],
+                       (size_t)copy_count * sizeof(dst->dynamic_buffers[0]));
+               updated = true;
+            }
          }
       }
 
       if (updated) {
+         /* Only update or invalidate storage backings when the copy actually
+          * wrote descriptors so refused out-of-range copies never clobber live
+          * backing provenance. */
+         if (dst->storage_backings && copy->descriptorCount > 0 &&
+             (uint64_t)copy->dstArrayElement + copy->descriptorCount >
+                dst_binding_layout->array_size) {
+            hk_invalidate_storage_backings(dst);
+         } else if (copy->descriptorCount == 1 &&
+                    ordinary_storage_binding(dst, copy->dstBinding) &&
+                    !copy->dstArrayElement) {
+            struct hk_storage_backing backing = {0};
+            if (!copy->srcArrayElement)
+               hk_descriptor_set_storage_backing(src, copy->srcBinding,
+                                                 &backing);
+            dst->storage_backings[copy->dstBinding] = backing;
+         }
+
+         if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
+             hk_descriptor_type_is_image(dst_binding_layout->type)) {
+            if (src->layout->has_uab_vs_images ||
+                !(src_binding_layout->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) ||
+                __atomic_load_n(&src->vs_img_unsafe, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&dst->vs_img_unsafe, true, __ATOMIC_RELAXED);
+            } else {
+               uint64_t b = __atomic_load_n(&src->vs_img_bloom, __ATOMIC_RELAXED);
+               if (b)
+                  __atomic_fetch_or(&dst->vs_img_bloom, b, __ATOMIC_RELAXED);
+            }
+         }
+
          if (last_dst != NULL && last_dst != dst)
             hk_desc_publish_batch_bump(&batch, last_dst);
          last_dst = dst;
@@ -1521,6 +1552,11 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                         uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
+   if (!pDescriptorWrites)
+      descriptorWriteCount = 0;
+   if (!pDescriptorCopies)
+      descriptorCopyCount = 0;
+
    struct hk_desc_publish_batch batch = {0};
 
    struct hk_descriptor_set *last_set = NULL;
@@ -1657,6 +1693,9 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
                              struct hk_descriptor_set *set)
 {
+   if (!push_set || !layout || !set)
+      return false;
+
    const bool hash_changed =
       memcmp(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash)) != 0;
@@ -1731,6 +1770,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    struct hk_descriptor_set set;
    if (!hk_push_descriptor_set_begin(push_set, layout, &set))
       return false;
+
+   if (!writes)
+      write_count = 0;
 
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
@@ -1850,7 +1892,8 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    list_del(&set->link);
    if (set->size > 0)
       hk_descriptor_pool_free(pool, set->addr, set->size);
-   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+   if (set->layout)
+      vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    free(set->storage_backings);
 
    vk_object_free(&dev->vk, NULL, set);
@@ -1877,6 +1920,12 @@ hk_CreateDescriptorPool(VkDevice _device,
                         VkDescriptorPool *pDescriptorPool)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
+   if (!dev || !pCreateInfo || !pDescriptorPool)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (pCreateInfo->poolSizeCount > 0 && !pCreateInfo->pPoolSizes) {
+      *pDescriptorPool = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+   }
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct hk_descriptor_pool *pool;
 
@@ -1984,7 +2033,7 @@ hk_CreateDescriptorPool(VkDevice _device,
       }
 
       pool->mapped_ptr = agx_bo_map(pool->bo);
-      if (!pool->mapped_ptr) {
+      if (!pool->mapped_ptr || !pool->bo->va || pool->bo->size < bo_size) {
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
@@ -1992,7 +2041,6 @@ hk_CreateDescriptorPool(VkDevice _device,
       /* The BO may be larger thanks to GPU page alignment.  We may as well
        * make that extra space available to the client.
        */
-      assert(pool->bo->size >= bo_size);
       /* Re-initialising is safe: the heap above was created empty, so there
        * are no holes to leak here. */
       util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
@@ -2006,7 +2054,9 @@ static VkResult
 hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
                          uint64_t alignment, uint64_t *addr_out, void **map_out)
 {
-   assert(size > 0);
+   if (!pool || !pool->bo || !pool->bo->va || !pool->mapped_ptr || size == 0)
+      return VK_ERROR_OUT_OF_POOL_MEMORY;
+
    uint64_t addr = util_vma_heap_alloc(&pool->heap, size, alignment);
    if (addr == 0)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -2025,7 +2075,8 @@ static void
 hk_descriptor_pool_free(struct hk_descriptor_pool *pool, uint64_t addr,
                         uint64_t size)
 {
-   assert(size > 0);
+   if (!pool || !pool->bo || !pool->bo->va || size == 0)
+      return;
    assert(addr >= pool->bo->va->addr);
    assert(addr + size <= pool->bo->va->addr + pool->bo->size);
    util_vma_heap_free(&pool->heap, addr, size);
@@ -2039,6 +2090,9 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 {
    struct hk_descriptor_set *set;
    VkResult result;
+
+   if (!dev || !pool || !layout || !out_set || !cleaned_out)
+      return VK_ERROR_INITIALIZATION_FAILED;
 
    size_t dyn_bytes = 0;
    size_t mem_size = 0;
@@ -2066,6 +2120,10 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       set_size += (uint64_t)stride * ((uint64_t)variable_count + 1);
    }
 
+   if (set_size > UINT32_MAX - (HK_MIN_UBO_ALIGNMENT - 1)) {
+      vk_object_free(&dev->vk, NULL, set);
+      return VK_ERROR_OUT_OF_POOL_MEMORY;
+   }
    set_size = align64(set_size, HK_MIN_UBO_ALIGNMENT);
    if (set_size > UINT32_MAX) {
       vk_object_free(&dev->vk, NULL, set);
@@ -2156,7 +2214,17 @@ hk_AllocateDescriptorSets(VkDevice device,
                           VkDescriptorSet *pDescriptorSets)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (!dev || !pAllocateInfo ||
+       (pAllocateInfo->descriptorSetCount > 0 && !pDescriptorSets))
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    VK_FROM_HANDLE(hk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
+   if (!pool || (pAllocateInfo->descriptorSetCount > 0 &&
+                 !pAllocateInfo->pSetLayouts)) {
+      for (uint32_t j = 0; j < pAllocateInfo->descriptorSetCount; j++)
+         pDescriptorSets[j] = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    VkResult result = VK_SUCCESS;
    bool cleaned = false;
@@ -2173,6 +2241,10 @@ hk_AllocateDescriptorSets(VkDevice device,
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       VK_FROM_HANDLE(hk_descriptor_set_layout, layout,
                      pAllocateInfo->pSetLayouts[i]);
+      if (!layout) {
+         result = vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+         break;
+      }
       /* If descriptorSetCount is zero or this structure is not included in
        * the pNext chain, then the variable lengths are considered to be zero.
        */
@@ -2209,6 +2281,8 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_descriptor_pool, pool, descriptorPool);
+   if (!dev || !pool || !pDescriptorSets)
+      return VK_SUCCESS;
 
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
       VK_FROM_HANDLE(hk_descriptor_set, set, pDescriptorSets[i]);
@@ -2226,7 +2300,7 @@ hk_DestroyDescriptorPool(VkDevice device, VkDescriptorPool _pool,
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_descriptor_pool, pool, _pool);
 
-   if (!_pool)
+   if (!dev || !pool)
       return;
 
    hk_destroy_descriptor_pool(dev, pAllocator, pool);
@@ -2238,6 +2312,8 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_descriptor_pool, pool, descriptorPool);
+   if (!dev || !pool)
+      return VK_SUCCESS;
 
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
       hk_descriptor_set_destroy(dev, pool, set);
@@ -2440,7 +2516,7 @@ hk_GetDescriptorEXT(VkDevice _device,
                     size_t dataSize, void *pDescriptor)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
-   if (!pDescriptorInfo || !pDescriptor || dataSize == 0)
+   if (!dev || !pDescriptorInfo || !pDescriptor || dataSize == 0)
       return;
 
    const VkDescriptorType type = pDescriptorInfo->type;
@@ -2457,10 +2533,9 @@ hk_GetDescriptorEXT(VkDevice _device,
          .base_addr = AGX_ZERO_PAGE_ADDRESS,
       };
       if (info != NULL && info->address != 0 && info->range != 0) {
-         assert(info->range <= UINT32_MAX);
          desc = (struct hk_buffer_address){
             .base_addr = info->address,
-            .size = MIN2(info->range, UINT32_MAX),
+            .size = (uint32_t)MIN2(info->range, (uint64_t)UINT32_MAX),
             .sparse_map_page = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                                   ? hk_sparse_map_page_at(dev, info->address)
                                   : 0,
@@ -2478,7 +2553,7 @@ hk_GetDescriptorEXT(VkDevice _device,
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
       uint64_t addr = pDescriptorInfo->data.accelerationStructure;
       if (addr && dev->m5_native_as)
-         addr = ALIGN_POT(addr, UINT64_C(1024));
+         addr = addr <= UINT64_MAX - 1023 ? ALIGN_POT(addr, UINT64_C(1024)) : 0;
       if (likely(sizeof(addr) <= dataSize)) {
          memcpy(pDescriptor, &addr, sizeof(addr));
          hk_get_descriptor_zero_tail(pDescriptor, sizeof(addr), dataSize);
