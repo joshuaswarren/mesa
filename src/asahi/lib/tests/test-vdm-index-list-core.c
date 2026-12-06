@@ -748,12 +748,258 @@ check_hal200_large_ranges(void)
    return 0;
 }
 
+static int
+check_enum_narrowing_and_aliasing(void)
+{
+   const enum agx_chip test_chips[] = {AGX_CHIP_G15G, AGX_CHIP_G17S};
+   const int bad_enum_values[] = {
+      0x100, 0x101, 0x102, 0x10000, 0x10001, 0x10002, -256, -255, -254, -1,
+   };
+
+   /* Negative controls: values whose low 8 bits alias U8/U16/U32 must fail
+    * closed before narrowing to uint8_t, clearing out. */
+   for (unsigned c = 0; c < sizeof(test_chips) / sizeof(test_chips[0]); ++c) {
+      const enum agx_chip chip = test_chips[c];
+      for (unsigned i = 0;
+           i < sizeof(bad_enum_values) / sizeof(bad_enum_values[0]); ++i) {
+         struct agx_vdm_index_list_direct_indexed_info di = {
+            .primitive = 6,
+            .restart_enable = true,
+            .index_size =
+               (enum agx_vdm_index_list_index_size)bad_enum_values[i],
+            .index_buffer = UINT64_C(0x1234567890),
+            .count = 12,
+            .instances = 1,
+            .start = 0,
+            .index_buffer_size_word = 0xff,
+         };
+         struct agx_vdm_index_list_direct_indexed dout;
+         memset(&dout, 0xa5, sizeof(dout));
+         CHECK(!agx_vdm_index_list_direct_indexed_pack(chip, &di, &dout));
+         if (check_zero_indexed(&dout))
+            return 1;
+
+         struct agx_vdm_index_list_indirect_indexed_info ii = {
+            .primitive = 6,
+            .restart_enable = true,
+            .index_size =
+               (enum agx_vdm_index_list_index_size)bad_enum_values[i],
+            .index_buffer = UINT64_C(0x1234567890),
+            .indirect_buffer = UINT64_C(0x5566778890),
+            .restart_index = 0xffffu,
+            .index_buffer_size_word = 0xff,
+         };
+         struct agx_vdm_index_list_indirect_indexed iout;
+         memset(&iout, 0xa5, sizeof(iout));
+         CHECK(!agx_vdm_index_list_indirect_indexed_pack(chip, &ii, &iout));
+         for (unsigned b = 0; b < sizeof(iout.bytes); ++b)
+            CHECK(iout.bytes[b] == 0);
+         CHECK(iout.length == 0);
+      }
+
+      /* Positive boundary controls: valid U8/U16/U32 still succeed. */
+      const enum agx_vdm_index_list_index_size good_sizes[] = {
+         AGX_VDM_INDEX_LIST_INDEX_SIZE_U8,
+         AGX_VDM_INDEX_LIST_INDEX_SIZE_U16,
+         AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+      };
+      for (unsigned s = 0; s < sizeof(good_sizes) / sizeof(good_sizes[0]); ++s) {
+         struct agx_vdm_index_list_direct_indexed_info di = {
+            .primitive = 6,
+            .restart_enable = false,
+            .index_size = good_sizes[s],
+            .index_buffer = UINT64_C(0xffffffffffff),
+            .count = UINT32_MAX,
+            .instances = 1,
+            .start = 0,
+            .index_buffer_size_word = UINT32_MAX,
+         };
+         struct agx_vdm_index_list_direct_indexed dout;
+         CHECK(agx_vdm_index_list_direct_indexed_pack(chip, &di, &dout));
+
+         struct agx_vdm_index_list_indirect_indexed_info ii = {
+            .primitive = 6,
+            .restart_enable = false,
+            .index_size = good_sizes[s],
+            .index_buffer = UINT64_C(0xffffffffffff),
+            .indirect_buffer = UINT64_C(0xfffffffffffc),
+            .restart_index = UINT32_MAX,
+            .index_buffer_size_word = UINT32_MAX,
+         };
+         struct agx_vdm_index_list_indirect_indexed iout;
+         CHECK(agx_vdm_index_list_indirect_indexed_pack(chip, &ii, &iout));
+      }
+
+      /* Aliasing safety across all 8 pack/unpack entry points (exact overlap,
+       * partial overlap, and adjacent non-overlapping positive control). */
+      {
+         const struct agx_vdm_index_list_direct_nonindexed_info ref_in = {
+            .primitive = 6, .count = 12, .instances = 3, .start = 4,
+         };
+         struct agx_vdm_index_list_direct_nonindexed ref_out;
+         CHECK(agx_vdm_index_list_direct_nonindexed_pack(chip, &ref_in,
+                                                         &ref_out));
+
+         union {
+            struct agx_vdm_index_list_direct_nonindexed_info in;
+            struct agx_vdm_index_list_direct_nonindexed out;
+         } u;
+         memset(&u, 0x5a, sizeof(u));
+         u.in = ref_in;
+         CHECK(agx_vdm_index_list_direct_nonindexed_pack(chip, &u.in, &u.out));
+         CHECK(u.out.length == ref_out.length &&
+               memcmp(u.out.bytes, ref_out.bytes, sizeof(ref_out.bytes)) == 0);
+
+         memset(&u, 0x5a, sizeof(u));
+         memcpy(u.out.bytes, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_direct_nonindexed_unpack(
+            chip, u.out.bytes, ref_out.length, &u.in));
+         if (check_nonindexed_info_equal(&u.in, &ref_in))
+            return 1;
+
+         /* Partial overlap: raw bytes start inside output info struct. */
+         union {
+            struct agx_vdm_index_list_direct_nonindexed_info info;
+            uint8_t raw[64];
+         } partial;
+         memset(&partial, 0x5a, sizeof(partial));
+         memcpy(partial.raw + 4, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_direct_nonindexed_unpack(
+            chip, partial.raw + 4, ref_out.length, &partial.info));
+         if (check_nonindexed_info_equal(&partial.info, &ref_in))
+            return 1;
+      }
+
+      {
+         const struct agx_vdm_index_list_direct_indexed_info ref_in = {
+            .primitive = 6,
+            .restart_enable = true,
+            .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U32,
+            .index_buffer = UINT64_C(0x1234567890ab),
+            .count = 30,
+            .instances = 2,
+            .start = 5,
+            .index_buffer_size_word = 0x100,
+         };
+         struct agx_vdm_index_list_direct_indexed ref_out;
+         CHECK(agx_vdm_index_list_direct_indexed_pack(chip, &ref_in, &ref_out));
+
+         union {
+            struct agx_vdm_index_list_direct_indexed_info in;
+            struct agx_vdm_index_list_direct_indexed out;
+         } u;
+         memset(&u, 0x5a, sizeof(u));
+         u.in = ref_in;
+         CHECK(agx_vdm_index_list_direct_indexed_pack(chip, &u.in, &u.out));
+         CHECK(u.out.length == ref_out.length &&
+               memcmp(u.out.bytes, ref_out.bytes, sizeof(ref_out.bytes)) == 0);
+
+         memset(&u, 0x5a, sizeof(u));
+         memcpy(u.out.bytes, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            chip, u.out.bytes, ref_out.length, &u.in));
+         if (check_indexed_info_equal(&u.in, &ref_in))
+            return 1;
+
+         /* Partial overlap: raw bytes start at +8 inside info struct. */
+         union {
+            struct agx_vdm_index_list_direct_indexed_info info;
+            uint8_t raw[96];
+         } partial;
+         memset(&partial, 0x5a, sizeof(partial));
+         memcpy(partial.raw + 8, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            chip, partial.raw + 8, ref_out.length, &partial.info));
+         if (check_indexed_info_equal(&partial.info, &ref_in))
+            return 1;
+      }
+
+      {
+         const struct agx_vdm_index_list_indirect_nonindexed_info ref_in = {
+            .primitive = 6,
+            .indirect_buffer = UINT64_C(0x5566778890),
+         };
+         struct agx_vdm_index_list_indirect_nonindexed ref_out;
+         CHECK(agx_vdm_index_list_indirect_nonindexed_pack(chip, &ref_in,
+                                                           &ref_out));
+
+         union {
+            struct agx_vdm_index_list_indirect_nonindexed_info in;
+            struct agx_vdm_index_list_indirect_nonindexed out;
+         } u;
+         memset(&u, 0x5a, sizeof(u));
+         u.in = ref_in;
+         CHECK(agx_vdm_index_list_indirect_nonindexed_pack(chip, &u.in, &u.out));
+         CHECK(u.out.length == ref_out.length &&
+               memcmp(u.out.bytes, ref_out.bytes, sizeof(ref_out.bytes)) == 0);
+
+         memset(&u, 0x5a, sizeof(u));
+         memcpy(u.out.bytes, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_indirect_nonindexed_unpack(
+            chip, u.out.bytes, ref_out.length, &u.in));
+         CHECK(u.in.primitive == ref_in.primitive &&
+               u.in.indirect_buffer == ref_in.indirect_buffer);
+      }
+
+      {
+         const struct agx_vdm_index_list_indirect_indexed_info ref_in = {
+            .primitive = 6,
+            .restart_enable = true,
+            .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U16,
+            .index_buffer = UINT64_C(0x1122334455),
+            .indirect_buffer = UINT64_C(0x5566778890),
+            .restart_index = 0xffffu,
+            .index_buffer_size_word = 0x200u,
+         };
+         struct agx_vdm_index_list_indirect_indexed ref_out;
+         CHECK(agx_vdm_index_list_indirect_indexed_pack(chip, &ref_in,
+                                                        &ref_out));
+
+         union {
+            struct agx_vdm_index_list_indirect_indexed_info in;
+            struct agx_vdm_index_list_indirect_indexed out;
+         } u;
+         memset(&u, 0x5a, sizeof(u));
+         u.in = ref_in;
+         CHECK(agx_vdm_index_list_indirect_indexed_pack(chip, &u.in, &u.out));
+         CHECK(u.out.length == ref_out.length &&
+               memcmp(u.out.bytes, ref_out.bytes, sizeof(ref_out.bytes)) == 0);
+
+         memset(&u, 0x5a, sizeof(u));
+         memcpy(u.out.bytes, ref_out.bytes, ref_out.length);
+         CHECK(agx_vdm_index_list_indirect_indexed_unpack(
+            chip, u.out.bytes, ref_out.length, &u.in));
+         CHECK(u.in.primitive == ref_in.primitive &&
+               u.in.restart_enable == ref_in.restart_enable &&
+               u.in.index_size == ref_in.index_size &&
+               u.in.index_buffer == ref_in.index_buffer &&
+               u.in.indirect_buffer == ref_in.indirect_buffer &&
+               u.in.restart_index == ref_in.restart_index &&
+               u.in.index_buffer_size_word == ref_in.index_buffer_size_word);
+
+         /* Adjacent non-overlapping positive control. */
+         struct {
+            struct agx_vdm_index_list_indirect_indexed_info in;
+            struct agx_vdm_index_list_indirect_indexed out;
+         } adj;
+         memset(&adj, 0xcc, sizeof(adj));
+         adj.in = ref_in;
+         CHECK(agx_vdm_index_list_indirect_indexed_pack(chip, &adj.in, &adj.out));
+         CHECK(adj.out.length == ref_out.length &&
+               memcmp(adj.out.bytes, ref_out.bytes, sizeof(ref_out.bytes)) == 0);
+      }
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
    if (check_exact_witnesses() || check_full_domains() ||
        check_corruption_classification() || check_rejections() ||
-       check_indirect() || check_hal200_large_ranges())
+       check_indirect() || check_hal200_large_ranges() ||
+       check_enum_narrowing_and_aliasing())
       return 1;
 
    printf("agx_vdm_index_list_core: %u checks passed\n", checks);
