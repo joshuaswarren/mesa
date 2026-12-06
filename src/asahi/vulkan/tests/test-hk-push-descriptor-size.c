@@ -514,6 +514,685 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    free(instance);
 }
 
+static size_t cap_alloc_last_size;
+
+static void *VKAPI_PTR
+cap_alloc_cb(void *pUserData, size_t size, size_t alignment,
+             VkSystemAllocationScope allocationScope)
+{
+   (void)pUserData;
+   (void)allocationScope;
+   cap_alloc_last_size = size;
+   if (size > 64u * 1024u)
+      return NULL;
+   const size_t align = MAX2(alignment, sizeof(void *));
+   void *ptr = NULL;
+   if (posix_memalign(&ptr, align, MAX2(size, (size_t)1)) != 0)
+      return NULL;
+   return ptr;
+}
+
+static void *VKAPI_PTR
+cap_realloc_cb(void *pUserData, void *pOriginal, size_t size, size_t alignment,
+               VkSystemAllocationScope allocationScope)
+{
+   (void)pUserData;
+   (void)alignment;
+   (void)allocationScope;
+   if (size > 64u * 1024u)
+      return NULL;
+   return realloc(pOriginal, size);
+}
+
+static void VKAPI_PTR
+cap_free_cb(void *pUserData, void *pMemory)
+{
+   (void)pUserData;
+   free(pMemory);
+}
+
+static void
+init_minimal_device(enum agx_chip chip, struct hk_instance **instance_out,
+                    struct hk_physical_device **pdev_out,
+                    struct hk_device **dev_out)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   assert(instance && pdev && dev);
+   vk_object_base_init(NULL, &instance->vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance->vk.base.client_visible = true;
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   mtx_init(&instance->vk.debug_report.callbacks_mutex, mtx_plain);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   dev->dev.chip = chip;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   *instance_out = instance;
+   *pdev_out = pdev;
+   *dev_out = dev;
+}
+
+static void
+finish_minimal_device(struct hk_instance *instance,
+                      struct hk_physical_device *pdev, struct hk_device *dev)
+{
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   mtx_destroy(&instance->vk.debug_report.callbacks_mutex);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   vk_object_base_finish(&instance->vk.base);
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
+static void
+check_dynamic_buffer_bounds(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const VkDescriptorSetLayoutBinding dyn_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutBinding ssbo_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo dyn_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &dyn_binding,
+   };
+   const VkDescriptorSetLayoutCreateInfo ssbo_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &ssbo_binding,
+   };
+   VkDescriptorSetLayout dyn_layout_h = VK_NULL_HANDLE;
+   VkDescriptorSetLayout ssbo_layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(vk_dev, &dyn_ci, NULL, &dyn_layout_h) ==
+          VK_SUCCESS);
+   assert(hk_CreateDescriptorSetLayout(vk_dev, &ssbo_ci, NULL, &ssbo_layout_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_set_layout *dyn_layout =
+      hk_descriptor_set_layout_from_handle(dyn_layout_h);
+   struct hk_descriptor_set_layout *ssbo_layout =
+      hk_descriptor_set_layout_from_handle(ssbo_layout_h);
+
+   const size_t dyn_set_size =
+      sizeof(struct hk_descriptor_set) + sizeof(struct hk_buffer_address);
+   const size_t non_dyn_set_size = sizeof(struct hk_descriptor_set);
+   const size_t canary_len = 128;
+
+   uint8_t *dyn_src_mem = malloc(dyn_set_size + canary_len);
+   uint8_t *dyn_dst_mem = malloc(dyn_set_size + canary_len);
+   uint8_t *non_dyn_dst_mem = malloc(non_dyn_set_size + canary_len);
+   assert(dyn_src_mem && dyn_dst_mem && non_dyn_dst_mem);
+
+   struct hk_descriptor_set *dyn_src = (struct hk_descriptor_set *)dyn_src_mem;
+   struct hk_descriptor_set *dyn_dst = (struct hk_descriptor_set *)dyn_dst_mem;
+   struct hk_descriptor_set *non_dyn_dst =
+      (struct hk_descriptor_set *)non_dyn_dst_mem;
+   uint8_t *dyn_src_canary = dyn_src_mem + dyn_set_size;
+   uint8_t *dyn_dst_canary = dyn_dst_mem + dyn_set_size;
+   uint8_t *non_dyn_dst_canary = non_dyn_dst_mem + non_dyn_set_size;
+
+   memset(dyn_src_mem, 0, dyn_set_size);
+   memset(dyn_src_canary, CANARY, canary_len);
+   vk_object_base_init(&dev->vk, &dyn_src->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   dyn_src->layout = dyn_layout;
+
+   memset(dyn_dst_mem, 0, dyn_set_size);
+   memset(dyn_dst_canary, CANARY, canary_len);
+   vk_object_base_init(&dev->vk, &dyn_dst->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   dyn_dst->layout = dyn_layout;
+
+   uint8_t ssbo_mem[64];
+   memset(ssbo_mem, CANARY, sizeof(ssbo_mem));
+   memset(non_dyn_dst_mem, 0, non_dyn_set_size);
+   memset(non_dyn_dst_canary, CANARY, canary_len);
+   vk_object_base_init(&dev->vk, &non_dyn_dst->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   non_dyn_dst->layout = ssbo_layout;
+   non_dyn_dst->mapped_ptr = ssbo_mem;
+   non_dyn_dst->size = sizeof(ssbo_mem);
+
+   struct hk_buffer bufs[2] = {0};
+   for (unsigned i = 0; i < 2; ++i) {
+      vk_object_base_init(&dev->vk, &bufs[i].vk.base, VK_OBJECT_TYPE_BUFFER);
+      bufs[i].vk.device_address = UINT64_C(0x40000000) + i * 0x10000;
+      bufs[i].vk.size = 512;
+   }
+   const VkDescriptorBufferInfo infos[2] = {
+      {.buffer = hk_buffer_to_handle(&bufs[0]), .offset = 0, .range = 256},
+      {.buffer = hk_buffer_to_handle(&bufs[1]), .offset = 0, .range = 512},
+   };
+
+   /* 1. Oversized dynamic buffer write must clamp to dynamic_descriptor_count
+    * and never overwrite trailing heap memory past dynamic_buffers[]. */
+   const VkWriteDescriptorSet w_over = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(dyn_src),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .pBufferInfo = infos,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_over, 0, NULL);
+   assert(dyn_src->dynamic_buffers[0].base_addr == bufs[0].vk.device_address);
+   assert(dyn_src->dynamic_buffers[0].size == 256);
+   for (unsigned i = 0; i < canary_len; ++i)
+      assert(dyn_src_canary[i] == CANARY);
+
+   /* 2. Wrapping/OOB dstArrayElement must not write past dynamic_buffers[]. */
+   const VkWriteDescriptorSet w_wrap = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(dyn_src),
+      .dstBinding = 0,
+      .dstArrayElement = UINT32_MAX,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .pBufferInfo = &infos[1],
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_wrap, 0, NULL);
+   assert(dyn_src->dynamic_buffers[0].base_addr == bufs[0].vk.device_address);
+   for (unsigned i = 0; i < canary_len; ++i)
+      assert(dyn_src_canary[i] == CANARY);
+
+   /* 3. Dynamic copy past dynamic_descriptor_count and dynamic->non-dynamic
+    * copy must not overflow destination dynamic_buffers[]. */
+   const VkCopyDescriptorSet copies[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(dyn_src),
+         .srcBinding = 0,
+         .srcArrayElement = 0,
+         .dstSet = hk_descriptor_set_to_handle(dyn_dst),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(dyn_src),
+         .srcBinding = 0,
+         .srcArrayElement = 0,
+         .dstSet = hk_descriptor_set_to_handle(non_dyn_dst),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+      },
+   };
+   hk_UpdateDescriptorSets(vk_dev, 0, NULL, ARRAY_SIZE(copies), copies);
+   assert(dyn_dst->dynamic_buffers[0].base_addr == bufs[0].vk.device_address);
+   for (unsigned i = 0; i < canary_len; ++i)
+      assert(dyn_dst_canary[i] == CANARY);
+   for (unsigned i = 0; i < canary_len; ++i)
+      assert(non_dyn_dst_canary[i] == CANARY);
+
+   for (unsigned i = 0; i < 2; ++i)
+      vk_object_base_finish(&bufs[i].vk.base);
+   vk_object_base_finish(&non_dyn_dst->base);
+   vk_object_base_finish(&dyn_dst->base);
+   vk_object_base_finish(&dyn_src->base);
+   free(non_dyn_dst_mem);
+   free(dyn_dst_mem);
+   free(dyn_src_mem);
+   vk_descriptor_set_layout_unref(&dev->vk, &ssbo_layout->vk);
+   vk_descriptor_set_layout_unref(&dev->vk, &dyn_layout->vk);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_binding_and_var_count_oob(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const VkDescriptorPoolCreateInfo empty_pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 0,
+      .poolSizeCount = 0,
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(vk_dev, &empty_pool_ci, NULL, &pool) ==
+          VK_SUCCESS);
+
+   const VkDescriptorSetLayoutBinding dyn_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo dyn_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &dyn_binding,
+   };
+   VkDescriptorSetLayout dyn_layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(vk_dev, &dyn_ci, NULL, &dyn_layout_h) ==
+          VK_SUCCESS);
+
+   /* 1. Variable-count allocate info with NULL pDescriptorCounts (or fewer
+    * counts than descriptorSetCount) must not crash or read OOB. */
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo null_counts = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+      .descriptorSetCount = 1,
+      .pDescriptorCounts = NULL,
+   };
+   const VkDescriptorSetLayout layouts2[2] = {dyn_layout_h, dyn_layout_h};
+   const VkDescriptorSetAllocateInfo alloc_null = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .pNext = &null_counts,
+      .descriptorPool = pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dyn_layout_h,
+   };
+   VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   assert(hk_AllocateDescriptorSets(vk_dev, &alloc_null, &sets[0]) ==
+          VK_SUCCESS);
+   assert(sets[0] != VK_NULL_HANDLE);
+
+   const uint32_t single_count = 0;
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo short_counts = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+      .descriptorSetCount = 1,
+      .pDescriptorCounts = &single_count,
+   };
+   const VkDescriptorSetAllocateInfo alloc_short = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .pNext = &short_counts,
+      .descriptorPool = pool,
+      .descriptorSetCount = 2,
+      .pSetLayouts = layouts2,
+   };
+   VkDescriptorSet sets2[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   assert(hk_AllocateDescriptorSets(vk_dev, &alloc_short, sets2) == VK_SUCCESS);
+   assert(sets2[0] != VK_NULL_HANDLE && sets2[1] != VK_NULL_HANDLE);
+
+   /* 2. Out-of-range dstBinding/srcBinding must be ignored without OOB layout
+    * indexing or bumping update_seq. */
+   struct hk_descriptor_set *set0 = hk_descriptor_set_from_handle(sets[0]);
+   const uint32_t seq_before = set0->update_seq;
+   const VkDescriptorBufferInfo buf_info = {.buffer = VK_NULL_HANDLE};
+   const VkWriteDescriptorSet w_oob_binding = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = sets[0],
+      .dstBinding = 0x100000u,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &buf_info,
+   };
+   const VkCopyDescriptorSet c_oob_binding = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = sets[0],
+      .srcBinding = 0x100000u,
+      .dstSet = sets[0],
+      .dstBinding = 0,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_oob_binding, 1, &c_oob_binding);
+   assert(set0->update_seq == seq_before);
+
+   struct hk_descriptor_set_layout *dyn_layout =
+      hk_descriptor_set_layout_from_handle(dyn_layout_h);
+   struct canaried_push_set *push = calloc(1, sizeof(*push));
+   assert(push);
+   memset(push->after, CANARY, sizeof(push->after));
+   assert(hk_push_descriptor_set_update(&push->set, dyn_layout, 1,
+                                        &w_oob_binding));
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+   free(push);
+
+   hk_DestroyDescriptorPool(vk_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&dev->vk, &dyn_layout->vk);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_null_write_and_get_descriptor_bounds(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 32, VK_SHADER_STAGE_ALL,
+       NULL},
+      {1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_ALL,
+       NULL},
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(dev, bindings, ARRAY_SIZE(bindings));
+
+   uint8_t set_mem[256];
+   memset(set_mem, CANARY, sizeof(set_mem));
+   struct hk_descriptor_set set = {0};
+   vk_object_base_init(&dev->vk, &set.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set.layout = layout;
+   set.mapped_ptr = set_mem;
+   set.size = sizeof(set_mem);
+
+   /* 1. Missing pNext or NULL payload pointers must not dereference NULL. */
+   const VkWriteDescriptorSet null_writes[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 0,
+         .descriptorCount = 16,
+         .descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+         .pNext = NULL,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+         .pNext = NULL,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 2,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = NULL,
+      },
+   };
+   hk_UpdateDescriptorSets(vk_dev, ARRAY_SIZE(null_writes), null_writes, 0,
+                           NULL);
+   for (unsigned i = 0; i < sizeof(set_mem); ++i)
+      assert(set_mem[i] == CANARY);
+
+   struct canaried_push_set *push = malloc(sizeof(*push));
+   assert(push);
+   memset(push, CANARY, sizeof(*push));
+   assert(hk_push_descriptor_set_update(&push->set, layout,
+                                        ARRAY_SIZE(null_writes), null_writes));
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+   free(push);
+
+   /* 2. Undersized dataSize on texel buffer descriptors or unsupported types
+    * in vkGetDescriptorEXT must zero [0..dataSize) without overflowing past
+    * pDescriptor + dataSize or aborting. */
+   struct {
+      uint8_t out[16];
+      uint8_t canary[128];
+   } small;
+   const VkDescriptorType texel_types[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_MAX_ENUM,
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(texel_types); ++t) {
+      memset(small.out, 0x5a, sizeof(small.out));
+      memset(small.canary, CANARY, sizeof(small.canary));
+      const VkDescriptorGetInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = texel_types[t],
+      };
+      hk_GetDescriptorEXT(vk_dev, &info, sizeof(small.out), small.out);
+      for (unsigned i = 0; i < sizeof(small.out); ++i)
+         assert(small.out[i] == 0);
+      for (unsigned i = 0; i < sizeof(small.canary); ++i)
+         assert(small.canary[i] == CANARY);
+   }
+
+   vk_object_base_finish(&set.base);
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_storage_backing_cross_binding_invalidation(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
+   };
+   const VkDescriptorSetLayoutCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bindings),
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(vk_dev, &ci, NULL, &layout_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout =
+      hk_descriptor_set_layout_from_handle(layout_h);
+   assert(layout->binding[0].offset == 0);
+   assert(layout->binding[0].stride == sizeof(struct hk_buffer_address));
+   assert(layout->binding[1].offset == sizeof(struct hk_buffer_address));
+
+   uint8_t set_mem[64] = {0};
+   struct hk_descriptor_set set = {0};
+   vk_object_base_init(&dev->vk, &set.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set.layout = layout;
+   set.mapped_ptr = set_mem;
+   set.size = sizeof(set_mem);
+   set.storage_backings = calloc(layout->binding_count,
+                                 sizeof(*set.storage_backings));
+   assert(set.storage_backings);
+
+   struct hk_buffer bufs[3] = {0};
+   for (unsigned i = 0; i < 3; ++i) {
+      vk_object_base_init(&dev->vk, &bufs[i].vk.base, VK_OBJECT_TYPE_BUFFER);
+      bufs[i].vk.device_address = UINT64_C(0x50000000) + i * 0x10000;
+      bufs[i].vk.size = 1024;
+      bufs[i].storage_backing_handle = 0x10 + i;
+      bufs[i].storage_backing_offset = i * 64;
+   }
+
+   const VkDescriptorBufferInfo info0 = {
+      .buffer = hk_buffer_to_handle(&bufs[0]), .offset = 0, .range = 1024};
+   const VkDescriptorBufferInfo info1 = {
+      .buffer = hk_buffer_to_handle(&bufs[1]), .offset = 0, .range = 1024};
+   const VkDescriptorBufferInfo info2 = {
+      .buffer = hk_buffer_to_handle(&bufs[2]), .offset = 0, .range = 1024};
+
+   const VkWriteDescriptorSet init_writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &info0,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set),
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &info1,
+      },
+   };
+   hk_UpdateDescriptorSets(vk_dev, ARRAY_SIZE(init_writes), init_writes, 0,
+                           NULL);
+
+   struct hk_storage_backing backing = {0};
+   assert(hk_descriptor_set_storage_backing(&set, 1, &backing));
+   assert(backing.handle == bufs[1].storage_backing_handle);
+
+   /* 1. Single-element cross-binding write (dstBinding=0, dstArrayElement=1)
+    * overwrites binding 1's descriptor bytes and must invalidate binding 1's
+    * cached storage backing rather than leaving bufs[1] stale. */
+   const VkWriteDescriptorSet cross_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set),
+      .dstBinding = 0,
+      .dstArrayElement = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &info2,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &cross_write, 0, NULL);
+   assert(!hk_descriptor_set_storage_backing(&set, 1, &backing));
+
+   /* Re-seed binding 1, then overwrite it via single-element cross-binding
+    * copy (dstBinding=0, dstArrayElement=1, descriptorCount=1). */
+   hk_UpdateDescriptorSets(vk_dev, 1, &init_writes[1], 0, NULL);
+   assert(hk_descriptor_set_storage_backing(&set, 1, &backing));
+   assert(backing.handle == bufs[1].storage_backing_handle);
+
+   const VkCopyDescriptorSet cross_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&set),
+      .srcBinding = 0,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(&set),
+      .dstBinding = 0,
+      .dstArrayElement = 1,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 0, NULL, 1, &cross_copy);
+   assert(!hk_descriptor_set_storage_backing(&set, 1, &backing));
+
+   for (unsigned i = 0; i < 3; ++i)
+      vk_object_base_finish(&bufs[i].vk.base);
+   free(set.storage_backings);
+   vk_object_base_finish(&set.base);
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   finish_minimal_device(instance, pdev, dev);
+}
+
+static void
+check_memsize_overflow_and_push_template_dyn(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+   dev->vk.alloc = (VkAllocationCallbacks){
+      .pfnAllocation = cap_alloc_cb,
+      .pfnReallocation = cap_realloc_cb,
+      .pfnFree = cap_free_cb,
+   };
+   VkDevice vk_dev = hk_device_to_handle(dev);
+
+   const VkDescriptorPoolCreateInfo empty_pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 0,
+      .poolSizeCount = 0,
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(vk_dev, &empty_pool_ci, NULL, &pool) ==
+          VK_SUCCESS);
+
+   const VkDescriptorSetLayoutBinding dyn_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo dyn_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &dyn_binding,
+   };
+   VkDescriptorSetLayout dyn_layout_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(vk_dev, &dyn_ci, NULL, &dyn_layout_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_set_layout *dyn_layout =
+      hk_descriptor_set_layout_from_handle(dyn_layout_h);
+
+   /* 1. dynamic_descriptor_count * sizeof(hk_buffer_address) == 2^32 must NOT
+    * wrap 32-bit mem_size down to sizeof(hk_descriptor_set) and succeed. */
+   const uint32_t saved_dyn = dyn_layout->vk.dynamic_descriptor_count;
+   dyn_layout->vk.dynamic_descriptor_count =
+      (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_buffer_address));
+   const VkDescriptorSetAllocateInfo alloc_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dyn_layout_h,
+   };
+   VkDescriptorSet set_h = VK_NULL_HANDLE;
+   cap_alloc_last_size = 0;
+   const VkResult res = hk_AllocateDescriptorSets(vk_dev, &alloc_ci, &set_h);
+   dyn_layout->vk.dynamic_descriptor_count = saved_dyn;
+   assert(res == VK_ERROR_OUT_OF_HOST_MEMORY);
+   assert(set_h == VK_NULL_HANDLE);
+   assert(cap_alloc_last_size > UINT32_MAX || cap_alloc_last_size == 0);
+
+   /* 2. Push descriptor template update must ignore dynamic buffer entries
+    * rather than writing past the stack-allocated temporary hk_descriptor_set. */
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } tmpl_box = {0};
+   tmpl_box.tmpl.entry_count = 1;
+   tmpl_box.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.device_address = UINT64_C(0x60000000);
+   buf.vk.size = 256;
+   const VkDescriptorBufferInfo info = {
+      .buffer = hk_buffer_to_handle(&buf),
+      .offset = 0,
+      .range = 256,
+   };
+   struct canaried_push_set *push = calloc(1, sizeof(*push));
+   assert(push);
+   memset(push->after, CANARY, sizeof(push->after));
+   assert(hk_push_descriptor_set_update_template(&push->set, dyn_layout,
+                                                 &tmpl_box.tmpl, &info));
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+   free(push);
+   vk_object_base_finish(&buf.vk.base);
+
+   hk_DestroyDescriptorPool(vk_dev, pool, NULL);
+   vk_descriptor_set_layout_unref(&dev->vk, &dyn_layout->vk);
+   finish_minimal_device(instance, pdev, dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -539,7 +1218,8 @@ main(int argc, char **argv)
    }
 
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G,
-                                  AGX_CHIP_G17P, AGX_CHIP_G17C};
+                                  AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
+                                  AGX_CHIP_G18G};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       if (!only || strcmp(only, "push-size") == 0)
          check_chip(chips[i], samplers);
@@ -549,10 +1229,20 @@ main(int argc, char **argv)
          check_desc_offset_wraparound(chips[i]);
       if (!only || strcmp(only, "pool-overflow") == 0)
          check_pool_and_variable_set_size_overflow(chips[i]);
+      if (!only || strcmp(only, "dynamic-oob") == 0)
+         check_dynamic_buffer_bounds(chips[i]);
+      if (!only || strcmp(only, "binding-and-var-oob") == 0)
+         check_binding_and_var_count_oob(chips[i]);
+      if (!only || strcmp(only, "null-and-getdesc") == 0)
+         check_null_write_and_get_descriptor_bounds(chips[i]);
+      if (!only || strcmp(only, "storage-backing-stale") == 0)
+         check_storage_backing_cross_binding_invalidation(chips[i]);
+      if (!only || strcmp(only, "memsize-and-push-template") == 0)
+         check_memsize_overflow_and_push_template_dyn(chips[i]);
    }
 
-   printf("PASS: push descriptor size/inline/offset-wrap and descriptor pool/set "
-          "overflow checks on %zu chips\n",
+   printf("PASS: push descriptor size/inline/offset-wrap and descriptor set "
+          "bounds/backing/overflow checks on %zu chips\n",
           ARRAY_SIZE(chips));
    return 0;
 }
