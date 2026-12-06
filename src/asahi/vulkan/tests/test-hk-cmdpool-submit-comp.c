@@ -24,6 +24,7 @@
 #include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "util/u_atomic.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 
 /* Wrapped libdrm syncobj entrypoints for unit-testing hk_cmd_pending pooling. */
 static uint32_t next_fake_syncobj = 100;
@@ -532,7 +533,8 @@ test_reset_command_pool_and_pristine_skip(void)
 
    secondary->g17p_pristine = false;
    secondary->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
-   secondary->render_pack.head_epoch = 0x9abc;
+   secondary->usage_flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+   secondary->state.conditional.inherited = true;
 
    /* 3. hk_ResetCommandPool(dev, pool, 0): skips pristine, resets recorded &
     * secondary, recycles all 12 control streams and push set into pool. */
@@ -552,7 +554,8 @@ test_reset_command_pool_and_pristine_skip(void)
 
    assert(secondary->g17p_pristine);
    assert(secondary->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
-   assert(secondary->render_pack.head_epoch == 0);
+   assert(secondary->usage_flags == 0);
+   assert(!secondary->state.conditional.inherited);
    assert(!list_is_empty(
       &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]));
 
@@ -1247,6 +1250,176 @@ test_partial_reset_and_cs_create_poisoning(void)
    finish_mock_device(&dev);
 }
 
+static unsigned secondary_replay_calls;
+static bool secondary_replay_cond_active[4];
+static uint64_t secondary_replay_cond_addr[4];
+static float secondary_replay_line_width[4];
+
+static VKAPI_ATTR void VKAPI_CALL
+mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   assert(secondary_replay_calls < ARRAY_SIZE(secondary_replay_cond_active));
+   secondary_replay_cond_active[secondary_replay_calls] =
+      cmd->state.conditional.active;
+   secondary_replay_cond_addr[secondary_replay_calls] =
+      cmd->state.conditional.address;
+   secondary_replay_line_width[secondary_replay_calls] = lineWidth;
+   secondary_replay_calls++;
+}
+
+static void
+test_secondary_cmd_buffer_lifecycle(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL;
+   struct vk_command_buffer *vk_sec_inh = NULL;
+   struct vk_command_buffer *vk_sec_noinh = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_inh) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_noinh) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *primary =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_inh =
+      container_of(vk_sec_inh, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_noinh =
+      container_of(vk_sec_noinh, struct hk_cmd_buffer, vk);
+
+   /* Secondary with RENDER_PASS_CONTINUE_BIT + dynamic rendering inheritance +
+    * conditional rendering inheritance must NOT materialize gfx/BO/stream state. */
+   VkFormat color_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .pNext = &cond_inh,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+      .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   VkCommandBufferInheritanceInfo inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_inh,
+   };
+   VkCommandBufferBeginInfo begin_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+               VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inh_info,
+   };
+
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_inh),
+                                &begin_inh) == VK_SUCCESS);
+   assert(!sec_inh->g17p_pristine);
+   assert(sec_inh->usage_flags == begin_inh.flags);
+   assert(sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(list_is_empty(&sec_inh->uploader.usc.bos));
+   assert(list_is_empty(&sec_inh->uploader.root.bos));
+   assert(list_is_empty(&sec_inh->vdm_allocations));
+   assert(sec_inh->current_cs.gfx == NULL);
+
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_inh), 2.5f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_inh)) == VK_SUCCESS);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(sec_inh->state.conditional.inherited);
+
+   /* Second secondary without conditional inheritance. */
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_FALSE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_noinh = render_inh;
+   render_noinh.pNext = &cond_noinh;
+   VkCommandBufferInheritanceInfo noinh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_noinh,
+   };
+   VkCommandBufferBeginInfo begin_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &noinh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh),
+                                &begin_noinh) == VK_SUCCESS);
+   assert(!sec_noinh->state.conditional.inherited);
+   assert(!sec_noinh->used_gfx);
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_noinh), 4.0f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh)) == VK_SUCCESS);
+
+   /* Execute both into primary with active conditional rendering. */
+   VkCommandBufferBeginInfo primary_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(primary),
+                                &primary_begin) == VK_SUCCESS);
+   primary->state.conditional.active = true;
+   primary->state.conditional.address = 0xdeadbeef00ULL;
+   primary->state.conditional.inverted = false;
+
+   secondary_replay_calls = 0;
+   VkCommandBuffer secs[2] = {
+      hk_cmd_buffer_to_handle(sec_inh),
+      hk_cmd_buffer_to_handle(sec_noinh),
+   };
+   hk_CmdExecuteCommands(hk_cmd_buffer_to_handle(primary), 2, secs);
+   assert(secondary_replay_calls == 2);
+   assert(secondary_replay_cond_active[0]);
+   assert(secondary_replay_cond_addr[0] == 0xdeadbeef00ULL);
+   assert(secondary_replay_line_width[0] == 2.5f);
+   assert(!secondary_replay_cond_active[1]);
+   assert(secondary_replay_line_width[1] == 4.0f);
+   assert(primary->state.conditional.active);
+   assert(primary->state.conditional.address == 0xdeadbeef00ULL);
+
+   /* Reset secondary via ops.reset and verify pristine + cleared state. */
+   hk_cmd_buffer_ops.reset(&sec_inh->vk, 0);
+   assert(sec_inh->g17p_pristine);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_inh->usage_flags == 0);
+   assert(!sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(sec_noinh->g17p_pristine);
+   assert(sec_noinh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_noinh->usage_flags == 0);
+
+   hk_cmd_buffer_ops.destroy(vk_sec_noinh);
+   hk_cmd_buffer_ops.destroy(vk_sec_inh);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -1255,6 +1428,7 @@ main(void)
    test_cmd_buffer_pristine_and_release_bos();
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
+   test_secondary_cmd_buffer_lifecycle();
    test_cmd_pending_pooling();
    test_compression_admission();
    printf("hk_cmdpool_submit_comp: all tests passed (sizeof(struct hk_cs)=%zu)\n",

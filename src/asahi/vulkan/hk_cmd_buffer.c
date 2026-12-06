@@ -529,6 +529,20 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
        !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
       return;
 
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      assert(!cmd->used_gfx && !cmd->used_cs && !cmd->used_rt);
+      assert(list_is_empty(&cmd->control_streams));
+      assert(list_is_empty(&cmd->uploader.main.bos));
+      assert(list_is_empty(&cmd->uploader.usc.bos));
+      assert(list_is_empty(&cmd->uploader.root.bos));
+      assert(list_is_empty(&cmd->vdm_allocations));
+      vk_command_buffer_reset(&cmd->vk);
+      cmd->usage_flags = 0;
+      cmd->state.conditional = (struct hk_conditional_render_state){ 0 };
+      cmd->g17p_pristine = true;
+      return;
+   }
+
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
@@ -1279,23 +1293,26 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
     * only repeat the teardown and the full state memset. */
    if (!cmd->g17p_pristine)
       hk_reset_cmd_buffer(&cmd->vk, 0);
+   vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->g17p_pristine = false;
    cmd->usage_flags = pBeginInfo->flags;
    p_atomic_set(&cmd->pack_gen, 0);
-   vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      if (pBeginInfo->pInheritanceInfo) {
+         const VkCommandBufferInheritanceConditionalRenderingInfoEXT *conditional =
+            vk_find_struct_const(
+               pBeginInfo->pInheritanceInfo->pNext,
+               COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
+
+         cmd->state.conditional.inherited =
+            conditional && conditional->conditionalRenderingEnable;
+      }
+      return VK_SUCCESS;
+   }
+
    cmd->state.compute_pair_simultaneous =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
-
-   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
-       pBeginInfo->pInheritanceInfo) {
-      const VkCommandBufferInheritanceConditionalRenderingInfoEXT *conditional =
-         vk_find_struct_const(
-            pBeginInfo->pInheritanceInfo->pNext,
-            COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
-
-      cmd->state.conditional.inherited =
-         conditional && conditional->conditionalRenderingEnable;
-   }
 
    perf_debug(cmd, "Begin command buffer");
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
@@ -1304,8 +1321,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    /* Submit-time render packing: until something but a pipeline barrier is
     * recorded, the first render pass instance may continue the previous
     * command buffer's last one (hk_render_pack.h). */
-   cmd->render_pack.head_open =
-      cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->render_pack.head_open = true;
    cmd->render_pack.head_epoch = cmd->sync.epoch;
 
    return VK_SUCCESS;
@@ -1514,6 +1530,18 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      assert(!cmd->used_gfx && !cmd->used_cs && !cmd->used_rt);
+      assert(list_is_empty(&cmd->control_streams));
+      assert(list_is_empty(&cmd->uploader.main.bos));
+      assert(list_is_empty(&cmd->uploader.usc.bos));
+      assert(list_is_empty(&cmd->uploader.root.bos));
+      assert(list_is_empty(&cmd->vdm_allocations));
+      assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
+             cmd->current_cs.cs == NULL && cmd->current_cs.post_gfx == NULL);
+      return vk_command_buffer_end(&cmd->vk);
+   }
 
    assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
           "must end rendering before ending the command buffer");
