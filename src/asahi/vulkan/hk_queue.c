@@ -6082,7 +6082,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    }
 
    const bool pair_safe =
-      agx_chip_native_or_m5(dev->dev.chip) && compute_pair_submit_safe(submit);
+      hk_compute_pair_fusion_chip(dev->dev.chip) &&
+      compute_pair_submit_safe(submit);
    if (pair_safe) {
       for (unsigned i = 0; i < n; ++i) {
          if (members[i].cs && hk_compute_pair_stream_eligible(members[i].cs)) {

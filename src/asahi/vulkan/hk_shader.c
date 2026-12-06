@@ -16617,14 +16617,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
           !nir->info.internal &&
           (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
            agx_chip_native_or_m5(dev->dev.chip))) {
-         const bool native_or_m5 = agx_chip_native_or_m5(dev->dev.chip);
-         /* AGX2 runs the GEMM cmat alternates standalone: they are pure NIR
-          * whose only matrix op is the 8x8 f32 cmat_muladd_agx, which AGX2
-          * emits as simd_matrix_fmadd32 (agx_compile.c). The queue-level pair
-          * fusion stays native/M5 only (dispatch_grid_shader, hk_pack_runs). */
-         const bool gemm_cmat_ok =
-            native_or_m5 ||
-            agx_chip_cooperative_matrix_supported(dev->dev.chip);
+         /* The queue fuses pairs wherever it can launch the fused shader
+          * (hk_emit_fused_compute_dispatch()), AGX2 included. */
+         const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
          struct hk_compute_pair_info pair = {
@@ -16634,12 +16629,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              hk_nir_match_depthwise_output(nir, spirv.ssbo_addr_format,
                                            &pair.depthwise))
             pair.role = HK_COMPUTE_PAIR_DEPTHWISE;
-         else if (gemm_cmat_ok &&
+         else if (pair_chip &&
                   (nir->info.num_ssbos == 3 || nir->info.num_ssbos == 4) &&
                   hk_nir_match_gemm_output(nir, spirv.ssbo_addr_format,
                                            &pair.gemm))
             pair.role = HK_COMPUTE_PAIR_GEMM;
-         else if (native_or_m5 &&
+         else if (pair_chip &&
                   hk_nir_match_pointwise_clamp(nir, &pair.clamp))
             pair.role = HK_COMPUTE_PAIR_CLAMP;
 
@@ -16650,9 +16645,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                  pair.role == HK_COMPUTE_PAIR_GEMM) &&
                 !hk_set_layouts_use_buffers(info->set_layout_count,
                                             info->set_layouts)) {
-               /* On AGX2 the producer only feeds hk_select_gemm_cmat()'s
-                * lazily compiled tile variants. */
-               if (native_or_m5 || pair.role == HK_COMPUTE_PAIR_GEMM)
+               if (pair_chip)
                   compute_pair_producer = hk_compute_pair_producer_create(
                      dev, info, hk_features, &pair, nir);
                if (pair.role == HK_COMPUTE_PAIR_DEPTHWISE &&
@@ -16666,6 +16659,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                } else if (pair.role == HK_COMPUTE_PAIR_GEMM &&
                           pair.gemm.cmat_valid &&
                           agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
+                  /* Standalone cmat alternates (hk_select_gemm_cmat()), on
+                   * AGX2 too: their only matrix op is the 8x8 f32
+                   * cmat_muladd_agx, which AGX2 emits. */
                   gemm_cmat16_nir = hk_nir_build_gemm_cmat_with_bound(
                      nir, &pair.gemm, 16, NULL, HK_COMPUTE_PAIR_DUAL_NONE,
                      NULL, false, NULL, NULL, &gemm_cmat16_lb);
