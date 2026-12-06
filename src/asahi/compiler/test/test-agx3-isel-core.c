@@ -732,6 +732,153 @@ main(void)
       CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &h16_multi, out, &len));
       CHECK(len == 14);
    }
+
+   /* Input/output aliasing (via properly aligned typed unions), overlapping
+    * out/len rejection, AGX3C cmp_mixed_width+cmp1_immediate rejection,
+    * legacy AGX3B contradictory cache+discard rejection, and NULL guards. */
+   {
+      uint8_t sentinel[AGX3_ISEL_MAX_LENGTH];
+      memset(sentinel, 0x5a, sizeof(sentinel));
+
+      /* 1. agx3_bittest_encode: descriptor aliasing out in a typed union. */
+      union {
+         struct agx3_bittest_desc d;
+         uint8_t out[AGX3_ISEL_MAX_LENGTH];
+      } u_bt;
+      memset(&u_bt, 0, sizeof(u_bt));
+      u_bt.d = bit_vectors[0].d;
+      uint8_t bt_len = 0;
+      CHECK(agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, &u_bt.d, u_bt.out,
+                                &bt_len));
+      CHECK(bt_len == 10 &&
+            memcmp(u_bt.out, bit_vectors[0].bytes, 10) == 0);
+
+      /* 2. agx3_isel_encode (AGX3B legacy + AGX3C) and g18g: d aliasing out. */
+      union {
+         struct agx3_isel_desc d;
+         uint8_t out[AGX3_ISEL_MAX_LENGTH];
+      } u_isel;
+      memset(&u_isel, 0, sizeof(u_isel));
+      u_isel.d = vectors[0].d;
+      uint8_t isel_len = 0;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u_isel.d, u_isel.out,
+                             &isel_len));
+      CHECK(isel_len == vectors[0].length &&
+            memcmp(u_isel.out, vectors[0].bytes, isel_len) == 0);
+
+      memset(&u_isel, 0, sizeof(u_isel));
+      u_isel.d = half_vectors[0].d;
+      isel_len = 0;
+      CHECK(agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &u_isel.d,
+                                  u_isel.out, &isel_len));
+      CHECK(isel_len == half_vectors[0].length &&
+            memcmp(u_isel.out, half_vectors[0].bytes, isel_len) == 0);
+
+      /* 3. Overlapping out and len must fail closed without mutating out. */
+      const size_t overlap_offsets[] = {0, 1, AGX3_ISEL_MAX_LENGTH - 1};
+      for (unsigned k = 0;
+           k < sizeof(overlap_offsets) / sizeof(overlap_offsets[0]); ++k) {
+         const size_t off = overlap_offsets[k];
+         memcpy(out, sentinel, sizeof(out));
+         CHECK(!agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, &bit_vectors[0].d,
+                                    out, &out[off]));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0);
+
+         memcpy(out, sentinel, sizeof(out));
+         CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &vectors[0].d, out,
+                                 &out[off]));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0);
+
+         memcpy(out, sentinel, sizeof(out));
+         CHECK(!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C,
+                                      &half_vectors[0].d, out, &out[off]));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0);
+      }
+
+      /* Confirm prior rejected overlapping calls did not poison the binder. */
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &vectors[0].d, out, &len));
+      CHECK(len == vectors[0].length &&
+            memcmp(out, vectors[0].bytes, len) == 0);
+
+      /* 4. AGX3C cmp_mixed_width combined with cmp1_immediate is invalid. */
+      for (unsigned cmp16 = 0; cmp16 <= 1; ++cmp16) {
+         struct agx3_isel_desc bad_mixed = {
+            .dest = 0,
+            .cmp0 = 4,
+            .cmp1 = 1,
+            .cmp_16 = cmp16 != 0,
+            .cmp1_immediate = true,
+            .cmp_mixed_width = true,
+            .cond = AGX3_ISEL_ICOND_EQ,
+            .sel_true = 2,
+            .sel_false = 4,
+         };
+         memcpy(out, sentinel, sizeof(out));
+         len = 0x77;
+         CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &bad_mixed, out,
+                                 &len));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0 && len == 0x77);
+      }
+
+      /* 5. Legacy AGX3B path rejects contradictory cache+discard hints. */
+      for (unsigned slot = 0; slot < 4; ++slot) {
+         struct agx3_isel_desc bad_hints = {
+            .dest = 0,
+            .cmp0 = 2,
+            .cmp1 = 6,
+            .cond = AGX3_ISEL_ICOND_ULT,
+            .sel_true = 12,
+            .sel_false = 16,
+         };
+         bad_hints.cache[slot] = true;
+         bad_hints.discard[slot] = true;
+         memcpy(out, sentinel, sizeof(out));
+         len = 0x77;
+         CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &bad_hints, out,
+                                 &len));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0 && len == 0x77);
+      }
+
+      /* 6. g18g 32-bit immediate comparand out of 8-bit range is rejected. */
+      {
+         struct agx3_isel_desc bad_imm = {
+            .dest = 0,
+            .cmp0 = 4,
+            .cmp1 = 256,
+            .cmp1_immediate = true,
+            .cond = AGX3_ISEL_ICOND_EQ,
+            .sel_true = 2,
+            .sel_false = 4,
+         };
+         memcpy(out, sentinel, sizeof(out));
+         len = 0x77;
+         CHECK(!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &bad_imm, out,
+                                      &len));
+         CHECK(memcmp(out, sentinel, sizeof(out)) == 0 && len == 0x77);
+      }
+
+      /* 7. NULL argument guards. */
+      memcpy(out, sentinel, sizeof(out));
+      len = 0x77;
+      CHECK(!agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, NULL, out, &len));
+      CHECK(len == 0);
+      for (unsigned b = 0; b < AGX3_ISEL_MAX_LENGTH; ++b)
+         CHECK(out[b] == 0);
+      CHECK(!agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, &bit_vectors[0].d,
+                                 NULL, &len));
+      CHECK(!agx3_bittest_encode(AGX_ISA_ENCODING_AGX3B, &bit_vectors[0].d,
+                                 out, NULL));
+      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, NULL, out, &len));
+      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &vectors[0].d, NULL,
+                              &len));
+      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &vectors[0].d, out,
+                              NULL));
+      CHECK(!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, NULL, out, &len));
+      CHECK(!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &half_vectors[0].d,
+                                   NULL, &len));
+      CHECK(!agx3_isel_encode_g18g(AGX_ISA_ENCODING_AGX3C, &half_vectors[0].d,
+                                   out, NULL));
+   }
    printf("%u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
 }
