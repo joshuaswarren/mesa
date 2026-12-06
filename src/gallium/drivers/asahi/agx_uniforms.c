@@ -29,13 +29,25 @@ agx_batch_zero_sink(struct agx_batch *batch)
    return batch->zero_sink;
 }
 
+#define AGX_UNIFORMS_VA_LIMIT (UINT64_C(1) << 48)
+
 static uint64_t
 agx_resource_buffer_bytes(const struct agx_resource *rsrc)
 {
-   if (!rsrc || !rsrc->bo || rsrc->layout.size_B <= rsrc->layout.level_offsets_B[0])
+   if (!rsrc || !rsrc->bo || !rsrc->bo->va)
       return 0;
 
-   return rsrc->layout.size_B - rsrc->layout.level_offsets_B[0];
+   const uint64_t va_addr = rsrc->bo->va->addr;
+   if (!va_addr || va_addr >= AGX_UNIFORMS_VA_LIMIT)
+      return 0;
+
+   uint64_t limit_B = MIN2((uint64_t)rsrc->layout.size_B, rsrc->bo->va->size_B);
+   limit_B = MIN2(limit_B, (uint64_t)rsrc->bo->size);
+   limit_B = MIN2(limit_B, AGX_UNIFORMS_VA_LIMIT - va_addr);
+   if (limit_B <= rsrc->layout.level_offsets_B[0])
+      return 0;
+
+   return limit_B - rsrc->layout.level_offsets_B[0];
 }
 
 static uint32_t
@@ -124,7 +136,9 @@ agx_upload_vbos(struct agx_batch *batch)
 
    struct agx_context *ctx = batch->ctx;
    struct agx_vertex_elements *attribs = ctx->attributes;
-   const unsigned max_attribs = ARRAY_SIZE(batch->uniforms.attrib_base);
+   const unsigned max_attribs =
+      MIN2(ARRAY_SIZE(batch->uniforms.attrib_base),
+           ARRAY_SIZE(batch->uniforms.attrib_clamp));
 
    if (!attribs) {
       const unsigned prev = MIN2(batch->uploaded_attribs, max_attribs);
@@ -138,9 +152,11 @@ agx_upload_vbos(struct agx_batch *batch)
 
    uint64_t buffers[PIPE_MAX_ATTRIBS] = {0};
    size_t buf_sizes[PIPE_MAX_ATTRIBS] = {0};
+   const unsigned max_vbs =
+      MIN2(ARRAY_SIZE(buffers), ARRAY_SIZE(ctx->vertex_buffers));
 
    u_foreach_bit(vbo, ctx->vb_mask) {
-      if (vbo >= PIPE_MAX_ATTRIBS)
+      if ((unsigned)vbo >= max_vbs)
          continue;
 
       struct pipe_vertex_buffer vb = ctx->vertex_buffers[vbo];
@@ -164,11 +180,16 @@ agx_upload_vbos(struct agx_batch *batch)
       }
    }
 
-   const unsigned count = MIN2(attribs->num_attribs, max_attribs);
+   const unsigned attribs_cap =
+      MIN2(max_attribs,
+           MIN2(ARRAY_SIZE(attribs->buffers),
+                MIN2(ARRAY_SIZE(attribs->key),
+                     ARRAY_SIZE(attribs->src_offsets))));
+   const unsigned count = MIN2(attribs->num_attribs, attribs_cap);
    for (unsigned i = 0; i < count; ++i) {
       unsigned buf = attribs->buffers[i];
-      uint64_t base = buf < PIPE_MAX_ATTRIBS ? buffers[buf] : 0;
-      size_t size = buf < PIPE_MAX_ATTRIBS ? buf_sizes[buf] : 0;
+      uint64_t base = buf < max_vbs ? buffers[buf] : 0;
+      size_t size = buf < max_vbs ? buf_sizes[buf] : 0;
       uint64_t addr;
 
       batch->uniforms.attrib_clamp[i] = agx_calculate_vbo_clamp(
@@ -190,7 +211,7 @@ void
 agx_upload_uniforms(struct agx_batch *batch,
                     struct agx_compiled_shader *hw_vs)
 {
-   if (!batch || !batch->ctx)
+   if (!batch || !batch->ctx || !batch->ctx->base.screen)
       return;
 
    struct agx_context *ctx = batch->ctx;
@@ -255,7 +276,8 @@ agx_upload_uniforms(struct agx_batch *batch,
           agx_vs_root_changed(batch, hw_vs))
          ctx->dirty |= AGX_DIRTY_VS;
 
-      if (root_ptr.gpu) {
+      if (root_ptr.gpu && root_ptr.gpu < AGX_UNIFORMS_VA_LIMIT &&
+          root_size <= AGX_UNIFORMS_VA_LIMIT - root_ptr.gpu) {
          memcpy(&batch->vs_root, &batch->uniforms, sizeof(batch->vs_root));
          batch->vs_root_valid = true;
       } else {
@@ -263,32 +285,44 @@ agx_upload_uniforms(struct agx_batch *batch,
       }
    }
 
-   memcpy(root_ptr.cpu, &batch->uniforms, root_size);
+   if (root_ptr.cpu)
+      memcpy(root_ptr.cpu, &batch->uniforms, root_size);
 }
 
 void
 agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 {
-   if (!batch || !batch->ctx || (unsigned)stage >= MESA_SHADER_STAGES)
+   if (!batch || !batch->ctx || !batch->ctx->base.screen ||
+       (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
+                               ARRAY_SIZE(batch->stage_uniforms)))
       return;
 
    struct agx_context *ctx = batch->ctx;
    struct agx_stage *st = &ctx->stage[stage];
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
    struct agx_device *dev = agx_device(ctx->base.screen);
+   const unsigned max_samplers = MIN2(
+      ARRAY_SIZE(st->samplers),
+      MIN2(ARRAY_SIZE(unif->lod_bias),
+           MIN2(ARRAY_SIZE(unif->custom_border_sampler_handle),
+                MIN2(ARRAY_SIZE(unif->custom_border),
+                     MIN2(ARRAY_SIZE(unif->custom_border_compare_func),
+                          MIN2(ARRAY_SIZE(unif->custom_border_compare),
+                               ARRAY_SIZE(unif->sampler_handle)))))));
 
    const bool custom_border = agx_chip_agx3_path(dev->chip);
    if (custom_border) {
-      for (unsigned s = 0; s < PIPE_MAX_SAMPLERS; ++s) {
+      for (unsigned s = 0; s < max_samplers; ++s) {
          unif->custom_border_sampler_handle[s] = -1;
          memset(unif->custom_border[s], 0, sizeof(unif->custom_border[s]));
+         unif->custom_border_compare_func[s] = 0;
          if (dev->chip == AGX_CHIP_G18G)
             unif->custom_border_compare[s] = 0;
       }
    }
 
    u_foreach_bit(s, st->valid_samplers) {
-      if (s >= PIPE_MAX_SAMPLERS || !st->samplers[s])
+      if ((unsigned)s >= max_samplers || !st->samplers[s])
          continue;
 
       unif->lod_bias[s] = st->samplers[s]->lod_bias_as_fp16;
@@ -306,22 +340,28 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 
          if (agx_shadow_gather_custom_border(dev->chip)) {
             const struct pipe_sampler_state *sampler = &st->samplers[s]->base;
-            const struct util_format_description *desc =
-               util_format_description(sampler->border_color_format);
-            unif->custom_border_compare_func[s] = sampler->compare_func;
-            if (util_format_has_depth(desc) &&
-                desc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
-               unif->custom_border_compare_func[s] |= AGX_BORDER_COMPARE_CLAMP_REF;
+            const unsigned cmp = sampler->compare_func & 0x7u;
+            unif->custom_border_compare_func[s] = cmp;
+            if ((unsigned)sampler->border_color_format < PIPE_FORMAT_COUNT) {
+               const struct util_format_description *desc =
+                  util_format_description(sampler->border_color_format);
+               if (desc && util_format_has_depth(desc) &&
+                   desc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
+                  unif->custom_border_compare_func[s] |=
+                     AGX_BORDER_COMPARE_CLAMP_REF;
+            }
          }
 
          if (dev->chip == AGX_CHIP_G18G) {
             const struct pipe_sampler_state *state = &st->samplers[s]->base;
+            const unsigned cmp = state->compare_func & 0x7u;
             const bool fixed_depth =
+               (unsigned)state->border_color_format < PIPE_FORMAT_COUNT &&
                util_format_is_depth_or_stencil(state->border_color_format) &&
                state->border_color_format != PIPE_FORMAT_Z32_FLOAT &&
                state->border_color_format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
-            unif->custom_border_compare[s] = state->compare_func |
-                                            (fixed_depth ? 8 : 0);
+            unif->custom_border_compare[s] =
+               (uint16_t)(cmp | (fixed_depth ? 8u : 0u));
          }
       }
    }
@@ -333,7 +373,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
     * GLES3 texture.units.all_units). */
    if (st->shader && st->shader->uses_bindless_samplers) {
       u_foreach_bit(s, st->valid_samplers) {
-         if (s >= PIPE_MAX_SAMPLERS || !st->samplers[s])
+         if ((unsigned)s >= max_samplers || !st->samplers[s])
             continue;
 
          if (agx_chip_agx3_path(dev->chip)) {
@@ -353,13 +393,15 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
             batch->pool.failed = true;
             unif->sampler_handle[s] = 0;
          } else {
-            unif->sampler_handle[s] =
-               28 +
-               agx_sampler_heap_add(
-                  dev, &batch->sampler_heap,
-                  &st->samplers[s]->desc_without_custom_border);
-            if (!batch->sampler_heap.bo)
+            const unsigned idx = agx_sampler_heap_add(
+               dev, &batch->sampler_heap,
+               &st->samplers[s]->desc_without_custom_border);
+            if (!batch->sampler_heap.bo || idx > UINT16_MAX - 28u) {
                batch->pool.failed = true;
+               unif->sampler_handle[s] = 0;
+            } else {
+               unif->sampler_handle[s] = (uint16_t)(28u + idx);
+            }
          }
       }
    }
@@ -368,14 +410,19 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 void
 agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 {
-   if (!batch || !batch->ctx || (unsigned)stage >= MESA_SHADER_STAGES)
+   if (!batch || !batch->ctx ||
+       (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
+                               ARRAY_SIZE(batch->stage_uniforms)))
       return;
 
    struct agx_stage *st = &batch->ctx->stage[stage];
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
+   const unsigned max_cbs =
+      MIN2(ARRAY_SIZE(st->cb),
+           MIN2(ARRAY_SIZE(unif->ubo_base), ARRAY_SIZE(unif->ubo_size)));
 
-   for (unsigned cb = 0; cb < PIPE_MAX_CONSTANT_BUFFERS; ++cb) {
-      if (st->cb_mask & BITFIELD_BIT(cb)) {
+   for (unsigned cb = 0; cb < max_cbs; ++cb) {
+      if (cb < 32u && (st->cb_mask & BITFIELD_BIT(cb))) {
          uint32_t clamped_size = 0;
          unif->ubo_base[cb] =
             agx_const_buffer_ptr(batch, stage, &st->cb[cb], &clamped_size);
@@ -390,11 +437,16 @@ agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 void
 agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
 {
-   if (!batch || !batch->ctx || (unsigned)stage >= MESA_SHADER_STAGES)
+   if (!batch || !batch->ctx ||
+       (unsigned)stage >= MIN2(ARRAY_SIZE(batch->ctx->stage),
+                               ARRAY_SIZE(batch->stage_uniforms)))
       return;
 
    struct agx_stage *st = &batch->ctx->stage[stage];
    struct agx_stage_uniforms *unif = &batch->stage_uniforms[stage];
+   const unsigned max_ssbos =
+      MIN2(ARRAY_SIZE(st->ssbo),
+           MIN2(ARRAY_SIZE(unif->ssbo_base), ARRAY_SIZE(unif->ssbo_size)));
 
    /* TODO: Optimize the sink with soft fault. */
    uint64_t sink = agx_batch_zero_sink(batch);
@@ -405,7 +457,7 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    /* Consider all shader buffers, needed to avoid faults with
     * e.g. arb_shader_storage_buffer_object-array-ssbo-binding.
     */
-   for (unsigned cb = 0; cb < PIPE_MAX_SHADER_BUFFERS; ++cb) {
+   for (unsigned cb = 0; cb < max_ssbos; ++cb) {
       struct pipe_shader_buffer *sb = &st->ssbo[cb];
       const uint32_t clamped_size =
          agx_clamp_buffer_binding(sb->buffer, sb->buffer_offset,
@@ -414,7 +466,7 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
       if (clamped_size) {
          struct agx_resource *rsrc = agx_resource(sb->buffer);
 
-         if (st->ssbo_writable_mask & BITFIELD_BIT(cb)) {
+         if (cb < 32u && (st->ssbo_writable_mask & BITFIELD_BIT(cb))) {
             agx_batch_writes_storage_range(batch, rsrc, sb->buffer_offset,
                                            clamped_size);
             batch->incoherent_writes = true;
