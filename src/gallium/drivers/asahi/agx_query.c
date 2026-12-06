@@ -21,6 +21,29 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
+static int
+agx_query_drm_error(int ret)
+{
+   if (ret >= 0)
+      return 0;
+   if (ret == -1)
+      return errno ? errno : EIO;
+   return -ret;
+}
+
+static int
+agx_query_syncobj_wait_eintr(int fd, uint32_t *handles, unsigned count,
+                             int64_t timeout, unsigned flags,
+                             uint32_t *first_signaled)
+{
+   int ret;
+   do {
+      errno = 0;
+      ret = drmSyncobjWait(fd, handles, count, timeout, flags, first_signaled);
+   } while (ret < 0 && agx_query_drm_error(ret) == EINTR);
+   return ret;
+}
+
 static bool
 is_occlusion(struct agx_query *query)
 {
@@ -265,6 +288,12 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
       free(query);
       return NULL;
    }
+
+   /* Clear recycled OQ heap slots and cached BOs before any read/increment. */
+   uint64_t *ptr = query->ptr.cpu;
+   ptr[0] = 0;
+   if (!is_occlusion(query))
+      ptr[1] = query_type == PIPE_QUERY_TIME_ELAPSED ? UINT64_MAX : 0;
 
    return (struct pipe_query *)query;
 }
@@ -563,10 +592,9 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       /* Timestamp logically written now, set up batches to MAX their finish
        * time in. If there are no batches, it's just the current time stamp.
        */
-      agx_add_timestamp_end_query(ctx, query);
-
       uint64_t *value = query->ptr.cpu;
       *value = agx_get_gpu_timestamp(dev);
+      agx_add_timestamp_end_query(ctx, query);
 
       return true;
    }
@@ -699,11 +727,13 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
          }
 
          uint32_t syncobj = ctx->batches.query_state[i].syncobj;
-         int ret;
-         do {
-            ret = drmSyncobjWait(dev->fd, &syncobj, 1, 0, 0, NULL);
-         } while (ret == -EINTR);
-         if (ret && ret != -ETIME) {
+         if (!syncobj) {
+            simple_mtx_unlock(&ctx->query_lock);
+            return false;
+         }
+         int ret =
+            agx_query_syncobj_wait_eintr(dev->fd, &syncobj, 1, 0, 0, NULL);
+         if (ret < 0 && agx_query_drm_error(ret) != ETIME) {
             simple_mtx_unlock(&ctx->query_lock);
             return false;
          }
@@ -768,10 +798,8 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
       simple_mtx_unlock(&ctx->query_lock);
 
       uint32_t target = tmp_syncobj ? tmp_syncobj : wait_syncobj;
-      int ret;
-      do {
-         ret = drmSyncobjWait(dev->fd, &target, 1, INT64_MAX, 0, NULL);
-      } while (ret == -EINTR);
+      int ret =
+         agx_query_syncobj_wait_eintr(dev->fd, &target, 1, INT64_MAX, 0, NULL);
 
       if (tmp_syncobj)
          drmSyncobjDestroy(dev->fd, tmp_syncobj);
@@ -885,13 +913,16 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    if ((offset & (size - 1)) != 0 || !agx_map_gpu(rsrc))
       return false;
 
+   if (is_occlusion(query) && (!ctx->oq || !ctx->oq->bo))
+      return false;
+
    flush_query_writers(ctx, query, util_str_query_type(query->type, true));
 
    enum query_copy_type copy_type = classify_query_type(query->type);
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    if (unlikely(!batch))
-      return true;
+      return false;
    batch->query_access = true;
    agx_batch_init_state(batch);
    agx_add_query_reader_to_batch(batch, query);
@@ -949,7 +980,11 @@ static void
 agx_add_query_to_batch(struct agx_batch *batch, struct agx_query *query)
 {
    unsigned idx = agx_batch_idx(batch);
-   struct agx_bo *bo = is_occlusion(query) ? batch->ctx->oq->bo : query->bo;
+   struct agx_bo *bo =
+      is_occlusion(query) ? (batch->ctx->oq ? batch->ctx->oq->bo : NULL)
+                          : query->bo;
+   if (!bo)
+      return;
 
    agx_batch_add_bo(batch, bo);
    batch->barrier_untracked = true;
@@ -960,7 +995,11 @@ static void
 agx_add_query_reader_to_batch(struct agx_batch *batch, struct agx_query *query)
 {
    unsigned idx = agx_batch_idx(batch);
-   struct agx_bo *bo = is_occlusion(query) ? batch->ctx->oq->bo : query->bo;
+   struct agx_bo *bo =
+      is_occlusion(query) ? (batch->ctx->oq ? batch->ctx->oq->bo : NULL)
+                          : query->bo;
+   if (!bo)
+      return;
 
    agx_batch_add_bo(batch, bo);
    batch->barrier_untracked = true;
