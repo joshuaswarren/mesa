@@ -221,12 +221,19 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
             qsort(valid_loads.data, n_valid, sizeof(struct u8x4_hsum_load),
                   cmp_u8x4_hsum_load);
 
-            /* Emit mask once before the outermost enclosing loop, or after the
-             * phis that start the block: phis must stay first in a block. */
+            /* Emit mask once before the outermost enclosing loop when its
+             * predecessor block can accept trailing instructions, or after the
+             * phis that start the block: phis must stay first in a block and
+             * instructions cannot be inserted after a jump. */
             if (!block_mask) {
                nir_cf_node *outer_loop = outermost_enclosing_loop(block);
-               b.cursor = outer_loop ? nir_before_cf_node(outer_loop)
-                                     : nir_after_phis(block);
+               nir_block *pre =
+                  outer_loop
+                     ? nir_loop_predecessor_block(nir_cf_node_as_loop(outer_loop))
+                     : NULL;
+               b.cursor = (pre && !nir_block_ends_in_jump(pre))
+                             ? nir_before_cf_node(outer_loop)
+                             : nir_after_phis(block);
                block_mask = nir_imm_int(&b, 0x00ff00ff);
             }
 
