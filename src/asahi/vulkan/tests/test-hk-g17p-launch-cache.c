@@ -212,7 +212,7 @@ test_secondary_cb_invalidation_preservation(void)
       (const struct hk_linked_shader *)(uintptr_t)0x1130;
    gfx->g17p_ioto[0].loader_program = 0x1140000ULL;
    gfx->g17p_ioto[1].loader_program = 0x1150000ULL;
-   gfx->g17p_combined_sampler_pointers[5].valid = true;
+   hk_g17p_combined_sampler_set_valid(gfx, 5, true);
    gfx->g17p_bind_tail.valid = true;
    gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
    gfx->g17p_bind_tail_memo.valid = true;
@@ -240,10 +240,10 @@ test_secondary_cb_invalidation_preservation(void)
    const unsigned vs_slot = hk_g17p_launch_slot_index(vs_linked, NULL);
    const unsigned fs_slot = hk_g17p_launch_slot_index(fs_linked, vs_tag);
 
-   gfx->g17p_launch[0][vs_slot].valid = true;
+   hk_g17p_launch_slot_set_valid(gfx, 0, vs_slot, true);
    gfx->g17p_launch[0][vs_slot].s = vs_tag;
    gfx->g17p_launch[0][vs_slot].linked = vs_linked;
-   gfx->g17p_launch[1][fs_slot].valid = true;
+   hk_g17p_launch_slot_set_valid(gfx, 1, fs_slot, true);
    gfx->g17p_launch[1][fs_slot].s = fs_tag;
    gfx->g17p_launch[1][fs_slot].linked = fs_linked;
    gfx->g17p_launch[1][fs_slot].hw_vs = vs_tag;
@@ -274,10 +274,10 @@ test_secondary_cb_invalidation_preservation(void)
    assert(gfx->occlusion.pending_query == 3);
 
    assert(cmd->g17p_gfx_caches_used);
-   assert(gfx->g17p_launch[0][vs_slot].valid);
+   assert(hk_g17p_launch_slot_valid(gfx, 0, vs_slot));
    assert(gfx->g17p_launch[0][vs_slot].s == vs_tag);
    assert(gfx->g17p_launch[0][vs_slot].linked == vs_linked);
-   assert(gfx->g17p_launch[1][fs_slot].valid);
+   assert(hk_g17p_launch_slot_valid(gfx, 1, fs_slot));
    assert(gfx->g17p_launch[1][fs_slot].s == fs_tag);
    assert(gfx->g17p_launch[1][fs_slot].linked == fs_linked);
    assert(gfx->g17p_launch[1][fs_slot].hw_vs == vs_tag);
@@ -315,7 +315,8 @@ test_secondary_cb_invalidation_preservation(void)
           gfx->g17p_ioto[0].loader_linked == NULL &&
           gfx->g17p_ioto[0].loader_program == 0 &&
           gfx->g17p_ioto[1].loader_program == 0);
-   assert(!gfx->g17p_combined_sampler_pointers[5].valid);
+   assert(!hk_g17p_combined_sampler_valid(gfx, 5));
+   assert(gfx->g17p_combined_sampler_valid_mask == 0);
    assert(!gfx->g17p_bind_tail.valid &&
           !gfx->g17p_bind_tail.fs_record_in_tail_valid);
    assert(!gfx->g17p_bind_tail_memo.valid &&
@@ -333,8 +334,11 @@ test_secondary_cb_invalidation_preservation(void)
    /* Full command-buffer reset MUST still clear surviving launch & admit tags. */
    hk_reset_cmd_buffer_quiesced(cmd, 0, true);
    assert(!cmd->g17p_gfx_caches_used);
-   assert(!gfx->g17p_launch[0][vs_slot].valid);
-   assert(!gfx->g17p_launch[1][fs_slot].valid);
+   assert(!hk_g17p_launch_slot_valid(gfx, 0, vs_slot));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, fs_slot));
+   assert(gfx->g17p_launch_valid_mask[0] == 0 &&
+          gfx->g17p_launch_valid_mask[1] == 0);
+   assert(gfx->g17p_combined_sampler_valid_mask == 0);
    assert(gfx->g17p_ioto[0].admit.s == NULL &&
           gfx->g17p_ioto[1].admit.s == NULL);
    assert(gfx->vb_format_memo[0].vk_format == VK_FORMAT_R32G32B32_SFLOAT);

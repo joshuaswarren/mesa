@@ -357,9 +357,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].loader_linked = NULL;
          gfx->g17p_ioto[stage].loader_program = 0;
       }
-      for (unsigned i = 0; i < ARRAY_SIZE(gfx->g17p_combined_sampler_pointers);
-           ++i)
-         gfx->g17p_combined_sampler_pointers[i].valid = false;
+      gfx->g17p_combined_sampler_valid_mask = 0;
       gfx->g17p_spilled_rt_descs.valid = false;
    }
    memset(&cmd->sync.xfer_clean, 0, sizeof(cmd->sync.xfer_clean));

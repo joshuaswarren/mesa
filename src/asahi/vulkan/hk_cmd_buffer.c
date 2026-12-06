@@ -454,6 +454,8 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       container_of(vk_cmd_buffer, struct hk_cmd_buffer, vk);
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
+   if (list_is_linked(&cmd->dirty_link))
+      list_del(&cmd->dirty_link);
    hk_device_quiesce_lost_submissions(hk_cmd_pool_device(pool));
    hk_free_resettable_cmd_buffer(cmd, false);
    util_dynarray_fini(&cmd->alias_sites);
@@ -526,8 +528,13 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
 {
    if (cmd->g17p_pristine &&
        cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
-       !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
+       !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)) {
+      assert(!list_is_linked(&cmd->dirty_link));
       return;
+   }
+
+   if (list_is_linked(&cmd->dirty_link))
+      list_del(&cmd->dirty_link);
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       assert(!cmd->used_gfx && !cmd->used_cs && !cmd->used_rt);
@@ -537,6 +544,14 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       assert(list_is_empty(&cmd->uploader.root.bos));
       assert(list_is_empty(&cmd->vdm_allocations));
       vk_command_buffer_reset(&cmd->vk);
+      if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
+         util_dynarray_fini(&cmd->vk.cmd_queue.pipeline_layouts);
+         util_dynarray_fini(&cmd->vk.cmd_queue.update_templates);
+         util_dynarray_fini(&cmd->vk.cmd_queue.set_layouts);
+         util_dynarray_init(&cmd->vk.cmd_queue.pipeline_layouts, NULL);
+         util_dynarray_init(&cmd->vk.cmd_queue.update_templates, NULL);
+         util_dynarray_init(&cmd->vk.cmd_queue.set_layouts, NULL);
+      }
       cmd->usage_flags = 0;
       cmd->state.conditional = (struct hk_conditional_render_state){ 0 };
       cmd->g17p_pristine = true;
@@ -688,16 +703,9 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
             cmd->state.gfx.g17p_ioto[stage].admit.s = NULL;
             cmd->state.gfx.g17p_ioto[stage].admit.linked = NULL;
          }
-         for (unsigned stage = 0;
-              stage < ARRAY_SIZE(cmd->state.gfx.g17p_launch); ++stage) {
-            for (unsigned i = 0;
-                 i < ARRAY_SIZE(cmd->state.gfx.g17p_launch[stage]); ++i)
-               cmd->state.gfx.g17p_launch[stage][i].valid = false;
-         }
-         for (unsigned i = 0;
-              i < ARRAY_SIZE(cmd->state.gfx.g17p_combined_sampler_pointers);
-              ++i)
-            cmd->state.gfx.g17p_combined_sampler_pointers[i].valid = false;
+         cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
+         cmd->state.gfx.g17p_launch_valid_mask[1] = 0;
+         cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
          cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
          cmd->g17p_gfx_caches_used = false;
       }
@@ -1295,6 +1303,8 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       hk_reset_cmd_buffer(&cmd->vk, 0);
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->g17p_pristine = false;
+   if (!list_is_linked(&cmd->dirty_link))
+      list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
    p_atomic_set(&cmd->pack_gen, 0);
 
@@ -3992,8 +4002,8 @@ hk_g17p_graphics_uniform_ranges(
       __typeof__(cmd->state.gfx.g17p_combined_sampler_pointers[0]) *cached =
          &cmd->state.gfx.g17p_combined_sampler_pointers[cache_index];
       uint64_t pointers_va;
-      if (cached->valid && !memcmp(cached->pointers, pointers,
-                                   sizeof(pointers))) {
+      if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
+          !memcmp(cached->pointers, pointers, sizeof(pointers))) {
          pointers_va = cached->address;
       } else {
          /* The cache stays keyed on the set address; what is published is
@@ -4012,7 +4022,8 @@ hk_g17p_graphics_uniform_ranges(
             memcpy(cached->pointers, pointers, sizeof(pointers));
             memcpy(cached->published, published, sizeof(published));
             cached->address = pointers_va;
-            cached->valid = true;
+            hk_g17p_combined_sampler_set_valid(&cmd->state.gfx, cache_index,
+                                               true);
             cmd->g17p_gfx_caches_used = true;
          }
       }
@@ -4508,19 +4519,10 @@ hk_g17p_launch_flags(const struct hk_cmd_buffer *cmd, const struct hk_shader *s)
    return flags;
 }
 
-static inline struct hk_g17p_launch *
-hk_g17p_launch_slot(struct hk_cmd_buffer *cmd, unsigned stage,
-                    const struct hk_linked_shader *linked,
-                    const struct hk_shader *hw_vs)
-{
-   return &cmd->state.gfx.g17p_launch[stage]
-      [hk_g17p_launch_slot_index(linked, stage ? hw_vs : NULL)];
-}
-
 /* Remember how ranges, just collected with sources and published with l,
  * derive from the draw state. */
 static void
-hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
+hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
                       struct hk_shader *s, struct hk_linked_shader *linked,
                       const struct hk_g17p_gfx_loader *l, uint8_t flags,
                       const struct hk_shader *hw_vs, uint64_t root,
@@ -4528,10 +4530,11 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
                       size_t count, const uint8_t *sources)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_g17p_launch *launch = &gfx->g17p_launch[stage][slot];
    const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
 
-   launch->valid = false;
+   hk_g17p_launch_slot_set_valid(gfx, stage, slot, false);
    launch->bypass_loader = NULL;
    launch->inline_push_loader = NULL;
    launch->root_bypass_ok = false;
@@ -4758,7 +4761,8 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
          inline_is_push_mask, inline_total_dwords, inline_push_offs,
          inline_push_dwords);
    }
-   launch->valid = true;
+   hk_g17p_launch_slot_set_valid(gfx, stage, slot, true);
+   cmd->g17p_gfx_caches_used = true;
 }
 
 /* Whether the recorded launch applies to this draw, admission included: the
@@ -4769,7 +4773,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
 static inline bool
 hk_g17p_launch_matches(const struct hk_device *dev,
                        const struct hk_cmd_buffer *cmd,
-                       const struct hk_g17p_launch *launch,
+                       unsigned stage, unsigned slot,
                        const struct hk_shader *s,
                        const struct hk_linked_shader *linked, uint8_t flags,
                        const struct hk_shader *hw_vs)
@@ -4777,7 +4781,11 @@ hk_g17p_launch_matches(const struct hk_device *dev,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
 
-   if (!launch->valid || launch->s != s || launch->linked != linked ||
+   if (!hk_g17p_launch_slot_valid(gfx, stage, slot))
+      return false;
+
+   const struct hk_g17p_launch *launch = &gfx->g17p_launch[stage][slot];
+   if (launch->s != s || launch->linked != linked ||
        launch->flags != flags || launch->tile_size_px != tib->tile_size ||
        launch->sample_size_B != tib->sample_size_B ||
        launch->nr_samples != tib->nr_samples)
@@ -5206,7 +5214,8 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
+   const struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
 
    /* No command was recorded between the records of one multi-draw, so
     * every range the previous record's launch replay derived from the root,
@@ -5215,8 +5224,9 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * record. The previous record left that launch's loader and ranges as the
     * stage's last publication. Anything else takes the general path. */
    if (s->info.stage == MESA_SHADER_VERTEX && !s->info.agx3_gen1_fragment_rq &&
-       launch->valid && launch->s == s && launch->linked == linked &&
-       launch->loader && cached->loader == launch->loader &&
+       hk_g17p_launch_slot_valid(gfx, 0, slot) && launch->s == s &&
+       launch->linked == linked && launch->loader &&
+       cached->loader == launch->loader &&
        cached->loader_linked == linked && cached->loader_program &&
        launch->flags == hk_g17p_launch_flags(cmd, s)) {
       struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -5247,15 +5257,17 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
+   const struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
 
    const uint8_t expected_flags =
       (gfx->root ? 1 : 0) | (uses_base_param ? 2 : 0) |
       (uses_draw_id ? 4 : 0) | (gfx->g17p_hoisted_preamble_va ? 32 : 0);
 
    if (s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
-       !launch->valid || launch->s != s || launch->linked != linked ||
-       !launch->loader || cached->loader != launch->loader ||
+       !hk_g17p_launch_slot_valid(gfx, 0, slot) || launch->s != s ||
+       launch->linked != linked || !launch->loader ||
+       cached->loader != launch->loader ||
        cached->loader_linked != linked || !cached->loader_program ||
        launch->flags != expected_flags)
       return false;
@@ -5369,10 +5381,11 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
 
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
+   struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   if (!launch->valid || !launch->root_bypass_ok ||
-       !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, NULL))
+   if (!hk_g17p_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL) ||
+       !launch->root_bypass_ok)
       return false;
 
    if (launch->has_general_root &&
@@ -5663,10 +5676,12 @@ hk_agx3_indirect_ioto_prepare(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
-   const struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
+   const struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
 
    if (!max_draw_count || s->info.stage != MESA_SHADER_VERTEX ||
-       s->info.agx3_gen1_fragment_rq || !launch->valid || launch->s != s ||
+       s->info.agx3_gen1_fragment_rq ||
+       !hk_g17p_launch_slot_valid(gfx, 0, slot) || launch->s != s ||
        launch->linked != linked || !launch->loader ||
        cached->loader != launch->loader || cached->loader_linked != linked ||
        !cached->loader_program ||
@@ -6022,9 +6037,8 @@ static ATTRIBUTE_NOINLINE uint64_t
 hk_agx3_upload_graphics_program_slow(
    struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
    struct hk_linked_shader *linked,
-   struct hk_g17p_graphics_ioto_cache_entry *cached,
-   struct hk_g17p_launch *launch, uint64_t root, const struct hk_shader *hw_vs,
-   uint8_t flags)
+   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned stage,
+   unsigned slot, uint64_t root, const struct hk_shader *hw_vs, uint8_t flags)
 {
    struct hk_graphics_state *agfx = &cmd->state.gfx;
 
@@ -6073,9 +6087,9 @@ hk_agx3_upload_graphics_program_slow(
       const uint64_t published = hk_g17p_publish_gfx_loader(
          cmd, s, linked, cached, loader_ranges, loader_range_count);
       if (published) {
-         hk_g17p_launch_record(cmd, launch, s, linked, cached->loader, flags,
-                               hw_vs, root, loader_ranges, loader_range_count,
-                               sources);
+         hk_g17p_launch_record(cmd, stage, slot, s, linked, cached->loader,
+                               flags, hw_vs, root, loader_ranges,
+                               loader_range_count, sources);
          return published;
       }
    }
@@ -6282,10 +6296,10 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    const struct hk_shader *hw_vs =
       stage ? hk_bound_hw_vs_or_null(agfx) : NULL;
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   struct hk_g17p_launch *launch =
-      hk_g17p_launch_slot(cmd, stage, linked, hw_vs);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, stage ? hw_vs : NULL);
+   struct hk_g17p_launch *launch = &agfx->g17p_launch[stage][slot];
    if (likely(!s->info.agx3_gen1_fragment_rq &&
-              hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags,
+              hk_g17p_launch_matches(dev, cmd, stage, slot, s, linked, flags,
                                      hw_vs))) {
       const uint64_t published =
          hk_g17p_launch_replay(cmd, launch, linked, cached, root);
@@ -6296,7 +6310,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    }
 
    return hk_agx3_upload_graphics_program_slow(cmd, dev, s, linked, cached,
-                                               launch, root, hw_vs, flags);
+                                               stage, slot, root, hw_vs, flags);
 }
 
 static inline uint64_t
@@ -6329,10 +6343,11 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !hk_root_bypass_dirty(desc))
       return 0;
 
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 0, linked, NULL);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
+   struct hk_g17p_launch *launch = &gfx->g17p_launch[0][slot];
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   if (!launch->valid || !launch->root_bypass_ok || !launch->loader ||
-       !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, NULL))
+   if (!hk_g17p_launch_matches(dev, cmd, 0, slot, s, linked, flags, NULL) ||
+       !launch->root_bypass_ok || !launch->loader)
       return 0;
 
    if (launch->has_general_root &&
@@ -6492,10 +6507,11 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
        !hk_root_blend_const_only_dirty(desc))
       return 0;
 
-   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 1, linked, hw_vs);
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hw_vs);
+   struct hk_g17p_launch *launch = &gfx->g17p_launch[1][slot];
    const uint8_t flags = hk_g17p_launch_flags(cmd, s);
-   if (!launch->valid || !launch->blend_const_bypass_ok || !launch->loader ||
-       !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, hw_vs))
+   if (!hk_g17p_launch_matches(dev, cmd, 1, slot, s, linked, flags, hw_vs) ||
+       !launch->blend_const_bypass_ok || !launch->loader)
       return 0;
 
    const uint64_t blend_va = hk_pool_upload(

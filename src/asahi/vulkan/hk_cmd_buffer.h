@@ -1224,7 +1224,6 @@ struct hk_g17p_launch {
    uint8_t provoking;
    uint8_t flags;
    uint8_t count;
-   bool valid;
    /* Vertex launch eligible for root-upload bypass (push constants, dynamic
     * buffer offsets, and/or VB attrib bases/clamps). */
    bool root_bypass_ok;
@@ -1569,6 +1568,8 @@ struct hk_graphics_state {
     * the published programs and every referenced BO remain command-buffer-
     * owned. Submission never mutates or consults this cache. */
    struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[2];
+   uint32_t g17p_launch_valid_mask[2];
+   uint32_t g17p_combined_sampler_valid_mask;
    struct hk_g17p_launch g17p_launch[2][HK_G17P_LAUNCH_SLOTS];
    /* Exact command-buffer-owned uploads for combined texture/sampler pointer
     * pairs.  Shader/material switches may revisit the same pair thousands of
@@ -1581,7 +1582,6 @@ struct hk_graphics_state {
        * (hk_g17p_texture_state_pointer). */
       uint64_t published[2];
       uint64_t address;
-      bool valid;
    } g17p_combined_sampler_pointers[32];
 
    /* Dynamic graphics state snapshot for g17p_bind_tail (kept out of
@@ -1707,6 +1707,42 @@ struct hk_graphics_state {
     * field above it out of the cache lines and load offsets it had. */
    struct hk_agx3_direct_draw_fast direct_draw_fast;
 };
+
+static inline bool
+hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
+                          unsigned slot)
+{
+   static_assert(HK_G17P_LAUNCH_SLOTS <= 32,
+                 "g17p_launch_valid_mask requires <= 32 slots");
+   return (gfx->g17p_launch_valid_mask[stage] & BITFIELD_BIT(slot)) != 0;
+}
+
+static inline void
+hk_g17p_launch_slot_set_valid(struct hk_graphics_state *gfx, unsigned stage,
+                              unsigned slot, bool valid)
+{
+   if (valid)
+      gfx->g17p_launch_valid_mask[stage] |= BITFIELD_BIT(slot);
+   else
+      gfx->g17p_launch_valid_mask[stage] &= ~BITFIELD_BIT(slot);
+}
+
+static inline bool
+hk_g17p_combined_sampler_valid(const struct hk_graphics_state *gfx,
+                               unsigned slot)
+{
+   return (gfx->g17p_combined_sampler_valid_mask & BITFIELD_BIT(slot)) != 0;
+}
+
+static inline void
+hk_g17p_combined_sampler_set_valid(struct hk_graphics_state *gfx, unsigned slot,
+                                   bool valid)
+{
+   if (valid)
+      gfx->g17p_combined_sampler_valid_mask |= BITFIELD_BIT(slot);
+   else
+      gfx->g17p_combined_sampler_valid_mask &= ~BITFIELD_BIT(slot);
+}
 
 /* The CPU source is mutable. Snapshot its visible bytes at publication,
  * before copying into the immutable GPU-mapped root. */
@@ -2916,6 +2952,12 @@ struct hk_copy_pending {
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
+   /* Intrusive link in hk_cmd_pool::dirty_cmds while non-pristine. Kept next
+    * to `vk` so ResetCommandPool touches a single cacheline per dirty buffer. */
+   struct list_head dirty_link;
+   /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
+   bool g17p_pristine;
+
    /* Frame anatomy profiler only: API pipeline barriers recorded since the
     * last stream was created (see hk_cs::anatomy_api_barriers). */
    struct {
@@ -3037,9 +3079,6 @@ struct hk_cmd_buffer {
    } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
    uint8_t m5_ppp_pack_memo_valid;
    uint8_t m5_ppp_pack_memo_next;
-
-   /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
-   bool g17p_pristine;
 
    struct {
       struct hk_upload_stats upload_stats;

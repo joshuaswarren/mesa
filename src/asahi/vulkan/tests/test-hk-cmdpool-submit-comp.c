@@ -140,6 +140,7 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
    memset(pool, 0, sizeof(*pool));
    pool->vk.base.device = &dev->vk;
    pool->vk.alloc = test_allocator;
+   list_inithead(&pool->dirty_cmds);
    for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
       list_inithead(&pool->free_bos[t]);
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
@@ -509,12 +510,16 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(pristine->g17p_pristine);
 
    /* 2. Seed recorded primary buffer with 12 control streams + push set +
-    * dirty state, and mark secondary buffer as RECORDING. */
+    * dirty state, and begin secondary buffer so both sit on pool.dirty_cmds. */
    uint8_t root_buf[4096];
    struct agx_ptr root = { .gpu = 0x200000, .cpu = root_buf };
    uint32_t dummy = 0x12345678;
 
-   recorded->g17p_pristine = false;
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
    recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    recorded->geom_index_count = 42;
@@ -531,10 +536,22 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(push != NULL);
    recorded->state.gfx.descriptors.push[0] = push;
 
-   secondary->g17p_pristine = false;
-   secondary->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
-   secondary->usage_flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-   secondary->state.conditional.inherited = true;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT sec_cond = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceInfo sec_inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &sec_cond,
+   };
+   VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &sec_inh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(secondary),
+                                &sec_begin) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 2);
 
    /* 3. hk_ResetCommandPool(dev, pool, 0): skips pristine, resets recorded &
     * secondary, recycles all 12 control streams and push set into pool. */
@@ -572,7 +589,8 @@ test_reset_command_pool_and_pristine_skip(void)
    /* 5. Re-record recorded buffer with 4 recycled streams, then reset with
     * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: resets buffers AND releases
     * all cached CS, push sets, and recycled free command buffers. */
-   recorded->g17p_pristine = false;
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
    recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    for (unsigned i = 0; i < 4; ++i) {
@@ -1420,6 +1438,119 @@ test_secondary_cmd_buffer_lifecycle(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_dirty_cmds_pool_reset_and_destroy(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_pristine[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                      &vk_pristine[i]) == VK_SUCCESS);
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      p->render_pack.head_epoch = 0x7000 + i;
+      assert(!list_is_linked(&p->dirty_link));
+   }
+
+   struct vk_command_buffer *vk_dirty_keep = NULL;
+   struct vk_command_buffer *vk_dirty_destroy = NULL;
+   struct vk_command_buffer *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_keep) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_destroy) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *dirty_keep =
+      container_of(vk_dirty_keep, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *dirty_destroy =
+      container_of(vk_dirty_destroy, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec = container_of(vk_sec, struct hk_cmd_buffer, vk);
+
+   linear_ctx *orig_sec_ctx = sec->vk.cmd_queue.ctx;
+   assert(orig_sec_ctx != NULL);
+
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_keep),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_destroy),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec),
+                                &begin_info) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 3);
+
+   /* Populate launch and combined sampler valid bitmasks on dirty_keep. */
+   dirty_keep->used_gfx = true;
+   dirty_keep->g17p_gfx_caches_used = true;
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
+   hk_g17p_combined_sampler_set_valid(&dirty_keep->state.gfx, 17, true);
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
+   assert(hk_g17p_combined_sampler_valid(&dirty_keep->state.gfx, 17));
+
+   /* Enqueue enough commands to overflow secondary's 64 KiB linear buffer. */
+   for (unsigned i = 0; i < 2000; ++i)
+      vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec), (float)i);
+
+   /* Destroying a dirty CB unlinks it from pool.dirty_cmds cleanly. */
+   hk_cmd_buffer_ops.destroy(vk_dirty_destroy);
+   assert(list_length(&pool.dirty_cmds) == 2);
+
+   /* hk_ResetCommandPool(..., 0) resets only dirty CBs, preserves pristine
+    * sentinels, clears bitmasks, and reuses secondary linear_ctx in place. */
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   assert(!list_is_linked(&dirty_keep->dirty_link));
+   assert(!list_is_linked(&sec->dirty_link));
+   assert(dirty_keep->g17p_pristine);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[0] == 0);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[1] == 0);
+   assert(dirty_keep->state.gfx.g17p_combined_sampler_valid_mask == 0);
+   assert(sec->g17p_pristine);
+   assert(sec->vk.cmd_queue.ctx == orig_sec_ctx);
+   assert(list_is_empty(&sec->vk.cmd_queue.cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0x7000 + i);
+   }
+
+   /* RELEASE_RESOURCES_BIT still resets pristine CBs as well. */
+   assert(hk_ResetCommandPool(
+             hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool),
+             VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0);
+      assert(p->g17p_pristine);
+   }
+
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_dirty_keep);
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i)
+      hk_cmd_buffer_ops.destroy(vk_pristine[i]);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
@@ -1429,6 +1560,7 @@ main(void)
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
    test_secondary_cmd_buffer_lifecycle();
+   test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();
    printf("hk_cmdpool_submit_comp: all tests passed (sizeof(struct hk_cs)=%zu)\n",

@@ -251,6 +251,19 @@ rerzalloc_array_size(const void *ctx, void *ptr, size_t size,
    return rerzalloc_size(ctx, ptr, size * old_count, size * new_count);
 }
 
+static void
+ralloc_free_children(void *ptr)
+{
+   ralloc_header *info = get_header(ptr);
+   ralloc_header *temp;
+
+   while (info->child != NULL) {
+      temp = info->child;
+      info->child = temp->next;
+      unsafe_free(temp);
+   }
+}
+
 void
 ralloc_free(void *ptr)
 {
@@ -1155,6 +1168,30 @@ linear_zalloc_child(linear_ctx *ctx, unsigned size)
    if (likely(ptr))
       memset(ptr, 0, size);
    return ptr;
+}
+
+void
+linear_reset_context(linear_ctx *ctx)
+{
+   if (unlikely(!ctx))
+      return;
+
+   assert(ctx->magic == LMAGIC_CONTEXT);
+   assert(get_node_canary(ctx->latest)->magic == LMAGIC_NODE);
+   assert(get_node_canary(ctx->latest)->offset == ctx->offset);
+
+   /* Free only overflow child buffers; keep the inline primary buffer. */
+   ralloc_free_children(ctx);
+
+   const unsigned canary_size = get_node_canary_size();
+   ctx->offset = 0;
+   ctx->size = ctx->min_buffer_size;
+   ctx->latest = (char *)&ctx[1] + canary_size;
+#ifndef NDEBUG
+   linear_node_canary *canary = get_node_canary(ctx->latest);
+   assert(canary->magic == LMAGIC_NODE);
+   canary->offset = 0;
+#endif
 }
 
 void

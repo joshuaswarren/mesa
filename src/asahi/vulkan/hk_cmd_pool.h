@@ -180,6 +180,10 @@ hk_g17p_vdm_low_window_enabled(const struct agx_device *dev)
 struct hk_cmd_pool {
    struct vk_command_pool vk;
 
+   /** Intrusive list of non-pristine command buffers (linked on Begin,
+    * unlinked on reset or destroy) so ResetCommandPool(..., 0) is O(dirty). */
+   struct list_head dirty_cmds;
+
    /** Recyclable hk_cmd_bo lists, kept separate by mapping and VA policy. */
    struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
    uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];

@@ -2015,8 +2015,7 @@ graphics_launch_replay_correctness(struct fixture *f)
       /* Evicting the launch slot still hits cached->admit on every chip. */
       const struct hk_g17p_gfx_loader *vs_id_loader =
          cmd->state.gfx.g17p_ioto[0].loader;
-      for (unsigned s = 0; s < HK_G17P_LAUNCH_SLOTS; ++s)
-         cmd->state.gfx.g17p_launch[0][s].valid = false;
+      cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
       const uint64_t vs_prog4 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
       CHECK(vs_prog4 == vs_id1);
       CHECK(cmd->ioto.programs == 3);
