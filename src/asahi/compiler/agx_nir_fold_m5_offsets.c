@@ -182,6 +182,14 @@ match_array(struct access *a)
 
 /* Case 1: base + u2u64(amul(iadd(i, #c), #s)).
  *
+ * When full_u32_range is false (M5 2 GiB / INT32_MAX bindings), valid indices
+ * satisfy 0 <= i + c < 2^31 / s:
+ * - For s >= 2 (log_s >= 1), 0 <= i + c < 2^30 and |c| <= 16384, so i stays
+ *   strictly within signed int32_t and sext(i) * s + c * s is exact for both
+ *   positive and negative c.
+ * - For s == 1 (log_s == 0), 0 <= i + c < 2^31, so sext(i) is exact whenever
+ *   c >= 0 (i <= 2^31 - 1 and i >= -32767); negative c could wrap i to 2^31.
+ *
  * When full_u32_range is true (AGX3B 4 GiB bindings), valid indices satisfy
  * 0 <= i + c < 2^32 / s:
  * - For s >= 4 (log_s >= 2), 0 <= i + c < 2^30 and |c| <= 8192, so i stays
@@ -223,7 +231,7 @@ fold_array_element(nir_builder *b, struct access *a, bool full_u32_range)
          const int64_t byte_offset = nir_scalar_as_int(k) * (int64_t)s;
          if (byte_offset < INT16_MIN || byte_offset > INT16_MAX)
             return false;
-         if (full_u32_range && log_s == 1 && byte_offset < 0)
+         if (byte_offset < 0 && (full_u32_range ? log_s == 1 : log_s == 0))
             return false;
          b->cursor = nir_before_instr(&a->intr->instr);
          emit_native(b, a->intr, a->base, nir_channel(b, rest.def, rest.comp),
@@ -507,9 +515,11 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       } else {
          lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       }
-      if (!a.lin.valid || a.lin.n == 0)
+      if (!a.lin.valid)
          continue;
       lin_normalize(&a.lin);
+      if (a.lin.n == 0)
+         continue;
       util_dynarray_append(list, a);
       util_dynarray_append(&segs, segment);
    }
@@ -536,7 +546,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
             continue;
          /* Keep the spread small enough for the byte offset. */
          int32_t d = (int32_t)(acc[j].lin.constant - acc[i].lin.constant);
-         if (d < -0x3fff || d > 0x3fff)
+         int64_t byte_d =
+            acc[i].array ? (int64_t)d * (INT64_C(1) << acc[i].log_stride) : d;
+         if (byte_d < -0x3fff || byte_d > 0x3fff)
             continue;
          members[m++] = j;
          if ((int32_t)(acc[j].lin.constant - cmin) < 0)
@@ -580,8 +592,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
                          (uint32_t)(cmin - acc[i].lin.constant));
          for (unsigned k = 0; k < m; ++k) {
             struct access *a = &acc[members[k]];
-            const int64_t off = (int64_t)(int32_t)(a->lin.constant - cmin)
-                                << a->log_stride;
+            const int64_t off =
+               (int64_t)(int32_t)(a->lin.constant - cmin) *
+               (INT64_C(1) << a->log_stride);
             const unsigned fs = util_logbase2(access_bit_size(a->intr) / 8);
             if (off < INT16_MIN || off > INT16_MAX)
                continue;
