@@ -2133,6 +2133,23 @@ struct hk_cs {
     * consumer or the end of the stream. G13 never sets this. */
    bool query_reset_pending;
 
+   /* Pre-graphics stream: robust-index repairs of consecutive indirect draws
+    * that are recorded and not launched yet (hk_emit_robust_index()). One
+    * launch repairs them all, before any other work enters the stream and
+    * before the stream ends (hk_flush_robust_index_pending()), so the stream
+    * holds the same work in the same order as with a launch per draw. The
+    * records share the restart state, topology and index size. */
+   struct {
+      struct agx_ptr jobs;
+      uint64_t heap;
+      uint32_t count;
+      uint32_t capacity;
+      uint32_t restart_index;
+      uint16_t restart;
+      uint8_t topology;
+      uint8_t index_size;
+   } robust_index_pending;
+
    /* A query copy or reset was recorded into this stream. */
    bool query_access;
 
@@ -2704,6 +2721,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->query_access_untracked = true;
    }
    assert(!a->query_reset_pending && !b->query_reset_pending);
+   assert(!a->robust_index_pending.count && !b->robust_index_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
     * its whole duration is charged to a's programs alone. */
@@ -3006,6 +3024,8 @@ struct hk_cmd_buffer {
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
       bool imm_write_recording;
+      /* Adding to the pre-graphics stream's pending robust-index repairs. */
+      bool robust_index_recording;
 
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
@@ -3796,6 +3816,8 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                         VkRenderingAttachmentInfo *stencil);
 
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs *cs);
 
 /* A control stream outside the command buffer's list of streams, on a root
  * of hk_cs_root_size() bytes. */
@@ -3915,6 +3937,16 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
+
+   /* Other work for a pre-graphics stream follows the robust-index repairs
+    * recorded before it. Launched here, before this call can decide to end
+    * the stream, so the launch never runs inside the stream's own end. */
+   if (compute && *ptr && unlikely((*ptr)->robust_index_pending.count) &&
+       !cmd->state.robust_index_recording) {
+      hk_flush_robust_index_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
       if ((*ptr)->imm_writes.size)
@@ -4496,6 +4528,15 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
 {
    if (*ptr) {
       struct hk_cs *cs = *ptr;
+      if (unlikely(cs->robust_index_pending.count)) {
+         hk_flush_robust_index_pending(cmd, cs);
+         if (*ptr != cs) {
+            /* The launch opened a stream after this one, which ended this
+             * one. End the one that took its place. */
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
       if (unlikely(cs->query_reset_pending))
          hk_flush_query_resets(cmd, cs);
 
@@ -4650,6 +4691,9 @@ static bool
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
    hk_tess_batch_flush(cmd);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->robust_index_pending.count))
+      hk_flush_robust_index_pending(cmd, cmd->current_cs.pre_gfx);
 
    struct hk_cs *cs = cmd->current_cs.gfx;
 
