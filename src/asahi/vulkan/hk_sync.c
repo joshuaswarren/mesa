@@ -206,6 +206,30 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
    };
 }
 
+/* Two renders that each write a tile whole need no wait between them: the
+ * kernel runs the fragment work of this queue's renders in order, so the
+ * later store lands last. A fill that stands in for an empty render's clear
+ * is a compute job, and nothing orders a compute job against a render but a
+ * wait. Without one, the fill can land on tiles a later pass already stored,
+ * or an earlier pass can store over the fill. The footprints that name a
+ * layer it writes therefore count as preserving: every pass that shares a
+ * tile with them is ordered against the fill, in this command buffer, in
+ * this submission and in later ones. A footprint of other layers of the
+ * same level, bound through another view, is not written by the fill and
+ * keeps the rule for renders. */
+void
+hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+                  uint32_t layer0, uint32_t layer1)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+      struct hk_sync_footprint *fp = &st->pass_fp[i];
+      if (fp->image == image && fp->level == level && fp->layer0 < layer1 &&
+          layer0 < fp->layer1)
+         fp->preserve = true;
+   }
+}
+
 bool
 hk_sync_load_hazard_frag(const struct hk_device *dev)
 {
@@ -2120,20 +2144,107 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 }
 
+/* The fills recorded after the list position `after`: the compute streams
+ * recorded as graphics work. Usually one. Where a dispatch seals its stream
+ * (G18G) there is one per dispatch, so one per attachment at least. Each
+ * waits for the one before it, so that a wait placed on the first holds the
+ * others back and a wait on the last covers them all. A timestamp carrier
+ * recorded on the way is not a fill. Returns the first, NULL if none. */
+static struct hk_cs *
+chain_fills(struct hk_cmd_buffer *cmd, const struct list_head *after,
+            struct hk_cs **last_out)
+{
+   struct hk_cs *first = NULL, *last = NULL;
+   list_for_each_entry_from(struct hk_cs, it, after->next,
+                            &cmd->control_streams, node) {
+      if (it->type != HK_CS_CDM || !(it->sync.kind & HK_SYNC_GFX))
+         continue;
+      if (last) {
+         const struct hk_sync_dep chain[HK_SYNC_NUM_SQ] = {
+            {0}, {.cut = last}};
+         hk_sync_stream_wait(it, chain);
+      } else {
+         first = it;
+      }
+      last = it;
+   }
+   *last_out = last;
+   return first;
+}
+
 void
 hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                        struct hk_cs *into)
+                       const struct list_head *after)
 {
-   assert(from->type == HK_CS_VDM && into->type == HK_CS_CDM);
-   assert(cmd->sync.in_pass);
-   if (cmd->sync.lead_ts_vdm == from)
+   struct hk_sync_state *st = &cmd->sync;
+   assert(from->type == HK_CS_VDM);
+   assert(st->in_pass);
+
+   struct hk_cs *last, *first = chain_fills(cmd, after, &last);
+   if (!first)
+      return;
+
+   if (st->lead_ts_vdm == from)
       hk_sync_resolve_lead_ts(cmd, false);
+   st->epoch++;
+   hk_sync_stream_wait(first, from->sync.dep);
+   if (st->pass_tile_first == from)
+      st->pass_tile_first = first;
+   if (st->pass_tile_last == from)
+      st->pass_tile_last = last;
+
+   /* The footprints of what the fills write count as preserving by now
+    * (hk_sync_pass_fill()). The first fill takes the waits such a footprint
+    * has on the earlier instances, whole: it has no fragment half. */
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_sync_dep tile[HK_SYNC_NUM_SQ] = {0};
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+      tile[sq].cut = st->pass_tile_wait[sq];
+   tile[HK_SYNC_VDM].cut =
+      hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_tile_wait_frag);
+   hk_sync_stream_wait(first, tile);
+}
+
+void
+hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
+                     const void *image, uint32_t width, uint32_t height)
+{
+   struct hk_cs *last, *first = chain_fills(cmd, after, &last);
+   if (!first || !width || !height)
+      return;
+
+   /* The instance this fill clears for has ended and its render is gone,
+    * with its footprints: the fill gets one of its own, the whole of the
+    * single level and layer it writes, preserving like any fill's
+    * (hk_sync_pass_fill()). It waits for the earlier instances of this
+    * command buffer that share a tile, complete writes included, and
+    * submission orders it against earlier command buffers and against
+    * submissions that may still run. What is recorded after the fill is
+    * ordered by the barrier that follows the flush. */
+   const struct hk_sync_footprint fp = {
+      .preserve = true,
+      .image = image,
+      .layer1 = 1,
+      .cx1 = (int32_t)((width - 1) >> HK_SYNC_TILE_CELL_LOG2),
+      .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
+   };
+   struct hk_sync_dep wait[HK_SYNC_NUM_SQ] = {0};
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                         rec) {
+      if (rec->last && footprints_share_tile(&rec->fp, &fp)) {
+         const unsigned sq = hk_sync_sq(rec->last);
+         wait[sq].cut = hk_sync_later(wait[sq].cut, rec->last);
+      }
+   }
    cmd->sync.epoch++;
-   hk_sync_stream_wait(into, from->sync.dep);
-   if (cmd->sync.pass_tile_first == from)
-      cmd->sync.pass_tile_first = into;
-   if (cmd->sync.pass_tile_last == from)
-      cmd->sync.pass_tile_last = into;
+   hk_sync_stream_wait(first, wait);
+
+   const struct hk_sync_pass_record rec = {
+      .fp = fp,
+      .first = first,
+      .last = last,
+   };
+   util_dynarray_append(&cmd->sync_pass_records, rec);
 }
 
 void

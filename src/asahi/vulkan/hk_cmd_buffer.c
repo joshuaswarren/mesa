@@ -7621,6 +7621,19 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   /* The layers named here are the ones the fill writes and the ones the
+    * footprint of this view was recorded with (hk_begin_rendering()): a
+    * view mask clears up to its last view, a layered pass every layer of
+    * the pass. Another view of the image bound in the same instance is
+    * ordered like the fill only where it names one of these layers. A view
+    * of a 3D image names slices of one level and the fill is not known to
+    * stop at them, so there every footprint of the level counts. */
+   const bool slices = view->vk.image->image_type == VK_IMAGE_TYPE_3D;
+   const uint32_t fill_layer0 = slices ? 0 : range.baseArrayLayer;
+   const uint32_t fill_layer1 =
+      slices ? UINT32_MAX : range.baseArrayLayer + MAX2(layer_count, 1);
+   hk_sync_pass_fill(cmd, view->vk.image, view->vk.base_mip_level,
+                     fill_layer0, fill_layer1);
    hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
                   att->clear_colour, &range, false /* partially clear 3D */);
 }
@@ -7983,6 +7996,9 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Give the replacement an owned stream: extending an older compute job
     * could place its clear before a render it must wait for. */
    hk_cmd_buffer_end_compute(cmd);
+   /* Everything recorded after this stream belongs to the replacement: a
+    * fill can take more than one stream (hk_sync_replace_render()). */
+   const struct list_head *before_fills = cmd->control_streams.prev;
    cmd->sync.kind_override = HK_SYNC_GFX;
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
@@ -7997,7 +8013,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    cmd->sync.kind_override = 0;
    if (cmd->current_cs.cs) {
-      hk_sync_replace_render(cmd, cs, cmd->current_cs.cs);
+      hk_sync_replace_render(cmd, cs, before_fills);
       hk_cmd_buffer_end_compute(cmd);
    }
 
@@ -8272,10 +8288,17 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
 
       if (e->from_gfx) {
          hk_cmd_buffer_end_compute(cmd);
+         const struct list_head *before_fill = cmd->control_streams.prev;
          cmd->sync.kind_override = HK_SYNC_GFX;
          hk_clear_image(cmd, e->image, PIPE_FORMAT_NONE, colour, &range, true);
          if (cmd->current_cs.cs) {
             hk_sync_apply_dep(cmd, cmd->current_cs.cs, e->gfx_dep);
+            /* The saved dependencies are those of a render: they hold no
+             * wait on an earlier complete write of the image, which a
+             * compute fill needs. */
+            hk_sync_flushed_fill(cmd, before_fill, &e->image->vk,
+                                 e->image->vk.extent.width,
+                                 e->image->vk.extent.height);
             hk_cmd_buffer_end_compute(cmd);
          }
          cmd->sync.kind_override = 0;
