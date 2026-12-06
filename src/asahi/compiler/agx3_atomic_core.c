@@ -7,7 +7,32 @@
 
 #include "agx3_binder.h"
 
+#include <stddef.h>
+#include <string.h>
+
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
+
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (!a || !b || a_size == 0 || b_size == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   const uintptr_t a_end =
+      a_size > UINTPTR_MAX - a_start ? UINTPTR_MAX : a_start + a_size;
+   const uintptr_t b_end =
+      b_size > UINTPTR_MAX - b_start ? UINTPTR_MAX : b_start + b_size;
+   return a_start < b_end && b_start < a_end;
+}
+
+static bool
+outputs_ok(const uint8_t *out, const uint8_t *len)
+{
+   return out != NULL && len != NULL &&
+          !spans_overlap(out, AGX3_ATOMIC_MAX_LENGTH, len, sizeof(*len));
+}
 
 /* Scoreboard slots are machine behaviour: eight on every G17-class part.
  * Device atomics retain the agx3b/agx3c boundary. */
@@ -43,13 +68,31 @@ append_waits(uint16_t wait_mask, struct agx3_field_kv *fields, unsigned n)
 }
 
 static bool
+compose_staged(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic, int ep,
+               const struct agx3_field_kv *fields, unsigned nfields,
+               uint8_t out[AGX3_ATOMIC_MAX_LENGTH], uint8_t *len)
+{
+   uint8_t staged[2 * AGX3_MAX_WORDS];
+   uint8_t staged_len = 0;
+
+   if (!agx3_bind_compose(enc, mnemonic, ep, fields, nfields, NULL, 0, staged,
+                          &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_ATOMIC_MAX_LENGTH)
+      return false;
+
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
+}
+
+static bool
 compose_first(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
               const struct agx3_field_kv *fields, unsigned nfields,
               uint8_t out[AGX3_ATOMIC_MAX_LENGTH], uint8_t *len)
 {
    if (enc == AGX_ISA_ENCODING_AGX3D)
-      return agx3_bind_compose(enc, mnemonic, AGX3_BIND_APPLE_ORDER,
-                              fields, nfields, NULL, 0, out, len);
+      return compose_staged(enc, mnemonic, AGX3_BIND_APPLE_ORDER, fields,
+                            nfields, out, len);
 
    /* The encoding points to try are a per-table layout: twelve agx3c
     * atomicdev/atomictg forms, one agx3b form, none elsewhere. */
@@ -58,8 +101,7 @@ compose_first(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
                                                           : 0;
 
    for (unsigned ep = 0; ep < count; ++ep) {
-      if (agx3_bind_compose(enc, mnemonic, ep, fields, nfields, NULL, 0,
-                            out, len))
+      if (compose_staged(enc, mnemonic, ep, fields, nfields, out, len))
          return true;
    }
 
@@ -71,51 +113,72 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
                           const struct agx3_device_atomic_desc *d,
                           uint8_t out[AGX3_ATOMIC_MAX_LENGTH], uint8_t *len)
 {
-   /* AGX3b has a 192-half GPR file; AGX3c/AGX3d address the full 256-half file
-    * (matching agx3_mem_core.c). */
-   const bool wide = agx_encoding_is_g17_class(enc);
-   const unsigned reg_max = wide ? 255 : 191;
-   const unsigned base_max = wide ? 252 : 188;
-   const unsigned idx_max = wide ? 254 : 190;
-
-   if (!agx_isa_is_agx3(enc) || d == NULL || out == NULL || len == NULL ||
-       !op_ok(d->op) || d->value > reg_max || d->result > reg_max ||
-       d->index_shift > 4 || d->byte_offset < -32768 ||
-       d->byte_offset > 32767 ||
-       (d->wait_mask & ~((1u << slot_count(enc)) - 1u)))
+   if (!outputs_ok(out, len))
       return false;
 
-   if (d->returns_value) {
-      if (d->slot < 1 || d->slot > slot_count(enc))
-         return false;
-      if (enc == AGX_ISA_ENCODING_AGX3B && d->result != d->value)
-         return false;
-      if ((d->result_tps_half & 1) || d->result_tps_half > 0x1fffe ||
-          (enc != AGX_ISA_ENCODING_AGX3B && d->result_tps_half))
-         return false;
-   } else if (d->slot != 0 || d->result_tps_half) {
+   if (d == NULL) {
+      memset(out, 0, AGX3_ATOMIC_MAX_LENGTH);
+      *len = 0;
       return false;
    }
 
-   if (d->base_kind == AGX3_ATOMIC_BASE_UNIFORM) {
-      if ((d->base & 3) != 0 || d->base > 508)
+   /* Snapshot input before clearing outputs so descriptor/output aliasing
+    * remains lossless. */
+   const struct agx3_device_atomic_desc desc = *d;
+   memset(out, 0, AGX3_ATOMIC_MAX_LENGTH);
+   *len = 0;
+
+   /* AGX3b has a 192-half GPR file; AGX3c/AGX3d address the full 256-half file
+    * (matching agx3_mem_core.c). */
+   const bool wide = agx_encoding_is_g17_class(enc);
+   const unsigned file_halves = wide ? 256u : 192u;
+   const unsigned base_max = wide ? 252u : 188u;
+   const unsigned idx_max = wide ? 254u : 190u;
+   const unsigned value_halves = desc.op == AGX3_ATOMIC_CMPXCHG ? 4u : 2u;
+
+   if (!agx_isa_is_agx3(enc) || !op_ok(desc.op) ||
+       (desc.op == AGX3_ATOMIC_FADD && enc != AGX_ISA_ENCODING_AGX3B) ||
+       (desc.value & 1u) != 0 ||
+       (unsigned)desc.value + value_halves > file_halves ||
+       desc.index_shift > 4 || desc.byte_offset < -32768 ||
+       desc.byte_offset > 32767 ||
+       (desc.wait_mask & ~((1u << slot_count(enc)) - 1u)))
+      return false;
+
+   if (desc.returns_value) {
+      if (desc.slot < 1 || desc.slot > slot_count(enc) ||
+          (desc.result & 1u) != 0 || (unsigned)desc.result + 2u > file_halves)
          return false;
-   } else if (d->base_kind == AGX3_ATOMIC_BASE_REGISTER) {
-      if ((d->base & 1) != 0 || d->base > base_max)
+      if (enc == AGX_ISA_ENCODING_AGX3B && desc.result != desc.value)
+         return false;
+      if ((desc.result_tps_half & 1u) || desc.result_tps_half > 0x1fffe ||
+          (enc != AGX_ISA_ENCODING_AGX3B && desc.result_tps_half))
+         return false;
+   } else if (desc.result != 0 || desc.slot != 0 || desc.result_tps_half) {
+      return false;
+   }
+
+   if (desc.base_kind == AGX3_ATOMIC_BASE_UNIFORM) {
+      if ((desc.base & 3u) != 0 || desc.base > 508u)
+         return false;
+   } else if (desc.base_kind == AGX3_ATOMIC_BASE_REGISTER) {
+      if ((desc.base & 1u) != 0 || desc.base > base_max)
          return false;
    } else {
       return false;
    }
 
-   switch (d->index_kind) {
+   switch (desc.index_kind) {
    case AGX3_ATOMIC_INDEX_IMMEDIATE:
+      if (desc.index_kill)
+         return false;
       break;
    case AGX3_ATOMIC_INDEX_REGISTER:
-      if ((d->index & 1) != 0 || d->index > idx_max)
+      if ((desc.index & 1u) != 0 || desc.index > idx_max)
          return false;
       break;
    case AGX3_ATOMIC_INDEX_UNIFORM:
-      if (d->index > 511)
+      if (desc.index_kill || (unsigned)desc.index + 2u > 512u)
          return false;
       break;
    default:
@@ -127,52 +190,52 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
 
    /* Cross-generation constants and named roles. */
    f[n++] = (struct agx3_field_kv)KV(10, 2); /* witnessed 32-bit form */
-   f[n++] = (struct agx3_field_kv)KV(16, d->value);
+   f[n++] = (struct agx3_field_kv)KV(16, desc.value);
    f[n++] = (struct agx3_field_kv)KV(23, 2);
    f[n++] = (struct agx3_field_kv)KV(24, 2);
-   f[n++] = (struct agx3_field_kv)KV(27, d->value_kill ? 1 : 0);
-   f[n++] = (struct agx3_field_kv)KV(37, d->index_kind);
+   f[n++] = (struct agx3_field_kv)KV(27, desc.value_kill ? 1 : 0);
+   f[n++] = (struct agx3_field_kv)KV(37, desc.index_kind);
    f[n++] = (struct agx3_field_kv)KV(
-      38, d->index_kind == AGX3_ATOMIC_INDEX_IMMEDIATE && d->index == 0
+      38, desc.index_kind == AGX3_ATOMIC_INDEX_IMMEDIATE && desc.index == 0
              ? 1
              : 2);
-   f[n++] = (struct agx3_field_kv)KV(52, d->base_kind);
+   f[n++] = (struct agx3_field_kv)KV(52, desc.base_kind);
    f[n++] = (struct agx3_field_kv)KV(53, 3);
    f[n++] = (struct agx3_field_kv)KV(68, 1);
-   f[n++] = (struct agx3_field_kv)KV(88, d->op);
+   f[n++] = (struct agx3_field_kv)KV(88, desc.op);
    f[n++] = (struct agx3_field_kv)KV(90, 1);
-   f[n++] = (struct agx3_field_kv)KV(92, d->index_shift);
+   f[n++] = (struct agx3_field_kv)KV(92, desc.index_shift);
    f[n++] =
-      (struct agx3_field_kv)KV(93, (uint16_t)d->byte_offset);
+      (struct agx3_field_kv)KV(93, (uint16_t)desc.byte_offset);
 
    f[n++] = (struct agx3_field_kv)KV(
-      d->base_kind == AGX3_ATOMIC_BASE_UNIFORM ? 46 : 45, d->base);
+      desc.base_kind == AGX3_ATOMIC_BASE_UNIFORM ? 46 : 45, desc.base);
    f[n++] = (struct agx3_field_kv)KV(
-      d->index_kind == AGX3_ATOMIC_INDEX_IMMEDIATE
+      desc.index_kind == AGX3_ATOMIC_INDEX_IMMEDIATE
          ? 29
-         : (d->index_kind == AGX3_ATOMIC_INDEX_REGISTER ? 30 : 31),
-      d->index);
-   if (d->index_kill)
+         : (desc.index_kind == AGX3_ATOMIC_INDEX_REGISTER ? 30 : 31),
+      desc.index);
+   if (desc.index_kill)
       f[n++] = (struct agx3_field_kv)KV(41, 1);
 
    /* The same physical field is also scoreboard slot 6/8.  Xchg always uses
     * the standalone family. Returned min/max join that family, while returned
     * cmpxchg uses the masked arithmetic family. Non-returning cmpxchg remains
     * independently witnessed in the standalone family. */
-   if (standalone_return_form(d) ||
-       (!d->returns_value && d->op == AGX3_ATOMIC_CMPXCHG))
+   if (standalone_return_form(&desc) ||
+       (!desc.returns_value && desc.op == AGX3_ATOMIC_CMPXCHG))
       f[n++] = (struct agx3_field_kv)KV(
          enc == AGX_ISA_ENCODING_AGX3C ? 83 : 81, 1);
 
-   if (d->returns_value) {
+   if (desc.returns_value) {
       f[n++] = (struct agx3_field_kv)KV(9,
          enc == AGX_ISA_ENCODING_AGX3C ? 2 : 4);
-      f[n++] = (struct agx3_field_kv)KV(12, d->slot);
+      f[n++] = (struct agx3_field_kv)KV(12, desc.slot);
       if (enc == AGX_ISA_ENCODING_AGX3B)
-         f[n++] = (struct agx3_field_kv)KV(4, d->result_tps_half);
+         f[n++] = (struct agx3_field_kv)KV(4, desc.result_tps_half);
       f[n++] = (struct agx3_field_kv)KV(89, 1);
       if (enc == AGX_ISA_ENCODING_AGX3C) {
-         f[n++] = (struct agx3_field_kv)KV(2, d->result);
+         f[n++] = (struct agx3_field_kv)KV(2, desc.result);
          f[n++] = (struct agx3_field_kv)KV(75, 1);
          f[n++] = (struct agx3_field_kv)KV(102, 1);
       }
@@ -183,16 +246,16 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       f[n++] = (struct agx3_field_kv)KV(67, 1);
       f[n++] = (struct agx3_field_kv)KV(73, 6);
       f[n++] = (struct agx3_field_kv)KV(
-         74, d->op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
+         74, desc.op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
    }
 
    /* On AGX3b, f76 also selects the elected/partial-execution arithmetic
     * family. Native returned xchg/min/max keep their standalone form even
     * inside the same compiler-generated first-lane block. */
    const uint16_t waits =
-      d->wait_mask |
-      ((enc == AGX_ISA_ENCODING_AGX3B && d->exec_masked &&
-        !standalone_return_form(d))
+      desc.wait_mask |
+      ((enc == AGX_ISA_ENCODING_AGX3B && desc.exec_masked &&
+        !standalone_return_form(&desc))
           ? 1
           : 0);
    n = append_waits(waits, f, n);
@@ -205,26 +268,46 @@ static bool
 encode_local(enum agx_isa_encoding enc, const struct agx3_local_atomic_desc *d,
              bool g18g, uint8_t out[AGX3_ATOMIC_MAX_LENGTH], uint8_t *len)
 {
-   g18g = g18g || enc == AGX_ISA_ENCODING_AGX3D;
-   const unsigned reg_max = agx_encoding_is_g17_class(enc) ? 255 : 191;
-
-   if ((!agx_isa_is_agx3(enc) && enc != AGX_ISA_ENCODING_AGX3D) ||
-       d == NULL || out == NULL || len == NULL ||
-       !op_ok(d->op) || d->op == AGX3_ATOMIC_FADD || d->value > reg_max ||
-       (d->wait_mask & ~((1u << slot_count(enc)) - 1u)))
+   if (!outputs_ok(out, len))
       return false;
 
-   if (d->returns_value) {
-      if (d->result > reg_max || d->slot < 1 || d->slot > slot_count(enc) ||
-          (d->address_kind != AGX3_ATOMIC_INDEX_IMMEDIATE &&
-           d->address_kind != AGX3_ATOMIC_INDEX_REGISTER) ||
-          (d->address_kind == AGX3_ATOMIC_INDEX_IMMEDIATE &&
-           (d->address & 3) != 0) ||
-          (d->address_kind == AGX3_ATOMIC_INDEX_REGISTER &&
-           d->address > reg_max) ||
-          (d->address_kill &&
+   if (d == NULL) {
+      memset(out, 0, AGX3_ATOMIC_MAX_LENGTH);
+      *len = 0;
+      return false;
+   }
+
+   /* Snapshot input before clearing outputs so descriptor/output aliasing
+    * remains lossless. */
+   const struct agx3_local_atomic_desc desc = *d;
+   memset(out, 0, AGX3_ATOMIC_MAX_LENGTH);
+   *len = 0;
+
+   g18g = g18g || enc == AGX_ISA_ENCODING_AGX3D;
+   const unsigned file_halves = agx_encoding_is_g17_class(enc) ? 256u : 192u;
+   const unsigned reg_max = file_halves - 1u;
+   const unsigned value_halves = desc.op == AGX3_ATOMIC_CMPXCHG ? 4u : 2u;
+
+   if ((!agx_isa_is_agx3(enc) && enc != AGX_ISA_ENCODING_AGX3D) ||
+       !op_ok(desc.op) || desc.op == AGX3_ATOMIC_FADD ||
+       (desc.value & 1u) != 0 ||
+       (unsigned)desc.value + value_halves > file_halves ||
+       (desc.wait_mask & ~((1u << slot_count(enc)) - 1u)))
+      return false;
+
+   if (desc.returns_value) {
+      if ((desc.result & 1u) != 0 ||
+          (unsigned)desc.result + 2u > file_halves || desc.slot < 1 ||
+          desc.slot > slot_count(enc) ||
+          (desc.address_kind != AGX3_ATOMIC_INDEX_IMMEDIATE &&
+           desc.address_kind != AGX3_ATOMIC_INDEX_REGISTER) ||
+          (desc.address_kind == AGX3_ATOMIC_INDEX_IMMEDIATE &&
+           ((desc.address & 3u) != 0 || desc.address_kill)) ||
+          (desc.address_kind == AGX3_ATOMIC_INDEX_REGISTER &&
+           desc.address > reg_max) ||
+          (desc.address_kill &&
            (!g18g || enc == AGX_ISA_ENCODING_AGX3B ||
-            d->address_kind != AGX3_ATOMIC_INDEX_REGISTER)))
+            desc.address_kind != AGX3_ATOMIC_INDEX_REGISTER)))
          return false;
    } else {
       /* G17G-family (agx3c) also has a no-result form at an immediate byte
@@ -232,14 +315,14 @@ encode_local(enum agx_isa_encoding enc, const struct agx3_local_atomic_desc *d,
        * pointers establish the register byte-base form for all eleven
        * operations, with and without a result; resultless forms omit the
        * result registers and producer slot. */
-      if (d->slot != 0)
+      if (desc.result != 0 || desc.slot != 0)
          return false;
 
-      if (d->address_kind == AGX3_ATOMIC_INDEX_IMMEDIATE) {
-         if (d->address_kill || (d->address & 3) != 0)
+      if (desc.address_kind == AGX3_ATOMIC_INDEX_IMMEDIATE) {
+         if (desc.address_kill || (desc.address & 3u) != 0)
             return false;
-      } else if (d->address_kind == AGX3_ATOMIC_INDEX_REGISTER) {
-         if (d->address > reg_max)
+      } else if (desc.address_kind == AGX3_ATOMIC_INDEX_REGISTER) {
+         if (desc.address > reg_max)
             return false;
       } else {
          return false;
@@ -249,54 +332,54 @@ encode_local(enum agx_isa_encoding enc, const struct agx3_local_atomic_desc *d,
    struct agx3_field_kv f[40];
    unsigned n = 0;
    f[n++] = (struct agx3_field_kv)KV(10, 2);
-   f[n++] = (struct agx3_field_kv)KV(16, d->value);
+   f[n++] = (struct agx3_field_kv)KV(16, desc.value);
    f[n++] = (struct agx3_field_kv)KV(23, 2);
    f[n++] = (struct agx3_field_kv)KV(24, 2);
-   f[n++] = (struct agx3_field_kv)KV(27, d->value_kill ? 1 : 0);
+   f[n++] = (struct agx3_field_kv)KV(27, desc.value_kill ? 1 : 0);
    f[n++] = (struct agx3_field_kv)KV(37, 1);
    f[n++] = (struct agx3_field_kv)KV(38, 1);
    f[n++] = (struct agx3_field_kv)KV(53, 1);
    f[n++] = (struct agx3_field_kv)KV(68, 1);
-   f[n++] = (struct agx3_field_kv)KV(84, d->op);
+   f[n++] = (struct agx3_field_kv)KV(84, desc.op);
    f[n++] = (struct agx3_field_kv)KV(86, 1);
 
-   if (d->address_kind == AGX3_ATOMIC_INDEX_REGISTER) {
+   if (desc.address_kind == AGX3_ATOMIC_INDEX_REGISTER) {
       f[n++] = (struct agx3_field_kv)KV(52, 2);
-      f[n++] = (struct agx3_field_kv)KV(45, d->address);
-      if (d->address_kill)
+      f[n++] = (struct agx3_field_kv)KV(45, desc.address);
+      if (desc.address_kill)
          f[n++] = (struct agx3_field_kv)KV(56, 1);
    } else {
       f[n++] = (struct agx3_field_kv)KV(52, 1);
-      f[n++] = (struct agx3_field_kv)KV(89, d->address);
+      f[n++] = (struct agx3_field_kv)KV(89, desc.address);
    }
 
-   if (d->returns_value) {
-      f[n++] = (struct agx3_field_kv)KV(2, d->result);
+   if (desc.returns_value) {
+      f[n++] = (struct agx3_field_kv)KV(2, desc.result);
       f[n++] = (struct agx3_field_kv)KV(9, 2);
-      f[n++] = (struct agx3_field_kv)KV(12, d->slot);
+      f[n++] = (struct agx3_field_kv)KV(12, desc.slot);
       f[n++] = (struct agx3_field_kv)KV(85, 1);
    }
 
-   if ((d->op == AGX3_ATOMIC_XCHG || d->op == AGX3_ATOMIC_CMPXCHG) &&
+   if ((desc.op == AGX3_ATOMIC_XCHG || desc.op == AGX3_ATOMIC_CMPXCHG) &&
        enc != AGX_ISA_ENCODING_AGX3D)
       f[n++] = (struct agx3_field_kv)KV(
          enc == AGX_ISA_ENCODING_AGX3C ? 83 : 81, 1);
 
    if (agx_encoding_is_g17_class(enc)) {
-      if (d->returns_value)
+      if (desc.returns_value)
          f[n++] = (struct agx3_field_kv)KV(11, 1);
       f[n++] = (struct agx3_field_kv)KV(59, 15);
       f[n++] = (struct agx3_field_kv)KV(67, 1);
       f[n++] = (struct agx3_field_kv)KV(73, 7);
       f[n++] = (struct agx3_field_kv)KV(
-         74, d->op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
-      if (d->returns_value)
+         74, desc.op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
+      if (desc.returns_value)
          f[n++] = (struct agx3_field_kv)KV(75, 1);
       f[n++] = (struct agx3_field_kv)KV(95, 2);
       f[n++] = (struct agx3_field_kv)KV(98, 1);
    }
 
-   n = append_waits(d->wait_mask, f, n);
+   n = append_waits(desc.wait_mask, f, n);
    return compose_first(enc, AGX3_MN_atomictg, f, n, out, len);
 }
 
