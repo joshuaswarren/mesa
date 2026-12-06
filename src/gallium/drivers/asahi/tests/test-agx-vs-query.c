@@ -29,12 +29,21 @@
 
 static bool busy;
 static unsigned polls, waits, ready_polls;
+static int wait_err_once;
+static int wait_err_always;
 
 /* Interpose the libdrm entry point for this executable only. */
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
                unsigned flags, uint32_t *first_signaled)
 {
+   if (wait_err_always)
+      return wait_err_always;
+   if (wait_err_once) {
+      int err = wait_err_once;
+      wait_err_once = 0;
+      return err;
+   }
    if (timeout == 0) {
       polls++;
       if (busy && !ready_polls)
@@ -1270,6 +1279,310 @@ check_query_destroy_active(struct pipe_context *pctx)
    return true;
 }
 
+static bool
+check_query_cond_inverted(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+
+   struct agx_query *q = (void *)pq;
+
+   /* Multi-sample pass (count = 5) with inverted condition (condition = true):
+    * must SKIP rendering (return false), not compare 5 != 1 -> true. */
+   *(uint64_t *)q->ptr.cpu = 5;
+   pctx->render_condition(pctx, pq, true, PIPE_RENDER_COND_WAIT);
+   CHECK(!agx_render_condition_check(ctx));
+
+   /* Non-inverted with count = 5 must RENDER (return true). */
+   pctx->render_condition(pctx, pq, false, PIPE_RENDER_COND_WAIT);
+   CHECK(agx_render_condition_check(ctx));
+
+   /* Zero samples with inverted condition must RENDER (return true). */
+   *(uint64_t *)q->ptr.cpu = 0;
+   pctx->render_condition(pctx, pq, true, PIPE_RENDER_COND_WAIT);
+   CHECK(agx_render_condition_check(ctx));
+
+   /* Zero samples with non-inverted condition must SKIP (return false). */
+   pctx->render_condition(pctx, pq, false, PIPE_RENDER_COND_WAIT);
+   CHECK(!agx_render_condition_check(ctx));
+
+   pctx->render_condition(pctx, NULL, false, 0);
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_query_unsupported_type(struct pipe_context *pctx)
+{
+   const unsigned unsupported[] = {
+      PIPE_QUERY_GPU_FINISHED,
+      PIPE_QUERY_PIPELINE_STATISTICS,
+      PIPE_QUERY_TIMESTAMP_DISJOINT,
+      PIPE_QUERY_DRIVER_SPECIFIC,
+      999u,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(unsupported); ++i) {
+      struct pipe_query *pq = pctx->create_query(pctx, unsupported[i], 0);
+      if (pq)
+         pctx->destroy_query(pctx, pq);
+      CHECK(!pq);
+   }
+   return true;
+}
+
+static bool
+check_query_end_mismatch(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *oq1 =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   struct pipe_query *oq2 =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   struct pipe_query *pg1 =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   struct pipe_query *pg2 =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(oq1 && oq2 && pg1 && pg2);
+
+   CHECK(pctx->begin_query(pctx, oq1));
+   CHECK(pctx->begin_query(pctx, pg1));
+   CHECK(ctx->occlusion_query == (void *)oq1);
+   CHECK(ctx->prims_generated[0] == (void *)pg1);
+
+   /* Ending a different, inactive query must not clobber the active slot. */
+   pctx->end_query(pctx, oq2);
+   pctx->end_query(pctx, pg2);
+   CHECK(ctx->occlusion_query == (void *)oq1);
+   CHECK(ctx->prims_generated[0] == (void *)pg1);
+
+   CHECK(pctx->end_query(pctx, oq1));
+   CHECK(pctx->end_query(pctx, pg1));
+   CHECK(!ctx->occlusion_query && !ctx->prims_generated[0]);
+
+   pctx->destroy_query(pctx, oq1);
+   pctx->destroy_query(pctx, oq2);
+   pctx->destroy_query(pctx, pg1);
+   pctx->destroy_query(pctx, pg2);
+   return true;
+}
+
+static bool
+check_query_qbo_nonbuffer(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   *(uint64_t *)((struct agx_query *)pq)->ptr.cpu = 0x12345678u;
+
+   /* Non-PIPE_BUFFER target (2D texture) must be ignored without queueing a
+    * GPU copy batch or calling buffer_subdata on a texture. */
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *tex = pctx->screen->resource_create(pctx->screen, &templ);
+   CHECK(tex);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!ctx->batch);
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U32, 0, tex, 0);
+   CHECK(!ctx->batch);
+   pctx->get_query_result_resource(pctx, pq, 0, PIPE_QUERY_TYPE_U32, 0, tex, 0);
+   CHECK(!ctx->batch);
+   pipe_resource_reference(&tex, NULL);
+
+   /* Invalid result_type must be rejected without modifying the buffer. */
+   struct pipe_resource *buf =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                         PIPE_USAGE_DEFAULT, 16);
+   CHECK(buf);
+   const uint64_t sentinel[2] = {0xdeadbeefcafebabeULL, 0x1122334455667788ULL};
+   pipe_buffer_write(pctx, buf, 0, sizeof(sentinel), sentinel);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!ctx->batch);
+
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   (enum pipe_query_value_type)99, 0, buf, 0);
+   CHECK(!ctx->batch);
+   uint64_t rb[2] = {0, 0};
+   pipe_buffer_read(pctx, buf, 0, sizeof(rb), rb);
+   CHECK(rb[0] == sentinel[0] && rb[1] == sentinel[1]);
+
+   /* Unaligned offset (offset=2 for U32) must fall back to CPU instead of
+    * issuing an unaligned GPU store. */
+   pctx->get_query_result_resource(pctx, pq, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U32, 0, buf, 2);
+   CHECK(!ctx->batch);
+   uint32_t unaligned_val = 0;
+   pipe_buffer_read(pctx, buf, 2, sizeof(unaligned_val), &unaligned_val);
+   CHECK(unaligned_val == 0x12345678u);
+
+   pipe_resource_reference(&buf, NULL);
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_query_null_args(struct pipe_context *pctx)
+{
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(pq);
+   struct pipe_resource *buf =
+      pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER,
+                         PIPE_USAGE_DEFAULT, 8);
+   CHECK(buf);
+
+   pctx->destroy_query(pctx, NULL);
+   CHECK(!pctx->begin_query(pctx, NULL));
+   CHECK(!pctx->end_query(pctx, NULL));
+   union pipe_query_result res = {0};
+   CHECK(!pctx->get_query_result(pctx, NULL, true, &res));
+   CHECK(!pctx->get_query_result(pctx, pq, true, NULL));
+   pctx->get_query_result_resource(pctx, NULL, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U32, 0, buf, 0);
+
+   pipe_resource_reference(&buf, NULL);
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_query_flushed_wait_err(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   struct agx_query *q = (void *)pq;
+   *(uint64_t *)q->ptr.cpu = 42;
+
+   struct threaded_context fake_tc = {0};
+   struct threaded_context *saved_tc = ctx->tc;
+   uint64_t saved_gen = ctx->batches.query_state[0].generation;
+   bool saved_sub = ctx->batches.query_state[0].submitted;
+   bool saved_quar = ctx->batches.query_state[0].quarantined;
+   uint32_t saved_sync = ctx->batches.query_state[0].syncobj;
+
+   ctx->tc = &fake_tc;
+   q->base.flushed = true;
+   q->writer_generation[0] = 777;
+   ctx->batches.query_state[0].generation = 777;
+   ctx->batches.query_state[0].submitted = true;
+   ctx->batches.query_state[0].quarantined = false;
+   ctx->batches.query_state[0].syncobj = 1;
+
+   /* Transient -EINTR on zero-timeout poll must retry and succeed without
+    * hitting assert(!ret || ret == -ETIME). */
+   union pipe_query_result res = {0};
+   wait_err_once = -EINTR;
+   bool ok_eintr = pctx->get_query_result(pctx, pq, false, &res);
+
+   /* Fatal syncobj error must fail cleanly (return false) without aborting or
+    * spinning forever. */
+   wait_err_always = -ENOENT;
+   bool ok_err = pctx->get_query_result(pctx, pq, true, &res);
+   wait_err_always = 0;
+
+   ctx->tc = saved_tc;
+   ctx->batches.query_state[0].generation = saved_gen;
+   ctx->batches.query_state[0].submitted = saved_sub;
+   ctx->batches.query_state[0].quarantined = saved_quar;
+   ctx->batches.query_state[0].syncobj = saved_sync;
+   q->writer_generation[0] = UINT64_MAX;
+   q->base.flushed = false;
+
+   pctx->destroy_query(pctx, pq);
+   CHECK(ok_eintr && res.u64 == 42 && !ok_err);
+   return true;
+}
+
+static void
+fail_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *addr, size_t len)
+{
+   bo->_map = NULL;
+}
+
+static bool
+check_query_flushed_null_ts(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pctx->screen);
+   if (!pctx->screen->caps.query_timestamp)
+      return true;
+
+   struct pipe_query *pq = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+   CHECK(pq);
+   struct agx_query *q = (void *)pq;
+   *(uint64_t *)q->ptr.cpu = 12345;
+
+   struct agx_bo fake_ts = {.dev = dev, ._map = NULL};
+   struct threaded_context fake_tc = {0};
+   struct threaded_context *saved_tc = ctx->tc;
+   struct agx_bo *saved_ts = ctx->timestamps;
+   void (*saved_mmap)(struct agx_device *, struct agx_bo *, void *, size_t) =
+      dev->ops.bo_mmap;
+   uint64_t saved_gen = ctx->batches.query_state[0].generation;
+   bool saved_sub = ctx->batches.query_state[0].submitted;
+   bool saved_quar = ctx->batches.query_state[0].quarantined;
+   bool saved_vdm = ctx->batches.query_state[0].has_vdm;
+   uint32_t saved_sync = ctx->batches.query_state[0].syncobj;
+
+   ctx->tc = &fake_tc;
+   ctx->timestamps = &fake_ts;
+   dev->ops.bo_mmap = fail_bo_mmap;
+   q->base.flushed = true;
+   q->writer_generation[0] = 888;
+   ctx->batches.query_state[0].generation = 888;
+   ctx->batches.query_state[0].submitted = true;
+   ctx->batches.query_state[0].quarantined = false;
+   ctx->batches.query_state[0].has_vdm = true;
+   ctx->batches.query_state[0].syncobj = 1;
+
+   union pipe_query_result res = {0};
+   bool ok = pctx->get_query_result(pctx, pq, false, &res);
+
+   dev->ops.bo_mmap = saved_mmap;
+   ctx->timestamps = saved_ts;
+   ctx->tc = saved_tc;
+   ctx->batches.query_state[0].generation = saved_gen;
+   ctx->batches.query_state[0].submitted = saved_sub;
+   ctx->batches.query_state[0].quarantined = saved_quar;
+   ctx->batches.query_state[0].has_vdm = saved_vdm;
+   ctx->batches.query_state[0].syncobj = saved_sync;
+   q->writer_generation[0] = UINT64_MAX;
+   q->base.flushed = false;
+
+   pctx->destroy_query(pctx, pq);
+   CHECK(ok);
+   return true;
+}
+
+static bool
+check_query_free_oq_no_heap(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_query *oq =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   CHECK(oq && ctx->oq);
+
+   /* Destroying an occlusion query after the OQ heap is torn down must not
+    * allocate a new heap and index out of bounds / abort. */
+   agx_destroy_oq_heap_ctx(ctx);
+   CHECK(!ctx->oq);
+   pctx->destroy_query(pctx, oq);
+   CHECK(!ctx->oq);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1297,7 +1610,15 @@ main(int argc, char **argv)
       } else if (strcmp(argv[1], "query") == 0) {
          ok = check_queries(pctx) && check_query_qbo_clamp(pctx) &&
               check_query_oob_index(pctx) && check_query_oob_buffer(pctx) &&
-              check_query_destroy_active(pctx);
+              check_query_destroy_active(pctx) &&
+              check_query_cond_inverted(pctx) &&
+              check_query_unsupported_type(pctx) &&
+              check_query_end_mismatch(pctx) &&
+              check_query_qbo_nonbuffer(pctx) &&
+              check_query_null_args(pctx) &&
+              check_query_flushed_wait_err(pctx) &&
+              check_query_flushed_null_ts(pctx) &&
+              check_query_free_oq_no_heap(pctx);
       } else if (strcmp(argv[1], "query-qbo-clamp") == 0) {
          ok = check_query_qbo_clamp(pctx);
       } else if (strcmp(argv[1], "query-oob-index") == 0) {
@@ -1306,6 +1627,22 @@ main(int argc, char **argv)
          ok = check_query_oob_buffer(pctx);
       } else if (strcmp(argv[1], "query-destroy-active") == 0) {
          ok = check_query_destroy_active(pctx);
+      } else if (strcmp(argv[1], "query-cond-inverted") == 0) {
+         ok = check_query_cond_inverted(pctx);
+      } else if (strcmp(argv[1], "query-unsupported-type") == 0) {
+         ok = check_query_unsupported_type(pctx);
+      } else if (strcmp(argv[1], "query-end-mismatch") == 0) {
+         ok = check_query_end_mismatch(pctx);
+      } else if (strcmp(argv[1], "query-qbo-nonbuffer") == 0) {
+         ok = check_query_qbo_nonbuffer(pctx);
+      } else if (strcmp(argv[1], "query-null-args") == 0) {
+         ok = check_query_null_args(pctx);
+      } else if (strcmp(argv[1], "query-flushed-wait-err") == 0) {
+         ok = check_query_flushed_wait_err(pctx);
+      } else if (strcmp(argv[1], "query-flushed-null-ts") == 0) {
+         ok = check_query_flushed_null_ts(pctx);
+      } else if (strcmp(argv[1], "query-free-oq-no-heap") == 0) {
+         ok = check_query_free_oq_no_heap(pctx);
       }
    }
    busy = false;
