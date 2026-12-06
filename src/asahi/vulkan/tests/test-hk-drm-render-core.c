@@ -605,27 +605,34 @@ check_attachment_existing_wrap(void)
 static int
 check_attachment_can_add_incomplete(void)
 {
-   struct hk_drm_attachment_set set;
-   hk_drm_attachment_set_init(&set);
+   /* Best-effort compute attachment sets start with complete == false
+    * (hk_cs_create_at). can_add must still test coalescing against limit
+    * while rejecting wrapping spans and oversized counts. */
+   struct hk_drm_attachment_set set = {0};
+   set.complete = false;
    assert(hk_drm_attachment_set_add(&set, 0x10000, 0x1000));
-   assert(!hk_drm_attachment_set_add(&set, 0, 0x1000));
    assert(!set.complete);
 
    const struct drm_asahi_attachment one_new = {0x20000, 0x1000};
-   if (hk_drm_attachment_set_can_add(&set, &one_new, 1, 16)) {
-      fprintf(stderr, "FAIL: can_add accepted incomplete attachment set\n");
+   if (!hk_drm_attachment_set_can_add(&set, &one_new, 1, 2) ||
+       hk_drm_attachment_set_can_add(&set, &one_new, 1, 1)) {
+      fprintf(stderr, "FAIL: can_add mishandled incomplete best-effort set\n");
       return 1;
    }
 
-   hk_drm_attachment_set_init(&set);
-   assert(hk_drm_attachment_set_add(&set, 0x10000, 0x1000));
-   const struct drm_asahi_attachment half_zero_ptr = {0, 0x1000};
-   const struct drm_asahi_attachment half_zero_size = {0x20000, 0};
-   const struct drm_asahi_attachment empty_slot = {0, 0};
-   if (hk_drm_attachment_set_can_add(&set, &half_zero_ptr, 1, 16) ||
-       hk_drm_attachment_set_can_add(&set, &half_zero_size, 1, 16) ||
-       !hk_drm_attachment_set_can_add(&set, &empty_slot, 1, 16)) {
-      fprintf(stderr, "FAIL: can_add mishandled half-zero or empty attachments\n");
+   const struct drm_asahi_attachment wrap_span = {UINT64_MAX - 0xfff, 0x2000};
+   if (hk_drm_attachment_set_can_add(&set, &wrap_span, 1, 16)) {
+      fprintf(stderr, "FAIL: can_add accepted 64-bit wrapping span\n");
+      return 1;
+   }
+
+   const struct drm_asahi_attachment skip_slots[] = {
+      {0, 0},
+      {0, 0x1000},
+      {0x20000, 0},
+   };
+   if (!hk_drm_attachment_set_can_add(&set, skip_slots, 3, 1)) {
+      fprintf(stderr, "FAIL: can_add failed to skip empty/zero-size slots\n");
       return 1;
    }
 

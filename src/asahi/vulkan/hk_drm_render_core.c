@@ -214,20 +214,20 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
                               const struct drm_asahi_attachment *attachments,
                               uint32_t count, uint32_t limit)
 {
-   if (!set || !set->complete || set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS ||
+   if (!set || set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS ||
        (count && !attachments))
       return false;
 
    struct hk_drm_attachment_set trial;
    hk_drm_attachment_set_copy(&trial, set);
    for (uint32_t i = 0; i < count; ++i) {
-      if (!attachments[i].pointer && !attachments[i].size)
+      if (!attachments[i].pointer || !attachments[i].size)
          continue;
       if (!hk_drm_attachment_set_add(&trial, attachments[i].pointer,
                                      attachments[i].size))
          return false;
    }
-   return trial.complete && trial.count <= limit;
+   return trial.count <= limit;
 }
 
 static bool
