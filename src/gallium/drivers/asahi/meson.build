@@ -786,7 +786,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g15g', 'g16g', 'g17p', 't6041']
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 't6041']
     test(
       'asahi-' + chip + '-gallium-interchange-shared-bo',
       prog_python,

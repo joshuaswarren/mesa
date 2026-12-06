@@ -1239,14 +1239,14 @@ TEST(Interchange, ModifierSupport)
       DRM_FORMAT_MOD_LINEAR,
    };
 
-   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15),
-    * and Gen10 (M5/M6) refuse Interchange; G16G and G17P admit it via
+   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15P/G/C),
+    * and Gen10 (M5/M6) refuse Interchange; G15S, G16G, and G17P admit it via
     * AGX_CAP_GEN9_INTERCHANGE. */
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15G));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15S));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G15S));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15C));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G16G));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17P));
