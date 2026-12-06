@@ -449,7 +449,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
             return result;
          }
          buffer->sparse_scratch_B =
-            agx_chip_g17p_or_m5(dev->dev.chip) ? vma_size_B : 0;
+            agx_chip_g17_m5(dev->dev.chip) ? vma_size_B : 0;
          result = hk_bind_unbound_sparse_buffer(dev, buffer->va, vma_size_B);
          if (result != VK_SUCCESS) {
             hk_release_sparse_scratch(dev, buffer->sparse_scratch_B);

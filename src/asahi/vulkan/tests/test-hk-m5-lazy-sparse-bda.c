@@ -26,6 +26,7 @@
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/vulkan/hk_agx3_vdm_decode.h"
+#include "asahi/vulkan/hk_buffer.h"
 #include "asahi/vulkan/hk_descriptor_set_layout.h"
 #include "asahi/vulkan/hk_device.h"
 #include "asahi/vulkan/hk_instance.h"
@@ -339,6 +340,80 @@ build_min_lod_bda_compute_shader(void)
 
    store_global_result(&b, nir_iadd(&b, nir_channel(&b, texel, 0), loaded));
 
+   return b.shader;
+}
+
+/* A physical BDA load combined with a descriptor-set SSBO store/atomic: on
+ * G17P soft-fault devices, the SSBO store triggers lazy sparse deferral, and
+ * the upgraded twin must guard the SSBO store without emitting physical BDA
+ * map loads against G17P's NULL physical_sparse_map. */
+static nir_shader *
+build_bda_and_desc_ssbo_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g17p lazy sparse bda+ssbo");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *in_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *loaded = nir_load_deref(
+      &b, nir_build_deref_cast_with_alignment(
+             &b, nir_iadd(&b, in_ptr, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2)),
+             nir_var_mem_global, glsl_uint_type(), 0, 4, 0));
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 5, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer,
+      .resource_type = nir_resource_type_read_write_storage_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 5, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+   nir_deref_instr *elem = nir_build_deref_ptr_as_array(&b, base, tid);
+   nir_store_deref(&b, elem, loaded, 1);
+   nir_deref_atomic(&b, 32, &elem->def, loaded,
+                    .atomic_op = nir_atomic_op_iadd);
+   return b.shader;
+}
+
+/* A texelFetch() from a 2D sampled image (image-view minLod emulation) next
+ * to a uniform texel buffer fetch (sparse texel residency). */
+static nir_shader *
+build_min_lod_texel_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g17p lazy sparse min lod texel");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT),
+      "sampled_image");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *tb = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
+      "texel_buffer");
+   tb->data.descriptor_set = 1;
+   tb->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *img_val = nir_txf(&b, nir_vec2(&b, tid, tid),
+                              .texture_deref = nir_build_deref_var(&b, tex));
+   nir_def *buf_val =
+      nir_txf(&b, tid, .texture_deref = nir_build_deref_var(&b, tb));
+
+   store_global_result(&b, nir_iadd(&b, nir_channel(&b, img_val, 0),
+                                    nir_channel(&b, buf_val, 0)));
    return b.shader;
 }
 
@@ -1033,12 +1108,217 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    free(instance);
 }
 
+static void
+check_g17p_lazy_sparse(bool soft_fault)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = AGX_CHIP_G17P;
+   pdev->dev.params.num_clusters_total = 2;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.params.features = soft_fault ? DRM_ASAHI_FEATURE_SOFT_FAULTS : 0;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.sparseResidencyBuffer = true;
+   dev->vk.enabled_features.bufferDeviceAddress = true;
+   dev->dev = pdev->dev;
+
+   /* 1. Cache key differentiates sparse_bda_residency 0 -> 1 on G17P. */
+   blake3_hash hash_unguarded, hash_guarded;
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, hash_unguarded);
+   p_atomic_set(&pdev->sparse_bda_residency, 1);
+   hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, hash_guarded);
+   CHECK(memcmp(hash_unguarded, hash_guarded, sizeof(blake3_hash)) != 0);
+
+   /* 2. Physical BDA load alone does not defer on G17P (G17P has no
+    * physical_sparse_map and does not run lower_physical_sparse_load). */
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   struct hk_api_shader *bda_only =
+      compile_compute(dev, build_bda_compute_shader());
+   CHECK(bda_only->sparse_bda_source == NULL);
+   CHECK(!bda_only->sparse_bda_guarded);
+   hk_api_shader_destroy(&dev->vk, &bda_only->vk, &dev->vk.alloc);
+
+   /* 3. Descriptor-set SSBO store + BDA load: defers only when soft faults
+    * leave unbound sparse buffer pages unmapped. When deferred, its lazy twin
+    * must match a fresh eager guarded compile (no physical_sparse_map read on
+    * the BDA load) and both unguarded & guarded binaries must round-trip
+    * through serialize/deserialize. */
+   struct hk_descriptor_set_layout *ssbo_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   ssbo_layout->binding[0].stride = 16;
+   struct vk_descriptor_set_layout *ssbo_layouts[1] = {&ssbo_layout->vk};
+
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   struct hk_api_shader *ssbo_unguarded = compile_compute_with_layouts(
+      dev, build_bda_and_desc_ssbo_compute_shader(), 1, ssbo_layouts);
+   if (soft_fault) {
+      CHECK(ssbo_unguarded->sparse_bda_source != NULL);
+      CHECK(!ssbo_unguarded->sparse_bda_guarded);
+
+      struct blob unguarded_blob;
+      blob_init(&unguarded_blob);
+      CHECK(ssbo_unguarded->vk.ops->serialize(&dev->vk, &ssbo_unguarded->vk,
+                                              &unguarded_blob));
+      CHECK(!unguarded_blob.out_of_memory);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *ssbo_twin =
+         hk_sparse_bda_twin(dev, ssbo_unguarded);
+      CHECK(ssbo_twin != NULL && ssbo_twin->sparse_bda_guarded);
+      CHECK(ssbo_twin->sparse_bda_source == NULL);
+
+      struct hk_api_shader *ssbo_fresh = compile_compute_with_layouts(
+         dev, build_bda_and_desc_ssbo_compute_shader(), 1, ssbo_layouts);
+      CHECK(ssbo_fresh->sparse_bda_guarded);
+      CHECK(ssbo_fresh->sparse_bda_source == NULL);
+      CHECK(instrs(ssbo_twin) > instrs(ssbo_unguarded));
+      CHECK(instrs(ssbo_twin) == instrs(ssbo_fresh));
+      CHECK(hk_only_variant(ssbo_twin)->b.info.stats.code_size ==
+            hk_only_variant(ssbo_fresh)->b.info.stats.code_size);
+
+      struct blob guarded_blob;
+      blob_init(&guarded_blob);
+      CHECK(ssbo_fresh->vk.ops->serialize(&dev->vk, &ssbo_fresh->vk,
+                                          &guarded_blob));
+      CHECK(!guarded_blob.out_of_memory);
+
+      /* Guarded binary must be refused while sparse_bda_residency == 0,
+       * unguarded binary must succeed, and guarded must succeed once == 1. */
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct blob_reader reader;
+      struct vk_shader *deser = NULL;
+      blob_reader_init(&reader, guarded_blob.data, guarded_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G17P),
+               &dev->vk.alloc, &deser) ==
+               VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT &&
+            deser == NULL);
+
+      blob_reader_init(&reader, unguarded_blob.data, unguarded_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G17P),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *deser_unguarded =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(deser_unguarded->sparse_bda_source != NULL &&
+            !deser_unguarded->sparse_bda_guarded);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      deser = NULL;
+      blob_reader_init(&reader, guarded_blob.data, guarded_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G17P),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *deser_guarded =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(deser_guarded->sparse_bda_guarded &&
+            deser_guarded->sparse_bda_source == NULL);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      blob_finish(&guarded_blob);
+      blob_finish(&unguarded_blob);
+      hk_api_shader_destroy(&dev->vk, &ssbo_fresh->vk, &dev->vk.alloc);
+   } else {
+      CHECK(ssbo_unguarded->sparse_bda_source == NULL);
+      CHECK(!ssbo_unguarded->sparse_bda_guarded);
+   }
+   hk_api_shader_destroy(&dev->vk, &ssbo_unguarded->vk, &dev->vk.alloc);
+
+   /* 4. minLod + sparse texel buffer composition on G17P: minLod twin while
+    * sparse_bda_residency == 0 keeps sparse texel checks deferred until
+    * sparse_bda_residency flips to 1. */
+   instance->drirc.misc.image_view_min_lod = true;
+   dev->vk.enabled_features.minLod = true;
+   struct hk_descriptor_set_layout *img_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+   struct hk_descriptor_set_layout *tb_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+   struct vk_descriptor_set_layout *both_layouts[2] = {&img_layout->vk,
+                                                       &tb_layout->vk};
+
+   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->sparse_bda_residency, 1);
+   struct hk_api_shader *both_fresh = compile_compute_with_layouts(
+      dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+   CHECK(both_fresh->min_lod_emulating && both_fresh->sparse_bda_guarded);
+
+   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   struct hk_api_shader *lazy = compile_compute_with_layouts(
+      dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+   CHECK(lazy->min_lod_source != NULL && lazy->sparse_bda_source != NULL);
+
+   p_atomic_set(&pdev->min_lod_emulation, 1);
+   struct hk_api_shader *min_lod_only = hk_min_lod_twin(dev, lazy);
+   CHECK(min_lod_only && min_lod_only->min_lod_emulating);
+   CHECK(!min_lod_only->sparse_bda_guarded &&
+         min_lod_only->sparse_bda_source != NULL);
+   CHECK(instrs(min_lod_only) < instrs(both_fresh));
+
+   p_atomic_set(&pdev->sparse_bda_residency, 1);
+   struct hk_api_shader *upgraded = hk_sparse_bda_twin(dev, min_lod_only);
+   CHECK(upgraded && upgraded->min_lod_emulating &&
+         upgraded->sparse_bda_guarded);
+   CHECK(instrs(upgraded) == instrs(both_fresh));
+
+   /* 5. Verify hk_reserve_sparse_scratch does not underflow on G17P. */
+   CHECK(dev->sparse_scratch_B == 0);
+   CHECK(hk_reserve_sparse_scratch(dev, 65536) == VK_SUCCESS);
+   CHECK(dev->sparse_scratch_B == 0);
+
+   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &both_fresh->vk, &dev->vk.alloc);
+   free(tb_layout);
+   free(img_layout);
+   free(ssbo_layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_chip(AGX_CHIP_G17S);
    check_chip(AGX_CHIP_G17G);
+   check_g17p_lazy_sparse(true);
+   check_g17p_lazy_sparse(false);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    glsl_type_singleton_decref();

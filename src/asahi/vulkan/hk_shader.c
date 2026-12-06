@@ -1190,7 +1190,7 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       const uint32_t min_lod = p_atomic_read(&pdev->min_lod_emulation);
       _mesa_blake3_update(&blake3_ctx, &min_lod, sizeof(min_lod));
    }
-   if (agx_chip_g17_m5(pdev->dev.chip)) {
+   if (agx_chip_g17p_or_m5(pdev->dev.chip)) {
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;
       _mesa_blake3_update(&blake3_ctx, &sparse_bda, sizeof(sparse_bda));
@@ -8763,11 +8763,14 @@ hk_sparse_bda_guarded(struct hk_device *dev)
 static bool
 hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
 {
+   /* Physical BDA sparse load lowering reads dev->physical_sparse_map, which
+    * only M5 allocates and lowers (hk_lower_nir_ex()). */
+   const bool check_phys = agx_chip_g17_m5(dev->dev.chip);
    const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (is_eligible_physical_sparse_load(instr))
+            if (check_phys && is_eligible_physical_sparse_load(instr))
                return true;
 
             if (instr->type == nir_instr_type_tex) {
@@ -8974,8 +8977,10 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
                             hk_ssbo_addr_has_map(dev->dev.chip));
 
    if (lower_sparse) {
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_physical_sparse_load,
-               nir_metadata_none, NULL);
+      if (agx_chip_g17_m5(dev->dev.chip)) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_physical_sparse_load,
+                  nir_metadata_none, NULL);
+      }
       if (hk_sparse_buffer_unmapped(&dev->dev)) {
          NIR_PASS(_, nir, hk_nir_lower_sparse_ssbo_derefs, ssbo_addr_format,
                   true, dev->dev.sparse_ro_offset);
@@ -15135,7 +15140,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    size_t min_lod_nir_size = 0;
    if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
       const bool min_lod_sparse_texel =
-         !agx_chip_g17_m5(dev->dev.chip) || sparse_bda_guarded ||
+         !agx_chip_g17p_or_m5(dev->dev.chip) || sparse_bda_guarded ||
          hk_sparse_bda_guarded(dev);
       hk_lower_nir_post_tex(dev, nir, info->robustness, true,
                             min_lod_sparse_texel, false);
@@ -18608,7 +18613,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
-        !agx_chip_g17_m5(dev->dev.chip)) ||
+        !agx_chip_g17p_or_m5(dev->dev.chip)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_mesh_source &&
         (stage != MESA_SHADER_FRAGMENT || !agx_chip_gen1_mesh(dev->dev.chip))) ||
