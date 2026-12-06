@@ -30,6 +30,43 @@ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
    }
 }
 
+static bool
+hk_descriptor_type_valid(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return (stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
+          (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+           type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -38,7 +75,7 @@ binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
    if (binding_has_immutable_samplers(binding)) {
       for (uint32_t i = 0; i < binding->descriptorCount; i++) {
          VK_FROM_HANDLE(hk_sampler, sampler, binding->pImmutableSamplers[i]);
-         if (sampler->vk.ycbcr_conversion)
+         if (sampler && sampler->vk.ycbcr_conversion)
             planes = MAX2(planes, vk_format_get_plane_count(
                                      sampler->vk.ycbcr_conversion->state.format));
       }
@@ -256,7 +293,14 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
           binding->immutable_samplers == NULL)
          continue;
 
+      if (binding->offset > size ||
+          (uint64_t)binding->array_size * binding->stride >
+             size - binding->offset)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
       for (uint32_t i = 0; i < binding->array_size; i++) {
+         if (!binding->immutable_samplers[i])
+            continue;
          const VkSampler sampler =
             hk_sampler_to_handle(binding->immutable_samplers[i]);
          const VkDescriptorGetInfoEXT info = {
@@ -267,7 +311,7 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
          hk_GetDescriptorEXT(
             hk_device_to_handle(dev), &info, binding->stride,
             (uint8_t *)layout->embedded_samplers + binding->offset +
-               i * binding->stride);
+               (size_t)i * binding->stride);
       }
    }
    return VK_SUCCESS;
@@ -386,17 +430,10 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       layout->binding[b].stage_flags = binding->stageFlags;
 
       const bool is_vs_image_binding =
-         (binding->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) &&
-         (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+         hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
 
-      if (binding_flags_info && binding_flags_info->bindingCount > 0) {
-         assert(binding_flags_info->bindingCount == pCreateInfo->bindingCount);
+      if (binding_flags_info && binding_flags_info->pBindingFlags &&
+          info_idx < binding_flags_info->bindingCount) {
          layout->binding[b].flags = binding_flags_info->pBindingFlags[info_idx];
          if (layout->binding[b].flags & late_binding_flags) {
             layout->has_update_after_bind = true;
@@ -434,7 +471,12 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          for (uint32_t i = 0; i < binding->descriptorCount; i++)
             *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
       }
-      stride *= binding_plane_count(binding);
+      const unsigned planes = binding_plane_count(binding);
+      if (stride > 0 && planes > UINT16_MAX / stride) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      stride *= planes;
 
       if (stride > 0) {
          assert(stride <= UINT16_MAX);
@@ -542,7 +584,8 @@ hk_GetDescriptorSetLayoutSupport(
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
 
       VkDescriptorBindingFlags flags = 0;
-      if (binding_flags != NULL && binding_flags->bindingCount > 0)
+      if (binding_flags != NULL && binding_flags->pBindingFlags != NULL &&
+          i < binding_flags->bindingCount)
          flags = binding_flags->pBindingFlags[i];
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType))
@@ -656,7 +699,7 @@ bool
 hk_descriptor_set_layout_serialize(struct blob *blob,
                                    const struct hk_descriptor_set_layout *layout)
 {
-   if (layout->embedded_samplers)
+   if (!blob || !layout || layout->embedded_samplers)
       return false;
    for (uint32_t b = 0; b < layout->binding_count; ++b) {
       if (layout->binding[b].immutable_samplers)
@@ -674,6 +717,7 @@ hk_descriptor_set_layout_serialize(struct blob *blob,
       const struct hk_descriptor_set_binding_layout *binding =
          &layout->binding[b];
       blob_write_uint32(blob, binding->type);
+      blob_write_uint32(blob, binding->stage_flags);
       blob_write_uint32(blob, binding->flags);
       blob_write_uint32(blob, binding->array_size);
       blob_write_uint32(blob, binding->offset);
@@ -684,12 +728,15 @@ hk_descriptor_set_layout_serialize(struct blob *blob,
 }
 
 /* The fewest bytes hk_descriptor_set_layout_serialize() writes per binding. */
-#define HK_SERIALIZED_BINDING_MIN_SIZE (4 * sizeof(uint32_t) + sizeof(uint16_t) + 1)
+#define HK_SERIALIZED_BINDING_MIN_SIZE (5 * sizeof(uint32_t) + sizeof(uint16_t) + 1)
 
 struct hk_descriptor_set_layout *
 hk_descriptor_set_layout_deserialize(struct hk_device *dev,
                                      struct blob_reader *blob)
 {
+   if (!dev || !blob)
+      return NULL;
+
    const enum agx_chip chip = hk_device_physical(dev)->dev.chip;
    const VkDescriptorSetLayoutCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -703,13 +750,20 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    const uint32_t binding_count = blob_read_uint32(blob);
 
    /* Every layout of this device has the generation and sampler indices
-    * hk_CreateDescriptorSetLayout() gives it. A binding count the rest of the
-    * blob cannot hold was not written by the serializer. */
+    * hk_CreateDescriptorSetLayout() gives it. Reject header values that
+    * hk_descriptor_set_layout_serialize() can never emit or that violate
+    * layout invariants. */
    if (blob->overrun ||
+       (info.flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) ||
+       dynamic_descriptor_count > UINT8_MAX ||
+       non_variable_size > max_buffer_size ||
        descriptor_generation != agx_chip_descriptor_generation(chip) ||
        native_sampler_indices != agx_chip_agx3_path(chip) ||
-       binding_count > (size_t)(blob->end - blob->current) /
-                          HK_SERIALIZED_BINDING_MIN_SIZE)
+       (size_t)binding_count > (size_t)(blob->end - blob->current) /
+                                  HK_SERIALIZED_BINDING_MIN_SIZE ||
+       (size_t)binding_count > (SIZE_MAX - sizeof(struct hk_descriptor_set_layout)) /
+                                  sizeof(struct hk_descriptor_set_binding_layout))
       return NULL;
 
    struct hk_descriptor_set_layout *layout = vk_descriptor_set_layout_zalloc(
@@ -734,18 +788,63 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    for (uint32_t b = 0; b < binding_count; ++b) {
       struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
       binding->type = blob_read_uint32(blob);
+      binding->stage_flags = blob_read_uint32(blob);
       binding->flags = blob_read_uint32(blob);
-      if (binding->flags & late_binding_flags)
-         layout->has_update_after_bind = true;
       binding->array_size = blob_read_uint32(blob);
       binding->offset = blob_read_uint32(blob);
       binding->stride = blob_read_uint16(blob);
       binding->dynamic_buffer_index = blob_read_uint8(blob);
-   }
+      if (blob->overrun) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return NULL;
+      }
 
-   if (blob->overrun) {
-      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
-      return NULL;
+      if (binding->array_size == 0) {
+         if (binding->type || binding->stage_flags || binding->flags ||
+             binding->offset || binding->stride || binding->dynamic_buffer_index) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+         continue;
+      }
+
+      if (!hk_descriptor_type_valid(binding->type)) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return NULL;
+      }
+
+      if (vk_descriptor_type_is_dynamic(binding->type)) {
+         if (binding->stride != 0 ||
+             (uint64_t)binding->dynamic_buffer_index + binding->array_size >
+                dynamic_descriptor_count) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+      } else {
+         const uint64_t binding_size =
+            (uint64_t)binding->stride * binding->array_size;
+         const uint32_t limit =
+            (binding->flags &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+               ? max_buffer_size
+               : non_variable_size;
+         if (binding->offset > limit || binding_size > limit - binding->offset) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+      }
+
+      const bool is_vs_image =
+         hk_binding_is_vs_image(binding->stage_flags, binding->type);
+      if (binding->flags & late_binding_flags) {
+         layout->has_update_after_bind = true;
+         if (is_vs_image)
+            layout->has_uab_vs_images = true;
+      }
+      if (is_vs_image &&
+          (info.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         layout->has_uab_vs_images = true;
    }
 
    hk_descriptor_set_layout_hash(layout);

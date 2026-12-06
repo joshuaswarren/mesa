@@ -60,9 +60,12 @@ check_layout_equal(const struct hk_descriptor_set_layout *a,
    assert(a->non_variable_descriptor_buffer_size ==
           b->non_variable_descriptor_buffer_size);
    assert(a->max_buffer_size == b->max_buffer_size);
+   assert(a->has_update_after_bind == b->has_update_after_bind);
+   assert(a->has_uab_vs_images == b->has_uab_vs_images);
    assert(a->binding_count == b->binding_count);
    for (uint32_t i = 0; i < a->binding_count; ++i) {
       assert(a->binding[i].type == b->binding[i].type);
+      assert(a->binding[i].stage_flags == b->binding[i].stage_flags);
       assert(a->binding[i].flags == b->binding[i].flags);
       assert(a->binding[i].array_size == b->binding[i].array_size);
       assert(a->binding[i].offset == b->binding[i].offset);
@@ -433,9 +436,500 @@ check_fused_m5_dispatch(enum agx_chip chip, uint32_t clusters, uint32_t dies,
    free(pdev);
 }
 
-int
-main(void)
+static struct hk_device *
+make_test_device(enum agx_chip chip, struct hk_physical_device **pdev_out)
 {
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   assert(pdev && dev);
+   pdev->dev.chip = chip;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   *pdev_out = pdev;
+   return dev;
+}
+
+static bool
+layout_blob_has_stage_flags(struct hk_device *dev)
+{
+   const VkDescriptorSetLayoutBinding b = {
+      0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL,
+   };
+   struct hk_descriptor_set_layout *layout = create_layout(dev, 0, &b, 1);
+   struct blob blob;
+   blob_init(&blob);
+   assert(hk_descriptor_set_layout_serialize(&blob, layout));
+   const size_t size = blob.size;
+   blob_finish(&blob);
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   /* Header is 24 bytes (including 2 bytes uint32 alignment padding);
+    * bindings are 23 bytes with stage_flags, 19 without. */
+   return size == 24u + 23u;
+}
+
+static void
+write_layout_header(struct blob *blob, enum agx_chip chip,
+                    VkDescriptorSetLayoutCreateFlags flags,
+                    uint32_t dynamic_count, uint32_t non_var_size,
+                    uint32_t max_size, uint32_t binding_count)
+{
+   blob_write_uint32(blob, flags);
+   blob_write_uint32(blob, dynamic_count);
+   blob_write_uint8(blob, agx_chip_descriptor_generation(chip));
+   blob_write_uint8(blob, agx_chip_agx3_path(chip));
+   blob_write_uint32(blob, non_var_size);
+   blob_write_uint32(blob, max_size);
+   blob_write_uint32(blob, binding_count);
+}
+
+static void
+write_layout_binding(struct blob *blob, bool with_stage_flags, uint32_t type,
+                     uint32_t stage_flags, uint32_t flags, uint32_t array_size,
+                     uint32_t offset, uint16_t stride, uint8_t dyn_idx)
+{
+   blob_write_uint32(blob, type);
+   if (with_stage_flags)
+      blob_write_uint32(blob, stage_flags);
+   blob_write_uint32(blob, flags);
+   blob_write_uint32(blob, array_size);
+   blob_write_uint32(blob, offset);
+   blob_write_uint16(blob, stride);
+   blob_write_uint8(blob, dyn_idx);
+}
+
+static bool
+check_stage_flags_roundtrip(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 2,
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorBindingFlags bflags[] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      0,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bflags),
+      .pBindingFlags = bflags,
+   };
+   const VkDescriptorSetLayoutCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &flags_info,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = ARRAY_SIZE(bindings),
+      .pBindings = bindings,
+   };
+
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &info, NULL,
+                                       &handle) == VK_SUCCESS);
+   struct hk_descriptor_set_layout *layout =
+      hk_descriptor_set_layout_from_handle(handle);
+
+   bool ok = layout->has_update_after_bind && layout->has_uab_vs_images &&
+             layout->binding[0].stage_flags ==
+                (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) &&
+             layout->binding[1].stage_flags == VK_SHADER_STAGE_COMPUTE_BIT;
+
+   struct blob blob;
+   blob_init(&blob);
+   ok &= hk_descriptor_set_layout_serialize(&blob, layout);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   struct hk_descriptor_set_layout *copy =
+      hk_descriptor_set_layout_deserialize(dev, &reader);
+   ok &= copy != NULL && reader.current == reader.end && !reader.overrun;
+   if (copy) {
+      ok &= copy->has_update_after_bind == layout->has_update_after_bind;
+      ok &= copy->has_uab_vs_images == layout->has_uab_vs_images;
+      ok &= copy->binding[0].stage_flags == layout->binding[0].stage_flags;
+      ok &= copy->binding[1].stage_flags == layout->binding[1].stage_flags;
+      vk_descriptor_set_layout_unref(&dev->vk, &copy->vk);
+   }
+
+   blob_finish(&blob);
+   vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   free(dev);
+   free(pdev);
+   if (!ok)
+      fprintf(stderr, "FAIL: stage_flags / has_uab_vs_images lost in layout round-trip\n");
+   return ok;
+}
+
+static bool
+check_deserialize_header_validation(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+   bool ok = true;
+
+   /* (a) non_variable_size > max_buffer_size must be rejected. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 256, 64, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted non_variable_size > max_buffer_size\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (b) dynamic_descriptor_count > UINT8_MAX must be rejected. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 300, 0, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted dynamic_descriptor_count > UINT8_MAX\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (c) EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT without embedded_samplers must be rejected. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(
+         &blob, AGX_CHIP_G17P,
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT, 0,
+         0, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted EMBEDDED_IMMUTABLE_SAMPLERS flag\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+static bool
+check_deserialize_binding_validation(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+   const bool has_sf = layout_blob_has_stage_flags(dev);
+   bool ok = true;
+
+   /* Positive control: valid binding built with the same helper must deserialize. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 2, 0, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (!l || reader.current != reader.end || reader.overrun ||
+          l->binding_count != 1 ||
+          l->binding[0].type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          (has_sf && l->binding[0].stage_flags != VK_SHADER_STAGE_COMPUTE_BIT)) {
+         fprintf(stderr, "FAIL: positive control binding failed to deserialize\n");
+         ok = false;
+      }
+      if (l)
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+      blob_finish(&blob);
+   }
+
+   /* (a) Invalid VkDescriptorType on a non-empty binding. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, 0x7fffu, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, 1, 0, 16, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted invalid VkDescriptorType\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (b) Binding span exceeding max_buffer_size. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, 64, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted OOB binding span\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (c) Non-variable binding exceeding non_variable_size. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 32, 128, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 2, 32, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted non-variable binding beyond non_variable_size\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (d) Dynamic buffer binding exceeding dynamic_descriptor_count. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 4, 0, 0, 1);
+      write_layout_binding(&blob, has_sf,
+                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, 0, 0, 2);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted dynamic binding beyond dynamic_descriptor_count\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (e) Dynamic buffer binding with non-zero stride. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 4, 64, 64, 1);
+      write_layout_binding(&blob, has_sf,
+                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 1, 0, 16, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted dynamic binding with non-zero stride\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (f) Non-dynamic binding with stride == 0 and offset > non_variable_size. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_SAMPLER,
+                           VK_SHADER_STAGE_FRAGMENT_BIT, 0, 1, 128, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted zero-stride binding with OOB offset\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (g) Empty binding (array_size == 0) with non-zero garbage fields. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 0, 0, 32, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: accepted empty binding with non-zero fields\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+static bool
+check_binding_flags_null_safe(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindingFlags = NULL,
+   };
+   const VkDescriptorSetLayoutCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &flags_info,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+
+   VkDescriptorSetLayoutSupport support = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+   };
+   hk_GetDescriptorSetLayoutSupport(hk_device_to_handle(dev), &info, &support);
+
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   VkResult res = hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &info,
+                                               NULL, &handle);
+   bool ok = support.supported && res == VK_SUCCESS && handle != VK_NULL_HANDLE;
+   if (handle != VK_NULL_HANDLE) {
+      struct hk_descriptor_set_layout *layout =
+         hk_descriptor_set_layout_from_handle(handle);
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+static bool
+check_null_immutable_sampler_safe(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+
+   const VkSampler null_sampler = VK_NULL_HANDLE;
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .pImmutableSamplers = &null_sampler,
+   };
+   const VkDescriptorSetLayoutCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+
+   VkDescriptorSetLayoutSupport support = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+   };
+   hk_GetDescriptorSetLayoutSupport(hk_device_to_handle(dev), &info, &support);
+
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   VkResult res = hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &info,
+                                               NULL, &handle);
+   bool ok = support.supported && res == VK_SUCCESS && handle != VK_NULL_HANDLE;
+   if (handle != VK_NULL_HANDLE) {
+      struct hk_descriptor_set_layout *layout =
+         hk_descriptor_set_layout_from_handle(handle);
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
+
+   /* Also exercise hk_descriptor_set_layout_embed_samplers() with a NULL handle. */
+   const VkDescriptorSetLayoutCreateInfo embed_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   VkDescriptorSetLayout embed_handle = VK_NULL_HANDLE;
+   VkResult embed_res = hk_CreateDescriptorSetLayout(
+      hk_device_to_handle(dev), &embed_info, NULL, &embed_handle);
+   ok &= embed_res == VK_SUCCESS && embed_handle != VK_NULL_HANDLE;
+   if (embed_handle != VK_NULL_HANDLE) {
+      struct hk_descriptor_set_layout *layout =
+         hk_descriptor_set_layout_from_handle(embed_handle);
+      ok &= layout->embedded_samplers != NULL;
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2) {
+      if (strcmp(argv[1], "--check-stage-flags-roundtrip") == 0)
+         return check_stage_flags_roundtrip() ? 0 : 1;
+      if (strcmp(argv[1], "--check-deserialize-header-validation") == 0)
+         return check_deserialize_header_validation() ? 0 : 1;
+      if (strcmp(argv[1], "--check-deserialize-binding-validation") == 0)
+         return check_deserialize_binding_validation() ? 0 : 1;
+      if (strcmp(argv[1], "--check-binding-flags-null-safe") == 0)
+         return check_binding_flags_null_safe() ? 0 : 1;
+      if (strcmp(argv[1], "--check-null-immutable-sampler-safe") == 0)
+         return check_null_immutable_sampler_safe() ? 0 : 1;
+      fprintf(stderr, "unknown check: %s\n", argv[1]);
+      return 2;
+   }
+
    glsl_type_singleton_init_or_ref();
    const enum agx_chip chips[] = {
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17D,
@@ -444,6 +938,12 @@ main(void)
       check_chip(chips[i]);
    glsl_type_singleton_decref();
 
+   assert(check_stage_flags_roundtrip());
+   assert(check_deserialize_header_validation());
+   assert(check_deserialize_binding_validation());
+   assert(check_binding_flags_null_safe());
+   assert(check_null_immutable_sampler_safe());
+
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 1, true, 0x60000160);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 2, true, 0x60000160);
    check_fused_m5_dispatch(AGX_CHIP_G17D, 8, 2, true, 0x6000017c);
@@ -451,7 +951,7 @@ main(void)
    check_fused_m5_dispatch(AGX_CHIP_G17D, 0, 2, false, 0);
 
    printf("PASS: compute-pair producers and their set layouts round-trip on "
-          "%zu chips; fused M5 dispatch verified\n",
+          "%zu chips; layout validation and fused M5 dispatch verified\n",
           ARRAY_SIZE(chips));
    return 0;
 }
