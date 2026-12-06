@@ -89,7 +89,7 @@ struct hk_host_import {
 static inline bool
 hk_host_import_aliases(const struct hk_host_import *import)
 {
-   return import->maps_alias || import->overlaps != 0;
+   return import && (import->maps_alias || import->overlaps != 0);
 }
 
 /* Whether an import with these properties has mappings that allow another
