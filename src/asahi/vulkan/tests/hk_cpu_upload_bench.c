@@ -251,13 +251,95 @@ descriptor_rebind_invalidation(struct fixture *f)
    fs->vk.stage = MESA_SHADER_FRAGMENT;
    fs->variants[0].compiled = true;
    fs->variants[0].info.agx3_combined_sampler_valid = true;
+   fs->any_variant_combined_sampler = true;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs);
+   /* Rebind through NULL -> UAB set so uab_sets_mask reflects the layout. */
+   const VkDescriptorSet null_set = VK_NULL_HANDLE;
+   hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                            &null_set, 0, NULL);
+   CHECK(desc->bound_sets_mask == 0 && desc->uab_sets_mask == 0);
    f->set_layout.has_update_after_bind = true;
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->bound_sets_mask == BITFIELD_BIT(0) &&
+         desc->uab_sets_mask == BITFIELD_BIT(0));
+   const uint64_t uab_gen = desc->generation;
    hk_root_mark_clean(desc);
    bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
-   CHECK(desc->generation == generation + 2);
+   CHECK(desc->generation == uab_gen + 1);
    CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                            &null_set, 0, NULL);
    f->set_layout.has_update_after_bind = false;
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->bound_sets_mask == BITFIELD_BIT(0) && desc->uab_sets_mask == 0);
+
+   /* Direct hk_CmdBindDescriptorSets fast-path dynamic-offset rebind,
+    * compute bind point, and meta save/restore of bound_sets_mask/uab_sets_mask. */
+   {
+      const VkDescriptorSet set_h = hk_descriptor_set_to_handle(f->set);
+      uint32_t dyn_off = 48;
+      hk_root_mark_clean(desc);
+      const uint64_t nd_before = desc->non_dynbuf_generation;
+      const uint64_t gen_before = desc->generation;
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &set_h, 1, &dyn_off);
+      CHECK(desc->bound_sets_mask == BITFIELD_BIT(0));
+      CHECK(desc->uab_sets_mask == 0);
+      CHECK(desc->dynbuf_valid_mask == BITFIELD_BIT(0));
+      CHECK(desc->root.dynamic_buffers[0].base_addr == 0x400030);
+      CHECK(desc->root.dynamic_buffers[0].size == f->set->dynamic_buffers[0].size);
+      CHECK(desc->non_dynbuf_generation == nd_before);
+      CHECK(desc->generation == gen_before + 1);
+      CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+      CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(0));
+
+      /* Identical direct rebind is a true no-op. */
+      hk_root_mark_clean(desc);
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &set_h, 1, &dyn_off);
+      CHECK(!hk_root_dirty(desc));
+      CHECK(desc->generation == gen_before + 1);
+
+      /* If another layout clobbered root.dynamic_buffers[0] (clearing
+       * dynbuf_valid_mask bit 0), rebinding the same set restores size &
+       * sparse_map_page on the slow path. */
+      desc->dynbuf_valid_mask = 0;
+      desc->root.dynamic_buffers[0].size = 0x1234;
+      desc->root.dynamic_buffers[0].sparse_map_page = 99;
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &set_h, 1, &dyn_off);
+      CHECK(desc->dynbuf_valid_mask == BITFIELD_BIT(0));
+      CHECK(desc->root.dynamic_buffers[0].base_addr == 0x400030);
+      CHECK(desc->root.dynamic_buffers[0].size == f->set->dynamic_buffers[0].size);
+      CHECK(desc->root.dynamic_buffers[0].sparse_map_page ==
+            f->set->dynamic_buffers[0].sparse_map_page);
+
+      /* Compute bind point via direct hk_CmdBindDescriptorSets. */
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &set_h, 1, &dyn_off);
+      CHECK(cmd->used_cs);
+      CHECK(cmd->state.cs.descriptors.bound_sets_mask == BITFIELD_BIT(0));
+      CHECK(cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr ==
+            0x400030);
+
+      /* Meta save/restore preserves bound_sets_mask & uab_sets_mask. */
+      struct hk_meta_save meta_save;
+      hk_meta_begin(cmd, &meta_save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &null_set, 0, NULL);
+      CHECK(desc->bound_sets_mask == 0);
+      hk_meta_end(cmd, &meta_save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(desc->bound_sets_mask == BITFIELD_BIT(0));
+      CHECK(desc->uab_sets_mask == 0);
+      CHECK(desc->sets[0] == f->set);
+   }
 
    /* Replaying even an empty secondary invalidates previously bound state. */
    struct hk_cmd_buffer *secondary = calloc(1, sizeof(*secondary));
@@ -310,28 +392,61 @@ push_descriptor_and_msaa_correctness(struct fixture *f)
       /* Bound 4x variant using CPU-decoded combined samplers retains only
        * while static non-UAB sets are unchanged, and fails closed otherwise. */
       msaa_fs->variants[2].info.agx3_combined_sampler_valid = true;
+      msaa_fs->any_variant_combined_sampler = true;
       hk_root_mark_clean(desc);
       bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       CHECK(desc->generation == gen && !hk_root_dirty(desc));
+      const VkDescriptorSet null_set = VK_NULL_HANDLE;
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &null_set, 0, NULL);
       f->set_layout.has_update_after_bind = true;
       bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+      CHECK(desc->uab_sets_mask == BITFIELD_BIT(0));
+      gen = desc->generation;
+      hk_root_mark_clean(desc);
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       CHECK(desc->generation == gen + 1 && hk_root_dirty(desc));
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &null_set, 0, NULL);
       f->set_layout.has_update_after_bind = false;
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+      CHECK(desc->uab_sets_mask == 0);
       msaa_fs->variants[2].info.agx3_combined_sampler_valid = false;
+      msaa_fs->any_variant_combined_sampler = false;
 
-      /* Published sibling 1x variant with combined samplers also gates on
-       * hk_descriptor_sets_unchanged() (failing closed on UAB sets). */
+      /* Published sibling 1x variant with combined samplers sets
+       * any_variant_combined_sampler and gates on hk_descriptor_sets_unchanged()
+       * (failing closed on UAB sets). */
       msaa_fs->variants[0].compiled = true;
       msaa_fs->variants[0].info.agx3_combined_sampler_valid = true;
+      msaa_fs->any_variant_combined_sampler = true;
       gen = desc->generation;
       hk_root_mark_clean(desc);
       bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       CHECK(desc->generation == gen && !hk_root_dirty(desc));
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &null_set, 0, NULL);
       f->set_layout.has_update_after_bind = true;
       bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+      CHECK(desc->uab_sets_mask == BITFIELD_BIT(0));
+      gen = desc->generation;
+      hk_root_mark_clean(desc);
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       CHECK(desc->generation == gen + 1 && hk_root_dirty(desc));
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f->layout), 0, 1,
+                               &null_set, 0, NULL);
       f->set_layout.has_update_after_bind = false;
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       msaa_fs->variants[0].info.agx3_combined_sampler_valid = false;
+      msaa_fs->any_variant_combined_sampler = false;
 
       /* Uncompiled bound variant (2x) must not retain. */
       cmd->vk.dynamic_graphics_state.ms.rasterization_samples = 2;
@@ -1745,8 +1860,15 @@ combined_sampler_retention_correctness(struct fixture *f)
       CHECK(hk_descriptor_set_layout_allows_update_after_bind(uab_layout) ==
             uab_cases[i].expect_late);
 
+      const VkDescriptorSet null_sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+      hk_CmdBindDescriptorSets(vk_cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&pipe_layout), 0, 2,
+                               null_sets, 0, NULL);
       set0.layout = uab_layout;
       pipe_layout.set_layouts[0] = &uab_layout->vk;
+      hk_CmdBindDescriptorSets2KHR(vk_cb, &bind_both);
+      CHECK(!!(desc->uab_sets_mask & BITFIELD_BIT(0)) ==
+            uab_cases[i].expect_late);
       hk_root_mark_clean(desc);
       desc->sets_dirty = 0;
       gen = desc->generation;
@@ -1756,8 +1878,13 @@ combined_sampler_retention_correctness(struct fixture *f)
       } else {
          CHECK(desc->generation == gen && !hk_root_dirty(desc));
       }
+      hk_CmdBindDescriptorSets(vk_cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&pipe_layout), 0, 2,
+                               null_sets, 0, NULL);
       set0.layout = set_layout;
       pipe_layout.set_layouts[0] = &set_layout->vk;
+      hk_CmdBindDescriptorSets2KHR(vk_cb, &bind_both);
+      CHECK(desc->uab_sets_mask == 0);
       vk_descriptor_set_layout_unref(&f->dev.vk, &uab_layout->vk);
    }
 

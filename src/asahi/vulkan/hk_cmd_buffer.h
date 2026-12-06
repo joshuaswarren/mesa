@@ -666,6 +666,13 @@ struct hk_descriptor_state {
    uint32_t set_update_seq[HK_MAX_SETS];
    uint32_t sets_dirty;
 
+   /* Bitmasks of currently bound descriptor sets (sets[s] != NULL), those
+    * whose layout allows update-after-bind, and those whose dynamic buffer
+    * descriptors are current in root.dynamic_buffers[]. */
+   uint16_t bound_sets_mask;
+   uint16_t uab_sets_mask;
+   uint16_t dynbuf_valid_mask;
+
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
    uint32_t push_active;
@@ -4890,7 +4897,13 @@ void hk_m5_pass_merge_end_ordered(struct hk_cmd_buffer *cmd,
  * bookkeeping of the images graphics push descriptors reference. */
 void hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
                                 struct hk_image_view *iview);
-void hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd);
+static inline void
+hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (unlikely(cs && cs->m5_ordered && !cs->m5_layout_proof))
+      cmd->state.m5_ordered_split = true;
+}
 
 /* The vertex stage program of record draw_id > 0 of a multi-draw
  * (hk_cmd_buffer.c): only the draw parameters and draw index may differ from

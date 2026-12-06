@@ -603,6 +603,10 @@ struct hk_api_shader {
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
 
+   /* Monotonic flag set whenever any published variant of this API shader
+    * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
+   bool any_variant_combined_sampler;
+
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
    struct hk_fs_sample_source *sample_source;

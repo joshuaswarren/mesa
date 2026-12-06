@@ -13608,6 +13608,8 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
                                       src->static_set_mask, &obj->variants[i]);
          }
       }
+      if (obj->variants[i].info.agx3_combined_sampler_valid)
+         p_atomic_set(&obj->any_variant_combined_sampler, true);
       p_atomic_set(&src->ready_mask, src->ready_mask | BITFIELD_BIT(i));
    }
    return result;
@@ -13783,6 +13785,8 @@ hk_fs_build_sample_variant(struct hk_device *dev, struct hk_api_shader *obj,
          hk_fs_sample_variant_cache_key(dev, src, samples, key);
       if (cacheable && hk_fs_sample_variant_load(dev, &obj->variants[i], key)) {
          src->owned_mask |= BITFIELD_BIT(i);
+         if (obj->variants[i].info.agx3_combined_sampler_valid)
+            p_atomic_set(&obj->any_variant_combined_sampler, true);
          p_atomic_set(&src->ready_mask, src->ready_mask | BITFIELD_BIT(i));
       } else {
          nir_shader *nir = hk_deserialize_nested_nir(
@@ -15922,6 +15926,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
       }
+      if (shader->info.agx3_combined_sampler_valid)
+         obj->any_variant_combined_sampler = true;
       if (sw_stage == MESA_SHADER_COMPUTE && local_pack_lb.valid)
          shader->pack_loop_bound = local_pack_lb;
       if (bs_cand && bs_cand->tiled_nir && sw_stage == MESA_SHADER_COMPUTE) {
@@ -18508,6 +18514,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          result = hk_deserialize_shader(dev, blob, shader,
                                         marker == HK_SERIALIZED_ABSENT,
                                         cache_candidate);
+         if (result == VK_SUCCESS && shader->compiled &&
+             shader->info.agx3_combined_sampler_valid)
+            obj->any_variant_combined_sampler = true;
       } else {
          result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
@@ -18978,6 +18987,13 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
 
    obj->is_passthrough = src_obj->is_passthrough;
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
+   obj->any_variant_combined_sampler =
+      p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
+   for (unsigned i = 0; i < hk_api_num_variants(src_obj); ++i) {
+      if (src_obj->variants[i].compiled &&
+          src_obj->variants[i].info.agx3_combined_sampler_valid)
+         obj->any_variant_combined_sampler = true;
+   }
    obj->border_emulating = src_obj->border_emulating;
    obj->min_lod_emulating = src_obj->min_lod_emulating;
    obj->sparse_bda_guarded = src_obj->sparse_bda_guarded;

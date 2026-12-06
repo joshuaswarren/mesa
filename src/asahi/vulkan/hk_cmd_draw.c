@@ -5258,14 +5258,6 @@ hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
       cmd->state.m5_ordered_split = true;
 }
 
-void
-hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
-{
-   struct hk_cs *cs = cmd->current_cs.gfx;
-   if (unlikely(cs && cs->m5_ordered && !cs->m5_layout_proof))
-      cmd->state.m5_ordered_split = true;
-}
-
 /* Whether the next draw recorded into an ordered continuation could break
  * its memory equivalence (hk_m5_ordered_refusal()): it ends the stream
  * first, and the draw continues in a new stream ordered after it. */

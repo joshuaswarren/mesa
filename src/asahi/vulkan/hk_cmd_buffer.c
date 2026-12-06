@@ -2190,16 +2190,13 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
 static bool
 hk_descriptor_sets_unchanged(const struct hk_descriptor_state *desc)
 {
-   if (desc->push_active || desc->buffer_active)
+   if (desc->push_active || desc->buffer_active || desc->uab_sets_mask)
       return false;
 
-   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+   u_foreach_bit(s, desc->bound_sets_mask) {
       const struct hk_descriptor_set *set = desc->sets[s];
-      if (!set)
-         continue;
-      if (hk_descriptor_set_layout_allows_update_after_bind(set->layout))
-         return false;
-      if (p_atomic_read(&set->update_seq) != desc->set_update_seq[s])
+      assert(set != NULL);
+      if (p_atomic_read_relaxed(&set->update_seq) != desc->set_update_seq[s])
          return false;
    }
 
@@ -2246,22 +2243,8 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
    if (!hw_vs || !hw_vs->compiled || !hw_fs->compiled)
       return false;
 
-   bool uses_combined_sampler = hw_fs->info.agx3_combined_sampler_valid;
-   if (!uses_combined_sampler) {
-      /* If another published sample variant of the same API shader uses
-       * CPU-decoded combined samplers, require unchanged static sets in case
-       * rasterization_samples switches before the next descriptor bind. */
-      for (unsigned i = 0; i < fs->g17p_sample_variants; ++i) {
-         if (i == fs_idx || !hk_fs_sample_variant_ready(fs, i))
-            continue;
-         if (fs->variants[i].info.agx3_combined_sampler_valid) {
-            uses_combined_sampler = true;
-            break;
-         }
-      }
-   }
-
-   if (uses_combined_sampler)
+   if (hw_fs->info.agx3_combined_sampler_valid ||
+       p_atomic_read_relaxed(&fs->any_variant_combined_sampler))
       return hk_descriptor_sets_unchanged(desc);
 
    return true;
@@ -2270,11 +2253,18 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
 static void
 hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                         struct hk_descriptor_state *desc,
-                        const VkBindDescriptorSetsInfoKHR *info)
+                        VkPipelineLayout _layout,
+                        uint32_t first_set,
+                        uint32_t descriptor_set_count,
+                        const VkDescriptorSet *descriptor_sets,
+                        uint32_t dynamic_offset_count,
+                        const uint32_t *dynamic_offsets)
 {
-   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
+   static_assert(HK_MAX_SETS <= 16,
+                 "bound_sets_mask/uab_sets_mask require HK_MAX_SETS <= 16");
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, _layout);
 
-   /* Fro the Vulkan 1.3.275 spec:
+   /* From the Vulkan 1.3.275 spec:
     *
     *    "When binding a descriptor set (see Descriptor Set Binding) to
     *    set number N...
@@ -2289,81 +2279,132 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
     * invalidated.
     */
    uint8_t dyn_buffer_start =
-      pipeline_layout->dynamic_descriptor_offset[info->firstSet];
+      pipeline_layout->dynamic_descriptor_offset[first_set];
 
    bool non_dynbuf_root_changed = false;
    uint64_t dynbuf_changed_mask = 0;
    bool binding_changed = false;
    bool set_updated = false;
    uint32_t next_dyn_offset = 0;
-   for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
-      unsigned s = i + info->firstSet;
-      VK_FROM_HANDLE(hk_descriptor_set, set, info->pDescriptorSets[i]);
-      const uint32_t seq = set != NULL ? p_atomic_read(&set->update_seq) : 0;
+   const uint32_t push_or_buf_active = desc->push_active | desc->buffer_active;
+   const uint32_t push_or_buf_any = push_or_buf_active | desc->push_dirty;
 
-      if (desc->sets[s] != set ||
-          ((desc->push_active | desc->buffer_active) & BITFIELD_BIT(s))) {
+   for (uint32_t i = 0; i < descriptor_set_count; ++i) {
+      const unsigned s = i + first_set;
+      const uint32_t bit = BITFIELD_BIT(s);
+      VK_FROM_HANDLE(hk_descriptor_set, set, descriptor_sets[i]);
+      const bool same_set =
+         desc->sets[s] == set && !(push_or_buf_active & bit);
+      bool set_dynbufs_unchanged =
+         same_set && ((desc->dynbuf_valid_mask & bit) != 0);
+
+      if (!same_set) {
          binding_changed = true;
          if (set != NULL) {
-            non_dynbuf_root_changed |=
-               desc->root.sets[s] != hk_descriptor_set_addr(set);
-            desc->root.sets[s] = hk_descriptor_set_addr(set);
+            const uint32_t seq = p_atomic_read(&set->update_seq);
+            const uint64_t set_addr = hk_descriptor_set_addr(set);
+            non_dynbuf_root_changed |= desc->root.sets[s] != set_addr;
+            desc->root.sets[s] = set_addr;
             desc->set_sizes[s] = set->size;
+            desc->set_update_seq[s] = seq;
+            desc->bound_sets_mask |= (uint16_t)bit;
+            if (unlikely(hk_descriptor_set_layout_allows_update_after_bind(
+                    set->layout)))
+               desc->uab_sets_mask |= (uint16_t)bit;
+            else
+               desc->uab_sets_mask &= (uint16_t)~bit;
          } else {
             non_dynbuf_root_changed |= desc->root.sets[s] != 0;
             desc->root.sets[s] = 0;
             desc->set_sizes[s] = 0;
+            desc->set_update_seq[s] = 0;
+            desc->bound_sets_mask &= (uint16_t)~bit;
+            desc->uab_sets_mask &= (uint16_t)~bit;
+            desc->dynbuf_valid_mask &= (uint16_t)~bit;
          }
          desc->sets[s] = set;
-         desc->set_update_seq[s] = seq;
-         desc->sets_dirty |= BITFIELD_BIT(s);
-
-         /* Binding descriptors invalidates push descriptors */
-      } else if (set != NULL && desc->set_update_seq[s] != seq) {
-         set_updated = true;
-         desc->set_update_seq[s] = seq;
-         desc->sets_dirty |= BITFIELD_BIT(s);
+         desc->sets_dirty |= bit;
+      } else if (set != NULL) {
+         const uint32_t seq_relaxed = p_atomic_read_relaxed(&set->update_seq);
+         if (unlikely(desc->set_update_seq[s] != seq_relaxed)) {
+            const uint32_t seq = p_atomic_read(&set->update_seq);
+            set_updated = true;
+            set_dynbufs_unchanged = false;
+            desc->set_update_seq[s] = seq;
+            desc->sets_dirty |= bit;
+         }
       }
-      desc->push_active &= ~BITFIELD_BIT(s);
-      desc->push_dirty &= ~BITFIELD_BIT(s);
-      desc->buffer_active &= ~BITFIELD_BIT(s);
-      if (desc->push[s])
+
+      /* Binding descriptors invalidates push and buffer descriptors. */
+      if (unlikely(push_or_buf_any & bit)) {
+         desc->push_active &= ~bit;
+         desc->push_dirty &= ~bit;
+         desc->buffer_active &= ~bit;
+      }
+      if (unlikely(desc->push[s] != NULL))
          hk_push_descriptor_set_reset_upload(desc->push[s]);
 
-      non_dynbuf_root_changed |=
-         desc->root.set_dynamic_buffer_start[s] != dyn_buffer_start;
-      desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
+      if (unlikely(desc->root.set_dynamic_buffer_start[s] != dyn_buffer_start)) {
+         non_dynbuf_root_changed = true;
+         desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
+         set_dynbufs_unchanged = false;
+      }
 
       if (pipeline_layout->set_layouts[s] != NULL) {
          const struct hk_descriptor_set_layout *set_layout =
             vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[s]);
+         const uint32_t dyn_count = set_layout->vk.dynamic_descriptor_count;
 
-         if (set != NULL && set_layout->vk.dynamic_descriptor_count > 0) {
-            for (uint32_t j = 0; j < set_layout->vk.dynamic_descriptor_count; j++) {
-               struct hk_buffer_address addr = set->dynamic_buffers[j];
-               /* A null buffer stays at the zero page (hk_ubo_addr_format). */
-               if (addr.size)
-                  addr.base_addr += info->pDynamicOffsets[next_dyn_offset + j];
-               const unsigned slot = dyn_buffer_start + j;
-               const struct hk_buffer_address *old =
-                  &desc->root.dynamic_buffers[slot];
-               if (old->base_addr != addr.base_addr ||
-                   old->size != addr.size ||
-                   old->sparse_map_page != addr.sparse_map_page) {
-                  dynbuf_changed_mask |= BITFIELD64_BIT(slot);
-                  desc->root.dynamic_buffers[slot] = addr;
+         if (set != NULL && dyn_count > 0) {
+            const struct hk_buffer_address *src_dyn = set->dynamic_buffers;
+            struct hk_buffer_address *dst_dyn =
+               &desc->root.dynamic_buffers[dyn_buffer_start];
+            const uint32_t *offs = &dynamic_offsets[next_dyn_offset];
+
+            if (likely(set_dynbufs_unchanged)) {
+               for (uint32_t j = 0; j < dyn_count; ++j) {
+                  uint64_t new_addr = src_dyn[j].base_addr;
+                  if (likely(src_dyn[j].size))
+                     new_addr += offs[j];
+                  if (dst_dyn[j].base_addr != new_addr) {
+                     dynbuf_changed_mask |=
+                        BITFIELD64_BIT(dyn_buffer_start + j);
+                     dst_dyn[j].base_addr = new_addr;
+                  }
                }
+            } else {
+               for (uint32_t j = 0; j < dyn_count; ++j) {
+                  struct hk_buffer_address addr = src_dyn[j];
+                  /* A null buffer stays at the zero page (hk_ubo_addr_format). */
+                  if (addr.size)
+                     addr.base_addr += offs[j];
+                  if (dst_dyn[j].base_addr != addr.base_addr ||
+                      dst_dyn[j].size != addr.size ||
+                      dst_dyn[j].sparse_map_page != addr.sparse_map_page) {
+                     dynbuf_changed_mask |=
+                        BITFIELD64_BIT(dyn_buffer_start + j);
+                     dst_dyn[j] = addr;
+                  }
+               }
+               /* Writing dynamic_buffers[] under a new set or layout could
+                * overlap slots previously populated by an incompatible layout;
+                * keep only sets bound in this compatible call [first_set..s]. */
+               const uint16_t keep_mask =
+                  (uint16_t)(((1u << (s + 1)) - 1u) &
+                             ~((1u << first_set) - 1u));
+               desc->dynbuf_valid_mask =
+                  (uint16_t)((desc->dynbuf_valid_mask & keep_mask) | bit);
             }
-            next_dyn_offset += set->layout->vk.dynamic_descriptor_count;
+            next_dyn_offset += dyn_count;
          }
 
-         dyn_buffer_start += set_layout->vk.dynamic_descriptor_count;
+         dyn_buffer_start += dyn_count;
       } else {
          assert(set == NULL);
       }
    }
    assert(dyn_buffer_start <= HK_MAX_DYNAMIC_BUFFERS);
-   assert(next_dyn_offset <= info->dynamicOffsetCount);
+   assert(next_dyn_offset <= dynamic_offset_count);
    non_dynbuf_root_changed |= desc->dynamic_buffer_end < dyn_buffer_start;
    desc->dynamic_buffer_end = MAX2(desc->dynamic_buffer_end, dyn_buffer_start);
 
@@ -2394,30 +2435,73 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                         VkPipelineBindPoint pipelineBindPoint,
+                         VkPipelineLayout layout,
+                         uint32_t firstSet,
+                         uint32_t descriptorSetCount,
+                         const VkDescriptorSet *pDescriptorSets,
+                         uint32_t dynamicOffsetCount,
+                         const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+      hk_cmd_mark_gfx_used(cmd);
+      hk_m5_pass_merge_note_set_bind(cmd);
+      hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
+                              firstSet, descriptorSetCount, pDescriptorSets,
+                              dynamicOffsetCount, pDynamicOffsets);
+   } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      cmd->used_cs = true;
+      hk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors, layout,
+                              firstSet, descriptorSetCount, pDescriptorSets,
+                              dynamicOffsetCount, pDynamicOffsets);
+   } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+      cmd->used_rt = true;
+      hk_bind_descriptor_sets(cmd, &cmd->rt.descriptors, layout, firstSet,
+                              descriptorSetCount, pDescriptorSets,
+                              dynamicOffsetCount, pDynamicOffsets);
+   } else {
+      UNREACHABLE("Unsupported pipeline bind point");
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindDescriptorSets2KHR(
    VkCommandBuffer commandBuffer,
    const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
+   const VkPipelineLayout layout = pBindDescriptorSetsInfo->layout;
+   const uint32_t first_set = pBindDescriptorSetsInfo->firstSet;
+   const uint32_t set_count = pBindDescriptorSetsInfo->descriptorSetCount;
+   const VkDescriptorSet *sets = pBindDescriptorSetsInfo->pDescriptorSets;
+   const uint32_t dyn_count = pBindDescriptorSetsInfo->dynamicOffsetCount;
+   const uint32_t *dyn_offsets = pBindDescriptorSetsInfo->pDynamicOffsets;
 
-   if (pBindDescriptorSetsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-       VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
+   if (stage_flags & (VK_SHADER_STAGE_ALL_GRAPHICS |
+                      VK_SHADER_STAGE_TASK_BIT_EXT |
+                      VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_set_bind(cmd);
-      hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors,
-                              pBindDescriptorSetsInfo);
+      hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
+                              first_set, set_count, sets, dyn_count,
+                              dyn_offsets);
    }
 
-   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+   if (stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) {
       cmd->used_cs = true;
-      hk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
-                              pBindDescriptorSetsInfo);
+      hk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors, layout,
+                              first_set, set_count, sets, dyn_count,
+                              dyn_offsets);
    }
 
-   if (pBindDescriptorSetsInfo->stageFlags & HK_RT_SHADER_STAGES) {
+   if (unlikely(stage_flags & HK_RT_SHADER_STAGES)) {
       cmd->used_rt = true;
-      hk_bind_descriptor_sets(cmd, &cmd->rt.descriptors,
-                              pBindDescriptorSetsInfo);
+      hk_bind_descriptor_sets(cmd, &cmd->rt.descriptors, layout, first_set,
+                              set_count, sets, dyn_count, dyn_offsets);
    }
 }
 
@@ -2585,14 +2669,18 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
                    const struct vk_pipeline_layout *pipeline_layout,
                    uint32_t s, uint64_t addr, uint32_t size)
 {
+   const uint32_t bit = BITFIELD_BIT(s);
    desc->root.sets[s] = addr;
    desc->set_sizes[s] = size;
    desc->sets[s] = NULL;
    desc->set_update_seq[s] = 0;
-   desc->sets_dirty |= BITFIELD_BIT(s);
-   desc->push_active &= ~BITFIELD_BIT(s);
-   desc->push_dirty &= ~BITFIELD_BIT(s);
-   desc->buffer_active |= BITFIELD_BIT(s);
+   desc->bound_sets_mask &= (uint16_t)~bit;
+   desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->dynbuf_valid_mask &= (uint16_t)~bit;
+   desc->sets_dirty |= bit;
+   desc->push_active &= ~bit;
+   desc->push_dirty &= ~bit;
+   desc->buffer_active |= bit;
    if (desc->push[s])
       hk_push_descriptor_set_reset_upload(desc->push[s]);
 
@@ -2763,6 +2851,9 @@ hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
    /* Pushing descriptors replaces whatever sets are bound */
    desc->sets[set] = NULL;
    desc->set_update_seq[set] = 0;
+   desc->bound_sets_mask &= (uint16_t)~bit;
+   desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->dynbuf_valid_mask &= (uint16_t)~bit;
    desc->buffer_active &= ~bit;
    desc->push_dirty |= bit;
    desc->push_active |= bit;
