@@ -3874,7 +3874,7 @@ hk_g17p_graphics_uniform_ranges(
                 root_ptr + hk_root_descriptor_offset(draw.blend_constant),
                 &ranges[count]))
             return hk_g17p_graphics_ranges_refused(range_count, count);
-         sources[count] = HK_G17P_RANGE_SOURCE_ROOT;
+         sources[count] = HK_G17P_RANGE_SOURCE_BLEND_CONST;
          count++;
       }
    } else if (s->info.stage != MESA_SHADER_MESH &&
@@ -4494,6 +4494,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
    launch->inline_push_loader = NULL;
    launch->root_bypass_ok = false;
    launch->has_general_root = false;
+   launch->blend_const_bypass_ok = false;
    launch->push_min_B = 0;
    launch->push_size_B = 0;
    if (count > ARRAY_SIZE(launch->source))
@@ -4501,6 +4502,8 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
 
    bool has_push = false;
    bool has_general_root = false;
+   bool has_blend_const = false;
+   bool has_root_blend_overlap = false;
    uint16_t push_min_B = HK_MAX_PUSH_SIZE;
    uint16_t push_max_B = 0;
    bool all_inline_push =
@@ -4555,6 +4558,12 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
       case HK_G17P_RANGE_SOURCE_ROOT: {
          offset = ranges[i].address - root;
          const uint64_t end = offset + 2u * ranges[i].size_halfs;
+         const uint64_t blend_lo =
+            hk_root_descriptor_offset(draw.blend_constant);
+         const uint64_t blend_hi =
+            blend_lo + sizeof(gfx->descriptors.root.draw.blend_constant);
+         if (offset < blend_hi && end > blend_lo)
+            has_root_blend_overlap = true;
          /* Offset 0 is the root/set header: it exposes root_desc_addr only
           * when the main body, preamble, or prolog reads it; otherwise it only
           * supplies root.sets[], which never change on bypassable updates.
@@ -4574,6 +4583,14 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
          }
          break;
       }
+      case HK_G17P_RANGE_SOURCE_BLEND_CONST:
+         offset = ranges[i].address - root;
+         if (offset != hk_root_descriptor_offset(draw.blend_constant) ||
+             2u * ranges[i].size_halfs !=
+                sizeof(gfx->descriptors.root.draw.blend_constant))
+            return;
+         has_blend_const = true;
+         break;
       case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
          offset = ranges[i].address - root;
          if (offset != hk_root_descriptor_offset(draw.attrib_base) ||
@@ -4686,6 +4703,9 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, struct hk_g17p_launch *launch,
    launch->root_bypass_ok =
       s->info.stage == MESA_SHADER_VERTEX &&
       (!has_general_root || !(s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS));
+   launch->blend_const_bypass_ok =
+      s->info.stage == MESA_SHADER_FRAGMENT && has_blend_const &&
+      !has_root_blend_overlap;
    if (has_push && push_max_B > push_min_B) {
       launch->push_min_B = push_min_B;
       launch->push_size_B = (uint16_t)(push_max_B - push_min_B);
@@ -4752,6 +4772,7 @@ hk_g17p_launch_replay(struct hk_cmd_buffer *cmd,
       case HK_G17P_RANGE_SOURCE_PUSH:
       case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
       case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
+      case HK_G17P_RANGE_SOURCE_BLEND_CONST:
          address = root + launch->offset[i];
          break;
       case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
@@ -6407,6 +6428,98 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       cmd, s, linked, &gfx->g17p_ioto[0], ranges, count);
    if (published)
       launch->bypass_loader = gfx->g17p_ioto[0].loader;
+   return published;
+}
+
+uint64_t
+hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
+                                        struct hk_shader *s,
+                                        struct hk_linked_shader *linked,
+                                        const struct hk_shader *hw_vs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   if (linked && linked->g17p_layout)
+      s = linked->g17p_layout;
+   s = hk_linked_shader_source(s, linked);
+   if (!agx_chip_native_agx3(dev->dev.chip) ||
+       s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
+       !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
+       !hk_root_blend_const_only_dirty(desc))
+      return 0;
+
+   struct hk_g17p_launch *launch = hk_g17p_launch_slot(cmd, 1, linked, hw_vs);
+   const uint8_t flags = hk_g17p_launch_flags(cmd, s);
+   if (!launch->valid || !launch->blend_const_bypass_ok || !launch->loader ||
+       !hk_g17p_launch_matches(dev, cmd, launch, s, linked, flags, hw_vs))
+      return 0;
+
+   const uint64_t blend_va = hk_pool_upload(
+      cmd, desc->root.draw.blend_constant,
+      sizeof(desc->root.draw.blend_constant), 4);
+   if (!blend_va || (blend_va & 3u) != 0)
+      return 0;
+
+   const unsigned count = launch->count;
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   for (unsigned i = 0; i < count; ++i) {
+      uint64_t address;
+      switch (launch->source[i]) {
+      case HK_G17P_RANGE_SOURCE_BLEND_CONST:
+         address = blend_va;
+         break;
+      case HK_G17P_RANGE_SOURCE_ROOT:
+      case HK_G17P_RANGE_SOURCE_PUSH:
+      case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
+      case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
+         address = gfx->root + launch->offset[i];
+         break;
+      case HK_G17P_RANGE_SOURCE_SET: {
+         const uint64_t base = desc->root.sets[launch->set[i]];
+         address = base ? base + launch->offset[i] : AGX_ZERO_PAGE_ADDRESS;
+         if (address & 3)
+            return 0;
+         break;
+      }
+      case HK_G17P_RANGE_SOURCE_BUFFER: {
+         struct hk_buffer_address buffer;
+         if (!hk_g17p_dma_buffer(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 launch->set[i] == HK_G17P_LAUNCH_ROOT_SET
+                                    ? -1 : launch->set[i],
+                                 launch->descriptor_B[i], &buffer) ||
+             ALIGN_POT((uint64_t)buffer.size, 4) <
+                launch->offset[i] + 2u * launch->size_halfs[i])
+            return 0;
+         address = buffer.base_addr + launch->offset[i];
+         if (address & 3)
+            return 0;
+         break;
+      }
+      case HK_G17P_RANGE_SOURCE_CONSTANT:
+         address = launch->offset[i];
+         break;
+      default:
+         return 0;
+      }
+      ranges[i] = (struct agx3_ioto_uniform_range){
+         .start_halfs = launch->start_halfs[i],
+         .size_halfs = launch->size_halfs[i],
+         .address = address,
+      };
+   }
+
+   const struct hk_g17p_gfx_loader *l =
+      launch->bypass_loader ? launch->bypass_loader : launch->loader;
+   if (likely(hk_g17p_patch_plan_fits(&l->plan, ranges)))
+      return hk_g17p_gfx_loader_publish(cmd, linked, &gfx->g17p_ioto[1], l,
+                                        ranges, count);
+
+   const uint64_t published = hk_g17p_publish_gfx_loader(
+      cmd, s, linked, &gfx->g17p_ioto[1], ranges, count);
+   if (published)
+      launch->bypass_loader = gfx->g17p_ioto[1].loader;
    return published;
 }
 
