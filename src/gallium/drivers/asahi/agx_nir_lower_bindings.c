@@ -53,10 +53,13 @@ load_stage_array(nir_builder *b, nir_def *index, unsigned components,
                                  .binding = binding + (slot * stride));
    }
 
-   /* Keep a bad dynamic GL index from escaping the fixed driver table. */
-   index = nir_umin(b, index,
-                    nir_imm_intN_t(b, count - 1,
-                                   index->bit_size));
+   /* Keep a bad dynamic GL index from escaping the fixed driver table, and
+    * promote narrow indices to 32 bits before byte-offset arithmetic. */
+   if (index->bit_size < 32)
+      index = nir_u2u32(b, index);
+   index = nir_umin(b, index, nir_imm_intN_t(b, count - 1, index->bit_size));
+   if (index->bit_size > 32)
+      index = nir_u2u32(b, index);
 
    struct agx_draw_uniforms *u = NULL;
    nir_def *table_base = nir_load_sysval_agx(
@@ -72,8 +75,11 @@ static nir_def *
 sampler_index(nir_builder *b, nir_tex_instr *tex, bool native)
 {
    const int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
-   if (offset_idx >= 0)
-      return tex->src[offset_idx].src.ssa;
+   if (offset_idx >= 0) {
+      nir_def *offset = tex->src[offset_idx].src.ssa;
+      return tex->sampler_index ? nir_iadd_imm(b, offset, tex->sampler_index)
+                                : offset;
+   }
 
    const int handle_idx =
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
@@ -128,6 +134,8 @@ lower_custom_border_query(nir_builder *b, nir_tex_instr *tex, bool native_index)
       replacement = nir_convert_to_bit_size(
          b, border, nir_alu_type_get_base_type(tex->dest_type),
          tex->def.bit_size);
+      if (tex->def.num_components < 4)
+         replacement = nir_trim_vector(b, replacement, tex->def.num_components);
    }
 
    nir_def_replace(&tex->def, replacement);
@@ -476,7 +484,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
                         clamp_to_zero, options->g17p_shadow_gather,
                         query_lod)) {
          progress = true;
-         if (!clamp_to_zero)
+         if (!clamp_to_zero && uses_bindless_samplers)
             *uses_bindless_samplers = true;
       }
 
@@ -508,8 +516,12 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 
       /* Otherwise, lower to bindless. Could be optimized. */
       nir_def *index = nir_steal_tex_src(tex, nir_tex_src_texture_offset);
-      if (!index)
+      if (index) {
+         if (tex->texture_index)
+            index = nir_iadd_imm(b, index, tex->texture_index);
+      } else {
          index = nir_imm_int(b, tex->texture_index);
+      }
 
       /* As above */
       const unsigned tex_count = MIN2(
@@ -553,6 +565,18 @@ struct custom_border_options {
    bool fully_supported;
 };
 
+static nir_def *
+reattach_sparse_residency(nir_builder *b, nir_def *color, nir_def *ordinary,
+                          unsigned color_comps)
+{
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   assert(color_comps + 1 <= ARRAY_SIZE(comps));
+   for (unsigned c = 0; c < color_comps; ++c)
+      comps[c] = nir_channel(b, color, c);
+   comps[color_comps] = nir_channel(b, ordinary, color_comps);
+   return nir_vec(b, comps, color_comps + 1);
+}
+
 static nir_tex_instr *
 raw_depth_gather(nir_builder *b, const nir_tex_instr *tex, bool clamp_to_zero)
 {
@@ -563,8 +587,9 @@ raw_depth_gather(nir_builder *b, const nir_tex_instr *tex, bool clamp_to_zero)
    nir_builder_instr_insert(b, &raw->instr);
    raw->is_shadow = false;
    raw->is_new_style_shadow = false;
-   nir_tex_instr_remove_src(raw,
-                           nir_tex_instr_src_index(raw, nir_tex_src_comparator));
+   int cmp = nir_tex_instr_src_index(raw, nir_tex_src_comparator);
+   if (cmp >= 0)
+      nir_tex_instr_remove_src(raw, cmp);
    if (clamp_to_zero)
       raw->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
    return raw;
@@ -574,13 +599,21 @@ static nir_def *
 custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
                             nir_def *ordinary)
 {
+   const unsigned color_comps =
+      tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
    /* Comparison results cannot identify the border: an interior depth can
     * compare identically to either native border value. Raw gathers with the
     * two companion samplers differ only on lanes outside the image. Compare
     * their bits so an interior NaN is not mistaken for the border. */
    nir_tex_instr *one = raw_depth_gather(b, tex, false);
    nir_tex_instr *zero = raw_depth_gather(b, tex, true);
-   nir_def *interior = nir_ieq(b, &one->def, &zero->def);
+   nir_def *one_c = tex->is_sparse ? nir_trim_vector(b, &one->def, color_comps)
+                                   : &one->def;
+   nir_def *zero_c = tex->is_sparse ? nir_trim_vector(b, &zero->def, color_comps)
+                                    : &zero->def;
+   nir_def *ord_c = tex->is_sparse ? nir_trim_vector(b, ordinary, color_comps)
+                                   : ordinary;
+   nir_def *interior = nir_ieq(b, one_c, zero_c);
 
    struct agx_stage_uniforms *s = NULL;
    nir_def *packed = load_stage_array(
@@ -609,8 +642,11 @@ custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
    }
    compared = nir_ior(b, compared, nir_ieq_imm(b, func, PIPE_FUNC_ALWAYS));
    nir_def *border = nir_replicate(b, nir_b2fN(b, compared, tex->def.bit_size),
-                                   tex->def.num_components);
-   return nir_bcsel(b, interior, ordinary, border);
+                                   color_comps);
+   nir_def *res = nir_bcsel(b, interior, ord_c, border);
+   return tex->is_sparse
+             ? reattach_sparse_residency(b, res, ordinary, color_comps)
+             : res;
 }
 
 /* Keep the actual hardware filtering kernel. A fixed comparison reference
@@ -646,6 +682,8 @@ static nir_def *
 custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
                                nir_def *ordinary)
 {
+   const unsigned color_comps =
+      tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
    struct agx_stage_uniforms *s = NULL;
    nir_def *packed = load_stage_array(
       b, sampler_index(b, tex, false), 1, 16,
@@ -671,18 +709,29 @@ custom_border_shadow_filtered(nir_builder *b, nir_tex_instr *tex,
       nir_imm_floatN_t(b, 0.5, ref->bit_size));
    nir_tex_instr *one = custom_border_shadow_probe(b, tex, probe_ref, false);
    nir_tex_instr *zero = custom_border_shadow_probe(b, tex, probe_ref, true);
-   nir_def *weight = nir_fabs(b, nir_fsub(b, &one->def, &zero->def));
+   nir_def *one_c = tex->is_sparse ? nir_trim_vector(b, &one->def, color_comps)
+                                   : &one->def;
+   nir_def *zero_c = tex->is_sparse ? nir_trim_vector(b, &zero->def, color_comps)
+                                    : &zero->def;
+   nir_def *ord_c = tex->is_sparse ? nir_trim_vector(b, ordinary, color_comps)
+                                   : ordinary;
+   nir_def *weight = nir_fabs(b, nir_fsub(b, one_c, zero_c));
    nir_def *custom = custom_border_compare_result(b, func, ref, depth);
    nir_def *native = custom_border_compare_result(
       b, func, ref, nir_imm_floatN_t(b, 1.0, ref->bit_size));
    nir_def *delta = nir_fsub(b, nir_b2fN(b, custom, ordinary->bit_size),
                               nir_b2fN(b, native, ordinary->bit_size));
-   return nir_fsat(b, nir_ffma(b, weight, delta, ordinary));
+   nir_def *res = nir_fsat(b, nir_ffma(b, weight, delta, ord_c));
+   return tex->is_sparse
+             ? reattach_sparse_residency(b, res, ordinary, color_comps)
+             : res;
 }
 
 static nir_def *
 shadow_gather_border(nir_builder *b, nir_tex_instr *tex, nir_def *ordinary)
 {
+   const unsigned color_comps =
+      tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
    /* Comparison results cannot identify border taps: for a reference outside
     * [0, 1], comparisons against both zero and one may be equal even though
     * the comparison against the API's floating-point border is different.
@@ -698,7 +747,8 @@ shadow_gather_border(nir_builder *b, nir_tex_instr *tex, nir_def *ordinary)
       nir_steal_tex_src(raw, nir_tex_src_comparator);
       raw->backend_flags |= i ? AGX_TEXTURE_FLAG_BORDER_NONCOMPARE
                               : AGX_TEXTURE_FLAG_CLAMP_TO_0;
-      probe[i] = &raw->def;
+      probe[i] = tex->is_sparse ? nir_trim_vector(b, &raw->def, color_comps)
+                                : &raw->def;
    }
 
    struct agx_stage_uniforms *s = NULL;
@@ -725,8 +775,13 @@ shadow_gather_border(nir_builder *b, nir_tex_instr *tex, nir_def *ordinary)
                          nir_iand(b, nir_ieq_imm(b, func, f), value));
    }
 
-   return nir_bcsel(b, nir_ieq(b, probe[0], probe[1]), ordinary,
-                    nir_b2fN(b, compared, tex->def.bit_size));
+   nir_def *ord_c = tex->is_sparse ? nir_trim_vector(b, ordinary, color_comps)
+                                   : ordinary;
+   nir_def *res = nir_bcsel(b, nir_ieq(b, probe[0], probe[1]), ord_c,
+                            nir_b2fN(b, compared, tex->def.bit_size));
+   return tex->is_sparse
+             ? reattach_sparse_residency(b, res, ordinary, color_comps)
+             : res;
 }
 
 static nir_tex_instr *
@@ -737,8 +792,9 @@ clone_tex(nir_builder *b, nir_tex_instr *tex, bool compare)
    /* Sources join their use lists on insertion. */
    nir_builder_instr_insert(b, instr);
    if (!compare) {
-      nir_tex_instr_remove_src(
-         clone, nir_tex_instr_src_index(clone, nir_tex_src_comparator));
+      int cmp = nir_tex_instr_src_index(clone, nir_tex_src_comparator);
+      if (cmp >= 0)
+         nir_tex_instr_remove_src(clone, cmp);
       clone->is_shadow = false;
       clone->is_new_style_shadow = false;
       clone->component = 0;
@@ -763,7 +819,9 @@ lower_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex)
 {
    const int comparator =
       nir_tex_instr_src_index(tex, nir_tex_src_comparator);
-   if (comparator < 0 || tex->def.num_components != 4)
+   const unsigned color_comps =
+      tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
+   if (comparator < 0 || color_comps == 0 || color_comps > 4)
       return false;
 
    b->cursor = nir_after_instr(&tex->instr);
@@ -790,14 +848,17 @@ lower_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex)
       nir_src_rewrite(&shifted_tex->src[comparator].src, shifted_ref);
       nir_def *shifted = &shifted_tex->def;
 
-      nir_def *comps[4];
-      for (unsigned c = 0; c < 4; ++c) {
-         nir_def *is_border = nir_fneu(b, nir_channel(b, raw_zero, c),
-                                       nir_channel(b, raw_one, c));
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < color_comps; ++c) {
+         /* Compare bits so an interior NaN depth is not mistaken for border. */
+         nir_def *is_border = nir_ine(b, nir_channel(b, raw_zero, c),
+                                      nir_channel(b, raw_one, c));
          comps[c] = nir_bcsel(b, is_border, nir_channel(b, shifted, c),
                               nir_channel(b, ordinary, c));
       }
-      replaced = nir_vec(b, comps, 4);
+      if (tex->is_sparse)
+         comps[color_comps] = nir_channel(b, ordinary, color_comps);
+      replaced = nir_vec(b, comps, tex->def.num_components);
    }
    nir_pop_if(b, NULL);
 
@@ -828,12 +889,26 @@ lower_custom_border(nir_builder *b, nir_tex_instr *tex, void *data)
         (!options->shadow_gather || tex->op != nir_texop_tg4)))
       return false;
 
+   const unsigned color_comps =
+      tex->is_sparse ? tex->def.num_components - 1 : tex->def.num_components;
+   if (color_comps == 0 || color_comps > 4) {
+      if (options->g18)
+         options->fully_supported = false;
+      return false;
+   }
+
+   if (tex->is_shadow &&
+       nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0) {
+      if (options->g18)
+         options->fully_supported = false;
+      return false;
+   }
+
    const bool filtered_shadow = tex->op == nir_texop_tex ||
       tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
       tex->op == nir_texop_txd;
    if (options->g18 && tex->is_shadow &&
-       ((tex->op != nir_texop_tg4 && !filtered_shadow) ||
-        nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0)) {
+       (tex->op != nir_texop_tg4 && !filtered_shadow)) {
       /* Unknown shadow operations still need an explicit emulation path. */
       options->fully_supported = false;
       return false;
@@ -863,18 +938,30 @@ lower_custom_border(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_def *clamp_to_zero = &tex_zero->def;
       tex_zero->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
 
+      nir_def *c0 = tex->is_sparse
+                       ? nir_trim_vector(b, clamp_to_zero, color_comps)
+                       : clamp_to_zero;
+      nir_def *c1 = tex->is_sparse
+                       ? nir_trim_vector(b, clamp_to_one, color_comps)
+                       : clamp_to_one;
       nir_def *border = query_custom_border(b, tex_zero);
       if (tex->op == nir_texop_tg4)
-         border = nir_replicate(b, nir_channel(b, border, tex->component), 4);
+         border = nir_replicate(b, nir_channel(b, border, tex->component),
+                                color_comps);
+      else if (color_comps < 4)
+         border = nir_trim_vector(b, border, color_comps);
 
       if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
           tex->op != nir_texop_tg4) {
-         replaced = nir_flrp(b, clamp_to_zero, clamp_to_one, border);
+         replaced = nir_flrp(b, c0, c1, border);
          b->shader->info.flrp_lowered = false;
       } else {
-         replaced = nir_bcsel(b, nir_ieq(b, clamp_to_zero, clamp_to_one),
-                              clamp_to_zero, border);
+         replaced = nir_bcsel(b, nir_ieq(b, c0, c1), c0, border);
       }
+
+      if (tex->is_sparse)
+         replaced = reattach_sparse_residency(b, replaced, clamp_to_one,
+                                              color_comps);
    }
    nir_pop_if(b, NULL);
 
@@ -894,7 +981,8 @@ agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
    };
    bool progress = nir_shader_tex_pass(shader, lower_custom_border,
                                        nir_metadata_none, &options);
-   *fully_supported = options.fully_supported;
+   if (fully_supported)
+      *fully_supported = options.fully_supported;
 
    if (progress) {
       bool uses_bindless_samplers = false;
