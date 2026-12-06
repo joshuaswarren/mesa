@@ -31,15 +31,22 @@ static inline uint64_t wmask(unsigned width) {
 static inline bool pred_holds(const agx3_table *t, const agx3_pred *p,
                               uint64_t v)
 {
+   if (!p)
+      return false;
    switch (p->kind) {
    case 0: return v == p->a;
    case 1: {
-      for (uint16_t i = 0; i < p->b; i++)
-         if (t->setpool[p->a + i] == v) return true;
+      if (!t || !t->setpool || p->b > SIZE_MAX - p->a)
+         return false;
+      for (uint64_t i = 0; i < p->b; i++)
+         if (t->setpool[(size_t)p->a + (size_t)i] == v) return true;
       return false;
    }
    case 2: return p->a <= v && v <= p->b;
-   case 3: return ((v >> p->shift) & wmask(p->width)) == p->a;
+   case 3:
+      if (p->shift >= 64 || p->width == 0 || p->width > 64)
+         return false;
+      return ((v >> p->shift) & wmask(p->width)) == p->a;
    default: return false;
    }
 }
@@ -53,6 +60,8 @@ bool agx3_pred_holds(const agx3_table *t, const agx3_pred *p, uint64_t v)
 static bool wide_pred_ok(const agx3_table *t, const uint64_t *fields,
                          const agx3_pred *p)
 {
+   if (!p || p->field >= AGX3_MAX_FIELDS)
+      return false;
    return pred_holds(t, p, fields[p->field]);
 }
 
@@ -61,11 +70,14 @@ static bool wide_pred_ok(const agx3_table *t, const uint64_t *fields,
 static inline bool preds_test(const agx3_table *t, const uint64_t *fields,
                               const agx3_node *n)
 {
-   const agx3_predref *r = &t->predrefs[n->pred_off];
+   if (n->pred_n && !t->predrefs)
+      return false;
+   const agx3_predref *r = n->pred_n ? &t->predrefs[n->pred_off] : NULL;
    for (unsigned i = 0; i < n->pred_n; i++) {
       if (r[i].field < AGX3_MAX_FIELDS) {
          if (fields[r[i].field] != r[i].value) return false;
-      } else if (!wide_pred_ok(t, fields, agx3_wide_pred(t, r[i]))) {
+      } else if (!t->preds ||
+                 !wide_pred_ok(t, fields, agx3_wide_pred(t, r[i]))) {
          return false;
       }
    }
@@ -74,6 +86,7 @@ static inline bool preds_test(const agx3_table *t, const uint64_t *fields,
 
 static inline bool deposit(ctx *c, uint8_t word, uint16_t mask, uint16_t value)
 {
+   if (word >= c->nwords) return false;
    if (c->written[word] & mask & (c->words[word] ^ value)) return false;
    c->words[word] = (uint16_t)((c->words[word] & ~mask) | (value & mask));
    c->written[word] |= mask;
@@ -94,17 +107,25 @@ static bool apply_node(ctx *c, const agx3_node *n);
 static const agx3_node *keyed_alt(const agx3_table *t, const uint64_t *fields,
                                   const agx3_group *g)
 {
+   if (!t->keys || !t->nodes)
+      return NULL;
    const uint8_t *key_fields = &t->keys[g->key_off];
    const uint8_t *rows = key_fields + g->key_n;
+   for (unsigned i = 0; i < g->key_n; i++) {
+      if (key_fields[i] >= AGX3_MAX_FIELDS)
+         return NULL;
+   }
    unsigned lo = 0, hi = g->alt_n;
    while (lo < hi) {
-      const unsigned mid = (lo + hi) / 2;
-      const uint8_t *row = rows + mid * (g->key_n + 2u);
+      const unsigned mid = lo + (hi - lo) / 2;
+      const uint8_t *row = rows + (size_t)mid * (g->key_n + 2u);
       unsigned i = 0;
       while (i < g->key_n && row[i] == fields[key_fields[i]])
          i++;
       if (i == g->key_n) {
-         const unsigned pos = row[i] << 8 | row[i + 1];
+         const unsigned pos = ((unsigned)row[i] << 8) | row[i + 1];
+         if (pos >= g->alt_n)
+            return NULL;
          return &t->nodes[g->alt_off + pos];
       }
       if (row[i] < fields[key_fields[i]]) lo = mid + 1;
@@ -128,6 +149,8 @@ static bool apply_group(ctx *c, const agx3_group *g)
 {
    const agx3_table *t = c->t;
    const uint64_t *fields = c->fields;
+   if (g->alt_n == 0 || !t->nodes)
+      return false;
    const agx3_node *alt = &t->nodes[g->alt_off];
    const agx3_node *end = alt + g->alt_n;
 
@@ -172,27 +195,35 @@ static bool apply_node(ctx *c, const agx3_node *n)
 {
    if (c->path_n == AGX3_MAX_PATH) return false;
    c->path[c->path_n++] = n;
+   if (n->fixed_n && !c->t->fixeds) return false;
    for (uint16_t i = 0; i < n->fixed_n; i++) {
       const agx3_fixed *f = &c->t->fixeds[n->fixed_off + i];
       if (!deposit(c, f->word, f->mask, f->value)) return false;
    }
+   if (n->cmd_n && !c->t->cmds) return false;
    for (uint16_t i = 0; i < n->cmd_n; i++) {
       const agx3_cmd *cmd = &c->t->cmds[n->cmd_off + i];
+      if (cmd->field >= AGX3_MAX_FIELDS || cmd->width == 0 ||
+          cmd->width > 16 || cmd->src_shift >= 64 || cmd->dst_shift >= 16 ||
+          cmd->width > 16u - cmd->dst_shift)
+         return false;
       uint64_t value = c->fields[cmd->field], transformed;
       if (cmd->lut_n) {
-         if (value >= cmd->lut_n) return false;
+         if (!c->t->lutpool || value >= cmd->lut_n) return false;
          transformed = c->t->lutpool[cmd->lut_off + value];
       } else {
+         if (!c->t->slices) return false;
          transformed = value;
          if (value & ~c->t->slices[cmd->lut_off])
             c->wide[cmd->field >> 6] |= 1ull << (cmd->field & 63);
       }
-      const unsigned mask = (1u << cmd->width) - 1;
+      const unsigned mask = (1u << cmd->width) - 1u;
       const unsigned bits = (unsigned)(transformed >> cmd->src_shift) & mask;
       if (!deposit(c, cmd->word, (uint16_t)(mask << cmd->dst_shift),
                    (uint16_t)(bits << cmd->dst_shift)))
          return false;
    }
+   if (n->grp_n && !c->t->groups) return false;
    for (uint16_t i = 0; i < n->grp_n; i++)
       if (!apply_group(c, &c->t->groups[n->grp_off + i]))
          return false;
@@ -202,7 +233,7 @@ static bool apply_node(ctx *c, const agx3_node *n)
 bool agx3_form_preds_match(const agx3_table *t, uint32_t form,
                            const uint64_t fields[AGX3_MAX_FIELDS])
 {
-   if (form >= t->num_forms)
+   if (!t || !fields || !t->forms || !t->nodes || form >= t->num_forms)
       return false;
    return preds_test(t, fields, &t->nodes[t->forms[form].node]);
 }
@@ -211,9 +242,14 @@ bool agx3_compose_known(const agx3_table *t, uint32_t form,
                         const uint64_t fields[AGX3_MAX_FIELDS],
                         const uint64_t nonzero[3], uint8_t *out)
 {
-   if (form >= t->num_forms) return false;
+   _Static_assert(AGX3_MAX_FIELDS == 160,
+                  "nonzero[2] high-bit validation assumes 160 fields");
+   if (!t || !fields || !nonzero || !out || !t->forms || !t->nodes ||
+       !t->uses || form >= t->num_forms || (nonzero[2] >> 32))
+      return false;
    const agx3_form *f = &t->forms[form];
-   if (f->size % 2 || f->size / 2 > AGX3_MAX_WORDS) return false;
+   if (f->size == 0 || (f->size % 2) || f->size / 2 > AGX3_MAX_WORDS)
+      return false;
 
    const agx3_node *root = &t->nodes[f->node];
    if (!preds_test(t, fields, root)) return false;
@@ -287,6 +323,8 @@ static void nonzero_fields(const uint64_t fields[AGX3_MAX_FIELDS],
 bool agx3_compose(const agx3_table *t, uint32_t form,
                   const uint64_t fields[AGX3_MAX_FIELDS], uint8_t *out)
 {
+   if (!t || !fields || !out)
+      return false;
    uint64_t nonzero[3];
    nonzero_fields(fields, nonzero);
    return agx3_compose_known(t, form, fields, nonzero, out);
@@ -307,6 +345,8 @@ const char *agx3_mnemonic_name(enum agx3_mnemonic mnemonic)
 
 enum agx3_mnemonic agx3_mnemonic_from_name(const char *name)
 {
+   if (!name)
+      return AGX3_MN_NONE;
    /* Only tests and tools start from a spelling. */
    for (unsigned m = AGX3_MN_NONE + 1; m < AGX3_MN_COUNT; m++)
       if (!strcmp(mnemonic_names[m], name)) return (enum agx3_mnemonic)m;
@@ -316,14 +356,17 @@ enum agx3_mnemonic agx3_mnemonic_from_name(const char *name)
 /* The first form of mnemonic in t, t->num_forms if it has none. */
 static uint32_t first_form(const agx3_table *t, enum agx3_mnemonic mnemonic)
 {
-   if ((unsigned)mnemonic >= AGX3_MN_COUNT || !t->mnemonic_forms[mnemonic])
-      return t->num_forms;
+   if (!t || !t->mnemonic_forms || (unsigned)mnemonic >= AGX3_MN_COUNT ||
+       !t->mnemonic_forms[mnemonic])
+      return t ? t->num_forms : 0;
    return t->mnemonic_forms[mnemonic] - 1u;
 }
 
 int32_t agx3_form_index(const agx3_table *t, enum agx3_mnemonic mnemonic,
                         uint8_t ep)
 {
+   if (!t || !t->forms || !t->mnemonic_forms)
+      return -1;
    for (uint32_t f = first_form(t, mnemonic);
         f < t->num_forms && t->forms[f].mnemonic == mnemonic; f++)
       if (t->forms[f].ep == ep) return (int32_t)f;
@@ -342,6 +385,9 @@ agx3_compose_apple_order_known(const agx3_table *t,
                                const uint64_t fields[AGX3_MAX_FIELDS],
                                const uint64_t nonzero[3], uint8_t *out)
 {
+   if (!t || !fields || !nonzero || !out || !t->forms || !t->mnemonic_forms ||
+       !t->apple_order)
+      return -1;
    for (uint32_t i = first_form(t, mnemonic);
         i < t->num_forms && t->forms[i].mnemonic == mnemonic; i++) {
       const uint32_t form = t->apple_order[i];
@@ -355,6 +401,8 @@ int32_t
 agx3_compose_apple_order(const agx3_table *t, enum agx3_mnemonic mnemonic,
                          const uint64_t fields[AGX3_MAX_FIELDS], uint8_t *out)
 {
+   if (!t || !fields || !out)
+      return -1;
    uint64_t nonzero[3];
    nonzero_fields(fields, nonzero);
    return agx3_compose_apple_order_known(t, mnemonic, fields, nonzero, out);
