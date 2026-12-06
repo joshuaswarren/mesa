@@ -63,6 +63,15 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {

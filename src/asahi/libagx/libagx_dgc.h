@@ -1127,6 +1127,22 @@ struct libagx_robust_index_draw {
 static_assert(sizeof(struct libagx_robust_index_draw) == 32,
               "robust index batch host/device ABI");
 
+/* A record of a launch that repairs draws of several API commands: as
+ * libagx_robust_index_draw, with the draw's own index binding. The slots of
+ * such draws need not follow one another in the control stream, so each
+ * record's empty-draw link is used as recorded. */
+struct libagx_robust_index_job {
+   uint64_t vdm;
+   uint64_t command;
+   uint64_t empty_draw_jump;
+   uint32_t draw_state_offset;
+   uint32_t render_state_emitted;
+   uint64_t index_buffer;
+   uint64_t index_buffer_range_B;
+};
+static_assert(sizeof(struct libagx_robust_index_job) == 48,
+              "robust index job host/device ABI");
+
 static inline bool
 libagx_robust_index_cmd_is_empty(uint64_t command)
 {

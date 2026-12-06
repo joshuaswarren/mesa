@@ -580,6 +580,36 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
    }
 }
 
+/* One workgroup per record, as libagx_draw_robust_index_batch, for draws of
+ * several API commands: every record has its own index binding and keeps
+ * the empty-draw link recorded for its slot. */
+KERNEL(32)
+libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
+                              global struct poly_heap *heap,
+                              global uint32_t *printf_buffer, ushort restart,
+                              uint32_t restart_index, enum agx_chip chip,
+                              enum agx_primitive topology,
+                              enum agx_index_size index_size__3)
+{
+   uint g = get_group_id(0);
+   uint tid = get_sub_group_local_id();
+   constant struct libagx_robust_index_job *job = jobs + g;
+   constant VkDrawIndexedIndirectCommand *cmd =
+      (constant VkDrawIndexedIndirectCommand *)job->command;
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, job->index_buffer,
+      job->index_buffer_range_B, restart, topology, index_size__3, tid);
+   if (tid == 0) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_robust_index((global uint32_t *)job->vdm, chip, draw,
+                                topology, restart_index, job->draw_state_offset,
+                                job->render_state_emitted != 0,
+                                job->empty_draw_jump);
+   }
+}
+
 /*
  * VK_KHR_ray_tracing_pipeline indirect trace rays.
  *

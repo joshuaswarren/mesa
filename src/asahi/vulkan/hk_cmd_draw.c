@@ -18340,6 +18340,122 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
    batch->count = 0;
 }
 
+/* Records of one allocation for hk_cs::robust_index_pending. */
+#define HK_ROBUST_INDEX_PENDING_JOBS 64
+
+/* Launches the robust-index repairs pending on the pre-graphics stream
+ * (hk_cs::robust_index_pending): one workgroup per draw. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const uint32_t count = cs->robust_index_pending.count;
+   if (!count)
+      return;
+
+   /* Taken off the stream first: the launch asks for the stream again. */
+   const uint64_t jobs = cs->robust_index_pending.jobs.gpu;
+   const size_t used_B = (size_t)count * sizeof(struct libagx_robust_index_job);
+   cs->robust_index_pending.jobs.cpu =
+      (uint8_t *)cs->robust_index_pending.jobs.cpu + used_B;
+   cs->robust_index_pending.jobs.gpu += used_B;
+   cs->robust_index_pending.capacity -= count;
+   cs->robust_index_pending.count = 0;
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* Repairs are only ever pending on the stream in the pre-graphics slot,
+    * which is where the launch goes. Fail the recording rather than leave
+    * the draws' reserved control stream words unwritten. */
+   if (cmd->current_cs.pre_gfx != cs) {
+      assert(!"robust-index repairs pending outside the pre-graphics slot");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   libagx_draw_robust_index_jobs(
+      cmd, agx_1d(32 * count), AGX_BARRIER_ALL | AGX_PREGFX, jobs,
+      cs->robust_index_pending.heap, dev->dev.printf_buffer_address,
+      cs->robust_index_pending.restart, cs->robust_index_pending.restart_index,
+      hk_libagx_record_chip(dev), cs->robust_index_pending.topology,
+      cs->robust_index_pending.index_size);
+}
+
+/* Adds one draw's repair to the pre-graphics stream's pending launch. Returns
+ * false when the caller has to launch it by itself. */
+static bool
+hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
+                      const struct libagx_robust_index_job *job,
+                      struct agx_draw draw, enum agx_primitive topology,
+                      uint32_t restart_index)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Only on the AGX3C/HAL300 helper dispatch path
+    * (hk_dispatch_precomp_m5()): the stream window and native queue handling
+    * below are that path's. The other paths keep a launch per draw. */
+   if (!agx_chip_g17_m5(dev->dev.chip))
+      return false;
+
+   /* The first use in a render queues the heap's reset. */
+   const uint64_t heap = hk_heap(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return true;
+
+   struct hk_cs *pre;
+   for (;;) {
+      /* Everything a launch does to the stream when it asks for it, except
+       * launching the repairs already pending there. */
+      cmd->state.robust_index_recording = true;
+      pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      cmd->state.robust_index_recording = false;
+      if (!pre)
+         return true;
+
+      /* A launch into such a stream may have to open the next one
+       * (hk_cmd_buffer_m5_window_cs()). */
+      if (pre->m5_native_rq)
+         return false;
+
+      if (!pre->robust_index_pending.count ||
+          (pre->robust_index_pending.count <
+              pre->robust_index_pending.capacity &&
+           pre->robust_index_pending.heap == heap &&
+           pre->robust_index_pending.restart == draw.restart &&
+           pre->robust_index_pending.restart_index == restart_index &&
+           pre->robust_index_pending.topology == topology &&
+           pre->robust_index_pending.index_size == draw.index_size))
+         break;
+
+      hk_flush_robust_index_pending(cmd, pre);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return true;
+   }
+
+   if (!pre->robust_index_pending.capacity) {
+      pre->robust_index_pending.jobs = hk_pool_alloc(
+         cmd, HK_ROBUST_INDEX_PENDING_JOBS * sizeof(*job), 8);
+      if (!pre->robust_index_pending.jobs.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return true;
+      }
+      pre->robust_index_pending.capacity = HK_ROBUST_INDEX_PENDING_JOBS;
+   }
+
+   if (!pre->robust_index_pending.count) {
+      pre->robust_index_pending.heap = heap;
+      pre->robust_index_pending.restart = draw.restart;
+      pre->robust_index_pending.restart_index = restart_index;
+      pre->robust_index_pending.topology = topology;
+      pre->robust_index_pending.index_size = draw.index_size;
+      gfx->stats.robust_index_dispatches++;
+      gfx->stats.robust_index_batches++;
+   }
+   ((struct libagx_robust_index_job *)pre->robust_index_pending.jobs.cpu)
+      [pre->robust_index_pending.count++] = *job;
+   return true;
+}
+
 static void
 hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw, enum agx_primitive topology,
@@ -18408,6 +18524,19 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       batch->cs = cs;
       batch->draw = draw;
       batch->restart_index = restart_index;
+   } else if (hk_queue_robust_index(
+                 cmd, cs,
+                 &(struct libagx_robust_index_job){
+                    .vdm = target,
+                    .command = draw.b.ptr,
+                    .empty_draw_jump = empty_draw_jump,
+                    .draw_state_offset = draw_state_offset,
+                    .render_state_emitted = tail_emitted,
+                    .index_buffer = draw.index_buffer,
+                    .index_buffer_range_B = draw.index_buffer_range_B,
+                 },
+                 draw, topology, restart_index)) {
+      /* Launched with the repairs of the draws around it. */
    } else {
       libagx_draw_robust_index(
          cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target, hk_heap(cmd),
