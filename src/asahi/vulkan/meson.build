@@ -2349,6 +2349,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_fast_gfx_desc_rebind', executable('hk_fast_gfx_desc_rebind_test',
+    files('tests/test-hk-fast-gfx-desc-rebind.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_g17p_mesh_ioto_cache', executable('hk_g17p_mesh_ioto_cache_test',
     files('tests/test-hk-g17p-mesh-ioto-cache.c'),
     hk_entrypoints[0],
