@@ -1299,15 +1299,16 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5,
-    * wait for completion before changing any mapping: no GPU work there waits
-    * on the host (event waits don't poll, see hk_event_wait_polls), so inputs
-    * that are already submitted complete without host action. Where the GPU
-    * polls for a host vkSetEvent (G17P), this wait could block the thread
+    * fences to a later GPU submit cannot order these host updates. On M5 and
+    * G15S, wait for completion before changing any mapping: no GPU work there
+    * waits on the host (event waits don't poll, see hk_event_wait_polls), so
+    * inputs that are already submitted complete without host action. Where the
+    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
     * that would set it. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_g17_m5(device->dev.chip)) {
+   while (agx_chip_g17_m5(device->dev.chip) ||
+          device->dev.chip == AGX_CHIP_G15S) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
