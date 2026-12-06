@@ -98,7 +98,7 @@ agx3_reencode_key(const struct agx3_g17p_graphics_program *program,
    for (unsigned i = 0; i < program->length;) {
       const signed n =
          agx3c_instr_length(program->bytes + i, program->length - i, NULL);
-      if (n <= 0)
+      if (n <= 0 || (unsigned)n > program->length - i)
          return false;
       if (n == 8) {
          uint64_t word;
@@ -127,17 +127,37 @@ agx3_reencode_transcode(struct agx3_g17p_graphics_program *program,
                         unsigned *offsets, unsigned offset_count,
                         const char **why, unsigned *at)
 {
+   if (!program || !ioto || program->length > sizeof(program->bytes)) {
+      if (why)
+         *why = !program || !ioto ? "missing re-encode argument"
+                                  : "longer than the program buffer";
+      if (at)
+         *at = 0;
+      return false;
+   }
+
    struct util_dynarray code;
    util_dynarray_init(&code, NULL);
-   memcpy(util_dynarray_grow_bytes(&code, 1, program->length), program->bytes,
-          program->length);
-   const bool ok = agx3_transcode_agx3d_ioto_with_offsets(
-                      &code, 0, ioto, offsets, offset_count, why, at) &&
-                   code.size <= sizeof(program->bytes);
+   if (program->length) {
+      void *dst = util_dynarray_grow_bytes(&code, 1, program->length);
+      if (!dst) {
+         if (why)
+            *why = "out of memory";
+         if (at)
+            *at = 0;
+         util_dynarray_fini(&code);
+         return false;
+      }
+      memcpy(dst, program->bytes, program->length);
+   }
+   const bool transcoded = agx3_transcode_agx3d_ioto_with_offsets(
+      &code, 0, ioto, offsets, offset_count, why, at);
+   const bool ok = transcoded && code.size <= sizeof(program->bytes);
    if (ok) {
-      memcpy(program->bytes, code.data, code.size);
+      if (code.size)
+         memcpy(program->bytes, code.data, code.size);
       program->length = code.size;
-   } else if (!*why) {
+   } else if (transcoded && why) {
       *why = "longer than the program buffer";
    }
    util_dynarray_fini(&code);
@@ -190,7 +210,7 @@ agx3_reencode_fill_ldimms(struct agx3_reencode_ldimm *ldimms,
       const signed n =
          agx3d_instr_length(encoded->bytes + at, encoded->length - at, NULL);
       uint8_t bytes[2 * AGX3_MAX_WORDS];
-      if (n <= 0 ||
+      if (n <= 0 || (unsigned)n > encoded->length - at ||
           agx3_decode(&agx3d_table, encoded->bytes + at, n, AGX3_MN_ldimm,
                       l->fields) < 0 ||
           l->fields[AGX3_LDIMM_IMMEDIATE_FIELD] != immediates[k])
@@ -260,7 +280,7 @@ agx3_reencode_cached(struct agx3_reencode_cache *cache,
    uint32_t immediates[AGX3_REENCODE_MAX_LDIMMS];
    unsigned ldimm_count;
 
-   if (program->length > sizeof(program->bytes) ||
+   if (!cache || !program || !ioto || program->length > sizeof(program->bytes) ||
        !agx3_reencode_key(program, key, ldimm_in, immediates, &ldimm_count))
       return AGX3_REENCODE_UNCACHEABLE;
 
@@ -323,6 +343,9 @@ agx3_reencode_cached(struct agx3_reencode_cache *cache,
 void
 agx3_reencode_cache_clear(struct agx3_reencode_cache *cache)
 {
+   if (!cache)
+      return;
+
    simple_mtx_lock(&cache->lock);
    while (cache->entries) {
       struct agx3_reencode_entry *e = cache->entries;
@@ -418,7 +441,8 @@ agx3_fast_form_init(const agx3_table *t, uint32_t form, unsigned field,
       const agx3_cmd *c = &t->cmds[root->cmd_off + i];
       if (c->field != field)
          continue;
-      if (c->lut_n || f->deposit_count == AGX3_FAST_TERMS || c->width > 16)
+      if (c->lut_n || f->deposit_count == AGX3_FAST_TERMS || c->width > 16 ||
+          c->src_shift >= 64 || c->width > 64 - c->src_shift)
          return false;
       f->deposits[f->deposit_count++] = root->cmd_off + i;
       f->slices |= BITFIELD64_MASK(c->width) << c->src_shift;
@@ -554,7 +578,8 @@ agx3_reencode_template_create(void *mem_ctx,
                               const unsigned *ldimm_offsets, unsigned count,
                               const char **why, unsigned *at)
 {
-   if (count > AGX3_REENCODE_MAX_LDIMMS ||
+   if (!program || !ioto || (count && !ldimm_offsets) ||
+       count > AGX3_REENCODE_MAX_LDIMMS ||
        program->length > sizeof(program->bytes))
       return NULL;
 
@@ -566,7 +591,7 @@ agx3_reencode_template_create(void *mem_ctx,
       const signed n = i < program->length
          ? agx3c_instr_length(program->bytes + i, program->length - i, NULL)
          : -1;
-      if (n <= 0 ||
+      if (n <= 0 || (unsigned)n > program->length - i ||
           agx3_decode(&agx3c_table, program->bytes + i, n, AGX3_MN_ldimm,
                       fields) < 0)
          return NULL;
@@ -616,6 +641,9 @@ fail:
 unsigned
 agx3_reencode_template_fast_ldimms(const struct agx3_reencode_template *t)
 {
+   if (!t)
+      return 0;
+
    unsigned fast = 0;
    for (unsigned k = 0; k < t->ldimm_count; ++k)
       fast += t->ldimms[k].fast;
@@ -627,29 +655,48 @@ agx3_reencode_template_emit(const struct agx3_reencode_template *t,
                             const uint32_t *immediates,
                             struct agx3_g17p_graphics_program *program)
 {
-   memcpy(program->bytes, t->bytes, t->length);
-   program->length = t->length;
+   _Static_assert(AGX3_REENCODE_MAX_LDIMMS <= 32,
+                  "patched_mask tracks up to 32 LDIMMs");
+
+   if (!t || !program || (t->ldimm_count && !immediates) ||
+       t->length > sizeof(program->bytes) ||
+       t->ldimm_count > AGX3_REENCODE_MAX_LDIMMS)
+      return false;
+
+   uint8_t patched[AGX3_REENCODE_MAX_LDIMMS][2 * AGX3_MAX_WORDS];
+   uint32_t patched_mask = 0;
+
    for (unsigned k = 0; k < t->ldimm_count; ++k) {
       const struct agx3_reencode_template_ldimm *tl = &t->ldimms[k];
       /* Uniform tables mostly keep their high half from draw to draw */
       if (immediates[k] == tl->immediate)
          continue;
 
-      uint8_t bytes[2 * AGX3_MAX_WORDS];
       unsigned size;
       if (tl->fast) {
-         size = agx3_fast_ldimm_encode(&tl->f, immediates[k], bytes);
+         size = agx3_fast_ldimm_encode(&tl->f, immediates[k], patched[k]);
       } else {
          uint64_t fields[AGX3_MAX_FIELDS];
          memcpy(fields, tl->fields, sizeof(fields));
          fields[AGX3_LDIMM_IMMEDIATE_FIELD] = immediates[k];
-         const int32_t form =
-            agx3_compose_apple_order(&agx3d_table, AGX3_MN_ldimm, fields, bytes);
+         const int32_t form = agx3_compose_apple_order(
+            &agx3d_table, AGX3_MN_ldimm, fields, patched[k]);
          size = form < 0 ? 0 : agx3d_table.forms[form].size;
       }
-      if (size != tl->size)
+      if (size != tl->size || tl->offset > t->length ||
+          tl->size > t->length - tl->offset)
          return false;
-      memcpy(program->bytes + tl->offset, bytes, tl->size);
+      patched_mask |= UINT32_C(1) << k;
+   }
+
+   if (t->length)
+      memcpy(program->bytes, t->bytes, t->length);
+   program->length = t->length;
+   for (unsigned k = 0; k < t->ldimm_count; ++k) {
+      if (!(patched_mask & (UINT32_C(1) << k)))
+         continue;
+      const struct agx3_reencode_template_ldimm *tl = &t->ldimms[k];
+      memcpy(program->bytes + tl->offset, patched[k], tl->size);
    }
    return true;
 }
