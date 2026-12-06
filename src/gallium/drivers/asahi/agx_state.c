@@ -201,18 +201,34 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
                       unsigned unbind_num_trailing_slots,
                       const struct pipe_image_view *iviews)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   if ((unsigned)shader >= ARRAY_SIZE(ctx->stage))
+      return;
+
+   const unsigned max_images = ARRAY_SIZE(ctx->stage[shader].images);
+   if (start_slot >= max_images)
+      return;
+
+   count = MIN2(count, max_images - start_slot);
+   unbind_num_trailing_slots =
+      MIN2(unbind_num_trailing_slots, max_images - start_slot - count);
    ctx->stage[shader].dirty |= AGX_STAGE_DIRTY_IMAGE;
 
-   /* Unbind start_slot...start_slot+count */
+   /* Unbind start_slot...start_slot+count+unbind_num_trailing_slots */
    if (!iviews) {
-      for (int i = start_slot;
-           i < start_slot + count + unbind_num_trailing_slots; i++) {
-         pipe_resource_reference(&ctx->stage[shader].images[i].resource, NULL);
+      const unsigned total = count + unbind_num_trailing_slots;
+      for (unsigned i = 0; i < total; i++) {
+         pipe_resource_reference(
+            &ctx->stage[shader].images[start_slot + i].resource, NULL);
       }
 
-      ctx->stage[shader].image_mask &=
-         ~(BITFIELD64_MASK(count + unbind_num_trailing_slots) << start_slot);
+      if (total) {
+         ctx->stage[shader].image_mask &=
+            ~(BITFIELD64_MASK(total) << start_slot);
+      }
       return;
    }
 
@@ -225,11 +241,12 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
     * We do this upfront because agx_decompress and agx_legalize_compression can
     * call set_shader_images internall.
     */
-   for (int i = 0; i < count; i++) {
+   for (unsigned i = 0; i < count; i++) {
       const struct pipe_image_view *image = &iviews[i];
       struct agx_resource *rsrc = agx_resource(image->resource);
 
-      if (rsrc && !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
+      if (rsrc && (unsigned)image->format < PIPE_FORMAT_COUNT &&
+          !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
 
@@ -248,11 +265,11 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
    }
 
    /* Bind start_slot...start_slot+count */
-   for (int i = 0; i < count; i++) {
+   for (unsigned i = 0; i < count; i++) {
       const struct pipe_image_view *image = &iviews[i];
       struct pipe_image_view *dst = &ctx->stage[shader].images[start_slot + i];
 
-      if (!image->resource) {
+      if (!image->resource || (unsigned)image->format >= PIPE_FORMAT_COUNT) {
          util_copy_image_view(dst, NULL);
          ctx->stage[shader].image_mask &= ~BITFIELD64_BIT(start_slot + i);
       } else if (image->resource->target == PIPE_BUFFER) {
@@ -277,7 +294,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
    }
 
    /* Unbind start_slot+count...start_slot+count+unbind_num_trailing_slots */
-   for (int i = 0; i < unbind_num_trailing_slots; i++) {
+   for (unsigned i = 0; i < unbind_num_trailing_slots; i++) {
       ctx->stage[shader].image_mask &= ~BITFIELD64_BIT(start_slot + count + i);
       util_copy_image_view(&ctx->stage[shader].images[start_slot + count + i],
                            NULL);
@@ -290,7 +307,20 @@ agx_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
                        const struct pipe_shader_buffer *buffers,
                        unsigned writable_bitmask)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   if ((unsigned)shader >= ARRAY_SIZE(ctx->stage))
+      return;
+
+   const unsigned max_ssbos = ARRAY_SIZE(ctx->stage[shader].ssbo);
+   if (start >= max_ssbos)
+      return;
+
+   count = MIN2(count, max_ssbos - start);
+   if (!count)
+      return;
 
    util_set_shader_buffers_mask(ctx->stage[shader].ssbo,
                                 &ctx->stage[shader].ssbo_mask, buffers, start,
@@ -308,8 +338,9 @@ agx_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
    }
 
    ctx->stage[shader].dirty |= AGX_STAGE_DIRTY_SSBO;
-   ctx->stage[shader].ssbo_writable_mask &= ~(BITFIELD_MASK(count) << start);
-   ctx->stage[shader].ssbo_writable_mask |= writable_bitmask << start;
+   const uint32_t count_mask = BITFIELD_MASK(count);
+   ctx->stage[shader].ssbo_writable_mask &= ~(count_mask << start);
+   ctx->stage[shader].ssbo_writable_mask |= (writable_bitmask & count_mask) << start;
 }
 
 static bool
@@ -345,6 +376,9 @@ agx_set_tess_state(struct pipe_context *pctx,
                    const float default_outer_level[4],
                    const float default_inner_level[2])
 {
+   if (!pctx || !default_outer_level || !default_inner_level)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
 
    memcpy(ctx->default_outer_level, default_outer_level, 4 * sizeof(float));
@@ -355,7 +389,13 @@ static void *
 agx_create_blend_state(struct pipe_context *ctx,
                        const struct pipe_blend_state *state)
 {
+   if (!ctx || !state)
+      return NULL;
+
    struct agx_blend *so = CALLOC_STRUCT(agx_blend);
+   if (!so)
+      return NULL;
+
    struct agx_blend_key *key = &so->key;
 
    key->alpha_to_coverage = state->alpha_to_coverage;
@@ -449,7 +489,13 @@ static void *
 agx_create_zsa_state(struct pipe_context *ctx,
                      const struct pipe_depth_stencil_alpha_state *state)
 {
+   if (!ctx || !state)
+      return NULL;
+
    struct agx_zsa *so = CALLOC_STRUCT(agx_zsa);
+   if (!so)
+      return NULL;
+
    assert(!state->depth_bounds_test && "todo");
 
    so->base = *state;
@@ -525,7 +571,13 @@ static void *
 agx_create_rs_state(struct pipe_context *ctx,
                     const struct pipe_rasterizer_state *cso)
 {
+   if (!ctx || !cso)
+      return NULL;
+
    struct agx_rasterizer *so = CALLOC_STRUCT(agx_rasterizer);
+   if (!so)
+      return NULL;
+
    so->base = *cso;
 
    agx_pack(so->cull, CULL, cfg) {
@@ -670,7 +722,17 @@ static void *
 agx_create_sampler_state(struct pipe_context *pctx,
                          const struct pipe_sampler_state *state)
 {
+   if (!pctx || !pctx->screen || !state ||
+       (unsigned)state->border_color_format >= PIPE_FORMAT_COUNT ||
+       state->mag_img_filter >= ARRAY_SIZE(agx_filters) ||
+       state->min_img_filter >= ARRAY_SIZE(agx_filters) ||
+       state->compare_func >= ARRAY_SIZE(agx_compare_funcs))
+      return NULL;
+
    struct agx_sampler_state *so = CALLOC_STRUCT(agx_sampler_state);
+   if (!so)
+      return NULL;
+
    so->base = *state;
 
    so->border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
@@ -715,7 +777,7 @@ agx_create_sampler_state(struct pipe_context *pctx,
       cfg.minimum_lod = state->min_lod;
       cfg.maximum_lod = state->max_lod;
       cfg.maximum_anisotropy =
-         util_next_power_of_two(MAX2(state->max_anisotropy, 1));
+         util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u));
       cfg.magnify = agx_filters[state->mag_img_filter];
       cfg.minify = agx_filters[state->min_img_filter];
       cfg.mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter);
@@ -754,7 +816,18 @@ static void
 agx_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
                         unsigned start, unsigned count, void **states)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   if ((unsigned)shader >= ARRAY_SIZE(ctx->stage))
+      return;
+
+   const unsigned max_samplers = ARRAY_SIZE(ctx->stage[shader].samplers);
+   if (start >= max_samplers)
+      return;
+
+   count = MIN2(count, max_samplers - start);
 
    ctx->stage[shader].dirty |= AGX_STAGE_DIRTY_SAMPLER;
    if (shader == MESA_SHADER_VERTEX)
@@ -1280,6 +1353,10 @@ agx_create_sampler_view(struct pipe_context *pctx,
                         struct pipe_resource *orig_texture,
                         const struct pipe_sampler_view *state)
 {
+   if (!pctx || !orig_texture || !state ||
+       (unsigned)state->format >= PIPE_FORMAT_COUNT)
+      return NULL;
+
    struct agx_resource *rsrc = agx_resource(orig_texture);
    struct agx_sampler_view *so = CALLOC_STRUCT(agx_sampler_view);
 
@@ -1326,14 +1403,26 @@ agx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
                       unsigned unbind_num_trailing_slots,
                       struct pipe_sampler_view **views)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   if ((unsigned)shader >= ARRAY_SIZE(ctx->stage))
+      return;
+
+   const unsigned max_textures = ARRAY_SIZE(ctx->stage[shader].textures);
+   if (start >= max_textures)
+      return;
+
    unsigned new_nr = 0;
    unsigned i;
 
-   assert(start == 0);
-
    if (!views)
       count = 0;
+
+   count = MIN2(count, max_textures - start);
+   unbind_num_trailing_slots =
+      MIN2(unbind_num_trailing_slots, max_textures - start - count);
 
    for (i = 0; i < count; ++i) {
       if (views[i]) {
@@ -1350,17 +1439,19 @@ agx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
             agx_decompress(ctx, view->rsrc, "Compressed cube view");
       }
       pipe_sampler_view_reference(
-         (struct pipe_sampler_view **)&ctx->stage[shader].textures[i],
+         (struct pipe_sampler_view **)&ctx->stage[shader].textures[start + i],
          views[i]);
    }
 
    for (; i < count + unbind_num_trailing_slots; i++) {
       pipe_sampler_view_reference(
-         (struct pipe_sampler_view **)&ctx->stage[shader].textures[i], NULL);
+         (struct pipe_sampler_view **)&ctx->stage[shader].textures[start + i],
+         NULL);
    }
 
-   for (unsigned t = 0; t < MAX2(ctx->stage[shader].texture_count, count);
-        ++t) {
+   const unsigned scan_end =
+      MIN2(MAX2(ctx->stage[shader].texture_count, start + count), max_textures);
+   for (unsigned t = 0; t < scan_end; ++t) {
       if (ctx->stage[shader].textures[t])
          new_nr = t + 1;
    }
@@ -1386,6 +1477,9 @@ static void
 agx_set_polygon_stipple(struct pipe_context *pctx,
                         const struct pipe_poly_stipple *state)
 {
+   if (!pctx || !state)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
 
    memcpy(ctx->poly_stipple, state->stipple, sizeof(ctx->poly_stipple));
@@ -1413,10 +1507,16 @@ agx_set_scissor_states(struct pipe_context *pctx, unsigned start_slot,
                        unsigned num_scissors,
                        const struct pipe_scissor_state *scissor)
 {
+   if (!pctx || start_slot >= AGX_MAX_VIEWPORTS || (num_scissors && !scissor))
+      return;
+
+   num_scissors = MIN2(num_scissors, AGX_MAX_VIEWPORTS - start_slot);
+   if (!num_scissors)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
 
    STATIC_ASSERT(sizeof(ctx->scissor[0]) == sizeof(*scissor));
-   assert(start_slot + num_scissors <= AGX_MAX_VIEWPORTS);
 
    memcpy(&ctx->scissor[start_slot], scissor, sizeof(*scissor) * num_scissors);
    ctx->dirty |= AGX_DIRTY_SCISSOR_ZBIAS;
@@ -1436,13 +1536,29 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
                         unsigned num_viewports,
                         const struct pipe_viewport_state *vp)
 {
+   if (!pctx || start_slot >= AGX_MAX_VIEWPORTS || (num_viewports && !vp))
+      return;
+
+   num_viewports = MIN2(num_viewports, AGX_MAX_VIEWPORTS - start_slot);
+   if (!num_viewports)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
 
    STATIC_ASSERT(sizeof(ctx->viewport[0]) == sizeof(*vp));
-   assert(start_slot + num_viewports <= AGX_MAX_VIEWPORTS);
 
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
+}
+
+static unsigned
+agx_clamp_viewport_coord(float v, unsigned max_val)
+{
+   if (!(v > 0.0f))
+      return 0;
+   if (v >= (float)max_val)
+      return max_val;
+   return (unsigned)v;
 }
 
 static void
@@ -1457,17 +1573,19 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    /* Calculate the extent of the viewport. Note if a particular dimension of
     * the viewport is an odd number of pixels, both the translate and the scale
     * will have a fractional part of 0.5, so adding and subtracting them yields
-    * an integer. Therefore we don't need to round explicitly */
-   *minx = CLAMP((int)(trans_x - abs_scale_x), 0, fb->width);
-   *miny = CLAMP((int)(trans_y - abs_scale_y), 0, fb->height);
-   *maxx = CLAMP((int)(trans_x + abs_scale_x), 0, fb->width);
-   *maxy = CLAMP((int)(trans_y + abs_scale_y), 0, fb->height);
+    * an integer. Therefore we don't need to round explicitly. Clamp in float
+    * before converting to unsigned so NaN, Inf, or out-of-range coordinates
+    * cannot trigger float-to-int UB. */
+   *minx = agx_clamp_viewport_coord(trans_x - abs_scale_x, fb->width);
+   *miny = agx_clamp_viewport_coord(trans_y - abs_scale_y, fb->height);
+   *maxx = agx_clamp_viewport_coord(trans_x + abs_scale_x, fb->width);
+   *maxy = agx_clamp_viewport_coord(trans_y + abs_scale_y, fb->height);
 
    if (ss) {
-      *minx = MAX2(ss->minx, *minx);
-      *miny = MAX2(ss->miny, *miny);
       *maxx = MIN2(ss->maxx, *maxx);
       *maxy = MIN2(ss->maxy, *maxy);
+      *minx = MIN2(MAX2(ss->minx, *minx), *maxx);
+      *miny = MIN2(MAX2(ss->miny, *miny), *maxy);
    }
 }
 
@@ -1497,7 +1615,7 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
                               &miny[i], &maxx[i], &maxy[i]);
 
       float minz, maxz;
-      util_viewport_zmin_zmax(vp, clip_halfz, &minz, &maxz);
+      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);
 
       agx_pack(scissors + i, SCISSOR, cfg) {
          cfg.min_x = minx[i];
@@ -1531,12 +1649,14 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
    };
 
    for (unsigned i = 0; i < count; ++i) {
+      const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx[i], 1u), 32u), 512u);
+      const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy[i], 1u), 32u), 512u);
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = minx[i] / 32;
-         cfg.min_y = miny[i] / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(maxy[i], 1), 32);
+         cfg.min_x = MIN2(minx[i] / 32u, max_x - 1u);
+         cfg.min_y = MIN2(miny[i] / 32u, max_y - 1u);
+         cfg.max_x = max_x;
+         cfg.max_y = max_y;
       }
    }
 
@@ -1766,10 +1886,10 @@ static void
 agx_set_framebuffer_state(struct pipe_context *pctx,
                           const struct pipe_framebuffer_state *state)
 {
-   struct agx_context *ctx = agx_context(pctx);
-
-   if (!state)
+   if (!pctx || !state || state->nr_cbufs > PIPE_MAX_COLOR_BUFS)
       return;
+
+   struct agx_context *ctx = agx_context(pctx);
 
    /* On chips without in-place decompression (AGX3), reallocate any
     * compressed render target that this framebuffer's tilebuffer layout will
@@ -2633,8 +2753,17 @@ static void
 agx_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
                         uint index, const struct pipe_constant_buffer *cb)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   if ((unsigned)shader >= ARRAY_SIZE(ctx->stage))
+      return;
+
    struct agx_stage *s = &ctx->stage[shader];
+   if (index >= ARRAY_SIZE(s->cb))
+      return;
+
    struct pipe_constant_buffer *constants = &s->cb[index];
    const unsigned mask = 1u << index;
 
@@ -2689,7 +2818,11 @@ static void
 agx_set_vertex_buffers(struct pipe_context *pctx, unsigned count,
                        const struct pipe_vertex_buffer *buffers)
 {
+   if (!pctx)
+      return;
+
    struct agx_context *ctx = agx_context(pctx);
+   count = MIN2(count, (unsigned)ARRAY_SIZE(ctx->vertex_buffers));
 
    if (buffers && !(ctx->vb_mask & ~BITFIELD_MASK(count))) {
       bool same = true;
@@ -2718,18 +2851,28 @@ static void *
 agx_create_vertex_elements(struct pipe_context *ctx, unsigned count,
                            const struct pipe_vertex_element *state)
 {
-   assert(count <= AGX_MAX_ATTRIBS);
+   if (!ctx || count > AGX_MAX_ATTRIBS || (count && !state))
+      return NULL;
 
    struct agx_vertex_elements *so = calloc(1, sizeof(*so));
+   if (!so)
+      return NULL;
+
    so->num_attribs = count;
 
    for (unsigned i = 0; i < count; ++i) {
       const struct pipe_vertex_element ve = state[i];
+      if ((unsigned)ve.src_format >= PIPE_FORMAT_COUNT ||
+          ve.vertex_buffer_index >= ARRAY_SIZE(so->buffers)) {
+         free(so);
+         return NULL;
+      }
 
       const struct util_format_description *desc =
          util_format_description(ve.src_format);
       unsigned chan_size = desc->channel[0].size / 8;
-      assert((ve.src_offset & (chan_size - 1)) == 0);
+      if (chan_size > 1)
+         assert((ve.src_offset & (chan_size - 1)) == 0);
 
       so->buffers[i] = ve.vertex_buffer_index;
       so->src_offsets[i] = ve.src_offset;
@@ -7646,7 +7789,7 @@ agx_pack_g17_api_sampler(enum agx_chip chip, void *out,
          cfg.minimum_lod = state->min_lod;
          cfg.maximum_lod = state->max_lod;
          cfg.maximum_anisotropy =
-            util_next_power_of_two(MAX2(state->max_anisotropy, 1));
+            util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u));
          cfg.magnify = agx_filters[state->mag_img_filter];
          cfg.minify = agx_filters[state->min_img_filter];
          cfg.mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter);
@@ -7675,7 +7818,7 @@ agx_pack_g17_api_sampler(enum agx_chip chip, void *out,
       cfg.minimum_lod = state->min_lod;
       cfg.maximum_lod = state->max_lod;
       cfg.maximum_anisotropy =
-         util_next_power_of_two(MAX2(state->max_anisotropy, 1));
+         util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u));
       cfg.magnify = agx_filters[state->mag_img_filter];
       cfg.minify = agx_filters[state->min_img_filter];
       cfg.mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter);
@@ -7704,7 +7847,7 @@ agx_native_sampler_state(const struct pipe_sampler_state *state,
       .minimum_lod = state->min_lod,
       .maximum_lod = state->max_lod,
       .maximum_anisotropy =
-         util_next_power_of_two(MAX2(state->max_anisotropy, 1)),
+         util_next_power_of_two(CLAMP(state->max_anisotropy, 1u, 16u)),
       .magnify = agx_filters[state->mag_img_filter],
       .minify = agx_filters[state->min_img_filter],
       .mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter),
@@ -13895,7 +14038,8 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
       .min_z_raw = fui(minz), .max_z_raw = fui(maxz),
    };
    struct agx_ppp_hal300_scissor_record scissor;
-   if (maxx > UINT16_MAX || maxy > UINT16_MAX ||
+   if (minx > UINT16_MAX || miny > UINT16_MAX ||
+       maxx > UINT16_MAX || maxy > UINT16_MAX ||
        !agx_ppp_hal300_scissor_record_pack(dev->chip, &scissor_fields, &scissor))
       return false;
    /* As on AGX2: twice the units, the slope scale and the clamp. The
@@ -13919,12 +14063,15 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
        !agx_ppp_hal300_depth_bias_scissor_bases_pack(dev->chip, &base_fields, &bases))
       return false;
 
-   uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
-   agx_pack(region_clip, REGION_CLIP, cfg) {
+   const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx, 1u), 32u), 512u);
+   const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy, 1u), 32u), 512u);
+   struct agx_region_clip_packed region_clip;
+   agx_pack(&region_clip, REGION_CLIP, cfg) {
       cfg.enable = true;
-      cfg.min_x = minx / 32; cfg.min_y = miny / 32;
-      cfg.max_x = DIV_ROUND_UP(MAX2(maxx, 1), 32);
-      cfg.max_y = DIV_ROUND_UP(MAX2(maxy, 1), 32);
+      cfg.min_x = MIN2(minx / 32u, max_x - 1u);
+      cfg.min_y = MIN2(miny / 32u, max_y - 1u);
+      cfg.max_x = max_x;
+      cfg.max_y = max_y;
    }
    struct agx_ppp_viewport_payload_fields viewport_fields = {
       .viewport_count = 1,
@@ -13936,10 +14083,10 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
          .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
       },
    };
-   memcpy(&viewport_fields.region_clip_raw[0], region_clip, sizeof(region_clip));
-   uint8_t control[AGX_VIEWPORT_CONTROL_LENGTH];
-   agx_pack(control, VIEWPORT_CONTROL, cfg) ;
-   memcpy(&viewport_fields.viewport_control_raw, control, sizeof(control));
+   memcpy(&viewport_fields.region_clip_raw[0], &region_clip, sizeof(region_clip));
+   struct agx_viewport_control_packed control;
+   agx_pack(&control, VIEWPORT_CONTROL, cfg) ;
+   memcpy(&viewport_fields.viewport_control_raw, &control, sizeof(control));
    struct agx_ppp_viewport_payload_core viewport;
    if (!agx_ppp_viewport_payload_core_pack(dev->chip, &viewport_fields, &viewport))
       return false;
@@ -14791,21 +14938,25 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
          .min_z_raw = fui(minz), .max_z_raw = fui(maxz),
       };
       struct agx_ppp_hal300_scissor_record scissor;
-      if (maxx > UINT16_MAX || maxy > UINT16_MAX ||
+      if (minx > UINT16_MAX || miny > UINT16_MAX ||
+          maxx > UINT16_MAX || maxy > UINT16_MAX ||
           !agx_ppp_hal300_scissor_record_pack(dev->chip, &scissor_fields, &scissor))
          return false;
       /* Native597 uploads consecutive 16-byte scissor records,
        * including each viewport's depth range. */
       memcpy(scissors + i * AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH,
              scissor.bytes, AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH);
-      uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
-      agx_pack(region_clip, REGION_CLIP, cfg) {
+      const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx, 1u), 32u), 512u);
+      const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy, 1u), 32u), 512u);
+      struct agx_region_clip_packed region_clip;
+      agx_pack(&region_clip, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = minx / 32; cfg.min_y = miny / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(maxx, 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(maxy, 1), 32);
+         cfg.min_x = MIN2(minx / 32u, max_x - 1u);
+         cfg.min_y = MIN2(miny / 32u, max_y - 1u);
+         cfg.max_x = max_x;
+         cfg.max_y = max_y;
       }
-      memcpy(&viewport_fields.region_clip_raw[i], region_clip, sizeof(region_clip));
+      memcpy(&viewport_fields.region_clip_raw[i], &region_clip, sizeof(region_clip));
       viewport_fields.viewports[i] = (struct agx_ppp_viewport_transform_raw){
          .translate_x = fui(vp->translate[0]), .scale_x = fui(vp->scale[0]),
          .translate_y = fui(vp->translate[1]), .scale_y = fui(vp->scale[1]),

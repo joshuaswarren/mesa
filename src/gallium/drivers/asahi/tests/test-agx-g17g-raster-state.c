@@ -7,6 +7,7 @@
  * compare rendered pixels.
  */
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -299,6 +300,236 @@ main(void)
    pass = linked->fragment_control.opaque[0] >> 29;
    printf("destination-only sRGB: pass=%u no_op=%u\n", pass, linked->no_op);
    CHECK(linked->no_op || pass == AGX_PASS_TYPE_TRANSLUCENT);
+
+   /* Regression checks: offscreen scissor extents beyond framebuffer/uint16
+    * bounds and non-finite/huge viewport coordinates must clamp cleanly without
+    * float-to-int UB, uint16 truncation, or REGION_CLIP pack aborts.
+    */
+   pipe->set_framebuffer_state(pipe, &framebuffer);
+   pipe->bind_blend_state(pipe, blend_state);
+   pipe->bind_rasterizer_state(pipe, scissored);
+   struct pipe_scissor_state offscreen_scissor = {
+      .minx = 100000, .miny = 100000, .maxx = 200000, .maxy = 200000,
+   };
+   pipe->set_scissor_states(pipe, 0, 1, &offscreen_scissor);
+   const struct expected_raster clamped_offscreen = {56, 64, 56, 64, 24, 0, 1};
+   draw_and_check(pipe, "offscreen scissor clamped", &clamped_offscreen);
+
+   struct pipe_viewport_state extreme_vp = {
+      .scale = {1e30f, 32.0f, 1.0f}, .translate = {32.0f, 32.0f, 0.0f},
+   };
+   pipe->set_viewport_states(pipe, 0, 1, &extreme_vp);
+   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+   {
+      struct agx_batch *ext_batch = agx_get_batch(agx_context(pipe));
+      const unsigned draws_before = ext_batch->draws;
+      struct pipe_draw_info ext_info = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias ext_draw = {.count = 3};
+      pipe->draw_vbo(pipe, &ext_info, 0, NULL, &ext_draw, 1);
+      CHECK(ext_batch->draws == draws_before + 1);
+   }
+
+   struct pipe_viewport_state nan_vp = {
+      .scale = {NAN, INFINITY, 1.0f}, .translate = {NAN, -INFINITY, 0.0f},
+   };
+   pipe->set_viewport_states(pipe, 0, 1, &nan_vp);
+   {
+      struct agx_batch *nan_batch = agx_get_batch(agx_context(pipe));
+      const unsigned draws_before = nan_batch->draws;
+      struct pipe_draw_info nan_info = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias nan_draw = {.count = 3};
+      pipe->draw_vbo(pipe, &nan_info, 0, NULL, &nan_draw, 1);
+      CHECK(nan_batch->draws == draws_before + 1);
+   }
+
+   /* Restore valid viewport/scissor before state-binding bounds checks. */
+   pipe->set_viewport_states(pipe, 0, 1, &viewport);
+   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+
+   /* Out-of-bounds state bindings, shift-width edges, non-zero sampler-view
+    * start slots, and invalid descriptor/vertex-element inputs.
+    */
+   struct agx_context *ctx = agx_context(pipe);
+
+   /* SSBO bounds & writable_bitmask masking beyond count. */
+   struct pipe_shader_buffer sb = {
+      .buffer = buffer, .buffer_offset = 0, .buffer_size = 16,
+   };
+   pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, 0, 1, &sb, 0xffu);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].ssbo_writable_mask == 0x1u);
+   pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, PIPE_MAX_SHADER_BUFFERS,
+                            1, &sb, 0x1u);
+   pipe->set_shader_buffers(pipe, MESA_SHADER_STAGES, 0, 1, &sb, 0x1u);
+   pipe->set_shader_buffers(pipe, MESA_SHADER_FRAGMENT, 0, 1, NULL, 0u);
+
+   /* Shader image bounds, shift-width guard, and invalid buffer-image format. */
+   pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 64, 1, 1, NULL);
+   pipe->set_shader_images(pipe, MESA_SHADER_STAGES, 0, 1, 0, NULL);
+   struct pipe_image_view bad_buf_img = {
+      .resource = buffer,
+      .format = PIPE_FORMAT_COUNT,
+      .u.buf.offset = 0,
+      .u.buf.size = 16,
+   };
+   pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &bad_buf_img);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].image_mask & 1u) == 0);
+   struct pipe_image_view bad_tex_img = {
+      .resource = texture,
+      .format = PIPE_FORMAT_COUNT,
+   };
+   pipe->set_shader_images(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &bad_tex_img);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].image_mask & 1u) == 0);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].images[0].resource == NULL);
+
+   /* Sampler state creation guards and out-of-range binding slots. */
+   CHECK(!pipe->create_sampler_state(pipe, NULL));
+   struct pipe_sampler_state bad_samp = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .border_color_format = PIPE_FORMAT_COUNT,
+   };
+   CHECK(!pipe->create_sampler_state(pipe, &bad_samp));
+   struct pipe_sampler_state hi_aniso = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .max_anisotropy = 31,
+   };
+   struct pipe_sampler_state max_aniso = hi_aniso;
+   max_aniso.max_anisotropy = 16;
+   struct agx_sampler_state *hi_aniso_so =
+      pipe->create_sampler_state(pipe, &hi_aniso);
+   struct agx_sampler_state *max_aniso_so =
+      pipe->create_sampler_state(pipe, &max_aniso);
+   CHECK(hi_aniso_so && max_aniso_so);
+   CHECK(memcmp(&hi_aniso_so->desc, &max_aniso_so->desc,
+                sizeof(hi_aniso_so->desc)) == 0);
+   CHECK(hi_aniso_so->native_packed == max_aniso_so->native_packed);
+   CHECK(memcmp(hi_aniso_so->native, max_aniso_so->native,
+                sizeof(hi_aniso_so->native)) == 0);
+   void *hi_aniso_state = hi_aniso_so;
+   pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, PIPE_MAX_SAMPLERS, 1,
+                             &hi_aniso_state);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_STAGES, 0, 1, &hi_aniso_state);
+   pipe->delete_sampler_state(pipe, max_aniso_so);
+   pipe->delete_sampler_state(pipe, hi_aniso_state);
+
+   /* Sampler view creation validation and non-zero start slot preservation. */
+   struct pipe_sampler_view sv_templ = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .target = PIPE_TEXTURE_2D,
+      .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z,
+      .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   CHECK(!pipe->create_sampler_view(pipe, NULL, &sv_templ));
+   CHECK(!pipe->create_sampler_view(pipe, texture, NULL));
+   struct pipe_sampler_view bad_sv_templ = sv_templ;
+   bad_sv_templ.format = PIPE_FORMAT_COUNT;
+   CHECK(!pipe->create_sampler_view(pipe, texture, &bad_sv_templ));
+
+   struct pipe_sampler_view *sv0 =
+      pipe->create_sampler_view(pipe, texture, &sv_templ);
+   struct pipe_sampler_view *sv1 =
+      pipe->create_sampler_view(pipe, other, &sv_templ);
+   CHECK(sv0 && sv1);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &sv0);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 1, 1, 0, &sv1);
+   CHECK(&ctx->stage[MESA_SHADER_FRAGMENT].textures[0]->base == sv0);
+   CHECK(&ctx->stage[MESA_SHADER_FRAGMENT].textures[1]->base == sv1);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].texture_count == 2);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT,
+                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 1, 0, &sv0);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 2, NULL);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].texture_count == 0);
+   pipe_sampler_view_reference(&sv0, NULL);
+   pipe_sampler_view_reference(&sv1, NULL);
+
+   /* Constant buffer, vertex buffer, viewport, scissor, framebuffer, and
+    * vertex-element bounds/format/NULL guards.
+    */
+   struct pipe_constant_buffer cb = {
+      .buffer = buffer, .buffer_offset = 0, .buffer_size = 16,
+   };
+   pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT,
+                             PIPE_MAX_CONSTANT_BUFFERS, &cb);
+   pipe->set_constant_buffer(pipe, MESA_SHADER_STAGES, 0, &cb);
+
+   struct pipe_vertex_buffer many_vbs[PIPE_MAX_ATTRIBS + 2];
+   memset(many_vbs, 0, sizeof(many_vbs));
+   many_vbs[0].buffer.resource = buffer;
+   pipe->set_vertex_buffers(pipe, PIPE_MAX_ATTRIBS + 2, many_vbs);
+   pipe->set_vertex_buffers(pipe, 1, &vertex_buffer);
+
+   pipe->set_viewport_states(pipe, AGX_MAX_VIEWPORTS, 1, &viewport);
+   pipe->set_viewport_states(pipe, 0, 1, NULL);
+   pipe->set_scissor_states(pipe, AGX_MAX_VIEWPORTS, 1, &scissor);
+   pipe->set_scissor_states(pipe, 0, 1, NULL);
+
+   struct pipe_framebuffer_state bad_fb = framebuffer;
+   bad_fb.nr_cbufs = PIPE_MAX_COLOR_BUFS + 1;
+   pipe->set_framebuffer_state(pipe, &bad_fb);
+   CHECK(ctx->framebuffer.nr_cbufs == 1);
+
+   /* 16384x16384 framebuffer with offscreen scissor (minx = maxx = 16384)
+    * must clamp REGION_CLIP::min_x/min_y to 511 (<= max_x - 1) without
+    * aborting agx_genxml_validate_bounds. */
+   struct pipe_framebuffer_state big_fb = {
+      .width = 16384,
+      .height = 16384,
+      .layers = 1,
+      .nr_cbufs = 0,
+   };
+   struct pipe_scissor_state offscreen_16k = {
+      .minx = 16384, .miny = 16384, .maxx = 16384, .maxy = 16384,
+   };
+   pipe->set_framebuffer_state(pipe, &big_fb);
+   pipe->bind_rasterizer_state(pipe, scissored);
+   pipe->set_scissor_states(pipe, 0, 1, &offscreen_16k);
+   {
+      struct agx_batch *big_batch = agx_get_batch(ctx);
+      const unsigned draws_before = big_batch->draws;
+      struct pipe_draw_info big_info = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias big_draw = {.count = 3};
+      pipe->draw_vbo(pipe, &big_info, 0, NULL, &big_draw, 1);
+      CHECK(big_batch->draws == draws_before + 1);
+   }
+   pipe->set_framebuffer_state(pipe, &framebuffer);
+   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+   pipe->bind_rasterizer_state(pipe, raster_state);
+
+   CHECK(!pipe->create_vertex_elements_state(pipe, AGX_MAX_ATTRIBS + 1,
+                                             elements));
+   CHECK(!pipe->create_vertex_elements_state(pipe, 1, NULL));
+   struct pipe_vertex_element bad_vbi_ve = {
+      .src_format = PIPE_FORMAT_R32_FLOAT,
+      .vertex_buffer_index = PIPE_MAX_ATTRIBS,
+      .src_stride = 4,
+   };
+   CHECK(!pipe->create_vertex_elements_state(pipe, 1, &bad_vbi_ve));
+   /* Zero-width channel format (PIPE_FORMAT_NONE: channel[0].size == 0) with
+    * non-zero src_offset must not underflow (chan_size - 1) and abort. */
+   struct pipe_vertex_element subbyte_ve = {
+      .src_offset = 4, .src_format = PIPE_FORMAT_NONE, .src_stride = 4,
+   };
+   void *subbyte_ve_state =
+      pipe->create_vertex_elements_state(pipe, 1, &subbyte_ve);
+   CHECK(subbyte_ve_state);
+   pipe->delete_vertex_elements_state(pipe, subbyte_ve_state);
+
+   CHECK(!pipe->create_blend_state(pipe, NULL));
+   CHECK(!pipe->create_depth_stencil_alpha_state(pipe, NULL));
+   CHECK(!pipe->create_rasterizer_state(pipe, NULL));
+   pipe->set_tess_state(pipe, NULL, NULL);
+   pipe->set_polygon_stipple(pipe, NULL);
 
    /* The shim rejects any cleanup submission. No GPU result is claimed. */
    pipe->bind_vs_state(pipe, NULL);
