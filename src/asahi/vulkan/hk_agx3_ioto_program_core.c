@@ -64,6 +64,8 @@ hk_agx3_g17p_rt0_tile_layout_supported(struct agx_tilebuffer_layout *tib)
    /* Spilled attachments are accessed by the fragment epilog in memory.
     * Validate only the in-tile targets here, retaining allocation and offsets. */
    for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if ((unsigned)physical.logical_format[rt] >= PIPE_FORMAT_COUNT)
+         return false;
       if (!physical.spilled[rt])
          continue;
       if (physical.logical_format[rt] == PIPE_FORMAT_NONE)
@@ -100,6 +102,9 @@ hk_agx3_g17p_rt0_tile_layout_supported(struct agx_tilebuffer_layout *tib)
 bool
 hk_agx3_format_needs_shader_resolve(enum pipe_format format)
 {
+   if ((unsigned)format >= PIPE_FORMAT_COUNT)
+      return true;
+
    /* A 32-bit float target's lane is stored raw, and resolving it on the
     * way out averages the bit patterns: an R32 or RG32 float view resolved
     * this way reads back values like 4e22 on an A18 Pro. Keep the samples
@@ -125,7 +130,8 @@ hk_agx3_g17p_direct_color_resolve_supported(
     * class), the EOT PBE uses raw R32_UINT and averages raw bit patterns
     * instead of packed float fields. Keep samples for shader resolve there;
     * chips with the own class (G17P) average accurately in EOT. */
-   if (!tib || hk_agx3_format_needs_shader_resolve(tib->logical_format[0]) ||
+   if (!tib || tib->logical_format[0] == PIPE_FORMAT_NONE ||
+       hk_agx3_format_needs_shader_resolve(tib->logical_format[0]) ||
        (tib->logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT &&
         !r11g11b10_own_class))
       return false;
@@ -186,6 +192,8 @@ hk_agx3_g17p_mixed_direct_color_resolve_supported(
        * intact. */
       if (t->format == PIPE_FORMAT_NONE ||
           t->view_format == PIPE_FORMAT_NONE ||
+          (unsigned)t->format >= PIPE_FORMAT_COUNT ||
+          (unsigned)t->view_format >= PIPE_FORMAT_COUNT ||
           hk_agx3_format_needs_shader_resolve(t->format) ||
           hk_agx3_format_needs_shader_resolve(t->view_format) ||
           t->format == PIPE_FORMAT_R11G11B10_FLOAT ||
@@ -231,6 +239,7 @@ hk_agx3_g17p_store_and_resolve_supported(
     * the PBE averages it). AVERAGE never applies to integer formats. */
    const enum pipe_format format = tib->logical_format[0];
    if (format == PIPE_FORMAT_NONE ||
+       (unsigned)format >= PIPE_FORMAT_COUNT ||
        hk_agx3_format_needs_shader_resolve(format) ||
        format == PIPE_FORMAT_R11G11B10_FLOAT ||
        util_format_is_pure_integer(format))
@@ -400,7 +409,8 @@ hk_agx3_g17p_indexed_storage_pointers(
    uint64_t pointers[4])
 {
    if (!heap || !pointers || !heap->texture_heap_va ||
-       !heap->sampler_heap_va || !heap->pbe_descriptor_set_va ||
+       heap->texture_heap_va > UINT64_MAX - 31 || !heap->sampler_heap_va ||
+       heap->sampler_heap_va > UINT64_MAX - 31 || !heap->pbe_descriptor_set_va ||
        !heap->write_control_va || (heap->write_control_va & 31) ||
        heap->write_control_va > UINT64_MAX - 31 ||
        (heap->pbe_offset_B & 7) != 0 ||
@@ -424,8 +434,11 @@ hk_agx3_g17p_root_range(uint16_t start_halfs, uint8_t set_count,
                         struct agx3_ioto_uniform_range *range)
 {
    const uint32_t size_halfs = 4 * (1 + (uint32_t)set_count);
-   if (!range || root_va == 0 || (start_halfs & 1) != 0 ||
-       set_count > HK_AGX3_G17P_MAX_ROOT_SETS || size_halfs * 2 > root_size_B)
+   const uint64_t size_bytes = (uint64_t)size_halfs * 2;
+   if (!range || root_va == 0 || (root_va & 3) != 0 ||
+       (start_halfs & 1) != 0 || set_count > HK_AGX3_G17P_MAX_ROOT_SETS ||
+       size_halfs > 512 || start_halfs > 512 - size_halfs ||
+       size_bytes > root_size_B || root_va > UINT64_MAX - (size_bytes - 1))
       return false;
 
    *range = (struct agx3_ioto_uniform_range){
@@ -451,7 +464,8 @@ hk_agx3_g17p_rodata_range(uint16_t base_halfs, uint16_t size_halfs,
 
    const uint64_t loaded_bytes = (uint64_t)loaded_halfs * 2;
    const uint64_t address = bo_va + offset_B;
-   if (loaded_bytes > bo_size_B - offset_B || (address & 3))
+   if (loaded_bytes > bo_size_B - offset_B || (address & 3) ||
+       address > UINT64_MAX - (loaded_bytes - 1))
       return false;
 
    *range = (struct agx3_ioto_uniform_range){
@@ -467,7 +481,8 @@ hk_agx3_g17p_fragment_blend_constants_range(
    uint16_t start_halfs, uint64_t blend_constants_va,
    struct agx3_ioto_uniform_range *range)
 {
-   if (!blend_constants_va || !range || (start_halfs & 1) != 0 ||
+   if (!blend_constants_va || !range || (blend_constants_va & 3) != 0 ||
+       blend_constants_va > UINT64_MAX - 15 || (start_halfs & 1) != 0 ||
        start_halfs > 512 - 8)
       return false;
 
