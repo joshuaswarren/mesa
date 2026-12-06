@@ -14,20 +14,26 @@ struct tensor_buffer {
 static nir_scalar
 scalar(nir_def *def)
 {
-   return nir_get_scalar(def, 0);
+   return def ? nir_get_scalar(def, 0) : (nir_scalar){0};
+}
+
+static nir_scalar
+chase_movs(nir_scalar s)
+{
+   return s.def ? nir_scalar_chase_movs(s) : (nir_scalar){0};
 }
 
 static bool
 imm_u32(nir_scalar s, uint32_t expected)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    return s.def && nir_scalar_is_const(s) && nir_scalar_as_uint(s) == expected;
 }
 
 static nir_alu_instr *
 alu(nir_scalar s, nir_op op)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!s.def)
       return NULL;
    nir_instr *instr = nir_def_instr(s.def);
@@ -40,27 +46,28 @@ alu(nir_scalar s, nir_op op)
 static nir_scalar
 arg(nir_scalar s, unsigned i)
 {
-   s = nir_scalar_chase_movs(s);
-   return nir_scalar_chase_alu_src(s, i);
+   s = chase_movs(s);
+   return (s.def && nir_scalar_is_alu(s)) ? nir_scalar_chase_alu_src(s, i)
+                                          : (nir_scalar){0};
 }
 
 static bool
 same(nir_scalar a, nir_scalar b)
 {
-   a = nir_scalar_chase_movs(a);
-   b = nir_scalar_chase_movs(b);
+   a = chase_movs(a);
+   b = chase_movs(b);
    return a.def && b.def && nir_scalar_equal(a, b);
 }
 
 static nir_scalar
 strip_zero_add(nir_scalar s)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    for (unsigned i = 0; i < 3 && alu(s, nir_op_iadd); ++i) {
       if (imm_u32(arg(s, 0), 0))
-         s = nir_scalar_chase_movs(arg(s, 1));
+         s = chase_movs(arg(s, 1));
       else if (imm_u32(arg(s, 1), 0))
-         s = nir_scalar_chase_movs(arg(s, 0));
+         s = chase_movs(arg(s, 0));
       else
          break;
    }
@@ -79,7 +86,7 @@ intr(nir_def *def, nir_intrinsic_op op)
 static nir_phi_instr *
 phi_of(nir_scalar s)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    return s.def && !s.comp && s.def->num_components == 1 &&
           nir_def_instr(s.def)->type == nir_instr_type_phi
              ? nir_instr_as_phi(nir_def_instr(s.def))
@@ -136,8 +143,8 @@ acyclic(const struct exec_list *list, unsigned depth)
 static bool
 is_coord_id(nir_scalar s, unsigned axis, unsigned local_size)
 {
-   s = nir_scalar_chase_movs(s);
-   if (!s.def || s.comp != axis)
+   s = chase_movs(s);
+   if (!s.def || s.comp != axis || s.def->bit_size != 32)
       return false;
    return intr(s.def, nir_intrinsic_load_global_invocation_id) ||
           (local_size == 1 && intr(s.def, nir_intrinsic_load_workgroup_id));
@@ -165,25 +172,34 @@ match_coord(nir_scalar s, unsigned axis, unsigned local_size)
 static bool
 match_push_any(nir_scalar s, uint16_t *off_out, uint16_t *range_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    nir_intrinsic_instr *op = intr(s.def, nir_intrinsic_load_push_constant);
    if (!op || op->def.bit_size != 32 || s.comp >= op->def.num_components ||
-       nir_intrinsic_access(op) != 0)
+       op->src[0].ssa->bit_size != 32 || nir_intrinsic_access(op) != 0)
       return false;
-   nir_scalar off_s = nir_scalar_chase_movs(scalar(op->src[0].ssa));
+   const int base_i = nir_intrinsic_base(op);
+   const int range_i = nir_intrinsic_range(op);
+   if (base_i < 0 || range_i < 0)
+      return false;
+   nir_scalar off_s = chase_movs(scalar(op->src[0].ssa));
    if (!off_s.def || !nir_scalar_is_const(off_s))
       return false;
-   const uint64_t off = (uint64_t)nir_intrinsic_base(op) +
-                        nir_scalar_as_uint(off_s) + (uint64_t)s.comp * 4u;
-   if ((off & 3) || off + 4 > HK_COMPUTE_OPT_PUSH_BYTES)
+   const uint64_t base = (uint64_t)base_i;
+   const uint64_t off_u = nir_scalar_as_uint(off_s);
+   const uint64_t comp_off = (uint64_t)s.comp * 4u;
+   if (base > HK_COMPUTE_OPT_PUSH_BYTES ||
+       off_u > HK_COMPUTE_OPT_PUSH_BYTES - base ||
+       comp_off > HK_COMPUTE_OPT_PUSH_BYTES - base - off_u)
+      return false;
+   const uint64_t off = base + off_u + comp_off;
+   if ((off & 3) || off > HK_COMPUTE_OPT_PUSH_BYTES - 4u)
       return false;
    if (off_out)
       *off_out = (uint16_t)off;
    if (range_out) {
-      uint64_t rng = MAX2((uint64_t)nir_intrinsic_base(op) + nir_intrinsic_range(op),
-                          off + 4);
-      if (rng > HK_COMPUTE_OPT_PUSH_BYTES)
-         rng = off + 4;
+      uint64_t rng = off + 4u;
+      if ((uint64_t)range_i <= HK_COMPUTE_OPT_PUSH_BYTES - base)
+         rng = MAX2(base + (uint64_t)range_i, rng);
       *range_out = (uint16_t)rng;
    }
    return true;
@@ -199,8 +215,9 @@ match_push_eq(nir_scalar s, uint16_t expected_off)
 static bool
 match_div(nir_scalar div, nir_scalar *num, nir_scalar *den)
 {
-   div = nir_scalar_chase_movs(div);
-   if (alu(div, nir_op_idiv) || alu(div, nir_op_udiv)) {
+   div = chase_movs(div);
+   if (div.def && div.def->bit_size == 32 &&
+       (alu(div, nir_op_idiv) || alu(div, nir_op_udiv))) {
       *num = arg(div, 0);
       *den = arg(div, 1);
       return true;
@@ -229,7 +246,9 @@ match_div_mul(nir_scalar prod, nir_scalar num, nir_scalar *den)
 static bool
 match_mod(nir_scalar rem, nir_scalar num, nir_scalar *den)
 {
-   rem = nir_scalar_chase_movs(rem);
+   rem = chase_movs(rem);
+   if (!rem.def || rem.def->bit_size != 32)
+      return false;
    if (alu(rem, nir_op_irem) || alu(rem, nir_op_imod) || alu(rem, nir_op_umod)) {
       if (!same(arg(rem, 0), num))
          return false;
@@ -251,7 +270,9 @@ match_mod(nir_scalar rem, nir_scalar num, nir_scalar *den)
 static bool
 match_short_or(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
+   if (!s.def || s.def->bit_size != 1)
+      return false;
    if (alu(s, nir_op_ior)) {
       *lhs = arg(s, 0);
       *rhs = arg(s, 1);
@@ -278,7 +299,7 @@ match_short_or(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
       }
    }
    nir_phi_instr *p = phi_of(s);
-   if (!p)
+   if (!p || exec_list_length(&p->srcs) != 2)
       return false;
    nir_cf_node *prev = nir_cf_node_prev(&p->instr.block->cf_node);
    nir_if *nif = as_if(prev);
@@ -287,6 +308,8 @@ match_short_or(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
    nir_scalar c = scalar(nif->condition.ssa);
    nir_scalar tv = phi_in(p, nir_if_last_then_block(nif));
    nir_scalar fv = phi_in(p, nir_if_last_else_block(nif));
+   if (!tv.def || !fv.def)
+      return false;
    if (alu(c, nir_op_inot) && same(fv, arg(c, 0))) {
       *lhs = arg(c, 0);
       *rhs = tv;
@@ -308,7 +331,9 @@ match_short_or(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
 static bool
 match_short_and(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
+   if (!s.def || s.def->bit_size != 1)
+      return false;
    if (alu(s, nir_op_iand)) {
       *lhs = arg(s, 0);
       *rhs = arg(s, 1);
@@ -328,7 +353,7 @@ match_short_and(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
       }
    }
    nir_phi_instr *p = phi_of(s);
-   if (!p)
+   if (!p || exec_list_length(&p->srcs) != 2)
       return false;
    nir_cf_node *prev = nir_cf_node_prev(&p->instr.block->cf_node);
    nir_if *nif = as_if(prev);
@@ -337,6 +362,8 @@ match_short_and(nir_scalar s, nir_scalar *lhs, nir_scalar *rhs)
    nir_scalar c = scalar(nif->condition.ssa);
    nir_scalar tv = phi_in(p, nir_if_last_then_block(nif));
    nir_scalar fv = phi_in(p, nir_if_last_else_block(nif));
+   if (!tv.def || !fv.def)
+      return false;
    if (same(fv, c) || imm_u32(fv, 0)) {
       *lhs = c;
       *rhs = tv;
@@ -351,10 +378,12 @@ static bool
 match_bound_cmp(nir_scalar s, bool want_in_bounds, const uint16_t ls[3],
                 unsigned *axis_out, nir_scalar *coord_out, nir_scalar *lim_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
+   if (!s.def || s.def->bit_size != 1)
+      return false;
    while (alu(s, nir_op_inot)) {
       want_in_bounds = !want_in_bounds;
-      s = nir_scalar_chase_movs(arg(s, 0));
+      s = chase_movs(arg(s, 0));
    }
    nir_scalar c = {0}, lim = {0};
    if (want_in_bounds) {
@@ -372,6 +401,8 @@ match_bound_cmp(nir_scalar s, bool want_in_bounds, const uint16_t ls[3],
          return false;
       }
    }
+   if (!c.def || !lim.def || c.def->bit_size != 32 || lim.def->bit_size != 32)
+      return false;
    if (match_coord(c, 0, ls[0])) {
       *axis_out = 0;
       *coord_out = strip_zero_add(c);
@@ -390,9 +421,9 @@ match_bound_cmp(nir_scalar s, bool want_in_bounds, const uint16_t ls[3],
 static bool
 is_bool_negation(nir_scalar a, nir_scalar b)
 {
-   a = nir_scalar_chase_movs(a);
-   b = nir_scalar_chase_movs(b);
-   if (!a.def || !b.def)
+   a = chase_movs(a);
+   b = chase_movs(b);
+   if (!a.def || !b.def || a.def->bit_size != 1 || b.def->bit_size != 1)
       return false;
    if (alu(a, nir_op_inot) && same(arg(a, 0), b))
       return true;
@@ -412,11 +443,11 @@ match_2d_guard(nir_if *branch, bool body_in_then, const uint16_t ls[3],
                nir_scalar *gx_out, nir_scalar *gy_out,
                nir_scalar *xlim_out, nir_scalar *ylim_out)
 {
-   nir_scalar cond = nir_scalar_chase_movs(scalar(branch->condition.ssa));
+   nir_scalar cond = chase_movs(scalar(branch->condition.ssa));
    bool in_bounds = body_in_then;
    while (alu(cond, nir_op_inot)) {
       in_bounds = !in_bounds;
-      cond = nir_scalar_chase_movs(arg(cond, 0));
+      cond = chase_movs(arg(cond, 0));
    }
 
    nir_scalar a = {0}, b = {0};
@@ -434,12 +465,14 @@ match_2d_guard(nir_if *branch, bool body_in_then, const uint16_t ls[3],
          matched = true;
       } else {
          nir_phi_instr *p = phi_of(cond);
-         nir_if *nif = p ? as_if(nir_cf_node_prev(&p->instr.block->cf_node)) : NULL;
+         nir_if *nif = (p && exec_list_length(&p->srcs) == 2)
+                          ? as_if(nir_cf_node_prev(&p->instr.block->cf_node))
+                          : NULL;
          if (nif) {
             nir_scalar c = scalar(nif->condition.ssa);
             nir_scalar tv = phi_in(p, nir_if_last_then_block(nif));
             nir_scalar fv = phi_in(p, nir_if_last_else_block(nif));
-            if (imm_u32(tv, 0) || is_bool_negation(c, tv)) {
+            if (tv.def && fv.def && (imm_u32(tv, 0) || is_bool_negation(c, tv))) {
                a = c;
                b = fv;
                a_in = false;
@@ -460,19 +493,21 @@ match_2d_guard(nir_if *branch, bool body_in_then, const uint16_t ls[3],
          matched = true;
       } else {
          nir_phi_instr *p = phi_of(cond);
-         nir_if *nif = p ? as_if(nir_cf_node_prev(&p->instr.block->cf_node)) : NULL;
+         nir_if *nif = (p && exec_list_length(&p->srcs) == 2)
+                          ? as_if(nir_cf_node_prev(&p->instr.block->cf_node))
+                          : NULL;
          if (nif) {
             nir_scalar c = scalar(nif->condition.ssa);
             nir_scalar tv = phi_in(p, nir_if_last_then_block(nif));
             nir_scalar fv = phi_in(p, nir_if_last_else_block(nif));
-            if (imm_u32(fv, 1) || is_bool_negation(c, fv)) {
+            if (tv.def && fv.def && (imm_u32(fv, 1) || is_bool_negation(c, fv))) {
                /* if (in_bounds_0) { y_oob } else { true / !in_bounds_0 } */
                a = c;
                b = tv;
                a_in = true;
                b_in = false;
                matched = true;
-            } else if (imm_u32(tv, 1) || same(tv, c)) {
+            } else if (tv.def && fv.def && (imm_u32(tv, 1) || same(tv, c))) {
                a = c;
                b = fv;
                a_in = false;
@@ -518,6 +553,8 @@ match_buffer_32(nir_intrinsic_instr *op, struct tensor_buffer *out,
    if (elem != glsl_float_type() && elem != glsl_int_type() &&
        elem != glsl_uint_type())
       return false;
+   if (d->arr.index.ssa->bit_size != 32 || d->arr.index.ssa->num_components != 1)
+      return false;
    *index = strip_zero_add(scalar(d->arr.index.ssa));
 
    d = nir_deref_instr_parent(d);
@@ -527,7 +564,7 @@ match_buffer_32(nir_intrinsic_instr *op, struct tensor_buffer *out,
                                          ? nir_deref_instr_parent(d)->type
                                          : NULL;
    if (!parent_t || !glsl_type_is_struct_or_ifc(parent_t) ||
-       glsl_get_struct_field_offset(parent_t, 0) > 0)
+       glsl_get_struct_field_offset(parent_t, 0) != 0)
       return false;
    if (glsl_get_explicit_stride(d->type) != 4)
       return false;
@@ -540,6 +577,7 @@ match_buffer_32(nir_intrinsic_instr *op, struct tensor_buffer *out,
       return false;
    nir_intrinsic_instr *res = intr(desc->src[0].ssa, nir_intrinsic_vulkan_resource_index);
    if (!res || nir_intrinsic_desc_type(res) != nir_descriptor_type_storage_buffer ||
+       res->src[0].ssa->bit_size != 32 ||
        !imm_u32(scalar(res->src[0].ssa), 0) ||
        res->def.num_components < 3 || res->def.num_components > 5)
       return false;
@@ -582,7 +620,7 @@ flatten_iadd(nir_scalar s, nir_scalar stop, nir_scalar *terms, unsigned *count,
 static bool
 match_mul_push(nir_scalar s, nir_scalar var, uint16_t *push_off, uint16_t *pb)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!alu(s, nir_op_imul))
       return false;
    nir_scalar a = strip_zero_add(arg(s, 0));
@@ -604,7 +642,7 @@ match_mul_push(nir_scalar s, nir_scalar var, uint16_t *push_off, uint16_t *pb)
 static bool
 match_push_or_mul2(nir_scalar s, uint16_t *off0, uint16_t *off1, uint16_t *pb)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    uint16_t r0 = 0, r1 = 0;
    if (match_push_any(s, off0, &r0)) {
       *off1 = UINT16_MAX;
@@ -623,7 +661,7 @@ match_push_or_mul2(nir_scalar s, uint16_t *off0, uint16_t *off1, uint16_t *pb)
 static bool
 strip_mul_push_eq(nir_scalar s, uint16_t push_off, nir_scalar *other_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!alu(s, nir_op_imul))
       return false;
    nir_scalar a = strip_zero_add(arg(s, 0));
@@ -646,7 +684,7 @@ static bool
 extract_mul_dim(nir_scalar s, nir_scalar xlim, uint16_t d0, uint16_t d1,
                 nir_scalar *row_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!alu(s, nir_op_imul))
       return false;
    nir_scalar a = strip_zero_add(arg(s, 0));
@@ -727,6 +765,8 @@ scan_simple_2d_copy(nir_shader *nir,
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
    nir_foreach_function_impl(other, nir) {
       if (other != impl)
          return false;
@@ -783,7 +823,7 @@ scan_simple_2d_copy(nir_shader *nir,
 
    if (!load || !store)
       return false;
-   nir_scalar val = nir_scalar_chase_movs(scalar(store->src[1].ssa));
+   nir_scalar val = chase_movs(scalar(store->src[1].ssa));
    if (val.def != &load->def || val.comp != 0)
       return false;
 
@@ -1056,18 +1096,18 @@ static bool
 match_floor_scale(nir_scalar s, nir_scalar coord, uint16_t *scale_off,
                   uint16_t *pb, unsigned *fmul_ctrl_out)
 {
-   s = nir_scalar_chase_movs(s);
-   if (!alu(s, nir_op_f2i32))
+   s = chase_movs(s);
+   if (!s.def || s.def->bit_size != 32 || !alu(s, nir_op_f2i32))
       return false;
-   nir_scalar fl = nir_scalar_chase_movs(arg(s, 0));
-   if (!alu(fl, nir_op_ffloor))
+   nir_scalar fl = chase_movs(arg(s, 0));
+   if (!fl.def || fl.def->bit_size != 32 || !alu(fl, nir_op_ffloor))
       return false;
-   nir_scalar mul_s = nir_scalar_chase_movs(arg(fl, 0));
+   nir_scalar mul_s = chase_movs(arg(fl, 0));
    nir_alu_instr *mul = alu(mul_s, nir_op_fmul);
-   if (!mul)
+   if (!mul || mul->def.bit_size != 32)
       return false;
-   nir_scalar a = nir_scalar_chase_movs(arg(mul_s, 0));
-   nir_scalar b = nir_scalar_chase_movs(arg(mul_s, 1));
+   nir_scalar a = chase_movs(arg(mul_s, 0));
+   nir_scalar b = chase_movs(arg(mul_s, 1));
    uint16_t off = 0, rng = 0;
    if (alu(a, nir_op_i2f32) && same(arg(a, 0), coord) &&
        match_push_any(b, &off, &rng)) {
@@ -1434,23 +1474,56 @@ build_concat_x_2d(const nir_shader *orig, struct tensor_buffer src,
       }
       nir_push_else(&b, v2_if);
       {
-         nir_def *x_cnt = nir_bcsel(&b, contig, x_lim, dim_q);
-         nir_if *ok = nir_push_if(&b, nir_iand(&b, nir_ult(&b, gx, x_cnt),
-                                                   nir_ult(&b, gy, y_lim)));
+         nir_if *contig_if = nir_push_if(&b, contig);
          {
-            nir_def *q_st = nir_bcsel(&b, contig, nir_imm_int(&b, 1), dst_sq);
-            nir_def *s_idx = nir_iadd(&b, nir_imul(&b, gy, x_cnt), gx);
-            nir_def *d_idx = nir_iadd(
-               &b, nir_iadd(&b, nir_imul(&b, gx, q_st), nir_imul(&b, gy, dst_sy)),
-               dst_ox);
-            emit_copy_n(&b, src, dst, s_idx, d_idx, 1);
+            nir_if *ok = nir_push_if(&b, nir_iand(&b, nir_ult(&b, gx, x_lim),
+                                                      nir_ult(&b, gy, y_lim)));
+            {
+               nir_def *s_idx = nir_iadd(&b, nir_imul(&b, gy, x_lim), gx);
+               nir_def *d_idx =
+                  nir_iadd(&b, nir_iadd(&b, gx, nir_imul(&b, gy, dst_sy)), dst_ox);
+               emit_copy_n(&b, src, dst, s_idx, d_idx, 1);
+            }
+            nir_pop_if(&b, ok);
          }
-         nir_pop_if(&b, ok);
+         nir_push_else(&b, contig_if);
+         {
+            /* Unaligned strided dim_c in {1, 2, 4}: each thread owns one q
+             * slice (gx < dim_q) and must copy all dim_c elements. */
+            nir_if *ok = nir_push_if(&b, nir_iand(&b, nir_ult(&b, gx, dim_q),
+                                                      nir_ult(&b, gy, y_lim)));
+            {
+               nir_def *s_base =
+                  nir_imul(&b, nir_iadd(&b, nir_imul(&b, gy, dim_q), gx), dim_c);
+               nir_def *d_base =
+                  nir_iadd(&b,
+                           nir_iadd(&b, nir_imul(&b, gx, dst_sq),
+                                    nir_imul(&b, gy, dst_sy)),
+                           dst_ox);
+               nir_variable *r_var =
+                  nir_local_variable_create(impl, glsl_uint_type(), "concat_r");
+               nir_store_var(&b, r_var, nir_imm_int(&b, 0), 1);
+               nir_loop *loop = nir_push_loop(&b);
+               {
+                  nir_def *r = nir_load_var(&b, r_var);
+                  nir_if *done = nir_push_if(&b, nir_uge(&b, r, dim_c));
+                  nir_jump(&b, nir_jump_break);
+                  nir_pop_if(&b, done);
+                  emit_copy_n(&b, src, dst, nir_iadd(&b, s_base, r),
+                              nir_iadd(&b, d_base, r), 1);
+                  nir_store_var(&b, r_var, nir_iadd_imm(&b, r, 1), 1);
+               }
+               nir_pop_loop(&b, loop);
+            }
+            nir_pop_if(&b, ok);
+         }
+         nir_pop_if(&b, contig_if);
       }
       nir_pop_if(&b, v2_if);
    }
    nir_pop_if(&b, v4_if);
 
+   nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
    nir_shader_gather_info(nir, impl);
    return nir;
@@ -1815,6 +1888,8 @@ hk_nir_match_and_build_tensor_op(const struct nir_shader *orig,
                                  struct nir_shader **alt_primary_out,
                                  struct nir_shader **alt_secondary_out)
 {
+   if (!info_out || !alt_primary_out || !alt_secondary_out)
+      return false;
    *alt_primary_out = NULL;
    *alt_secondary_out = NULL;
    memset(info_out, 0, sizeof(*info_out));
@@ -1886,16 +1961,20 @@ output_store_element(nir_def *addr, unsigned set, unsigned binding)
       return NULL;
    nir_deref_instr *el = nir_src_as_deref(ba->src[0]);
    if (!el || el->deref_type != nir_deref_type_array ||
-       el->arr.index.ssa->bit_size != 32)
+       el->arr.index.ssa->bit_size != 32 ||
+       el->arr.index.ssa->num_components != 1)
       return NULL;
    nir_deref_instr *cast = nir_deref_instr_parent(el);
-   if (!cast || cast->deref_type != nir_deref_type_cast)
+   if (!cast || cast->deref_type != nir_deref_type_cast ||
+       cast->cast.ptr_stride != 0)
       return NULL;
    nir_intrinsic_instr *desc = intr(cast->parent.ssa, nir_intrinsic_load_vulkan_descriptor);
    if (!desc || nir_intrinsic_desc_type(desc) != nir_descriptor_type_storage_buffer)
       return NULL;
    nir_intrinsic_instr *res = intr(desc->src[0].ssa, nir_intrinsic_vulkan_resource_index);
    if (!res || nir_intrinsic_desc_type(res) != nir_descriptor_type_storage_buffer ||
+       res->src[0].ssa->bit_size != 32 ||
+       !imm_u32(scalar(res->src[0].ssa), 0) ||
        nir_intrinsic_desc_set(res) != set || nir_intrinsic_binding(res) != binding)
       return NULL;
    const unsigned stride = nir_deref_instr_array_stride(el);
@@ -1922,14 +2001,47 @@ hk_nir_apply_gemm_fadd(struct nir_shader *nir,
                         dual_write == HK_COMPUTE_PAIR_DUAL_FADD_COPY_INPLACE;
    const bool has_copy = dual_write == HK_COMPUTE_PAIR_DUAL_FADD_COPY_INPLACE ||
                          dual_write == HK_COMPUTE_PAIR_DUAL_FADD_COPY_OUT;
-   const uint32_t dual_off = hk_dual_write_push_offset(info->push_bytes);
    const uint32_t extra = has_copy ? sizeof(struct hk_dual_fadd_push)
                                    : (inplace ? 8u : 16u);
-   if (dual_off + extra > 256u)
+   if (info->push_bytes > 256u)
+      return false;
+   const uint32_t dual_off = hk_dual_write_push_offset(info->push_bytes);
+   if (dual_off > 256u || extra > 256u - dual_off)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   /* Validate all store_global instructions before mutating NIR so any
+    * rejection leaves the shader completely untouched. */
+   unsigned total_stores = 0;
+   nir_foreach_block(block, impl) {
+      unsigned nstores = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_global)
+            continue;
+         if (nstores >= 16)
+            return false;
+         if (!output_store_element(st->src[1].ssa, info->output.set,
+                                   info->output.binding))
+            return false;
+         nir_def *val = st->src[0].ssa;
+         const unsigned comps = val->num_components;
+         if (val->bit_size != 32 || (comps != 1 && comps != 2 && comps != 4) ||
+             nir_intrinsic_write_mask(st) != BITFIELD_MASK(comps))
+            return false;
+         nstores++;
+      }
+      total_stores += nstores;
+   }
+   if (!total_stores)
       return false;
 
    const uint16_t pb = (uint16_t)MAX2((uint32_t)nir->num_uniforms, dual_off + extra);
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
 
    /* The residual and destination addresses are push constants, as in every
@@ -1951,7 +2063,6 @@ hk_nir_apply_gemm_fadd(struct nir_shader *nir,
          : NULL;
 
    const enum gl_access_qualifier read = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
-   unsigned transformed = 0;
 
    nir_foreach_block(block, impl) {
       nir_intrinsic_instr *stores[16];
@@ -1962,16 +2073,6 @@ hk_nir_apply_gemm_fadd(struct nir_shader *nir,
          nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
          if (st->intrinsic != nir_intrinsic_store_global)
             continue;
-         if (nstores >= ARRAY_SIZE(stores))
-            return false;
-         if (!output_store_element(st->src[1].ssa, info->output.set,
-                                   info->output.binding))
-            return false;
-         nir_def *val = st->src[0].ssa;
-         const unsigned comps = val->num_components;
-         if (val->bit_size != 32 || (comps != 1 && comps != 2 && comps != 4) ||
-             nir_intrinsic_write_mask(st) != BITFIELD_MASK(comps))
-            return false;
          stores[nstores++] = st;
       }
       if (!nstores)
@@ -2050,17 +2151,13 @@ hk_nir_apply_gemm_fadd(struct nir_shader *nir,
                              .access = ACCESS_NON_READABLE);
          }
       }
-
-      transformed += nstores;
    }
-
-   if (!transformed)
-      return false;
 
    nir->num_uniforms = pb;
    const char *suffix = has_copy ? (inplace ? "_fadd_in_dcopy" : "_fadd_out_dcopy")
                                  : (inplace ? "_fadd_in" : "_fadd_out");
    nir->info.name = ralloc_asprintf(nir, "%s%s", nir->info.name ? nir->info.name : "gemm", suffix);
+   nir_progress(true, impl, nir_metadata_control_flow);
    nir_opt_dce(nir);
    nir_shader_gather_info(nir, impl);
    return true;
