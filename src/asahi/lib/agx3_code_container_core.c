@@ -60,15 +60,15 @@ agx3_build_m5_container_lead(void *image, size_t capacity, unsigned clusters)
    };
    uint8_t *bytes = image;
    memset(bytes, 0, size);
-   bytes[0] = size;
-   bytes[1] = size >> 8;
+   for (unsigned i = 0; i < sizeof(uint32_t); ++i)
+      bytes[i] = (uint8_t)(size >> (8 * i));
    for (size_t i = 0x40; i < size; i += 2)
       bytes[i] = 0x06;
    /* One helper table per cluster for each of the two stage groups, from
     * the first group's offset (agx3_m5_container_group_offset()). */
    const uint32_t first = agx3_m5_container_group_offset(clusters, false);
    for (unsigned table = 0; table < 2 * clusters; ++table) {
-      uint8_t *base = bytes + first + table * 0x100;
+      uint8_t *base = bytes + first + (size_t)table * 0x100u;
       for (unsigned i = 0; i < sizeof(helpers) / sizeof(helpers[0]); ++i) {
          uint8_t *record = base + i * 16;
          memset(record, 0, 10);

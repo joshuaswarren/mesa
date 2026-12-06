@@ -3,6 +3,7 @@
 #include "agx3_code_container_core.h"
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
@@ -55,6 +56,34 @@ int main(void)
       CHECK(!memcmp(four + 0x400, four + table * 0x100, 0x100));
    CHECK(!memcmp(four + 0x400, bytes + 0x100, 0x100));
    CHECK(four[0xc40] == 0xa5);
+   /* Wide cluster counts whose lead size exceeds 64 KiB must encode all four
+    * bytes of the 32-bit LE lead size header (86 -> 0x10240, 256 -> 0x30040). */
+   const unsigned wide_cases[] = {86, 256};
+   for (unsigned ci = 0; ci < sizeof(wide_cases) / sizeof(wide_cases[0]); ++ci) {
+      const unsigned clusters = wide_cases[ci];
+      const size_t size = (size_t)clusters * 0x300u + 0x40u;
+      uint8_t *wide = malloc(size + 1);
+      CHECK(wide != NULL);
+      memset(wide, 0xa5, size + 1);
+      CHECK(!agx3_build_m5_container_lead(wide, size - 1, clusters));
+      CHECK(agx3_build_m5_container_lead(wide, size + 1, clusters));
+      const uint8_t expect_hdr[4] = {
+         (uint8_t)size,
+         (uint8_t)(size >> 8),
+         (uint8_t)(size >> 16),
+         (uint8_t)(size >> 24),
+      };
+      CHECK(!memcmp(wide, expect_hdr, sizeof(expect_hdr)));
+      const size_t first = agx3_m5_container_group_offset(clusters, false);
+      CHECK(first == (size_t)clusters * 0x100u);
+      CHECK(!memcmp(wide + first, bytes + 0x100, 0x100));
+      CHECK(!memcmp(wide + first + (size_t)(2u * clusters - 1u) * 0x100u,
+                    bytes + 0x100, 0x100));
+      CHECK(wide[size] == 0xa5);
+      free(wide);
+   }
+   CHECK(!agx3_build_m5_container_lead(bytes, sizeof(bytes),
+                                       (UINT32_MAX - 0x40u) / 0x300u + 1u));
    struct agx_m5_va_layout layout;
    CHECK(agx_m5_va_layout(UINT64_C(0x100000000), UINT64_C(0x20000000000),
                           0, AGX_M5_SHADER_BASE, &layout));
