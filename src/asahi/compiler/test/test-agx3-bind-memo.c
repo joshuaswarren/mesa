@@ -18,6 +18,7 @@
  */
 
 #include <dirent.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -210,6 +211,64 @@ check_other_mnemonic(void)
                                      matched_ep, (int)matched_ep, 0, false, kv,
                                      nkv, NULL, 0, capped_out, &capped_len))
          fail("ep_range ignored skip_ep", "ep_range", 0, sample_mnemonic);
+
+      /* Out-of-range encoding points must fail closed instead of truncating
+       * modulo 256 into a real encoding point or polluting the memo table. */
+      checks++;
+      if (agx3_bind_form_size(enc, sample_mnemonic, (int)matched_ep) != loop_len)
+         fail("form_size differed from matched ep length", "ep_bounds", 0,
+              sample_mnemonic);
+
+      checks++;
+      if (agx3_bind_form_size(enc, sample_mnemonic, (int)matched_ep + 256) != 0 ||
+          agx3_bind_form_size(enc, sample_mnemonic, (int)matched_ep - 256) != 0 ||
+          agx3_bind_form_size(enc, sample_mnemonic, AGX3_BIND_APPLE_ORDER) != 0)
+         fail("form_size truncated out-of-range ep", "ep_bounds", 0,
+              sample_mnemonic);
+
+      checks++;
+      if (agx3_bind_compose(enc, sample_mnemonic, (int)matched_ep + 256, kv,
+                            nkv, NULL, 0, capped_out, &capped_len) ||
+          agx3_bind_compose(enc, sample_mnemonic, (int)matched_ep - 256, kv,
+                            nkv, NULL, 0, capped_out, &capped_len))
+         fail("compose truncated out-of-range ep", "ep_bounds", 0,
+              sample_mnemonic);
+
+      checks++;
+      if (agx3_bind_compose_ep_range(enc, sample_mnemonic, matched_ep + 256u,
+                                     matched_ep + 256u, -1, 0, false, kv, nkv,
+                                     NULL, 0, capped_out, &capped_len) ||
+          agx3_bind_compose_ep_range(enc, sample_mnemonic, 0, 256u, -1, 0,
+                                     false, kv, nkv, NULL, 0, capped_out,
+                                     &capped_len))
+         fail("ep_range accepted out-of-range ep", "ep_bounds", 0,
+              sample_mnemonic);
+
+      /* Non-zero baseline/override counts with NULL pointers must fail closed
+       * without dereferencing NULL or dirtying the thread-local scratch array. */
+      checks++;
+      if (agx3_bind_compose(enc, sample_mnemonic, (int)matched_ep, NULL, 1,
+                            NULL, 0, capped_out, &capped_len) ||
+          agx3_bind_compose(enc, sample_mnemonic, (int)matched_ep, kv, nkv,
+                            NULL, 1, capped_out, &capped_len) ||
+          agx3_bind_compose_ep_range(enc, sample_mnemonic, matched_ep,
+                                     matched_ep, -1, 0, false, NULL, 1, NULL, 0,
+                                     capped_out, &capped_len) ||
+          agx3_bind_compose_ep_range(enc, sample_mnemonic, matched_ep,
+                                     matched_ep, -1, 0, false, kv, nkv, NULL, 1,
+                                     capped_out, &capped_len))
+         fail("accepted NULL field array with nonzero count", "null_fields", 0,
+              sample_mnemonic);
+
+      checks++;
+      if (agx3_bind_compose_ep_range(enc, sample_mnemonic, UINT_MAX, UINT_MAX,
+                                     -1, 0, false, kv, nkv, NULL, 0,
+                                     capped_out, &capped_len))
+         fail("ep_range accepted UINT_MAX ep", "ep_bounds", 0, sample_mnemonic);
+
+      /* Scratch buffer remains clean after refused NULL/out-of-range calls. */
+      bind_compare(enc, sample_mnemonic, (int)matched_ep, kv, nkv, loop_out,
+                   loop_len, "post-refusal", 0);
    }
 
    checks++;
