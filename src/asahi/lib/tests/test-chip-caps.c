@@ -192,16 +192,16 @@ test_pbe_queued_buffer_copy(void)
    }
 }
 
-/* AGX_CAP_GEN9_INTERCHANGE is enabled on G15S, G16G, and G17P without
- * widening AGX_CAP_GEN9_2D_COMPRESSION (2D depth compression) beyond G17P. */
+/* AGX_CAP_GEN9_INTERCHANGE is enabled on G15G, G15S, G16G, and G17P without
+ * widening AGX_CAP_GEN9_2D_COMPRESSION (2D depth compression). */
 static void
 test_gen9_interchange(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_INTERCHANGE) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_2D_COMPRESSION) ==
                     (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
