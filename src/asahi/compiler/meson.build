@@ -237,7 +237,8 @@ libagx3_compose = static_library(
 libasahi_compiler = static_library(
   'asahi_compiler',
   [libasahi_agx_files, agx_opcodes_c, agx_nir_algebraic_c],
-  dependencies: [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil, idep_libagx],
+  dependencies: [idep_nir, idep_agx_pack, idep_agx_opcodes_h, idep_agx_builder_h,
+                 idep_mesautil, idep_libagx],
   link_with : [libagx3_compose, libagx2_disasm, libagx3b_disasm, libagx3c_disasm,
                libagx3d_disasm],
   c_args : [no_override_init_args, '-Wno-c2x-extensions',

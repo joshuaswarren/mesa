@@ -70,6 +70,7 @@ struct Agx2BufferEvaluator {
    nir_block *previous = nullptr;
 
    struct agx_texture_packed desc = {};
+   struct agx_pbe_packed pbe_desc = {};
    uint32_t coord_input = 0;
 
    unsigned raw_reads = 0;
@@ -77,6 +78,12 @@ struct Agx2BufferEvaluator {
    unsigned tex_reads = 0;
    uint32_t last_tex_x = 0;
    uint32_t last_tex_y = 0;
+   unsigned img_loads = 0;
+   uint32_t last_img_load_x = 0;
+   uint32_t last_img_load_y = 0;
+   unsigned img_stores = 0;
+   uint32_t last_img_store_x = 0;
+   uint32_t last_img_store_y = 0;
 
    static uint32_t data_word(uint64_t word_index)
    {
@@ -95,10 +102,18 @@ struct Agx2BufferEvaluator {
       EXPECT_GE(addr, DESC_ADDR);
       uint64_t off = addr - DESC_ADDR;
       unsigned bytes = bit_size / 8;
-      EXPECT_LE(off + bytes, sizeof(desc));
-      uint64_t v = 0;
-      if (off + bytes <= sizeof(desc))
+      if (off + bytes <= sizeof(desc)) {
+         uint64_t v = 0;
          memcpy(&v, reinterpret_cast<const uint8_t *>(&desc) + off, bytes);
+         return v;
+      }
+      EXPECT_GE(off, AGX_TEXTURE_LENGTH);
+      uint64_t pbe_off = off - AGX_TEXTURE_LENGTH;
+      EXPECT_LE(pbe_off + bytes, sizeof(pbe_desc));
+      uint64_t v = 0;
+      if (pbe_off + bytes <= sizeof(pbe_desc))
+         memcpy(&v, reinterpret_cast<const uint8_t *>(&pbe_desc) + pbe_off,
+                bytes);
       return v;
    }
 
@@ -171,6 +186,8 @@ struct Agx2BufferEvaluator {
                ADD_FAILURE() << "Unhandled ALU op " << nir_op_infos[alu->op].name;
             }
          }
+      } else if (instr->type == nir_instr_type_undef) {
+         def = &nir_instr_as_undef(instr)->def;
       } else if (instr->type == nir_instr_type_phi) {
          nir_phi_instr *phi = nir_instr_as_phi(instr);
          def = &phi->def;
@@ -202,12 +219,29 @@ struct Agx2BufferEvaluator {
             result[0] = coord_input;
             break;
          case nir_intrinsic_load_from_texture_handle_agx:
-            result[0] = DESC_ADDR;
+            result[0] = DESC_ADDR + scalar(intr->src[0].ssa);
+            break;
+         case nir_intrinsic_bindless_image_load:
+            EXPECT_EQ(nir_intrinsic_image_dim(intr), GLSL_SAMPLER_DIM_2D);
+            last_img_load_x = uint32_t(scalar(intr->src[1].ssa, 0));
+            last_img_load_y = uint32_t(scalar(intr->src[1].ssa, 1));
+            ++img_loads;
+            result = {last_img_load_x, last_img_load_y, 0, 0};
+            break;
+         case nir_intrinsic_bindless_image_store:
+            EXPECT_EQ(nir_intrinsic_image_dim(intr), GLSL_SAMPLER_DIM_2D);
+            last_img_store_x = uint32_t(scalar(intr->src[1].ssa, 0));
+            last_img_store_y = uint32_t(scalar(intr->src[1].ssa, 1));
+            ++img_stores;
+            break;
+         case nir_intrinsic_fence_pbe_to_tex_agx:
+         case nir_intrinsic_fence_mem_to_tex_agx:
             break;
          case nir_intrinsic_load_global_constant:
          case nir_intrinsic_load_global: {
             uint64_t addr = scalar(intr->src[0].ssa);
-            if (addr >= DESC_ADDR && addr < DESC_ADDR + sizeof(desc)) {
+            if (addr >= DESC_ADDR &&
+                addr < DESC_ADDR + AGX_TEXTURE_LENGTH + sizeof(pbe_desc)) {
                unsigned step = intr->def.bit_size / 8;
                for (unsigned c = 0; c < intr->def.num_components; ++c)
                   result[c] = read_desc(addr + c * step, intr->def.bit_size);
@@ -409,4 +443,135 @@ TEST(Agx2TexelBuffer, NonRgb32StillAppliesTailOffsetAndRowWrap)
    }
 
    ralloc_free(b.shader);
+}
+
+TEST(Agx2TexelBuffer, StorageTexelBufferLoadAndStoreBounds)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_storage_texel_buffer");
+   nir_def *coord = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *val = nir_bindless_image_load(
+      &b, 4, 32, zero, nir_pad_vec4(&b, coord), zero, zero,
+      .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT);
+   nir_bindless_image_store(
+      &b, nir_imm_int(&b, AGX_TEXTURE_LENGTH),
+      nir_pad_vec4(&b, coord), zero, val, zero,
+      .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+      .src_type = nir_type_uint32);
+   lower_agx2_buffer_shader(b.shader);
+
+   const uint32_t elements = 100000;
+   const uint32_t load_tail_el = 3;
+   const uint32_t store_tail_el = 5;
+
+   /* Large view (> 0xFFF0 = 65520 elements): OOB must remap to -1 ->
+    * (16383, 262143) after adding the descriptor's tail offset, never to
+    * 0xFFF0 (which lies in bounds at row 3) and never wrapping -1 + tail back
+    * into the view. Use distinct tail offsets for texture vs PBE so a store
+    * reading the wrong descriptor's tail fails. */
+   for (uint32_t x : {0u, 65520u, elements - 1, elements, UINT32_MAX}) {
+      Agx2BufferEvaluator eval;
+      pack_agx2_buffer_desc(&eval.desc, AGX_CHANNELS_R32,
+                            Agx2BufferEvaluator::DATA_BASE, elements,
+                            load_tail_el, 4);
+      struct AGX_PBE pbe = {AGX_PBE_header};
+      pbe.dimension = AGX_TEXTURE_DIMENSION_2D;
+      pbe.layout = AGX_LAYOUT_LINEAR;
+      pbe.channels = AGX_CHANNELS_R32;
+      pbe.type = AGX_TEXTURE_TYPE_UINT;
+      pbe.buffer = Agx2BufferEvaluator::DATA_BASE;
+      pbe.buffer_offset_sw = store_tail_el;
+      pbe.width = AGX_TEXTURE_BUFFER_WIDTH;
+      pbe.height =
+         DIV_ROUND_UP(elements + store_tail_el, AGX_TEXTURE_BUFFER_WIDTH);
+      pbe.stride = AGX_TEXTURE_BUFFER_WIDTH * 4 - 4;
+      pbe.layers = 1;
+      pbe.levels = 1;
+      AGX_PBE_pack(eval.pbe_desc.opaque, &pbe);
+
+      eval.coord_input = x;
+      eval.eval_list(&nir_shader_get_entrypoint(b.shader)->body);
+
+      EXPECT_EQ(eval.img_loads, 1u);
+      EXPECT_EQ(eval.img_stores, 1u);
+      if (x < elements) {
+         uint32_t load_eff = x + load_tail_el;
+         uint32_t store_eff = x + store_tail_el;
+         EXPECT_EQ(eval.last_img_load_x, load_eff % AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_load_y, load_eff / AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_store_x, store_eff % AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_store_y, store_eff / AGX_TEXTURE_BUFFER_WIDTH);
+      } else {
+         EXPECT_EQ(eval.last_img_load_x, UINT32_MAX % AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_load_y, UINT32_MAX / AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_store_x, UINT32_MAX % AGX_TEXTURE_BUFFER_WIDTH);
+         EXPECT_EQ(eval.last_img_store_y, UINT32_MAX / AGX_TEXTURE_BUFFER_WIDTH);
+      }
+   }
+
+   /* Null descriptor (AGX_ZERO_PAGE_ADDRESS) reports size 0 -> OOB for both
+    * load and store. */
+   {
+      Agx2BufferEvaluator eval;
+      struct AGX_TEXTURE null_tex = {AGX_TEXTURE_header};
+      null_tex.layout = AGX_LAYOUT_TWIDDLED;
+      null_tex.channels = AGX_CHANNELS_R8;
+      null_tex.type = AGX_TEXTURE_TYPE_UNORM;
+      null_tex.address = AGX_ZERO_PAGE_ADDRESS;
+      AGX_TEXTURE_pack(eval.desc.opaque, &null_tex);
+      eval.coord_input = 0;
+      eval.eval_list(&nir_shader_get_entrypoint(b.shader)->body);
+      EXPECT_EQ(eval.img_loads, 1u);
+      EXPECT_EQ(eval.img_stores, 1u);
+      EXPECT_EQ(eval.last_img_load_x, UINT32_MAX % AGX_TEXTURE_BUFFER_WIDTH);
+      EXPECT_EQ(eval.last_img_load_y, UINT32_MAX / AGX_TEXTURE_BUFFER_WIDTH);
+      EXPECT_EQ(eval.last_img_store_x, UINT32_MAX % AGX_TEXTURE_BUFFER_WIDTH);
+      EXPECT_EQ(eval.last_img_store_y, UINT32_MAX / AGX_TEXTURE_BUFFER_WIDTH);
+   }
+
+   ralloc_free(b.shader);
+
+   /* ACCESS_IN_BOUNDS on an AGX2 store must skip the bounds check while still
+    * applying the PBE software tail offset (distinct from the texture tail). */
+   {
+      nir_builder ib = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_image_buffer_in_bounds");
+      nir_def *coord = nir_channel(&ib, nir_load_global_invocation_id(&ib, 32), 0);
+      nir_def *zero = nir_imm_int(&ib, 0);
+      nir_bindless_image_store(
+         &ib, nir_imm_int(&ib, AGX_TEXTURE_LENGTH),
+         nir_pad_vec4(&ib, coord), zero, nir_imm_ivec4(&ib, 7, 0, 0, 0), zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_IN_BOUNDS, .src_type = nir_type_uint32);
+      lower_agx2_buffer_shader(ib.shader);
+
+      Agx2BufferEvaluator eval;
+      pack_agx2_buffer_desc(&eval.desc, AGX_CHANNELS_R32,
+                            Agx2BufferEvaluator::DATA_BASE, elements,
+                            load_tail_el, 4);
+
+      struct AGX_PBE pbe = {AGX_PBE_header};
+      pbe.dimension = AGX_TEXTURE_DIMENSION_2D;
+      pbe.layout = AGX_LAYOUT_LINEAR;
+      pbe.channels = AGX_CHANNELS_R32;
+      pbe.type = AGX_TEXTURE_TYPE_UINT;
+      pbe.buffer = Agx2BufferEvaluator::DATA_BASE;
+      pbe.buffer_offset_sw = store_tail_el;
+      pbe.width = AGX_TEXTURE_BUFFER_WIDTH;
+      pbe.height =
+         DIV_ROUND_UP(elements + store_tail_el, AGX_TEXTURE_BUFFER_WIDTH);
+      pbe.stride = AGX_TEXTURE_BUFFER_WIDTH * 4 - 4;
+      pbe.layers = 1;
+      pbe.levels = 1;
+      AGX_PBE_pack(eval.pbe_desc.opaque, &pbe);
+
+      eval.coord_input = elements;
+      eval.eval_list(&nir_shader_get_entrypoint(ib.shader)->body);
+      EXPECT_EQ(eval.img_stores, 1u);
+      uint32_t store_eff = elements + store_tail_el;
+      EXPECT_EQ(eval.last_img_store_x, store_eff % AGX_TEXTURE_BUFFER_WIDTH);
+      EXPECT_EQ(eval.last_img_store_y, store_eff / AGX_TEXTURE_BUFFER_WIDTH);
+      ralloc_free(ib.shader);
+   }
 }
