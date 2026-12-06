@@ -632,6 +632,120 @@ run_uniform_wrapping_imul_case(void)
    return true;
 }
 
+/* Regression: a failed u32 wrap check while analyzing one load must never
+ * leave a poisoned entry in ctx->ub_cache that a later load reuses after
+ * ctx.failed is reset. */
+static bool
+run_ub_cache_poisoning_case(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "ub_cache_poisoning");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *bound = nir_imm_int(&b, 0x1000u);
+   nir_def *u = nir_imm_int(&b, 0x80000000u);
+   nir_def *k_lim = nir_imm_int(&b, 8u);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *big1 = nir_iadd_imm(&b, lid, 0xffffffc1u);
+   nir_def *big2 = nir_iadd_imm(&b, nir_ushr_imm(&b, lid, 1), 0xffffffe1u);
+   nir_def *big3 = nir_iadd(&b, big1, big2);
+   nir_def *wrapped = nir_imul(&b, u, big3);
+
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *k_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&k_phi->instr, &k_phi->def, 1, 32);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *acc = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, wrapped,
+                                                   bound, .align_mul = 4);
+   for (unsigned i = 1; i <= 4; i++) {
+      nir_def *off = nir_uadd_sat(&b, wrapped, nir_imm_int(&b, i * 4u));
+      nir_def *v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off,
+                                                    bound, .align_mul = 4);
+      acc = nir_iadd(&b, acc, v);
+   }
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 1u);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before ub_cache_poisoning");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false);
+   nir_validate_shader(b.shader, "after ub_cache_poisoning");
+   ralloc_free(b.shader);
+   if (changed) {
+      fprintf(stderr, "FAIL ub_cache_poisoning: poisoned ub_cache versioned wrapping loads\n");
+      return false;
+   }
+   return true;
+}
+
+/* Regression: a vector workgroup-uniform loop limit (e.g. gl_WorkGroupID.x)
+ * must not create a vec3 guard condition that fails NIR validation. */
+static bool
+run_vector_limit_case(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "vector_limit");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *bound = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *wgid = nir_load_workgroup_id(&b);
+   nir_def *k_lim = nir_channel(&b, wgid, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *k_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&k_phi->instr, &k_phi->def, 1, 32);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *acc = zero;
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *off = nir_iadd_imm(&b, nir_imul_imm(&b, &k_phi->def, 16u), i * 4u);
+      nir_def *v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off,
+                                                    bound, .align_mul = 4);
+      acc = nir_iadd(&b, acc, v);
+   }
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 1u);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before vector_limit");
+   (void)hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false);
+   nir_validate_shader(b.shader, "after vector_limit");
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -651,14 +765,16 @@ main(void)
    ok &= run_soft_fault_threshold_case("soft_fault_large_versioned", 460, true);
    ok &= run_soft_fault_threshold_case("soft_fault_very_large_versioned", 1300, true);
    /* 6. Soundness regressions: header load in top-tested loop, bypassed
-    *    last-block break with continue latch, 64-bit iadd wrap guard, and
-    *    workgroup-uniform wrapping imul. */
+    *    last-block break with continue latch, 64-bit iadd wrap guard,
+    *    workgroup-uniform wrapping imul, ub_cache poisoning, and vector limit. */
    ok &= run_top_tested_header_load_case();
    ok &= run_non_latch_last_block_rejected_case();
    ok &= run_iadd_u64_wrap_guard_case();
    ok &= run_uniform_wrapping_imul_case();
+   ok &= run_ub_cache_poisoning_case();
+   ok &= run_vector_limit_case();
    if (!ok)
       return 1;
-   printf("PASS: hk_bounded_loop (11/11 cases)\n");
+   printf("PASS: hk_bounded_loop (13/13 cases)\n");
    return 0;
 }

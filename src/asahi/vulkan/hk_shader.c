@@ -4038,6 +4038,7 @@ g16_match_break_if(nir_if *nif, struct g16_ub_ctx *ctx, bool bottom_tested,
    nir_scalar lhs = nir_scalar_chase_alu_src(cond, swap_args ? 1 : 0);
    nir_scalar rhs = nir_scalar_chase_alu_src(cond, swap_args ? 0 : 1);
    if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32 ||
+       lhs.def->num_components != 1 || rhs.def->num_components != 1 ||
        lhs.comp != 0 || rhs.comp != 0)
       return false;
 
@@ -4167,6 +4168,8 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
                g16_check_u32_no_wrap(b, ctx, a);
             if (!g16_u64_is_u32_bounded(c, ctx, 0))
                g16_check_u32_no_wrap(b, ctx, c);
+            if (ctx->failed)
+               return NULL;
             res = g16_u64_add(b, a, c);
          }
          break;
@@ -4203,6 +4206,8 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
             /* Ensure both operands fit in 32 bits so 64-bit multiply never wraps. */
             g16_check_u32_no_wrap(b, ctx, a);
             g16_check_u32_no_wrap(b, ctx, c);
+            if (ctx->failed)
+               return NULL;
             res = g16_u64_mul(b, a, c);
          }
          break;
@@ -4398,6 +4403,9 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
          break;
       }
    }
+
+   if (ctx->failed)
+      return NULL;
 
    if (res)
       _mesa_hash_table_insert(ctx->ub_cache, (void *)key, res);
@@ -4863,6 +4871,10 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
             .align_offset = bufs[k].bkey.align_offset,
             .access = bufs[k].bkey.access);
          bound_val = nir_channel(&b, vec, bufs[k].bkey.comp);
+      }
+      if (!bound_val) {
+         ctx.failed = true;
+         break;
       }
       g16_and_cond(&b, &ctx,
                    nir_uge(&b, nir_u2u64(&b, bound_val), bufs[k].max_end64));
