@@ -75,18 +75,27 @@ agx_ppp_hal200_graphics_core_pack(
    uint32_t header = 0;
    unsigned payload_words = 0;
 
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !fields || !agx_ppp_hal200_graphics_core_supported(chip) ||
-       !bundle_layout(bundle, &header, &payload_words))
+   if (!out)
       return false;
 
-   agx_store_le32(out->bytes, header);
-   for (unsigned i = 0; i < payload_words; ++i)
-      agx_store_le32(&out->bytes[4 + (4 * i)], fields->words[i]);
+   if (fields &&
+       agx_ppp_hal200_ranges_overlap(fields, sizeof(*fields), out,
+                                     sizeof(*out)))
+      return false;
 
-   out->length = (uint8_t)(4 + (4 * payload_words));
+   if (!fields || !agx_ppp_hal200_graphics_core_supported(chip) ||
+       !bundle_layout(bundle, &header, &payload_words)) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   struct agx_ppp_hal200_graphics_core staged = {0};
+   agx_store_le32(staged.bytes, header);
+   for (unsigned i = 0; i < payload_words; ++i)
+      agx_store_le32(&staged.bytes[4 + (4 * i)], fields->words[i]);
+
+   staged.length = (uint8_t)(4 + (4 * payload_words));
+   *out = staged;
    return true;
 }
 
@@ -99,22 +108,29 @@ agx_ppp_hal200_graphics_core_unpack(
    uint32_t header = 0;
    unsigned payload_words = 0;
 
-   if (fields)
-      memset(fields, 0, sizeof(*fields));
+   if (!fields)
+      return false;
 
-   if (!bytes || !fields ||
-       !agx_ppp_hal200_graphics_core_supported(chip) ||
+   if (!bytes || !agx_ppp_hal200_graphics_core_supported(chip) ||
        !bundle_layout(bundle, &header, &payload_words) ||
-       size != 4 + (4 * payload_words))
+       size != 4 + (4 * payload_words)) {
+      memset(fields, 0, sizeof(*fields));
       return false;
+   }
 
-   const uint8_t *raw = bytes;
-   if (agx_load_le32(raw) != header)
+   uint8_t raw[AGX_PPP_HAL200_GRAPHICS_MAX_LENGTH];
+   memcpy(raw, bytes, size);
+
+   if (agx_load_le32(raw) != header) {
+      memset(fields, 0, sizeof(*fields));
       return false;
+   }
 
+   struct agx_ppp_hal200_graphics_fields staged = {0};
    for (unsigned i = 0; i < payload_words; ++i)
-      fields->words[i] = agx_load_le32(&raw[4 + (4 * i)]);
+      staged.words[i] = agx_load_le32(&raw[4 + (4 * i)]);
 
+   *fields = staged;
    return true;
 }
 
@@ -144,19 +160,28 @@ agx_ppp_hal200_fragment_core_pack(
    enum agx_chip chip, const struct agx_ppp_hal200_fragment_fields *fields,
    struct agx_ppp_hal200_graphics_core *out)
 {
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!fields || !out || (fields->varying_table & UINT64_C(0x3f)) != 0 ||
-       fields->varying_table >= (UINT64_C(1) << 48) ||
-       (fields->resource_counts & UINT32_C(0xffff)) != 0)
+   if (!out)
       return false;
+
+   if (fields &&
+       agx_ppp_hal200_ranges_overlap(fields, sizeof(*fields), out,
+                                     sizeof(*out)))
+      return false;
+
+   if (!fields || (fields->varying_table & UINT64_C(0x3f)) != 0 ||
+       fields->varying_table >= (UINT64_C(1) << 48) ||
+       (fields->resource_counts & UINT32_C(0xffff)) != 0) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
 
    struct agx_vdm_state_vertex_pipeline_pair stage_program;
    if (!agx_vdm_state_vertex_pipeline_pair_pack(
           chip, fields->stage_program, fields->stage_program_template,
-          &stage_program))
+          &stage_program)) {
+      memset(out, 0, sizeof(*out));
       return false;
+   }
 
    const struct agx_ppp_hal200_graphics_fields raw = {
       .words = {
