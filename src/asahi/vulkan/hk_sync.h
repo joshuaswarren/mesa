@@ -52,6 +52,7 @@
 #include "vulkan/vulkan_core.h"
 
 struct hk_cmd_buffer;
+struct list_head;
 struct hk_cs;
 struct hk_device;
 struct hk_queue;
@@ -237,7 +238,16 @@ struct hk_stamp_copy {
  * inactive layers. A full X/Y area does not make those writes independent.
  * Record every attachment footprint, including complete writes that a later
  * pass may preserve. Order overlapping footprints when either pass preserves
- * pixels or layers. Complete independent writes retain no extra dependency.
+ * pixels or layers. Complete independent writes retain no extra dependency:
+ * the kernel runs the fragment work of this queue's renders in order, so the
+ * later of two complete writes lands last.
+ *
+ * That holds between renders only. An empty clear-only instance can be done
+ * as a compute fill instead (hk_optimize_empty_vdm()), and nothing orders a
+ * compute job against a render but a wait. Such an instance is ordered
+ * against every instance it shares a tile with, complete writes included:
+ * the footprints of the layers it fills are recorded as preserving
+ * (hk_sync_pass_fill()).
  * Footprints use 32x32-pixel cells, the largest tile (agx_select_tile_size); smaller tiles
  * nest inside them, so the test is conservative for every layout.
  *
@@ -251,7 +261,9 @@ struct hk_stamp_copy {
 #define HK_SYNC_RECENT_FOOTPRINTS 256
 
 struct hk_sync_footprint {
-   /* The hardware preserves pixels or inactive layers outside the API writes. */
+   /* The hardware preserves pixels or inactive layers outside the API writes,
+    * or the write is not a render (a clear done as a compute fill): either
+    * way the instance needs an order against every other writer of a tile. */
    bool preserve;
    /* It does so for the area or the layers: a partly covered tile, or layers
     * a sparse view mask skips. A footprint that preserves only because it
@@ -1019,11 +1031,19 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
+/* The open pass instance's clear of the layers [layer0, layer1) of this
+ * attachment level is done as a compute fill, before
+ * hk_sync_replace_render(). */
+void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
+                       uint32_t level, uint32_t layer0, uint32_t layer1);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);
+/* An empty render `from` of the open pass instance is replaced by the compute
+ * fills recorded after the position `after` of the control stream list: they
+ * take over its waits and its place in the instance's footprints. */
 void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                            struct hk_cs *into);
+                            const struct list_head *after);
 void hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                        const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 /* Whether a submission records tile-hazard footprints, and whether the

@@ -1107,12 +1107,108 @@ compute_clear_pass(struct hk_cmd_buffer *cmd, const void *image,
    hk_sync_stream_created(cmd, clear, &cmd->current_cs.cs, true);
    list_addtail(&clear->node, &cmd->control_streams);
    cmd->sync.kind_override = 0;
-   hk_sync_replace_render(cmd, render, clear);
+   hk_sync_pass_fill(cmd, image, 0, base_layer, base_layer + 1);
+   hk_sync_replace_render(cmd, render, &render->node);
    hk_sync_forget_stream(cmd, render);
    list_del(&render->node);
    if (end)
       hk_sync_end_rendering(cmd, false);
    return clear;
+}
+
+/* The same over two attachments where every fill dispatch seals its stream
+ * (G18G): one compute stream per fill, x first. With fill_y false, y is
+ * bound but not cleared and gets no fill. A carrier is a timestamp stream
+ * the first fill's creation can flush ahead of it. */
+static void
+compute_clear_pass2(struct hk_cmd_buffer *cmd, const void *x, const void *y,
+                    bool fill_y, struct hk_cs **carrier, struct hk_cs *fills[2])
+{
+   const void *images[] = {x, y};
+   hk_sync_begin_rendering(cmd, false);
+   for (unsigned i = 0; i < 2; ++i)
+      hk_sync_pass_footprint(cmd, images[i], 0, 0, 1, 32, 32,
+                             (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   if (carrier) {
+      *carrier = test_alloc(sizeof(**carrier));
+      (*carrier)->type = HK_CS_CDM;
+      (*carrier)->stats.cmds = 1;
+      cmd->sync.kind_override = HK_SYNC_STAMP;
+      hk_sync_stream_created(cmd, *carrier, &cmd->current_cs.cs, true);
+      list_addtail(&(*carrier)->node, &cmd->control_streams);
+   }
+   for (unsigned i = 0; i < 2; ++i) {
+      fills[i] = NULL;
+      if (i && !fill_y)
+         continue;
+      hk_sync_pass_fill(cmd, images[i], 0, 0, 1);
+      fills[i] = test_alloc(sizeof(*fills[i]));
+      fills[i]->type = HK_CS_CDM;
+      fills[i]->stats.cmds = 1;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      hk_sync_stream_created(cmd, fills[i], &cmd->current_cs.cs, true);
+      list_addtail(&fills[i]->node, &cmd->control_streams);
+   }
+   cmd->sync.kind_override = 0;
+   hk_sync_replace_render(cmd, render, &render->node);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+}
+
+/* A clear-only instance that binds two views of one image at one level: it
+ * clears the layers [fill0, fill1) and binds the layers [bound0, bound1)
+ * through another view without clearing them. One fill. */
+static struct hk_cs *
+compute_clear_pass_views(struct hk_cmd_buffer *cmd, const void *image,
+                         uint32_t fill0, uint32_t fill1, uint32_t bound0,
+                         uint32_t bound1, bool bound_load)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, fill0, fill1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprint(cmd, image, 0, bound0, bound1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, bound_load);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   hk_sync_pass_fill(cmd, image, 0, fill0, fill1);
+   struct hk_cs *fill = test_alloc(sizeof(*fill));
+   fill->type = HK_CS_CDM;
+   fill->stats.cmds = 1;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, fill, &cmd->current_cs.cs, true);
+   list_addtail(&fill->node, &cmd->control_streams);
+   cmd->sync.kind_override = 0;
+   hk_sync_replace_render(cmd, render, &render->node);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+   return fill;
+}
+
+/* A pass that writes the layers [layer0, layer1) of an image whole. */
+static struct hk_cs *
+render_layers(struct hk_cmd_buffer *cmd, const void *image, uint32_t layer0,
+              uint32_t layer1)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, layer0, layer1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, cs, &cmd->current_cs.gfx, false);
+   list_addtail(&cs->node, &cmd->control_streams);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
 }
 
 /* An empty suspended instance whose render was replaced by a compute clear:
@@ -1184,8 +1280,8 @@ test_loaded_color_preservation(void)
      !other->sync.dep[HK_SYNC_CDM].cut &&
      !other->sync.dep[HK_SYNC_VDM].cut);
    struct hk_cs *overwrite = render_pass(cmd, image, 1, false);
-   T("complete clear or discard does not preserve prior color",
-     !overwrite->sync.dep[HK_SYNC_CDM].cut &&
+   T("complete clear or discard still lands after its compute clear",
+     overwrite->sync.dep[HK_SYNC_CDM].cut == clear &&
      !overwrite->sync.dep[HK_SYNC_VDM].cut);
 
    struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
@@ -1301,6 +1397,424 @@ test_compute_clear_layer_preservation(void)
    T("render continuation waits on replaced clear",
      continued->sync.dep[HK_SYNC_CDM].cut == clear);
    hk_sync_end_rendering(cmd, false);
+}
+
+/* A clear done as a compute fill and a render that writes the same tiles
+ * whole. Neither reads what the other wrote, but both write the same memory
+ * and no ring holds both: the later one waits for the earlier one, whichever
+ * it is, or the earlier write lands last. */
+static void
+test_compute_clear_complete_writes(void)
+{
+   const void *image = (void *)0x2468;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *clear = compute_clear_pass(cmd, image, 0, true);
+   struct hk_cs *write = render_pass(cmd, image, 1, false);
+   T("complete write waits on an earlier compute clear of its tiles",
+     write->sync.dep[HK_SYNC_CDM].cut == clear &&
+     write->sync.dep_ta[HK_SYNC_CDM].cut == clear &&
+     !write->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_queue *queue = new_queue(true);
+   T("complete write after compute clear submit", submit(queue, cmd));
+   T("complete write names the compute clear in both halves",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        clear->sync.resolved.index &&
+     write->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   cmd = new_cmd();
+   compute_clear_pass(cmd, image, 1, true);
+   write = render_pass(cmd, image, 1, false);
+   T("complete write of another layer does not wait on the compute clear",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+   write = render_pass(cmd, (void *)0x1357, 2, false);
+   T("complete write of another image does not wait on the compute clear",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+
+   cmd = new_cmd();
+   write = render_pass(cmd, image, 1, false);
+   struct hk_cs *second = render_pass(cmd, image, 1, false);
+   T("two complete render writes stay unordered by the driver",
+     !second->sync.dep[HK_SYNC_VDM].cut);
+   clear = compute_clear_pass(cmd, image, 0, true);
+   T("compute clear waits on the earlier complete writes of its tiles",
+     clear->sync.dep[HK_SYNC_VDM].cut == second);
+   queue = new_queue(true);
+   T("compute clear after complete write submit", submit(queue, cmd));
+   T("compute clear names the earlier render",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == second->sync.resolved.index);
+
+   cmd = new_cmd();
+   render_pass(cmd, image, 1, false);
+   clear = compute_clear_pass(cmd, image, 1, true);
+   T("compute clear of another layer does not wait on the render",
+     !clear->sync.dep[HK_SYNC_VDM].cut);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   clear = compute_clear_pass(a, image, 0, true);
+   write = render_pass(b, image, 1, false);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("compute clear then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the compute clear",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        clear->sync.resolved.index &&
+     write->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   a = new_cmd(); b = new_cmd();
+   write = render_pass(a, image, 1, false);
+   clear = compute_clear_pass(b, image, 0, true);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("complete write then compute clear across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("compute clear in a later command buffer names the render",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 1, true);
+   write = render_pass(b, image, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("disjoint layers across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("disjoint layers across command buffers stay independent",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+
+   /* Against an earlier submission that may still run, both ways, with the
+    * precise eviction rule the driver uses. */
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 0, true);
+   write = render_pass(b, image, 1, false);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("compute clear first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   struct hk_cmd_buffer *single[] = {b};
+   uint64_t start = queue->sync.submitted[HK_SYNC_CDM];
+   T("complete write later queue submission",
+     hk_sync_resolve_submit(queue, single, 1, false, false, 0, NULL));
+   T("complete write waits on the running compute clear",
+     waits_on_history(write, HK_SYNC_CDM, start) &&
+     waits_on_nothing(write, HK_SYNC_VDM));
+
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, image, 1, false);
+   clear = compute_clear_pass(b, image, 0, true);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   single[0] = b;
+   start = queue->sync.submitted[HK_SYNC_VDM];
+   T("compute clear later queue submission",
+     hk_sync_resolve_submit(queue, single, 1, false, false, 0, NULL));
+   T("compute clear waits on the running complete write",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     clear->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+}
+
+/* A clear-only instance done as several compute streams: the first fill
+ * holds the waits on the earlier writers of every filled attachment, the
+ * others follow it, and a later writer that waits on the last one waits on
+ * them all. */
+static void
+test_compute_clear_fill_streams(void)
+{
+   const void *x = (void *)0x3690, *y = (void *)0x3691;
+   struct hk_cs *fills[2], *carrier;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *write = render_pass(cmd, x, 1, false);
+   compute_clear_pass2(cmd, x, y, true, &carrier, fills);
+   T("first of two fills waits on the earlier complete write",
+     fills[0]->sync.dep[HK_SYNC_VDM].cut == write);
+   T("second fill follows the first",
+     fills[1]->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+   T("a timestamp carrier ahead of the fills is not one of them",
+     !carrier->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_cs *later = render_pass(cmd, x, 1, false);
+   T("complete write after two fills waits on the last, and so on both",
+     later->sync.dep[HK_SYNC_CDM].cut == fills[1] &&
+     later->sync.dep_ta[HK_SYNC_CDM].cut == fills[1]);
+   struct hk_queue *queue = new_queue(true);
+   T("two fills submit", submit(queue, cmd));
+   T("first of two fills names the earlier render",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] ==
+        write->sync.resolved.index);
+   T("second fill names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   cmd = new_cmd();
+   write = render_pass(cmd, y, 1, false);
+   compute_clear_pass2(cmd, x, y, true, NULL, fills);
+   T("an earlier write of the second attachment holds back the first fill",
+     fills[0]->sync.dep[HK_SYNC_VDM].cut == write &&
+     fills[1]->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   write = render_pass(a, x, 1, false);
+   compute_clear_pass2(b, x, y, true, NULL, fills);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("complete write then two fills across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("first of two fills in a later command buffer names the render",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] ==
+        write->sync.resolved.index);
+   T("second fill in a later command buffer names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass2(a, x, y, true, NULL, fills);
+   write = render_pass(b, x, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("two fills then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the last fill",
+     write->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[1]->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        fills[1]->sync.resolved.index);
+
+   /* Against an earlier submission that may still run. */
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, x, 1, false);
+   compute_clear_pass2(b, x, y, true, NULL, fills);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write before two fills queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   uint64_t start = queue->sync.submitted[HK_SYNC_VDM];
+   T("two fills later queue submission", submit(queue, b));
+   T("first of two fills waits on the running complete write",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     fills[0]->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+   T("second fill still names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   /* Only what a fill writes is ordered like this: an attachment the
+    * instance binds without clearing keeps the rule for renders. */
+   cmd = new_cmd();
+   compute_clear_pass2(cmd, x, y, false, NULL, fills);
+   write = render_pass(cmd, y, 1, false);
+   T("complete write of an attachment the fill does not write does not wait",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+   write = render_pass(cmd, x, 1, false);
+   T("complete write of the filled attachment waits",
+     write->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+
+   /* Two fills of the same tiles, in a command buffer, across command
+    * buffers and across submissions. */
+   const void *image = (void *)0x3692;
+   cmd = new_cmd();
+   struct hk_cs *one = compute_clear_pass(cmd, image, 0, true);
+   struct hk_cs *two = compute_clear_pass(cmd, image, 0, true);
+   T("a fill waits on an earlier fill of its tiles",
+     two->sync.dep[HK_SYNC_CDM].cut == one);
+   a = new_cmd(); b = new_cmd();
+   one = compute_clear_pass(a, image, 0, true);
+   two = compute_clear_pass(b, image, 0, true);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("fill then fill across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("a fill in a later command buffer names the earlier fill",
+     two->sync.resolved.barrier[HK_SYNC_CDM] == one->sync.resolved.index);
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 0, true);
+   two = compute_clear_pass(b, image, 0, true);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("fill first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   start = queue->sync.submitted[HK_SYNC_CDM];
+   T("fill later queue submission", submit(queue, b));
+   T("a fill waits on the running earlier fill",
+     two->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+     two->sync.resolved.prior[HK_SYNC_CDM] == start && start != 0);
+
+   /* Where a pass that loads whole tiles waits in its fragment half alone
+    * (hk_sync_queue::load_hazard_frag), a fill still waits whole on the
+    * earlier render: it has no fragment half. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      write = render_pass(cmd, image, 1, false);
+      one = compute_clear_pass(cmd, image, 0, true);
+      T("fill waits whole on the earlier render (fragment-only loads)",
+        one->sync.dep[HK_SYNC_VDM].cut == write);
+      later = render_pass(cmd, image, 1, false);
+      T("complete write waits whole on the fill (fragment-only loads)",
+        later->sync.dep[HK_SYNC_CDM].cut == one &&
+        later->sync.dep_ta[HK_SYNC_CDM].cut == one);
+
+      a = new_cmd(); b = new_cmd();
+      hk_cmd_buffer_device(a)->load_hazard_frag = true;
+      hk_cmd_buffer_device(b)->load_hazard_frag = true;
+      write = render_pass(a, image, 1, false);
+      one = compute_clear_pass(b, image, 0, true);
+      pair[0] = a; pair[1] = b;
+      queue = new_queue(exact);
+      queue->sync.precise_tile_evictions = true;
+      queue->sync.load_hazard_frag = true;
+      T("render then fill across command buffers submit (fragment-only loads)",
+        hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+      T("fill in a later command buffer names the render (fragment-only loads)",
+        one->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+      a = new_cmd(); b = new_cmd();
+      hk_cmd_buffer_device(a)->load_hazard_frag = true;
+      hk_cmd_buffer_device(b)->load_hazard_frag = true;
+      render_pass(a, image, 1, false);
+      one = compute_clear_pass(b, image, 0, true);
+      queue = new_queue(exact);
+      queue->sync.precise_tile_evictions = true;
+      queue->sync.load_hazard_frag = true;
+      queue->drm.timeline_value = 1;
+      T("render first queue submission (fragment-only loads)",
+        submit(queue, a));
+      queue->drm.timeline_value = 2;
+      start = queue->sync.submitted[HK_SYNC_VDM];
+      T("fill later queue submission (fragment-only loads)", submit(queue, b));
+      if (exact) {
+         T("fill waits on the running render (fragment-only loads)",
+           one->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+      } else {
+         T("fill waits on earlier ioctls (fragment-only loads)",
+           one->sync.resolved.barrier[HK_SYNC_VDM] == 0);
+      }
+   }
+}
+
+/* Two views of one array image bound in a clear-only instance, one cleared
+ * and one not: only the layers the fill writes are ordered like a fill. The
+ * other layers keep the rule for renders, so a complete write of them and
+ * the fill do not wait for each other. */
+static void
+test_compute_clear_fill_layers(void)
+{
+   const void *image = (void *)0x3694;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *other = render_layers(cmd, image, 1, 2);
+   struct hk_cs *fill =
+      compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 does not wait on a complete write of bound layer 1",
+     !fill->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_cs *write = render_layers(cmd, image, 1, 2);
+   T("complete write of bound layer 1 does not wait on the fill of layer 0",
+     !write->sync.dep[HK_SYNC_CDM].cut && !write->sync.dep_ta[HK_SYNC_CDM].cut);
+   write = render_layers(cmd, image, 0, 1);
+   T("complete write of the filled layer waits on the fill",
+     write->sync.dep[HK_SYNC_CDM].cut == fill &&
+     write->sync.dep_ta[HK_SYNC_CDM].cut == fill);
+   (void)other;
+
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 0, 1);
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 waits on an earlier complete write of layer 0",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+
+   /* A pass that writes both layers shares the filled one. */
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 0, 2);
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 waits on an earlier complete write of both layers",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+   write = render_layers(cmd, image, 0, 2);
+   T("complete write of both layers waits on the fill of layer 0",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* The cleared view covers the other one: a layered clear of both layers
+    * with layer 1 also bound alone, and a fill of the upper layers with the
+    * bound view reaching into them. Every footprint names a filled layer. */
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 1, 2);
+   fill = compute_clear_pass_views(cmd, image, 0, 2, 1, 2, false);
+   T("layered fill waits on an earlier complete write of its second layer",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+   write = render_layers(cmd, image, 1, 2);
+   T("complete write of the second layer waits on the layered fill",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+   cmd = new_cmd();
+   fill = compute_clear_pass_views(cmd, image, 1, 3, 0, 2, false);
+   write = render_layers(cmd, image, 0, 1);
+   T("complete write under a bound view that reaches a filled layer waits",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* A bound layer the instance loads is preserved by it as by any render:
+    * a later complete write of it waits for the instance. */
+   cmd = new_cmd();
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, true);
+   write = render_layers(cmd, image, 1, 2);
+   T("complete write of a loaded bound layer waits on the instance",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   fill = compute_clear_pass_views(a, image, 0, 1, 1, 2, false);
+   write = render_layers(b, image, 1, 2);
+   struct hk_cs *write0 = render_layers(b, image, 0, 1);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   struct hk_queue *queue = new_queue(true);
+   T("fill of layer 0 then writes across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write of bound layer 1 in a later command buffer stays free",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   T("complete write of layer 0 in a later command buffer names the fill",
+     write0->sync.resolved.barrier[HK_SYNC_CDM] == fill->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   render_layers(a, image, 1, 2);
+   fill = compute_clear_pass_views(b, image, 0, 1, 1, 2, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("write of layer 1 then fill of layer 0 across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("fill of layer 0 in a later command buffer does not name the render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   /* Against an earlier submission that may still run, both ways. */
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass_views(a, image, 0, 1, 1, 2, false);
+   write = render_layers(b, image, 1, 2);
+   write0 = render_layers(b, image, 0, 1);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("fill of layer 0 first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   uint64_t start = queue->sync.submitted[HK_SYNC_CDM];
+   T("writes later queue submission", submit(queue, b));
+   T("complete write of bound layer 1 does not wait on the running fill",
+     waits_on_nothing(write, HK_SYNC_CDM));
+   T("complete write of layer 0 waits on the running fill",
+     waits_on_history(write0, HK_SYNC_CDM, start));
+
+   a = new_cmd(); b = new_cmd();
+   render_layers(a, image, 1, 2);
+   fill = compute_clear_pass_views(b, image, 0, 1, 1, 2, false);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("write of layer 1 first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   T("fill of layer 0 later queue submission", submit(queue, b));
+   T("fill of layer 0 does not wait on the running write of layer 1",
+     waits_on_nothing(fill, HK_SYNC_VDM));
 }
 
 /* XFB counter copies can precede creation of their consuming render stream.
@@ -3580,6 +4094,9 @@ main(void)
    test_barrier_chains_without_work();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();
+   test_compute_clear_complete_writes();
+   test_compute_clear_fill_streams();
+   test_compute_clear_fill_layers();
    test_resume_after_compute_clear();
    test_loaded_color_preservation();
    test_history_tile_hazard_split();
