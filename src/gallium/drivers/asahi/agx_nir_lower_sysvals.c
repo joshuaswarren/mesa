@@ -42,6 +42,11 @@ struct table_state {
     * to guarantee natural alignment.
     */
    uint8_t element_size[MAX_TABLE_SIZE / 2];
+
+   /* Maximum length (in 16-bit half-words) of any single load starting at each
+    * half-word, so range splitting does not cut across an individual load.
+    */
+   uint8_t load_span[MAX_TABLE_SIZE / 2];
 };
 
 struct state {
@@ -96,6 +101,17 @@ load_sysval_indirect(nir_builder *b, unsigned dim, unsigned bitsize,
 }
 
 static nir_def *
+clamp_index_u32(nir_builder *b, nir_def *offset_el, unsigned max_val)
+{
+   if (offset_el->bit_size > 32) {
+      return nir_u2u32(
+         b, nir_umin(b, offset_el,
+                     nir_imm_intN_t(b, max_val, offset_el->bit_size)));
+   }
+   return nir_umin(b, nir_u2u32(b, offset_el), nir_imm_int(b, max_val));
+}
+
+static nir_def *
 load_sysval_indirect_clamped(nir_builder *b, unsigned dim, unsigned bitsize,
                              uint8_t table, void *base, nir_def *offset_el,
                              unsigned count)
@@ -105,13 +121,13 @@ load_sysval_indirect_clamped(nir_builder *b, unsigned dim, unsigned bitsize,
    unsigned stride = (dim * bitsize) / 8;
 
    if (nir_scalar_is_const(scalar)) {
-      const unsigned slot = MIN2(nir_scalar_as_uint(scalar), count - 1);
+      const unsigned slot =
+         (unsigned)MIN2(nir_scalar_as_uint(scalar), (uint64_t)(count - 1));
       return load_sysval(b, dim, bitsize, table,
                          (uintptr_t)base + (slot * stride));
    }
 
-   nir_def *clamped =
-      nir_umin(b, nir_u2u32(b, offset_el), nir_imm_int(b, count - 1));
+   nir_def *clamped = clamp_index_u32(b, offset_el, count - 1);
    return load_sysval_indirect(b, dim, bitsize, table, base, clamped);
 }
 
@@ -122,7 +138,7 @@ stage_table(nir_builder *b)
    if (stage == MESA_SHADER_VERTEX && b->shader->info.vs.tes_poly)
       stage = MESA_SHADER_TESS_EVAL;
 
-   assert(stage < MESA_SHADER_STAGES);
+   assert((unsigned)stage <= MESA_SHADER_COMPUTE);
    return AGX_SYSVAL_STAGE(stage);
 }
 
@@ -202,11 +218,14 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
          MIN2(nir_intrinsic_base(intr), ARRAY_SIZE(u->pipeline_statistics) - 1);
       return load_sysval_root(b, 1, 64, &u->pipeline_statistics[slot]);
    }
-   case nir_intrinsic_load_ssbo_address:
-      assert(nir_src_as_uint(intr->src[1]) == 0);
-      return load_sysval_indirect_clamped(b, 1, 64, stage_table(b),
-                                          &s->ssbo_base, intr->src[0].ssa,
-                                          PIPE_MAX_SHADER_BUFFERS);
+   case nir_intrinsic_load_ssbo_address: {
+      nir_def *base = load_sysval_indirect_clamped(
+         b, 1, 64, stage_table(b), &s->ssbo_base, intr->src[0].ssa,
+         PIPE_MAX_SHADER_BUFFERS);
+      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 0)
+         base = nir_iadd(b, base, nir_u2u64(b, intr->src[1].ssa));
+      return base;
+   }
    case nir_intrinsic_get_ubo_size:
       return load_sysval_indirect_clamped(b, 1, 32, stage_table(b),
                                           &s->ubo_size, intr->src[0].ssa,
@@ -286,9 +305,22 @@ lod_bias_sampler_index(nir_builder *b, nir_tex_instr *tex)
    const int offset_idx =
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
    if (offset_idx >= 0) {
-      nir_def *idx = nir_u2u32(b, tex->src[offset_idx].src.ssa);
+      nir_def *raw = tex->src[offset_idx].src.ssa;
+      nir_scalar scalar = nir_scalar_resolved(raw, 0);
+      if (nir_scalar_is_const(scalar)) {
+         const uint64_t val = nir_scalar_as_uint(scalar);
+         const uint32_t clamped =
+            val > (uint64_t)(UINT32_MAX - tex->sampler_index)
+               ? UINT32_MAX
+               : (uint32_t)val + tex->sampler_index;
+         return nir_imm_int(b, clamped);
+      }
+
+      nir_def *idx = raw->bit_size > 32
+                        ? clamp_index_u32(b, raw, UINT32_MAX)
+                        : nir_u2u32(b, raw);
       if (tex->sampler_index)
-         idx = nir_iadd_imm(b, idx, tex->sampler_index);
+         idx = nir_uadd_sat(b, idx, nir_imm_int(b, tex->sampler_index));
       return idx;
    }
 
@@ -304,7 +336,7 @@ lod_bias_sampler_index(nir_builder *b, nir_tex_instr *tex)
       nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(handle.def);
       if (handle.comp == 0 && load &&
           load->intrinsic == nir_intrinsic_load_sampler_handle_agx)
-         return nir_u2u32(b, load->src[0].ssa);
+         return load->src[0].ssa;
    }
 
    return nir_imm_int(b, tex->sampler_index);
@@ -350,30 +382,34 @@ record_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic != nir_intrinsic_load_sysval_agx)
       return false;
 
-   assert(intr->def.bit_size >= 16 && "no 8-bit sysvals");
+   if (intr->def.bit_size < 16 || (intr->def.bit_size % 16) != 0)
+      return false;
+
    unsigned dim = intr->def.num_components;
    unsigned element_size = intr->def.bit_size / 16;
    unsigned length = dim * element_size;
 
    struct state *state = data;
    const unsigned desc_set = nir_intrinsic_desc_set(intr);
-   assert(desc_set < AGX_NUM_SYSVAL_TABLES);
    unsigned offset = nir_intrinsic_binding(intr);
-   assert((offset % 2) == 0 && "all entries are aligned by ABI");
-   assert((offset / 2) + length <= MAX_TABLE_SIZE / 2);
-   if (desc_set >= AGX_NUM_SYSVAL_TABLES ||
-       (offset / 2) + length > MAX_TABLE_SIZE / 2)
+   const unsigned start_half = offset / 2;
+   const unsigned aligned_start = ROUND_DOWN_TO(start_half, 2);
+   const unsigned padded_end = ALIGN_POT(start_half + length, 2);
+   if (length == 0 || (offset % 2) != 0 ||
+       desc_set >= AGX_NUM_SYSVAL_TABLES ||
+       padded_end - aligned_start > 64 ||
+       start_half + length > MAX_TABLE_SIZE / 2)
       return false;
 
    struct table_state *table = &state->tables[desc_set];
 
-   BITSET_SET_COUNT(table->pushed, (offset / 2), length);
+   BITSET_SET_COUNT(table->pushed, start_half, length);
+   table->load_span[start_half] =
+      MAX2(table->load_span[start_half], (uint8_t)length);
 
    for (unsigned i = 0; i < length; ++i) {
-      if (table->element_size[(offset / 2) + i])
-         assert((table->element_size[(offset / 2) + i]) == element_size);
-      else
-         table->element_size[(offset / 2) + i] = element_size;
+      table->element_size[start_half + i] =
+         MAX2(table->element_size[start_half + i], (uint8_t)element_size);
    }
 
    util_dynarray_append(&state->loads, intr);
@@ -383,7 +419,7 @@ record_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /* Step 3: Decide where to push the system values */
 static struct agx_push_range *
 find_push_range_containing(struct agx_compiled_shader *shader, uint8_t table,
-                           uint16_t offset)
+                           uint16_t offset, uint16_t load_length_B)
 {
    for (unsigned i = 0; i < shader->push_range_count; ++i) {
       struct agx_push_range *range = &shader->push[i];
@@ -392,13 +428,26 @@ find_push_range_containing(struct agx_compiled_shader *shader, uint8_t table,
          continue;
 
       /* range->length is 16-bit words, need to convert. offset is bytes. */
-      uint16_t length_B = range->length * 2;
+      const uint32_t range_end_B =
+         (uint32_t)range->offset + (uint32_t)range->length * 2u;
 
-      if (range->offset <= offset && offset < (range->offset + length_B))
+      if (range->offset <= offset &&
+          (uint32_t)offset + load_length_B <= range_end_B)
          return range;
    }
 
-   UNREACHABLE("no containing range");
+   return NULL;
+}
+
+static bool
+push_range_append(struct agx_compiled_shader *shader,
+                  struct agx_push_range range)
+{
+   if (shader->push_range_count >= ARRAY_SIZE(shader->push))
+      return false;
+
+   shader->push[shader->push_range_count++] = range;
+   return true;
 }
 
 static unsigned
@@ -411,24 +460,37 @@ lay_out_table(struct agx_compiled_shader *shader, struct table_state *state,
       unsigned range_start = start;
 
       do {
-         uint8_t size = state->element_size[range_start];
-
          /* Offsets must be aligned to 4 bytes, which may pull the push start
           * down by one half-word. Account for that alignment before capping
           * the run so neither rounding start down nor dword-padding end up
           * can push length past the 64-half hardware limit.
           */
          const unsigned aligned_start = ROUND_DOWN_TO(range_start, 4 / 2);
+         const unsigned max_end = MIN2(end, aligned_start + 64);
+         uint8_t size = state->element_size[range_start];
+         unsigned min_end =
+            MIN2(max_end, range_start + MAX2(1u, state->load_span[range_start]));
 
-         /* Find a range of constant element size. [range_start, range_end).
-          * Ranges may be at most 64 halfs starting from aligned_start.
+         /* Find a range of constant element size within [range_start, max_end)
+          * without splitting an individual recorded load across ranges.
           */
-         unsigned range_end;
-         for (range_end = range_start + 1;
-              range_end < end && state->element_size[range_end] == size &&
-              range_end < aligned_start + 64;
-              ++range_end)
-            ;
+         unsigned range_end = range_start;
+         while (range_end < max_end) {
+            const unsigned span_end =
+               state->load_span[range_end]
+                  ? range_end + state->load_span[range_end]
+                  : 0;
+            if (range_end >= min_end) {
+               if (state->element_size[range_end] != size)
+                  break;
+               if (span_end > max_end)
+                  break;
+            }
+            size = MAX2(size, state->element_size[range_end]);
+            if (span_end > min_end && span_end <= max_end)
+               min_end = span_end;
+            ++range_end;
+         }
 
          /* Now make the range with the given size (naturally aligned).
           *
@@ -442,9 +504,6 @@ lay_out_table(struct agx_compiled_shader *shader, struct table_state *state,
           */
          uniform = ALIGN_POT(uniform, dword_ranges ? MAX2(size, 2) : size);
 
-         assert((shader->push_range_count < ARRAY_SIZE(shader->push)) &&
-                "AGX_MAX_PUSH_RANGES must be an upper bound");
-
          /* Every table is a packed struct of a dword-aligned size, so padding
           * the pushed run to a dword never reads past the uploaded table. */
          unsigned pushed_end = range_end;
@@ -456,12 +515,14 @@ lay_out_table(struct agx_compiled_shader *shader, struct table_state *state,
          const unsigned length = pushed_end - aligned_start;
          assert(length > 0 && length <= 64);
 
-         shader->push[shader->push_range_count++] = (struct agx_push_range){
-            .uniform = uniform,
-            .table = table_index,
-            .offset = aligned_start * 2 /* bytes, not elements */,
-            .length = length,
-         };
+         if (!push_range_append(
+                shader, (struct agx_push_range){
+                           .uniform = uniform,
+                           .table = table_index,
+                           .offset = aligned_start * 2 /* bytes, not elements */,
+                           .length = length,
+                        }))
+            return uniform;
 
          uniform += length;
          range_start = range_end;
@@ -487,65 +548,72 @@ lay_out_uniforms(struct agx_compiled_shader *shader, struct state *state,
 
       if (count) {
          for (unsigned off = 0; off < 4 * count; off += 64) {
-            shader->push[shader->push_range_count++] = (struct agx_push_range){
-               .uniform = state->uniform_base + AGX_ABI_VUNI_VBO_BASE(0) + off,
-               .table = AGX_SYSVAL_TABLE_ROOT,
-               .offset = (uintptr_t)&u->attrib_base + off * 2,
-               .length = MIN2(64u, 4 * count - off),
-            };
+            push_range_append(
+               shader, (struct agx_push_range){
+                          .uniform =
+                             state->uniform_base + AGX_ABI_VUNI_VBO_BASE(0) + off,
+                          .table = AGX_SYSVAL_TABLE_ROOT,
+                          .offset = (uintptr_t)&u->attrib_base + off * 2,
+                          .length = MIN2(64u, 4 * count - off),
+                       });
          }
 
-         shader->push[shader->push_range_count++] = (struct agx_push_range){
-            .uniform = state->uniform_base +
-                       AGX_ABI_VUNI_VBO_CLAMP(count, 0),
-            .table = AGX_SYSVAL_TABLE_ROOT,
-            .offset = (uintptr_t)&u->attrib_clamp,
-            .length = 2 * count,
-         };
+         push_range_append(
+            shader, (struct agx_push_range){
+                       .uniform = state->uniform_base +
+                                  AGX_ABI_VUNI_VBO_CLAMP(count, 0),
+                       .table = AGX_SYSVAL_TABLE_ROOT,
+                       .offset = (uintptr_t)&u->attrib_clamp,
+                       .length = 2 * count,
+                    });
       }
 
-      shader->push[shader->push_range_count++] = (struct agx_push_range){
-         .uniform = state->uniform_base + AGX_ABI_VUNI_FIRST_VERTEX(count),
-         .table = AGX_SYSVAL_TABLE_PARAMS,
-         .offset = 0,
-         .length = 4,
-      };
+      push_range_append(
+         shader, (struct agx_push_range){
+                    .uniform =
+                       state->uniform_base + AGX_ABI_VUNI_FIRST_VERTEX(count),
+                    .table = AGX_SYSVAL_TABLE_PARAMS,
+                    .offset = 0,
+                    .length = 4,
+                 });
 
       bool sw = state->hw_stage == MESA_SHADER_COMPUTE;
       if (sw) {
-         shader->push[shader->push_range_count++] = (struct agx_push_range){
-            .uniform = state->uniform_base +
-                       AGX_ABI_VUNI_VERTEX_PARAMS(count),
-            .table = AGX_SYSVAL_TABLE_ROOT,
-            .offset = (uintptr_t)&u->vertex_params,
-            .length = 4,
-         };
+         push_range_append(
+            shader, (struct agx_push_range){
+                       .uniform = state->uniform_base +
+                                  AGX_ABI_VUNI_VERTEX_PARAMS(count),
+                       .table = AGX_SYSVAL_TABLE_ROOT,
+                       .offset = (uintptr_t)&u->vertex_params,
+                       .length = 4,
+                    });
       }
 
       uniform = state->uniform_base + AGX_ABI_VUNI_COUNT_GL(count, sw);
    } else if (state->stage == MESA_SHADER_FRAGMENT) {
       struct agx_draw_uniforms *u = NULL;
       struct agx_stage_uniforms *s = NULL;
-      shader->push[shader->push_range_count++] = (struct agx_push_range){
-         .uniform = AGX_ABI_FUNI_EMRT_HEAP,
-         .table = AGX_SYSVAL_TABLE_FS,
-         .offset = (uintptr_t)&s->texture_base,
-         .length = 4,
-      };
+      push_range_append(shader, (struct agx_push_range){
+                                   .uniform = AGX_ABI_FUNI_EMRT_HEAP,
+                                   .table = AGX_SYSVAL_TABLE_FS,
+                                   .offset = (uintptr_t)&s->texture_base,
+                                   .length = 4,
+                                });
 
-      shader->push[shader->push_range_count++] = (struct agx_push_range){
-         .uniform = AGX_ABI_FUNI_BLEND_R,
-         .table = AGX_SYSVAL_TABLE_ROOT,
-         .offset = (uintptr_t)&u->blend_constant,
-         .length = 8,
-      };
+      push_range_append(shader, (struct agx_push_range){
+                                   .uniform = AGX_ABI_FUNI_BLEND_R,
+                                   .table = AGX_SYSVAL_TABLE_ROOT,
+                                   .offset = (uintptr_t)&u->blend_constant,
+                                   .length = 8,
+                                });
 
-      shader->push[shader->push_range_count++] = (struct agx_push_range){
-         .uniform = AGX_ABI_FUNI_ROOT,
-         .table = AGX_SYSVAL_TABLE_ROOT,
-         .offset = (uintptr_t)&u->tables[AGX_SYSVAL_TABLE_ROOT],
-         .length = 4,
-      };
+      push_range_append(
+         shader, (struct agx_push_range){
+                    .uniform = AGX_ABI_FUNI_ROOT,
+                    .table = AGX_SYSVAL_TABLE_ROOT,
+                    .offset = (uintptr_t)&u->tables[AGX_SYSVAL_TABLE_ROOT],
+                    .length = 4,
+                 });
 
       uniform = AGX_ABI_FUNI_COUNT;
    }
@@ -562,22 +630,25 @@ lay_out_uniforms(struct agx_compiled_shader *shader, struct state *state,
       nir_intrinsic_instr *intr = *intr_;
       uint8_t table = nir_intrinsic_desc_set(intr);
       uint16_t offset = nir_intrinsic_binding(intr);
+      uint16_t load_length_B =
+         (uint16_t)(intr->def.num_components * (intr->def.bit_size / 8));
       bool bindless_image = nir_intrinsic_flags(intr);
 
       struct agx_push_range *range =
-         find_push_range_containing(shader, table, offset);
+         find_push_range_containing(shader, table, offset, load_length_B);
+      if (!range)
+         continue;
       unsigned base = range->uniform + ((offset - range->offset) / 2);
 
       nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
 
       if (bindless_image) {
          nir_instr *next = nir_instr_next(&intr->instr);
-         assert(next->type == nir_instr_type_intrinsic);
-
-         nir_intrinsic_instr *nintr = nir_instr_as_intrinsic(next);
-         assert(nintr->intrinsic == nir_intrinsic_bindless_image_agx);
-
-         nir_intrinsic_set_desc_set(nintr, base);
+         if (next && next->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *nintr = nir_instr_as_intrinsic(next);
+            if (nintr->intrinsic == nir_intrinsic_bindless_image_agx)
+               nir_intrinsic_set_desc_set(nintr, base);
+         }
       } else {
          nir_def *repl = nir_load_preamble(&b, intr->def.num_components,
                                            intr->def.bit_size, .base = base);
@@ -593,8 +664,12 @@ agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
                       bool lower_draw_params,
                       unsigned texture_descriptor_size)
 {
-   assert(texture_descriptor_size == AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE ||
-          texture_descriptor_size == AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE);
+   if (!shader || (unsigned)desc_stage > MESA_SHADER_COMPUTE)
+      return false;
+
+   if (texture_descriptor_size != AGX_GALLIUM_DESCRIPTOR_AGX2_SIZE &&
+       texture_descriptor_size != AGX_GALLIUM_DESCRIPTOR_AGX3_SIZE)
+      return false;
 
    /* override stage for the duration on the pass. XXX: should refactor, but
     * it's annoying!
@@ -625,6 +700,9 @@ agx_nir_layout_uniforms(nir_shader *shader,
                         unsigned *push_size, unsigned uniform_base,
                         bool dword_ranges)
 {
+   if (!shader || !compiled)
+      return false;
+
    struct state state = {
       .stage = compiled->stage,
       .hw_stage = shader->info.stage,
@@ -634,7 +712,9 @@ agx_nir_layout_uniforms(nir_shader *shader,
    nir_shader_intrinsics_pass(shader, record_loads, nir_metadata_control_flow,
                               &state);
 
-   *push_size = lay_out_uniforms(compiled, &state, dword_ranges);
+   unsigned total = lay_out_uniforms(compiled, &state, dword_ranges);
+   if (push_size)
+      *push_size = total;
 
    util_dynarray_fini(&state.loads);
 
