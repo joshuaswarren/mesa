@@ -717,9 +717,389 @@ check_sparse_buffers_bounds_and_rwlock(void)
    fixture_finish(&f);
 }
 
-int
-main(void)
+struct dt_mock_state {
+   uint32_t next_handle;
+   unsigned alloc_calls;
+   unsigned fail_on_alloc;
+   bool alloc_va;
+};
+
+static struct dt_mock_state dt_mock;
+
+static struct agx_bo *
+dt_mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+                 enum agx_bo_flags flags, struct agx_va *va)
 {
+   (void)va;
+   dt_mock.alloc_calls++;
+   if (dt_mock.fail_on_alloc && dt_mock.alloc_calls >= dt_mock.fail_on_alloc)
+      return NULL;
+
+   const uint32_t handle = ++dt_mock.next_handle;
+   simple_mtx_lock(&dev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(dev, handle);
+   agx_include_bo_handle(dev, handle);
+   simple_mtx_unlock(&dev->bo_map_lock);
+
+   bo->dev = dev;
+   bo->size = size;
+   bo->align = align;
+   bo->flags = flags;
+   bo->handle = bo->uapi_handle = handle;
+   bo->prime_fd = -1;
+   if (dt_mock.alloc_va) {
+      bo->va = agx_va_alloc(dev, size, align > AIL_PAGESIZE ? align : AIL_PAGESIZE,
+                            0, 0);
+      assert(bo->va != NULL);
+   }
+   return bo;
+}
+
+static void
+dt_mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
+                size_t length)
+{
+   (void)dev;
+   (void)fixed_addr;
+   bo->_map_size = length ?: bo->size;
+   bo->_map = calloc(1, bo->_map_size);
+   assert(bo->_map != NULL);
+}
+
+static void
+dt_mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
+{
+   (void)dev;
+   free(bo->_map);
+   bo->_map = NULL;
+   bo->_map_size = 0;
+}
+
+static void
+dt_mock_bo_free(struct agx_device *dev, uint32_t handle)
+{
+   (void)dev;
+   (void)handle;
+}
+
+static int
+dt_mock_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
+                   bool *retained)
+{
+   (void)dev;
+   (void)handle;
+   (void)dontneed;
+   if (retained)
+      *retained = true;
+   return 0;
+}
+
+static int
+dt_mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                uint32_t count)
+{
+   (void)dev;
+   (void)ops;
+   (void)count;
+   return 0;
+}
+
+static void
+dt_fixture_init(struct test_fixture *f)
+{
+   fixture_init(f, AGX_CHIP_G17P, 0);
+   memset(&dt_mock, 0, sizeof(dt_mock));
+   dt_mock.alloc_va = true;
+
+   struct agx_device *d = &f->dev.dev;
+   d->fd = -1;
+   d->guard_size = AIL_PAGESIZE;
+   d->ops.bo_alloc = dt_mock_bo_alloc;
+   d->ops.bo_mmap = dt_mock_bo_mmap;
+   d->ops.bo_munmap = dt_mock_bo_munmap;
+   d->ops.bo_free = dt_mock_bo_free;
+   d->ops.bo_madvise = dt_mock_bo_madvise;
+   d->ops.bo_bind = dt_mock_bo_bind;
+
+   simple_mtx_init(&d->bo_map_lock, mtx_plain);
+   simple_mtx_init(&d->bo_cache.lock, mtx_plain);
+   simple_mtx_init(&d->vma_lock, mtx_plain);
+   simple_mtx_init(&d->usc_vma_lock, mtx_plain);
+   util_sparse_array_init(&d->bo_map, sizeof(struct agx_bo), 64);
+   list_inithead(&d->bo_cache.lru);
+   for (unsigned i = 0; i < ARRAY_SIZE(d->bo_cache.buckets); ++i)
+      list_inithead(&d->bo_cache.buckets[i]);
+   util_vma_heap_init(&d->main_heap, UINT64_C(0x10000000),
+                      UINT64_C(0x40000000));
+
+   d->zero_bo = agx_bo_create(d, AIL_PAGESIZE, 0, AGX_BO_SHARED, "zero");
+   assert(d->zero_bo != NULL);
+   dt_mock.alloc_calls = 0;
+}
+
+static void
+dt_fixture_finish(struct test_fixture *f)
+{
+   struct agx_device *d = &f->dev.dev;
+   agx_bo_unreference(d, d->zero_bo);
+   d->zero_bo = NULL;
+   agx_bo_cache_evict_all(d);
+   util_vma_heap_finish(&d->main_heap);
+   util_sparse_array_finish(&d->bo_map);
+   simple_mtx_destroy(&d->usc_vma_lock);
+   simple_mtx_destroy(&d->vma_lock);
+   simple_mtx_destroy(&d->bo_cache.lock);
+   simple_mtx_destroy(&d->bo_map_lock);
+   fixture_finish(f);
+}
+
+static void
+check_desc_table_init_chunk_bounds(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   /* Positive control 1: single-chunk table init/add/finish works cleanly. */
+   struct hk_descriptor_table single;
+   assert(hk_descriptor_table_init(&f.dev, &single, 32, 64, 64) == VK_SUCCESS);
+   assert(single.bo != NULL && single.va == NULL && single.alloc == 64);
+   assert(single.base_va == single.bo->va->addr);
+   uint8_t desc[32];
+   memset(desc, 0x5a, sizeof(desc));
+   uint32_t idx = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &single, desc, sizeof(desc), &idx) ==
+          VK_SUCCESS);
+   assert(idx == 0);
+   assert(memcmp(hk_descriptor_table_entry(&single, idx), desc, sizeof(desc)) == 0);
+   hk_descriptor_table_finish(&f.dev, &single);
+
+   /* Positive control 2: chunked table grows across chunks cleanly. */
+   struct hk_descriptor_table chunked;
+   assert(hk_descriptor_table_init(&f.dev, &chunked, 32, 8192, 16384) ==
+          VK_SUCCESS);
+   assert(chunked.va != NULL && chunked.chunk_count == 1 && chunked.alloc == 8192);
+   assert(hk_descriptor_table_add_at(&f.dev, &chunked, desc, sizeof(desc),
+                                     8192) == VK_SUCCESS);
+   assert(chunked.chunk_count == 2 && chunked.alloc == 16384);
+   assert(memcmp(hk_descriptor_table_entry(&chunked, 8192), desc, sizeof(desc)) ==
+          0);
+   hk_descriptor_table_finish(&f.dev, &chunked);
+
+   /* Negative control: invalid descriptor_size > HK_DESCRIPTOR_TABLE_CHUNK_B,
+    * chunk count > HK_DESCRIPTOR_TABLE_MAX_CHUNKS, zero/non-POT/inverted counts
+    * must be rejected cleanly instead of dividing to 0 or overflowing chunks[]. */
+   struct hk_descriptor_table bad;
+   if (hk_descriptor_table_init(&f.dev, &bad, HK_DESCRIPTOR_TABLE_CHUNK_B * 2,
+                                1, 2) == VK_SUCCESS) {
+      fprintf(stderr, "FAIL: accepted descriptor_size > HK_DESCRIPTOR_TABLE_CHUNK_B\n");
+      hk_descriptor_table_finish(&f.dev, &bad);
+      exit(1);
+   }
+   if (hk_descriptor_table_init(&f.dev, &bad, 32, 8192,
+                                (HK_DESCRIPTOR_TABLE_CHUNK_B / 32) *
+                                   (HK_DESCRIPTOR_TABLE_MAX_CHUNKS * 2)) ==
+       VK_SUCCESS) {
+      fprintf(stderr, "FAIL: accepted max_alloc exceeding HK_DESCRIPTOR_TABLE_MAX_CHUNKS\n");
+      hk_descriptor_table_finish(&f.dev, &bad);
+      exit(1);
+   }
+   assert(hk_descriptor_table_init(&f.dev, &bad, 0, 16, 16) != VK_SUCCESS);
+   assert(hk_descriptor_table_init(&f.dev, &bad, 32, 0, 16) != VK_SUCCESS);
+   assert(hk_descriptor_table_init(&f.dev, &bad, 32, 3, 16) != VK_SUCCESS);
+   assert(hk_descriptor_table_init(&f.dev, &bad, 32, 32, 16) != VK_SUCCESS);
+
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_remove_double_free_oob(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 16, 16) == VK_SUCCESS);
+
+   uint8_t d1[32], d2[32], zero[32] = {0};
+   memset(d1, 0x11, sizeof(d1));
+   memset(d2, 0x22, sizeof(d2));
+
+   /* Positive control: normal add/remove and add_replay/remove_replay reuse. */
+   uint32_t a = UINT32_MAX, b = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, d1, sizeof(d1), &a) ==
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, d2, sizeof(d2), &b) ==
+          VK_SUCCESS);
+   assert(a != b);
+   hk_descriptor_table_remove(&f.dev, &table, a);
+   assert(memcmp(hk_descriptor_table_entry(&table, a), zero, sizeof(zero)) == 0);
+   uint32_t a2 = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, d1, sizeof(d1), &a2) ==
+          VK_SUCCESS);
+   assert(a2 == a);
+
+   /* Negative control A: double remove_replay and cross-list remove must not
+    * push duplicate entries or hand out the same slot twice. */
+   hk_descriptor_table_remove_replay(&f.dev, &table, b);
+   hk_descriptor_table_remove_replay(&f.dev, &table, b);
+   hk_descriptor_table_remove(&f.dev, &table, b);
+   if (table.replay_free_count != 1 || table.free_count != 0) {
+      fprintf(stderr, "FAIL: double remove_replay corrupted free counts "
+                      "(replay=%u free=%u)\n",
+              table.replay_free_count, table.free_count);
+      exit(1);
+   }
+
+   uint32_t r1 = UINT32_MAX, r2 = UINT32_MAX;
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, d2, sizeof(d2), &r1) ==
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, d1, sizeof(d1), &r2) ==
+          VK_SUCCESS);
+   if (r1 != b || r2 == r1) {
+      fprintf(stderr, "FAIL: add_replay handed out duplicate slot r1=%u r2=%u\n",
+              r1, r2);
+      exit(1);
+   }
+
+   /* Negative control B: double remove on normal slot and OOB / unallocated
+    * indices must be ignored instead of corrupting free lists or crashing. */
+   hk_descriptor_table_remove(&f.dev, &table, a2);
+   hk_descriptor_table_remove(&f.dev, &table, a2);
+   hk_descriptor_table_remove_replay(&f.dev, &table, a2);
+   assert(table.free_count == 1 && table.replay_free_count == 0);
+
+   const uint32_t unalloc = table.next_desc;
+   hk_descriptor_table_remove_replay(&f.dev, &table, unalloc);
+   hk_descriptor_table_remove(&f.dev, &table, unalloc);
+   hk_descriptor_table_remove_replay(&f.dev, &table, table.alloc + 100);
+   hk_descriptor_table_remove(&f.dev, &table, table.alloc + 100);
+   if (table.free_count != 1 || table.replay_free_count != 0) {
+      fprintf(stderr, "FAIL: OOB/unallocated remove modified free lists "
+                      "(free=%u replay=%u)\n",
+              table.free_count, table.replay_free_count);
+      exit(1);
+   }
+
+   hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_finish_uaf_and_va_null(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   /* Negative control A: chunked init fails on chunk 1 after chunk 0 succeeds;
+    * init calls finish internally, so table must be fully reset and a second
+    * finish must be a safe no-op (no double-free / UAF). */
+   struct hk_descriptor_table table;
+   dt_mock.alloc_calls = 0;
+   dt_mock.fail_on_alloc = 2;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 16384, 16384) !=
+          VK_SUCCESS);
+   if (table.va != NULL || table.bo != NULL || table.free_table != NULL ||
+       table.replay_free_table != NULL || table.chunk_count != 0 ||
+       table.alloc != 0) {
+      fprintf(stderr, "FAIL: failed init left dangling pointers in table\n");
+      exit(1);
+   }
+   hk_descriptor_table_finish(&f.dev, &table);
+
+   /* Negative control B: BO with va == NULL in single-chunk init must fail
+    * cleanly instead of crashing on new_bo->va->addr. */
+   dt_mock.fail_on_alloc = 0;
+   dt_mock.alloc_va = false;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 64, 64) != VK_SUCCESS);
+   assert(table.bo == NULL && table.free_table == NULL);
+
+   /* Positive control: once VA allocation succeeds again, init and double
+    * finish both work cleanly. */
+   agx_bo_cache_evict_all(&f.dev.dev);
+   dt_mock.alloc_va = true;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 64, 64) == VK_SUCCESS);
+   hk_descriptor_table_finish(&f.dev, &table);
+   assert(table.bo == NULL && table.free_table == NULL && table.alloc == 0);
+   hk_descriptor_table_finish(&f.dev, &table);
+
+   dt_fixture_finish(&f);
+}
+
+static void
+check_desc_table_size_mismatch_and_nulls(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 32, 32) == VK_SUCCESS);
+
+   /* Positive control: valid add / add_at / reserve_range work. */
+   uint8_t desc[32];
+   memset(desc, 0x33, sizeof(desc));
+   uint32_t idx = UINT32_MAX, first = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+          VK_SUCCESS);
+   assert(idx == 0);
+   assert(hk_descriptor_table_reserve_range(&f.dev, &table, 4, &first) ==
+          VK_SUCCESS);
+   assert(first == 1 && table.next_desc == 5);
+
+   /* Negative control A: mismatched desc_size must fail before allocating a
+    * slot or reading past caller buffer. */
+   uint8_t tiny[4] = {1, 2, 3, 4};
+   const uint32_t next_before = table.next_desc;
+   assert(hk_descriptor_table_add(&f.dev, &table, tiny, sizeof(tiny), &idx) !=
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, tiny, sizeof(tiny), 8) !=
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, tiny, sizeof(tiny),
+                                         &idx) != VK_SUCCESS);
+   assert(table.next_desc == next_before && table.free_count == 0 &&
+          table.replay_free_count == 0);
+
+   /* Negative control B: NULL pointers across API must not crash. */
+   assert(hk_descriptor_table_init(NULL, &table, 32, 16, 16) != VK_SUCCESS);
+   assert(hk_descriptor_table_init(&f.dev, NULL, 32, 16, 16) != VK_SUCCESS);
+   assert(hk_descriptor_table_add(&f.dev, &table, NULL, 32, &idx) != VK_SUCCESS);
+   assert(hk_descriptor_table_add(&f.dev, &table, desc, 32, NULL) != VK_SUCCESS);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, NULL, 32, 6) != VK_SUCCESS);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, NULL, 32, &idx) !=
+          VK_SUCCESS);
+   assert(hk_descriptor_table_add_replay(&f.dev, &table, desc, 32, NULL) !=
+          VK_SUCCESS);
+   assert(hk_descriptor_table_reserve_range(&f.dev, &table, 2, NULL) !=
+          VK_SUCCESS);
+   hk_descriptor_table_remove(&f.dev, NULL, 0);
+   hk_descriptor_table_remove_replay(&f.dev, NULL, 0);
+   hk_descriptor_table_finish(&f.dev, NULL);
+   hk_descriptor_table_finish(NULL, &table);
+   assert(table.next_desc == next_before);
+
+   hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-desc-table-init-chunk-bounds")) {
+         check_desc_table_init_chunk_bounds();
+      } else if (!strcmp(argv[1], "--check-desc-table-remove-double-free-oob")) {
+         check_desc_table_remove_double_free_oob();
+      } else if (!strcmp(argv[1], "--check-desc-table-finish-uaf-and-va-null")) {
+         check_desc_table_finish_uaf_and_va_null();
+      } else if (!strcmp(argv[1], "--check-desc-table-size-mismatch-and-nulls")) {
+         check_desc_table_size_mismatch_and_nulls();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      printf("%s: passed\n", argv[1]);
+      return 0;
+   }
+
    check_agx2_chip(AGX_CHIP_G13G);
    check_agx2_chip(AGX_CHIP_G14G);
    check_agx3_g17p_unchanged();
@@ -727,6 +1107,10 @@ main(void)
    check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G17S);
    check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G18G);
    check_sparse_buffers_bounds_and_rwlock();
-   puts("honeykrisp buffer view descriptors: passed");
+   check_desc_table_init_chunk_bounds();
+   check_desc_table_remove_double_free_oob();
+   check_desc_table_finish_uaf_and_va_null();
+   check_desc_table_size_mismatch_and_nulls();
+   puts("borealis buffer view and descriptor table checks: passed");
    return 0;
 }
