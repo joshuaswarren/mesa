@@ -1237,12 +1237,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.0 limits */
       .maxImageDimension1D = 16384,
       .maxImageDimension2D = 16384,
-      /* G17P and G16G use a 2048 limit for 3D base dimensions, although the
-       * shared texture descriptor fields can encode larger arrays.
+      /* AGX3 and Gen10 (G15/G16/G17/G18) texture descriptors use a 2048 limit
+       * for 3D base dimensions, although the shared texture descriptor fields
+       * can encode larger arrays.
        */
       .maxImageDimension3D =
-         (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G16G ||
-          agx_chip_g17_m5(dev->chip)) ? 2048 : 16384,
+         hk_descriptor_generation_is_agx3(descriptor_generation) ? 2048 : 16384,
       .maxImageDimensionCube = 16384,
       .maxImageArrayLayers = 2048,
       /* Every 2D texel-buffer texture/PBE with single-texel alignment includes
