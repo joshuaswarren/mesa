@@ -890,6 +890,8 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    enum query_copy_type copy_type = classify_query_type(query->type);
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      return true;
    batch->query_access = true;
    agx_batch_init_state(batch);
    agx_add_query_reader_to_batch(batch, query);

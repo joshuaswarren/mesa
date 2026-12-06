@@ -25,6 +25,18 @@
 #define foreach_active(ctx, idx)                                               \
    BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES)
 
+static int
+agx_syncobj_wait_retry(int fd, uint32_t *handles, unsigned count,
+                       int64_t timeout, unsigned flags,
+                       uint32_t *first_signaled)
+{
+   int ret;
+   do {
+      ret = drmSyncobjWait(fd, handles, count, timeout, flags, first_signaled);
+   } while (ret == -EINTR);
+   return ret;
+}
+
 /* Append a split compute command, carrying the G18 resource suffix only when
  * the kernel advertises DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. */
 static void
@@ -181,7 +193,8 @@ agx_batch_get_g17p_vdm_alias(struct agx_batch *batch, struct agx_bo *bo,
    if (!agx_chip_native_agx3(dev->chip))
       return address;
 
-   if (!bo || address < bo->va->addr || address - bo->va->addr >= bo->size)
+   if (!bo || !bo->va || address < bo->va->addr ||
+       address - bo->va->addr >= bo->size)
       return 0;
 
    uint64_t alias = 0;
@@ -280,7 +293,9 @@ agx_batch_set_m5_tile_program(struct agx_batch *batch,
                            : samples == 8 ? 4 * sample_bytes
                                           : 0,
    };
-   for (unsigned i = 0; i < count; ++i) {
+   for (unsigned i = 0; programs && i < count; ++i) {
+      if (!programs[i])
+         continue;
       batch->m5_tile_program.primary_bytes =
          MAX2(batch->m5_tile_program.primary_bytes,
               programs[i]->primary_storage_B);
@@ -544,15 +559,16 @@ agx_batch_init(struct agx_context *ctx,
 static struct agx_timestamps *
 agx_batch_timestamps(struct agx_batch *batch)
 {
+   if (!batch->ctx->timestamps)
+      return NULL;
+
    struct agx_timestamps *ts = agx_bo_map(batch->ctx->timestamps);
-   return ts + agx_batch_idx(batch);
+   return ts ? ts + agx_batch_idx(batch) : NULL;
 }
 
 static void
 agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
 {
-   unsigned batch_idx = agx_batch_idx(batch);
-
    if (u_printf_check_abort(stdout, &dev->printf)) {
       fprintf(stderr, "GPU abort");
       abort();
@@ -562,8 +578,9 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
       return;
 
    struct agx_timestamps *ts = agx_batch_timestamps(batch);
-
    const double hz = (double)dev->params.command_timestamp_frequency_hz;
+   if (!ts || hz <= 0.0)
+      return;
 
    /* One line per command, for per-pass profiles: start, GPU microseconds,
     * and what the pass renders. */
@@ -613,14 +630,16 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    if (batch->timestamps.size) {
       struct agx_timestamps *ts = agx_batch_timestamps(batch);
 
-      if (batch->cdm.bo && !batch->compute_dropped) {
-         begin_ts = MIN2(begin_ts, ts->comp_start);
-         end_ts = MAX2(end_ts, ts->comp_end);
-      }
+      if (ts) {
+         if (batch->cdm.bo && !batch->compute_dropped) {
+            begin_ts = MIN2(begin_ts, ts->comp_start);
+            end_ts = MAX2(end_ts, ts->comp_end);
+         }
 
-      if (batch->vdm.bo) {
-         begin_ts = MIN2(begin_ts, ts->vtx_start);
-         end_ts = MAX2(end_ts, ts->frag_end);
+         if (batch->vdm.bo) {
+            begin_ts = MIN2(begin_ts, ts->vtx_start);
+            end_ts = MAX2(end_ts, ts->frag_end);
+         }
       }
    }
 
@@ -688,6 +707,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    }
 
    agx_bo_unreference(dev, screen->rodata);
+   agx_bo_unreference(dev, batch->sampler_heap.bo);
+   batch->sampler_heap.bo = NULL;
+   batch->sampler_heap.count = 0;
    agx_encoder_cleanup(dev, &batch->vdm);
    agx_encoder_cleanup(dev, &batch->cdm);
    agx_pool_cleanup(&batch->pool);
@@ -802,12 +824,9 @@ agx_cleanup_batches(struct agx_context *ctx)
    if (!count)
       return -1;
 
-   int ret = drmSyncobjWait(dev->fd, syncobjs, count, 0, 0, &first);
-   assert(!ret || ret == -ETIME);
-   if (ret)
+   int ret = agx_syncobj_wait_retry(dev->fd, syncobjs, count, 0, 0, &first);
+   if (ret || first >= count)
       return -1;
-
-   assert(first < count);
    uint64_t seq = batches[first]->submit_seq;
    int freed = agx_batch_idx(batches[first]);
    agx_retire_batch(ctx, batches[first], true);
@@ -880,25 +899,36 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
 
    /* Else, evict something */
    struct agx_batch *batch = NULL;
-   bool submitted = false;
-   for (i = 0; i < AGX_MAX_BATCHES; ++i) {
-      struct agx_batch *candidate = &ctx->batches.slots[i];
-      bool cand_submitted = BITSET_TEST(ctx->batches.submitted, i);
-      if (candidate->submit_quarantined)
-         continue;
+   do {
+      batch = NULL;
+      bool submitted = false;
+      for (i = 0; i < AGX_MAX_BATCHES; ++i) {
+         struct agx_batch *candidate = &ctx->batches.slots[i];
+         bool cand_submitted = BITSET_TEST(ctx->batches.submitted, i);
+         if (candidate->submit_quarantined)
+            continue;
 
-      /* Prefer submitted batches first */
-      if (!cand_submitted && submitted)
-         continue;
+         /* Prefer submitted batches first */
+         if (!cand_submitted && submitted)
+            continue;
 
-      if (!batch || batch->seqnum > candidate->seqnum) {
-         batch = candidate;
-         submitted = cand_submitted;
+         if (!batch || batch->seqnum > candidate->seqnum) {
+            batch = candidate;
+            submitted = cand_submitted;
+         }
       }
-   }
-   assert(batch);
+      if (!batch) {
+         ctx->submit_quarantined = true;
+         p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
+         const bool first_fault = !p_atomic_read(&ctx->any_faults);
+         p_atomic_set(&ctx->any_faults, true);
+         if (first_fault && ctx->reset.reset)
+            ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+         return NULL;
+      }
 
-   agx_sync_batch_for_reason(ctx, batch, "Too many batches");
+      agx_sync_batch_for_reason(ctx, batch, "Too many batches");
+   } while (batch->submit_quarantined);
 
    /* Batch is now free */
    agx_batch_init(ctx, state, batch);
@@ -913,6 +943,8 @@ agx_get_batch(struct agx_context *ctx)
 
    if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {
       ctx->batch = agx_get_batch_for_framebuffer(ctx, &ctx->framebuffer);
+      if (unlikely(!ctx->batch))
+         return NULL;
       agx_dirty_all(ctx);
    }
 
@@ -1202,10 +1234,15 @@ void
 agx_batch_reads_range(struct agx_batch *batch, struct agx_resource *rsrc,
                       uint64_t offset, uint64_t size)
 {
-   if (!size)
+   if (!size) {
       agx_batch_reads_internal(batch, rsrc, 0, AGX_RANGE_ALL);
-   else
-      agx_batch_reads_internal(batch, rsrc, offset, offset + size);
+      return;
+   }
+
+   uint64_t end;
+   if (__builtin_add_overflow(offset, size, &end))
+      end = AGX_RANGE_ALL;
+   agx_batch_reads_internal(batch, rsrc, offset, end);
 }
 
 static void
@@ -1311,9 +1348,9 @@ agx_batch_writes_buffer_range(struct agx_batch *batch,
                               unsigned size, bool storage)
 {
    assert(rsrc->base.b.target == PIPE_BUFFER);
-   agx_batch_writes_internal(batch, rsrc, 0, offset, (uint64_t)offset + size,
-                             storage);
-   agx_valid_buffer_range_add(rsrc, offset, offset + size);
+   const uint64_t end = (uint64_t)offset + size;
+   agx_batch_writes_internal(batch, rsrc, 0, offset, end, storage);
+   agx_valid_buffer_range_add(rsrc, offset, (unsigned)MIN2(end, (uint64_t)UINT32_MAX));
 }
 
 void
@@ -1565,18 +1602,15 @@ agx_wait_failed_submit(struct agx_device *dev, uint32_t syncobj, bool accepted)
        * do not use sync-file export: it can also return EINVAL on allocation
        * failure even when a fence exists.
        */
-      int ret = drmSyncobjWait(dev->fd, &syncobj, 1, 0, 0, NULL);
+      int ret = agx_syncobj_wait_retry(dev->fd, &syncobj, 1, 0, 0, NULL);
       if (ret == 0 || ret == -EINVAL)
          return true;
       if (ret != -ETIME)
          return false;
    }
 
-   int ret;
-   do {
-      ret = drmSyncobjWait(dev->fd, &syncobj, 1, INT64_MAX,
-                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-   } while (ret == -EINTR);
+   int ret = agx_syncobj_wait_retry(dev->fd, &syncobj, 1, INT64_MAX,
+                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
    return ret == 0;
 }
@@ -1680,12 +1714,12 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
    const bool untouched = agx_submit_refused_untouched(dev, error);
 
    /* An ioctl error does not cancel accepted commands. Wait for both the
-    * failed ioctl's aggregate (if published) and any earlier split compute.
+    * failed ioctl's aggregate (if published) and any earlier split/chunked
+    * compute submission (even when the subsequent ioctl was refused).
     * Keep both handles alive until completion is established.
     */
    bool complete = refused || agx_wait_failed_submit(dev, error_syncobj, false);
-   if (!refused)
-      complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
+   complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
    if (complete && anchor_point && (refused || g17_refused || untouched))
       complete = agx_reset_sibling_anchor(dev, ctx);
 
@@ -1781,10 +1815,15 @@ agx_batch_retire_faulted(struct agx_context *ctx, struct agx_batch *batch)
 static void
 asahi_add_attachment(struct attachments *att, struct agx_resource *rsrc)
 {
-   assert(att->count < MAX_ATTACHMENTS);
+   if (!rsrc || !rsrc->bo || att->count >= MAX_ATTACHMENTS)
+      return;
+
+   const uint64_t base_off = rsrc->layout.level_offsets_B[0];
+   const uint64_t size =
+      rsrc->layout.size_B > base_off ? rsrc->layout.size_B - base_off : 0;
 
    att->list[att->count++] = (struct drm_asahi_attachment){
-      .size = rsrc->layout.size_B - rsrc->layout.level_offsets_B[0],
+      .size = size,
       .pointer = agx_map_gpu(rsrc),
    };
 }
@@ -2209,6 +2248,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   if (!batch)
+      return;
 
    /* Preserve strict FIFO ordering with any earlier coalesced batches. */
    if (ctx->pending.batches.size)
@@ -3054,8 +3096,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (late_point && drmSyncobjTransfer(dev->fd, screen->flush_syncobj, seqid,
                                         batch->syncobj, 0, 0)) {
       agx_msg("timeline point transfer failed; waiting for the batch\n");
-      drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX,
-                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX,
+                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
       point_published = false;
    }
 
@@ -3092,8 +3134,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
        * dma-buf is safe for its next owner even when sync-file transfer runs
        * out of kernel resources. */
       if (transfer_failed) {
-         ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX,
-                              DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+         ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
          if (ret) {
             agx_msg("shared BO release-fence fallback wait failed: %s\n",
                     strerror(ret < -1 ? -ret : (errno ? errno : EIO)));
@@ -3142,8 +3184,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       }
 
       /* Wait so we can get errors reported back */
-      int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
-      assert(!ret);
+      int ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX,
+                                       0, NULL);
+      if (ret)
+         agx_msg("sync batch wait failed: %s\n", strerror(-ret));
 
       agx_batch_print_stats(dev, batch);
 
@@ -3601,8 +3645,8 @@ agx_submit_pending(struct agx_context *ctx)
    if (late_point && drmSyncobjTransfer(dev->fd, screen->flush_syncobj, seqid,
                                         last_batch->syncobj, 0, 0)) {
       agx_msg("timeline point transfer failed; waiting for the batch\n");
-      drmSyncobjWait(dev->fd, &last_batch->syncobj, 1, INT64_MAX,
-                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      agx_syncobj_wait_retry(dev->fd, &last_batch->syncobj, 1, INT64_MAX,
+                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
       point_published = false;
    }
 
@@ -3628,9 +3672,9 @@ agx_submit_pending(struct agx_context *ctx)
          close(out_sync_fd);
 
       if (transfer_failed) {
-         int wait_ret = drmSyncobjWait(dev->fd, &last_batch->syncobj, 1,
-                                       INT64_MAX,
-                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+         int wait_ret = agx_syncobj_wait_retry(
+            dev->fd, &last_batch->syncobj, 1, INT64_MAX,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
          if (wait_ret) {
             agx_msg("shared BO release-fence fallback wait failed: %s\n",
                     strerror(wait_ret < -1 ? -wait_ret
@@ -3769,8 +3813,7 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
       return true;
 
    struct agx_device *dev = agx_device(ctx->base.screen);
-   int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, 0, 0, NULL);
-   assert(!ret || ret == -ETIME);
+   int ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, 0, 0, NULL);
    if (ret)
       return false;
 
@@ -3797,9 +3840,22 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
       return;
 
    assert(batch->syncobj);
-   int ret = drmSyncobjWait(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
-   assert(!ret);
-   agx_retire_batch(ctx, batch, !ret);
+   int ret =
+      agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
+   if (ret) {
+      agx_msg("batch sync wait failed (%s); quarantining context resources\n",
+              strerror(ret < -1 ? -ret : (errno ? errno : EIO)));
+      batch->submit_quarantined = true;
+      ctx->submit_quarantined = true;
+      p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
+      agx_publish_batch_query_state(ctx, batch, true);
+      const bool first_fault = !p_atomic_read(&ctx->any_faults);
+      p_atomic_set(&ctx->any_faults, true);
+      if (first_fault && ctx->reset.reset)
+         ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+      return;
+   }
+   agx_retire_batch(ctx, batch, true);
 }
 
 void

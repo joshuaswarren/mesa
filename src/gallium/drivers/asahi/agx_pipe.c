@@ -1780,6 +1780,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -2974,6 +2976,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
 
       if (aligned_16) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
@@ -2982,6 +2986,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,

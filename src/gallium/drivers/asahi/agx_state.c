@@ -17205,6 +17205,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    size_t draw_stride = 5 * sizeof(uint32_t);
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    /* M5 submits each dispatch from where it was recorded, so its control
     * stream cannot be continued in another buffer: start a new batch first. */
@@ -17212,6 +17214,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (m5 && batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
+      if (unlikely(!batch))
+         return;
       /* Still a render of its own (agx_draw_vbo()). */
       batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
       batch->g17g_small_budget = true;
@@ -17508,6 +17512,8 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
    /* Decompress if we can and shadow if we can't. */
    if (agx_resource_is_shared(rsrc)) {
       struct agx_batch *batch = agx_get_batch(ctx);
+      if (unlikely(!batch))
+         return;
 
       /* If we already did in-place decompression for this one */
       if (batch->feedback & bit)
@@ -19735,6 +19741,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       agx_flush_batch_for_reason(ctx, ctx->batch, "G17G primitive budget");
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
    batch->g17g_prims += prims;
 
    /* Whatever this draw encodes ends a recorded draw. The vertex program it
@@ -20721,6 +20729,8 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    }
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    uint64_t indirect = 0;
    if (info->indirect) {

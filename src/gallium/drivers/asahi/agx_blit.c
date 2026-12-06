@@ -1053,6 +1053,8 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
                       unsigned src_offset, unsigned size)
 {
    struct agx_batch *batch = agx_get_compute_batch(agx_context(pctx));
+   if (unlikely(!batch))
+      return;
    agx_batch_init_state(batch);
 
    uint64_t dst_addr = agx_map_gpu(agx_resource(dst)) + dst_offset;
@@ -1323,11 +1325,13 @@ agx_agx3_mipmap_ensure_cdm_space(struct agx_context *ctx,
 
    agx_flush_batch(ctx, batch);
    batch = agx_get_compute_batch(ctx);
+   *batchp = batch;
+   if (unlikely(!batch))
+      return false;
    agx_batch_init_state(batch);
    agx_batch_reads(batch, rsrc);
    for (unsigned l = level; l <= last_level; ++l)
       agx_batch_writes(batch, rsrc, l);
-   *batchp = batch;
    return true;
 }
 
@@ -2010,6 +2014,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = NULL;
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      goto out;
    agx_batch_init_state(batch);
    for (unsigned level = base_level + 1; level <= last_level; ++level)
       agx_batch_writes(batch, rsrc, level);
@@ -2024,6 +2030,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       for (unsigned level = base_level + 1; level <= block_last; ++level) {
          if (unlikely(ctx->batch != batch)) {
             batch = agx_get_compute_batch(ctx);
+            if (unlikely(!batch))
+               goto out;
             agx_batch_init_state(batch);
             for (unsigned l = level; l <= last_level; ++l)
                agx_batch_writes(batch, rsrc, l);
@@ -2073,6 +2081,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       /* Re-acquire only if a full encoder replaced the compute batch. */
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);
+         if (unlikely(!batch))
+            goto out;
          agx_batch_init_state(batch);
          for (unsigned l = level; l <= last_level; ++l)
             agx_batch_writes(batch, rsrc, l);
@@ -2130,6 +2140,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
    if (precompiled_tail) {
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);
+         if (unlikely(!batch))
+            goto out;
          agx_batch_init_state(batch);
          agx_batch_reads(batch, rsrc);
          for (unsigned l = sampled_start + 1; l <= last_level; ++l)
@@ -2139,6 +2151,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       if (meta_end > meta_start) {
          agx_agx3_mipmap_ensure_cdm_space(ctx, &batch, rsrc, sampled_start + 1,
                                           last_level);
+         if (unlikely(!batch))
+            goto out;
          const uint32_t mode =
             (uint32_t)ail_tile_mode_uncompressed(layout->format);
          const uint64_t meta_addr =
@@ -2155,6 +2169,7 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
                                       last_level, 0, 0, has_2level);
    }
 
+out:
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
    return true;
@@ -2169,6 +2184,8 @@ agx_generate_mipmap_agx3_levels(struct agx_context *ctx,
                                 bool has_2level)
 {
    struct agx_batch *batch = *batchp;
+   if (unlikely(!batch))
+      return;
    const struct pipe_resource *prsc = &rsrc->base.b;
    const struct ail_layout *layout = &rsrc->layout;
    const uint64_t base_addr = agx_map_gpu(rsrc);
@@ -2233,6 +2250,10 @@ agx_generate_mipmap_agx3_levels(struct agx_context *ctx,
          for (unsigned layer = first_layer; layer <= last_layer; ++layer) {
             agx_agx3_mipmap_ensure_cdm_space(ctx, &batch, rsrc, level,
                                              last_level);
+            if (unlikely(!batch)) {
+               *batchp = NULL;
+               return;
+            }
 
             const uint64_t dst2_addr =
                base_addr + ail_get_layer_level_B(layout, layer, level + 1);
@@ -2268,9 +2289,13 @@ agx_generate_mipmap_agx3_levels(struct agx_context *ctx,
       }
 
       for (unsigned layer = first_layer; layer <= last_layer; ++layer) {
-         if (agx_agx3_mipmap_ensure_cdm_space(ctx, &batch, rsrc, level,
-                                              last_level) &&
-             odd) {
+         bool flushed = agx_agx3_mipmap_ensure_cdm_space(ctx, &batch, rsrc,
+                                                         level, last_level);
+         if (unlikely(!batch)) {
+            *batchp = NULL;
+            return;
+         }
+         if (flushed && odd) {
             axis = agx_pool_alloc_aligned(
                &batch->pool, (size_t)(dst_w + dst_h) * sizeof(uint32_t), 4);
             uint32_t *entries = axis.cpu;
@@ -2340,6 +2365,8 @@ agx_generate_mipmap_agx3(struct pipe_context *pctx, struct pipe_resource *prsc,
       agx_get_precompiled(&ctx->bg_eot, LIBAGX_MIPMAP_UNORM8X4_2LEVEL) != NULL;
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      return true;
    agx_batch_init_state(batch);
    agx_batch_reads(batch, rsrc);
    for (unsigned level = base_level + 1; level <= last_level; ++level)
@@ -2901,6 +2928,8 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = NULL;
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      goto out;
    agx_batch_init_state(batch);
    agx_batch_reads(batch, src_rsrc);
    agx_batch_writes(batch, dst_rsrc, level);
@@ -2913,6 +2942,8 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
    for (unsigned z = 0; z < (unsigned)box->depth; ++z) {
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);
+         if (unlikely(!batch))
+            goto out;
          agx_batch_init_state(batch);
          agx_batch_reads(batch, src_rsrc);
          agx_batch_writes(batch, dst_rsrc, level);
@@ -2967,6 +2998,7 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
       pctx->launch_grid(pctx, &grid);
    }
 
+out:
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
    return true;
@@ -3032,6 +3064,8 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = NULL;
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      goto out;
    agx_batch_init_state(batch);
    agx_batch_reads(batch, src_rsrc);
    agx_batch_writes(batch, dst_rsrc, level);
@@ -3043,6 +3077,8 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
    for (unsigned z = 0; z < (unsigned)box->depth; ++z) {
       if (unlikely(ctx->batch != batch)) {
          batch = agx_get_compute_batch(ctx);
+         if (unlikely(!batch))
+            goto out;
          agx_batch_init_state(batch);
          agx_batch_reads(batch, src_rsrc);
          agx_batch_writes(batch, dst_rsrc, level);
@@ -3075,6 +3111,7 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
       pctx->launch_grid(pctx, &grid);
    }
 
+out:
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
    return true;
