@@ -8914,10 +8914,17 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                              &capacity))
          return 0;
 
-      /* The constant program branches to its code in the shader's own upload;
-       * the loader grows by that branch and its prelude only. */
-      if (fs_cprog)
-         capacity += 512;
+      const uint8_t *cprog_code = NULL;
+      if (fs_cprog) {
+         cprog_code = agx_bo_map(cs->bo);
+         if (!cprog_code)
+            return 0;
+         /* The bound above excludes the constant program's TPS input copies,
+          * prelude, and branch (agx3_g17p_graphics_program_generate()).
+          * Reserve the full maximum program size, matching
+          * agx_build_native_g17g_graphics_program(). */
+         capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
+      }
 
       t = agx_pool_alloc_aligned_with_bo(
          &batch->pipeline_pool, capacity, AGX_IOTO_PROGRAM_ALIGNMENT,
@@ -8931,7 +8938,7 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
           * holds the constant program; linking relocates only the main part. */
          const struct agx_shader_info *pi = &cs->b.info;
          desc.constant_program = (struct agx_ioto_constant_program){
-            .code = (const uint8_t *)agx_bo_map(cs->bo) + pi->preamble_offset,
+            .code = cprog_code + pi->preamble_offset,
             .code_size = pi->preamble_size,
             .code_va = cs->bo->va->addr + pi->preamble_offset,
             .absolute_branch = true,
@@ -14712,6 +14719,14 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->early_fragment_tests = ctx->fs->b.info.early_fragment_tests;
    state->fragment_writes_memory =
       ctx->fs->so && ctx->fs->so->info.writes_memory;
+   const struct agx_compiled_shader *launched_fs = agx_fs_launch_shader(ctx);
+   if (launched_fs && launched_fs->b.info.has_preamble) {
+      state->fragment_ti_resources = true;
+      state->fragment_ti_spill_bytes =
+         launched_fs->b.info.preamble_scratch_size;
+      state->fragment_ti_largest_ipr_bytes =
+         (uint32_t)launched_fs->b.info.agx3_preamble_staging_halfs * 2u;
+   }
    state->shader_tri_merge_disable =
       ctx->fs->b.info.needs_quad_derivatives ||
       (batch->tilebuffer_layout.nr_samples > 1 &&
