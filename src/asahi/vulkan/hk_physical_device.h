@@ -98,14 +98,15 @@ struct hk_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (hk_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (hk_hash_graphics_state). */
+    * (hk_border_twin); hk_api_shader_deserialize() rejects mismatched entries
+    * while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); the shader cache key carries it. */
+    * bound (hk_min_lod_twin); hk_api_shader_deserialize() rejects mismatched
+    * entries while shaders without minLod-eligible sampling stay cached. */
    uint32_t min_lod_emulation;
 
    /* Set once a device of this GPU creates a sparse-residency buffer

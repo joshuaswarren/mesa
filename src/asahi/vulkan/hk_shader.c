@@ -1154,16 +1154,11 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &clip_m1_1, sizeof(clip_m1_1));
    }
 
-   /* Whether shaders compile custom-border and image-view minLod emulation in
-    * (hk_compile_shader_impl): a cached shader was compiled the same way. */
+   /* border_emulation and min_lod_emulation are checked in
+    * hk_api_shader_deserialize() rather than hashed here, so shaders whose
+    * binaries do not depend on them stay cached across a 0 -> 1 transition. */
    struct hk_physical_device *pdev =
       container_of(device, struct hk_physical_device, vk);
-   if (hk_lazy_border_min_lod_supported(pdev->dev.chip)) {
-      const uint32_t border = p_atomic_read(&pdev->border_emulation);
-      _mesa_blake3_update(&blake3_ctx, &border, sizeof(border));
-      const uint32_t min_lod = p_atomic_read(&pdev->min_lod_emulation);
-      _mesa_blake3_update(&blake3_ctx, &min_lod, sizeof(min_lod));
-   }
    if (agx_chip_g17p_or_m5(pdev->dev.chip)) {
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;
@@ -20212,15 +20207,20 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
-   /* Compiled with a custom-border emulation that this GPU, with no sampler
-    * needing it, leaves out: refuse it, so the caller compiles the shader
-    * without it (a cache entry is replaced, not reused). */
-   if (border_emulating &&
-       !p_atomic_read(&hk_device_physical(dev)->border_emulation))
+   /* Compiled with custom-border or image-view minLod emulation that this GPU
+    * leaves out, or without emulation (carrying deferred twin NIR) that this
+    * GPU now needs: refuse it so the caller recompiles for the current mode
+    * and replaces the cache entry. Shaders without eligible texture ops have
+    * neither flag and stay cached across the transition. */
+   const bool border_emu =
+      p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
+   if ((border_emulating && !border_emu) || (has_border_source && border_emu))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
-   if (min_lod_emulating &&
-       !p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
+   const bool min_lod_emu =
+      p_atomic_read(&hk_device_physical(dev)->min_lod_emulation) != 0;
+   if ((min_lod_emulating && !min_lod_emu) ||
+       (has_min_lod_source && min_lod_emu))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    if (sparse_bda_guarded && !hk_sparse_bda_guarded(dev))
