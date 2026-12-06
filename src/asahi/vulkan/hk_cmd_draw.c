@@ -2227,7 +2227,9 @@ hk_native_mesh_object(struct hk_graphics_state *gfx, bool *task)
       return &gfx->shaders[MESA_SHADER_TASK]->variants[0];
    }
    *task = false;
-   return &gfx->shaders[MESA_SHADER_MESH]->variants[gfx->mesh.object_params
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   return &mesh->variants[gfx->mesh.object_params ||
+                          !mesh->variants[HK_MESH_VARIANT_RAST].compiled
       ? HK_MESH_VARIANT_PREDICATED_OBJECT : HK_MESH_VARIANT_RAST];
 }
 
@@ -16843,8 +16845,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cs_invalidate_vdm_vertex_state(cs);
          if (agx_chip_gen1_mesh(dev->dev.chip)) {
             bool mesh_tail_emitted = false;
-            if (!hk_g17p_emit_native_bind_tail(cmd, cs, &out, false, false,
-                                               &mesh_tail_emitted)) {
+            if (!hk_g17p_emit_native_bind_tail(
+                   cmd, cs, &out,
+                   prepared_varyings && gfx->root == prepared_varyings_root,
+                   true, &mesh_tail_emitted)) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_FEATURE_NOT_PRESENT);
                cs->current = out;
@@ -21001,16 +21005,26 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
 
+   const struct hk_mesh_info *mesh_info =
+      &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
    gfx->mesh.grid = grid;
-   if (desc->root.mesh_grid_addr != grid || desc->root.mesh_draw_id != draw_id) {
-      desc->root.mesh_grid_addr = grid;
-      desc->root.mesh_draw_id = draw_id;
-      hk_root_mark_dirty(desc);
-   }
    /* A grid that fits one launch goes out as it is (hk_mesh_launch_whole()). */
    const bool whole = cpu_grid &&
       (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] <= HK_MESH_LAUNCH_WGS &&
       cpu_grid[1] <= HK_MESH_LAUNCH_MAX_Y;
+   /* hk_g17p_mesh_rows() branches on mesh_whole before reading mesh_grid_addr,
+    * but lower_descriptors marks the grid load ACCESS_CAN_SPECULATE so keep a
+    * valid mapped address in mesh_grid_addr once initialized. */
+   const bool need_grid_root =
+      !whole || mesh_info->reads_num_workgroups || !desc->root.mesh_grid_addr;
+   if (need_grid_root && desc->root.mesh_grid_addr != grid) {
+      desc->root.mesh_grid_addr = grid;
+      hk_root_mark_dirty(desc);
+   }
+   if (mesh_info->reads_draw_id && desc->root.mesh_draw_id != draw_id) {
+      desc->root.mesh_draw_id = draw_id;
+      hk_root_mark_dirty(desc);
+   }
    if (desc->root.mesh_whole != whole) {
       desc->root.mesh_whole = whole;
       hk_root_mark_dirty(desc);
@@ -21019,15 +21033,34 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
       : whole ? 1
       : DIV_ROUND_UP((uint64_t)cpu_grid[1] * cpu_grid[2],
                      hk_mesh_launch_rows(cpu_grid[0]));
+   const uint64_t pred_addr = conditional ? cmd->state.conditional.address : 0;
+   const uint32_t pred_inv = conditional && cmd->state.conditional.inverted;
    for (uint32_t launch = 0; launch < launches; ++launch) {
-      const struct {
-         uint64_t grid, count, predicate;
-         uint32_t draw_id, inverted, launch, pad;
-      } params = {grid, count_address,
-         conditional ? cmd->state.conditional.address : 0,
-         draw_id, conditional && cmd->state.conditional.inverted, launch};
-      gfx->mesh.object_params = hk_pool_upload(cmd, &params, sizeof(params), 8);
-      if (desc->root.mesh_launch != launch) {
+      if (gfx->mesh.last_g17p_params.va &&
+          gfx->mesh.last_g17p_params.grid == grid &&
+          gfx->mesh.last_g17p_params.count == count_address &&
+          gfx->mesh.last_g17p_params.predicate == pred_addr &&
+          gfx->mesh.last_g17p_params.draw_id == draw_id &&
+          gfx->mesh.last_g17p_params.inverted == pred_inv &&
+          gfx->mesh.last_g17p_params.launch == launch) {
+         gfx->mesh.object_params = gfx->mesh.last_g17p_params.va;
+      } else {
+         const struct {
+            uint64_t grid, count, predicate;
+            uint32_t draw_id, inverted, launch, pad;
+         } params = {grid, count_address, pred_addr, draw_id, pred_inv, launch};
+         gfx->mesh.object_params = hk_pool_upload(cmd, &params, sizeof(params), 8);
+         if (!gfx->mesh.object_params)
+            return;
+         gfx->mesh.last_g17p_params.grid = grid;
+         gfx->mesh.last_g17p_params.count = count_address;
+         gfx->mesh.last_g17p_params.predicate = pred_addr;
+         gfx->mesh.last_g17p_params.draw_id = draw_id;
+         gfx->mesh.last_g17p_params.inverted = pred_inv;
+         gfx->mesh.last_g17p_params.launch = launch;
+         gfx->mesh.last_g17p_params.va = gfx->mesh.object_params;
+      }
+      if (!whole && desc->root.mesh_launch != launch) {
          desc->root.mesh_launch = launch;
          hk_root_mark_dirty(desc);
       }
@@ -21230,7 +21263,10 @@ hk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupCountX,
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
    const uint32_t grid[4] = {groupCountX, groupCountY, groupCountZ, 0};
-   const uint64_t grid_addr = hk_pool_upload(cmd, grid, sizeof(grid), 16);
+   const uint64_t grid_addr = hk_cmd_upload_group_count(
+      cmd, (VkDispatchIndirectCommand){groupCountX, groupCountY, groupCountZ});
+   if (!grid_addr)
+      return;
    hk_foreach_view(cmd)
       hk_draw_mesh_native(cmd, grid_addr, grid, 0, 0);
 }

@@ -4248,6 +4248,7 @@ struct hk_g17p_gfx_loader {
    struct hk_g17p_gfx_loader *next;
    const struct hk_shader *s;
    struct agx_ioto_g17p_imageblock imageblock;
+   uint32_t threadgroup_memory_size_B;
    uint16_t range_start[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t range_size[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint8_t range_count;
@@ -4262,10 +4263,12 @@ hk_g17p_gfx_loader_matches(const struct hk_g17p_gfx_loader *l,
                            const struct hk_shader *s,
                            const struct agx_ioto_g17p_imageblock *imageblock,
                            const struct agx3_ioto_uniform_range *ranges,
-                           size_t range_count, bool has_constant_program)
+                           size_t range_count, bool has_constant_program,
+                           uint32_t threadgroup_memory_size_B)
 {
    if (l->s != s || l->range_count != range_count ||
        l->has_constant_program != has_constant_program ||
+       l->threadgroup_memory_size_B != threadgroup_memory_size_B ||
        l->imageblock.tile_size_px != imageblock->tile_size_px ||
        l->imageblock.sample_size_B != imageblock->sample_size_B ||
        l->imageblock.nr_samples != imageblock->nr_samples)
@@ -4307,6 +4310,7 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
 
    l->s = s;
    l->imageblock = desc->imageblock;
+   l->threadgroup_memory_size_B = desc->threadgroup_memory_size_B;
    l->range_count = desc->uniform_range_count;
    l->has_constant_program = desc->constant_program.code_size != 0;
    l->length = t->program.length;
@@ -5064,14 +5068,14 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    unsigned shapes = 0;
    if (!l || cached->loader_linked != linked ||
        !hk_g17p_gfx_loader_matches(l, s, &imageblock, ranges, range_count,
-                                   has_constant_program) ||
+                                   has_constant_program, 0) ||
        !hk_g17p_patch_plan_fits(&l->plan, ranges)) {
       l = NULL;
       for (struct hk_g17p_gfx_loader *it =
               p_atomic_read(&linked->g17p_gfx_loaders);
            it; it = it->next) {
          if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges,
-                                         range_count, has_constant_program))
+                                         range_count, has_constant_program, 0))
             continue;
          if (hk_g17p_patch_plan_fits(&it->plan, ranges)) {
             l = it;
@@ -5224,6 +5228,81 @@ hk_g17p_graphics_program_desc_init(
    return true;
 }
 
+static uint64_t
+hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                            struct hk_linked_shader *linked,
+                            struct hk_g17p_graphics_ioto_cache_entry *cached,
+                            const struct agx3_ioto_uniform_range *ranges,
+                            size_t range_count, bool object)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct agx_ioto_g17p_imageblock imageblock = {0};
+   const uint32_t tg_mem = object ? 0 : s->b.info.local_size;
+
+   const struct hk_g17p_gfx_loader *l = cached->loader;
+   unsigned shapes = 0;
+   if (!l || cached->loader_linked != linked ||
+       !hk_g17p_gfx_loader_matches(l, s, &imageblock, ranges, range_count,
+                                   false, tg_mem) ||
+       !hk_g17p_patch_plan_fits(&l->plan, ranges)) {
+      l = NULL;
+      for (struct hk_g17p_gfx_loader *it =
+              p_atomic_read(&linked->g17p_gfx_loaders);
+           it; it = it->next) {
+         if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges,
+                                         range_count, false, tg_mem))
+            continue;
+         if (hk_g17p_patch_plan_fits(&it->plan, ranges)) {
+            l = it;
+            break;
+         }
+         ++shapes;
+      }
+   }
+
+   if (!l) {
+      const struct hk_agx3_g17p_graphics_program_desc desc = {
+         .usc_clusters = dev->dev.params.num_clusters_total,
+         .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+         .uniform_ranges = ranges,
+         .uniform_range_count = range_count,
+         .shader_binary_size = linked->b.size,
+         .scratch_size = MAX3(linked->b.scratch_size, s->b.info.scratch_size,
+                              linked->b.agx3_spectpr_scratch_size),
+         .nr_gprs = linked->b.nr_gprs,
+         .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+         .compiler_d = linked->b.g17p_compiler_d,
+         .threadgroup_memory_size_B = tg_mem,
+      };
+      struct hk_g17p_gfx_loader *created = hk_g17p_gfx_loader_create(
+         dev, s, &desc, shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES);
+      if (!created)
+         return 0;
+
+      while (true) {
+         struct hk_g17p_gfx_loader *head =
+            p_atomic_read(&linked->g17p_gfx_loaders);
+         created->next = head;
+         if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+             head)
+            break;
+      }
+      l = created;
+   }
+
+   const uint64_t published =
+      hk_g17p_gfx_loader_publish(cmd, linked, cached, l, ranges, range_count);
+   if (!published)
+      return 0;
+
+   cmd->used_gfx = true;
+   cmd->g17p_gfx_caches_used = true;
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 != 0)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+   return published;
+}
+
 uint64_t
 hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               struct hk_linked_shader *linked, bool object,
@@ -5251,9 +5330,20 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       const uint64_t grid = cmd->state.gfx.mesh.object_params ?: cmd->state.gfx.mesh.grid;
       if (!grid)
          goto refused;
+      uint64_t ptr_va;
+      if (cmd->state.gfx.mesh.last_object_ptr_va &&
+          cmd->state.gfx.mesh.last_object_ptr_src == grid) {
+         ptr_va = cmd->state.gfx.mesh.last_object_ptr_va;
+      } else {
+         ptr_va = hk_pool_upload(cmd, &grid, sizeof(grid), 8);
+         if (!ptr_va)
+            return 0;
+         cmd->state.gfx.mesh.last_object_ptr_src = grid;
+         cmd->state.gfx.mesh.last_object_ptr_va = ptr_va;
+      }
       ranges[count++] = (struct agx3_ioto_uniform_range) {
          .start_halfs = 0, .size_halfs = 4,
-         .address = hk_pool_upload(cmd, &grid, sizeof(grid), 8),
+         .address = ptr_va,
       };
       /* Promoted constants, as for the other graphics programs
        * (hk_g17p_graphics_uniform_ranges()). */
@@ -5269,6 +5359,17 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                                &count, NULL)) {
       goto refused;
    }
+   if (agx_chip_gen1_mesh(dev->dev.chip)) {
+      struct hk_g17p_graphics_ioto_cache_entry *cached =
+         &cmd->state.gfx.g17p_ioto[object ? 2 : 0];
+      const uint64_t published = hk_g17p_publish_mesh_loader(
+         cmd, s, linked, cached, ranges, count, object);
+      if (published)
+         return published;
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return 0;
+      goto refused;
+   }
    struct agx3_g17p_graphics_program_desc d = {
       .usc_clusters = dev->dev.params.num_clusters_total,
       .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
@@ -5276,30 +5377,22 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       .shader_binary_size = linked->b.size,
       /* The thread-private frame also holds returned atomic words
        * (agx3_spectpr_scratch_size), as for the vertex and fragment programs. */
-      .scratch_size = agx_chip_gen1_mesh(dev->dev.chip)
-                         ? MAX3(linked->b.scratch_size, s->b.info.scratch_size,
-                                linked->b.agx3_spectpr_scratch_size)
-                         : MAX2(linked->b.scratch_size,
-                                linked->b.agx3_spectpr_scratch_size),
+      .scratch_size = MAX2(linked->b.scratch_size,
+                           linked->b.agx3_spectpr_scratch_size),
       .nr_gprs = linked->b.nr_gprs,
       .compiler_d_valid = linked->b.g17p_compiler_d_valid,
       .compiler_d = linked->b.g17p_compiler_d,
-      .threadgroup_memory_size_B = agx_chip_gen1_mesh(dev->dev.chip) && object
-                                    ? 0 : s->b.info.local_size,
+      .threadgroup_memory_size_B = s->b.info.local_size,
    };
    size_t bound;
-   if (!(agx_chip_gen1_mesh(dev->dev.chip)
-          ? agx3_g17p_graphics_program_bound(dev->dev.chip, ranges, count, &bound)
-          : agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound)))
+   if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound))
       goto refused;
    struct agx_ptr allocation = hk_pool_usc_alloc(cmd, bound, 64);
    if (!allocation.cpu)
       return 0;
    d.program_va = allocation.gpu;
    struct agx3_g17p_graphics_program program;
-   if (!(agx_chip_gen1_mesh(dev->dev.chip)
-          ? agx3_g17p_graphics_program_generate(dev->dev.chip, &d, &program)
-          : agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program)))
+   if (!agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program))
       goto refused;
    memcpy(allocation.cpu, program.bytes, program.length);
    return allocation.gpu;
@@ -5530,7 +5623,7 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
         it; it = it->next) {
       if (!it->plan.shared &&
           hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges, count,
-                                     has_constant_program) &&
+                                     has_constant_program, 0) &&
           it->length &&
           it->length <= HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE &&
           hk_g17p_patch_plan_fits(&it->plan, ranges))
@@ -6177,7 +6270,7 @@ hk_agx3_indirect_ioto_prepare(
               p_atomic_read(&linked->g17p_gfx_loaders);
            it; it = it->next) {
          if (hk_g17p_gfx_loader_matches(it, s, &imageblock, first, count,
-                                        has_constant_program) &&
+                                        has_constant_program, 0) &&
              hk_agx3_indirect_loader_fits(it, launch, first, last)) {
             l = it;
             break;

@@ -15736,24 +15736,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Native mesh lowering introduces private transport stores after the
        * API write class was gathered. They do not change this declaration. */
       shader->info.writes_external_memory = api_writes_external_memory;
+      /* Gen1 native mesh (G17P) always launches through
+       * HK_MESH_VARIANT_PREDICATED_OBJECT (hk_draw_mesh_g17p() and
+       * hk_draw_mesh_sw_task() always supply object_params), so skip compiling
+       * a duplicate HK_MESH_VARIANT_RAST object on G17P. */
+      if (!agx_chip_gen1_mesh(dev->dev.chip)) {
       struct hk_shader *object = &obj->variants[HK_MESH_VARIANT_RAST];
-      if (agx_chip_gen1_mesh(dev->dev.chip)) {
-      nir_shader *object_nir = sw_task
-         ? hk_build_task_mesh_object(dev->dev.chip)
-         : hk_build_predicated_mesh_object(dev->dev.chip);
-      if (!object_nir) {
-         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-         return vk_error(dev, VK_ERROR_UNKNOWN);
-      }
-      result = hk_compile_nir(dev, pAllocator, object_nir,
-                             info->flags, info->robustness, NULL, features,
-                             object, MESA_SHADER_TASK, true, NULL, 0, 0);
-      if (result != VK_SUCCESS) {
-         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-         return result;
-      }
-      object->info.writes_external_memory = false;
-      } else {
       /* Mesh-only Vulkan pipelines use Apple's native three-thread
        * passthrough object stage, whose operand-bearing code is composed,
        * not copied from a fixed shader blob. */

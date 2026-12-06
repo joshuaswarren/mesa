@@ -290,6 +290,7 @@ hk_agx3_g17p_shared_graphics_desc(
       .constant_program = desc->constant_program,
       .cprog_inputs = desc->cprog_inputs,
       .usc_clusters = desc->usc_clusters,
+      .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
    };
 }
 
