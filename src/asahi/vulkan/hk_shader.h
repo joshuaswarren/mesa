@@ -1414,6 +1414,12 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
+/* Lower bounded SSBO stores directly to vector store_global before
+ * nir_lower_explicit_io scalarizes them into per-component branches. */
+bool hk_nir_lower_bounded_ssbo_vector_stores(
+   nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
+   nir_address_format addr_format);
+
 /* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
  * the command stream orders image writes between dispatches and passes. */
 bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
