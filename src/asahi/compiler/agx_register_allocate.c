@@ -3734,13 +3734,18 @@ agx3_tile_store_bank(agx_context *ctx)
       return prefix + payload_halves > 32 ? 64 : 32;
    }
 
+   const bool monolithic_mrt =
+      ctx->agx3_mrt_tile_ops_ordered ||
+      (!ctx->key->no_stop && !ctx->key->fs.ignore_tib_dependencies &&
+       ctx->key->fs.nr_samples <= 1 &&
+       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND));
    const bool mrt_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT &&
       (!tile_loads || targets >= 3) &&
       targets >= (ctx->key->g17p_mrt_bg ? 2 : 3) &&
       targets <= AGX_MAX_RTS &&
-      (ctx->key->secondary || ctx->key->g17p_mrt_bg);
+      (ctx->key->secondary || ctx->key->g17p_mrt_bg || monolithic_mrt);
    const bool sample_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&

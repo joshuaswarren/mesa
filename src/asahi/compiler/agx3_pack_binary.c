@@ -5493,6 +5493,39 @@ agx3_g18_msaa_tile_stride(const agx_instr *I)
           : I->format == AGX_FORMAT_F16 ? 8 : 0;
 }
 
+/* LSTCOL carries at most one scoreboard wait bit (common_ok() requires
+ * one_or_zero(wait_mask)). When a store's payload arrives from multiple async
+ * producers (such as a spilled vector reloaded across distinct scoreboard
+ * slots), retire the wait on the store's own payload register while keeping it
+ * live, leaving LSTCOL with wait_mask = 0. */
+static bool
+agx3_retire_tile_store_wait(struct util_dynarray *emission,
+                            enum agx_isa_encoding enc, agx_index value,
+                            uint16_t *tile_wait)
+{
+   if (util_bitcount(*tile_wait) <= 1)
+      return true;
+
+   bool ok;
+   if (enc == AGX_ISA_ENCODING_AGX3B) {
+      ok = agx3_retire_wait_on(emission, enc, value, *tile_wait);
+   } else if (enc == AGX_ISA_ENCODING_AGX3C && value.size == AGX_SIZE_32 &&
+              value.value < 192) {
+      uint8_t cbytes[AGX3_ALU_MAX_LENGTH], clen = 0;
+      ok = agx3_alu_band_identity_live_gpu1(value.value, *tile_wait, cbytes,
+                                            &clen) &&
+           agx3_append(emission, cbytes, clen);
+      agx3_native_stats.wait_carriers += ok;
+   } else if (enc == AGX_ISA_ENCODING_AGX3C) {
+      ok = agx3_retire_wait_on(emission, enc, value, *tile_wait);
+   } else {
+      ok = agx3_retire_slots_noop(emission, enc, *tile_wait);
+   }
+   if (ok)
+      *tile_wait = 0;
+   return ok;
+}
+
 static bool
 agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
                const agx_instr *I, uint8_t slot, uint16_t wait_mask,
@@ -5580,6 +5613,8 @@ agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
          return false;
       tile_wait = 0;
    }
+   if (!load && !agx3_retire_tile_store_wait(emission, enc, value, &tile_wait))
+      return false;
 
    /* A multisample clear can reuse its color tuple for later samples.
     * LSTCOL f13 must not terminate that tuple before its final use. */
@@ -10823,6 +10858,8 @@ agx3_emit_g18_mixed_tile(struct util_dynarray *emission,
          return false;
       tile_wait = 0;
    }
+   if (!load && !agx3_retire_tile_store_wait(emission, enc, value, &tile_wait))
+      return false;
 
    uint8_t bytes[AGX3_TILE_MAX_LENGTH];
    uint8_t length = 0;
