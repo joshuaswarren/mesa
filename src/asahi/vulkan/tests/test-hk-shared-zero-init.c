@@ -4,6 +4,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "hk_nir_shared_zero_init.h"
 #include "nir_builder.h"
@@ -445,18 +446,249 @@ test_loop_swizzles(void)
      !loop_fill_with_swizzle(SWIZZLE_NOT, false));
 }
 
-int
-main(void)
+static void
+test_null_nir(void)
 {
+   T("NULL nir_shader is rejected",
+     !hk_nir_shared_memory_fully_initialized(NULL));
+}
+
+static void
+test_empty_entrypoint(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+
+   /* Declaration-only entrypoint (fn->impl == NULL). */
+   {
+      nir_shader *s = nir_shader_create(NULL, MESA_SHADER_COMPUTE, &opts);
+      s->info.workgroup_size[0] = 64;
+      s->info.workgroup_size[1] = 1;
+      s->info.workgroup_size[2] = 1;
+      s->info.shared_size = 256;
+      s->info.zero_initialize_shared_memory = true;
+      nir_function *fn = nir_function_create(s, "main");
+      fn->is_entrypoint = true;
+      T("declaration-only entrypoint is rejected without aborting",
+        !hk_nir_shared_memory_fully_initialized(s));
+      ralloc_free(s);
+   }
+
+   /* Shader with no functions at all. */
+   {
+      nir_shader *s = nir_shader_create(NULL, MESA_SHADER_COMPUTE, &opts);
+      s->info.workgroup_size[0] = 64;
+      s->info.workgroup_size[1] = 1;
+      s->info.workgroup_size[2] = 1;
+      s->info.shared_size = 256;
+      s->info.zero_initialize_shared_memory = true;
+      T("shader with no entrypoint is rejected without aborting",
+        !hk_nir_shared_memory_fully_initialized(s));
+      ralloc_free(s);
+   }
+}
+
+static void
+test_workgroup_size_overflow(void)
+{
+   /* 257 * 256 * 65281 == 4294967552 == 2^32 + 256, which wraps to 256 in
+    * 32-bit arithmetic and would bypass HK_SHARED_ZERO_INIT_MAX_THREADS. */
+   nir_builder b = new_cs(257, 256, 65281, 256);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *off = nir_ishl_imm(&b, idx, 2);
+   nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
+                    .align_mul = 4);
+   emit_wg_shared_barrier(&b);
+   T("32-bit overflowing workgroup_size product is rejected promptly",
+     !hk_nir_shared_memory_fully_initialized(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_shared_deref_reads_block_elision(void)
+{
+   /* 1. load_deref on shared variable before full store_shared + barrier. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 64, 0),
+         "sh");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_deref_instr *elem =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, var), idx);
+      nir_def *old = nir_load_deref(&b, elem);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_store_shared(&b, old, off, .write_mask = 0x1, .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      T("shared load_deref before barrier keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. deref_atomic on shared variable before full store_shared + barrier. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 64, 0),
+         "sh");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_deref_instr *elem =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, var), idx);
+      nir_deref_atomic(&b, 32, &elem->def, nir_imm_int(&b, 1),
+                       .atomic_op = nir_atomic_op_iadd);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
+                       .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      T("shared deref_atomic before barrier keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. copy_deref reading from shared variable before barrier. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_variable *sh = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 64, 0),
+         "sh");
+      nir_variable *tmp = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                                    "tmp");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_deref_instr *src =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, sh), idx);
+      nir_copy_deref(&b, nir_build_deref_var(&b, tmp), src);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
+                       .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      T("copy_deref from shared variable before barrier keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-shared UBO load_deref before full store_shared still allows elision. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_variable *ubo = nir_variable_create(
+         b.shader, nir_var_mem_ubo, glsl_array_type(glsl_uint_type(), 64, 0),
+         "ubo");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_deref_instr *elem =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, ubo), idx);
+      nir_def *val = nir_load_deref(&b, elem);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_store_shared(&b, val, off, .write_mask = 0x1, .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      T("non-shared UBO load_deref before barrier still allows elision",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_cmat_load_blocks_elision(void)
+{
+   nir_builder b = new_cs(64, 1, 1, 256);
+   nir_variable *sh = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 64, 0),
+      "sh");
+   const struct glsl_cmat_description desc = {
+      .rows = 8,
+      .cols = 8,
+      .element_type = GLSL_TYPE_FLOAT,
+      .use = GLSL_CMAT_USE_A,
+   };
+   nir_variable *mat =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc), "mat");
+   nir_cmat_load(&b, &nir_build_deref_var(&b, mat)->def,
+                 &nir_build_deref_var(&b, sh)->def, nir_imm_int(&b, 8),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *off = nir_ishl_imm(&b, idx, 2);
+   nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
+                    .align_mul = 4);
+   emit_wg_shared_barrier(&b);
+   T("cmat_load from shared memory before barrier keeps zero-init",
+     !hk_nir_shared_memory_fully_initialized(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_shared_base_ptr_blocks_elision(void)
+{
+   nir_builder b = new_cs(64, 1, 1, 256);
+   nir_def *base = nir_load_shared_base_ptr(&b, 1, 64);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *off = nir_ishl_imm(&b, idx, 2);
+   nir_def *val = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off)));
+   nir_store_shared(&b, val, off, .write_mask = 0x1, .align_mul = 4);
+   emit_wg_shared_barrier(&b);
+   T("load_shared_base_ptr before barrier keeps zero-init",
+     !hk_nir_shared_memory_fully_initialized(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_eval_dag_budget(void)
+{
+   /* 13-level imad DAG: total depth 16 == HK_SHARED_ZERO_INIT_MAX_DEPTH, so
+    * every thread evaluates 2 * 3^13 = 3.19M tree nodes (204M+ across 64
+    * threads) without an evaluation step budget. */
+   nir_builder b = new_cs(64, 1, 1, 256);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *v = idx;
+   for (unsigned i = 0; i < 13; ++i)
+      v = nir_imad(&b, v, v, v);
+   nir_def *off = nir_ishl_imm(&b, nir_iadd(&b, idx, nir_isub(&b, v, v)), 2);
+   nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
+                    .align_mul = 4);
+   emit_wg_shared_barrier(&b);
+   T("exponential imad DAG hits evaluation budget promptly",
+     !hk_nir_shared_memory_fully_initialized(b.shader));
+   ralloc_free(b.shader);
+}
+
+int
+main(int argc, char **argv)
+{
+   const char *check = argc > 1 ? argv[1] : NULL;
    glsl_type_singleton_init_or_ref();
-   test_conv2d_horizontal();
-   test_conv2d_vertical_ior();
-   test_conv2d_dxvk_amul();
-   test_direct_vec4_init();
-   test_negative_cases();
-   test_eval_widths();
-   test_loop_bound_through_i2i32();
-   test_loop_swizzles();
+   if (check) {
+      if (strcmp(check, "--check-null-nir") == 0)
+         test_null_nir();
+      else if (strcmp(check, "--check-empty-entrypoint") == 0)
+         test_empty_entrypoint();
+      else if (strcmp(check, "--check-wg-overflow") == 0)
+         test_workgroup_size_overflow();
+      else if (strcmp(check, "--check-shared-deref-read") == 0)
+         test_shared_deref_reads_block_elision();
+      else if (strcmp(check, "--check-cmat-load") == 0)
+         test_cmat_load_blocks_elision();
+      else if (strcmp(check, "--check-shared-base-ptr") == 0)
+         test_shared_base_ptr_blocks_elision();
+      else if (strcmp(check, "--check-dag-budget") == 0)
+         test_eval_dag_budget();
+      else {
+         fprintf(stderr, "unknown check: %s\n", check);
+         glsl_type_singleton_decref();
+         return EXIT_FAILURE;
+      }
+   } else {
+      test_conv2d_horizontal();
+      test_conv2d_vertical_ior();
+      test_conv2d_dxvk_amul();
+      test_direct_vec4_init();
+      test_negative_cases();
+      test_eval_widths();
+      test_loop_bound_through_i2i32();
+      test_loop_swizzles();
+      test_null_nir();
+      test_empty_entrypoint();
+      test_workgroup_size_overflow();
+      test_shared_deref_reads_block_elision();
+      test_cmat_load_blocks_elision();
+      test_shared_base_ptr_blocks_elision();
+      test_eval_dag_budget();
+   }
    glsl_type_singleton_decref();
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
