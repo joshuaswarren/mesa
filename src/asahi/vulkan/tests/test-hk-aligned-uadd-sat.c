@@ -1266,6 +1266,87 @@ test_pre_lower_vectorize_preserves_robust_ssbo_granularity(void)
    }
 }
 
+/* Word/element byte offsets from amul(ushr(x, s), 2^s) fold to iand(x, ~(2^s-1)),
+ * letting nir_opt_algebraic push the mask past aligned constant adds so CSE
+ * shares one masked base across field reads. Non-matching shifts/multipliers
+ * stay untouched. */
+static void
+test_cleanup_amul_ushr_mask(void)
+{
+   /* 1. Matching shifts s in {1, 2, 4, 16, 31} fold; mismatches stay amul. */
+   const unsigned shifts[] = {1, 2, 4, 16, 31};
+   for (unsigned i = 0; i < ARRAY_SIZE(shifts); i++) {
+      const unsigned s = shifts[i];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cleanup_amul_ushr");
+      nir_def *x = make_input_u32(&b, 0);
+      nir_def *folded = nir_amul_imm(&b, nir_ushr_imm(&b, x, s), 1u << s);
+      nir_def *keep_shift =
+         nir_amul_imm(&b, nir_ushr_imm(&b, x, 2), 8u);
+      nir_def *keep_mul =
+         nir_amul_imm(&b, nir_ushr_imm(&b, x, 2), 12u);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, folded, keep_shift, keep_mul));
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_cleanup_amul);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(progress);
+      nir_validate_shader(b.shader, "cleanup_amul_ushr");
+
+      nir_intrinsic_instr *st = find_store_at(b.shader, 0x200000000ull);
+      CHECK(st);
+      nir_scalar l0 = nir_scalar_resolved(st->src[0].ssa, 0);
+      nir_scalar l1 = nir_scalar_resolved(st->src[0].ssa, 1);
+      nir_scalar l2 = nir_scalar_resolved(st->src[0].ssa, 2);
+      CHECK(nir_scalar_is_alu(l0) && nir_scalar_alu_op(l0) == nir_op_iand);
+      nir_scalar m = nir_scalar_chase_alu_src(l0, 1);
+      if (!nir_scalar_is_const(m))
+         m = nir_scalar_chase_alu_src(l0, 0);
+      CHECK(nir_scalar_is_const(m));
+      CHECK(nir_scalar_as_uint(m) == (~((1u << s) - 1u)));
+      CHECK(nir_scalar_is_alu(l1) && nir_scalar_alu_op(l1) == nir_op_amul);
+      CHECK(nir_scalar_is_alu(l2) && nir_scalar_alu_op(l2) == nir_op_amul);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Adjacent aligned byte offsets amul(ushr(iadd(x, 0x5c0/0x5c4), 2), 4)
+    * collapse to one shared iand(x, ~3) base after algebraic + CSE. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cleanup_amul_shared_base");
+   nir_def *x = make_input_u32(&b, 0);
+   nir_def *a =
+      nir_amul_imm(&b, nir_ushr_imm(&b, nir_iadd_imm(&b, x, 0x5c0), 2), 4);
+   nir_def *c =
+      nir_amul_imm(&b, nir_ushr_imm(&b, nir_iadd_imm(&b, x, 0x5c4), 2), 4);
+   store_at(&b, 0x200000000ull, nir_vec2(&b, a, c));
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_cleanup_amul);
+   CHECK(progress);
+   NIR_PASS(_, b.shader, nir_opt_algebraic);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "cleanup_amul_shared_base");
+
+   unsigned amuls = 0, ushrs = 0, iands = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            amuls += op == nir_op_amul;
+            ushrs += op == nir_op_ushr;
+            iands += op == nir_op_iand;
+         }
+      }
+   }
+   CHECK(amuls == 0);
+   CHECK(ushrs == 0);
+   CHECK(iands == 1);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1287,6 +1368,7 @@ main(void)
    test_merge_2d_index_record();
    test_merge_narrow_16bit_and_8bit_bounded_loads();
    test_pre_lower_vectorize_preserves_robust_ssbo_granularity();
+   test_cleanup_amul_ushr_mask();
    glsl_type_singleton_decref();
    return 0;
 }

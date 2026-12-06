@@ -8671,6 +8671,14 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
 
       const bool soft_fault_select =
          global_loads.storage_result_select && global_loads.soft_fault;
+      bool cleaned_amul = false;
+      NIR_PASS(cleaned_amul, nir, agx_nir_cleanup_amul);
+      if (cleaned_amul) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
       const bool merge_words =
          soft_fault_select && m5_has_mergeable_buffer_words(nir);
       if (merge_words) {
