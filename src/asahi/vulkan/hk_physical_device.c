@@ -1861,11 +1861,11 @@ hk_get_device_properties(const struct agx_device *dev,
          (dev->chip == AGX_CHIP_G17P &&
           instance->drirc.misc.sparse_strict_residency);
 
-   /* G15S maps unbound pages to a zeroed fill page, so they read zero,
+   /* G15G and G15S map unbound pages to a zeroed fill page, so they read zero,
     * but the page is writable: a store or copy into an unbound page is read
     * back afterwards, which strict residency forbids. Report it only where the
     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
-   if (dev->chip == AGX_CHIP_G15S)
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15S)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
