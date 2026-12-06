@@ -805,21 +805,21 @@ check_mesh_pack_unpack_aliasing(void)
                    sizeof(ref_state.raw_tail)) == 0);
 
       /* Partial-overlap aliasing (shifted by 4 bytes). */
-      _Alignas(8) uint8_t state_buf[sizeof(struct agx_vdm_mesh_state_info) + 16];
-      memset(state_buf, 0, sizeof(state_buf));
-      memcpy(state_buf, &ref_state, sizeof(ref_state));
-      CHECK(agx_vdm_mesh_state_pack(
-         chip, (const struct agx_vdm_mesh_state_info *)state_buf,
-         state_buf + 4));
-      CHECK(memcmp(state_buf + 4, ref_state_bytes, sizeof(ref_state_bytes)) ==
-            0);
-      CHECK(agx_vdm_mesh_state_unpack(
-         chip, state_buf + 4, AGX_VDM_MESH_STATE_LENGTH,
-         (struct agx_vdm_mesh_state_info *)state_buf));
-      struct agx_vdm_mesh_state_info partial_state;
-      memcpy(&partial_state, state_buf, sizeof(partial_state));
-      CHECK(partial_state.object_pipeline == ref_state.object_pipeline);
-      CHECK(partial_state.mesh_pipeline == ref_state.mesh_pipeline);
+      union {
+         struct agx_vdm_mesh_state_info info;
+         uint8_t bytes[sizeof(struct agx_vdm_mesh_state_info) + 16];
+      } partial_u;
+      memset(&partial_u, 0, sizeof(partial_u));
+      partial_u.info = ref_state;
+      CHECK(agx_vdm_mesh_state_pack(chip, &partial_u.info,
+                                    partial_u.bytes + 4));
+      CHECK(memcmp(partial_u.bytes + 4, ref_state_bytes,
+                   sizeof(ref_state_bytes)) == 0);
+      CHECK(agx_vdm_mesh_state_unpack(chip, partial_u.bytes + 4,
+                                      AGX_VDM_MESH_STATE_LENGTH,
+                                      &partial_u.info));
+      CHECK(partial_u.info.object_pipeline == ref_state.object_pipeline);
+      CHECK(partial_u.info.mesh_pipeline == ref_state.mesh_pipeline);
 
       /* Exact aliasing on mesh_dispatch pack & unpack. */
       const struct agx_vdm_mesh_dispatch_info ref_disp = {
