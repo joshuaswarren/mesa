@@ -19,11 +19,14 @@
 
 #include "asahi/compiler/agx_compile.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/blob.h"
 #include "util/driconf.h"
 #include "util/u_inlines.h"
+#include "util/u_sampler.h"
 #include "util/xmlconfig.h"
 #include "agx_public.h"
 #include "agx_state.h"
@@ -531,8 +534,413 @@ run_draw_auto_count(struct pipe_context *pipe,
    return draw_auto_probe.last_count;
 }
 
+static void *
+create_vs_many_varyings(struct pipe_context *pipe, unsigned nr_vars)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl many varyings VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+
+   for (unsigned i = 0; i < nr_vars; ++i) {
+      char name[16];
+      snprintf(name, sizeof(name), "v%u", i);
+      nir_variable *out_v = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vec4_type(), name);
+      out_v->data.location = VARYING_SLOT_VAR0 + i;
+      out_v->data.driver_location = i + 1;
+      out_v->data.interpolation = INTERP_MODE_FLAT;
+      nir_store_var(&b, out_v,
+                    nir_imm_vec4(&b, (float)i, 1.0f, 2.0f, 3.0f), 0xf);
+   }
+
+   b.shader->info.num_ssbos = 1;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_fs_many_varyings(struct pipe_context *pipe, unsigned nr_vars)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 swtnl many varyings FS");
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < nr_vars; ++i) {
+      char name[16];
+      snprintf(name, sizeof(name), "v%u", i);
+      nir_variable *in_v = nir_variable_create(
+         b.shader, nir_var_shader_in, glsl_vec4_type(), name);
+      in_v->data.location = VARYING_SLOT_VAR0 + i;
+      in_v->data.driver_location = i;
+      in_v->data.interpolation = INTERP_MODE_FLAT;
+      acc = nir_fadd(&b, acc, nir_load_var(&b, in_v));
+   }
+
+   nir_variable *out_col = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "g_color");
+   out_col->data.location = FRAG_RESULT_DATA0;
+   out_col->data.driver_location = 0;
+   nir_store_var(&b, out_col, acc, 0xf);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *fs = pipe->create_fs_state(pipe, &state);
+   CHECK(fs);
+   return fs;
+}
+
+static void *
+create_vs_strip16_vec(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl strip16 vec + bcsel VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+
+   nir_def *hx = nir_f2f16(&b, nir_channel(&b, pos, 0));
+   nir_def *hy = nir_f2f16(&b, nir_channel(&b, pos, 1));
+   nir_def *hvec = nir_vec2(&b, hx, hy);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *cond = nir_ieq_imm(&b, vid, 0);
+   nir_def *hconst = nir_imm_float16(&b, 1.0f);
+   nir_def *hsel = nir_bcsel(&b, cond, hx, hconst);
+   /* Two uses of hsel prevent nir_opt_algebraic from pushing f2f32 through
+    * bcsel before agx_swtnl_strip_16bit() runs. */
+   nir_def *sel_f = nir_f2f32(&b, hsel);
+   nir_def *sel_i = nir_f2i32(&b, hsel);
+   /* Live 16-bit nir_vec2 use (packed via bitcast/store) reaches
+    * agx_swtnl_strip_16bit() directly. */
+   nir_def *packed = nir_pack_32_2x16(&b, hvec);
+   nir_def *out = nir_vec4(&b, sel_f, nir_i2f32(&b, sel_i), packed,
+                           nir_channel(&b, pos, 1));
+
+   b.shader->info.num_ssbos = 1;
+   nir_store_ssbo(&b, out, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_vs_tex_sample(struct pipe_context *pipe)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl tex sample VS");
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_variable *out_pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_imm_vec3(&b, 0.5f, 0.5f, 0.0f));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_store_var(&b, out_pos, pos, 0xf);
+   b.shader->info.num_ssbos = 1;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                  .write_mask = 0xf, .align_mul = 16);
+
+   BITSET_SET(b.shader->info.textures_used, 0);
+   BITSET_SET(b.shader->info.samplers_used, 0);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void
+check_swtnl_many_varyings(struct pipe_context *pipe,
+                          struct pipe_resource *ssbo_buf,
+                          void *orig_vs, void *orig_fs, unsigned nr_vars)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   void *vs_many = create_vs_many_varyings(pipe, nr_vars);
+   void *fs_many = create_fs_many_varyings(pipe, nr_vars);
+   pipe->bind_vs_state(pipe, vs_many);
+   pipe->bind_fs_state(pipe, fs_many);
+
+   float zeros[3 * 4] = {0};
+   pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+   agx_shader_wait_ready(fs_many);
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+
+   if (nr_vars == 18) {
+      /* Verify the cached passthrough VS assigned valid vertex attribute
+       * locations (< VERT_ATTRIB_EDGEFLAG) rather than overflowing past
+       * VERT_ATTRIB_GENERIC0 + 16. */
+      CHECK(ctx->swtnl_vs != NULL);
+      bool saw_18 = false;
+      hash_table_foreach(&ctx->swtnl_vs->table, entry) {
+         struct agx_uncompiled_shader *pt_vs = entry->data;
+         CHECK(pt_vs != NULL);
+         agx_shader_wait_ready(pt_vs);
+         struct blob_reader reader;
+         blob_reader_init(&reader, pt_vs->early_serialized_nir.data,
+                          pt_vs->early_serialized_nir.size);
+         nir_shader *pt_nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+         CHECK(pt_nir != NULL);
+         CHECK((pt_nir->info.inputs_read &
+                ~BITFIELD64_MASK(VERT_ATTRIB_EDGEFLAG)) == 0);
+         if (util_bitcount64(pt_nir->info.inputs_read) == nr_vars + 1)
+            saw_18 = true;
+         ralloc_free(pt_nir);
+      }
+      CHECK(saw_18);
+   }
+
+   float out_pos[3 * 4] = {0};
+   pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(out_pos), out_pos);
+   CHECK(out_pos[0] == -1.0f && out_pos[4] == 3.0f && out_pos[9] == 3.0f);
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_vs_state(pipe, vs_many);
+   pipe->delete_fs_state(pipe, fs_many);
+}
+
+static void
+check_swtnl_strip16_vec(struct pipe_context *pipe,
+                        struct pipe_resource *ssbo_buf,
+                        void *orig_vs, void *orig_fs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   void *vs16 = create_vs_strip16_vec(pipe);
+   void *fs_const = create_fs_const(pipe);
+   pipe->bind_vs_state(pipe, vs16);
+   pipe->bind_fs_state(pipe, fs_const);
+
+   float zeros[3 * 4] = {0};
+   pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+
+   float out_f[3 * 4] = {0};
+   pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(out_f), out_f);
+   /* v0 selects hx = -1.0; v1/v2 select hconst = 1.0. */
+   CHECK(out_f[0] == -1.0f && out_f[1] == -1.0f);
+   CHECK(out_f[4] == 1.0f && out_f[5] == 1.0f);
+   CHECK(out_f[8] == 1.0f && out_f[9] == 1.0f);
+
+   /* Also exercise agx_swtnl_lower_for_draw() directly on a live 16-bit
+    * nir_vec2 (stored as 16-bit vec2 SSBO) so strip16_src() must preserve
+    * per-source component counts for nir_vec* instead of aborting. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl strip16 nir_vec2");
+      nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+      nir_def *hx = nir_f2f16(&b, vid);
+      nir_def *hy = nir_f2f16(&b, nir_fadd_imm(&b, vid, 1.0f));
+      nir_def *hvec = nir_vec2(&b, hx, hy);
+      nir_store_ssbo(&b, hvec, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 0x3, .align_mul = 4);
+      nir_validate_shader(b.shader, "before strip16 nir_vec2");
+      agx_swtnl_lower_for_draw(b.shader);
+      nir_validate_shader(b.shader, "after strip16 nir_vec2");
+      ralloc_free(b.shader);
+   }
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_vs_state(pipe, vs16);
+   pipe->delete_fs_state(pipe, fs_const);
+}
+
+static void
+check_swtnl_null_rast_and_velems(struct pipe_context *pipe,
+                                 void *orig_rast, void *orig_velems)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   /* NULL rasterizer state must not SIGSEGV. */
+   pipe->bind_rasterizer_state(pipe, NULL);
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->bind_rasterizer_state(pipe, orig_rast);
+
+   /* NULL vertex elements state must not SIGSEGV. */
+   pipe->bind_vertex_elements_state(pipe, NULL);
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->bind_vertex_elements_state(pipe, orig_velems);
+   pipe->flush(pipe, NULL, 0);
+}
+
+static void
+check_swtnl_null_index_resource(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .index_size = 4,
+      .instance_count = 1,
+      .has_user_indices = false,
+      .index.resource = NULL,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+}
+
+static void
+check_swtnl_bad_tex_view(struct pipe_context *pipe, struct pipe_screen *screen,
+                         void *orig_vs, void *orig_fs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   void *vs_tex = create_vs_tex_sample(pipe);
+   void *fs_const = create_fs_const(pipe);
+   pipe->bind_vs_state(pipe, vs_tex);
+   pipe->bind_fs_state(pipe, fs_const);
+
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 4,
+      .height0 = 4,
+      .depth0 = 1,
+      .array_size = 2,
+      .last_level = 0,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *tex = screen->resource_create(screen, &templ);
+   CHECK(tex);
+
+   struct pipe_sampler_state samp = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   void *samp_state = pipe->create_sampler_state(pipe, &samp);
+   CHECK(samp_state);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_VERTEX, 0, 1, &samp_state);
+
+   struct pipe_sampler_view sv_tmpl;
+   u_sampler_view_default_template(&sv_tmpl, tex, tex->format);
+   struct pipe_sampler_view *sv =
+      pipe->create_sampler_view(pipe, tex, &sv_tmpl);
+   CHECK(sv);
+   pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+
+   /* Case A: inverted array layer range (first_layer > last_layer) underflows
+    * unsigned layers count without bounds validation. */
+   sv->u.tex.first_layer = 2;
+   sv->u.tex.last_layer = 0;
+   agx_swtnl_draw(ctx, &info, &range);
+
+   /* Case B: out-of-range last_level >= PIPE_MAX_TEXTURE_LEVELS overflows
+    * stack mip_offsets/row_stride/img_stride arrays without validation. */
+   sv->u.tex.first_layer = 0;
+   sv->u.tex.last_layer = 1;
+   sv->u.tex.last_level = 64;
+   agx_swtnl_draw(ctx, &info, &range);
+
+   /* Restore valid bounds before releasing view. */
+   sv->u.tex.last_level = 0;
+   pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_VERTEX, 0, 1,
+                             (void *[]){NULL});
+   pipe_sampler_view_reference(&sv, NULL);
+   pipe->delete_sampler_state(pipe, samp_state);
+   pipe_resource_reference(&tex, NULL);
+   pipe->flush(pipe, NULL, 0);
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_vs_state(pipe, vs_tex);
+   pipe->delete_fs_state(pipe, fs_const);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    const char *chip = getenv("ASAHI_SHIM_CHIP");
    CHECK(chip);
@@ -649,6 +1057,29 @@ main(void)
       .cbufs[0] = {.texture = colour, .format = colour->format},
    };
    pipe->set_framebuffer_state(pipe, &fb);
+
+   if (argc > 1) {
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so, NULL);
+      if (!strcmp(argv[1], "--check-swtnl-18-varyings"))
+         check_swtnl_many_varyings(pipe, ssbo_buf, vs, fs, 18);
+      else if (!strcmp(argv[1], "--check-swtnl-32-varyings"))
+         check_swtnl_many_varyings(pipe, ssbo_buf, vs, fs, 32);
+      else if (!strcmp(argv[1], "--check-swtnl-strip16-vec"))
+         check_swtnl_strip16_vec(pipe, ssbo_buf, vs, fs);
+      else if (!strcmp(argv[1], "--check-swtnl-null-rast"))
+         check_swtnl_null_rast_and_velems(pipe, raster_state, elements);
+      else if (!strcmp(argv[1], "--check-swtnl-null-ib"))
+         check_swtnl_null_index_resource(pipe);
+      else if (!strcmp(argv[1], "--check-swtnl-bad-tex-view"))
+         check_swtnl_bad_tex_view(pipe, screen, vs, fs);
+      else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 1;
+      }
+      printf("%s: %s ok\n", chip, argv[1]);
+      goto cleanup;
+   }
 
    struct pipe_draw_info draw_info = {
       .mode = MESA_PRIM_TRIANGLES,
@@ -915,6 +1346,28 @@ main(void)
       pipe->bind_vs_state(pipe, vs);
       pipe->delete_vs_state(pipe, vs_simple);
    }
+   /* Case 8: 18 user varyings (19 total attribs > VERT_ATTRIB_EDGEFLAG) must
+    * use VERT_ATTRIB_POS + attrib rather than overflowing VERT_ATTRIB_MAX. */
+   check_swtnl_many_varyings(pipe, ssbo_buf, vs, fs, 18);
+
+   /* Case 9: 32 user varyings (33 total attribs > PIPE_MAX_ATTRIBS) must fail
+    * closed instead of overflowing elements[PIPE_MAX_ATTRIBS] on the stack. */
+   check_swtnl_many_varyings(pipe, ssbo_buf, vs, fs, 32);
+
+   /* Case 10: 16-bit nir_vec2 and bcsel with fp16 load_const must not abort
+    * or misconvert half-float constants in agx_swtnl_strip_16bit(). */
+   check_swtnl_strip16_vec(pipe, ssbo_buf, vs, fs);
+
+   /* Case 11: NULL rasterizer or vertex elements state must not SIGSEGV. */
+   check_swtnl_null_rast_and_velems(pipe, raster_state, elements);
+
+   /* Case 12: Indexed draw with NULL index resource must not SIGSEGV. */
+   check_swtnl_null_index_resource(pipe);
+
+   /* Case 13: Out-of-range texture view level/layer bounds must fail closed. */
+   check_swtnl_bad_tex_view(pipe, screen, vs, fs);
+
+cleanup:;
    struct pipe_framebuffer_state none = {0};
    pipe->set_framebuffer_state(pipe, &none);
    pipe->set_shader_buffers(pipe, MESA_SHADER_VERTEX, 0, 1, NULL, 0);
