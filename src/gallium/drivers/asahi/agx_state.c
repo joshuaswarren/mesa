@@ -4234,6 +4234,20 @@ should_lower_robustness(const nir_intrinsic_instr *intr, const void *data)
    }
 }
 
+static bool
+mark_robust_buffer_images_in_bounds(UNUSED nir_builder *b,
+                                    nir_intrinsic_instr *intr, void *data)
+{
+   if ((intr->intrinsic != nir_intrinsic_image_load &&
+        intr->intrinsic != nir_intrinsic_image_store) ||
+       !should_lower_robustness(intr, data))
+      return false;
+
+   nir_intrinsic_set_access(intr,
+                            nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS);
+   return true;
+}
+
 /* The image intrinsics that only read texels or query the texture
  * descriptor. Every other one -- stores, atomics, texel addresses (which
  * read the PBE sideband) and anything added later -- counts as a write. */
@@ -4729,9 +4743,18 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    nir_serialize(&so->early_serialized_nir, nir, true);
 
    /* We need to lower robustness before bindings, since robustness lowering
-    * affects the bindings used.
+    * affects the bindings used. Buffer image loads and stores are wrapped in an
+    * explicit bounds predicate here, so mark the surviving accesses in-bounds
+    * to avoid a second descriptor crawl in agx_nir_lower_texture() (and to
+    * keep G18G's stage-uniform buffer sizes as the single source).
     */
-   NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robustness, &robust);
+   bool lowered_robust = false;
+   NIR_PASS(lowered_robust, nir, nir_lower_robust_access,
+            should_lower_robustness, &robust);
+   if (lowered_robust) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               mark_robust_buffer_images_in_bounds, nir_metadata_all, &robust);
+   }
 
    /* Similarly, we need to do early texture lowering before bindings. */
    if (agx_chip_native_agx3(dev->chip)) {
