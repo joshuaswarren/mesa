@@ -22766,8 +22766,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                   glsl_get_natural_size_align_bytes,
                   glsl_get_natural_size_align_bytes);
-         NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+         bool lowered_indirects = false;
+         NIR_PASS(lowered_indirects, nir,
+                  nir_lower_indirect_derefs_to_if_else_trees,
                   nir_var_function_temp, ~0);
+         /* Each leaf now accesses a constant element of the scratch array. */
+         if (lowered_indirects)
+            NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       }
 
       /* Drop dead lowered sysvals (e.g. Gallium's load_sysval_agx /
