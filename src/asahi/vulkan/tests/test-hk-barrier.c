@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "hk_barrier.h"
 
 #define BIT(r) (1u << HK_BARRIER_SPLIT_##r)
@@ -796,15 +797,268 @@ test_pure_compute_ssbo(void)
          hk_dependency_is_pure_compute_ssbo(&dep), 0);
 }
 
-int
-main(void)
+static void
+check_reason_name_oob(void)
 {
+   const char *at_count = hk_barrier_split_reason_name(HK_BARRIER_SPLIT_COUNT);
+   check("reason_name: HK_BARRIER_SPLIT_COUNT returns unknown",
+         at_count && strcmp(at_count, "unknown") == 0, 1);
+
+   const char *neg1 =
+      hk_barrier_split_reason_name((enum hk_barrier_split_reason)-1);
+   check("reason_name: -1 returns unknown",
+         neg1 && strcmp(neg1, "unknown") == 0, 1);
+
+   const char *neg_far =
+      hk_barrier_split_reason_name((enum hk_barrier_split_reason)-100000000);
+   check("reason_name: far negative returns unknown",
+         neg_far && strcmp(neg_far, "unknown") == 0, 1);
+}
+
+static void
+check_external_access(void)
+{
+   struct hk_barrier_state ro = {0};
+   const VkAccessFlags2 external_bits[] = {
+      VK_ACCESS_2_TRANSFER_READ_BIT,
+      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_ACCESS_2_HOST_READ_BIT,
+      VK_ACCESS_2_HOST_WRITE_BIT,
+   };
+
+   for (unsigned i = 0; i < sizeof(external_bits) / sizeof(external_bits[0]); ++i) {
+      VkMemoryBarrier2 mb =
+         memory(FRAG, 0, VK_PIPELINE_STAGE_2_NONE, external_bits[i]);
+      VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      check("external dst_access forces COMPUTE_TRANSFER split",
+            hk_barrier_classify(&info, &ro), BIT(COMPUTE_TRANSFER));
+
+      mb = memory(VK_PIPELINE_STAGE_2_NONE, external_bits[i], FRAG, 0);
+      check("external src_access forces COMPUTE_TRANSFER split",
+            hk_barrier_classify(&info, &ro), BIT(COMPUTE_TRANSFER));
+   }
+}
+
+static void
+check_external_queue_family(void)
+{
+   struct hk_barrier_state ro = {0};
+   const uint32_t qfs[] = {
+      VK_QUEUE_FAMILY_EXTERNAL,
+      VK_QUEUE_FAMILY_FOREIGN_EXT,
+   };
+
+   for (unsigned i = 0; i < sizeof(qfs) / sizeof(qfs[0]); ++i) {
+      VkBufferMemoryBarrier2 bb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = FRAG,
+         .dstStageMask = FRAG,
+         .srcQueueFamilyIndex = qfs[i],
+         .dstQueueFamilyIndex = qfs[i],
+      };
+      VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bb,
+      };
+      check("external/foreign same-qf buffer barrier sets OWNERSHIP",
+            hk_barrier_classify(&info, &ro), BIT(OWNERSHIP));
+
+      VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = FRAG,
+         .dstStageMask = FRAG,
+         .image = (VkImage)(uintptr_t)42,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = qfs[i],
+         .dstQueueFamilyIndex = qfs[i],
+      };
+      info.bufferMemoryBarrierCount = 0;
+      info.pBufferMemoryBarriers = NULL;
+      info.imageMemoryBarrierCount = 1;
+      info.pImageMemoryBarriers = &ib;
+      check("external/foreign same-qf image barrier sets OWNERSHIP",
+            hk_barrier_classify(&info, &ro), BIT(OWNERSHIP));
+   }
+}
+
+static void
+check_classify_null_args(void)
+{
+   struct hk_barrier_state ro = {0};
+   VkDependencyInfo empty = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+
+   bool used_lr = true;
+   check("classify(NULL, state) fails closed with UNKNOWN",
+         hk_barrier_classify_ex(NULL, &ro, &used_lr), BIT(UNKNOWN));
+   check("classify(NULL, state) clears used_local_read", used_lr, 0);
+
+   used_lr = true;
+   check("classify(info, NULL) fails closed with UNKNOWN",
+         hk_barrier_classify_ex(&empty, NULL, &used_lr), BIT(UNKNOWN));
+   check("classify(info, NULL) clears used_local_read", used_lr, 0);
+}
+
+static void
+check_classify_null_arrays(void)
+{
+   struct hk_barrier_state ro = {0};
+   VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = NULL,
+   };
+   check("classify NULL pMemoryBarriers fails closed with UNKNOWN",
+         hk_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = NULL,
+   };
+   check("classify NULL pBufferMemoryBarriers fails closed with UNKNOWN",
+         hk_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = NULL,
+   };
+   check("classify NULL pImageMemoryBarriers fails closed with UNKNOWN",
+         hk_barrier_classify(&info, &ro), BIT(UNKNOWN));
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = FRAG,
+      .dstStageMask = FRAG,
+      .image = (VkImage)(uintptr_t)42,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   struct hk_barrier_state missing_atts = {
+      .attachment_count = 1,
+      .attachments = NULL,
+   };
+   info = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   check("classify NULL state->attachments fails closed with UNKNOWN",
+         (hk_barrier_classify(&info, &missing_atts) & BIT(UNKNOWN)) != 0, 1);
+
+   ib.image = VK_NULL_HANDLE;
+   VkImage att = VK_NULL_HANDLE;
+   struct hk_barrier_state null_slot = {
+      .attachment_count = 1,
+      .attachments = &att,
+   };
+   check("classify VK_NULL_HANDLE image barrier fails closed with UNKNOWN",
+         (hk_barrier_classify(&info, &null_slot) & BIT(UNKNOWN)) != 0, 1);
+}
+
+static void
+check_pure_ssbo_flags(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyFlags bad_flags[] = {
+      VK_DEPENDENCY_BY_REGION_BIT,
+      VK_DEPENDENCY_DEVICE_GROUP_BIT,
+      VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT,
+      1u << 31,
+   };
+
+   for (unsigned i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); ++i) {
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = bad_flags[i],
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      check("pure_ssbo: non-zero dependencyFlags rejected",
+            hk_dependency_is_pure_compute_ssbo(&dep), 0);
+   }
+}
+
+static void
+check_pure_ssbo_null_arrays(void)
+{
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = NULL,
+   };
+   check("pure_ssbo: NULL pMemoryBarriers rejected",
+         hk_dependency_is_pure_compute_ssbo(&dep), 0);
+
+   dep = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = NULL,
+   };
+   check("pure_ssbo: NULL pBufferMemoryBarriers rejected",
+         hk_dependency_is_pure_compute_ssbo(&dep), 0);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-reason-name-oob") == 0)
+         check_reason_name_oob();
+      else if (strcmp(argv[1], "--check-external-access") == 0)
+         check_external_access();
+      else if (strcmp(argv[1], "--check-external-queue-family") == 0)
+         check_external_queue_family();
+      else if (strcmp(argv[1], "--check-classify-null-args") == 0)
+         check_classify_null_args();
+      else if (strcmp(argv[1], "--check-classify-null-arrays") == 0)
+         check_classify_null_arrays();
+      else if (strcmp(argv[1], "--check-pure-ssbo-flags") == 0)
+         check_pure_ssbo_flags();
+      else if (strcmp(argv[1], "--check-pure-ssbo-null-arrays") == 0)
+         check_pure_ssbo_null_arrays();
+      else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      printf("hk_barrier %s: %u checks, %u failures\n", argv[1], tests,
+             failures);
+      return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+   }
+
    test_scopes();
    test_sides_and_writes();
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
    test_pure_compute_ssbo();
+   check_reason_name_oob();
+   check_external_access();
+   check_external_queue_family();
+   check_classify_null_args();
+   check_classify_null_arrays();
+   check_pure_ssbo_flags();
+   check_pure_ssbo_null_arrays();
    printf("hk_barrier: %u checks, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
