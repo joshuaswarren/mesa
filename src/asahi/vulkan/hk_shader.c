@@ -1211,6 +1211,17 @@ bounds_check(nir_builder *b, nir_def *data, nir_def *offs, nir_def *bound)
    }
 }
 
+static nir_def *
+bounds_check_lt(nir_builder *b, nir_def *data, nir_def *offs, nir_def *limit)
+{
+   if (data->bit_size == 32 && data->num_components == 1) {
+      return nir_bounds_lt_agx(b, data, offs, limit);
+   } else {
+      return nir_bcsel(b, nir_ult(b, offs, limit), data,
+                       nir_imm_zero(b, data->num_components, data->bit_size));
+   }
+}
+
 static bool
 is_op(nir_scalar s, nir_op op)
 {
@@ -7084,14 +7095,217 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                   ? bounds_check(b, val, nir_imm_int(b, end), bound)
                   : nir_imm_zero(b, val->num_components, val->bit_size);
       } else {
-         /* Saturation makes a wrapping address fail the unsigned check. */
-         offset = nir_uadd_sat(b, offset, nir_imm_int(b, load_size));
-         val = bounds_check(b, val, offset, bound);
+         /* (uint64_t)offset + load_size <= bound iff
+          * offset < usub_sat(bound, load_size - 1) for every 32-bit offset
+          * and bound (including bound == UINT32_MAX). Moving the constant
+          * adjustment onto the descriptor bound keeps it uniform so preamble
+          * hoisting and CSE replace per-load uadd_sat. */
+         nir_def *limit =
+            load_size > 1
+               ? nir_usub_sat(b, bound, nir_imm_int(b, load_size - 1))
+               : bound;
+         val = bounds_check_lt(b, val, offset, limit);
       }
    }
 
    nir_def_replace(&intrin->def, val);
    return true;
+}
+
+static nir_cursor
+hk_after_def(nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   return instr->type == nir_instr_type_phi ? nir_after_phis(instr->block)
+                                            : nir_after_instr(instr);
+}
+
+static bool
+hk_alu_src_is_scalar_def(const nir_alu_src *src, const nir_def *def)
+{
+   return src->src.ssa == def && src->swizzle[0] == 0;
+}
+
+static bool
+hk_is_usub_sat_const(const nir_alu_instr *alu, const nir_def *bound,
+                     uint32_t k)
+{
+   return alu->op == nir_op_usub_sat && alu->def.bit_size == 32 &&
+          alu->def.num_components == 1 &&
+          hk_alu_src_is_scalar_def(&alu->src[0], bound) &&
+          nir_src_is_const(alu->src[1].src) &&
+          nir_alu_src_as_uint(alu->src[1]) == k;
+}
+
+static bool
+hk_bounds_data_is_constant_load(const nir_alu_instr *bounds)
+{
+   nir_scalar data = nir_scalar_resolved(bounds->src[0].src.ssa,
+                                         bounds->src[0].swizzle[0]);
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(data.def);
+   return load && (load->intrinsic == nir_intrinsic_load_global_constant ||
+                   load->intrinsic == nir_intrinsic_load_constant_agx);
+}
+
+static bool
+hk_rem_sub_all_uses_const_bounds_ge(nir_alu_instr *sub, uint32_t min_c)
+{
+   if (list_is_empty(&sub->def.uses))
+      return false;
+   nir_foreach_use_including_if(src, &sub->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->op != nir_op_bounds_agx || alu->def.bit_size != 32 ||
+          alu->def.num_components != 1 || src != &alu->src[2].src ||
+          alu->src[2].swizzle[0] != 0 || !nir_src_is_const(alu->src[1].src) ||
+          nir_alu_src_as_uint(alu->src[1]) < min_c)
+         return false;
+   }
+   return true;
+}
+
+/* When dynamic 32-bit loads of a descriptor compute limit = usub_sat(bound, 3),
+ * sibling constant-offset SSBO checks bounds_agx(d, end, bound) (end >= 4) and
+ * merged-word remainders usub_sat(bound, x) -> bounds_agx(w, c, rem) (c >= 4)
+ * can switch to limit via exact identities:
+ *
+ *   end <= bound              <=>  (end - 4) < usub_sat(bound, 3)
+ *   c <= usub_sat(bound, x)   <=>  (c - 3) <= usub_sat(usub_sat(bound, 3), x)
+ *
+ * Rewriting them whenever doing so leaves no other main-program use of bound
+ * avoids exporting both bound and limit from the preamble. Constant-buffer
+ * reads (load_global_constant) keep bounds_agx(..., bound) so preamble uniform
+ * DMA and word-bounds passes still see their original form. */
+bool
+hk_nir_share_bound_limits(nir_shader *nir)
+{
+   bool any = false;
+   void *mem_ctx = ralloc_context(NULL);
+
+   nir_foreach_function_impl(impl, nir) {
+      struct set *seen = _mesa_pointer_set_create(mem_ctx);
+      struct util_dynarray bounds;
+      util_dynarray_init(&bounds, mem_ctx);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_usub_sat || alu->def.bit_size != 32 ||
+                alu->def.num_components != 1 ||
+                !nir_src_is_const(alu->src[1].src) ||
+                nir_alu_src_as_uint(alu->src[1]) != 3u)
+               continue;
+            nir_def *bound = alu->src[0].src.ssa;
+            if (bound->bit_size != 32 || bound->num_components != 1 ||
+                alu->src[0].swizzle[0] != 0 ||
+                nir_def_instr(bound)->type == nir_instr_type_load_const)
+               continue;
+            bool found = false;
+            _mesa_set_search_or_add(seen, bound, &found);
+            if (!found)
+               util_dynarray_append(&bounds, bound);
+         }
+      }
+
+      bool progress = false;
+      struct util_dynarray limits, const_checks, rem_subs;
+      util_dynarray_init(&limits, mem_ctx);
+      util_dynarray_init(&const_checks, mem_ctx);
+      util_dynarray_init(&rem_subs, mem_ctx);
+
+      util_dynarray_foreach(&bounds, nir_def *, bp) {
+         nir_def *bound = *bp;
+         util_dynarray_clear(&limits);
+         util_dynarray_clear(&const_checks);
+         util_dynarray_clear(&rem_subs);
+         bool can_kill_in_main = true;
+
+         nir_foreach_use_including_if(src, bound) {
+            if (nir_src_is_if(src)) {
+               can_kill_in_main = false;
+               break;
+            }
+            nir_instr *use = nir_src_use_instr(src);
+            if (use->type != nir_instr_type_alu) {
+               can_kill_in_main = false;
+               break;
+            }
+            nir_alu_instr *alu = nir_instr_as_alu(use);
+            if (src == &alu->src[0].src && hk_is_usub_sat_const(alu, bound, 3u)) {
+               util_dynarray_append(&limits, alu);
+            } else if (alu->op == nir_op_bounds_agx && alu->def.bit_size == 32 &&
+                       alu->def.num_components == 1 &&
+                       src == &alu->src[2].src && alu->src[2].swizzle[0] == 0 &&
+                       nir_src_is_const(alu->src[1].src)) {
+               if (hk_bounds_data_is_constant_load(alu)) {
+                  /* Stays in preamble where bound already lives. */
+               } else if (nir_alu_src_as_uint(alu->src[1]) >= 4u) {
+                  util_dynarray_append(&const_checks, alu);
+               } else {
+                  can_kill_in_main = false;
+                  break;
+               }
+            } else if (alu->op == nir_op_usub_sat && alu->def.bit_size == 32 &&
+                       alu->def.num_components == 1 &&
+                       src == &alu->src[0].src && alu->src[0].swizzle[0] == 0 &&
+                       hk_rem_sub_all_uses_const_bounds_ge(alu, 4u)) {
+               util_dynarray_append(&rem_subs, alu);
+            } else {
+               can_kill_in_main = false;
+               break;
+            }
+         }
+
+         if (!can_kill_in_main ||
+             util_dynarray_num_elements(&limits, nir_alu_instr *) == 0 ||
+             (util_dynarray_num_elements(&const_checks, nir_alu_instr *) == 0 &&
+              util_dynarray_num_elements(&rem_subs, nir_alu_instr *) == 0))
+            continue;
+
+         nir_builder b = nir_builder_at(hk_after_def(bound));
+         nir_def *limit = nir_usub_sat(&b, bound, nir_imm_int(&b, 3u));
+
+         util_dynarray_foreach(&limits, nir_alu_instr *, lp)
+            nir_def_replace(&(*lp)->def, limit);
+
+         util_dynarray_foreach(&const_checks, nir_alu_instr *, cp) {
+            nir_alu_instr *chk = *cp;
+            uint32_t new_off = nir_alu_src_as_uint(chk->src[1]) - 4u;
+            chk->op = nir_op_bounds_lt_agx;
+            b.cursor = nir_before_instr(&chk->instr);
+            nir_src_rewrite(&chk->src[1].src, nir_imm_int(&b, new_off));
+            chk->src[1].swizzle[0] = 0;
+            nir_src_rewrite(&chk->src[2].src, limit);
+            chk->src[2].swizzle[0] = 0;
+         }
+
+         util_dynarray_foreach(&rem_subs, nir_alu_instr *, sp) {
+            nir_alu_instr *sub = *sp;
+            nir_src_rewrite(&sub->src[0].src, limit);
+            sub->src[0].swizzle[0] = 0;
+            nir_foreach_use_safe(usrc, &sub->def) {
+               nir_alu_instr *chk = nir_instr_as_alu(nir_src_use_instr(usrc));
+               uint32_t new_c = nir_alu_src_as_uint(chk->src[1]) - 3u;
+               b.cursor = nir_before_instr(&chk->instr);
+               nir_src_rewrite(&chk->src[1].src, nir_imm_int(&b, new_c));
+               chk->src[1].swizzle[0] = 0;
+            }
+         }
+
+         progress = true;
+      }
+
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   ralloc_free(mem_ctx);
+   return any;
 }
 
 struct lower_ycbcr_state {
@@ -8737,6 +8951,7 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
       _mesa_set_destroy(global_loads.shared_fields, NULL);
 
    if (global_loads.soft_fault) {
+      NIR_PASS(_, nir, hk_nir_share_bound_limits);
       NIR_PASS(_, nir, hk_nir_lower_aligned_uadd_sat);
    }
 }
