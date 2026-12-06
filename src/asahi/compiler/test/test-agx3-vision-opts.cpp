@@ -5451,3 +5451,244 @@ TEST(AGX3VisionOpts, UniformDmaNoPreambleKeepsFlattenHintedExpensiveOrLargeGuard
       }
    }
 }
+
+TEST(AGX3VisionOpts, U8AbsdiffFpHandlesSwizzledVectorBase)
+{
+   nir_builder b = make_compute_shader("absdiff-vec-base");
+   nir_def *base = make_desc_base(&b, 4);
+   nir_def *out = make_desc_base(&b, 8);
+   const uint8_t av[4] = {10, 200, 35, 180};
+   const uint8_t cv[4] = {25, 150, 90, 20};
+   nir_def *a[4], *c[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      a[i] = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, i)));
+      c[i] = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 16 + i)));
+   }
+
+   /* Vector initial accumulator whose .y channel feeds the scalar iadd chain
+    * directly through the ALU source swizzle (as left by copy propagation). */
+   nir_def *init_vec =
+      nir_load_global(&b, 2, 32, make_buffer_addr(&b, base, nir_imm_int(&b, 64)));
+   nir_def *acc1 = nir_channel(&b, init_vec, 1);
+   nir_def *acc2 = nir_channel(&b, init_vec, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      acc1 = nir_iadd(&b, acc1,
+                      nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, a[i]),
+                                            nir_u2u32(&b, c[i]))));
+      acc2 = nir_iadd(&b, acc2,
+                      nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, a[i]),
+                                            nir_u2u32(&b, c[(i + 1) & 3]))));
+   }
+   nir_intrinsic_instr *st1 = nir_store_global(&b, acc1, out);
+   nir_intrinsic_instr *st2 =
+      nir_store_global(&b, acc2, make_buffer_addr(&b, out, nir_imm_int(&b, 4)));
+
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   ASSERT_TRUE(agx_nir_opt_u8_absdiff_fp(b.shader));
+   nir_validate_shader(b.shader, "absdiff-vec-base");
+
+   b.cursor = nir_before_impl(b.impl);
+   nir_def_replace(init_vec, nir_imm_ivec2(&b, 1000, 77));
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def_replace(a[i], nir_imm_intN_t(&b, av[i], 8));
+      nir_def_replace(c[i], nir_imm_intN_t(&b, cv[i], 8));
+   }
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   uint32_t exp1 = 77, exp2 = 1000;
+   for (unsigned i = 0; i < 4; ++i) {
+      exp1 += (uint32_t)std::abs((int)av[i] - (int)cv[i]);
+      exp2 += (uint32_t)std::abs((int)av[i] - (int)cv[(i + 1) & 3]);
+   }
+   ASSERT_TRUE(nir_src_is_const(st1->src[0]));
+   ASSERT_TRUE(nir_src_is_const(st2->src[0]));
+   EXPECT_EQ(nir_src_as_uint(st1->src[0]), exp1);
+   EXPECT_EQ(nir_src_as_uint(st2->src[0]), exp2);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, U8AbsdiffFpHandlesPhiByteOperandInSameBlock)
+{
+   nir_builder b = make_compute_shader("absdiff-phi-u8");
+   nir_def *base = make_desc_base(&b, 4);
+   nir_def *out = make_desc_base(&b, 8);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *a[4], *c[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      c[i] = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 16 + i)));
+   }
+   nir_def *a0_t, *a1_t, *a0_e, *a1_e;
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   a0_t = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 0)));
+   a1_t = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 1)));
+   nir_push_else(&b, NULL);
+   a0_e = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 2)));
+   a1_e = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 3)));
+   nir_pop_if(&b, NULL);
+
+   /* Two 8-bit phis at the start of the merge block; inserting u2f32 directly
+    * after a[0] places an ALU instruction before a[1]. */
+   a[0] = nir_if_phi(&b, a0_t, a0_e);
+   a[1] = nir_if_phi(&b, a1_t, a1_e);
+   a[2] = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 4)));
+   a[3] = nir_load_global(&b, 1, 8, make_buffer_addr(&b, base, nir_imm_int(&b, 5)));
+
+   nir_def *acc1 = nir_imm_int(&b, 0);
+   nir_def *acc2 = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      acc1 = nir_iadd(&b, acc1,
+                      nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, a[i]),
+                                            nir_u2u32(&b, c[i]))));
+      acc2 = nir_iadd(&b, acc2,
+                      nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, a[i]),
+                                            nir_u2u32(&b, c[(i + 1) & 3]))));
+   }
+   nir_store_global(&b, acc1, out);
+   nir_store_global(&b, acc2, make_buffer_addr(&b, out, nir_imm_int(&b, 4)));
+
+   ASSERT_TRUE(agx_nir_opt_u8_absdiff_fp(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "absdiff-phi-u8");
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_iabs), 0u);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, UnrollAndJamRejectsVectorIvPhi)
+{
+   nir_builder b = make_compute_shader("jam-vec-iv");
+   nir_def *left_base = make_desc_base(&b, 4);
+   nir_def *right_base = make_desc_base(&b, 8);
+   nir_def *out_base = make_desc_base(&b, 12);
+   nir_def *max_d = load_push_word(&b, 0, 32);
+   nir_def *width = load_push_word(&b, 4, 32);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_variable *dv = nir_local_variable_create(b.impl, glsl_ivec2_type(), "d2");
+   nir_variable *best_cost = nir_local_variable_create(b.impl, glsl_uint_type(), "best_cost");
+   nir_store_var(&b, dv, nir_imm_ivec2(&b, 0, 100), 3);
+   nir_store_var(&b, best_cost, nir_imm_int(&b, 0xffffffffu), 1);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_def *d2 = nir_load_var(&b, dv);
+      nir_def *d = nir_channel(&b, d2, 0);
+
+      nir_variable *kv = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+      nir_variable *sad = nir_local_variable_create(b.impl, glsl_uint_type(), "sad");
+      nir_store_var(&b, kv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, sad, nir_imm_int(&b, 0), 1);
+
+      nir_loop *inner = nir_push_loop(&b);
+      {
+         nir_def *k = nir_load_var(&b, kv);
+         nir_break_if(&b, nir_ige(&b, k, width));
+         nir_def *l = load_readonly_byte(&b, make_buffer_addr(&b, left_base, nir_iadd(&b, x, k)));
+         nir_def *r = load_readonly_byte(&b, make_buffer_addr(&b, right_base, nir_isub(&b, nir_iadd(&b, x, k), d)));
+         nir_def *diff = nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, l), nir_u2u32(&b, r)));
+         nir_store_var(&b, sad, nir_iadd(&b, nir_load_var(&b, sad), diff), 1);
+         nir_store_var(&b, kv, nir_iadd_imm(&b, k, 1), 1);
+      }
+      nir_pop_loop(&b, inner);
+
+      nir_def *cost = nir_load_var(&b, sad);
+      nir_def *cur_best = nir_load_var(&b, best_cost);
+      nir_store_var(&b, best_cost, nir_umin(&b, cost, cur_best), 1);
+      nir_def *next_d = nir_iadd_imm(&b, d, 1);
+      nir_def *next_y = nir_iadd_imm(&b, nir_channel(&b, d2, 1), 2);
+      nir_store_var(&b, dv, nir_vec2(&b, next_d, next_y), 3);
+      nir_break_if(&b, nir_ige(&b, next_d, max_d));
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_store_global(&b, nir_load_var(&b, best_cost), out_base);
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "before jam-vec-iv");
+
+   unsigned widest = 0;
+   EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 8, &widest));
+   nir_validate_shader(b.shader, "after jam-vec-iv");
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, UnrollAndJamRejectsUnreachableOuterPreheader)
+{
+   nir_builder b = make_compute_shader("jam-unreach-pre");
+   nir_def *left_base = make_desc_base(&b, 4);
+   nir_def *right_base = make_desc_base(&b, 8);
+   nir_def *out_base = make_desc_base(&b, 12);
+   nir_def *max_d = load_push_word(&b, 0, 32);
+   nir_def *width = load_push_word(&b, 4, 32);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *inf = nir_imm_int(&b, 0xffffffffu);
+
+   /* Wrap in a loop whose both if-arms break so the preheader of `outer` is
+    * unreachable without ending in a jump itself. Build SSA phis directly so
+    * nir_lower_vars_to_ssa does not turn dead-region reads into undef. */
+   nir_loop *wrapper = nir_push_loop(&b);
+   nir_push_if(&b, nir_ult(&b, x, nir_imm_int(&b, 16)));
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_loop *outer = nir_push_loop(&b);
+   nir_phi_instr *d_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&d_phi->instr, &d_phi->def, 1, 32);
+   nir_phi_instr *best_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&best_phi->instr, &best_phi->def, 1, 32);
+   nir_def *d = &d_phi->def;
+   nir_def *cur_best = &best_phi->def;
+
+   nir_loop *inner = nir_push_loop(&b);
+   nir_phi_instr *k_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&k_phi->instr, &k_phi->def, 1, 32);
+   nir_phi_instr *sad_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&sad_phi->instr, &sad_phi->def, 1, 32);
+   nir_def *k = &k_phi->def;
+   nir_def *sad = &sad_phi->def;
+   nir_break_if(&b, nir_ige(&b, k, width));
+   nir_def *l = load_readonly_byte(&b, make_buffer_addr(&b, left_base, nir_iadd(&b, x, k)));
+   nir_def *r = load_readonly_byte(&b, make_buffer_addr(&b, right_base, nir_isub(&b, nir_iadd(&b, x, k), d)));
+   nir_def *diff = nir_iabs(&b, nir_isub(&b, nir_u2u32(&b, l), nir_u2u32(&b, r)));
+   nir_def *sad_next = nir_iadd(&b, sad, diff);
+   nir_def *k_next = nir_iadd_imm(&b, k, 1);
+   nir_pop_loop(&b, inner);
+   nir_block *inner_pre = nir_cf_node_as_block(nir_cf_node_prev(&inner->cf_node));
+   nir_block *inner_hdr = nir_loop_first_block(inner);
+   nir_block *inner_latch = nir_loop_last_block(inner);
+   nir_phi_instr_add_src(k_phi, inner_pre, zero);
+   nir_phi_instr_add_src(k_phi, inner_latch, k_next);
+   nir_phi_instr_add_src(sad_phi, inner_pre, zero);
+   nir_phi_instr_add_src(sad_phi, inner_latch, sad_next);
+   nir_instr_insert(nir_before_block(inner_hdr), &k_phi->instr);
+   nir_instr_insert(nir_before_block(inner_hdr), &sad_phi->instr);
+
+   nir_def *best_next = nir_umin(&b, sad, cur_best);
+   nir_def *d_next = nir_iadd_imm(&b, d, 1);
+   nir_break_if(&b, nir_ige(&b, d_next, max_d));
+   nir_pop_loop(&b, outer);
+   nir_block *outer_pre = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
+   nir_block *outer_hdr = nir_loop_first_block(outer);
+   nir_block *outer_latch = nir_loop_last_block(outer);
+   nir_phi_instr_add_src(d_phi, outer_pre, zero);
+   nir_phi_instr_add_src(d_phi, outer_latch, d_next);
+   nir_phi_instr_add_src(best_phi, outer_pre, inf);
+   nir_phi_instr_add_src(best_phi, outer_latch, best_next);
+   nir_instr_insert(nir_before_block(outer_hdr), &d_phi->instr);
+   nir_instr_insert(nir_before_block(outer_hdr), &best_phi->instr);
+
+   nir_store_global(&b, best_next, out_base);
+   nir_pop_loop(&b, wrapper);
+
+   nir_validate_shader(b.shader, "before jam-unreach-pre");
+   unsigned widest = 0;
+   EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 8, &widest));
+   nir_validate_shader(b.shader, "after jam-unreach-pre");
+   ralloc_free(b.shader);
+}

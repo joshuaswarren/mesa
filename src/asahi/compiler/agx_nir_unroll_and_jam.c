@@ -142,6 +142,9 @@ header_invariant(nir_def *def, nir_loop *loop, unsigned depth)
       if (!nir_intrinsic_can_reorder(intr) ||
           !nir_intrinsic_infos[intr->intrinsic].has_dest)
          return false;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+         return false;
       for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
          if (!header_invariant(intr->src[i].ssa, loop, depth - 1))
             return false;
@@ -174,7 +177,11 @@ loop_invariant(nir_def *def, nir_loop *loop, unsigned depth)
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (!nir_intrinsic_can_reorder(intr) ||
-          !nir_intrinsic_infos[intr->intrinsic].has_dest)
+          !nir_intrinsic_infos[intr->intrinsic].has_dest ||
+          !nir_instr_can_speculate(instr))
+         return false;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
          return false;
       for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
          if (!loop_invariant(intr->src[i].ssa, loop, depth - 1))
@@ -313,11 +320,16 @@ instr_is_safe_readonly(nir_instr *instr)
 static bool
 analyze_outer_counted_loop(nir_loop *loop, struct counted_loop *out)
 {
-   if (nir_loop_has_continue_construct(loop) || loop->partially_unrolled)
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop) ||
+       loop->partially_unrolled)
       return false;
 
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
+   if (pre->dom_pre_index == UINT32_MAX || nir_block_ends_in_jump(pre) ||
+       nir_block_num_preds(header) != 2)
+      return false;
    nir_cf_node *after_hdr = nir_cf_node_next(&header->cf_node);
    nir_cf_node *before_latch = nir_cf_node_prev(&latch->cf_node);
 
@@ -379,6 +391,7 @@ analyze_outer_counted_loop(nir_loop *loop, struct counted_loop *out)
       }
       if (nir_def_instr(x.def)->type == nir_instr_type_phi &&
           nir_def_instr(x.def)->block == header && x.def->bit_size == 32 &&
+          x.def->num_components == 1 && x.comp == 0 &&
           c >= -0x10000 && c <= 0x10000) {
          ivs = x;
          bound = y;
@@ -566,11 +579,18 @@ instr_uses_bitset(nir_instr *instr, const BITSET_WORD *bits)
 static bool
 validate_simple_loop(nir_loop *loop, bool allow_child, nir_loop **child_out)
 {
-   if (nir_loop_has_continue_construct(loop) || loop->partially_unrolled)
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop) ||
+       loop->partially_unrolled)
       return false;
 
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
+   nir_foreach_phi(phi, header) {
+      if (!nir_phi_get_src_from_block(phi, pre) ||
+          !nir_phi_get_src_from_block(phi, latch))
+         return false;
+   }
    nir_cf_node *after_hdr = nir_cf_node_next(&header->cf_node);
    nir_cf_node *before_latch = nir_cf_node_prev(&latch->cf_node);
 
@@ -1673,7 +1693,8 @@ agx_nir_unroll_and_jam(nir_shader *shader, unsigned factor, unsigned *widest)
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
-      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
       nir_index_ssa_defs(impl);
 
       struct util_dynarray loops;
@@ -1814,14 +1835,14 @@ match_u8_absdiff(nir_def *def, nir_block *block, nir_def **a_out, nir_def **b_ou
 
 struct sad_chain {
    nir_alu_instr *end;
-   nir_def *base;
+   nir_scalar base;
    unsigned len;
    nir_def *a[64];
    nir_def *b[64];
 };
 
 static bool
-is_absdiff_add(nir_alu_instr *alu, nir_block *block, nir_def **prev_out,
+is_absdiff_add(nir_alu_instr *alu, nir_block *block, nir_scalar *prev_out,
                nir_def **a_out, nir_def **b_out)
 {
    if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
@@ -1830,11 +1851,11 @@ is_absdiff_add(nir_alu_instr *alu, nir_block *block, nir_def **prev_out,
    nir_def *s0 = alu->src[0].src.ssa;
    nir_def *s1 = alu->src[1].src.ssa;
    if (match_u8_absdiff(s1, block, a_out, b_out)) {
-      *prev_out = s0;
+      *prev_out = nir_get_scalar(s0, alu->src[0].swizzle[0]);
       return true;
    }
    if (match_u8_absdiff(s0, block, a_out, b_out)) {
-      *prev_out = s1;
+      *prev_out = nir_get_scalar(s1, alu->src[1].swizzle[0]);
       return true;
    }
    return false;
@@ -1849,8 +1870,9 @@ get_or_emit_u2f32(nir_function_impl *impl, nir_block *block,
       return he->data;
 
    nir_builder b = nir_builder_create(impl);
-   if (nir_def_block(u8) == block)
-      b.cursor = nir_after_instr(nir_def_instr(u8));
+   nir_instr *u8_instr = nir_def_instr(u8);
+   if (u8_instr->block == block && u8_instr->type != nir_instr_type_phi)
+      b.cursor = nir_after_instr(u8_instr);
    else
       b.cursor = nir_before_block_after_phis(block);
    nir_def *f = nir_u2f32(&b, u8);
@@ -1884,7 +1906,8 @@ opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
       if (_mesa_set_search(visited, alu))
          continue;
 
-      nir_def *prev, *a, *b;
+      nir_scalar prev;
+      nir_def *a, *b;
       if (!is_absdiff_add(alu, block, &prev, &a, &b))
          continue;
 
@@ -1899,10 +1922,12 @@ opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
          ch.len++;
          ch.base = prev;
 
-         if (nir_def_block(prev) != block || !list_is_singular(&prev->uses) ||
-             nir_def_instr(prev)->type != nir_instr_type_alu)
+         if (prev.def->num_components != 1 || prev.comp != 0 ||
+             nir_def_block(prev.def) != block ||
+             !list_is_singular(&prev.def->uses) ||
+             nir_def_instr(prev.def)->type != nir_instr_type_alu)
             break;
-         nir_alu_instr *palu = nir_instr_as_alu(nir_def_instr(prev));
+         nir_alu_instr *palu = nir_instr_as_alu(nir_def_instr(prev.def));
          if (_mesa_set_search(visited, palu))
             break;
          cur = palu;
@@ -1952,7 +1977,7 @@ opt_u8_absdiff_fp_block(nir_function_impl *impl, nir_block *block)
       }
       nir_def *sum_f = emit_balanced_fadd_tree(&b, abs_vals, ch->len);
       nir_def *sum_u = nir_f2u32(&b, sum_f);
-      nir_def *res = nir_iadd(&b, ch->base, sum_u);
+      nir_def *res = nir_iadd(&b, nir_mov_scalar(&b, ch->base), sum_u);
       nir_def_replace(&ch->end->def, res);
    }
 
