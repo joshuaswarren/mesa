@@ -1250,10 +1250,11 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    }
    nir_builder b=nir_builder_at(nir_after_cf_list(&impl->body));
    /* The whole arena: the body writes all but the line marks. */
-   const unsigned spill_range[1][2] = {{0, layout.output_base + layout.bytes}};
+   const unsigned spill_range[1][3] = {{0, layout.output_base + layout.bytes, 0}};
    if (spill) {
       agx_mesh_spill_return(&b, &spill_slot, s->info.workgroup_size[0] *
-         s->info.workgroup_size[1] * s->info.workgroup_size[2], spill_range, 1);
+         s->info.workgroup_size[1] * s->info.workgroup_size[2], spill_range, 1,
+         true);
    }
    if (varyings->cull_primitive) {
       /* Drop culled primitives before the export: one lane moves the index
