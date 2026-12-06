@@ -22555,9 +22555,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
       /* Compute shaders (both traversal and non-traversal) can use
        * cross-block remat and coalesced-split accounting to reach the next
-       * tier or cut spills under the original budget. */
+       * tier or cut spills under the original budget. Limit the pressure-first
+       * trial (which skips agx_ilp_schedule) to texture-sampling and ray
+       * traversal compute shaders: pure-memory compute kernels such as GEMVs
+       * rely on agx_ilp_schedule to hoist device_load batches across chunks. */
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 &&
+         (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
       const struct {
          unsigned cap;
