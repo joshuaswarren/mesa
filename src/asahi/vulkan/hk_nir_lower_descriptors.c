@@ -511,10 +511,18 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       storage_address_has_map(ctx) ? 5 : 4;
    nir_def *desc =
       load_descriptor(b, components, 32, set, binding, index, 0, true, ctx);
-   if (desc_type == nir_descriptor_type_uniform_buffer &&
+   const bool ssbo_uses_sparse_word =
+      desc_type == nir_descriptor_type_storage_buffer &&
+      !storage_address_has_map(ctx) &&
+      ctx->sparse_buffer_residency &&
+      (ctx->descriptor_generation == 9 || ctx->descriptor_generation == 10);
+   if ((desc_type == nir_descriptor_type_uniform_buffer ||
+        (desc_type == nir_descriptor_type_storage_buffer &&
+         !ssbo_uses_sparse_word)) &&
        !nir_scalar_is_const(nir_scalar_resolved(desc, 3))) {
-      /* Every uniform buffer descriptor (including mutable slots written as
-       * VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) leaves the .w offset word zero. */
+      /* Every buffer descriptor (including mutable slots written as
+       * VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+       * leaves the .w offset word zero unless M5 sparse residency consumes it. */
       desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
    }
    return desc;
@@ -2116,8 +2124,14 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
       UNREACHABLE("Unknown address mode");
    }
 
-   if (storage_address_has_map(ctx))
+   if (storage_address_has_map(ctx)) {
       desc = storage_address(b, desc, ctx);
+   } else if (!(ctx->sparse_buffer_residency &&
+                (ctx->descriptor_generation == 9 ||
+                 ctx->descriptor_generation == 10))) {
+      /* We know a priori that the .w component (offset) is zero. */
+      desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
+   }
    nir_def_rewrite_uses(&intrin->def, desc);
 
    return true;
