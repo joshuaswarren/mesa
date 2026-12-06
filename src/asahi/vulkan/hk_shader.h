@@ -1414,6 +1414,14 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
 
+/* Pre-explicit-IO SSBO/UBO load/store vectorization. Preserves SSBO element
+ * bit size when robustness is active so explicit IO keeps exact bounds-check
+ * granularity, and guards sparse SSBO stores against crossing page boundaries. */
+bool hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
+                                nir_variable_mode robust_modes,
+                                bool defer_sparse_store_guard,
+                                bool preserve_ssbo_bit_size);
+
 /* Lower bounded SSBO stores directly to vector store_global before
  * nir_lower_explicit_io scalarizes them into per-component branches. */
 bool hk_nir_lower_bounded_ssbo_vector_stores(

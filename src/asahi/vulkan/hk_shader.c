@@ -1537,6 +1537,7 @@ m5_word_read_cmp(const void *pa, const void *pb)
    const nir_intrinsic_instr *x = a->load, *y = b->load;
 #define M5_CMP(u, v) if ((u) != (v)) return (u) < (v) ? -1 : 1
    M5_CMP(x->intrinsic, y->intrinsic);
+   M5_CMP(x->def.bit_size, y->def.bit_size);
    M5_CMP(a->base->index, b->base->index);
    M5_CMP(a->bound ? a->bound->index + 1 : 0, b->bound ? b->bound->index + 1 : 0);
    M5_CMP(nir_intrinsic_access(x), nir_intrinsic_access(y));
@@ -1554,7 +1555,9 @@ m5_word_read_cmp(const void *pa, const void *pb)
 static bool
 m5_word_reads_same_record(const struct m5_word_read *a, const struct m5_word_read *b)
 {
-   return a->load->intrinsic == b->load->intrinsic && a->base == b->base &&
+   return a->load->intrinsic == b->load->intrinsic &&
+          a->load->def.bit_size == b->load->def.bit_size &&
+          a->base == b->base &&
           a->bound == b->bound &&
           nir_intrinsic_access(a->load) == nir_intrinsic_access(b->load) &&
           a->offset.term.def == b->offset.term.def &&
@@ -1565,18 +1568,19 @@ m5_word_reads_same_record(const struct m5_word_read *a, const struct m5_word_rea
 static bool
 m5_word_reads_adjacent(const struct m5_word_read *a, const struct m5_word_read *b)
 {
+   const uint32_t elem_B = a->load->def.bit_size / 8;
    return m5_word_reads_same_record(a, b) &&
-          a->offset.constant <= UINT32_MAX - 4 &&
-          b->offset.constant == a->offset.constant + 4;
+          a->offset.constant <= UINT32_MAX - elem_B &&
+          b->offset.constant == a->offset.constant + elem_B;
 }
 
-/* Prove that r[0].offset_def + 4 * j does not wrap 32-bit unsigned arithmetic
- * for any 0 <= j < count, so each merged lane's address and bounds_agx end
- * uadd_sat(r[0].offset_def, 4 * (j + 1)) match its original separate load.
- * Unbounded descriptor-relative loads (load_global_constant_offset) have no
- * bounds check and wrapping past 4 GiB is out-of-bounds UB without robustness;
- * robust loads and raw physical load_global / load_global_constant require the
- * proof. */
+/* Prove that r[0].offset_def + elem_B * j does not wrap 32-bit unsigned
+ * arithmetic for any 0 <= j < count, so each merged lane's address and exact
+ * end check (uint64_t)x + elem_B * (j + 1) <= bound match its original
+ * separate load. Unbounded descriptor-relative loads
+ * (load_global_constant_offset) have no bounds check and wrapping past 4 GiB
+ * is out-of-bounds UB without robustness; robust loads and raw physical
+ * load_global / load_global_constant require the proof. */
 static bool
 m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
 {
@@ -1584,8 +1588,10 @@ m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
        r[0].load->intrinsic == nir_intrinsic_load_global_constant_offset)
       return true;
 
+   const uint32_t elem_B = r[0].load->def.bit_size / 8;
    const uint32_t c0 = r[0].offset.constant;
-   const uint32_t span = 4 * (count - 1);
+   const uint32_t span = elem_B * (count - 1);
+   const uint32_t total_B = elem_B * count;
    const bool is_const = !r[0].offset.term.def || r[0].offset.scale == 0;
 
    /* Constant-offset robust loads whose exclusive end exceeds UINT32_MAX
@@ -1594,7 +1600,7 @@ m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
     * UINT32_MAX). Keep overflowing constant lanes separate. */
    if (is_const) {
       if (r[0].bound)
-         return c0 <= UINT32_MAX - 4 * count;
+         return c0 <= UINT32_MAX - total_B;
       return c0 <= UINT32_MAX - span;
    }
 
@@ -1690,16 +1696,19 @@ m5_has_mergeable_buffer_words(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->num_components != 1 || in->def.bit_size != 32 ||
+            const unsigned bit_size = in->def.bit_size;
+            if (in->num_components != 1 ||
+                (bit_size != 8 && bit_size != 16 && bit_size != 32) ||
                 !nir_intrinsic_can_reorder(in))
                continue;
+            const unsigned elem_B = bit_size / 8;
             switch (in->intrinsic) {
             case nir_intrinsic_load_global_bounded:
             case nir_intrinsic_load_global_constant_bounded:
             case nir_intrinsic_load_global_constant_offset:
             case nir_intrinsic_load_global:
             case nir_intrinsic_load_global_constant:
-               if (nir_intrinsic_align(in) >= 4 && ++count >= 2)
+               if (nir_intrinsic_align(in) >= elem_B && ++count >= 2)
                   return true;
                break;
             default:
@@ -1800,27 +1809,38 @@ m5_word_read_delta_no_wrap(const struct m5_word_read *r, uint32_t delta)
    return m5_offset_aligned(r->offset.term, mask >> tz, 12);
 }
 
-/* Merge up to four consecutive 32-bit reads of one record (one base, size and
- * offset term) into a single vector load.
+static void
+g16_choose_load_shape(unsigned elem_bits, unsigned align, unsigned *count_inout,
+                      unsigned *load_bits_out, unsigned *load_comps_out);
+static void
+g16_unpack_elements(nir_builder *b, nir_def *v, unsigned load_bits,
+                    unsigned elem_bits, unsigned count, nir_def **out);
+static nir_def *
+g16_emit_global_load(nir_builder *b, bool constant, unsigned comps,
+                     unsigned bit_size, nir_def *addr, unsigned align_mul,
+                     unsigned align_offset, enum gl_access_qualifier access);
+
+/* Merge consecutive 8-, 16-, or 32-bit reads (up to 16 B) of one record (one
+ * base, size, bit size and offset term) into a single vector load.
  *
  * Buffer reads address base + u2u64(offset) with a 32-bit offset. Unbounded
  * descriptor-relative reads (load_global_constant_offset) have undefined
  * behavior if a 32-bit offset wraps past 4 GiB; robust reads and raw physical
  * load_global / load_global_constant require a proof (m5_word_group_no_wrap)
- * that start + 4 * j cannot wrap 2^32 for any lane j < count, so every lane's
- * 64-bit address and exclusive-end check
+ * that start + elem_B * j cannot wrap 2^32 for any lane j < count, so every
+ * lane's 64-bit address and exclusive-end check
  *
- *    word j of a load at X: bounds_agx(v.j, 4 * (j + 1), usub_sat(size, X))
+ *    lane j at X: bounds_check(elem_j, elem_B * (j + 1), usub_sat(size, X))
  *
- * are exact matches for (uint64_t)X + 4 * (j + 1) <= size for every 32-bit X
- * and size (including size == UINT32_MAX), sharing one remaining-bytes
- * computation across the merged words instead of per-word uadd_sat. When
- * subsequent units in the same record stay within 255 bytes of x_min without
- * wrapping, they reuse usub_sat(size, x_min) too.
+ * are exact matches for (uint64_t)X + elem_B * (j + 1) <= size for every
+ * 32-bit X and size (including size == UINT32_MAX), sharing one
+ * remaining-bytes computation across the merged elements instead of per-element
+ * uadd_sat. When subsequent units in the same record stay within 255 bytes of
+ * x_min without wrapping, they reuse usub_sat(size, x_min) too.
  *
- * Robust uniform buffer reads at constant offsets reach this pass as single
- * words too: the vectorizer cannot prove that their offsets do not wrap. Their
- * windows are fixed instead of following each block's reads
+ * Robust 32-bit uniform buffer reads at constant offsets reach this pass as
+ * single words too: the vectorizer cannot prove that their offsets do not wrap.
+ * Their windows are fixed instead of following each block's reads
  * (m5_load_uniform_windows). */
 bool
 hk_nir_merge_buffer_words(nir_shader *nir)
@@ -1840,9 +1860,12 @@ hk_nir_merge_buffer_words(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->num_components != 1 || in->def.bit_size != 32 ||
+            const unsigned bit_size = in->def.bit_size;
+            if (in->num_components != 1 ||
+                (bit_size != 8 && bit_size != 16 && bit_size != 32) ||
                 !nir_intrinsic_can_reorder(in))
                continue;
+            const unsigned elem_B = bit_size / 8;
             struct m5_word_read r = {.load = in};
             switch (in->intrinsic) {
             case nir_intrinsic_load_global_bounded:
@@ -1861,7 +1884,9 @@ hk_nir_merge_buffer_words(nir_shader *nir)
             default:
                continue;
             }
-            if (nir_intrinsic_align(in) < 4 || r.offset_def->bit_size != 32)
+            if (nir_intrinsic_align(in) < elem_B ||
+                r.offset_def->bit_size != 32 ||
+                (r.bound && r.bound->bit_size != 32))
                continue;
             r.offset = m5_bounded_offset(nir_scalar_resolved(r.offset_def, 0), 12);
             if (r.offset.valid)
@@ -1875,7 +1900,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
          qsort(r, n, sizeof(*r), m5_word_read_cmp);
 
          for (unsigned g = 0; g < n;) {
-            /* The reads of one record: one base, size and offset term. */
+            /* The reads of one record: one base, size, bit size and offset term. */
             unsigned g_end = g + 1, earliest = g;
             while (g_end < n && m5_word_reads_same_record(&r[g], &r[g_end])) {
                if (r[g_end].load->instr.index < r[earliest].load->instr.index)
@@ -1883,21 +1908,35 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                g_end++;
             }
 
-            if (r[g].bound && !r[g].offset.term.def &&
+            const unsigned bit_size = r[g].load->def.bit_size;
+            const unsigned elem_B = bit_size / 8;
+            if (bit_size == 32 && r[g].bound && !r[g].offset.term.def &&
                 r[g].load->intrinsic == nir_intrinsic_load_global_constant_bounded) {
                progress |= m5_load_uniform_windows(r, g, g_end, &replacements);
                g = g_end;
                continue;
             }
 
-            /* Split the record into loads of up to four consecutive words. */
+            /* Split the record into loads of up to 16 consecutive bytes. */
             unsigned units[64][2], nr_units = 0;
             for (unsigned i = g; i < g_end && nr_units < ARRAY_SIZE(units);) {
+               const unsigned align = nir_intrinsic_align(r[i].load);
+               unsigned max_count = 4;
+               if (bit_size == 16)
+                  max_count = align >= 4 ? 8 : 4;
+               else if (bit_size == 8)
+                  max_count = align >= 4 ? 16 : (align >= 2 ? 8 : 4);
+
                unsigned count = 1;
-               while (i + count < g_end && count < 4 &&
-                      m5_word_reads_adjacent(&r[i + count - 1], &r[i + count]) &&
-                      m5_word_group_no_wrap(&r[i], count + 1))
+               while (i + count < g_end && count < max_count &&
+                      m5_word_reads_adjacent(&r[i + count - 1], &r[i + count]))
                   count++;
+
+               unsigned load_bits = bit_size, load_comps = 1;
+               if (count > 1)
+                  g16_choose_load_shape(bit_size, align, &count, &load_bits,
+                                        &load_comps);
+
                while (count > 1) {
                   unsigned first = i, last = i;
                   for (unsigned j = i + 1; j < i + count; j++) {
@@ -1906,9 +1945,13 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                      if (r[j].load->instr.index > r[last].load->instr.index)
                         last = j;
                   }
-                  if (m5_bounded_can_move(&r[first].load->instr, &r[last].load->instr))
+                  if (m5_word_group_no_wrap(&r[i], count) &&
+                      m5_bounded_can_move(&r[first].load->instr, &r[last].load->instr))
                      break;
-                  count = 1;
+                  count--;
+                  if (count > 1)
+                     g16_choose_load_shape(bit_size, align, &count, &load_bits,
+                                           &load_comps);
                }
                units[nr_units][0] = i;
                units[nr_units][1] = count;
@@ -1937,7 +1980,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   if (count < 2)
                      continue;
                   const uint32_t delta = r[i].offset.constant - r[g].offset.constant;
-                  if (delta <= 255u - 4u * count &&
+                  if (delta <= 255u - elem_B * count &&
                       m5_word_read_delta_no_wrap(&r[g], delta)) {
                      need_rem_min = true;
                      break;
@@ -1948,7 +1991,8 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                need_rem_min ? nir_usub_sat(&b, r[g].bound, x_min) : NULL;
 
             for (unsigned u = 0; u < nr_units; u++) {
-               const unsigned i = units[u][0], count = units[u][1];
+               const unsigned i = units[u][0];
+               unsigned count = units[u][1];
                if (count < 2)
                   continue;
 
@@ -1963,6 +2007,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                nir_intrinsic_instr *low = r[i].load;
                const unsigned align_mul = nir_intrinsic_align_mul(low);
                const unsigned align_offset = nir_intrinsic_align_offset(low);
+               const unsigned align = nir_intrinsic_align(low);
                enum gl_access_qualifier access = nir_intrinsic_access(low);
                const bool constant =
                   low->intrinsic == nir_intrinsic_load_global_constant ||
@@ -1971,19 +2016,23 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                if (r[i].bound && constant)
                   access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
+               unsigned load_bits = bit_size, load_comps = count;
+               g16_choose_load_shape(bit_size, align, &count, &load_bits,
+                                     &load_comps);
+               assert(count == units[u][1]);
+
                nir_def *x = nir_iadd_imm(&b, x_min, delta);
                nir_def *addr = nir_iadd(&b, r[i].base, nir_u2u64(&b, x));
-               nir_def *v = constant
-                  ? nir_load_global_constant(&b, count, 32, addr,
-                       .align_mul = align_mul, .align_offset = align_offset,
-                       .access = access)
-                  : nir_load_global(&b, count, 32, addr,
-                       .align_mul = align_mul, .align_offset = align_offset,
-                       .access = access);
+               nir_def *v = g16_emit_global_load(&b, constant, load_comps,
+                                                 load_bits, addr, align_mul,
+                                                 align_offset, access);
+               nir_def *elems[16];
+               g16_unpack_elements(&b, v, load_bits, bit_size, count, elems);
+
                nir_def *rem = NULL;
                uint32_t rem_base = 0;
                if (r[i].bound && !is_const) {
-                  if (rem_min && delta <= 255u - 4u * count &&
+                  if (rem_min && delta <= 255u - elem_B * count &&
                       m5_word_read_delta_no_wrap(&r[g], delta)) {
                      rem = rem_min;
                      rem_base = delta;
@@ -1992,19 +2041,20 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   }
                }
                for (unsigned j = 0; j < count; j++) {
-                  nir_def *word = nir_channel(&b, v, j);
+                  nir_def *val = elems[j];
                   if (rem) {
-                     word = nir_bounds_agx(
-                        &b, word, nir_imm_int(&b, rem_base + 4u * (j + 1)), rem);
+                     val = bounds_check(
+                        &b, val, nir_imm_int(&b, rem_base + elem_B * (j + 1)),
+                        rem);
                   } else if (r[i].bound) {
-                     word = nir_bounds_agx(
-                        &b, word,
-                        nir_imm_int(&b, r[i].offset.constant + 4u * (j + 1)),
+                     val = bounds_check(
+                        &b, val,
+                        nir_imm_int(&b, r[i].offset.constant + elem_B * (j + 1)),
                         r[i].bound);
                   }
                   struct m5_word_replace rep = {
                      .load = r[i + j].load,
-                     .word = word,
+                     .word = val,
                   };
                   util_dynarray_append(&replacements, rep);
                }
@@ -8716,31 +8766,80 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
 }
 
-/* While sparse-buffer guards are deferred, storage-buffer stores reach the
- * vectorizer unguarded, and the guarded twin checks one page per store: the
- * page of its first byte (hk_nir_lower_sparse_ssbo_derefs()). The direct path
- * guards each store before vectorizing, so it checks every store's own page.
- * A storage buffer's base is only HK_MIN_SSBO_ALIGNMENT aligned within its
- * page-aligned sparse resource, so merge stores only within such a block:
- * then a merged store never spans two pages. */
+struct hk_pre_lower_vectorize_state {
+   bool defer_sparse_store_guard;
+   bool preserve_ssbo_bit_size;
+};
+
+/* Pre-explicit-IO vectorize callback for UBO/SSBO derefs:
+ * - Under robust SSBO access (HK_SSBO_BOUNDS_CHECK_ALIGNMENT == 1), never
+ *   change SSBO deref bit size (neither widening 8/16-bit loads/stores into
+ *   32-bit nor narrowing mixed-width loads/stores such as u16 + u8vec2 into
+ *   u8vec4) before nir_lower_explicit_io(): widening turns 1/2-byte bounds
+ *   checks into 4-byte checks and zeroes valid tail bytes, while narrowing
+ *   splits an out-of-bounds u16 across byte checks so an in-bounds low byte
+ *   can leak nonzero bits. Post-lowering merging widens equal-width loads again
+ *   while keeping byte-exact per-element bounds.
+ * - While sparse-buffer guards are deferred, storage-buffer stores reach the
+ *   vectorizer unguarded, and the guarded twin checks one page per store: the
+ *   page of its first byte (hk_nir_lower_sparse_ssbo_derefs()). Merge stores
+ *   only within one HK_MIN_SSBO_ALIGNMENT block so a merged store never spans
+ *   two pages. */
 static bool
-hk_sparse_deferred_vectorize_cb(unsigned align_mul, unsigned align_offset,
-                                unsigned bit_size, unsigned num_components,
-                                int64_t hole_size, nir_intrinsic_instr *low,
-                                nir_intrinsic_instr *high, void *data)
+hk_pre_lower_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                          unsigned bit_size, unsigned num_components,
+                          int64_t hole_size, nir_intrinsic_instr *low,
+                          nir_intrinsic_instr *high, void *data)
 {
    if (!agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
                              num_components, hole_size, low, high, data))
       return false;
 
-   if (low->intrinsic != nir_intrinsic_store_deref ||
+   const struct hk_pre_lower_vectorize_state *st = data;
+   if (!st)
+      return true;
+
+   const bool is_load = low->intrinsic == nir_intrinsic_load_deref;
+   const bool is_store = low->intrinsic == nir_intrinsic_store_deref;
+   if ((!is_load && !is_store) ||
        !nir_deref_mode_may_be(nir_src_as_deref(low->src[0]), nir_var_mem_ssbo))
+      return true;
+
+   if (st->preserve_ssbo_bit_size) {
+      const unsigned low_bits =
+         is_load ? low->def.bit_size : low->src[1].ssa->bit_size;
+      const unsigned high_bits =
+         is_load ? high->def.bit_size : high->src[1].ssa->bit_size;
+      if (bit_size != low_bits || bit_size != high_bits)
+         return false;
+   }
+
+   if (!st->defer_sparse_store_guard || !is_store)
       return true;
 
    static_assert(AIL_PAGESIZE % HK_MIN_SSBO_ALIGNMENT == 0,
                  "a storage-buffer alignment block must not span pages");
    const unsigned block = MIN2(align_mul, HK_MIN_SSBO_ALIGNMENT);
    return (align_offset % block) + num_components * (bit_size / 8) <= block;
+}
+
+bool
+hk_nir_pre_lower_vectorize(nir_shader *nir, nir_variable_mode modes,
+                           nir_variable_mode robust_modes,
+                           bool defer_sparse_store_guard,
+                           bool preserve_ssbo_bit_size)
+{
+   const struct hk_pre_lower_vectorize_state pre_vec_state = {
+      .defer_sparse_store_guard = defer_sparse_store_guard,
+      .preserve_ssbo_bit_size = preserve_ssbo_bit_size,
+   };
+   const nir_load_store_vectorize_options opts = {
+      .modes = modes,
+      .robust_modes = robust_modes,
+      .callback = hk_pre_lower_vectorize_cb,
+      .cb_data = (void *)&pre_vec_state,
+   };
+   return nir_opt_load_store_vectorize(nir, &opts);
 }
 
 enum tex_fence_live_mask {
@@ -9353,23 +9452,20 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             hk_ubo_loads_reorderable, nir_metadata_control_flow, NULL);
    if (!already_preprocessed || lowered_desc || lowered_pre_vec ||
        lowered_global_io) {
+      const nir_variable_mode robust_modes =
+         (rs->uniform_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
+             ? 0
+             : nir_var_mem_ubo) |
+         (rs->storage_buffers ==
+                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
+             ? 0
+             : nir_var_mem_ssbo);
       NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, nir_opt_load_store_vectorize,
-               &(const nir_load_store_vectorize_options){
-                  .modes = pre_lower_vec_modes,
-                  .robust_modes =
-                     (rs->uniform_buffers ==
-                            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
-                         ? 0
-                         : nir_var_mem_ubo) |
-                     (rs->storage_buffers ==
-                            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
-                         ? 0
-                         : nir_var_mem_ssbo),
-                  .callback = defer_sparse_bda && sparse_store_guards
-                                 ? hk_sparse_deferred_vectorize_cb
-                                 : agx_mem_vectorize_cb,
-               });
+      NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, pre_lower_vec_modes,
+               robust_modes, defer_sparse_bda && sparse_store_guards,
+               rs->storage_buffers !=
+                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
    }
    bool lowered_buf_io = false;
    if (!defer_sparse_bda) {
