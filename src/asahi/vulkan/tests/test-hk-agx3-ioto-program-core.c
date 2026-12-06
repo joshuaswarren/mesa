@@ -2572,6 +2572,148 @@ test_indexed_storage_va_wrap(void)
    return 0;
 }
 
+static int
+test_compute_imageblock_stride_truncation(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+
+   const struct agx3_ioto_uniform_range range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000020000),
+   };
+   const struct agx3_g17p_compute_program_desc base = {
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .uniform_ranges = &range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 96,
+      .nr_gprs = 8,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+      .launch_sources = sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+   };
+
+   /* Valid imageblock stride succeeds. */
+   struct agx3_g17p_compute_program_desc valid_ib = base;
+   valid_ib.imageblock_stride_B = 16;
+   struct agx3_g17p_compute_program program;
+   memset(&program, 0xa5, sizeof(program));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &valid_ib, &program));
+   const struct agx3_g17p_compute_program before = program;
+
+   /* Oversized uint16_t imageblock strides must not truncate modulo 256 into
+    * sample_size_B == 0 (no_imageblock) or an undersized 8..48 B/px stride. */
+   static const uint16_t bad_strides[] = {256, 257, 264, 304, 65535};
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_strides); ++i) {
+      struct agx3_g17p_compute_program_desc bad = base;
+      bad.imageblock_stride_B = bad_strides[i];
+      CHECK(!agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &bad, &program));
+      CHECK(memcmp(&program, &before, sizeof(program)) == 0);
+   }
+   return 0;
+}
+
+static int
+test_compute_relocation_transactional_guards(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+
+   const struct agx3_ioto_uniform_range range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000020000),
+   };
+   const struct agx3_g17p_compute_program_desc base = {
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .uniform_ranges = &range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 96,
+      .nr_gprs = 8,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+      .launch_sources = sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+   };
+
+   struct agx3_g17p_compute_program program;
+   memset(&program, 0xa5, sizeof(program));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &base, &program));
+   const struct agx3_g17p_compute_program before = program;
+
+   /* Patchable compute program with valid relocation workspace succeeds. */
+   struct agx_ioto_load_relocation relocs[8];
+   memset(relocs, 0x5a, sizeof(relocs));
+   size_t rel_count = 77;
+   struct agx3_g17p_compute_program_desc patchable = base;
+   patchable.patchable = true;
+   patchable.relocations = relocs;
+   patchable.relocation_capacity = ARRAY_SIZE(relocs);
+   patchable.relocation_count = &rel_count;
+   struct agx3_g17p_compute_program patch_prog;
+   memset(&patch_prog, 0xa5, sizeof(patch_prog));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &patchable,
+                                            &patch_prog));
+   CHECK(rel_count > 0);
+   CHECK(relocs[0].address == range.address);
+
+   /* Late failure after uniform body generation (reusing the previous
+    * successful program, relocation array, and count with a different valid
+    * uniform range address and invalid launch_sources) must leave *program,
+    * *relocation_count, AND the relocation records completely untouched. */
+   const struct agx3_g17p_compute_program patch_prog_before = patch_prog;
+   struct agx_ioto_load_relocation relocs_before[8];
+   memcpy(relocs_before, relocs, sizeof(relocs_before));
+   const size_t rel_count_before = rel_count;
+
+   const struct agx3_ioto_uniform_range alt_range = {
+      .start_halfs = 0,
+      .size_halfs = 8,
+      .address = UINT64_C(0x10000040000),
+   };
+   struct agx3_g17p_compute_program_desc late_fail = patchable;
+   late_fail.uniform_ranges = &alt_range;
+   late_fail.launch_sources.ti_spill_bytes = UINT32_MAX;
+   CHECK(!agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &late_fail,
+                                             &patch_prog));
+   CHECK(memcmp(&patch_prog, &patch_prog_before, sizeof(patch_prog)) == 0);
+   CHECK(rel_count == rel_count_before);
+   CHECK(memcmp(relocs, relocs_before, sizeof(relocs)) == 0);
+
+   /* Positive control: fixing launch_sources with alt_range commits the new
+    * relocation address into relocs[0]. */
+   late_fail.launch_sources = sources;
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &late_fail,
+                                            &patch_prog));
+   CHECK(rel_count > 0 && relocs[0].address == alt_range.address);
+
+   /* Inconsistent relocation descriptors must also fail closed when
+    * uniform_range_count == 0, without clobbering *relocation_count. */
+   rel_count = 77;
+   struct agx3_g17p_compute_program_desc no_ranges_bad = base;
+   no_ranges_bad.uniform_ranges = NULL;
+   no_ranges_bad.uniform_range_count = 0;
+   no_ranges_bad.relocations = NULL;
+   no_ranges_bad.relocation_capacity = 4;
+   no_ranges_bad.relocation_count = &rel_count;
+   CHECK(!agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_ranges_bad,
+                                             &program));
+   CHECK(memcmp(&program, &before, sizeof(program)) == 0);
+   CHECK(rel_count == 77);
+
+   no_ranges_bad.relocations = relocs;
+   no_ranges_bad.relocation_capacity = ARRAY_SIZE(relocs);
+   no_ranges_bad.relocation_count = NULL;
+   CHECK(!agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_ranges_bad,
+                                             &program));
+   CHECK(memcmp(&program, &before, sizeof(program)) == 0);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2588,6 +2730,10 @@ main(int argc, char **argv)
          return test_rodata_and_blend_va_bounds();
       if (strcmp(argv[1], "--check-indexed-storage-va") == 0)
          return test_indexed_storage_va_wrap();
+      if (strcmp(argv[1], "--check-compute-imageblock") == 0)
+         return test_compute_imageblock_stride_truncation();
+      if (strcmp(argv[1], "--check-compute-reloc") == 0)
+         return test_compute_relocation_transactional_guards();
       fprintf(stderr, "unknown argument: %s\n", argv[1]);
       return 2;
    }
@@ -2609,7 +2755,9 @@ main(int argc, char **argv)
        test_g17p_mixed_direct_color_resolve() || test_g17p_store_and_resolve() ||
        test_format_bounds_guards() || test_live_set_count_null_guard() ||
        test_live_set_count_overflow_wrap() || test_root_range_bounds_and_va() ||
-       test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap())
+       test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap() ||
+       test_compute_imageblock_stride_truncation() ||
+       test_compute_relocation_transactional_guards())
       return 1;
 
    printf("Borealis AGX3 Ioto program core: %u checks passed\n", checks);

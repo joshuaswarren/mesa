@@ -39,8 +39,12 @@ agx3_g17p_compute_state_tail(
    if (desc->imageblock_stride_B) {
       if (desc->threadgroup_memory_size_B)
          return false;
+      const uint32_t aligned_stride =
+         ALIGN_POT((uint32_t)desc->imageblock_stride_B, 8u);
+      if (aligned_stride > UINT8_MAX)
+         return false;
       const struct agx_ioto_g17p_imageblock imageblock = {
-         .sample_size_B = (uint8_t)ALIGN_POT(desc->imageblock_stride_B, 8),
+         .sample_size_B = (uint8_t)aligned_stride,
          .nr_samples = 1,
          .tile_size_px = 32 * 32,
       };
@@ -67,6 +71,8 @@ agx3_g17p_compute_program_generate(
 {
    if (!program || !agx_chip_native_agx3(chip) || !desc ||
        (desc->uniform_range_count && !desc->uniform_ranges) ||
+       (desc->relocation_capacity && !desc->relocations) ||
+       (desc->relocations && !desc->relocation_count) ||
        (desc->constant_program.code_size & 1) ||
        (desc->cprog_inputs && desc->cprog_inputs->count &&
         (!desc->constant_program.code_size || !desc->uniform_range_count)))
@@ -83,9 +89,9 @@ agx3_g17p_compute_program_generate(
       return false;
 
    struct agx3_g17p_compute_program staged = {0};
+   struct agx_ioto_load_relocation staged_relocs[AGX3_G17P_COMPUTE_MAX_LOAD_CHUNKS];
    size_t written = 0;
-   if (desc->relocation_count)
-      *desc->relocation_count = 0;
+   size_t relocation_count = 0;
    if (!desc->uniform_range_count) {
       if (!(g18g ? agx_ioto_g17p_program_compose_with_preshader(
                       desc->program_va, NULL, 0, NULL, 0, &tail,
@@ -123,9 +129,11 @@ agx3_g17p_compute_program_generate(
          .sort_capacity = ARRAY_SIZE(sort),
          .cache = cache,
          .cache_capacity = ARRAY_SIZE(cache),
-         .relocations = desc->relocations,
-         .relocation_capacity = desc->relocation_capacity,
-         .relocation_count = desc->relocation_count,
+         .relocations = desc->relocations ? staged_relocs : NULL,
+         .relocation_capacity = desc->relocations
+            ? MIN2(desc->relocation_capacity, ARRAY_SIZE(staged_relocs))
+            : 0,
+         .relocation_count = desc->relocations ? &relocation_count : NULL,
       };
       size_t body_size, copy_offset;
       if (!agx3_ioto_uniform_program_body_generate(
@@ -142,12 +150,12 @@ agx3_g17p_compute_program_generate(
                       sizeof(staged.bytes), &written)))
          return false;
 
-      if (desc->relocation_count) {
-         for (size_t r = 0; r < *desc->relocation_count; ++r) {
-            const struct agx_ioto_load_relocation *rel = &desc->relocations[r];
-            if (rel->offset + rel->low_length + rel->high_length > copy_offset)
-               return false;
-         }
+      for (size_t r = 0; r < relocation_count; ++r) {
+         const struct agx_ioto_load_relocation *rel = &staged_relocs[r];
+         if (rel->offset > copy_offset ||
+             rel->low_length > copy_offset - rel->offset ||
+             rel->high_length > copy_offset - rel->offset - rel->low_length)
+            return false;
       }
    }
 
@@ -155,9 +163,11 @@ agx3_g17p_compute_program_generate(
     * program replaces exactly that suffix, as in the graphics loaders. */
    if (desc->constant_program.code_size) {
       static const uint8_t absent[] = {0x0e, 0, 0, 0};
+      if (written < sizeof(absent))
+         return false;
       const size_t offset = written - sizeof(absent);
       struct agx_ioto_preshader_output suffix;
-      if (written < sizeof(absent) ||
+      if (desc->program_va > UINT64_MAX - offset ||
           memcmp(staged.bytes + offset, absent, sizeof(absent)) ||
           !agx_ioto_constant_program_emit(chip, &desc->constant_program,
                                           desc->program_va + offset,
@@ -182,5 +192,10 @@ agx3_g17p_compute_program_generate(
 
    staged.length = written;
    *program = staged;
+   if (desc->relocations && relocation_count)
+      memcpy(desc->relocations, staged_relocs,
+             relocation_count * sizeof(staged_relocs[0]));
+   if (desc->relocation_count)
+      *desc->relocation_count = relocation_count;
    return true;
 }
