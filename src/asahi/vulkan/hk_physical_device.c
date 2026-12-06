@@ -1270,7 +1270,14 @@ hk_get_device_properties(const struct agx_device *dev,
             ? UINT32_MAX
             : (INT32_MAX & ~15u),
       .maxPushConstantsSize = HK_MAX_PUSH_SIZE,
-      .maxMemoryAllocationCount = 4096,
+      /* Neither the Asahi DRM kernel driver nor Borealis enforces a fixed
+       * count limit on live BOs or VM mappings: GEM handles come from Linux
+       * DRM's per-file IDR, VM bindings live in drm_gpuvm, submissions use
+       * VM_BIND without a per-submit BO list, and userspace indexes BOs in a
+       * growable util_sparse_array. Allocations are bounded only by available
+       * memory and GPU VA space, matching radv/anv/tu/panvk.
+       */
+      .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
       .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
