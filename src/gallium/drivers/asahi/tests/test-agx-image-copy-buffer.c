@@ -781,11 +781,383 @@ check_image_copy_stride_wrap(void)
    close(fd);
 }
 
+static void
+check_tiled_plan_overflow_and_transactional(void)
+{
+   /* 1. 64-bit dst_end wraparound: (y1 >> thl) * tiles_per_row = 2^26 * 2^28 =
+    * 2^54, ((2^54 + 1) << 6) * 16 wraps modulo 2^64 to 1024 <= UINT32_MAX. */
+   struct ail_layout huge = {
+      .width_px = 0x40000000u,
+      .height_px = 0x40000000u,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   huge.tilesize_el[0] = (struct ail_tile){.width_el = 8, .height_el = 8};
+   huge.stride_el[0] = 0x80000000u;
+
+   struct pipe_box huge_box = {
+      .x = 0, .y = 0x20000000, .z = 0, .width = 8, .height = 8, .depth = 1,
+   };
+   uint32_t groups[3] = {0xdead0001u, 0xdead0002u, 0xdead0003u};
+   uint32_t per_thread = 0xdead0004u;
+   CHECK(!agx_g17p_tiled_buf2img_plan(&huge, 0, &huge_box, 0, 128, 1024, groups,
+                                      &per_thread));
+   CHECK(groups[0] == 0xdead0001u && groups[1] == 0xdead0002u &&
+         groups[2] == 0xdead0003u && per_thread == 0xdead0004u);
+
+   /* 2. Non-transactional groups[] clobber when src_span > UINT32_MAX:
+    * caller's groups[] must remain intact when planning declines. */
+   struct ail_layout layout = {
+      .width_px = 2048,
+      .height_px = 2048,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&layout);
+   struct pipe_box full_2048 = {
+      .x = 0, .y = 0, .z = 0, .width = 2048, .height = 2048, .depth = 1,
+   };
+   CHECK(!agx_g17p_tiled_buf2img_plan(&layout, 0, &full_2048, 0, 0x10000000u,
+                                      0, groups, &per_thread));
+   CHECK(groups[0] == 0xdead0001u && groups[1] == 0xdead0002u &&
+         groups[2] == 0xdead0003u && per_thread == 0xdead0004u);
+
+   /* 3. Corrupted layout->levels > AIL_MAX_MIP_LEVELS must not read past
+    * tilesize_el[] / stride_el[]. */
+   struct ail_layout bad_levels = layout;
+   bad_levels.levels = AIL_MAX_MIP_LEVELS + 4;
+   struct pipe_box small = {.width = 1, .height = 1, .depth = 1};
+   CHECK(!agx_g17p_tiled_buf2img_plan(&bad_levels, AIL_MAX_MIP_LEVELS, &small,
+                                      0, 4, 4, groups, &per_thread));
+   CHECK(groups[0] == 0xdead0001u && groups[1] == 0xdead0002u &&
+         groups[2] == 0xdead0003u && per_thread == 0xdead0004u);
+
+   /* 4. Positive control: valid 16B format GPU-tiled 2048x2048 layout succeeds
+    * and writes valid dispatch geometry. */
+   struct ail_layout ok16 = {
+      .width_px = 2048,
+      .height_px = 2048,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&ok16);
+   CHECK(agx_g17p_tiled_buf2img_plan(&ok16, 0, &full_2048, 0, 2048 * 16,
+                                     2048 * 2048 * 16, groups, &per_thread));
+   CHECK(groups[0] > 0 && groups[1] > 0 && groups[2] > 0 && per_thread > 0);
+}
+
+static void
+check_blit_invalid_format_bounds(void)
+{
+   /* Out-of-range / invalid formats must decline cleanly instead of aborting
+    * or reading out of bounds in format tables. */
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_NONE) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_COUNT) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format((enum pipe_format)-1) == PIPE_FORMAT_NONE);
+   /* Unsupported / zero-initialized ail_pixel_format[] entries must not match
+    * AGX_CHANNELS_R8 (0) and return PIPE_FORMAT_R8_UINT. */
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R3G3B2_UNORM) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_R8_USCALED) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_NV12) == PIPE_FORMAT_NONE);
+   CHECK(agx_g17p_block_buf2img_format(PIPE_FORMAT_P010) == PIPE_FORMAT_NONE);
+
+   struct ail_layout bad_fmt = {
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_COUNT,
+   };
+   struct pipe_box box64 = {.width = 64, .height = 64, .depth = 1};
+   uint32_t groups[3] = {1, 2, 3};
+   uint32_t per_thread = 4;
+   CHECK(!agx_g17p_tiled_buf2img_plan(&bad_fmt, 0, &box64, 0, 256, 0, groups,
+                                      &per_thread));
+   CHECK(groups[0] == 1 && groups[1] == 2 && groups[2] == 3 && per_thread == 4);
+
+   struct pipe_resource msaa = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_COUNT,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .nr_samples = 4,
+   };
+   struct pipe_resource single = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_COUNT,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .nr_samples = 1,
+   };
+   struct pipe_blit_info bad_blit = {
+      .src = {.resource = &msaa, .format = PIPE_FORMAT_COUNT, .box = box64},
+      .dst = {.resource = &single, .format = PIPE_FORMAT_COUNT, .box = box64},
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   CHECK(!agx_g17p_direct_resolve_blit_shape(&bad_blit, true));
+   CHECK(!agx_g17p_staged_resolve_blit_shape(&bad_blit));
+
+   bad_blit.mask = PIPE_MASK_S;
+   CHECK(!agx_g17p_stencil_plane_blit_shape(&bad_blit));
+
+   /* Corrupted layout.levels > AIL_MAX_MIP_LEVELS in mipmap support check. */
+   struct agx_device dev = {.chip = AGX_CHIP_G17P};
+   struct agx_resource rsrc = {0};
+   rsrc.base.b.target = PIPE_TEXTURE_2D;
+   rsrc.base.b.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   rsrc.base.b.width0 = 64;
+   rsrc.base.b.height0 = 64;
+   rsrc.base.b.depth0 = 1;
+   rsrc.base.b.array_size = 1;
+   rsrc.base.b.last_level = AIL_MAX_MIP_LEVELS;
+   rsrc.layout.width_px = 64;
+   rsrc.layout.height_px = 64;
+   rsrc.layout.depth_px = 1;
+   rsrc.layout.sample_count_sa = 1;
+   rsrc.layout.levels = AIL_MAX_MIP_LEVELS + 1;
+   rsrc.layout.tiling = AIL_TILING_GPU;
+   rsrc.layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   CHECK(!agx_generate_mipmap_agx3_supported(&dev, &rsrc,
+                                             PIPE_FORMAT_R8G8B8A8_UNORM, 0,
+                                             AIL_MAX_MIP_LEVELS, 0, 0));
+
+   /* Positive controls for valid resolve / stencil shapes. */
+   msaa.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   single.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   bad_blit.src.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   bad_blit.dst.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   bad_blit.mask = PIPE_MASK_RGBA;
+   CHECK(agx_g17p_direct_resolve_blit_shape(&bad_blit, true));
+   CHECK(agx_g17p_staged_resolve_blit_shape(&bad_blit));
+
+   bad_blit.src.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   bad_blit.dst.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   bad_blit.mask = PIPE_MASK_ZS;
+   CHECK(agx_g17p_stencil_plane_blit_shape(&bad_blit));
+}
+
+static void
+check_aligned_box_and_nulls(void)
+{
+   const struct pipe_box *volatile null_box = NULL;
+   const struct ail_layout *volatile null_layout = NULL;
+   const struct pipe_blit_info *volatile null_blit = NULL;
+   uint32_t *volatile null_u32 = NULL;
+
+   /* NULL pointer guards. */
+   CHECK(!agx_g17p_block_buf2img_aligned(null_box, 256, 256));
+   CHECK(!agx_g17p_direct_resolve_blit_shape(null_blit, true));
+   CHECK(!agx_g17p_staged_resolve_blit_shape(null_blit));
+   CHECK(!agx_g17p_stencil_plane_blit_shape(null_blit));
+
+   struct ail_layout layout = {
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&layout);
+   struct pipe_box box64 = {.width = 64, .height = 64, .depth = 1};
+   uint32_t groups[3] = {0};
+   uint32_t per_thread = 0;
+   CHECK(!agx_g17p_tiled_buf2img_plan(null_layout, 0, &box64, 0, 256, 0, groups,
+                                      &per_thread));
+   CHECK(!agx_g17p_tiled_buf2img_plan(&layout, 0, null_box, 0, 256, 0, groups,
+                                      &per_thread));
+   CHECK(!agx_g17p_tiled_buf2img_plan(&layout, 0, &box64, 0, 256, 0, null_u32,
+                                      &per_thread));
+   CHECK(!agx_g17p_tiled_buf2img_plan(&layout, 0, &box64, 0, 256, 0, groups,
+                                      null_u32));
+
+   /* Negative, empty, out-of-bounds, and signed-overflowing boxes must NOT
+    * report aligned in agx_g17p_block_buf2img_aligned(). */
+   struct pipe_box neg_x = {.x = -32, .y = 0, .width = 32, .height = 32, .depth = 1};
+   CHECK(!agx_g17p_block_buf2img_aligned(&neg_x, 256, 256));
+
+   struct pipe_box zero_w = {.x = 0, .y = 0, .width = 0, .height = 32, .depth = 1};
+   CHECK(!agx_g17p_block_buf2img_aligned(&zero_w, 256, 256));
+
+   struct pipe_box oob_w = {.x = 32, .y = 0, .width = 64, .height = 32, .depth = 1};
+   CHECK(!agx_g17p_block_buf2img_aligned(&oob_w, 64, 64));
+
+   struct pipe_box signed_ovf = {
+      .x = 0x40000000, .y = 0, .width = 0x40000001, .height = 32, .depth = 1,
+   };
+   /* OOB by 1 past mip_w must be rejected; exact mip_w boundary without
+    * signed int overflow succeeds cleanly. */
+   CHECK(!agx_g17p_block_buf2img_aligned(&signed_ovf, 0x80000000u, 64));
+   CHECK(agx_g17p_block_buf2img_aligned(&signed_ovf, 0x80000001u, 64));
+
+   /* Positive controls: valid full, edge, and large boxes still pass. */
+   struct pipe_box edge = {.x = 256, .y = 128, .width = 44, .height = 72, .depth = 1};
+   CHECK(agx_g17p_block_buf2img_aligned(&edge, 300, 200));
+   struct pipe_box big = {.x = 0, .y = 0, .width = 16384, .height = 16384, .depth = 1};
+   CHECK(agx_g17p_block_buf2img_aligned(&big, 16384, 16384));
+}
+
+static void
+check_compute_blit_z_bounds_and_copy_guards(void)
+{
+   int fd = -1;
+   struct pipe_screen *screen = NULL;
+   driOptionCache info, cache;
+   struct pipe_context *pctx = open_shim_ctx(&fd, &screen, &info, &cache);
+   struct agx_device *dev = agx_device(screen);
+   struct agx_context *ctx = agx_context(pctx);
+
+   struct pipe_resource tex_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 0,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *src = screen->resource_create(screen, &tex_templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &tex_templ);
+   CHECK(src && dst);
+
+   struct pipe_resource buf_templ = {
+      .target = PIPE_BUFFER,
+      .format = PIPE_FORMAT_R8_UNORM,
+      .width0 = 64 * 64 * 4,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *b0 = screen->resource_create(screen, &buf_templ);
+   struct pipe_resource *b1 = screen->resource_create(screen, &buf_templ);
+   CHECK(b0 && b1);
+
+   /* 1. Out-of-bounds Z layer count on a 1-layer 2D texture must decline
+    * asahi_compute_blit() instead of dispatching OOB layers on AGX2. */
+   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2) {
+      struct pipe_blit_info oob_z = {
+         .src = {
+            .resource = src,
+            .level = 0,
+            .format = src->format,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 4},
+         },
+         .dst = {
+            .resource = dst,
+            .level = 0,
+            .format = dst->format,
+            .box = {.x = 0, .y = 0, .z = 0, .width = 32, .height = 32, .depth = 4},
+         },
+         .mask = PIPE_MASK_RGBA,
+         .filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      pctx->blit(pctx, &oob_z);
+      struct agx_batch *writer = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+      CHECK(!writer || !agx_batch_is_compute(writer));
+      pctx->flush(pctx, NULL, 0);
+
+      /* Positive control: valid 1-layer 2D blit still uses compute blit. */
+      oob_z.src.box.depth = 1;
+      oob_z.dst.box.depth = 1;
+      pctx->blit(pctx, &oob_z);
+      writer = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+      CHECK(writer != NULL && agx_batch_is_compute(writer));
+      pctx->flush(pctx, NULL, 0);
+   }
+
+   /* 2. agx_image_copy_buffer() must reject NULLs and mismatched same-kind
+    * targets (buffer-to-buffer or texture-to-texture). */
+   struct pipe_box ok_box = {.width = 16, .height = 16, .depth = 1};
+   agx_image_copy_buffer(NULL, dst, b0, 0, 64, 0, 0, &ok_box);
+   agx_image_copy_buffer(pctx, NULL, b0, 0, 64, 0, 0, &ok_box);
+   agx_image_copy_buffer(pctx, dst, NULL, 0, 64, 0, 0, &ok_box);
+   agx_image_copy_buffer(pctx, b1, b0, 0, 16, 0, 0, &ok_box);
+   CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+   agx_image_copy_buffer(pctx, dst, src, 0, 64, 0, 0, &ok_box);
+   CHECK(agx_writer_get(ctx, agx_resource(dst)->bo->handle) == NULL);
+
+   /* 3. Buffer-to-buffer resource_copy_region() must reject NULL src_box and
+    * zero-height/zero-depth boxes cleanly. */
+   if (!agx_chip_g17_m5(dev->chip)) {
+      pctx->resource_copy_region(pctx, b1, 0, 0, 0, 0, b0, 0, NULL);
+      CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+
+      struct pipe_box zero_h = {.x = 0, .y = 0, .z = 0, .width = 16, .height = 0, .depth = 1};
+      pctx->resource_copy_region(pctx, b1, 0, 0, 0, 0, b0, 0, &zero_h);
+      CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) == NULL);
+
+      /* Positive control: valid 1D buffer copy still records GPU copy. */
+      struct pipe_box valid_copy = {.x = 0, .y = 0, .z = 0, .width = 16, .height = 1, .depth = 1};
+      pctx->resource_copy_region(pctx, b1, 0, 0, 0, 0, b0, 0, &valid_copy);
+      CHECK(agx_writer_get(ctx, agx_resource(b1)->bo->handle) != NULL);
+      pctx->flush(pctx, NULL, 0);
+
+      /* Positive control: untyped PIPE_BUFFER (PIPE_FORMAT_NONE, as created by
+       * Rusticl) must still record a GPU copy via resource_copy_region(). */
+      struct pipe_resource untyped_templ = buf_templ;
+      untyped_templ.format = PIPE_FORMAT_NONE;
+      struct pipe_resource *u0 = screen->resource_create(screen, &untyped_templ);
+      struct pipe_resource *u1 = screen->resource_create(screen, &untyped_templ);
+      CHECK(u0 && u1);
+      pctx->resource_copy_region(pctx, u1, 0, 0, 0, 0, u0, 0, &valid_copy);
+      CHECK(agx_writer_get(ctx, agx_resource(u1)->bo->handle) != NULL);
+      pctx->flush(pctx, NULL, 0);
+      pipe_resource_reference(&u1, NULL);
+      pipe_resource_reference(&u0, NULL);
+   }
+
+   pipe_resource_reference(&b1, NULL);
+   pipe_resource_reference(&b0, NULL);
+   pipe_resource_reference(&dst, NULL);
+   pipe_resource_reference(&src, NULL);
+   pctx->destroy(pctx);
+   screen->destroy(screen);
+   close(fd);
+}
+
 int
 main(int argc, char **argv)
 {
    if (argc > 1 && !strcmp(argv[1], "--check-tiled-plan-bounds")) {
       check_tiled_plan_bounds();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-tiled-plan-overflow-and-transactional")) {
+      check_tiled_plan_overflow_and_transactional();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-blit-invalid-format-bounds")) {
+      check_blit_invalid_format_bounds();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-aligned-box-and-nulls")) {
+      check_aligned_box_and_nulls();
+      return 0;
+   }
+   if (argc > 1 && !strcmp(argv[1], "--check-compute-blit-z-bounds-and-copy-guards")) {
+      check_compute_blit_z_bounds_and_copy_guards();
       return 0;
    }
    if (argc > 1 && !strcmp(argv[1], "--check-compute-state-leaks")) {
@@ -808,6 +1180,9 @@ main(int argc, char **argv)
    check_block_buf2img_formats();
    check_alignment_and_tiled_plan();
    check_tiled_plan_bounds();
+   check_tiled_plan_overflow_and_transactional();
+   check_blit_invalid_format_bounds();
+   check_aligned_box_and_nulls();
 
    if (argc > 1 && !strcmp(argv[1], "--unit-only"))
       return 0;
@@ -815,6 +1190,7 @@ main(int argc, char **argv)
    check_shim_paths();
    check_compute_state_leaks();
    check_compute_blit_bounds();
+   check_compute_blit_z_bounds_and_copy_guards();
    check_image_copy_bounds();
    check_image_copy_stride_wrap();
    return 0;

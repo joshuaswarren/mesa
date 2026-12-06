@@ -46,6 +46,12 @@
 #define TILE_WIDTH  32
 #define TILE_HEIGHT 32
 
+static inline bool
+agx_pipe_format_valid(enum pipe_format format)
+{
+   return format > PIPE_FORMAT_NONE && (unsigned)format < PIPE_FORMAT_COUNT;
+}
+
 static enum pipe_format
 effective_format(enum pipe_format format)
 {
@@ -243,12 +249,25 @@ asahi_compute_blit_supported(enum agx_chip chip,
    if (agx_chip_command_stream_generation(chip) != AGX_CS_GENERATION_AGX2)
       return false;
 
+   if (!info || !info->src.resource || !info->dst.resource ||
+       !agx_pipe_format_valid(info->src.format) ||
+       !agx_pipe_format_valid(info->dst.format))
+      return false;
+
    if (info->src.level > info->src.resource->last_level ||
        info->dst.level > info->dst.resource->last_level)
       return false;
 
    const uint32_t dst_w = u_minify(info->dst.resource->width0, info->dst.level);
    const uint32_t dst_h = u_minify(info->dst.resource->height0, info->dst.level);
+   const uint32_t src_d =
+      info->src.resource->target == PIPE_TEXTURE_3D
+         ? u_minify(info->src.resource->depth0, info->src.level)
+         : info->src.resource->array_size;
+   const uint32_t dst_d =
+      info->dst.resource->target == PIPE_TEXTURE_3D
+         ? u_minify(info->dst.resource->depth0, info->dst.level)
+         : info->dst.resource->array_size;
 
    return (info->src.box.depth == info->dst.box.depth) && !info->alpha_blend &&
           !info->num_window_rectangles && !info->sample0_only &&
@@ -262,6 +281,8 @@ asahi_compute_blit_supported(enum agx_chip chip,
           info->dst.box.y >= 0 && info->dst.box.z >= 0 &&
           info->dst.box.width > 0 && info->dst.box.height > 0 &&
           info->dst.box.depth > 0 &&
+          (uint64_t)info->src.box.z + (uint32_t)info->src.box.depth <= src_d &&
+          (uint64_t)info->dst.box.z + (uint32_t)info->dst.box.depth <= dst_d &&
           (uint64_t)info->dst.box.x + (uint32_t)info->dst.box.width <= dst_w &&
           (uint64_t)info->dst.box.y + (uint32_t)info->dst.box.height <= dst_h &&
           info->mask == util_format_get_mask(info->src.format) &&
@@ -582,7 +603,8 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
 static bool
 agx_g17p_direct_resolve_format(enum pipe_format format)
 {
-   if (util_format_is_depth_or_stencil(format) ||
+   if (!agx_pipe_format_valid(format) ||
+       util_format_is_depth_or_stencil(format) ||
        util_format_is_pure_integer(format) ||
        util_format_is_srgb(format) ||
        format == PIPE_FORMAT_R11G11B10_FLOAT ||
@@ -600,10 +622,11 @@ bool
 agx_g17p_direct_resolve_blit_shape(const struct pipe_blit_info *info,
                                    bool source_multisampled)
 {
+   if (!info || !info->src.resource || !info->dst.resource)
+      return false;
+
    struct pipe_resource *src = info->src.resource;
    struct pipe_resource *dst = info->dst.resource;
-   if (!src || !dst)
-      return false;
 
    struct pipe_resource *msaa = source_multisampled ? src : dst;
    struct pipe_resource *single = source_multisampled ? dst : src;
@@ -749,6 +772,8 @@ bool
 agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info)
 {
    if (!info || !info->src.resource || !info->dst.resource ||
+       !agx_pipe_format_valid(info->src.format) ||
+       !agx_pipe_format_valid(info->dst.format) ||
        !(info->mask & PIPE_MASK_S) || (info->mask & ~PIPE_MASK_ZS))
       return false;
 
@@ -1100,6 +1125,9 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                          unsigned dstz, struct pipe_resource *src,
                          unsigned src_level, const struct pipe_box *src_box)
 {
+   if (!pctx || !dst || !src || !src_box)
+      return;
+
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip)) {
       /* Copy through transfer maps, which synchronize with the GPU: G17G
        * has no precompiled copy kernels (agx_launch_precomp refuses the
@@ -1113,7 +1141,10 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
       assert(dst->format == src->format);
-      if (src_box->x < 0 || src_box->width <= 0)
+      if (dst->format != src->format ||
+          (unsigned)dst->format >= PIPE_FORMAT_COUNT ||
+          src_box->x < 0 || src_box->width <= 0 || src_box->height <= 0 ||
+          src_box->depth <= 0)
          return;
 
       const uint64_t bs = util_format_get_blocksize(dst->format);
@@ -1291,9 +1322,9 @@ agx_generate_mipmap_agx3_supported(const struct agx_device *dev,
       return false;
 
    if (base_level >= last_level || last_level > prsc->last_level ||
-       last_level >= rsrc->layout.levels || first_layer > last_layer ||
-       last_layer >= prsc->array_size || prsc->width0 > UINT16_MAX + 1u ||
-       prsc->height0 > UINT16_MAX + 1u)
+       last_level >= rsrc->layout.levels || last_level >= AIL_MAX_MIP_LEVELS ||
+       first_layer > last_layer || last_layer >= prsc->array_size ||
+       prsc->width0 > UINT16_MAX + 1u || prsc->height0 > UINT16_MAX + 1u)
       return false;
 
    for (unsigned level = base_level; level <= last_level; ++level) {
@@ -2472,7 +2503,9 @@ agx_g17p_block_buf2img_slot(enum pipe_format format,
                             enum pipe_format *pbe_out,
                             enum pipe_format *tex_out)
 {
-   if (util_format_is_depth_or_stencil(format) ||
+   if (!agx_pipe_format_valid(format) ||
+       !ail_is_valid_pixel_format(format) ||
+       util_format_is_depth_or_stencil(format) ||
        util_format_is_compressed(format))
       return -1;
 
@@ -2529,12 +2562,20 @@ bool
 agx_g17p_block_buf2img_aligned(const struct pipe_box *box, uint32_t mip_w,
                                uint32_t mip_h)
 {
-   return (box->x & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 &&
-          (box->y & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 &&
-          ((box->width & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 ||
-           (uint32_t)(box->x + box->width) == mip_w) &&
-          ((box->height & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 ||
-           (uint32_t)(box->y + box->height) == mip_h);
+   if (!box || box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0)
+      return false;
+
+   const uint64_t end_x = (uint64_t)(uint32_t)box->x + (uint32_t)box->width;
+   const uint64_t end_y = (uint64_t)(uint32_t)box->y + (uint32_t)box->height;
+   if (end_x > mip_w || end_y > mip_h)
+      return false;
+
+   return ((uint32_t)box->x & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 &&
+          ((uint32_t)box->y & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 &&
+          (((uint32_t)box->width & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 ||
+           end_x == mip_w) &&
+          (((uint32_t)box->height & (AGX_G17P_BUF2IMG_TILE - 1)) == 0 ||
+           end_y == mip_h);
 }
 
 static nir_def *
@@ -2766,7 +2807,11 @@ agx_g17p_tiled_buf2img_plan(const struct ail_layout *layout, unsigned level,
                             unsigned row_stride, unsigned layer_stride,
                             uint32_t groups[3], uint32_t *per_thread_out)
 {
+   if (!layout || !box || !groups || !per_thread_out)
+      return false;
+
    if (layout->tiling != AIL_TILING_GPU || level >= layout->levels ||
+       level >= AIL_MAX_MIP_LEVELS || !agx_pipe_format_valid(layout->format) ||
        ail_is_level_logically_compressed(layout, level) ||
        util_format_is_depth_or_stencil(layout->format))
       return false;
@@ -2820,21 +2865,33 @@ agx_g17p_tiled_buf2img_plan(const struct ail_layout *layout, unsigned level,
    const uint32_t ty0 = y0_el >> thl;
    const uint64_t x1 = (uint64_t)x0_el + w_el - 1u;
    const uint64_t y1 = (uint64_t)y0_el + h_el - 1u;
-   groups[0] = 1u << (area_log2 - 6u - util_logbase2(per_thread));
-   groups[1] = (uint32_t)((x1 >> twl) - tx0 + 1u);
-   groups[2] = (uint32_t)((y1 >> thl) - ty0 + 1u);
-   if (groups[0] > 65535u || groups[1] > 65535u || groups[2] > 65535u)
+   const uint64_t g0 = 1ull << (area_log2 - 6u - util_logbase2(per_thread));
+   const uint64_t g1 = (x1 >> twl) - tx0 + 1u;
+   const uint64_t g2 = (y1 >> thl) - ty0 + 1u;
+   if (g0 > 65535u || g1 > 65535u || g2 > 65535u)
       return false;
 
-   const uint64_t src_span =
-      (uint64_t)(h_el - 1u) * row_stride + (uint64_t)w_el * block_B;
-   const uint64_t dst_end =
-      (((uint64_t)(y1 >> thl) * cfg.tiles_per_row + (x1 >> twl) + 1u)
-       << area_log2) *
-      block_B;
-   if (src_span > UINT32_MAX || dst_end > UINT32_MAX)
+   uint64_t src_rows = 0, src_row_bytes = 0, src_span = 0;
+   if (__builtin_mul_overflow((uint64_t)(h_el - 1u), (uint64_t)row_stride,
+                              &src_rows) ||
+       __builtin_mul_overflow((uint64_t)w_el, (uint64_t)block_B,
+                              &src_row_bytes) ||
+       __builtin_add_overflow(src_rows, src_row_bytes, &src_span) ||
+       src_span > UINT32_MAX)
       return false;
 
+   uint64_t tile_rows = 0, tile_end = 0, dst_elems = 0, dst_end = 0;
+   if (__builtin_mul_overflow((uint64_t)(y1 >> thl),
+                              (uint64_t)cfg.tiles_per_row, &tile_rows) ||
+       __builtin_add_overflow(tile_rows, (x1 >> twl) + 1u, &tile_end) ||
+       __builtin_mul_overflow(tile_end, 1ull << area_log2, &dst_elems) ||
+       __builtin_mul_overflow(dst_elems, (uint64_t)block_B, &dst_end) ||
+       dst_end > UINT32_MAX)
+      return false;
+
+   groups[0] = (uint32_t)g0;
+   groups[1] = (uint32_t)g1;
+   groups[2] = (uint32_t)g2;
    *per_thread_out = per_thread;
    return true;
 }
@@ -3123,14 +3180,17 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
                       unsigned buffer_stride, unsigned buffer_layer_stride,
                       unsigned level, const struct pipe_box *box)
 {
-   if (!box || box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
-       box->height <= 0 || box->depth <= 0)
+   if (!pctx || !dst || !src || !box || box->x < 0 || box->y < 0 || box->z < 0 ||
+       box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return;
+
+   if ((dst->target == PIPE_BUFFER) == (src->target == PIPE_BUFFER))
       return;
 
    const bool to_image = dst->target != PIPE_BUFFER;
    struct pipe_resource *img = to_image ? dst : src;
    struct pipe_resource *buf = to_image ? src : dst;
-   if (level > img->last_level)
+   if (level > img->last_level || !agx_pipe_format_valid(img->format))
       return;
 
    const uint32_t mip_w = u_minify(img->width0, level);
@@ -3147,6 +3207,8 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
    const unsigned blocksize = util_format_get_blocksize(format);
    const unsigned nblocksx = util_format_get_nblocksx(format, box->width);
    const unsigned nblocksy = util_format_get_nblocksy(format, box->height);
+   if (blocksize == 0 || nblocksx == 0 || nblocksy == 0)
+      return;
    const uint64_t row_stride_64 =
       buffer_stride ? (uint64_t)buffer_stride : (uint64_t)nblocksx * blocksize;
    const uint64_t layer_stride_64 =
