@@ -243,6 +243,10 @@ asahi_compute_blit_supported(enum agx_chip chip,
    if (agx_chip_command_stream_generation(chip) != AGX_CS_GENERATION_AGX2)
       return false;
 
+   if (info->src.level > info->src.resource->last_level ||
+       info->dst.level > info->dst.resource->last_level)
+      return false;
+
    const uint32_t dst_w = u_minify(info->dst.resource->width0, info->dst.level);
    const uint32_t dst_h = u_minify(info->dst.resource->height0, info->dst.level);
 
@@ -253,8 +257,6 @@ asahi_compute_blit_supported(enum agx_chip chip,
           info->dst.resource->nr_samples <= 1 &&
           !util_format_is_depth_and_stencil(info->src.format) &&
           !util_format_is_depth_and_stencil(info->dst.format) &&
-          info->src.level <= info->src.resource->last_level &&
-          info->dst.level <= info->dst.resource->last_level &&
           info->filter < ARRAY_SIZE(((struct asahi_blitter *)0)->sampler) &&
           info->src.box.z >= 0 && info->dst.box.x >= 0 &&
           info->dst.box.y >= 0 && info->dst.box.z >= 0 &&
