@@ -363,6 +363,103 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3cComputeSampledCapBoundsLoadGrowth)
 }
 
 
+TEST_F(Agx3bComputeOccupancySchedule, ShmemBoundedCoopLoopWidensLoadHoisting)
+{
+   /* On AGX3B, a cooperative-matrix compute loop whose shared_size already
+    * caps resident workgroups below a lower-occupancy register tier (e.g.
+    * 10752 B -> 3 workgroups x 128 threads = 384 threads <= 576 threads at
+    * 184 halves) can widen flat device-load hoisting up to that occupancy-free
+    * register budget without losing residency. With small shared_size (256 B),
+    * the shader stays inside its tighter occupancy step. */
+   for (unsigned wide = 0; wide < 2; ++wide) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G16S, 128);
+      agx_context *ctx = b->shader;
+      ctx->nir->info.cs.has_cooperative_matrix = true;
+      ctx->nir->info.shared_size = wide ? 10752 : 256;
+
+      agx_block *body = build_device_load_loop(b, 30, 8);
+      /* Add a local_load in the loop body (matching tiled matmul) so
+       * device_loads != loads. */
+      b->cursor = agx_before_block(body);
+      agx_index sm = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, sm, agx_immediate(0), agx_immediate(0),
+                        AGX_FORMAT_I32, 1);
+      agx_unit_test(b, sm);
+
+      agx_validate(ctx, "before shmem coop ilp");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_LE(before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after shmem coop ilp");
+
+      const int after = block_peak_halves(ctx, body);
+      unsigned hoisted_before_first_fadd = 0;
+      agx_foreach_instr_in_block(body, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            hoisted_before_first_fadd++;
+      }
+
+      if (wide) {
+         EXPECT_GT(after, 104);
+         EXPECT_LE(after, 184);
+         EXPECT_GE(hoisted_before_first_fadd, 6u);
+      } else {
+         EXPECT_LE(after, 104);
+         EXPECT_LE(hoisted_before_first_fadd, 4u);
+      }
+   }
+
+   /* Regression: when shared_size is small (256 B at wg=128 -> does NOT cap
+    * occupancy below 1024 threads) and baseline peak is in 89..95 halves,
+    * ilp_agx3b_shmem_free_cap() must return 0 rather than 96, so the schedule
+    * matches shared_size == 0 identically (agx3b_coop_load_loop stays false
+    * and window stays <= 4). */
+   {
+      int after_peaks[2] = {0, 0};
+      unsigned hoisted[2] = {0, 0};
+      for (unsigned use_shmem = 0; use_shmem < 2; ++use_shmem) {
+         struct agx_shader_key key;
+         agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                              AGX_CHIP_G16S, 128);
+         agx_context *ctx = b->shader;
+         ctx->nir->info.cs.has_cooperative_matrix = true;
+         ctx->nir->info.shared_size = use_shmem ? 256 : 0;
+
+         agx_block *body = build_device_load_loop(b, 39, 8);
+         b->cursor = agx_before_block(body);
+         agx_index sm = agx_temp(ctx, AGX_SIZE_32);
+         agx_local_load_to(b, sm, agx_immediate(0), agx_immediate(0),
+                           AGX_FORMAT_I32, 1);
+         agx_unit_test(b, sm);
+
+         agx_validate(ctx, "before small-shmem cliff ilp");
+         const int before = block_peak_halves(ctx, body);
+         ASSERT_GE(before, 89);
+         ASSERT_LE(before, 95);
+
+         agx_ilp_schedule(ctx);
+         agx_validate(ctx, "after small-shmem cliff ilp");
+
+         after_peaks[use_shmem] = block_peak_halves(ctx, body);
+         agx_foreach_instr_in_block(body, I) {
+            if (I->op == AGX_OPCODE_FADD)
+               break;
+            if (I->op == AGX_OPCODE_DEVICE_LOAD)
+               hoisted[use_shmem]++;
+         }
+      }
+      EXPECT_EQ(after_peaks[1], after_peaks[0]);
+      EXPECT_EQ(hoisted[1], hoisted[0]);
+      EXPECT_LE(hoisted[1], 4u);
+   }
+}
+
+
 TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleReordersIndepLoadsWhenSpilling)
 {
    /* A block with many wide independent non-coherent local loads followed by

@@ -3062,6 +3062,32 @@ ilp_static_compute_cap(const agx_context *ctx)
  * the 2D_MS_ARRAY cap in RA). */
 #define AGX_ILP_AGX3B_MAX_HALVES 184
 
+/* Compute the largest AGX3B register budget (in halves, minus occupancy margin)
+ * that cannot lose thread occupancy because threadgroup (shared) memory already
+ * caps resident workgroups per core (32 KiB per core). Returns 0 when shared
+ * memory does not constrain occupancy or workgroup size is variable. */
+static signed
+ilp_agx3b_shmem_free_cap(const agx_context *ctx)
+{
+   if (!ctx->nir || ctx->nir->info.workgroup_size_variable ||
+       ctx->nir->info.shared_size == 0)
+      return 0;
+   const uint64_t tpw = (uint64_t)ctx->nir->info.workgroup_size[0] *
+                        ctx->nir->info.workgroup_size[1] *
+                        ctx->nir->info.workgroup_size[2];
+   if (!tpw || tpw > 1024)
+      return 0;
+   const unsigned max_wgs = MAX2(1u, 32768u / ctx->nir->info.shared_size);
+   const uint64_t shmem_threads = (uint64_t)max_wgs * tpw;
+   if (shmem_threads >= 1024)
+      return 0;
+   const unsigned free_regs =
+      agx_max_registers_for_occupancy((unsigned)shmem_threads);
+   const signed cap = MIN2((signed)free_regs, AGX_ILP_AGX3B_MAX_HALVES) -
+                      AGX_ILP_M5_OCCUPANCY_MARGIN;
+   return cap > 0 ? cap : 0;
+}
+
 static signed
 agx_ilp_agx3b_compute_granule_cap(signed peak)
 {
@@ -3636,7 +3662,7 @@ agx_ilp_schedule(agx_context *ctx)
                 * pressure and scoreboard waits remain what keeps the schedule
                 * safe. Wider windows for indirect chains and AGX3B device
                 * loads must fit inside the program's current occupancy step. */
-               static const unsigned flat_windows[] = {8, 6, 4, 2, 1};
+               static const unsigned flat_windows[] = {12, 8, 6, 4, 2, 1};
                static const unsigned chained_windows[] = {12, 8, 4, 2, 1};
                const bool chained =
                   ctx->key->has_scratch &&
@@ -3665,13 +3691,29 @@ agx_ilp_schedule(agx_context *ctx)
                   !m5_load_loop &&
                   (chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM ||
                    (!in_loop[block->index] && m5_cs_ra_cap > 0 && ra_size16));
+               const signed shmem_cap =
+                  (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                   in_loop[block->index] && device_loads > 4 &&
+                   ctx->nir && ctx->nir->info.cs.has_cooperative_matrix)
+                     ? MAX2(0, MIN2((signed)load_budget -
+                                       AGX_ILP_M5_OCCUPANCY_MARGIN,
+                                    ilp_agx3b_shmem_free_cap(ctx)))
+                     : 0;
+               const bool agx3b_coop_load_loop =
+                  shmem_cap > device_load_cap && shmem_cap > peak;
+               const signed loop_load_cap =
+                  agx3b_coop_load_loop ? shmem_cap
+                  : (m5_load_loop ? MAX2(device_load_cap, next_step_cap)
+                                  : device_load_cap);
                const signed load_growth =
-                  (dynamic &&
-                   (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                    (m5_compute && !ctx->key->dev.emit_agx3d && !m5_load_loop)) &&
-                   chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
-                     ? MIN2(dyn_growth, chained_step_cap - peak)
-                     : dyn_growth;
+                  agx3b_coop_load_loop
+                     ? MAX2(loop_load_cap - peak, 0)
+                     : ((dynamic &&
+                         (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                          (m5_compute && !ctx->key->dev.emit_agx3d && !m5_load_loop)) &&
+                         chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
+                           ? MIN2(dyn_growth, chained_step_cap - peak)
+                           : dyn_growth);
                signed cs_hard_cap = 0;
                const uint8_t *cs_cap_sizes = NULL;
                bool cs_strict_ra = false;
@@ -3684,13 +3726,11 @@ agx_ilp_schedule(agx_context *ctx)
                      cs_strict_ra = true;
                   }
                }
-               const signed loop_load_cap =
-                  m5_load_loop ? MAX2(device_load_cap, next_step_cap)
-                               : device_load_cap;
                const bool wide_flat =
                   ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                     device_loads == loads && loads > 4 &&
                     device_load_cap > peak) ||
+                   agx3b_coop_load_loop ||
                    (m5_load_loop && loop_load_cap > peak));
                const signed step_cap = small_loop_loads || !chained
                                           ? loop_load_cap : chained_step_cap;
@@ -3700,7 +3740,9 @@ agx_ilp_schedule(agx_context *ctx)
                if (dynamic && load_budget < budget && dyn_growth <= 0)
                   scheduled = true;
                for (unsigned w = 0; w < nwindows && !scheduled; ++w) {
-                  if (!chained && windows[w] > 4 && !wide_flat)
+                  if (!chained &&
+                      ((windows[w] > 8 && !agx3b_coop_load_loop) ||
+                       (windows[w] > 4 && !wide_flat)))
                      continue;
 
                   const bool occ_cap = windows[w] > 4 || small_loop_loads;
