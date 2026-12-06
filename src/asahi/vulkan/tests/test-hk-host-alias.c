@@ -5,6 +5,7 @@
 #include "hk_host_alias.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,12 +184,239 @@ test_imports(void)
    assert(hk_host_import_maps_alias(false, HK_HOST_MAP_OTHER));
 }
 
-int
-main(void)
+static void
+check_imports_capacity_and_validation(void)
 {
+   int a, b, c;
+
+   /* Negative control: capacity-doubling overflow (0x80000001u * 2 wraps to 2
+    * and would realloc to 2 slots then walk/write past the allocation). */
+   struct hk_host_import *dummy = calloc(1, sizeof(*dummy));
+   assert(dummy != NULL);
+   struct hk_host_imports corrupt = {
+      .items = dummy,
+      .count = 0x80000001u,
+      .capacity = 0x80000001u,
+   };
+   const struct hk_host_import valid = {0x10000, 0x20000, &a, true, false, 0};
+   assert(hk_host_imports_add(&corrupt, &valid) == -1);
+   assert(corrupt.items == dummy);
+   assert(corrupt.count == 0x80000001u);
+   assert(corrupt.capacity == 0x80000001u);
+
+   /* Negative control: count > capacity or NULL items with non-zero count. */
+   corrupt.count = 2;
+   corrupt.capacity = 1;
+   assert(hk_host_imports_add(&corrupt, &valid) == -1);
+   corrupt.items = NULL;
+   corrupt.count = 1;
+   corrupt.capacity = 1;
+   assert(hk_host_imports_add(&corrupt, &valid) == -1);
+   assert(hk_host_imports_remove(&corrupt, &a) == 0);
+   free(dummy);
+
+   /* Negative controls: invalid ranges, NULL owner, duplicate owner, and
+    * overlap-counter saturation must all fail transactionally. */
+   struct hk_host_imports set = {0};
+   const struct hk_host_import empty_range = {0x10000, 0x10000, &a, true, false, 0};
+   const struct hk_host_import inv_range = {0x20000, 0x10000, &a, true, false, 0};
+   const struct hk_host_import null_owner = {0x10000, 0x20000, NULL, true, false, 0};
+   assert(hk_host_imports_add(&set, &empty_range) == -1);
+   assert(hk_host_imports_add(&set, &inv_range) == -1);
+   assert(hk_host_imports_add(&set, &null_owner) == -1);
+   assert(set.count == 0);
+
+   assert(hk_host_imports_add(&set, &valid) == 0);
+   assert(set.count == 1);
+
+   /* Duplicate owner must be rejected without self-overlapping or mutating. */
+   const struct hk_host_import dup = {0x14000, 0x18000, &a, true, false, 0};
+   assert(hk_host_imports_add(&set, &dup) == -1);
+   assert(set.count == 1);
+   assert(set.items[0].overlaps == 0);
+
+   /* Saturated overlap counter must be rejected without wrapping to 0. */
+   set.items[0].overlaps = UINT32_MAX;
+   const struct hk_host_import ovf = {0x14000, 0x18000, &b, true, false, 0};
+   assert(hk_host_imports_add(&set, &ovf) == -1);
+   assert(set.count == 1);
+   assert(set.items[0].overlaps == UINT32_MAX);
+   set.items[0].overlaps = 0;
+
+   /* Positive control: grow past initial capacity (16 -> 32) and verify
+    * aliasing transitions and clean removal. */
+   int owners[24];
+   for (unsigned i = 0; i < 24; ++i) {
+      const uintptr_t base = 0x100000 + (uintptr_t)i * 0x10000;
+      const struct hk_host_import item = {
+         base, base + 0x10000, &owners[i], true, false, 0,
+      };
+      assert(hk_host_imports_add(&set, &item) == 0);
+   }
+   assert(set.count == 25);
+   assert(set.capacity >= 32);
+
+   const struct hk_host_import span_two = {
+      0x108000, 0x118000, &c, true, false, 0,
+   };
+   assert(hk_host_imports_add(&set, &span_two) == 3);
+   assert(hk_host_imports_remove(&set, &c) == 3);
+   for (unsigned i = 0; i < 24; ++i)
+      assert(hk_host_imports_remove(&set, &owners[i]) == 0);
+   assert(hk_host_imports_remove(&set, &a) == 0);
+   assert(set.count == 0);
+   hk_host_imports_fini(&set);
+}
+
+static void
+check_imports_remove_underflow(void)
+{
+   struct hk_host_imports set = {0};
+   int a, b;
+
+   const struct hk_host_import i0 = {0x10000, 0x20000, &a, true, false, 0};
+   const struct hk_host_import i1 = {0x18000, 0x28000, &b, true, false, 0};
+   assert(hk_host_imports_add(&set, &i0) == 0);
+   assert(hk_host_imports_add(&set, &i1) == 2);
+
+   /* Negative control: a zeroed/desynced overlap counter must not underflow to
+    * UINT32_MAX when the overlapping import is removed. */
+   set.items[0].overlaps = 0;
+   assert(hk_host_imports_remove(&set, &b) == 1);
+   assert(set.count == 1);
+   assert(set.items[0].overlaps == 0);
+   assert(!hk_host_import_aliases(&set.items[0]));
+
+   /* Positive control: normal pair remove drops overlap 1 -> 0 and stops 2. */
+   assert(hk_host_imports_add(&set, &i1) == 2);
+   assert(set.items[0].overlaps == 1);
+   assert(hk_host_imports_remove(&set, &b) == 2);
+   assert(set.items[0].overlaps == 0);
+   assert(!hk_host_import_aliases(&set.items[0]));
+   hk_host_imports_fini(&set);
+}
+
+static void
+check_maps_parse_boundaries(void)
+{
+   uintptr_t start = 0xdeadbeefu;
+   uintptr_t end = 0xcafebabeu;
+   enum hk_host_map_class cls = HK_HOST_MAP_PRIVATE;
+
+   /* Exact UINT64_MAX decimal inode (18446744073709551615) must parse cleanly,
+    * while UINT64_MAX + 1 (18446744073709551616) must be rejected. */
+   const char max_inode[] =
+      "1000-2000 rw-p ffffffffffffffff 00:01 18446744073709551615 /data/max.bin";
+   assert(hk_host_maps_parse_line(max_inode, strlen(max_inode),
+                                  &start, &end, &cls));
+   assert(start == 0x1000 && end == 0x2000 && cls == HK_HOST_MAP_PRIVATE);
+
+   start = 0xdeadbeefu;
+   end = 0xcafebabeu;
+   cls = HK_HOST_MAP_PRIVATE;
+   const char ovf_inode[] =
+      "1000-2000 rw-p 0 00:01 18446744073709551616 /data/ovf.bin";
+   assert(!hk_host_maps_parse_line(ovf_inode, strlen(ovf_inode),
+                                   &start, &end, &cls));
+   assert(start == 0xdeadbeefu && end == 0xcafebabeu &&
+          cls == HK_HOST_MAP_PRIVATE);
+
+   /* Invalid permission characters in perms[0..2] must be rejected without
+    * modifying caller outputs. */
+   const char bad_perms[] = "1000-2000 zzzp 0 00:00 0";
+   assert(!hk_host_maps_parse_line(bad_perms, strlen(bad_perms),
+                                   &start, &end, &cls));
+   assert(start == 0xdeadbeefu && end == 0xcafebabeu &&
+          cls == HK_HOST_MAP_PRIVATE);
+
+   /* Positive controls: all valid Linux /proc/<pid>/maps perm letters. */
+   const char no_perms[] = "1000-2000 ---p 0 00:00 0";
+   assert(hk_host_maps_parse_line(no_perms, strlen(no_perms),
+                                  &start, &end, &cls));
+   assert(start == 0x1000 && end == 0x2000 && cls == HK_HOST_MAP_PRIVATE_ANON);
+
+   const char rwx_shared[] = "1000-2000 rwxp 0 00:00 0 [heap]";
+   assert(hk_host_maps_parse_line(rwx_shared, strlen(rwx_shared),
+                                  &start, &end, &cls));
+   assert(start == 0x1000 && end == 0x2000 && cls == HK_HOST_MAP_PRIVATE_ANON);
+}
+
+static void
+check_null_guards(void)
+{
+   uintptr_t start = 0x1234, end = 0x5678;
+   enum hk_host_map_class cls = HK_HOST_MAP_PRIVATE;
+   const char valid_line[] = "1000-2000 rw-p 0 00:00 0";
+
+   assert(!hk_host_maps_parse_line(NULL, 16, &start, &end, &cls));
+   assert(!hk_host_maps_parse_line(NULL, 0, &start, &end, &cls));
+   assert(!hk_host_maps_parse_line(valid_line, strlen(valid_line),
+                                   NULL, &end, &cls));
+   assert(!hk_host_maps_parse_line(valid_line, strlen(valid_line),
+                                   &start, NULL, &cls));
+   assert(!hk_host_maps_parse_line(valid_line, strlen(valid_line),
+                                   &start, &end, NULL));
+   assert(start == 0x1234 && end == 0x5678 && cls == HK_HOST_MAP_PRIVATE);
+
+   hk_host_maps_cover_init(NULL, 0x1000, 0x2000);
+   assert(hk_host_maps_cover_line(NULL, valid_line, strlen(valid_line)));
+   assert(hk_host_maps_cover_result(NULL) == HK_HOST_MAP_OTHER);
+
+   struct hk_host_maps_cover cover;
+   hk_host_maps_cover_init(&cover, 0x1000, 0x2000);
+   assert(hk_host_maps_cover_line(&cover, NULL, 16));
+   assert(hk_host_maps_cover_result(&cover) == HK_HOST_MAP_OTHER);
+
+   assert(hk_host_maps_classify_text(NULL, 16, 0x1000, 0x2000) ==
+          HK_HOST_MAP_OTHER);
+   assert(hk_host_maps_classify_text(NULL, 0, 0x1000, 0x2000) ==
+          HK_HOST_MAP_OTHER);
+   assert(hk_host_maps_classify_fd(-1, 0x1000, 0x2000) == HK_HOST_MAP_OTHER);
+
+   assert(!hk_host_import_aliases(NULL));
+
+   struct hk_host_imports set = {0};
+   int a;
+   const struct hk_host_import imp = {0x10000, 0x20000, &a, true, false, 0};
+   assert(hk_host_imports_add(NULL, &imp) == -1);
+   assert(hk_host_imports_add(&set, NULL) == -1);
+   assert(hk_host_imports_remove(NULL, &a) == 0);
+   assert(hk_host_imports_remove(&set, NULL) == 0);
+   hk_host_imports_fini(NULL);
+   hk_host_imports_fini(&set);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2) {
+      if (!strcmp(argv[1], "--check-imports-capacity-and-validation")) {
+         check_imports_capacity_and_validation();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-imports-remove-underflow")) {
+         check_imports_remove_underflow();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-maps-parse-boundaries")) {
+         check_maps_parse_boundaries();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-null-guards")) {
+         check_null_guards();
+         return 0;
+      }
+      fprintf(stderr, "unknown check: %s\n", argv[1]);
+      return 2;
+   }
+
    test_maps();
    test_self();
    test_imports();
+   check_imports_capacity_and_validation();
+   check_imports_remove_underflow();
+   check_maps_parse_boundaries();
+   check_null_guards();
    printf("hk_host_alias: ok\n");
    return 0;
 }

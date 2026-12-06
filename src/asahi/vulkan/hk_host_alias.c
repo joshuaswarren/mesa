@@ -4,6 +4,7 @@
 #include "hk_host_alias.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -53,9 +54,10 @@ parse_dec(const char **p, const char *end, uint64_t *out)
    const char *s = *p;
    uint64_t v = 0;
    for (; s < end && *s >= '0' && *s <= '9'; ++s) {
-      if (v > (UINT64_MAX - 9) / 10)
+      const uint64_t digit = (uint64_t)(*s - '0');
+      if (v > (UINT64_MAX - digit) / 10)
          return false;
-      v = v * 10 + (uint64_t)(*s - '0');
+      v = v * 10 + digit;
    }
    if (s == *p)
       return false;
@@ -86,6 +88,9 @@ bool
 hk_host_maps_parse_line(const char *line, size_t len, uintptr_t *start,
                         uintptr_t *end, enum hk_host_map_class *cls)
 {
+   if (!line || !start || !end || !cls)
+      return false;
+
    const char *p = line, *e = line + len;
    uintptr_t lo, hi, major, minor;
    uint64_t offset, inode;
@@ -95,6 +100,11 @@ hk_host_maps_parse_line(const char *line, size_t len, uintptr_t *start,
       return false;
 
    const char *perms = p;
+   if ((perms[0] != 'r' && perms[0] != '-') ||
+       (perms[1] != 'w' && perms[1] != '-') ||
+       (perms[2] != 'x' && perms[2] != '-'))
+      return false;
+
    p += 5;
    if (!parse_hex64(&p, e, &offset) || !expect(&p, e, ' ') ||
        !parse_hex(&p, e, &major) || !expect(&p, e, ':') ||
@@ -108,24 +118,27 @@ hk_host_maps_parse_line(const char *line, size_t len, uintptr_t *start,
    const char *path = p;
    const size_t path_len = e - p;
 
+   enum hk_host_map_class parsed_cls;
    if (perms[3] == 's') {
-      *cls = HK_HOST_MAP_OTHER;
+      parsed_cls = HK_HOST_MAP_OTHER;
    } else if (perms[3] != 'p') {
       return false;
    } else if (path_len == 0 || (path_len == 6 && !memcmp(path, "[heap]", 6)) ||
               starts_with(path, path_len, "[anon:")) {
       /* An anonymous mapping has no inode; anything else here is not. */
-      *cls = inode == 0 && major == 0 && minor == 0 ? HK_HOST_MAP_PRIVATE_ANON
-                                                    : HK_HOST_MAP_OTHER;
+      parsed_cls = inode == 0 && major == 0 && minor == 0
+                      ? HK_HOST_MAP_PRIVATE_ANON
+                      : HK_HOST_MAP_OTHER;
    } else if (path[0] == '/' && !starts_with(path, path_len, "/dev/") &&
               !starts_with(path, path_len, "/dmabuf")) {
-      *cls = HK_HOST_MAP_PRIVATE;
+      parsed_cls = HK_HOST_MAP_PRIVATE;
    } else {
-      *cls = HK_HOST_MAP_OTHER;
+      parsed_cls = HK_HOST_MAP_OTHER;
    }
 
    *start = lo;
    *end = hi;
+   *cls = parsed_cls;
    return true;
 }
 
@@ -133,6 +146,9 @@ void
 hk_host_maps_cover_init(struct hk_host_maps_cover *c, uintptr_t start,
                         uintptr_t end)
 {
+   if (!c)
+      return;
+
    c->next = start;
    c->end = end;
    c->done = start >= end;
@@ -143,8 +159,15 @@ bool
 hk_host_maps_cover_line(struct hk_host_maps_cover *c, const char *line,
                         size_t len)
 {
+   if (!c)
+      return true;
    if (c->done)
       return true;
+   if (c->next >= c->end) {
+      c->cls = HK_HOST_MAP_OTHER;
+      c->done = true;
+      return true;
+   }
 
    uintptr_t lo, hi;
    enum hk_host_map_class cls;
@@ -174,6 +197,8 @@ hk_host_maps_cover_line(struct hk_host_maps_cover *c, const char *line,
 enum hk_host_map_class
 hk_host_maps_cover_result(const struct hk_host_maps_cover *c)
 {
+   if (!c)
+      return HK_HOST_MAP_OTHER;
    return c->done ? c->cls : HK_HOST_MAP_OTHER;
 }
 
@@ -181,6 +206,9 @@ enum hk_host_map_class
 hk_host_maps_classify_text(const char *text, size_t len, uintptr_t start,
                            uintptr_t end)
 {
+   if (!text)
+      return HK_HOST_MAP_OTHER;
+
    struct hk_host_maps_cover c;
    hk_host_maps_cover_init(&c, start, end);
    const char *p = text, *e = text + len;
@@ -196,6 +224,9 @@ hk_host_maps_classify_text(const char *text, size_t len, uintptr_t start,
 enum hk_host_map_class
 hk_host_maps_classify_fd(int fd, uintptr_t start, uintptr_t end)
 {
+   if (fd < 0)
+      return HK_HOST_MAP_OTHER;
+
    struct hk_host_maps_cover c;
    hk_host_maps_cover_init(&c, start, end);
 
@@ -236,22 +267,57 @@ hk_host_imports_overlap(const struct hk_host_import *a,
           (a->gpu_writes || b->gpu_writes);
 }
 
+static bool
+hk_host_imports_state_valid(const struct hk_host_imports *set)
+{
+   return set && set->count <= set->capacity &&
+          (set->capacity == 0 || set->items != NULL);
+}
+
 int
 hk_host_imports_add(struct hk_host_imports *set,
                     const struct hk_host_import *import)
 {
+   if (!hk_host_imports_state_valid(set) || !import)
+      return -1;
+
+   /* Copy before any realloc so an aliased pointer into set->items is safe. */
+   struct hk_host_import added = *import;
+   added.overlaps = 0;
+
+   if (!added.owner || added.start >= added.end ||
+       set->count >= (unsigned)INT_MAX)
+      return -1;
+
+   for (unsigned i = 0; i < set->count; ++i) {
+      const struct hk_host_import *other = &set->items[i];
+      if (other->owner == added.owner)
+         return -1;
+      if (hk_host_imports_overlap(other, &added) &&
+          other->overlaps == UINT32_MAX)
+         return -1;
+   }
+
    if (set->count == set->capacity) {
-      const unsigned capacity = set->capacity ? set->capacity * 2 : 16;
-      struct hk_host_import *items =
-         realloc(set->items, capacity * sizeof(*items));
+      unsigned capacity;
+      if (!set->capacity) {
+         capacity = 16;
+      } else if (set->capacity > UINT_MAX / 2u) {
+         return -1;
+      } else {
+         capacity = set->capacity * 2u;
+      }
+      size_t alloc_bytes = 0;
+      if (__builtin_mul_overflow((size_t)capacity, sizeof(*set->items),
+                                 &alloc_bytes))
+         return -1;
+      struct hk_host_import *items = realloc(set->items, alloc_bytes);
       if (!items)
          return -1;
       set->items = items;
       set->capacity = capacity;
    }
 
-   struct hk_host_import added = *import;
-   added.overlaps = 0;
    int began = 0;
    for (unsigned i = 0; i < set->count; ++i) {
       struct hk_host_import *other = &set->items[i];
@@ -269,6 +335,9 @@ hk_host_imports_add(struct hk_host_imports *set,
 unsigned
 hk_host_imports_remove(struct hk_host_imports *set, const void *owner)
 {
+   if (!hk_host_imports_state_valid(set) || !owner)
+      return 0;
+
    unsigned index = 0;
    while (index < set->count && set->items[index].owner != owner)
       ++index;
@@ -283,8 +352,10 @@ hk_host_imports_remove(struct hk_host_imports *set, const void *owner)
       struct hk_host_import *other = &set->items[i];
       if (!hk_host_imports_overlap(other, &removed))
          continue;
-      other->overlaps--;
-      stopped += !hk_host_import_aliases(other);
+      if (other->overlaps > 0) {
+         other->overlaps--;
+         stopped += !hk_host_import_aliases(other);
+      }
    }
    return stopped;
 }
@@ -292,6 +363,9 @@ hk_host_imports_remove(struct hk_host_imports *set, const void *owner)
 void
 hk_host_imports_fini(struct hk_host_imports *set)
 {
+   if (!set)
+      return;
+
    free(set->items);
    set->items = NULL;
    set->count = set->capacity = 0;
