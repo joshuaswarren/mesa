@@ -1912,3 +1912,137 @@ TEST(FeatureMatchingOpts, UnrollAndHoistRejectUnreachablePreheader)
    nir_validate_shader(b.shader, "after unreachable preheader");
    ralloc_free(b.shader);
 }
+
+/* agx_nir_opt_forward_merge_loads must skip unreachable blocks rather than
+ * mutating IR after a non-terminating loop. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsSkipsUnreachableBlock)
+{
+   nir_builder b = make_compute("forward-merge-unreachable");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_load_local_invocation_index(&b);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_store_agx(&b, x, base, x, .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_loop(&b, loop);
+
+   /* Unreachable after the no-exit loop. */
+   nir_store_agx(&b, nir_imm_int(&b, 42), base, x,
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ld = nir_load_agx(&b, 1, 32, base, x,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_store_agx(&b, ld, base, nir_iadd_imm(&b, x, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before forward_merge_loads unreachable");
+   EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader));
+   nir_validate_shader(b.shader, "after forward_merge_loads unreachable");
+   ralloc_free(b.shader);
+}
+
+/* Volatile, coherent, or atomic load_constant_agx must not be wrapped behind
+ * a newly introduced guard branch. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsRejectsVolatileLoadConstant)
+{
+   const enum gl_access_qualifier bad_flags[] = {
+      ACCESS_VOLATILE,
+      ACCESS_COHERENT,
+      ACCESS_ATOMIC,
+   };
+
+   for (enum gl_access_qualifier flag : bad_flags) {
+      nir_builder b = make_compute("guard-selected-volatile-const");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+      nir_def *base_val = nir_iadd_imm(&b, x, 100);
+      nir_def *fallback = nir_imm_int(&b, 0);
+
+      nir_def *l1 = nir_load_constant_agx(&b, 1, 32, base, x,
+                                          .access = flag,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_constant_agx(&b, 1, 32, base, y,
+                                          .access = flag,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+      nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before guard_selected_loads const access");
+      EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+      nir_validate_shader(b.shader, "after guard_selected_loads const access");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Volatile, coherent, or atomic load_agx must not be wrapped behind a guard
+ * branch even if ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE are also present. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsRejectsVolatileAtomicCoherentLoadAgx)
+{
+   const enum gl_access_qualifier bad_flags[] = {
+      ACCESS_VOLATILE,
+      ACCESS_COHERENT,
+      ACCESS_ATOMIC,
+   };
+
+   for (enum gl_access_qualifier flag : bad_flags) {
+      nir_builder b = make_compute("guard-selected-volatile-agx");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+      nir_def *base_val = nir_iadd_imm(&b, x, 100);
+      nir_def *fallback = nir_imm_int(&b, 0);
+
+      enum gl_access_qualifier acc = (enum gl_access_qualifier)(
+         ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | flag);
+      nir_def *l1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+      nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before guard_selected_loads agx access");
+      EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+      nir_validate_shader(b.shader, "after guard_selected_loads agx access");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Unreachable blocks (e.g. after a no-exit loop) must not be rewritten by
+ * agx_nir_opt_guard_selected_loads(). */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsSkipsUnreachableBlock)
+{
+   nir_builder b = make_compute("guard-selected-unreachable-block");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *y = nir_iadd_imm(&b, x, 1);
+   nir_def *base_val = nir_iadd_imm(&b, x, 100);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   nir_loop *inf = nir_push_loop(&b);
+   nir_pop_loop(&b, inf);
+
+   enum gl_access_qualifier acc =
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+   nir_def *l1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_def *l2 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_def *c1 = nir_ult_imm(&b, l1, 16);
+   nir_def *c2 = nir_ult_imm(&b, l2, 16);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+   nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads unreachable");
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads unreachable");
+   ralloc_free(b.shader);
+}

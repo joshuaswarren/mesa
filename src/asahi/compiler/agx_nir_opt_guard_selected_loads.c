@@ -46,12 +46,15 @@ is_readonly_reorderable_load(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
-      return true;
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      return !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
 
    if (intr->intrinsic == nir_intrinsic_load_agx) {
       enum gl_access_qualifier access = nir_intrinsic_access(intr);
-      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE);
+      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE) &&
+             !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
    }
 
    return false;
@@ -232,6 +235,7 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
       bool changed;
       do {
          changed = false;
+         nir_metadata_require(impl, nir_metadata_dominance);
          nir_index_instrs(impl);
          unsigned max_idx = 0;
          nir_foreach_block(block, impl) {
@@ -245,6 +249,8 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
                                                BITSET_WORDS(max_idx));
          nir_builder b = nir_builder_create(impl);
          nir_foreach_block_safe(block, impl) {
+            if (nir_block_is_unreachable(block))
+               continue;
             if (try_guard_select_in_block(&b, block, max_idx, in_slice,
                                           guarded_roots)) {
                changed = true;
@@ -638,9 +644,12 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
+      nir_metadata_require(impl, nir_metadata_dominance);
       nir_index_ssa_defs(impl);
 
       nir_foreach_block(block, impl) {
+         if (nir_block_is_unreachable(block))
+            continue;
          nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
          if (prev && prev->type == nir_cf_node_if &&
              util_dynarray_num_elements(&block->predecessors, nir_block *) == 2) {
