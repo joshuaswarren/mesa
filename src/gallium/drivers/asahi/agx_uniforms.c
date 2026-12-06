@@ -342,7 +342,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
             const struct pipe_sampler_state *sampler = &st->samplers[s]->base;
             const unsigned cmp = sampler->compare_func & 0x7u;
             unif->custom_border_compare_func[s] = cmp;
-            if (sampler->border_color_format < PIPE_FORMAT_COUNT) {
+            if ((unsigned)sampler->border_color_format < PIPE_FORMAT_COUNT) {
                const struct util_format_description *desc =
                   util_format_description(sampler->border_color_format);
                if (desc && util_format_has_depth(desc) &&
@@ -356,7 +356,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
             const struct pipe_sampler_state *state = &st->samplers[s]->base;
             const unsigned cmp = state->compare_func & 0x7u;
             const bool fixed_depth =
-               state->border_color_format < PIPE_FORMAT_COUNT &&
+               (unsigned)state->border_color_format < PIPE_FORMAT_COUNT &&
                util_format_is_depth_or_stencil(state->border_color_format) &&
                state->border_color_format != PIPE_FORMAT_Z32_FLOAT &&
                state->border_color_format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;

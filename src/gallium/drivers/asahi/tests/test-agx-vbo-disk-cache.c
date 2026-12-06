@@ -1149,11 +1149,16 @@ test_uniform_sampler_border_and_screen(struct pipe_screen *pscreen)
    CHECK(batch != NULL);
 
    /* 1. NULL ctx->base.screen must NOT SIGSEGV in agx_upload_uniforms() or
-    * agx_set_sampler_uniforms(). */
-   struct agx_context null_screen_ctx = {0};
-   struct agx_batch null_screen_batch = {.ctx = &null_screen_ctx};
-   agx_upload_uniforms(&null_screen_batch, NULL);
-   agx_set_sampler_uniforms(&null_screen_batch, MESA_SHADER_FRAGMENT);
+    * agx_set_sampler_uniforms(). Heap-allocate agx_context/agx_batch since
+    * struct agx_context embeds 128 batch slots (~5.8+ MB). */
+   struct agx_context *null_screen_ctx = calloc(1, sizeof(*null_screen_ctx));
+   struct agx_batch *null_screen_batch = calloc(1, sizeof(*null_screen_batch));
+   CHECK(null_screen_ctx != NULL && null_screen_batch != NULL);
+   null_screen_batch->ctx = null_screen_ctx;
+   agx_upload_uniforms(null_screen_batch, NULL);
+   agx_set_sampler_uniforms(null_screen_batch, MESA_SHADER_FRAGMENT);
+   free(null_screen_batch);
+   free(null_screen_ctx);
 
    /* 2. On AGX3 custom-border paths, unbinding or replacing a sampler must
     * reset custom_border_compare_func[s] to 0 instead of leaking stale state. */
@@ -1196,9 +1201,9 @@ test_uniform_sampler_border_and_screen(struct pipe_screen *pscreen)
       CHECK(unif->custom_border_compare_func[0] ==
             (PIPE_FUNC_LESS | AGX_BORDER_COMPARE_CLAMP_REF));
 
-      /* Negative control: OOB border_color_format enum + oversized compare_func. */
+      /* Negative control: OOB border_color_format enum with PIPE_FUNC_ALWAYS (0x7u). */
       so->base.border_color_format = (enum pipe_format)(PIPE_FORMAT_COUNT + 64);
-      so->base.compare_func = 0x7u;
+      so->base.compare_func = PIPE_FUNC_ALWAYS;
       agx_set_sampler_uniforms(batch, MESA_SHADER_FRAGMENT);
       CHECK(unif->custom_border_compare_func[0] == PIPE_FUNC_ALWAYS);
 
