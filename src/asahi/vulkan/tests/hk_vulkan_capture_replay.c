@@ -246,6 +246,7 @@ make_descriptor_buffer_device(VkPhysicalDevice pdev)
    };
    const VkPhysicalDeviceFeatures features = {
       .samplerAnisotropy = VK_TRUE,
+      .sparseBinding = VK_TRUE,
    };
    const char *ext_name = VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
    const VkDeviceCreateInfo device_info = {
@@ -435,6 +436,472 @@ check_sampler_anisotropy_ub(VkPhysicalDevice pdev)
    vkDestroyDevice(dev, NULL);
 }
 
+static void
+create_bound_2d_image(VkDevice dev, VkFormat format, uint32_t width,
+                      uint32_t height, uint32_t layers,
+                      VkSampleCountFlagBits samples, VkImageCreateFlags flags,
+                      VkImageUsageFlags usage, bool bind_mem, VkImage *out_img,
+                      VkDeviceMemory *out_mem)
+{
+   const VkImageCreateInfo img_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = flags,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = { width, height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = layers,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   CHECK(vkCreateImage(dev, &img_info, NULL, out_img));
+   *out_mem = VK_NULL_HANDLE;
+   if (bind_mem) {
+      VkMemoryRequirements req;
+      vkGetImageMemoryRequirements(dev, *out_img, &req);
+      EXPECT(req.memoryTypeBits & 1);
+      const VkMemoryAllocateInfo alloc_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size,
+         .memoryTypeIndex = 0,
+      };
+      CHECK(vkAllocateMemory(dev, &alloc_info, NULL, out_mem));
+      CHECK(vkBindImageMemory(dev, *out_img, *out_mem, 0));
+   }
+}
+
+static void
+query_db_props(VkPhysicalDevice pdev,
+               VkPhysicalDeviceDescriptorBufferPropertiesEXT *props)
+{
+   memset(props, 0, sizeof(*props));
+   props->sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+   VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = props,
+   };
+   vkGetPhysicalDeviceProperties2(pdev, &props2);
+}
+
+static void
+check_image_view_replay_null_data(VkPhysicalDevice pdev)
+{
+   VkDevice dev = make_descriptor_buffer_device(pdev);
+   VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props;
+   query_db_props(pdev, &db_props);
+   EXPECT(db_props.imageViewCaptureReplayDescriptorDataSize > 0 &&
+          db_props.imageViewCaptureReplayDescriptorDataSize <= 128);
+
+   PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT get_data =
+      (PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT)vkGetDeviceProcAddr(
+         dev, "vkGetImageViewOpaqueCaptureDescriptorDataEXT");
+   EXPECT(get_data != NULL);
+
+   VkImage img = VK_NULL_HANDLE;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   create_bound_2d_image(dev, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1,
+                         VK_SAMPLE_COUNT_1_BIT, 0,
+                         VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT,
+                         true, &img, &mem);
+
+   /* Positive control: valid capture-capable view + opaque capture read. */
+   VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = 1,
+         .layerCount = 1,
+      },
+   };
+   VkImageView captured = VK_NULL_HANDLE;
+   CHECK(vkCreateImageView(dev, &view_info, NULL, &captured));
+
+   uint8_t blob[128] = {0};
+   const VkImageViewCaptureDescriptorDataInfoEXT cap_req = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+      .imageView = captured,
+   };
+   CHECK(get_data(dev, &cap_req, blob));
+
+   /* Negative controls: NULL pData, NULL pInfo, NULL imageView handle, and
+    * NULL opaqueCaptureDescriptorData must return
+    * VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS instead of dereferencing NULL. */
+   EXPECT(get_data(dev, &cap_req, NULL) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   EXPECT(get_data(dev, NULL, blob) == VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   const VkImageViewCaptureDescriptorDataInfoEXT null_view_req = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+      .imageView = VK_NULL_HANDLE,
+   };
+   EXPECT(get_data(dev, &null_view_req, blob) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   vkDestroyImageView(dev, captured, NULL);
+
+   const VkOpaqueCaptureDescriptorDataCreateInfoEXT null_replay = {
+      .sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+      .opaqueCaptureDescriptorData = NULL,
+   };
+   view_info.pNext = &null_replay;
+   VkImageView bad_view = VK_NULL_HANDLE;
+   VkResult res = vkCreateImageView(dev, &view_info, NULL, &bad_view);
+   if (bad_view != VK_NULL_HANDLE)
+      vkDestroyImageView(dev, bad_view, NULL);
+   EXPECT(res == VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+
+   vkDestroyImage(dev, img, NULL);
+   vkFreeMemory(dev, mem, NULL);
+   vkDestroyDevice(dev, NULL);
+}
+
+static void
+check_image_view_replay_zero_index(VkPhysicalDevice pdev)
+{
+   VkDevice dev = make_descriptor_buffer_device(pdev);
+   VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props;
+   query_db_props(pdev, &db_props);
+   const size_t blob_sz = db_props.imageViewCaptureReplayDescriptorDataSize;
+   EXPECT(blob_sz > 0 && blob_sz <= 128 && (blob_sz % sizeof(uint32_t)) == 0);
+
+   PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT get_data =
+      (PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT)vkGetDeviceProcAddr(
+         dev, "vkGetImageViewOpaqueCaptureDescriptorDataEXT");
+   EXPECT(get_data != NULL);
+
+   VkImage img = VK_NULL_HANDLE;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   create_bound_2d_image(dev, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1,
+                         VK_SAMPLE_COUNT_1_BIT, 0,
+                         VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                         true, &img, &mem);
+
+   VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = 1,
+         .layerCount = 1,
+      },
+   };
+   VkImageView captured = VK_NULL_HANDLE;
+   CHECK(vkCreateImageView(dev, &view_info, NULL, &captured));
+
+   uint32_t blob[32] = {0};
+   const VkImageViewCaptureDescriptorDataInfoEXT cap_req = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+      .imageView = captured,
+   };
+   CHECK(get_data(dev, &cap_req, blob));
+   vkDestroyImageView(dev, captured, NULL);
+
+   unsigned nonzero_count = 0;
+   unsigned second_nonzero_word = 0;
+   for (unsigned i = 0; i < blob_sz / sizeof(uint32_t); ++i) {
+      if (blob[i] != 0) {
+         if (nonzero_count == 1)
+            second_nonzero_word = i;
+         ++nonzero_count;
+      }
+   }
+
+   /* Positive control: replaying the genuine captured blob must succeed. */
+   const VkOpaqueCaptureDescriptorDataCreateInfoEXT valid_replay = {
+      .sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+      .opaqueCaptureDescriptorData = blob,
+   };
+   view_info.pNext = &valid_replay;
+   VkImageView replayed = VK_NULL_HANDLE;
+   CHECK(vkCreateImageView(dev, &view_info, NULL, &replayed));
+   vkDestroyImageView(dev, replayed, NULL);
+
+   /* On AGX3 (device texture heap present, nonzero_count >= 2), an all-zero
+    * or partially-zeroed capture blob must be rejected with
+    * VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS without silently allocating new
+    * slots or leaking earlier slots on rollback. */
+   if (nonzero_count > 0) {
+      uint32_t zero_blob[32] = {0};
+      const VkOpaqueCaptureDescriptorDataCreateInfoEXT zero_replay = {
+         .sType =
+            VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+         .opaqueCaptureDescriptorData = zero_blob,
+      };
+      view_info.pNext = &zero_replay;
+      VkImageView bad = VK_NULL_HANDLE;
+      VkResult res = vkCreateImageView(dev, &view_info, NULL, &bad);
+      if (bad != VK_NULL_HANDLE)
+         vkDestroyImageView(dev, bad, NULL);
+      if (res != VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS) {
+         fprintf(stderr,
+                 "FAIL: zero-index image view replay returned %d expected %d\n",
+                 res, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+         vkDestroyImage(dev, img, NULL);
+         vkFreeMemory(dev, mem, NULL);
+         vkDestroyDevice(dev, NULL);
+         exit(1);
+      }
+
+      if (nonzero_count >= 2) {
+         uint32_t partial_blob[32];
+         memcpy(partial_blob, blob, sizeof(partial_blob));
+         partial_blob[second_nonzero_word] = 0;
+         const VkOpaqueCaptureDescriptorDataCreateInfoEXT partial_replay = {
+            .sType =
+               VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+            .opaqueCaptureDescriptorData = partial_blob,
+         };
+         view_info.pNext = &partial_replay;
+         bad = VK_NULL_HANDLE;
+         res = vkCreateImageView(dev, &view_info, NULL, &bad);
+         if (bad != VK_NULL_HANDLE)
+            vkDestroyImageView(dev, bad, NULL);
+         if (res != VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS) {
+            fprintf(stderr,
+                    "FAIL: partial-zero image view replay returned %d expected %d\n",
+                    res, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+            vkDestroyImage(dev, img, NULL);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyDevice(dev, NULL);
+            exit(1);
+         }
+
+         /* Rollback check: the valid blob's first slot must not have leaked. */
+         view_info.pNext = &valid_replay;
+         replayed = VK_NULL_HANDLE;
+         CHECK(vkCreateImageView(dev, &view_info, NULL, &replayed));
+         vkDestroyImageView(dev, replayed, NULL);
+      }
+   }
+
+   vkDestroyImage(dev, img, NULL);
+   vkFreeMemory(dev, mem, NULL);
+   vkDestroyDevice(dev, NULL);
+}
+
+static void
+check_image_view_unsupported_format(VkPhysicalDevice pdev)
+{
+   VkDevice dev = make_descriptor_buffer_device(pdev);
+   VkImage img = VK_NULL_HANDLE;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   create_bound_2d_image(dev, VK_FORMAT_R8_UNORM, 64, 64, 1,
+                         VK_SAMPLE_COUNT_1_BIT,
+                         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                         VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT,
+                         true, &img, &mem);
+
+   /* Positive control: supported 8-bit compatible format succeeds. */
+   VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8_UINT,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = 1,
+         .layerCount = 1,
+      },
+   };
+   VkImageView ok_view = VK_NULL_HANDLE;
+   CHECK(vkCreateImageView(dev, &view_info, NULL, &ok_view));
+   vkDestroyImageView(dev, ok_view, NULL);
+
+   /* Negative control: VK_FORMAT_R4G4_UNORM_PACK8 is 8-bit compatible in size
+    * with R8_UNORM but is not a texturable hardware format; pack_texture()
+    * must reject it with VK_ERROR_FORMAT_NOT_SUPPORTED instead of silently
+    * encoding a zero-initialized R8_UNORM descriptor. */
+   view_info.format = VK_FORMAT_R4G4_UNORM_PACK8;
+   VkImageView bad_view = VK_NULL_HANDLE;
+   VkResult res = vkCreateImageView(dev, &view_info, NULL, &bad_view);
+   if (bad_view != VK_NULL_HANDLE)
+      vkDestroyImageView(dev, bad_view, NULL);
+   if (res != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+      fprintf(stderr,
+              "FAIL: unsupported view format R4G4_UNORM_PACK8 returned %d expected %d\n",
+              res, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      vkDestroyImage(dev, img, NULL);
+      vkFreeMemory(dev, mem, NULL);
+      vkDestroyDevice(dev, NULL);
+      exit(1);
+   }
+
+   vkDestroyImage(dev, img, NULL);
+   vkFreeMemory(dev, mem, NULL);
+   vkDestroyDevice(dev, NULL);
+}
+
+static void
+check_image_view_msaa_pbe_overflow(VkPhysicalDevice pdev)
+{
+   VkDevice dev = make_descriptor_buffer_device(pdev);
+   VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props;
+   query_db_props(pdev, &db_props);
+   const size_t storage_sz = db_props.storageImageDescriptorSize;
+   EXPECT(storage_sz >= 64 && storage_sz <= 128);
+
+   PFN_vkGetDescriptorEXT get_desc =
+      (PFN_vkGetDescriptorEXT)vkGetDeviceProcAddr(dev, "vkGetDescriptorEXT");
+   PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT get_data =
+      (PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT)vkGetDeviceProcAddr(
+         dev, "vkGetImageViewOpaqueCaptureDescriptorDataEXT");
+   EXPECT(get_desc != NULL && get_data != NULL);
+
+   /* Obtain the reference null storage image descriptor (PBE half). */
+   uint8_t null_desc[128] = {0};
+   const VkDescriptorImageInfo null_img_info = {
+      .imageView = VK_NULL_HANDLE,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorGetInfoEXT null_get = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .data.pStorageImage = &null_img_info,
+   };
+   get_desc(dev, &null_get, storage_sz, null_desc);
+
+   /* Positive control: small 1-layer 4x MSAA R8_UNORM image (fits well within
+    * the 16384x16384 linear PBE window). */
+   VkImage small_img = VK_NULL_HANDLE;
+   VkDeviceMemory small_mem = VK_NULL_HANDLE;
+   create_bound_2d_image(dev, VK_FORMAT_R8_UNORM, 64, 64, 1,
+                         VK_SAMPLE_COUNT_4_BIT, 0,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT,
+                         true, &small_img, &small_mem);
+   VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+      .image = small_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+      .format = VK_FORMAT_R8_UNORM,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = 1,
+         .layerCount = 1,
+      },
+   };
+   VkImageView small_view = VK_NULL_HANDLE;
+   CHECK(vkCreateImageView(dev, &view_info, NULL, &small_view));
+
+   uint32_t small_blob[32] = {0};
+   const VkImageViewCaptureDescriptorDataInfoEXT small_cap = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+      .imageView = small_view,
+   };
+   CHECK(get_data(dev, &small_cap, small_blob));
+   const bool has_agx3_heap = small_blob[0] != 0;
+   if (has_agx3_heap) {
+      /* On AGX3, a valid 1-layer MSAA color attachment view packs its eMRT
+       * PBE and reserves an eMRT read heap slot (word 4 = HK_VIEW_HEAP_EMRT_READ). */
+      EXPECT(small_blob[4] != 0);
+   } else {
+      /* On AGX2, storage image descriptor bytes [32..56) hold the packed PBE
+       * and must differ from the null PBE for a valid small MSAA image. */
+      uint8_t small_desc[128] = {0};
+      const VkDescriptorImageInfo small_img_info = {
+         .imageView = small_view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkDescriptorGetInfoEXT small_get = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .data.pStorageImage = &small_img_info,
+      };
+      get_desc(dev, &small_get, storage_sz, small_desc);
+      EXPECT(memcmp(small_desc + 32, null_desc + 32, 24) != 0);
+   }
+   vkDestroyImageView(dev, small_view, NULL);
+   vkDestroyImage(dev, small_img, NULL);
+   vkFreeMemory(dev, small_mem, NULL);
+
+   /* Negative controls:
+    * 1) 5-layer 16384x1024 4x MSAA R8_UNORM = 320 MiB (> 256M texel limit,
+    *    height = 20480 > 16384): previously hit AGX_PBE_pack height assert
+    *    (SIGABRT) on AGX2.
+    * 2) 65-layer 16384x1024 4x MSAA R8_UNORM = 4.0625 GiB (0x104000000 bytes):
+    *    previously truncated 64-bit size_px to 32-bit 0x04000000 (height = 4096)
+    *    and silently packed a corrupt 1-layer PBE on both AGX2 and AGX3.
+    * Use sparse-binding images so layout->size_B is realistic without
+    * needing 4 GiB of backing allocation. */
+   const uint32_t bad_layers[] = { 5, 65 };
+   for (unsigned i = 0; i < sizeof(bad_layers) / sizeof(bad_layers[0]); ++i) {
+      VkImage big_img = VK_NULL_HANDLE;
+      VkDeviceMemory big_mem = VK_NULL_HANDLE;
+      create_bound_2d_image(dev, VK_FORMAT_R8_UNORM, 16384, 1024,
+                            bad_layers[i], VK_SAMPLE_COUNT_4_BIT,
+                            VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_STORAGE_BIT,
+                            false, &big_img, &big_mem);
+
+      view_info.image = big_img;
+      view_info.subresourceRange.layerCount = bad_layers[i];
+      VkImageView big_view = VK_NULL_HANDLE;
+      CHECK(vkCreateImageView(dev, &view_info, NULL, &big_view));
+
+      if (has_agx3_heap) {
+         uint32_t big_blob[32] = {0};
+         const VkImageViewCaptureDescriptorDataInfoEXT big_cap = {
+            .sType =
+               VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+            .imageView = big_view,
+         };
+         CHECK(get_data(dev, &big_cap, big_blob));
+         if (big_blob[4] != 0) {
+            fprintf(stderr,
+                    "FAIL: %u-layer MSAA view packed truncated eMRT PBE (heap idx=%u)\n",
+                    bad_layers[i], big_blob[4]);
+            vkDestroyImageView(dev, big_view, NULL);
+            vkDestroyImage(dev, big_img, NULL);
+            vkDestroyDevice(dev, NULL);
+            exit(1);
+         }
+      } else {
+         uint8_t big_desc[128] = {0};
+         const VkDescriptorImageInfo big_img_info = {
+            .imageView = big_view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         };
+         const VkDescriptorGetInfoEXT big_get = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .data.pStorageImage = &big_img_info,
+         };
+         get_desc(dev, &big_get, storage_sz, big_desc);
+         if (memcmp(big_desc + 32, null_desc + 32, 24) != 0) {
+            fprintf(stderr,
+                    "FAIL: %u-layer MSAA view packed non-null truncated storage PBE\n",
+                    bad_layers[i]);
+            vkDestroyImageView(dev, big_view, NULL);
+            vkDestroyImage(dev, big_img, NULL);
+            vkDestroyDevice(dev, NULL);
+            exit(1);
+         }
+      }
+
+      vkDestroyImageView(dev, big_view, NULL);
+      vkDestroyImage(dev, big_img, NULL);
+   }
+
+   vkDestroyDevice(dev, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -465,6 +932,14 @@ main(int argc, char **argv)
          check_sampler_replay_zero_index(pdev);
       } else if (!strcmp(argv[1], "--check-sampler-anisotropy-ub")) {
          check_sampler_anisotropy_ub(pdev);
+      } else if (!strcmp(argv[1], "--check-image-view-replay-null-data")) {
+         check_image_view_replay_null_data(pdev);
+      } else if (!strcmp(argv[1], "--check-image-view-replay-zero-index")) {
+         check_image_view_replay_zero_index(pdev);
+      } else if (!strcmp(argv[1], "--check-image-view-unsupported-format")) {
+         check_image_view_unsupported_format(pdev);
+      } else if (!strcmp(argv[1], "--check-image-view-msaa-pbe-overflow")) {
+         check_image_view_msaa_pbe_overflow(pdev);
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          vkDestroyInstance(instance, NULL);
@@ -553,6 +1028,10 @@ main(int argc, char **argv)
    check_sampler_replay_null_data(pdev);
    check_sampler_replay_zero_index(pdev);
    check_sampler_anisotropy_ub(pdev);
+   check_image_view_replay_null_data(pdev);
+   check_image_view_replay_zero_index(pdev);
+   check_image_view_unsupported_format(pdev);
+   check_image_view_msaa_pbe_overflow(pdev);
 
    vkDestroyInstance(instance, NULL);
    printf("PASS\n");
