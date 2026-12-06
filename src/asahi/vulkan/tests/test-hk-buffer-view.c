@@ -18,6 +18,7 @@
 
 #include "agx_nir_texture.h"
 #include "agx_pack.h"
+#include "asahi/compiler/agx_nir.h"
 #include "asahi/lib/agx_abi.h"
 #include "asahi/lib/agx_pbe_agx3_core.h"
 #include "hk_buffer.h"
@@ -1080,6 +1081,389 @@ check_desc_table_size_mismatch_and_nulls(void)
    dt_fixture_finish(&f);
 }
 
+static void
+check_buffer_view_unsupported_formats(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G17P};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool agx3 = agx_chip_agx3_path(chip);
+      struct test_fixture f;
+      fixture_init(&f, chip, agx3 ? 4096 : 0);
+      if (agx3)
+         assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+      const unsigned gen = agx_chip_descriptor_generation(chip);
+      struct hk_native_texture_descriptor null_tex;
+      struct hk_native_pbe_descriptor null_pbe;
+      if (agx3)
+         memset(&null_tex, 0, sizeof(null_tex));
+      else
+         assert(hk_set_null_native_texture(gen, &null_tex));
+      assert(hk_set_null_native_pbe(gen, &null_pbe));
+
+      /* Positive controls: valid texel buffer formats advertise expected
+       * features, create buffer views, and pack non-null descriptors. */
+      const VkFormatFeatureFlags2 r8_feat =
+         hk_get_buffer_format_features(&f.pdev, VK_FORMAT_R8_UNORM);
+      assert(r8_feat & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT);
+      assert(r8_feat & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT);
+
+      const VkFormatFeatureFlags2 rgb32_feat =
+         hk_get_buffer_format_features(&f.pdev, VK_FORMAT_R32G32B32_SFLOAT);
+      assert(rgb32_feat & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT);
+      assert(!(rgb32_feat & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT));
+
+      const VkFormatFeatureFlags2 r32u_feat =
+         hk_get_buffer_format_features(&f.pdev, VK_FORMAT_R32_UINT);
+      assert(r32u_feat & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT);
+
+      struct hk_buffer buf;
+      init_buffer(&buf, &f.dev, UINT64_C(0x10010000), 4096);
+
+      VkBufferViewCreateInfo valid_ci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+         .buffer = hk_buffer_to_handle(&buf),
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+         .offset = 0,
+         .range = 64,
+      };
+      VkBufferView valid_view = VK_NULL_HANDLE;
+      assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &valid_ci, NULL,
+                                 &valid_view) == VK_SUCCESS);
+      assert(valid_view != VK_NULL_HANDLE);
+      hk_DestroyBufferView(hk_device_to_handle(&f.dev), valid_view, NULL);
+
+      /* Negative control A: compressed formats must not advertise texel buffer
+       * features. */
+      const VkFormat compressed_formats[] = {
+         VK_FORMAT_BC1_RGB_UNORM_BLOCK,
+         VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+         VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(compressed_formats); ++i) {
+         const VkFormatFeatureFlags2 feat =
+            hk_get_buffer_format_features(&f.pdev, compressed_formats[i]);
+         if (feat & (VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT)) {
+            fprintf(stderr,
+                    "FAIL: compressed format %d advertised texel buffer bits 0x%llx\n",
+                    (int)compressed_formats[i], (unsigned long long)feat);
+            exit(1);
+         }
+      }
+
+      /* Negative control B: VK_FORMAT_UNDEFINED, non-texturable, depth/stencil,
+       * and compressed formats must be rejected by hk_CreateBufferView()
+       * instead of dividing by zero (SIGFPE), aborting on depth-stencil
+       * assertions (SIGABRT), or silently encoding R8_UNORM. */
+      const VkFormat bad_formats[] = {
+         VK_FORMAT_UNDEFINED,
+         VK_FORMAT_R4G4_UNORM_PACK8,
+         VK_FORMAT_R64_UINT,
+         VK_FORMAT_D24_UNORM_S8_UINT,
+         VK_FORMAT_D32_SFLOAT,
+         VK_FORMAT_S8_UINT,
+         VK_FORMAT_BC1_RGB_UNORM_BLOCK,
+      };
+      const uint32_t heap_next_before = f.dev.sampled_images.next_desc;
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_formats); ++i) {
+         VkBufferViewCreateInfo bad_ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = bad_formats[i],
+            .offset = 0,
+            .range = 64,
+         };
+         VkBufferView bad_view = (VkBufferView)(uintptr_t)0xdeadbeef;
+         VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev),
+                                            &bad_ci, NULL, &bad_view);
+         if (res != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d CreateBufferView returned %d expected FORMAT_NOT_SUPPORTED\n",
+                    (int)chip, (int)bad_formats[i], (int)res);
+            exit(1);
+         }
+      }
+
+      /* Negative control C: hk_texel_buffer_descriptor() must emit a null
+       * descriptor and must not allocate dedicated heap slots for unsupported
+       * formats. */
+      const struct hk_storage_image_descriptor_layout layout =
+         hk_storage_image_descriptor_layout(gen);
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_formats); ++i) {
+         uint8_t desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(desc, 0xaa, sizeof(desc));
+         VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = UINT64_C(0x10010000),
+            .range = 64,
+            .format = bad_formats[i],
+         };
+         hk_texel_buffer_descriptor(&f.dev, &info, true, desc);
+         if (memcmp(desc + layout.texture, &null_tex,
+                    hk_texture_descriptor_size(gen)) != 0 ||
+             memcmp(desc + layout.pbe, &null_pbe,
+                    hk_pbe_descriptor_size(gen)) != 0) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d texel_buffer_descriptor packed non-null descriptor\n",
+                    (int)chip, (int)bad_formats[i]);
+            exit(1);
+         }
+         if (agx3) {
+            uint32_t sampled_idx = 0xdeadbeef;
+            memcpy(&sampled_idx, desc + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+                   sizeof(sampled_idx));
+            if (sampled_idx != 0) {
+               fprintf(stderr,
+                       "FAIL: chip=%d format=%d allocated heap index %u\n",
+                       (int)chip, (int)bad_formats[i], sampled_idx);
+               exit(1);
+            }
+         }
+      }
+      if (agx3 && f.dev.sampled_images.next_desc != heap_next_before) {
+         fprintf(stderr,
+                 "FAIL: unsupported texel descriptors leaked heap slots (%u -> %u)\n",
+                 heap_next_before, f.dev.sampled_images.next_desc);
+         exit(1);
+      }
+
+      fixture_finish(&f);
+   }
+}
+
+static void
+check_buffer_view_offset_range_alignment(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G17P};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool agx3 = agx_chip_agx3_path(chip);
+      struct test_fixture f;
+      fixture_init(&f, chip, agx3 ? 4096 : 0);
+
+      struct hk_buffer buf;
+      init_buffer(&buf, &f.dev, UINT64_C(0x10010000), 256);
+
+      /* Positive controls: exact boundary offset/range/alignment inputs. */
+      const struct {
+         VkFormat format;
+         VkDeviceSize offset;
+         VkDeviceSize range;
+         uint64_t expected_elements;
+      } valid_cases[] = {
+         {VK_FORMAT_R32_UINT, 12, 4, 1},
+         {VK_FORMAT_R32_UINT, 252, VK_WHOLE_SIZE, 1},
+         {VK_FORMAT_R32G32B32_SFLOAT, 4, 12, 1},
+         {VK_FORMAT_R8_UNORM, 0, 256, 256},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(valid_cases); ++i) {
+         VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = valid_cases[i].format,
+            .offset = valid_cases[i].offset,
+            .range = valid_cases[i].range,
+         };
+         VkBufferView handle = VK_NULL_HANDLE;
+         assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL,
+                                    &handle) == VK_SUCCESS);
+         struct hk_buffer_view *v = hk_buffer_view_from_handle(handle);
+         assert(v->vk.elements == valid_cases[i].expected_elements);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), handle, NULL);
+      }
+
+      /* Negative controls: unaligned offset, zero range, out-of-bounds offset
+       * or range, and 64-bit offset + range wraparound must fail cleanly
+       * instead of aborting or wrapping. */
+      const struct {
+         VkFormat format;
+         VkDeviceSize offset;
+         VkDeviceSize range;
+      } bad_cases[] = {
+         {VK_FORMAT_R32_UINT, 2, 16},
+         {VK_FORMAT_R32G32B32_SFLOAT, 2, 12},
+         {VK_FORMAT_R32_UINT, 0, 0},
+         {VK_FORMAT_R32_UINT, 256, 4},
+         {VK_FORMAT_R32_UINT, 260, VK_WHOLE_SIZE},
+         {VK_FORMAT_R32_UINT, 128, 256},
+         {VK_FORMAT_R32_UINT, UINT64_MAX - 15, 32},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_cases); ++i) {
+         VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = bad_cases[i].format,
+            .offset = bad_cases[i].offset,
+            .range = bad_cases[i].range,
+         };
+         VkBufferView handle = VK_NULL_HANDLE;
+         VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci,
+                                            NULL, &handle);
+         if (res == VK_SUCCESS) {
+            fprintf(stderr,
+                    "FAIL: chip=%d bad case %u (offset=%llu range=%llu) succeeded\n",
+                    (int)chip, i, (unsigned long long)bad_cases[i].offset,
+                    (unsigned long long)bad_cases[i].range);
+            hk_DestroyBufferView(hk_device_to_handle(&f.dev), handle, NULL);
+            exit(1);
+         }
+      }
+
+      /* Negative control: buffer VA + head_offset_B 64-bit wraparound. */
+      struct hk_buffer wrap_buf;
+      init_buffer(&wrap_buf, &f.dev, UINT64_MAX - 31, 64);
+      VkBufferViewCreateInfo wrap_ci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+         .buffer = hk_buffer_to_handle(&wrap_buf),
+         .format = VK_FORMAT_R32_UINT,
+         .offset = 32,
+         .range = 16,
+      };
+      VkBufferView wrap_handle = VK_NULL_HANDLE;
+      if (hk_CreateBufferView(hk_device_to_handle(&f.dev), &wrap_ci, NULL,
+                              &wrap_handle) == VK_SUCCESS) {
+         fprintf(stderr,
+                 "FAIL: chip=%d buffer VA + offset wraparound succeeded\n",
+                 (int)chip);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), wrap_handle, NULL);
+         exit(1);
+      }
+
+      fixture_finish(&f);
+   }
+}
+
+static void
+check_buffer_view_windows_overflow_and_oom(void)
+{
+   /* Negative control A: main_heap_size near UINT64_MAX overflows DIV_ROUND_UP
+    * (wrapping window count to 0) and main_heap_size = 1<<60 truncates 64-bit
+    * window counts to uint32_t / overflows w->count. */
+   const uint64_t overflow_sizes[] = {
+      UINT64_MAX - 1024,
+      UINT64_C(1) << 60,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(overflow_sizes); ++i) {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17P, 4096);
+      f.dev.dev.main_heap_size = overflow_sizes[i];
+      VkResult res = hk_texel_windows_init(&f.dev);
+      if (res == VK_SUCCESS || f.dev.texel_windows != NULL) {
+         fprintf(stderr,
+                 "FAIL: texel_windows_init accepted overflowing heap_size=0x%llx (res=%d)\n",
+                 (unsigned long long)overflow_sizes[i], (int)res);
+         exit(1);
+      }
+      fixture_finish(&f);
+   }
+
+   /* Positive control A: zero main_heap_size initializes cleanly (RGB32 still
+    * reserves 1 window; non-RGB32 views use dedicated slots). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, AGX_CHIP_G17P, 64);
+      f.dev.dev.main_heap_size = 0;
+      assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+      assert(f.dev.texel_windows != NULL);
+
+      uint8_t desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(desc, 0, sizeof(desc));
+      VkDescriptorAddressInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = UINT64_C(0x20000000),
+         .range = 64,
+         .format = VK_FORMAT_R32_UINT,
+      };
+      hk_texel_buffer_descriptor(&f.dev, &info, true, desc);
+      uint32_t idx = 0;
+      memcpy(&idx, desc + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, sizeof(idx));
+      assert(idx != 0);
+
+      /* Repeated dedicated lookup reuses the same cached slot. */
+      uint8_t desc2[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(desc2, 0, sizeof(desc2));
+      hk_texel_buffer_descriptor(&f.dev, &info, true, desc2);
+      uint32_t idx2 = 0;
+      memcpy(&idx2, desc2 + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, sizeof(idx2));
+      assert(idx2 == idx);
+
+      /* Exhaust remaining heap slots and verify dedicated fallback emits null
+       * cleanly without corrupting descriptor state. */
+      f.dev.sampled_images.next_desc = f.dev.sampled_images.alloc;
+      VkDescriptorAddressInfoEXT oom_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = UINT64_C(0x30000000),
+         .range = 64,
+         .format = VK_FORMAT_R32_UINT,
+      };
+      uint8_t oom_desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(oom_desc, 0x55, sizeof(oom_desc));
+      hk_texel_buffer_descriptor(&f.dev, &oom_info, true, oom_desc);
+      uint32_t oom_idx = 0xdeadbeef;
+      memcpy(&oom_idx, oom_desc + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(oom_idx));
+      assert(oom_idx == 0);
+
+      fixture_finish(&f);
+   }
+}
+
+static void
+check_buffer_view_null_guards(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 4096);
+   assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+   struct hk_buffer buf;
+   init_buffer(&buf, &f.dev, UINT64_C(0x10010000), 256);
+
+   VkBufferView view = VK_NULL_HANDLE;
+   VkBufferViewCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = hk_buffer_to_handle(&buf),
+      .format = VK_FORMAT_R32_UINT,
+      .offset = 0,
+      .range = 64,
+   };
+   VkBufferViewCreateInfo null_buf_ci = ci;
+   null_buf_ci.buffer = VK_NULL_HANDLE;
+
+   assert(hk_get_buffer_format_features(NULL, VK_FORMAT_R8_UNORM) == 0);
+   assert(hk_CreateBufferView(VK_NULL_HANDLE, &ci, NULL, &view) != VK_SUCCESS);
+   assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), NULL, NULL, &view) !=
+          VK_SUCCESS);
+   assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &null_buf_ci, NULL,
+                              &view) != VK_SUCCESS);
+   assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL, NULL) !=
+          VK_SUCCESS);
+   assert(hk_texel_windows_init(NULL) != VK_SUCCESS);
+   hk_texel_windows_finish(NULL);
+   hk_DestroyBufferView(VK_NULL_HANDLE, VK_NULL_HANDLE, NULL);
+
+   VkDescriptorAddressInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = UINT64_C(0x10010000),
+      .range = 64,
+      .format = VK_FORMAT_R32_UINT,
+   };
+   uint8_t desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+   hk_texel_buffer_descriptor(NULL, &info, false, desc);
+   hk_texel_buffer_descriptor(&f.dev, &info, false, NULL);
+
+   /* Positive control: valid creation still succeeds after NULL rejections. */
+   assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL, &view) ==
+          VK_SUCCESS);
+   assert(view != VK_NULL_HANDLE);
+   hk_DestroyBufferView(hk_device_to_handle(&f.dev), view, NULL);
+
+   fixture_finish(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1092,6 +1476,14 @@ main(int argc, char **argv)
          check_desc_table_finish_uaf_and_va_null();
       } else if (!strcmp(argv[1], "--check-desc-table-size-mismatch-and-nulls")) {
          check_desc_table_size_mismatch_and_nulls();
+      } else if (!strcmp(argv[1], "--check-buffer-view-unsupported-formats")) {
+         check_buffer_view_unsupported_formats();
+      } else if (!strcmp(argv[1], "--check-buffer-view-offset-range-alignment")) {
+         check_buffer_view_offset_range_alignment();
+      } else if (!strcmp(argv[1], "--check-buffer-view-windows-overflow-and-oom")) {
+         check_buffer_view_windows_overflow_and_oom();
+      } else if (!strcmp(argv[1], "--check-buffer-view-null-guards")) {
+         check_buffer_view_null_guards();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -1111,6 +1503,10 @@ main(int argc, char **argv)
    check_desc_table_remove_double_free_oob();
    check_desc_table_finish_uaf_and_va_null();
    check_desc_table_size_mismatch_and_nulls();
+   check_buffer_view_unsupported_formats();
+   check_buffer_view_offset_range_alignment();
+   check_buffer_view_windows_overflow_and_oom();
+   check_buffer_view_null_guards();
    puts("borealis buffer view and descriptor table checks: passed");
    return 0;
 }
