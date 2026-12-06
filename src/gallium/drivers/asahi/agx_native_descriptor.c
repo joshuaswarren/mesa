@@ -73,6 +73,43 @@ agx_gallium_g17p_custom_border_handle(enum agx_chip chip, unsigned api_sampler,
    return true;
 }
 
+static bool
+agx2_pbe_valid(const struct AGX_PBE *legacy)
+{
+   return (uint32_t)legacy->dimension <= 0xfu &&
+          (uint32_t)legacy->layout <= 0x3u &&
+          (uint32_t)legacy->channels <= 0x7fu &&
+          (uint32_t)legacy->type <= 0x7u &&
+          (uint32_t)legacy->swizzle_r <= 0x3u &&
+          (uint32_t)legacy->swizzle_g <= 0x3u &&
+          (uint32_t)legacy->swizzle_b <= 0x3u &&
+          (uint32_t)legacy->swizzle_a <= 0x3u &&
+          legacy->width >= 1u && legacy->width <= 0x4000u &&
+          legacy->height >= 1u && legacy->height <= 0x4000u &&
+          (uint32_t)legacy->samples <= 0x1u &&
+          (uint32_t)legacy->mode <= 0x3u &&
+          !(legacy->buffer & 0xfu) &&
+          (legacy->buffer >> 4) < (UINT64_C(1) << 36) &&
+          legacy->level <= 0xfu &&
+          legacy->levels >= 1u && legacy->levels <= 0x10u &&
+          legacy->layers >= 1u && legacy->layers <= 0x4000u &&
+          legacy->stride < 0x200000u &&
+          !(legacy->acceleration_buffer & 0xfu) &&
+          legacy->depth_linear >= 1u && legacy->depth_linear <= 0x800u &&
+          !(legacy->layer_stride_linear & 0x7fu) &&
+          legacy->layer_stride_linear < UINT64_C(0x400000000) &&
+          !(legacy->level_offset_sw & 0x7fu) &&
+          (legacy->level_offset_sw >> 7) < UINT64_C(0x8000000) &&
+          legacy->aligned_width_msaa_sw < 0x8000u &&
+          legacy->sample_count_log2_sw < 0x4u &&
+          legacy->tile_width_sw >= 1u && legacy->tile_width_sw <= 0x8000u &&
+          (legacy->tile_width_sw & (legacy->tile_width_sw - 1u)) == 0 &&
+          legacy->tile_height_sw >= 1u && legacy->tile_height_sw <= 0x8000u &&
+          (legacy->tile_height_sw & (legacy->tile_height_sw - 1u)) == 0 &&
+          !(legacy->layer_stride_sw & 0x7fu) &&
+          (legacy->layer_stride_sw >> 7) < UINT64_C(0x8000000);
+}
+
 /* Keep Gallium's narrower pre-refactor native PBE admission gate intact so
  * consolidating texture/sampler/G18G packing into asahi/lib introduces no
  * Gallium PBE behavior changes (widening Gallium's gate to match Borealis is
@@ -84,14 +121,16 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
 {
    const unsigned descriptor_size = agx_gallium_pbe_descriptor_size(generation);
 
-   if (!out || !legacy || !descriptor_size)
+   if (!out || !descriptor_size)
       return false;
 
    memset(out, 0, descriptor_size);
-   if (!agx_gallium_native_pbe_supported(generation))
+   if (!legacy || !agx_gallium_native_pbe_supported(generation))
       return false;
 
    if (agx_gallium_descriptor_generation_is_agx2(generation)) {
+      if (!agx2_pbe_valid(legacy))
+         return false;
       AGX_PBE_pack(out->opaque, legacy);
       return true;
    }
@@ -106,6 +145,7 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
    const bool gen9 = agx3_generation == AGX_PBE_AGX3_GENERATION_9;
    /* G18G takes agx_gallium_pack_g18_native_pbe(): Gen10 here is M5. */
    const bool gen10 = agx3_generation == AGX_PBE_AGX3_GENERATION_10;
+   const uint32_t max_dimension = gen9 ? 16384u : 32768u;
    const bool gen10_layered =
       agx3_generation == AGX_PBE_AGX3_GENERATION_10 &&
       (legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
@@ -140,9 +180,18 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
 
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
+       !legacy->width || legacy->width > max_dimension ||
+       !legacy->height || legacy->height > max_dimension ||
+       (uint32_t)legacy->channels > 0x7fu ||
+       (uint32_t)legacy->type > 5u ||
+       (uint32_t)legacy->swizzle_r > 3u ||
+       (uint32_t)legacy->swizzle_g > 3u ||
+       (uint32_t)legacy->swizzle_b > 3u ||
+       (uint32_t)legacy->swizzle_a > 3u ||
        (strided &&
         (legacy->level != 0 || legacy->levels != 1 ||
-         legacy->unk_mipmapped)) ||
+         legacy->unk_mipmapped || legacy->page_aligned_layers)) ||
+       (legacy->level == 0 && legacy->levels == 1 && legacy->unk_mipmapped) ||
        (legacy->layout == AGX_LAYOUT_INTERCHANGE &&
         (!gen9 || layered || multisample || !legacy->compressed)) ||
        (legacy->layout != AGX_LAYOUT_LINEAR &&
