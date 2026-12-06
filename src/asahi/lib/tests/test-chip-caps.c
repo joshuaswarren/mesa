@@ -204,6 +204,25 @@ test_gen9_interchange(void)
    }
 }
 
+/* AGX_CAP_VARYING_OUTPUT_128 is enabled on G15S, G17P, and M5 (128 components,
+ * 125 user UVS words, 139 total UVS words). Other chips keep the 116-component
+ * / 128-word cap until verified on their hardware. */
+static void
+test_varying_output_128(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      const bool expected =
+         c == AGX_CHIP_G15S || c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+         c == AGX_CHIP_G17S || c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VARYING_OUTPUT_128) == expected, c);
+      CHECK_CHIP(agx_chip_max_vgt_output_components(c) == (expected ? 128 : 116),
+                 c);
+      CHECK_CHIP(agx_chip_max_uvs_user_words(c) == (expected ? 125 : 124), c);
+      CHECK_CHIP(agx_chip_max_uvs_words(c) == (expected ? 139 : 128), c);
+   }
+}
+
 int
 main(void)
 {
@@ -216,6 +235,7 @@ main(void)
    test_native_mixed_epilog();
    test_pbe_queued_buffer_copy();
    test_gen9_interchange();
+   test_varying_output_128();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,
