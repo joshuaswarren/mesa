@@ -525,6 +525,7 @@ main(void)
    /* Disabling compression disables the contract query, shared modifier, and
     * Interchange on HAL200 and M5 alike. */
    const enum agx_chip nocompress_chips[] = {
+      AGX_CHIP_G15G,
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
@@ -542,6 +543,7 @@ main(void)
     * format modifiers across AGX2, AGX3, M5, and G18G. */
    const enum agx_chip compute_only_chips[] = {
       AGX_CHIP_G14G,
+      AGX_CHIP_G15G,
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
