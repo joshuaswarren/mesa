@@ -699,6 +699,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    if (cmd->g17p_cs_cache_used) {
       cmd->g17p_cs_cache.valid = false;
+      cmd->g17p_cs_fast.valid = false;
+      cmd->g17p_cs_tex_cache.write_control_va = 0;
+      cmd->g17p_cs_tex_cache.rw_control_va = 0;
+      cmd->g17p_cs_tex_cache.pointers_va = 0;
+      cmd->g17p_cs_tex_cache.pointer_count = 0;
       cmd->g17p_cs_cache_used = false;
    }
    if (unlikely(cmd->used_rt)) {
@@ -775,6 +780,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    cmd->state.cs.cdm_barrier_full_needed = true;
    cmd->state.cs.cdm_stream_has_images = true;
    cmd->g17p_cs_cache.valid = false;
+   cmd->g17p_cs_fast.valid = false;
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary.  Their last bound state is therefore
