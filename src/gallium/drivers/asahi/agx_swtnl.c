@@ -157,6 +157,12 @@ swtnl_map_vertices(struct vbuf_render *render)
    return agx_swtnl_render(render)->vertices;
 }
 
+static bool
+swtnl_format_valid(enum pipe_format format)
+{
+   return format > PIPE_FORMAT_NONE && (unsigned)format < PIPE_FORMAT_COUNT;
+}
+
 static void
 swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
                      uint16_t max_index)
@@ -166,7 +172,17 @@ swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
    r->cur_base = r->acc_count;
    const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
    if (r->vertices && bytes) {
-      util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices, bytes);
+      if (r->nr_vertices > UINT32_MAX - r->acc_count ||
+          bytes > UINT32_MAX - r->acc_vertices.size) {
+         r->nr_vertices = 0;
+         return;
+      }
+      void *dst = util_dynarray_grow_bytes(&r->acc_vertices, 1, bytes);
+      if (!dst) {
+         r->nr_vertices = 0;
+         return;
+      }
+      memcpy(dst, r->vertices, bytes);
       r->acc_count += r->nr_vertices;
    }
 }
@@ -283,7 +299,8 @@ swtnl_draw_list(struct agx_swtnl_render *r, const uint32_t *indices,
                 unsigned count, unsigned nr_vertices)
 {
    const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
-   if (!count || !nr_vertices || !per_prim)
+   if (!indices || !count || !nr_vertices || !per_prim ||
+       count > UINT32_MAX / sizeof(uint32_t))
       return;
 
    struct pipe_context *pctx = &r->ctx->base;
@@ -295,6 +312,12 @@ swtnl_draw_list(struct agx_swtnl_render *r, const uint32_t *indices,
    if (!ib_rsrc)
       return;
 
+   const unsigned ib_start = ib_offset / sizeof(uint32_t);
+   if (ib_start > UINT32_MAX - count) {
+      pipe_resource_reference(&ib_rsrc, NULL);
+      return;
+   }
+
    const struct pipe_draw_info info = {
       .mode = r->acc_prim,
       .index_size = 4,
@@ -303,7 +326,7 @@ swtnl_draw_list(struct agx_swtnl_render *r, const uint32_t *indices,
       .max_index = nr_vertices - 1,
    };
    const struct pipe_draw_start_count_bias draw = {
-      .start = ib_offset / sizeof(uint32_t),
+      .start = ib_start,
       .count = count,
    };
 
@@ -323,15 +346,19 @@ static void
 agx_swtnl_flush(struct agx_swtnl_render *r)
 {
    const uint32_t *indices = r->acc_indices.data;
-   const unsigned count = r->acc_indices.size / sizeof(uint32_t);
+   const size_t raw_count = r->acc_indices.size / sizeof(uint32_t);
    const unsigned nr_vertices = r->acc_count;
 
    struct agx_context *ctx = r->ctx;
    struct pipe_context *pctx = &ctx->base;
 
-   if (!count || !nr_vertices || !ctx->rast ||
-       ctx->rast->base.rasterizer_discard)
+   if (!indices || !raw_count || raw_count > UINT32_MAX / sizeof(uint32_t) ||
+       !nr_vertices || !r->acc_vertices.data ||
+       !r->acc_vertices.size || r->acc_vertices.size > UINT32_MAX ||
+       !ctx->rast || ctx->rast->base.rasterizer_discard)
       goto reset;
+
+   const unsigned count = (unsigned)raw_count;
 
    /* The layer attribute is the CPU's alone: the passthrough never reads it. */
    const unsigned layer_cnt = r->layer_attrib >= 0 ? 1 : 0;
@@ -373,7 +400,9 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
       saved[s] = ctx->stage[s].shader;
    void *saved_velems = ctx->attributes;
    struct pipe_vertex_buffer saved_vbs[PIPE_MAX_ATTRIBS] = {0};
-   const unsigned nr_vbs = util_last_bit(ctx->vb_mask);
+   const unsigned nr_vbs =
+      MIN3(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(saved_vbs),
+           (unsigned)ARRAY_SIZE(ctx->vertex_buffers));
    for (unsigned i = 0; i < nr_vbs; ++i)
       pipe_vertex_buffer_reference(&saved_vbs[i], &ctx->vertex_buffers[i]);
    const unsigned saved_targets = ctx->streamout.num_targets;
@@ -400,24 +429,26 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    } else {
       /* Each primitive goes to the layer its provoking vertex names. */
       const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
-      if (per_prim > 0 &&
-          r->layer_offset_B + sizeof(uint32_t) <= r->vertex_size) {
+      if (per_prim > 0 && r->vertex_size >= sizeof(uint32_t) &&
+          r->layer_offset_B <= r->vertex_size - sizeof(uint32_t)) {
          const unsigned provoking =
             ctx->rast && ctx->rast->base.flatshade_first ? 0 : per_prim - 1;
          const unsigned layers = util_framebuffer_get_num_layers(layered);
          const uint8_t *vertices = r->acc_vertices.data;
-         uint32_t *subset = malloc(count * sizeof(uint32_t));
+         uint32_t *subset = malloc((size_t)count * sizeof(uint32_t));
          for (unsigned layer = 0; subset && layer < layers; ++layer) {
             unsigned n = 0;
-            for (unsigned p = 0; p + per_prim <= count; p += per_prim) {
+            for (unsigned p = 0; per_prim <= count - p; p += per_prim) {
                const uint32_t vidx = indices[p + provoking];
                if (vidx >= nr_vertices)
                   continue;
+               const size_t voff =
+                  (size_t)vidx * r->vertex_size + r->layer_offset_B;
+               if (voff > r->acc_vertices.size ||
+                   sizeof(uint32_t) > r->acc_vertices.size - voff)
+                  continue;
                uint32_t value;
-               memcpy(&value,
-                      vertices + (size_t)vidx * r->vertex_size +
-                         r->layer_offset_B,
-                      sizeof(value));
+               memcpy(&value, vertices + voff, sizeof(value));
                if (value != layer)
                   continue;
                memcpy(subset + n, indices + p, per_prim * sizeof(uint32_t));
@@ -485,18 +516,56 @@ static void
 swtnl_collect(struct agx_swtnl_render *r, const uint16_t *indices,
               unsigned start, unsigned count)
 {
-   if (!count)
+   if (!r || !count || !r->nr_vertices)
       return;
 
+   if (!indices) {
+      if (start >= r->nr_vertices || count > r->nr_vertices - start)
+         return;
+   } else {
+      for (unsigned i = 0; i < count; ++i) {
+         if (indices[i] >= r->nr_vertices)
+            return;
+      }
+   }
+
    const enum mesa_prim list = swtnl_list_prim(r->prim);
+   const size_t cur_indices = r->acc_indices.size / sizeof(uint32_t);
+   size_t needed_indices = 0;
+   if (list == r->prim) {
+      needed_indices = count;
+   } else if (r->prim == MESA_PRIM_LINE_STRIP) {
+      needed_indices = count > 1 ? (size_t)(count - 1) * 2 : 0;
+   } else if (r->prim == MESA_PRIM_LINE_LOOP) {
+      needed_indices = count > 1 ? (size_t)count * 2 : 0;
+   } else if (r->prim == MESA_PRIM_TRIANGLE_STRIP ||
+              r->prim == MESA_PRIM_TRIANGLE_FAN) {
+      needed_indices = count > 2 ? (size_t)(count - 2) * 3 : 0;
+   }
 
    /* One GPU draw per primitive type: start over with this buffer. */
-   if (r->acc_indices.size && r->acc_prim != list) {
+   const bool switched = r->acc_indices.size && r->acc_prim != list;
+   const size_t base_indices = switched ? 0 : cur_indices;
+   if (needed_indices > UINT32_MAX / sizeof(uint32_t) - base_indices)
+      return;
+
+   if (switched) {
       agx_swtnl_flush(r);
-      util_dynarray_append_array(&r->acc_vertices, uint8_t, r->vertices,
-                                 (size_t)r->vertex_size * r->nr_vertices);
+      const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
+      if (!r->vertices || !bytes || bytes > UINT32_MAX)
+         return;
+      void *dst = util_dynarray_grow_bytes(&r->acc_vertices, 1, bytes);
+      if (!dst)
+         return;
+      memcpy(dst, r->vertices, bytes);
+      r->cur_base = 0;
       r->acc_count = r->nr_vertices;
    }
+
+   if (r->cur_base > UINT32_MAX - r->nr_vertices ||
+       r->cur_base + r->nr_vertices > r->acc_count)
+      return;
+
    r->acc_prim = list;
 
 #define V(i) (r->cur_base + (indices ? indices[(i)] : start + (i)))
@@ -557,12 +626,18 @@ static void
 swtnl_draw_elements(struct vbuf_render *render, const uint16_t *indices,
                     unsigned count)
 {
+   if (!render || !indices || !count)
+      return;
+
    swtnl_collect(agx_swtnl_render(render), indices, 0, count);
 }
 
 static void
 swtnl_draw_arrays(struct vbuf_render *render, unsigned start, unsigned nr)
 {
+   if (!render || !nr)
+      return;
+
    swtnl_collect(agx_swtnl_render(render), NULL, start, nr);
 }
 
@@ -570,6 +645,13 @@ static void *
 swtnl_tgsi_buffer_lookup(const struct tgsi_buffer *buffer,
                          uint32_t unit, uint32_t *size)
 {
+   if (!size)
+      return NULL;
+   if (!buffer) {
+      *size = 0;
+      return NULL;
+   }
+
    const struct swtnl_tgsi_buffer *buf =
       (const struct swtnl_tgsi_buffer *)buffer;
 
@@ -602,10 +684,16 @@ static void
 swtnl_tgsi_get_dims(struct tgsi_sampler *sampler,
                     const unsigned sview_index, int level, int dims[4])
 {
+   if (!dims)
+      return;
+
+   dims[0] = dims[1] = dims[2] = dims[3] = 0;
+   if (!sampler)
+      return;
+
    const struct swtnl_tgsi_sampler *ts =
       (const struct swtnl_tgsi_sampler *)sampler;
 
-   dims[0] = dims[1] = dims[2] = dims[3] = 0;
    if (!ts->textures || sview_index >= ts->nr_textures)
       return;
 
@@ -661,7 +749,8 @@ static bool
 swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
                       int x, int y, int z, uint32_t raw[4])
 {
-   if (lvl < t->first_level || lvl > t->last_level ||
+   if (!t || !t->data || !raw || !swtnl_format_valid(t->format) ||
+       lvl < t->first_level || lvl > t->last_level ||
        lvl >= PIPE_MAX_TEXTURE_LEVELS)
       return false;
 
@@ -710,19 +799,27 @@ swtnl_tgsi_get_texel(struct tgsi_sampler *sampler,
                      const int8_t offset[3],
                      float rgba[TGSI_NUM_CHANNELS][TGSI_QUAD_SIZE])
 {
+   if (!rgba)
+      return;
+
+   memset(rgba, 0, sizeof(float) * TGSI_NUM_CHANNELS * TGSI_QUAD_SIZE);
+   if (!sampler || !ci || !cj || !ck || !lod || !offset)
+      return;
+
    const struct swtnl_tgsi_sampler *ts =
       (const struct swtnl_tgsi_sampler *)sampler;
 
-   memset(rgba, 0, sizeof(float) * TGSI_NUM_CHANNELS * TGSI_QUAD_SIZE);
    if (!ts->textures || sview_index >= ts->nr_textures)
       return;
 
    const struct swtnl_texture *t = &ts->textures[sview_index];
-   if (!t->data)
+   if (!t->data || !swtnl_format_valid(t->format))
       return;
 
    const bool is_int = util_format_is_pure_integer(t->format);
    const unsigned bs = util_format_get_blocksize(t->format);
+   if (!bs)
+      return;
 
    for (unsigned q = 0; q < TGSI_QUAD_SIZE; ++q) {
       uint32_t raw[4] = {0}, swz[4] = {0};
@@ -737,23 +834,29 @@ swtnl_tgsi_get_texel(struct tgsi_sampler *sampler,
          }
       } else {
          int rel_lod = t->target == PIPE_TEXTURE_RECT ? 0 : lod[q];
-         if (rel_lod >= 0) {
+         if (rel_lod >= 0 && t->first_level <= t->last_level &&
+             t->last_level < PIPE_MAX_TEXTURE_LEVELS &&
+             (unsigned)rel_lod <= t->last_level - t->first_level) {
             unsigned lvl = t->first_level + (unsigned)rel_lod;
-            int x = ci[q] + offset[0];
-            int y = 0, z = 0;
+            int64_t x64 = (int64_t)ci[q] + offset[0];
+            int64_t y64 = 0, z64 = 0;
             if (t->target == PIPE_TEXTURE_1D_ARRAY) {
-               z = cj[q];
+               z64 = cj[q];
             } else if (t->target == PIPE_TEXTURE_2D ||
                        t->target == PIPE_TEXTURE_RECT) {
-               y = cj[q] + offset[1];
+               y64 = (int64_t)cj[q] + offset[1];
             } else if (t->target == PIPE_TEXTURE_2D_ARRAY) {
-               y = cj[q] + offset[1];
-               z = ck[q];
+               y64 = (int64_t)cj[q] + offset[1];
+               z64 = ck[q];
             } else if (t->target == PIPE_TEXTURE_3D) {
-               y = cj[q] + offset[1];
-               z = ck[q] + offset[2];
+               y64 = (int64_t)cj[q] + offset[1];
+               z64 = (int64_t)ck[q] + offset[2];
             }
-            ok = swtnl_fetch_raw_texel(t, lvl, x, y, z, raw);
+            if (x64 >= INT32_MIN && x64 <= INT32_MAX &&
+                y64 >= INT32_MIN && y64 <= INT32_MAX &&
+                z64 >= INT32_MIN && z64 <= INT32_MAX)
+               ok = swtnl_fetch_raw_texel(t, lvl, (int)x64, (int)y64, (int)z64,
+                                          raw);
          }
       }
 
@@ -765,8 +868,39 @@ swtnl_tgsi_get_texel(struct tgsi_sampler *sampler,
    }
 }
 
+/* Clamp a texture coordinate/index before floorf() -> int64_t conversion so
+ * NaN, +/-Inf, or huge floats never trigger float-to-int UB or out-of-range
+ * linear interpolation weights. */
+static int64_t
+swtnl_floor_to_i64(float x, float *frac_out)
+{
+   if (isnan(x)) {
+      if (frac_out)
+         *frac_out = 0.0f;
+      return 0;
+   }
+   if (x >= 2147483520.0f) {
+      if (frac_out)
+         *frac_out = 0.0f;
+      return INT32_MAX;
+   }
+   if (x <= -2147483648.0f) {
+      if (frac_out)
+         *frac_out = 0.0f;
+      return INT32_MIN;
+   }
+   const float fl = floorf(x);
+   if (frac_out) {
+      float f = x - fl;
+      if (!isfinite(f))
+         f = 0.0f;
+      *frac_out = CLAMP(f, 0.0f, 1.0f);
+   }
+   return (int64_t)fl;
+}
+
 static int
-swtnl_wrap_int(unsigned wrap, int idx, int size, bool *border)
+swtnl_wrap_int(unsigned wrap, int64_t idx, int size, bool *border)
 {
    *border = false;
    if (size <= 0) {
@@ -776,32 +910,32 @@ swtnl_wrap_int(unsigned wrap, int idx, int size, bool *border)
 
    switch (wrap) {
    case PIPE_TEX_WRAP_REPEAT: {
-      int r = idx % size;
-      return r < 0 ? r + size : r;
+      int64_t r = idx % size;
+      return (int)(r < 0 ? r + size : r);
    }
    case PIPE_TEX_WRAP_MIRROR_REPEAT: {
       int64_t p = 2 * (int64_t)size;
-      int64_t r = (int64_t)idx % p;
+      int64_t r = idx % p;
       if (r < 0)
          r += p;
       return (int)(r >= size ? p - 1 - r : r);
    }
    case PIPE_TEX_WRAP_CLAMP:
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
-      return CLAMP(idx, 0, size - 1);
+      return (int)CLAMP(idx, (int64_t)0, (int64_t)size - 1);
    case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
       if (idx < 0 || idx >= size) {
          *border = true;
          return 0;
       }
-      return idx;
+      return (int)idx;
    case PIPE_TEX_WRAP_MIRROR_CLAMP:
    case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: {
-      int64_t a = idx < 0 ? -(int64_t)idx - 1 : (int64_t)idx;
-      return (int)CLAMP(a, 0, (int64_t)size - 1);
+      int64_t a = idx < 0 ? -(idx + 1) : idx;
+      return (int)CLAMP(a, (int64_t)0, (int64_t)size - 1);
    }
    case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER: {
-      int64_t a = idx < 0 ? -(int64_t)idx - 1 : (int64_t)idx;
+      int64_t a = idx < 0 ? -(idx + 1) : idx;
       if (a >= size) {
          *border = true;
          return 0;
@@ -809,7 +943,7 @@ swtnl_wrap_int(unsigned wrap, int idx, int size, bool *border)
       return (int)a;
    }
    default:
-      return CLAMP(idx, 0, size - 1);
+      return (int)CLAMP(idx, (int64_t)0, (int64_t)size - 1);
    }
 }
 
@@ -908,14 +1042,16 @@ swtnl_sample_level(const struct swtnl_texture *tex,
                                                 : (int)tex->layers;
 
    if (!linear) {
-      int ix = (int)floorf(unnorm ? sc : sc * w) + offset[0];
-      int iy = (tex->target == PIPE_TEXTURE_1D ||
-                tex->target == PIPE_TEXTURE_1D_ARRAY)
-                  ? 0
-                  : (int)floorf(unnorm ? tc : tc * h) + offset[1];
-      int iz = tex->target == PIPE_TEXTURE_3D
-                  ? (int)floorf(unnorm ? rc : rc * d) + offset[2]
-                  : layer;
+      int64_t ix = swtnl_floor_to_i64(unnorm ? sc : sc * w, NULL) + offset[0];
+      int64_t iy = (tex->target == PIPE_TEXTURE_1D ||
+                    tex->target == PIPE_TEXTURE_1D_ARRAY)
+                      ? 0
+                      : swtnl_floor_to_i64(unnorm ? tc : tc * h, NULL) +
+                           offset[1];
+      int64_t iz = tex->target == PIPE_TEXTURE_3D
+                      ? swtnl_floor_to_i64(unnorm ? rc : rc * d, NULL) +
+                           offset[2]
+                      : layer;
       bool bx = false, by = false, bz = false;
       int wx = swtnl_wrap_int(wrap_s, ix, w, &bx);
       int wy = (tex->target == PIPE_TEXTURE_1D ||
@@ -924,7 +1060,7 @@ swtnl_sample_level(const struct swtnl_texture *tex,
                   : swtnl_wrap_int(wrap_t, iy, h, &by);
       int wz = tex->target == PIPE_TEXTURE_3D
                   ? swtnl_wrap_int(wrap_r, iz, d, &bz)
-                  : iz;
+                  : (int)iz;
       uint32_t tx[4];
       swtnl_sample_texel(tex, samp, lvl, wx, wy, wz, bx || by || bz, tx);
       if (shadow) {
@@ -938,8 +1074,8 @@ swtnl_sample_level(const struct swtnl_texture *tex,
    }
 
    float u = (unnorm ? sc : sc * w) - 0.5f;
-   int ix0 = (int)floorf(u);
-   float xw = u - (float)ix0;
+   float xw = 0.0f;
+   int64_t ix0 = swtnl_floor_to_i64(u, &xw);
    bool bx0, bx1;
    int wx0 = swtnl_wrap_int(wrap_s, ix0 + offset[0], w, &bx0);
    int wx1 = swtnl_wrap_int(wrap_s, ix0 + 1 + offset[0], w, &bx1);
@@ -963,8 +1099,8 @@ swtnl_sample_level(const struct swtnl_texture *tex,
    }
 
    float v = (unnorm ? tc : tc * h) - 0.5f;
-   int iy0 = (int)floorf(v);
-   float yw = v - (float)iy0;
+   float yw = 0.0f;
+   int64_t iy0 = swtnl_floor_to_i64(v, &yw);
    bool by0, by1;
    int wy0 = swtnl_wrap_int(wrap_t, iy0 + offset[1], h, &by0);
    int wy1 = swtnl_wrap_int(wrap_t, iy0 + 1 + offset[1], h, &by1);
@@ -975,8 +1111,7 @@ swtnl_sample_level(const struct swtnl_texture *tex,
    const bool is_3d = tex->target == PIPE_TEXTURE_3D;
    if (is_3d) {
       float p = (unnorm ? rc : rc * d) - 0.5f;
-      int iz0 = (int)floorf(p);
-      zw = p - (float)iz0;
+      int64_t iz0 = swtnl_floor_to_i64(p, &zw);
       wz0 = swtnl_wrap_int(wrap_r, iz0 + offset[2], d, &bz0);
       wz1 = swtnl_wrap_int(wrap_r, iz0 + 1 + offset[2], d, &bz1);
    }
@@ -1030,17 +1165,24 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
                        enum tgsi_sampler_control control,
                        float rgba[TGSI_NUM_CHANNELS][TGSI_QUAD_SIZE])
 {
+   if (!rgba)
+      return;
+
+   memset(rgba, 0, sizeof(float) * TGSI_NUM_CHANNELS * TGSI_QUAD_SIZE);
+   if (!sampler || !s || !t_coord || !r || !offset)
+      return;
+
    const struct swtnl_tgsi_sampler *ts =
       (const struct swtnl_tgsi_sampler *)sampler;
 
-   memset(rgba, 0, sizeof(float) * TGSI_NUM_CHANNELS * TGSI_QUAD_SIZE);
    if (!ts->textures || sview_index >= ts->nr_textures ||
        sampler_index >= ts->nr_samplers || !ts->samplers[sampler_index])
       return;
 
    const struct swtnl_texture *tex = &ts->textures[sview_index];
    const struct pipe_sampler_state *samp = ts->samplers[sampler_index];
-   if (!tex->data || tex->first_level > tex->last_level ||
+   if (!tex->data || !swtnl_format_valid(tex->format) ||
+       tex->first_level > tex->last_level ||
        tex->last_level >= PIPE_MAX_TEXTURE_LEVELS)
       return;
 
@@ -1078,10 +1220,14 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
       else if (control == TGSI_SAMPLER_LOD_ZERO || gather)
          lod = 0.0f;
 
-      if (samp->min_mip_filter == PIPE_TEX_MIPFILTER_NONE || gather || unnorm) {
+      if (samp->min_mip_filter == PIPE_TEX_MIPFILTER_NONE || gather || unnorm ||
+          !isfinite(lod)) {
          lod = 0.0f;
       } else {
-         lod = CLAMP(lod, samp->min_lod, samp->max_lod);
+         const float min_lod = isfinite(samp->min_lod) ? samp->min_lod : 0.0f;
+         const float max_lod =
+            isfinite(samp->max_lod) ? MAX2(samp->max_lod, min_lod) : min_lod;
+         lod = CLAMP(lod, min_lod, max_lod);
       }
 
       const int max_rel = (int)(tex->last_level - tex->first_level);
@@ -1093,17 +1239,20 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
          swtnl_cube_face(s[q], t_coord[q], r[q], &sc, &tc, &face);
          if (tex->target == PIPE_TEXTURE_CUBE_ARRAY) {
             const float cube_coord = c0 ? c0[q] : 0.0f;
-            int cube_idx = CLAMP((int)floorf(cube_coord + 0.5f), 0,
-                                 MAX2((int)(tex->layers / 6) - 1, 0));
+            int cube_idx = (int)CLAMP(swtnl_floor_to_i64(cube_coord + 0.5f, NULL),
+                                      (int64_t)0,
+                                      (int64_t)MAX2((int)(tex->layers / 6) - 1, 0));
             layer = cube_idx * 6 + face;
          } else {
             layer = face;
          }
       } else if (tex->target == PIPE_TEXTURE_1D_ARRAY) {
-         layer = CLAMP((int)floorf(tc + 0.5f), 0, MAX2((int)tex->layers - 1, 0));
+         layer = (int)CLAMP(swtnl_floor_to_i64(tc + 0.5f, NULL), (int64_t)0,
+                            (int64_t)MAX2((int)tex->layers - 1, 0));
          tc = 0.0f;
       } else if (tex->target == PIPE_TEXTURE_2D_ARRAY) {
-         layer = CLAMP((int)floorf(rc + 0.5f), 0, MAX2((int)tex->layers - 1, 0));
+         layer = (int)CLAMP(swtnl_floor_to_i64(rc + 0.5f, NULL), (int64_t)0,
+                            (int64_t)MAX2((int)tex->layers - 1, 0));
       }
 
       float ref = 0.0f;
@@ -1129,8 +1278,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
          const int h = u_minify(tex->height0, lvl);
          float u = (unnorm ? sc : sc * w) - 0.5f;
          float v = (unnorm ? tc : tc * h) - 0.5f;
-         int ix0 = (int)floorf(u) + offset[0];
-         int iy0 = (int)floorf(v) + offset[1];
+         int64_t ix0 = swtnl_floor_to_i64(u, NULL) + offset[0];
+         int64_t iy0 = swtnl_floor_to_i64(v, NULL) + offset[1];
          bool bx0, bx1, by0, by1;
          int wx0 = swtnl_wrap_int(wrap_s, ix0, w, &bx0);
          int wx1 = swtnl_wrap_int(wrap_s, ix0 + 1, w, &bx1);
@@ -1156,9 +1305,11 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
       if (samp->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR && !is_int &&
           !unnorm) {
          const float clamped_lod = CLAMP(lod, 0.0f, (float)max_rel);
-         const int rel0 = CLAMP((int)floorf(clamped_lod), 0, max_rel);
+         float frac = 0.0f;
+         const int rel0 =
+            (int)CLAMP(swtnl_floor_to_i64(clamped_lod, &frac), (int64_t)0,
+                       (int64_t)max_rel);
          const int rel1 = MIN2(rel0 + 1, max_rel);
-         const float frac = clamped_lod - (float)rel0;
          uint32_t out0[4];
          swtnl_sample_level(tex, samp, tex->first_level + (unsigned)rel0,
                             sc, tc, rc, layer, offset, unnorm, shadow, linear,
@@ -1175,7 +1326,8 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
                memcpy(&rgba[c][q], &out0[c], sizeof(uint32_t));
          }
       } else {
-         const int rel0 = CLAMP((int)floorf(lod + 0.5f), 0, max_rel);
+         const int rel0 = (int)CLAMP(swtnl_floor_to_i64(lod + 0.5f, NULL),
+                                     (int64_t)0, (int64_t)max_rel);
          uint32_t out0[4];
          swtnl_sample_level(tex, samp, tex->first_level + (unsigned)rel0,
                             sc, tc, rc, layer, offset, unnorm, shadow, linear,
@@ -1199,8 +1351,10 @@ swtnl_tgsi_query_lod(const struct tgsi_sampler *sampler,
                      float lod[TGSI_QUAD_SIZE])
 {
    for (unsigned q = 0; q < TGSI_QUAD_SIZE; ++q) {
-      mipmap[q] = 0.0f;
-      lod[q] = 0.0f;
+      if (mipmap)
+         mipmap[q] = 0.0f;
+      if (lod)
+         lod[q] = 0.0f;
    }
 }
 
@@ -1957,9 +2111,16 @@ swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
       return false;
 
    const enum pipe_format format = view->format;
-   const unsigned bs = util_format_get_blocksize(format);
+   if (!swtnl_format_valid(format))
+      return false;
 
-   if (tex->target == PIPE_BUFFER || view->target == PIPE_BUFFER) {
+   const unsigned bs = util_format_get_blocksize(format);
+   const bool tex_is_buf = tex->target == PIPE_BUFFER;
+   const bool view_is_buf = view->target == PIPE_BUFFER;
+   if (tex_is_buf != view_is_buf)
+      return false;
+
+   if (tex_is_buf) {
       if (!bs)
          return false;
       const unsigned avail =
@@ -2064,7 +2225,7 @@ swtnl_map_texture(struct agx_context *ctx, mesa_shader_stage s, unsigned i,
          return false;
       }
       const unsigned rows = util_format_get_nblocksy(format, h);
-      const unsigned row_bytes = util_format_get_nblocksx(format, w) * bs;
+      const uint32_t row_bytes = row_stride[l];
       if (row_bytes > transfer->stride) {
          pctx->texture_unmap(pctx, transfer);
          free(data);
@@ -2211,6 +2372,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    memset(&r->vinfo, 0, sizeof(r->vinfo));
    int pos = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
    draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(pos, 0));
+   uint64_t emitted_slots = 0;
    u_foreach_bit64(slot, slots) {
       if (r->vinfo.num_attribs >= ARRAY_SIZE(r->vinfo.attrib))
          break;
@@ -2218,18 +2380,21 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       tgsi_get_gl_varying_semantic(slot, true, &name, &index);
       int out = draw_find_shader_output(draw, name, index);
       draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(out, 0));
+      emitted_slots |= BITFIELD64_BIT(slot);
    }
+   bool emitted_psiz = false;
    if (points && r->vinfo.num_attribs < ARRAY_SIZE(r->vinfo.attrib)) {
       int psiz = draw_find_shader_output(draw, TGSI_SEMANTIC_PSIZE, 0);
       if (psiz >= 0)
          draw_emit_vertex_attr(&r->vinfo, EMIT_1F, psiz);
       else
          draw_emit_vertex_attr(&r->vinfo, EMIT_1F_PSIZE, 0);
+      emitted_psiz = true;
    }
    draw_compute_vertex_size(&r->vinfo);
    /* Every attribute but the point size is a vec4 at 16 * i. */
-   r->slots = slots;
-   r->psiz = points;
+   r->slots = emitted_slots;
+   r->psiz = emitted_psiz;
    r->layer_attrib = -1;
    if (ctx->g17g_layered_fb &&
        r->vinfo.num_attribs < ARRAY_SIZE(r->vinfo.attrib)) {
