@@ -1648,6 +1648,15 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       hk_sync_assign_submit_slots(cmd);
 
    hk_cmd_print_upload_stats(cmd);
+
+   /* vkEndCommandBuffer is where the application learns of a recording
+    * error, long after the command that caused it: name the site. */
+   if (vk_command_buffer_has_error(&cmd->vk) && cmd->vk.record_result_file) {
+      mesa_loge("hk: vkEndCommandBuffer fails with %s, set at %s:%d",
+                vk_Result_to_str(cmd->vk.record_result),
+                cmd->vk.record_result_file, cmd->vk.record_result_line);
+   }
+
    VkResult res = vk_command_buffer_end(&cmd->vk);
    if (res == VK_SUCCESS)
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
