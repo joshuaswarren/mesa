@@ -10528,7 +10528,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          }
       }
 
-      /* M5 converts the low byte of a half register to f32 directly. Byte 0
+      /* AGX3B/AGX3C convert the low byte of a half register to f32 directly. Byte 0
        * or 2 of a word, as a packed RGBA8 pixel or GLSL unpack8() is unpacked,
        * is the low byte of its low or high half: no mask or shift. Bytes 1 and
        * 3 take a 16-bit shift of their half. All four read only the halves, so
@@ -10658,8 +10658,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
                high_byte = nir_scalar_as_uint(idx) & 1;
             }
          }
-         if (half >= 0 && word.def->bit_size == 32 && !nir_scalar_is_const(word) &&
-             (!high_byte || u2f32_byte_agx3c)) {
+         if (half >= 0 && word.def->bit_size == 32 && !nir_scalar_is_const(word)) {
             agx_index h;
             nir_scalar narrow = {0};
             if (nir_scalar_is_alu(word) &&
