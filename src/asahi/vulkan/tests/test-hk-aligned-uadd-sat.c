@@ -836,6 +836,91 @@ test_merge_const_offset_ssbo_immediates(void)
    ralloc_free(b.shader);
 }
 
+/* Two-term 2D/grid offsets such as ((row * stride) + col) << 4 and
+ * (row << 6) + (col << 4) treat the sum as an opaque base term so all four
+ * words merge into one vec4 load_global with one shared usub_sat bound, while
+ * an unaligned two-term sum without no-wrap proof stays unmerged. */
+static void
+test_merge_2d_index_record(void)
+{
+   for (unsigned mode = 0; mode < 2; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_2d_record");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *row = make_input_u32(&b, 8);
+      nir_def *stride = make_input_u32(&b, 12);
+      nir_def *col = make_input_u32(&b, 16);
+      nir_def *size = make_input_u32(&b, 20);
+      nir_def *x = mode == 0
+         ? nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, row, stride), col), 4)
+         : nir_iadd(&b, nir_ishl_imm(&b, row, 6), nir_ishl_imm(&b, col, 4));
+
+      nir_def *w[4];
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *off = k ? nir_uadd_sat(&b, x, nir_imm_int(&b, 4u * k)) : x;
+         w[k] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = 4,
+                                        .access = ACCESS_CAN_REORDER);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, w[0], w[1], w[2], w[3]));
+
+      bool lowered = false, merged = false;
+      NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(lowered && merged);
+      nir_validate_shader(b.shader, "merge_2d_record");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.bounds_agx == 4);
+      CHECK(c.uadd_sat == 0);
+      CHECK(c.usub_sat == 1);
+
+      nir_intrinsic_instr *st = find_store_at(b.shader, 0x200000000ull);
+      CHECK(st);
+      nir_scalar rem0 = nir_scalar_chase_alu_src(nir_scalar_resolved(st->src[0].ssa, 0), 2);
+      for (unsigned j = 0; j < 4; j++) {
+         nir_scalar lane = nir_scalar_resolved(st->src[0].ssa, j);
+         CHECK(nir_scalar_is_alu(lane) &&
+               nir_scalar_alu_op(lane) == nir_op_bounds_agx);
+         CHECK(nir_scalar_as_uint(nir_scalar_chase_alu_src(lane, 1)) == 4u * (j + 1));
+         CHECK(nir_scalar_equal(nir_scalar_chase_alu_src(lane, 2), rem0));
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Unaligned two-term sum without no-wrap proof must stay unmerged. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "merge_2d_unaligned");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *row = make_input_u32(&b, 8);
+   nir_def *col = make_input_u32(&b, 12);
+   nir_def *size = make_input_u32(&b, 16);
+   nir_def *x = nir_iadd(&b, row, col);
+   nir_def *l0 = nir_load_global_bounded(&b, 1, 32, base, x, size,
+                                         .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   nir_def *l1 = nir_load_global_bounded(&b, 1, 32, base,
+                                         nir_iadd_imm(&b, x, 4), size,
+                                         .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   store_at(&b, 0x200000000ull, nir_vec2(&b, l0, l1));
+
+   bool merged = false;
+   NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+   CHECK(!merged);
+   nir_validate_shader(b.shader, "merge_2d_unaligned");
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_bounded == 2);
+   CHECK(c.load_global == 0);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -853,5 +938,6 @@ main(void)
    test_merge_record_field_succeeds();
    test_merge_multi_unit_shared_rem();
    test_merge_const_offset_ssbo_immediates();
+   test_merge_2d_index_record();
    return 0;
 }
