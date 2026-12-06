@@ -314,6 +314,37 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_m5_xfb_cpu_test = executable(
+    'asahi-m5-xfb-cpu',
+    files('tests/test-agx-xfb-cpu.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g17s', 'g17s-kernel']
+    test(
+      'asahi-' + chip + '-m5-xfb-cpu',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_xfb_cpu_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_m5_swtnl_xfb_test = executable(
     'asahi-m5-swtnl-xfb',
     files('tests/test-agx-m5-swtnl-xfb.c'),
