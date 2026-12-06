@@ -382,8 +382,9 @@ static bool
 sim_defined_before_loop(nir_src *src, void *data)
 {
    struct licm_sim *sim = data;
-   return sim->def_block[src->ssa->index] <=
-          nir_loop_predecessor_block(sim->loop)->index;
+   nir_block *pre = nir_loop_predecessor_block(sim->loop);
+   nir_block *def_blk = sim->blocks[sim->def_block[src->ssa->index]].block;
+   return def_blk->index <= pre->index && nir_block_dominates(def_blk, pre);
 }
 
 /* Pure, non-faulting instructions safe to hoist out of unconditional direct
@@ -507,9 +508,26 @@ loop_preheader_is_reachable(nir_loop *loop)
 }
 
 static bool
+src_dominates_block(nir_src *src, void *data)
+{
+   nir_block *target = data;
+   return nir_block_dominates(nir_def_block(src->ssa), target);
+}
+
+static bool
+instr_safe_for_licm_hoist(nir_instr *instr, nir_loop *loop)
+{
+   if (!loop_preheader_is_reachable(loop) ||
+       nir_block_is_unreachable(instr->block))
+      return false;
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   return nir_foreach_src(instr, src_dominates_block, pre);
+}
+
+static bool
 agx2_integer_licm_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
 {
-   if (!loop_preheader_is_reachable(loop))
+   if (!instr_safe_for_licm_hoist(instr, loop))
       return false;
    return block_is_direct_loop_body(instr->block, loop) &&
           agx2_integer_invariant(instr);
@@ -684,7 +702,7 @@ loop_has_direct_body_sfu(nir_loop *loop)
 static bool
 agx_licm_filter_all(nir_instr *instr, nir_loop *loop, bool dominates_exit)
 {
-   if (!loop_preheader_is_reachable(loop))
+   if (!instr_safe_for_licm_hoist(instr, loop))
       return false;
    if (dominates_exit)
       return true;
@@ -789,7 +807,7 @@ static bool
 agx_licm_filter_const_load(nir_instr *instr, nir_loop *loop,
                            bool dominates_exit)
 {
-   if (!loop_preheader_is_reachable(loop))
+   if (!instr_safe_for_licm_hoist(instr, loop))
       return false;
    if (dominates_exit)
       return true;
@@ -799,7 +817,7 @@ agx_licm_filter_const_load(nir_instr *instr, nir_loop *loop,
 static bool
 agx_licm_filter_sfu(nir_instr *instr, nir_loop *loop, bool dominates_exit)
 {
-   if (!loop_preheader_is_reachable(loop))
+   if (!instr_safe_for_licm_hoist(instr, loop))
       return false;
    if (dominates_exit)
       return true;
@@ -930,7 +948,7 @@ sim_visit_cf_list(struct exec_list *list, struct licm_sim *sim)
          }
 
          nir_block *block = nir_cf_node_as_block(node);
-         if (sim->loop) {
+         if (sim->loop && !nir_block_is_unreachable(block)) {
             const bool dom_exit =
                nir_block_dominates(block, nir_loop_successor_block(sim->loop));
             if (dom_exit || sim->spec_mode != LICM_SPEC_NONE) {
@@ -1430,21 +1448,49 @@ agx_nir_reassociate_loop_invariant_eq(nir_shader *shader)
 }
 
 static bool
-cf_list_has_jump_preheader_loop(struct exec_list *list)
+loop_has_unreachable_block_with_non_dom_src(nir_loop *loop)
+{
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      if (!nir_block_is_unreachable(block))
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const ||
+             instr->type == nir_instr_type_undef ||
+             instr->type == nir_instr_type_phi ||
+             instr->type == nir_instr_type_jump)
+            continue;
+         if (!nir_foreach_src(instr, src_dominates_block, pre))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+cf_list_has_unsafe_preheader_loop(struct exec_list *list, bool check_unreach_srcs)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         if (nir_loop_has_back_edge(loop) &&
-             nir_block_ends_in_jump(nir_loop_predecessor_block(loop)))
-            return true;
-         if (cf_list_has_jump_preheader_loop(&loop->body) ||
-             cf_list_has_jump_preheader_loop(&loop->continue_list))
+         if (nir_loop_has_back_edge(loop)) {
+            if (!loop_preheader_is_reachable(loop))
+               return true;
+            if (check_unreach_srcs &&
+                loop_has_unreachable_block_with_non_dom_src(loop))
+               return true;
+         }
+         if (cf_list_has_unsafe_preheader_loop(&loop->body,
+                                               check_unreach_srcs) ||
+             cf_list_has_unsafe_preheader_loop(&loop->continue_list,
+                                               check_unreach_srcs))
             return true;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_has_jump_preheader_loop(&nif->then_list) ||
-             cf_list_has_jump_preheader_loop(&nif->else_list))
+         if (cf_list_has_unsafe_preheader_loop(&nif->then_list,
+                                               check_unreach_srcs) ||
+             cf_list_has_unsafe_preheader_loop(&nif->else_list,
+                                               check_unreach_srcs))
             return true;
       }
    }
@@ -1461,14 +1507,15 @@ simulate_shader_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute,
    nir_foreach_function_impl(impl, shader) {
       if (!cf_list_has_loop(&impl->body))
          continue;
-      if (cf_list_has_jump_preheader_loop(&impl->body)) {
-         *any_hoist_out = false;
-         return false;
-      }
 
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance |
                                     nir_metadata_live_defs);
+      if (cf_list_has_unsafe_preheader_loop(&impl->body,
+                                            spec_mode == LICM_SPEC_NONE)) {
+         *any_hoist_out = false;
+         return false;
+      }
 
       void *mem_ctx = ralloc_context(NULL);
       BITSET_DECLARE(stack_live, 4096);

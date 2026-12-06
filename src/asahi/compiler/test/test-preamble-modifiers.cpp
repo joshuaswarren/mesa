@@ -478,3 +478,105 @@ TEST(PreambleModifiers, SinkPastLoopsUnreachableAfterRefused)
    nir_validate_shader(b.shader, "sink past loops unreachable after post");
    ralloc_free(b.shader);
 }
+
+/* An unreachable block inside a live loop may legally reference an SSA value
+ * defined in an earlier non-dominating sibling branch (dominance holds
+ * vacuously for unreachable blocks). agx_nir_opt_licm must never hoist such an
+ * instruction into the live loop preheader where its source does not dominate. */
+TEST(PreambleModifiers, LicmUnreachableBodyBlockDoesNotViolateDominance)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "licm unreachable body block dominance");
+
+      nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+      nir_def *cond = nir_ine_imm(&b, wgid, 0);
+      nir_def *inv = NULL;
+      nir_push_if(&b, cond);
+      inv = nir_iadd_imm(&b, wgid, 7);
+      nir_pop_if(&b, NULL);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_loop_add_continue_construct(loop);
+      if (mode == 0) {
+         nir_push_if(&b, nir_ieq_imm(&b, wgid, 1));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+
+      /* Live hoistable op so LICM runs on the loop. */
+      nir_def *live_inv = nir_imul(&b, wgid, wgid);
+      nir_intrinsic_instr *lst =
+         nir_store_global(&b, live_inv, nir_imm_int64(&b, 0x1000));
+      nir_intrinsic_set_align(lst, 4, 0);
+      nir_intrinsic_set_write_mask(lst, 1);
+
+      /* Both arms continue, leaving the trailing block inside the loop
+       * unreachable while the loop preheader itself is reachable. */
+      nir_push_if(&b, nir_ieq_imm(&b, wgid, 2));
+      nir_jump(&b, nir_jump_continue);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_continue);
+      nir_pop_if(&b, NULL);
+
+      nir_def *bad = nir_imul(&b, inv, inv);
+      nir_intrinsic_instr *dst =
+         nir_store_global(&b, bad, nir_imm_int64(&b, 0x2000));
+      nir_intrinsic_set_align(dst, 4, 0);
+      nir_intrinsic_set_write_mask(dst, 1);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "licm unreachable body setup");
+
+      (void)agx_nir_opt_licm(b.shader, 64, false);
+      nir_validate_shader(b.shader, "licm unreachable body post");
+      ralloc_free(b.shader);
+   }
+}
+
+/* A shader containing both a live loop and a dead loop whose preheader is
+ * unreachable (non-jump, after if/else both returning) must be skipped cleanly
+ * rather than letting nir_opt_licm hoist out of the dead loop. */
+TEST(PreambleModifiers, LicmLiveLoopWithDeadUnreachablePreheaderLoopRefused)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "licm live plus dead unreachable preheader loop");
+
+   nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+
+   /* Live loop with hoistable invariant. */
+   nir_loop *live_loop = nir_push_loop(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, wgid, 1));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *live_inv = nir_imul(&b, wgid, wgid);
+   nir_intrinsic_instr *lst =
+      nir_store_global(&b, live_inv, nir_imm_int64(&b, 0x1000));
+   nir_intrinsic_set_align(lst, 4, 0);
+   nir_intrinsic_set_write_mask(lst, 1);
+   nir_pop_loop(&b, live_loop);
+
+   /* Both branches return, leaving the merge block unreachable (non-jump). */
+   nir_push_if(&b, nir_ine_imm(&b, wgid, 0));
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+
+   nir_loop *dead_loop = nir_push_loop(&b);
+   nir_def *dead_inv = nir_iadd_imm(&b, wgid, 13);
+   nir_intrinsic_instr *dst =
+      nir_store_global(&b, dead_inv, nir_imm_int64(&b, 0x2000));
+   nir_intrinsic_set_align(dst, 4, 0);
+   nir_intrinsic_set_write_mask(dst, 1);
+   nir_pop_loop(&b, dead_loop);
+
+   nir_validate_shader(b.shader, "licm dead unreachable preheader setup");
+
+   EXPECT_FALSE(agx_nir_opt_licm(b.shader, 64, false));
+   nir_validate_shader(b.shader, "licm dead unreachable preheader post");
+   ralloc_free(b.shader);
+}
