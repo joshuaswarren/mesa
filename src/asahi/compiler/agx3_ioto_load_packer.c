@@ -131,9 +131,12 @@ pack_absolute_load(void *context, enum agx_chip chip,
    if (packer == NULL || record == NULL || signal_slot == NULL ||
        packer->chip != chip || !direct_load_registers_ok(load) ||
        spans_overlap(record, sizeof(*record), load, sizeof(*load)) ||
+       spans_overlap(record, sizeof(*record), packer, sizeof(*packer)) ||
        spans_overlap(record, sizeof(*record), signal_slot,
                      sizeof(*signal_slot)) ||
-       spans_overlap(load, sizeof(*load), signal_slot, sizeof(*signal_slot)))
+       spans_overlap(load, sizeof(*load), signal_slot, sizeof(*signal_slot)) ||
+       spans_overlap(packer, sizeof(*packer), signal_slot,
+                     sizeof(*signal_slot)))
       return false;
 
    const uint8_t mask = (uint8_t)((1u << load->count_dwords) - 1u);
@@ -327,7 +330,14 @@ pack_absolute_copy(void *context, enum agx_chip chip,
    if (packer == NULL || record == NULL || packer->chip != chip ||
        !direct_load_registers_ok(load) || dword >= load->count_dwords ||
        lane_code == 0 || lane_code > 3 ||
-       spans_overlap(record, sizeof(*record), load, sizeof(*load)))
+       spans_overlap(record, sizeof(*record), load, sizeof(*load)) ||
+       spans_overlap(record, sizeof(*record), packer, sizeof(*packer)) ||
+       spans_overlap(packer, sizeof(*packer), load, sizeof(*load)) ||
+       (packer->cprog_inputs != NULL &&
+        (spans_overlap(record, sizeof(*record), packer->cprog_inputs,
+                       sizeof(*packer->cprog_inputs)) ||
+         spans_overlap(packer, sizeof(*packer), packer->cprog_inputs,
+                       sizeof(*packer->cprog_inputs)))))
       return false;
 
    uint16_t destination_half, source_half;
@@ -382,7 +392,9 @@ pack_cprog_copy(void *context, enum agx_chip chip,
        dword >= 4 || !direct_load_registers_ok(load) ||
        spans_overlap(records, 2u * sizeof(*records), count, sizeof(*count)) ||
        spans_overlap(records, 2u * sizeof(*records), load, sizeof(*load)) ||
-       spans_overlap(count, sizeof(*count), load, sizeof(*load)))
+       spans_overlap(records, 2u * sizeof(*records), packer, sizeof(*packer)) ||
+       spans_overlap(count, sizeof(*count), load, sizeof(*load)) ||
+       spans_overlap(count, sizeof(*count), packer, sizeof(*packer)))
       return false;
    unsigned tps = load->cprog_input_tps_half;
    for (unsigned h = 0; h < 2u * dword; ++h)
@@ -419,7 +431,12 @@ cprog_copy_bound(void *context, enum agx_chip chip,
 {
    const struct agx3_ioto_load_packer *packer = context;
    if (packer == NULL || packer->chip != chip || bytes == NULL ||
-       !direct_load_registers_ok(load))
+       !direct_load_registers_ok(load) ||
+       spans_overlap(bytes, sizeof(*bytes), load, sizeof(*load)) ||
+       spans_overlap(bytes, sizeof(*bytes), packer, sizeof(*packer)) ||
+       (packer->cprog_inputs != NULL &&
+        spans_overlap(bytes, sizeof(*bytes), packer->cprog_inputs,
+                      sizeof(*packer->cprog_inputs))))
       return false;
 
    /* Keep ordinary uniform uploads independent of the preamble input mask. */
@@ -452,7 +469,14 @@ pack_cprog_copies(void *context, enum agx_chip chip,
        count == NULL || !cprog_lanes(packer, load, dword, &mask, &offset) ||
        spans_overlap(records, 2u * sizeof(*records), count, sizeof(*count)) ||
        spans_overlap(records, 2u * sizeof(*records), load, sizeof(*load)) ||
+       spans_overlap(records, 2u * sizeof(*records), packer, sizeof(*packer)) ||
        spans_overlap(count, sizeof(*count), load, sizeof(*load)) ||
+       spans_overlap(count, sizeof(*count), packer, sizeof(*packer)) ||
+       (packer->cprog_inputs != NULL &&
+        (spans_overlap(records, 2u * sizeof(*records), packer->cprog_inputs,
+                       sizeof(*packer->cprog_inputs)) ||
+         spans_overlap(count, sizeof(*count), packer->cprog_inputs,
+                       sizeof(*packer->cprog_inputs)))) ||
        !add_half(load->data.half, 2u * dword, &source))
       return false;
    if (mask == 0) {

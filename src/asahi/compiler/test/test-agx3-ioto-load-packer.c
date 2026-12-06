@@ -893,7 +893,7 @@ test_indirect_uniform_range_transactional_and_aliasing(void)
    CHECK(written == 0x12345678u);
    CHECK(memcmp(&alias_in, alias_before, sizeof(alias_before)) == 0);
 
-   uint8_t alias_wbuf[256], alias_wbefore[256];
+   _Alignas(size_t) uint8_t alias_wbuf[256], alias_wbefore[256];
    memset(alias_wbuf, 0x6b, sizeof(alias_wbuf));
    memcpy(alias_wbefore, alias_wbuf, sizeof(alias_wbuf));
    size_t *aliased_written = (size_t *)(void *)(alias_wbuf + 16);
@@ -1004,6 +1004,79 @@ test_callback_transactional_aliasing_and_tail_zeroing(void)
    CHECK(agx3_ioto_pack_cprog_copy(AGX_CHIP_G17P, &adj_copy.desc,
                                    &adj_copy.out));
    CHECK(adj_copy.out.length == 10 && adj_copy.out.written_bytes == 4);
+
+   /* Negative controls: packer / cprog_inputs / bytes aliasing across all
+    * agx_ioto_load_emit_ops callbacks must fail closed without mutation. */
+   const struct agx_ioto_cprog_inputs cprog_in = {
+      .known = true,
+      .uniform_halfs = {UINT64_C(0x3) << 20},
+   };
+   union {
+      struct agx3_ioto_load_packer packer;
+      struct agx_ioto_load_raw_record raw[2];
+      size_t bytes;
+      uint8_t u8;
+   } alias_pkt;
+   memset(&alias_pkt, 0, sizeof(alias_pkt));
+   CHECK(agx3_ioto_load_packer_init(&alias_pkt.packer, AGX_CHIP_G17P));
+   alias_pkt.packer.cprog_inputs = &cprog_in;
+   agx3_ioto_load_packer_ops(&alias_pkt.packer, &ops);
+   uint8_t pkt_before[sizeof(alias_pkt)];
+   memcpy(pkt_before, &alias_pkt, sizeof(pkt_before));
+
+   struct agx_ioto_inflight_load ok_load = absolute_record(0);
+   ok_load.cprog_input_mask = 0x3;
+   ok_load.cprog_input_tps_half = 8;
+   uint8_t out_slot = 0x55, out_cnt = 0x66;
+   struct agx_ioto_load_raw_record out_recs[2];
+   memset(out_recs, 0xaa, sizeof(out_recs));
+
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &ok_load, &alias_pkt.raw[0],
+                        &out_slot));
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &ok_load, &out_recs[0],
+                        &alias_pkt.u8));
+   CHECK(!ops.pack_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, 3,
+                        &alias_pkt.raw[0]));
+   CHECK(!ops.pack_cprog_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                              alias_pkt.raw, &out_cnt));
+   CHECK(!ops.pack_cprog_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, out_recs,
+                              &alias_pkt.u8));
+   CHECK(!ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                               &alias_pkt.bytes));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                alias_pkt.raw, &out_cnt));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                out_recs, &alias_pkt.u8));
+   CHECK(memcmp(&alias_pkt, pkt_before, sizeof(pkt_before)) == 0);
+
+   union {
+      struct agx_ioto_cprog_inputs inputs;
+      struct agx_ioto_load_raw_record raw[2];
+      size_t bytes;
+      uint8_t u8;
+   } alias_cp;
+   memset(&alias_cp, 0, sizeof(alias_cp));
+   alias_cp.inputs = cprog_in;
+   uint8_t cp_before[sizeof(alias_cp)];
+   memcpy(cp_before, &alias_cp, sizeof(cp_before));
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+   packer.cprog_inputs = &alias_cp.inputs;
+   agx3_ioto_load_packer_ops(&packer, &ops);
+   CHECK(!ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                               &alias_cp.bytes));
+   CHECK(!ops.pack_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, 3,
+                        &alias_cp.raw[0]));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                alias_cp.raw, &out_cnt));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                out_recs, &alias_cp.u8));
+   CHECK(memcmp(&alias_cp, cp_before, sizeof(cp_before)) == 0);
+
+   /* Positive control: non-aliased extra_copy_bound succeeds cleanly. */
+   size_t bound_bytes = 0;
+   CHECK(ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                              &bound_bytes));
+   CHECK(bound_bytes > 0);
    return true;
 }
 
