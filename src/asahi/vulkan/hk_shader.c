@@ -1454,11 +1454,17 @@ m5_bounded_offset(nir_scalar s, unsigned depth)
    if (depth && is_op(s, nir_op_iadd)) {
       struct m5_bounded_offset x = m5_bounded_offset(nir_scalar_chase_alu_src(s, 0), depth - 1);
       struct m5_bounded_offset y = m5_bounded_offset(nir_scalar_chase_alu_src(s, 1), depth - 1);
-      if (!x.valid || !y.valid || (x.term.def && y.term.def))
-         return (struct m5_bounded_offset){0};
-      return (struct m5_bounded_offset){.term = x.term.def ? x.term : y.term,
-         .constant = x.constant + y.constant,
-         .scale = x.term.def ? x.scale : y.scale, .valid = true};
+      if (x.valid && y.valid && !(x.term.def && y.term.def)) {
+         return (struct m5_bounded_offset){
+            .term = x.term.def ? x.term : y.term,
+            .constant = x.constant + y.constant,
+            .scale = x.term.def ? x.scale : y.scale,
+            .valid = true,
+         };
+      }
+      /* Two variable terms (e.g. row * stride + col): keep the sum itself as
+       * an opaque term so outer scales/shifts/constant offsets still match. */
+      return (struct m5_bounded_offset){.term = s, .scale = 1, .valid = true};
    }
    if (depth && is_op(s, nir_op_ior)) {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
