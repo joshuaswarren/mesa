@@ -71,6 +71,9 @@ hk_pack_cdm_terminate(enum agx_chip chip,
    static_assert(AGX3_CDM_STREAM_TERMINATE_SIZE <= HK_PACK_CDM_TERMINATE_MAX,
                  "AGX3 CDM terminate fits in HK_PACK_CDM_TERMINATE_MAX");
 
+   if (!out)
+      return 0;
+
    switch (agx_chip_command_stream_generation(chip)) {
    case AGX_CS_GENERATION_AGX2: {
       uint32_t words[HK_PACK_CDM_TERMINATE_MAX / sizeof(uint32_t)];
@@ -94,6 +97,9 @@ hk_pack_cdm_terminate(enum agx_chip chip,
 enum hk_pack_boundary
 hk_pack_boundary(const struct hk_device *dev)
 {
+   if (!dev)
+      return HK_PACK_BOUNDARY_NONE;
+
    const enum agx_chip chip = dev->dev.chip;
    if (agx_chip_g17_m5(chip)) {
       return (dev->dev.params.features &
@@ -126,6 +132,8 @@ hk_pack_admits_strong_tail(enum hk_pack_boundary boundary)
 static bool
 hk_pack_parse_bool(const char *opt, bool dfault)
 {
+   if (!opt)
+      return dfault;
    if (!strcasecmp(opt, "off"))
       return false;
    if (!strcasecmp(opt, "on"))
@@ -199,6 +207,9 @@ const struct hk_cs *
 hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
                    const uint8_t *terminate, bool atomics)
 {
+   if (!dev || !cmd || !terminate)
+      return NULL;
+
    const enum hk_pack_boundary boundary = hk_pack_boundary(dev);
    if (boundary == HK_PACK_BOUNDARY_NONE)
       return NULL;
@@ -242,9 +253,10 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
       return NULL;
 
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
+   const uint8_t *start = (const uint8_t *)cs->start;
    const uint8_t *end = (const uint8_t *)cs->current;
-   if (!terminate_size ||
-       end - (const uint8_t *)cs->start <= (ptrdiff_t)terminate_size)
+   if (!terminate_size || !start || !end || end <= start ||
+       (size_t)(end - start) <= terminate_size)
       return NULL;
    end -= terminate_size;
    if (memcmp(end, terminate, terminate_size))
@@ -291,7 +303,7 @@ hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
 {
    /* Loop budgets change with completed GPU work. Leave those recordings on
     * the ordinary packing path so each submission uses the current budget. */
-   if (!list_is_singular(&cmd->control_streams))
+   if (!cmd || !list_is_singular(&cmd->control_streams))
       return false;
 
    const struct hk_cs *cs =
@@ -334,14 +346,18 @@ hk_pack_describe_submit(struct hk_pack_member *members,
                         struct hk_cmd_buffer *const *cmds, unsigned n,
                         const uint8_t *terminate, bool atomics)
 {
+   if (!dev || !sync || !terminate || (n && (!members || !cmds)))
+      return 0;
+
    unsigned eligible = 0;
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
    uint8_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
       const struct hk_cs *cs =
-         hk_pack_run_member(dev, cmds[i], terminate, atomics);
+         cmds[i] ? hk_pack_run_member(dev, cmds[i], terminate, atomics) : NULL;
       hk_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size);
-      render_kinds |= hk_sync_cmd_kinds(cmds[i], HK_SYNC_VDM);
+      if (cmds[i])
+         render_kinds |= hk_sync_cmd_kinds(cmds[i], HK_SYNC_VDM);
       eligible += cs != NULL;
    }
    return eligible;
@@ -373,6 +389,7 @@ hk_pack_within_bounds(const struct hk_pack_member *m,
           m_threads <= HK_PACK_MAX_THREADS &&
           m_work <= max_work &&
           (!cs->pack_loops || m->obs_ns <= HK_PACK_MAX_OBS_NS) &&
+          limits->overhead <= UINT32_MAX &&
           m->bytes <= UINT32_MAX - limits->overhead &&
           cs->compute_resources.size <= UINT16_MAX &&
           cs->compute_attachments.count <= limits->max_attachments;
@@ -399,6 +416,13 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
              const struct hk_pack_limits *limits, struct hk_pack_run *runs,
              unsigned *packed_members, size_t *total)
 {
+   if (packed_members)
+      *packed_members = 0;
+   if (total)
+      *total = 0;
+   if (!limits || !runs || !packed_members || !total || (n && !members))
+      return 0;
+
    unsigned run_count = 0;
    struct hk_pack_run run = {0};
    uint64_t dispatches = 0, threads = 0, work = 0;
@@ -416,9 +440,6 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
    bool run_intersector = false;
    uint32_t run_max_workgroup = 0;
    uint64_t obs_ns = 0;
-
-   *packed_members = 0;
-   *total = 0;
 
    for (unsigned i = 0; i <= n; ++i) {
       const struct hk_pack_member *m = i < n ? &members[i] : NULL;
@@ -442,6 +463,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          dispatches + cs->stats.cmds <= max_dispatches &&
          m_threads <= HK_PACK_MAX_THREADS - threads &&
          m_work <= max_work - work &&
+         limits->overhead <= UINT32_MAX &&
+         run.bytes <= UINT32_MAX - limits->overhead &&
          m->bytes <= UINT32_MAX - limits->overhead - run.bytes &&
          cs->compute_resources.size <= UINT16_MAX - resources &&
          cs->compute_attachments.count <=
@@ -471,11 +494,17 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
 
       /* Close the open run; a single member stays an ordinary command. */
       if (run.count >= 2) {
-         run.offset = *total;
-         run.bytes += limits->overhead;
-         *total = ALIGN_POT(*total + run.bytes, 1024);
-         runs[run_count++] = run;
-         *packed_members += run.count;
+         size_t run_total = 0;
+         size_t next_total = 0;
+         if (!__builtin_add_overflow(run.bytes, limits->overhead, &run_total) &&
+             !__builtin_add_overflow(*total, run_total, &next_total) &&
+             next_total <= SIZE_MAX - 1023u) {
+            run.offset = *total;
+            run.bytes = run_total;
+            *total = ALIGN_POT(next_total, 1024);
+            runs[run_count++] = run;
+            *packed_members += run.count;
+         }
       }
       run = (struct hk_pack_run){0};
       dispatches = threads = work = 0;
@@ -514,6 +543,9 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     struct hk_device *dev, uint8_t *start, uint64_t addr,
                     size_t bytes, bool visible_completion)
 {
+   if (!cmd || !cs || !dev)
+      return;
+
    /* Preserve dynarray backing allocations at the tail of hk_cs across
     * submissions and reset only the CDM prefix and synchronization state,
     * avoiding per-submit heap traffic and zeroing unused graphics state. */
@@ -549,6 +581,9 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                     const struct hk_cs *item, bool last,
                     uint8_t *preceding_kinds)
 {
+   if (!packet || !cs || !source || !item || !preceding_kinds)
+      return;
+
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -587,6 +622,9 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 void
 hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs)
 {
+   if (!packet || !cs)
+      return;
+
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][HK_SYNC_CDM] = cs;
    packet->sync.last_any[HK_SYNC_CDM] = cs;
@@ -596,6 +634,9 @@ void
 hk_pack_relocate_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                       const struct hk_cs *old_cs)
 {
+   if (!packet || !cs || !old_cs)
+      return;
+
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (packet->sync.last_any[sq] == old_cs)
          packet->sync.last_any[sq] = cs;
@@ -613,6 +654,8 @@ hk_pack_relocate_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 bool
 hk_pack_add_bo(struct util_dynarray *bos, struct agx_bo *bo)
 {
+   if (!bos)
+      return false;
    if (!bo)
       return true;
    util_dynarray_foreach(bos, struct agx_bo *, it) {
@@ -655,7 +698,8 @@ hk_pack_account_dispatch_work_eff_limit(uint64_t threads, uint64_t instrs,
       work = UINT64_MAX;
 
    if (!has_loops) {
-      *work_out = work;
+      if (work_out)
+         *work_out = work;
       return false;
    }
 
@@ -663,14 +707,17 @@ hk_pack_account_dispatch_work_eff_limit(uint64_t threads, uint64_t instrs,
       uint64_t bounded = 0;
       if (!__builtin_mul_overflow(threads, eff_instrs, &bounded) &&
           bounded <= max_work) {
-         *work_out = bounded;
+         if (work_out)
+            *work_out = bounded;
          return false;
       }
-      *work_out = UINT64_MAX;
+      if (work_out)
+         *work_out = UINT64_MAX;
       return true;
    }
 
-   *work_out = work;
+   if (work_out)
+      *work_out = work;
    return true;
 }
 
@@ -695,7 +742,8 @@ hk_pack_account_dispatch_work_limit(uint64_t threads, uint64_t instrs,
 
    uint64_t eff_instrs = 0;
    if (__builtin_mul_overflow(instrs, loop_bound, &eff_instrs)) {
-      *work_out = UINT64_MAX;
+      if (work_out)
+         *work_out = UINT64_MAX;
       return true;
    }
    return hk_pack_account_dispatch_work_eff_limit(
@@ -750,6 +798,12 @@ hk_pack_fusion_fits_run(uint64_t run_work, unsigned run_loops,
 }
 
 static bool
+hk_pack_interval_valid(const struct hk_pack_interval *iv)
+{
+   return iv && iv->handle && iv->start < iv->end;
+}
+
+static bool
 hk_pack_interval_overlaps(const struct hk_pack_interval *a,
                           const struct hk_pack_interval *b)
 {
@@ -762,7 +816,12 @@ hk_pack_hazard_add_interval(struct hk_pack_interval *list, uint8_t *count,
 {
    if (*unknown)
       return;
-   if (!iv->handle || iv->start >= iv->end) {
+   if (*count > HK_PACK_HAZARD_MAX_INTERVALS) {
+      *count = 0;
+      *unknown = true;
+      return;
+   }
+   if (!hk_pack_interval_valid(iv)) {
       *unknown = true;
       return;
    }
@@ -786,6 +845,8 @@ hk_pack_hazard_add_interval(struct hk_pack_interval *list, uint8_t *count,
 void
 hk_pack_hazard_reset_all(struct hk_pack_hazard_state *st)
 {
+   if (!st)
+      return;
    st->num_dirty_writes = 0;
    st->num_dirty_reads = 0;
    st->write_unknown = false;
@@ -797,11 +858,14 @@ hk_pack_hazard_record(struct hk_pack_hazard_state *st,
                       const struct hk_pack_footprint *fp,
                       bool strong_flushed)
 {
+   if (!st)
+      return;
    if (strong_flushed) {
       hk_pack_hazard_reset_all(st);
       return;
    }
-   if (!fp || !fp->known) {
+   if (!fp || !fp->known || fp->num_writes > HK_PACK_FOOTPRINT_MAX_WRITES ||
+       fp->num_reads > HK_PACK_FOOTPRINT_MAX_READS) {
       st->write_unknown = true;
       st->read_unknown = true;
       return;
@@ -819,12 +883,34 @@ hk_pack_hazard_decide(struct hk_pack_hazard_state *st,
                       const struct hk_pack_footprint *next_fp,
                       bool can_elide_weak)
 {
-   if (!next_fp || !next_fp->known || st->write_unknown) {
+   if (!st)
+      return HK_PACK_BOUNDARY_STRONG;
+   if (!next_fp || !next_fp->known || st->write_unknown ||
+       next_fp->num_reads > HK_PACK_FOOTPRINT_MAX_READS ||
+       next_fp->num_writes > HK_PACK_FOOTPRINT_MAX_WRITES ||
+       st->num_dirty_writes > HK_PACK_HAZARD_MAX_INTERVALS) {
       hk_pack_hazard_reset_all(st);
       return HK_PACK_BOUNDARY_STRONG;
    }
 
+   for (unsigned r = 0; r < next_fp->num_reads; ++r) {
+      if (!hk_pack_interval_valid(&next_fp->reads[r])) {
+         hk_pack_hazard_reset_all(st);
+         return HK_PACK_BOUNDARY_STRONG;
+      }
+   }
+   for (unsigned nw = 0; nw < next_fp->num_writes; ++nw) {
+      if (!hk_pack_interval_valid(&next_fp->writes[nw])) {
+         hk_pack_hazard_reset_all(st);
+         return HK_PACK_BOUNDARY_STRONG;
+      }
+   }
+
    for (unsigned w = 0; w < st->num_dirty_writes; ++w) {
+      if (!hk_pack_interval_valid(&st->dirty_writes[w])) {
+         hk_pack_hazard_reset_all(st);
+         return HK_PACK_BOUNDARY_STRONG;
+      }
       for (unsigned r = 0; r < next_fp->num_reads; ++r) {
          if (hk_pack_interval_overlaps(&st->dirty_writes[w], &next_fp->reads[r])) {
             hk_pack_hazard_reset_all(st);
@@ -839,9 +925,18 @@ hk_pack_hazard_decide(struct hk_pack_hazard_state *st,
       }
    }
 
+   if (st->num_dirty_reads > HK_PACK_HAZARD_MAX_INTERVALS) {
+      st->num_dirty_reads = 0;
+      st->read_unknown = true;
+   }
+
    bool war = false;
    if (!st->read_unknown) {
       for (unsigned r = 0; r < st->num_dirty_reads && !war; ++r) {
+         if (!hk_pack_interval_valid(&st->dirty_reads[r])) {
+            st->read_unknown = true;
+            break;
+         }
          for (unsigned nw = 0; nw < next_fp->num_writes; ++nw) {
             if (hk_pack_interval_overlaps(&st->dirty_reads[r], &next_fp->writes[nw])) {
                war = true;
@@ -863,6 +958,8 @@ hk_pack_hazard_decide(struct hk_pack_hazard_state *st,
 void
 hk_pack_liveness_reset(struct hk_pack_liveness_state *st)
 {
+   if (!st)
+      return;
    st->num_dead = 0;
 }
 
@@ -870,7 +967,8 @@ bool
 hk_pack_liveness_covers(const struct hk_pack_liveness_state *st,
                         const struct hk_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end)
+   if (!st || st->num_dead > HK_PACK_LIVENESS_MAX_INTERVALS ||
+       !hk_pack_interval_valid(iv))
       return false;
    for (unsigned i = 0; i < st->num_dead; ++i) {
       if (st->dead[i].handle == iv->handle &&
@@ -885,7 +983,11 @@ void
 hk_pack_liveness_add_overwrite(struct hk_pack_liveness_state *st,
                                const struct hk_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end)
+   if (!st)
+      return;
+   if (st->num_dead > HK_PACK_LIVENESS_MAX_INTERVALS)
+      hk_pack_liveness_reset(st);
+   if (!hk_pack_interval_valid(iv))
       return;
 
    struct hk_pack_interval merged = *iv;
@@ -913,7 +1015,10 @@ void
 hk_pack_liveness_kill_read(struct hk_pack_liveness_state *st,
                            const struct hk_pack_interval *iv)
 {
-   if (!iv || !iv->handle || iv->start >= iv->end) {
+   if (!st)
+      return;
+   if (st->num_dead > HK_PACK_LIVENESS_MAX_INTERVALS ||
+       !hk_pack_interval_valid(iv)) {
       hk_pack_liveness_reset(st);
       return;
    }
@@ -950,7 +1055,10 @@ void
 hk_pack_liveness_step_backward(struct hk_pack_liveness_state *st,
                                const struct hk_pack_footprint *fp)
 {
-   if (!fp || !fp->known) {
+   if (!st)
+      return;
+   if (!fp || !fp->known || fp->num_writes > HK_PACK_FOOTPRINT_MAX_WRITES ||
+       fp->num_reads > HK_PACK_FOOTPRINT_MAX_READS) {
       hk_pack_liveness_reset(st);
       return;
    }
@@ -967,6 +1075,9 @@ hk_pack_obs_retire_entries(struct hk_pack_obs_entry *entries,
                            uint64_t sig_point, uint64_t sig_ns,
                            uint64_t now_ns)
 {
+   if (!obs_pending || !obs_epoch || (slot_count && !entries))
+      return;
+
    for (unsigned i = 0; i < slot_count; ++i) {
       struct hk_pack_obs_entry *e = &entries[i];
       if (!e->pending_pt || e->pending_pt > signalled)
@@ -980,7 +1091,14 @@ hk_pack_obs_retire_entries(struct hk_pack_obs_entry *entries,
       const uint64_t elapsed_ns =
          done_ns > e->submit_ns ? done_ns - e->submit_ns : 1000ull;
       e->pending_pt = 0;
-      p_atomic_dec(obs_pending);
+      uint32_t pending = p_atomic_read(obs_pending);
+      while (pending > 0) {
+         const uint32_t prev =
+            p_atomic_cmpxchg(obs_pending, pending, pending - 1u);
+         if (prev == pending)
+            break;
+         pending = prev;
+      }
 
       if (!e->in_flight_packed) {
          if (elapsed_ns <= HK_PACK_OBS_ADMIT_NS && e->loop_count >= 2) {
