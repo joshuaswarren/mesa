@@ -176,7 +176,7 @@ test_native_mixed_epilog(void)
    }
 }
 
-/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled on G16G, G17C, and G17G, where
+/* AGX_CAP_PBE_QUEUED_BUFFER_COPY is enabled on G15S, G16G, G17C, and G17G, where
  * queued >= 32 MiB PBE buffer copies have been hardware-qualified; G17P
  * serializes queued PBE copies, and other SKUs stay off until measured. */
 static void
@@ -185,8 +185,8 @@ test_pbe_queued_buffer_copy(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17C ||
-                     c == AGX_CHIP_G17G),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17C || c == AGX_CHIP_G17G),
                  c);
    }
 }
