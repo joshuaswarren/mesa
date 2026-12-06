@@ -290,11 +290,11 @@ collect_add_terms(nir_def *def, uint8_t swiz, nir_block *blk, nir_block *pre,
 static bool
 hoist_loop_invariant_iadd_terms(nir_loop *loop)
 {
-   if (!nir_loop_has_back_edge(loop))
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
 
    nir_block *pre = nir_loop_predecessor_block(loop);
-   if (nir_block_ends_in_jump(pre))
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
       return false;
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
@@ -304,9 +304,10 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
    nir_builder b_pre = nir_builder_at(nir_before_cf_node(&loop->cf_node));
 
    nir_foreach_block_in_cf_node(blk, &loop->cf_node) {
-      /* Only rewrite in blocks that directly belong to this loop (inner loops
-       * were already processed bottom-up). */
-      if (blk->cf_node.parent != &loop->cf_node)
+      /* Only rewrite in reachable blocks that directly belong to this loop
+       * (inner loops were already processed bottom-up). */
+      if (blk->cf_node.parent != &loop->cf_node ||
+          nir_block_is_unreachable(blk))
          continue;
 
       nir_foreach_instr_safe(instr, blk) {
@@ -444,7 +445,7 @@ static bool
 match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
                              nir_block **out_body, nir_block **out_exit)
 {
-   if (!nir_loop_has_back_edge(loop))
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
 
    struct exec_node *n0 = exec_list_get_head_raw(&loop->body);
@@ -508,9 +509,11 @@ match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
        !block_has_pred(exit_blk, brk_blk))
       return false;
 
-   /* Header must have exactly 2 predecessors: preheader and body. */
+   /* Header must have exactly 2 predecessors: reachable preheader and body. */
    nir_block *pre = nir_loop_predecessor_block(loop);
-   if (util_dynarray_num_elements(&hdr->predecessors, nir_block *) != 2 ||
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre) ||
+       nir_block_is_unreachable(hdr) || nir_block_is_unreachable(body) ||
+       util_dynarray_num_elements(&hdr->predecessors, nir_block *) != 2 ||
        !block_has_pred(hdr, pre) || !block_has_pred(hdr, body))
       return false;
 
@@ -840,7 +843,7 @@ factor_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
           * load of `val`), then reconstruct:
           *   m_out = m_init + ((iv_exit - 1) * sum_exit - w_exit). */
          nir_phi_instr *w_phi = create_zero_init_phi(shader, pre, hdr, 32);
-         nir_builder b_top = nir_builder_at(nir_before_block(body));
+         nir_builder b_top = nir_builder_at(nir_before_block_after_phis(body));
          nir_def *w_next = nir_iadd(&b_top, &w_phi->def, &sum_phi->def);
          add_phi_latch_src(w_phi, body, w_next);
 
@@ -941,7 +944,8 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
-   if (nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
+   if (nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch) ||
+       nir_block_is_unreachable(header) || nir_block_is_unreachable(latch))
       return false;
 
    bool progress = false;
@@ -1136,7 +1140,8 @@ agx_nir_opt_factor_loop_mac(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
       if (process_cf_list(shader, &impl->body)) {
          nir_progress(true, impl, nir_metadata_control_flow);
          progress = true;

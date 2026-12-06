@@ -12,6 +12,7 @@
 
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -810,6 +811,253 @@ test_imadshl_vector_const_shift(void)
    ralloc_free(b.shader);
 }
 
+/* 12. Regression: linear-IV MAC strength reduction inserts `w += sum` at the
+ *     top of `body`; if `body` starts with a phi instruction (e.g. a degenerate
+ *     1-pred phi after the exit `if`), inserting before phis aborts
+ *     nir_validate_shader(). */
+static void
+test_linear_iv_mac_with_body_phi(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "body_phi");
+
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *base = nir_imm_int64(&b, 0xc0000);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *i_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
+
+   nir_if *brk_if = nir_push_if(&b, nir_ige(&b, &i_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk_if);
+
+   nir_block *cont_blk = nir_if_last_else_block(brk_if);
+   nir_block *body = nir_cursor_current_block(b.cursor);
+
+   /* Degenerate 1-source phi at the top of `body` (valid NIR). */
+   nir_phi_instr *body_phi = make_phi(&b, cont_blk, &i_phi->def, 32);
+
+   nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, &body_phi->def));
+   nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+   nir_def *m_next =
+      nir_imadshl_agx(&b, &i_phi->def, val, &m_phi->def, nir_imm_int(&b, 0));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+
+   finish_phi(i_phi, body, i_next);
+   finish_phi(sum_phi, body, sum_next);
+   finish_phi(m_phi, body, m_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                    nir_imm_int64(&b, 0xd0000), .write_mask = 3, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before body_phi");
+   CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after body_phi");
+   nir_opt_dce(b.shader);
+   CHECK(count_alu_op_in_block(body, nir_op_imadshl_agx) == 0);
+
+   ralloc_free(b.shader);
+}
+
+/* 13. Regression: an unreachable top-level block inside a reachable loop
+ *     (following a terminating if/else) must not hoist dead invariant `iadd`
+ *     terms into the reachable loop preheader. */
+static void
+test_hoist_iadd_unreachable_body_block(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "unreach_body");
+
+   nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *c = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, cond);
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   /* Unreachable top-level block inside the reachable loop. */
+   nir_block *dead_blk = nir_cursor_current_block(b.cursor);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, a, c), &iv_phi->def);
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0xe0000),
+                    .write_mask = 1, .align_mul = 4);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+   finish_phi(iv_phi, dead_blk, iv_next);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before unreach_body");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after unreach_body");
+   CHECK(count_alu_op_in_block(pre, nir_op_iadd) == 0);
+
+   ralloc_free(b.shader);
+}
+
+/* 14. Regression: an unreachable loop (after a terminating if/else, so `pre`
+ *     does not end in a jump) must not be transformed by
+ *     factor_loop_mac_reductions(). */
+static void
+test_factor_mac_unreachable_loop(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "unreach_mac");
+
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+   nir_def *base = nir_imm_int64(&b, 0xf0000);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_push_if(&b, cond);
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+
+   /* Unreachable preheader with no jump instruction. */
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_phi_instr *i_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *m_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, nir_ige(&b, &i_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, &i_phi->def));
+   nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *sum_next = nir_iadd(&b, &sum_phi->def, val);
+   nir_def *m_next =
+      nir_imadshl_agx(&b, &i_phi->def, val, &m_phi->def, nir_imm_int(&b, 0));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+
+   finish_phi(i_phi, body, i_next);
+   finish_phi(sum_phi, body, sum_next);
+   finish_phi(m_phi, body, m_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_vec2(&b, &sum_phi->def, &m_phi->def),
+                    nir_imm_int64(&b, 0x100000), .write_mask = 3, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before unreach_mac");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after unreach_mac");
+
+   ralloc_free(b.shader);
+}
+
+/* 15. Regression: an unreachable loop containing an unrolled Abel chain must
+ *     not be transformed by reassoc_unrolled_abel_chain(). */
+static void
+test_abel_chain_unreachable_loop(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "unreach_abel");
+
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+   nir_def *base = nir_imm_int64(&b, 0x110000);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_push_if(&b, cond);
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *w_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *s_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *v[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_def *off = nir_iadd_imm(&b, &iv_phi->def, (int)(k * 4));
+      v[k] = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off)),
+                             .align_mul = 4);
+   }
+   nir_def *w = &w_phi->def;
+   nir_def *s = &s_phi->def;
+   for (unsigned k = 0; k < 4; ++k) {
+      w = nir_iadd(&b, w, s);
+      s = nir_iadd(&b, s, v[k]);
+   }
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 16);
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(w_phi, body, w);
+   finish_phi(s_phi, body, s);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, nir_vec2(&b, &w_phi->def, &s_phi->def),
+                    nir_imm_int64(&b, 0x120000), .write_mask = 3, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before unreach_abel");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after unreach_abel");
+
+   ralloc_free(b.shader);
+}
+
+/* 16. Regression: loops with a continue construct must be rejected by
+ *     hoist_loop_invariant_iadd_terms() and match_simple_top_tested_loop()
+ *     rather than walking loop->continue_contents. */
+static void
+test_continue_construct_refused(void)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "cont_const");
+
+   nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *c = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_loop_add_continue_construct(loop);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_push_continue(&b, loop);
+   nir_block *cont_blk = nir_cursor_current_block(b.cursor);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, a, c), &iv_phi->def);
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x130000),
+                    .write_mask = 1, .align_mul = 4);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+   finish_phi(iv_phi, cont_blk, iv_next);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before cont_construct");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after cont_construct");
+   CHECK(count_alu_op_in_block(pre, nir_op_iadd) == 0);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -838,6 +1086,16 @@ main(int argc, char **argv)
       test_hoist_iadd_jump_preheader();
    if (!only || strcmp(only, "imad_vec_sh") == 0)
       test_imadshl_vector_const_shift();
+   if (!only || strcmp(only, "body_phi") == 0)
+      test_linear_iv_mac_with_body_phi();
+   if (!only || strcmp(only, "unreach_body") == 0)
+      test_hoist_iadd_unreachable_body_block();
+   if (!only || strcmp(only, "unreach_mac") == 0)
+      test_factor_mac_unreachable_loop();
+   if (!only || strcmp(only, "unreach_abel") == 0)
+      test_abel_chain_unreachable_loop();
+   if (!only || strcmp(only, "cont_construct") == 0)
+      test_continue_construct_refused();
 
    if (failures) {
       fprintf(stderr, "%u test failure(s)\n", failures);
