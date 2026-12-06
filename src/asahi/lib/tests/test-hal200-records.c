@@ -563,6 +563,182 @@ draws(enum agx_chip chip)
       snprintf(name, sizeof(name), "indirect-draw-%u", i);
       EXPECT(name, draw.bytes, draw.length);
    }
+
+   /* Aliasing and in-place staging across HAL200 draw helpers. */
+   {
+      const struct agx_vdm_hal200_direct_draw_fields direct_in = {
+         .draw_state_context_offset = 0x00c40100,
+         .primitive = 3,
+         .vertex_count = 36,
+         .instance_count = 2,
+         .vertex_start = 7,
+      };
+      struct agx_vdm_hal200_direct_draw_body direct_body_ref;
+      struct agx_vdm_hal200_direct_draw direct_ref;
+      CHECK(agx_vdm_hal200_direct_draw_body_pack(chip, &direct_in,
+                                                 &direct_body_ref));
+      CHECK(agx_vdm_hal200_direct_draw_pack(chip, &direct_in, &direct_ref));
+
+      union {
+         struct agx_vdm_hal200_direct_draw_fields in;
+         struct agx_vdm_hal200_direct_draw_body out;
+      } direct_body_u = {.in = direct_in};
+      CHECK(agx_vdm_hal200_direct_draw_body_pack(chip, &direct_body_u.in,
+                                                 &direct_body_u.out));
+      CHECK(direct_body_u.out.length == direct_body_ref.length &&
+            !memcmp(direct_body_u.out.bytes, direct_body_ref.bytes,
+                    direct_body_ref.length));
+
+      union {
+         struct agx_vdm_hal200_direct_draw_fields in;
+         struct agx_vdm_hal200_direct_draw out;
+      } direct_u = {.in = direct_in};
+      CHECK(agx_vdm_hal200_direct_draw_pack(chip, &direct_u.in, &direct_u.out));
+      CHECK(direct_u.out.length == direct_ref.length &&
+            !memcmp(direct_u.out.bytes, direct_ref.bytes, direct_ref.length));
+
+      const struct agx_vdm_hal200_indexed_draw_fields indexed_in = {
+         .primitive = 3,
+         .index_size_B = 2,
+         .restart_enable = true,
+         .restart_index = 0xffff,
+         .draw_state_context_offset = 0x00c40100,
+         .index_buffer = UINT64_C(0x15000c000),
+         .index_buffer_range_B = 4096,
+         .first_index = 1,
+         .index_count = 35,
+         .instance_count = 2,
+         .base_vertex = -3,
+      };
+      struct agx_vdm_hal200_indexed_draw_body indexed_body_ref;
+      struct agx_vdm_hal200_indexed_draw indexed_ref;
+      CHECK(agx_vdm_hal200_indexed_draw_body_pack(chip, &indexed_in,
+                                                  &indexed_body_ref));
+      CHECK(agx_vdm_hal200_indexed_draw_pack(chip, &indexed_in, &indexed_ref));
+
+      union {
+         struct agx_vdm_hal200_indexed_draw_fields in;
+         struct agx_vdm_hal200_indexed_draw_body out;
+      } indexed_body_u = {.in = indexed_in};
+      CHECK(agx_vdm_hal200_indexed_draw_body_pack(chip, &indexed_body_u.in,
+                                                  &indexed_body_u.out));
+      CHECK(indexed_body_u.out.length == indexed_body_ref.length &&
+            !memcmp(indexed_body_u.out.bytes, indexed_body_ref.bytes,
+                    indexed_body_ref.length));
+
+      union {
+         struct agx_vdm_hal200_indexed_draw_fields in;
+         struct agx_vdm_hal200_indexed_draw out;
+      } indexed_u = {.in = indexed_in};
+      CHECK(agx_vdm_hal200_indexed_draw_pack(chip, &indexed_u.in,
+                                             &indexed_u.out));
+      CHECK(indexed_u.out.length == indexed_ref.length &&
+            !memcmp(indexed_u.out.bytes, indexed_ref.bytes,
+                    indexed_ref.length));
+
+      const struct agx_vdm_hal200_indirect_draw_fields indirect_in = {
+         .draw_state_context_offset = 0x00c40100,
+         .primitive = 3,
+         .indexed = true,
+         .index_size_B = 2,
+         .restart_enable = true,
+         .restart_index = 0xffff,
+         .index_buffer = UINT64_C(0x15000c000),
+         .index_buffer_range_B = 4096,
+         .indirect_buffer = UINT64_C(0x150010040),
+      };
+      struct agx_vdm_hal200_indirect_draw indirect_ref;
+      CHECK(agx_vdm_hal200_indirect_draw_pack(chip, &indirect_in,
+                                              &indirect_ref));
+      union {
+         struct agx_vdm_hal200_indirect_draw_fields in;
+         struct agx_vdm_hal200_indirect_draw out;
+      } indirect_u = {.in = indirect_in};
+      CHECK(agx_vdm_hal200_indirect_draw_pack(chip, &indirect_u.in,
+                                              &indirect_u.out));
+      CHECK(indirect_u.out.length == indirect_ref.length &&
+            !memcmp(indirect_u.out.bytes, indirect_ref.bytes,
+                    indirect_ref.length));
+
+      /* draw_emit in-place prefix stripping (stream == packed) succeeds. */
+      uint8_t inplace[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+      size_t emitted = 0;
+      memcpy(inplace, direct_ref.bytes, direct_ref.length);
+      CHECK(agx_vdm_hal200_draw_emit(chip, inplace, direct_ref.length, false,
+                                     inplace, sizeof(inplace), &emitted));
+      CHECK(emitted == direct_body_ref.length &&
+            !memcmp(inplace, direct_body_ref.bytes, direct_body_ref.length));
+
+      /* draw_emit with emitted_size overlapping packed preserves source bytes. */
+      union {
+         uint8_t bytes[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+         size_t emitted;
+      } emit_src;
+      uint8_t emit_dst[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH] = {0};
+      memcpy(emit_src.bytes, direct_ref.bytes, direct_ref.length);
+      CHECK(agx_vdm_hal200_draw_emit(chip, emit_src.bytes, direct_ref.length,
+                                     true, emit_dst, sizeof(emit_dst),
+                                     &emit_src.emitted));
+      CHECK(emit_src.emitted == direct_ref.length &&
+            !memcmp(emit_dst, direct_ref.bytes, direct_ref.length));
+
+      /* draw_emit with adjacent non-overlapping stream and emitted_size succeeds. */
+      struct {
+         uint8_t stream[AGX_VDM_HAL200_DIRECT_DRAW_BODY_LENGTH];
+         size_t emitted;
+      } adj_dst;
+      memset(&adj_dst, 0x5a, sizeof(adj_dst));
+      CHECK(agx_vdm_hal200_draw_emit(chip, direct_ref.bytes, direct_ref.length,
+                                     false, adj_dst.stream,
+                                     sizeof(adj_dst.stream), &adj_dst.emitted));
+      CHECK(adj_dst.emitted == direct_body_ref.length &&
+            !memcmp(adj_dst.stream, direct_body_ref.bytes,
+                    direct_body_ref.length));
+
+      /* draw_emit with emitted_size overlapping stream fails closed without mutation. */
+      union {
+         uint8_t stream[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+         size_t emitted;
+      } bad_dst;
+      uint8_t sentinel[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+      memset(bad_dst.stream, 0x5a, sizeof(bad_dst.stream));
+      memset(sentinel, 0x5a, sizeof(sentinel));
+      CHECK(!agx_vdm_hal200_draw_emit(chip, direct_ref.bytes, direct_ref.length,
+                                      true, bad_dst.stream,
+                                      sizeof(bad_dst.stream),
+                                      &bad_dst.emitted));
+      CHECK(!memcmp(bad_dst.stream, sentinel, sizeof(sentinel)));
+      CHECK(!agx_vdm_hal200_draw_emit(AGX_CHIP_G13G, direct_ref.bytes,
+                                      direct_ref.length, true, bad_dst.stream,
+                                      sizeof(bad_dst.stream),
+                                      &bad_dst.emitted));
+      CHECK(!memcmp(bad_dst.stream, sentinel, sizeof(sentinel)));
+
+      /* index_range rejects overlapping outputs without mutating them, and
+       * accepts adjacent non-overlapping outputs. */
+      union {
+         uint64_t relocated;
+         uint32_t words[2];
+      } bad_range = {.relocated = UINT64_C(0x1122334455667788)};
+      CHECK(!agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                        &bad_range.relocated,
+                                        &bad_range.words[0]));
+      CHECK(bad_range.relocated == UINT64_C(0x1122334455667788));
+      CHECK(!agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                        &bad_range.relocated,
+                                        &bad_range.words[1]));
+      CHECK(bad_range.relocated == UINT64_C(0x1122334455667788));
+
+      struct {
+         uint64_t relocated;
+         uint32_t size_word;
+      } adj_range = {0, 0};
+      CHECK(agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                       &adj_range.relocated,
+                                       &adj_range.size_word));
+      CHECK(adj_range.relocated == UINT64_C(0x15000c002));
+      CHECK(adj_range.size_word == 1023);
+   }
 }
 
 static void
