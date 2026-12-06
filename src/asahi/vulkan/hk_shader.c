@@ -8874,10 +8874,11 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
        * ones to their uses keeps large compute kernels from holding every
        * loaded struct across unrelated branches, which is where they spill or
        * drop occupancy. nir_opt_sink never moves these into or out of a loop.
+       * Only M5 does this: on M3 and M4 a loop-heavy search kernel lost 10-14 %
+       * GPU time with it (mesa#1964).
        */
       nir_move_options sink_opts = opts;
-      if (agx_chip_g17_m5(dev->dev.chip) ||
-          agx_chip_native_agx3(dev->dev.chip))
+      if (agx_chip_g17_m5(dev->dev.chip))
          sink_opts |= nir_move_load_global;
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
