@@ -921,9 +921,355 @@ test_merge_2d_index_record(void)
    ralloc_free(b.shader);
 }
 
+/* Verify 8-bit and 16-bit soft-fault bounded loads merge up to 16 B with one
+ * shared usub_sat(size, x) and exact per-element byte-granular bounds checks,
+ * while rejecting constant-end overflow and wrapping boundaries. */
+static void
+test_merge_narrow_16bit_and_8bit_bounded_loads(void)
+{
+   const struct {
+      unsigned bits;
+      unsigned count;
+      unsigned shift;
+      unsigned expect_load_bits;
+      unsigned expect_load_comps;
+   } cases[] = {
+      {16, 4, 3, 16, 4},
+      {16, 8, 4, 32, 4},
+      {8, 4, 2, 32, 1},
+      {8, 16, 4, 32, 4},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ci++) {
+      const unsigned bits = cases[ci].bits;
+      const unsigned elem_B = bits / 8;
+      const unsigned count = cases[ci].count;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_narrow_bounded");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, cases[ci].shift);
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < count; k++) {
+         nir_def *off =
+            k ? nir_uadd_sat(&b, x, nir_imm_int(&b, k * elem_B)) : x;
+         nir_def *ld = nir_load_global_bounded(&b, 1, bits, base, off, size,
+                                               .align_mul = 1u << cases[ci].shift,
+                                               .align_offset = (k * elem_B) & ((1u << cases[ci].shift) - 1),
+                                               .access = ACCESS_CAN_REORDER);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, ld));
+      }
+      store_at(&b, 0x200000000ull, sum);
+
+      bool lowered = false, merged = false;
+      NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(lowered && merged);
+      nir_validate_shader(b.shader, "merge_narrow_bounded");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.uadd_sat == 0);
+      CHECK(c.usub_sat == 1);
+
+      unsigned load_bits = 0, load_comps = 0, uge_checks = 0;
+      uint32_t seen_imms = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_global) {
+                  load_bits = in->def.bit_size;
+                  load_comps = in->def.num_components;
+               }
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_uge) {
+                  nir_scalar rhs = nir_scalar_resolved(alu->src[1].src.ssa, 0);
+                  CHECK(nir_scalar_is_const(rhs));
+                  uint32_t need = nir_scalar_as_uint(rhs);
+                  CHECK(need >= elem_B && need <= count * elem_B &&
+                        (need % elem_B) == 0);
+                  seen_imms |= 1u << (need / elem_B - 1u);
+                  uge_checks++;
+               }
+            }
+         }
+      }
+      CHECK(load_bits == cases[ci].expect_load_bits);
+      CHECK(load_comps == cases[ci].expect_load_comps);
+      CHECK(uge_checks == count);
+      CHECK(seen_imms == BITFIELD_MASK(count));
+      ralloc_free(b.shader);
+   }
+
+   /* Constant-offset 16-bit bounded loads at 0xfffffffa, 0xfffffffc, 0xfffffffe:
+    * 0xfffffffe + 2 overflows 32 bits so only the first two merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_narrow_const_overflow");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *l0 = nir_load_global_bounded(&b, 1, 16, base,
+                                            nir_imm_int(&b, 0xfffffffau), size,
+                                            .align_mul = 2,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l1 = nir_load_global_bounded(&b, 1, 16, base,
+                                            nir_imm_int(&b, 0xfffffffcu), size,
+                                            .align_mul = 2,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l2 = nir_load_global_bounded(&b, 1, 16, base,
+                                            nir_imm_int(&b, 0xfffffffeu), size,
+                                            .align_mul = 2,
+                                            .access = ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull,
+               nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, l0), nir_u2u32(&b, l1)),
+                        nir_u2u32(&b, l2)));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "merge_narrow_const_overflow");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_bounded == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Wrapping 16-bit boundary: x is only 8B aligned, so x+6 and x+8 must not merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "merge_narrow_wrap_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 3);
+      nir_def *l0 = nir_load_global_bounded(&b, 1, 16, base,
+                                            nir_uadd_sat(&b, x, nir_imm_int(&b, 6)),
+                                            size, .align_mul = 2,
+                                            .access = ACCESS_CAN_REORDER);
+      nir_def *l1 = nir_load_global_bounded(&b, 1, 16, base,
+                                            nir_iadd_imm(&b, x, 8),
+                                            size, .align_mul = 2,
+                                            .access = ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull,
+               nir_iadd(&b, nir_u2u32(&b, l0), nir_u2u32(&b, l1)));
+
+      bool lowered = false, merged = false;
+      NIR_PASS(lowered, b.shader, hk_nir_lower_aligned_uadd_sat);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(lowered && !merged);
+      nir_validate_shader(b.shader, "merge_narrow_wrap_reject");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global == 0);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Exercise hk_nir_pre_lower_vectorize() + nir_lower_explicit_io() end-to-end:
+ * - Under robustness, adjacent 16-bit and 8-bit SSBO loads keep their original
+ *   element bit size (no widening to 32-bit) and mixed-width u16 + u8vec2 loads
+ *   never narrow u16 into u8vec4, preserving exact 1/2-byte bounds checks.
+ * - With robustness disabled, widening adjacent 16-bit SSBO loads to 32-bit
+ *   remains allowed. */
+static void
+test_pre_lower_vectorize_preserves_robust_ssbo_granularity(void)
+{
+   /* 1. Robust adjacent 16-bit (8x u16 = 16 B) and 8-bit (8x u8 = 8 B) SSBO
+    * derefs keep their original element bit size (no widening to 32-bit). */
+   const unsigned widths[] = {16, 8};
+   for (unsigned wi = 0; wi < ARRAY_SIZE(widths); wi++) {
+      const unsigned bits = widths[wi];
+      const unsigned elem_B = bits / 8;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "pre_vec_robust_narrow");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *base2 = nir_unpack_64_2x32(&b, base);
+      nir_def *desc = nir_vec4(&b, nir_channel(&b, base2, 0),
+                               nir_channel(&b, base2, 1), size,
+                               nir_imm_int(&b, 0));
+
+      const struct glsl_type *elem_type =
+         bits == 16 ? glsl_uint16_t_type() : glsl_uint8_t_type();
+      const struct glsl_type *arr_type = glsl_array_type(elem_type, 0, elem_B);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, arr_type, 0);
+      root->cast.align_mul = 16;
+      root->cast.align_offset = 0;
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 8; k++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(&b, root, k);
+         nir_def *ld = nir_load_deref_with_access(&b, d, ACCESS_CAN_REORDER);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, ld));
+      }
+      store_at(&b, 0x200000000ull, sum);
+
+      NIR_PASS(_, b.shader, hk_nir_pre_lower_vectorize, nir_var_mem_ssbo,
+               nir_var_mem_ssbo, false, true);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_64bit_bounded_global);
+      nir_validate_shader(b.shader, "pre_vec_robust_narrow");
+
+      unsigned bounded_same = 0, bounded_other = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_global_bounded) {
+               if (in->def.bit_size == bits && in->def.num_components == 1)
+                  bounded_same++;
+               else
+                  bounded_other++;
+            }
+         }
+      }
+      CHECK(bounded_same == 8);
+      CHECK(bounded_other == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Robust mixed-width u16@0 + u8vec2@2 must not narrow u16 into u8vec4
+    * (whereas robustness-disabled control merges them). */
+   for (unsigned robust = 0; robust < 2; robust++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "pre_vec_mixed");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *base2 = nir_unpack_64_2x32(&b, base);
+      nir_def *desc = nir_vec4(&b, nir_channel(&b, base2, 0),
+                               nir_channel(&b, base2, 1), size,
+                               nir_imm_int(&b, 0));
+
+      struct glsl_struct_field fields[2] = {
+         {.type = glsl_uint16_t_type(), .name = "a", .offset = 0},
+         {.type = glsl_vector_type(GLSL_TYPE_UINT8, 2), .name = "b", .offset = 2},
+      };
+      const struct glsl_type *st_type =
+         glsl_struct_type_with_explicit_alignment(fields, 2, "mixed", false, 4);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, st_type, 0);
+      root->cast.align_mul = 4;
+      root->cast.align_offset = 0;
+
+      nir_def *ld16 = nir_load_deref_with_access(
+         &b, nir_build_deref_struct(&b, root, 0), ACCESS_CAN_REORDER);
+      nir_def *ld8x2 = nir_load_deref_with_access(
+         &b, nir_build_deref_struct(&b, root, 1), ACCESS_CAN_REORDER);
+      nir_def *sum = nir_iadd(
+         &b, nir_u2u32(&b, ld16),
+         nir_iadd(&b, nir_u2u32(&b, nir_channel(&b, ld8x2, 0)),
+                  nir_u2u32(&b, nir_channel(&b, ld8x2, 1))));
+      store_at(&b, 0x200000000ull, sum);
+
+      NIR_PASS(_, b.shader, hk_nir_pre_lower_vectorize, nir_var_mem_ssbo,
+               robust ? nir_var_mem_ssbo : 0, false, robust != 0);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+               robust ? nir_address_format_64bit_bounded_global
+                      : nir_address_format_64bit_global_32bit_offset);
+      nir_validate_shader(b.shader, "pre_vec_mixed");
+
+      unsigned loads = 0, bounded_16 = 0, bounded_8 = 0, bounded_other = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_global_bounded) {
+               if (in->def.bit_size == 16 && in->def.num_components == 1)
+                  bounded_16++;
+               else if (in->def.bit_size == 8 && in->def.num_components == 1)
+                  bounded_8++;
+               else
+                  bounded_other++;
+            } else if (in->intrinsic == nir_intrinsic_load_global ||
+                       in->intrinsic == nir_intrinsic_load_global_offset) {
+               loads++;
+            }
+         }
+      }
+      if (robust) {
+         CHECK(bounded_16 == 1);
+         CHECK(bounded_8 == 2);
+         CHECK(bounded_other == 0);
+      } else {
+         CHECK(loads == 1);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Robustness-disabled control: widening 8x adjacent u16 loads to 32-bit
+    * (u32vec4) remains allowed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "pre_vec_nonrobust_widen");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *base2 = nir_unpack_64_2x32(&b, base);
+      nir_def *desc = nir_vec4(&b, nir_channel(&b, base2, 0),
+                               nir_channel(&b, base2, 1), size,
+                               nir_imm_int(&b, 0));
+
+      const struct glsl_type *arr_type =
+         glsl_array_type(glsl_uint16_t_type(), 0, 2);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, arr_type, 0);
+      root->cast.align_mul = 16;
+      root->cast.align_offset = 0;
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 8; k++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(&b, root, k);
+         nir_def *ld = nir_load_deref_with_access(&b, d, ACCESS_CAN_REORDER);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, ld));
+      }
+      store_at(&b, 0x200000000ull, sum);
+
+      NIR_PASS(_, b.shader, hk_nir_pre_lower_vectorize, nir_var_mem_ssbo,
+               0, false, false);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_64bit_global_32bit_offset);
+      nir_validate_shader(b.shader, "pre_vec_nonrobust_widen");
+
+      unsigned load_32 = 0, load_16 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_global ||
+                in->intrinsic == nir_intrinsic_load_global_offset) {
+               if (in->def.bit_size == 32 && in->def.num_components == 4)
+                  load_32++;
+               else if (in->def.bit_size == 16)
+                  load_16++;
+            }
+         }
+      }
+      CHECK(load_32 == 1);
+      CHECK(load_16 == 0);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
+   glsl_type_singleton_init_or_ref();
    test_aligned_lowers_to_iadd_nuw();
    test_unaligned_and_boundary_stay_uadd_sat();
    test_edge_cases();
@@ -939,5 +1285,8 @@ main(void)
    test_merge_multi_unit_shared_rem();
    test_merge_const_offset_ssbo_immediates();
    test_merge_2d_index_record();
+   test_merge_narrow_16bit_and_8bit_bounded_loads();
+   test_pre_lower_vectorize_preserves_robust_ssbo_granularity();
+   glsl_type_singleton_decref();
    return 0;
 }
