@@ -1264,7 +1264,186 @@ int main(void)
 
    /* Malformed inputs. */
    CHECK(!agx3_slot_assign(NULL, 1, 6, r));
-   { struct agx3_slot_instr p=ld(0); CHECK(!agx3_slot_assign(&p,1,0,r)); CHECK(!agx3_slot_assign(&p,1,9,r)); }
+   { struct agx3_slot_instr p=ld(0); CHECK(!agx3_slot_assign(&p,1,0,r)); CHECK(!agx3_slot_assign(&p,1,9,r)); CHECK(!agx3_slot_assign(&p,1,6,NULL)); }
+
+   /* Bounds checks on entry_count/live_count before scanning arrays, plus
+    * positive max-token boundary checks. */
+   {
+      const struct agx3_slot_instr p = st(0);
+      const struct agx3_slot_entry one_entry = {0, 1};
+      const struct agx3_slot_live_range one_live = {0, 1, 1};
+      struct agx3_slot_result out[4], before[4];
+      memset(out, 0x5a, sizeof(out));
+      memcpy(before, out, sizeof(out));
+
+      CHECK(!agx3_slot_assign_with_entry(&p, 1, 6, NULL, 1, out));
+      CHECK(memcmp(out, before, sizeof(out)) == 0);
+      CHECK(!agx3_slot_assign_with_entry(&p, 1, 6, &one_entry,
+                                         AGX3_SLOT_NUM_TOKENS + 1u, out));
+      CHECK(memcmp(out, before, sizeof(out)) == 0);
+      CHECK(!agx3_slot_assign_with_entry(&p, 1, 6, &one_entry, 0x10000000u, out));
+      CHECK(memcmp(out, before, sizeof(out)) == 0);
+
+      CHECK(!agx3_slot_assign_with_live(&p, 1, 6, &one_live,
+                                        AGX3_SLOT_NUM_TOKENS + 1u, out));
+      CHECK(memcmp(out, before, sizeof(out)) == 0);
+      CHECK(!agx3_slot_assign_with_live(&p, 1, 6, &one_live, 0x10000000u, out));
+      CHECK(memcmp(out, before, sizeof(out)) == 0);
+
+      /* Positive boundary: highest valid token on highest valid slot (8). */
+      const uint16_t last_tok = (uint16_t)(AGX3_SLOT_NUM_TOKENS - 1u);
+      const struct agx3_slot_entry max_entry = {last_tok, 8};
+      const struct agx3_slot_instr use_last = st(last_tok);
+      CHECK(agx3_slot_assign_with_entry(&use_last, 1, 8, &max_entry, 1, out));
+      CHECK(out[0].wait_mask == (1u << 7));
+
+      const struct agx3_slot_live_range full_live = {0, AGX3_SLOT_NUM_TOKENS, 6};
+      CHECK(agx3_slot_assign_with_live(&use_last, 1, 6, &full_live, 1, out));
+      CHECK(out[0].wait_mask == (1u << 5));
+
+      /* Zero-length instruction stream with valid pointers succeeds. */
+      CHECK(agx3_slot_assign(&p, 0, 6, out));
+   }
+
+   /* NULL and aliasing guards in agx3_slot_cf_drains(). */
+   {
+      struct agx3_slot_instr branch = st(0);
+      branch.cf = AGX3_SLOT_CF_DRAIN;
+      const struct agx3_slot_instr p[] = { ld(10), branch };
+      bool drained[2] = {true, false};
+      CHECK(agx3_slot_assign(p, 2, 6, r));
+
+      agx3_slot_cf_drains(NULL, 0, NULL, NULL);
+      agx3_slot_cf_drains(NULL, 2, r, drained);
+      CHECK(drained[0] == true && drained[1] == false);
+      agx3_slot_cf_drains(p, 2, NULL, drained);
+      CHECK(drained[0] == true && drained[1] == false);
+      agx3_slot_cf_drains(p, 2, r, NULL);
+
+      /* Positive control: valid drain reports drained[1] == true. */
+      agx3_slot_cf_drains(p, 2, r, drained);
+      CHECK(!drained[0] && drained[1]);
+
+      /* Aliased drained overlapping res must leave res untouched. */
+      struct agx3_slot_result r_copy[2];
+      memcpy(r_copy, r, sizeof(r_copy));
+      agx3_slot_cf_drains(p, 2, r_copy, (bool *)r_copy);
+      CHECK(memcmp(r_copy, r, sizeof(r_copy)) == 0);
+   }
+
+   /* Unknown cf enum values must be rejected instead of clearing the
+    * scoreboard while agx3_slot_cf_drains() reports no drain. */
+   {
+      struct agx3_slot_instr bad_cf = st(0);
+      bad_cf.cf = (uint8_t)(AGX3_SLOT_CF_DRAIN + 1u);
+      struct agx3_slot_instr p[] = { ld(10), bad_cf, alu(12, 10, 10) };
+      CHECK(!agx3_slot_assign(p, 3, 6, r));
+      bad_cf.cf = UINT8_MAX;
+      CHECK(!agx3_slot_assign(&bad_cf, 1, 6, r));
+
+      /* Positive controls: both valid enum values succeed. */
+      p[1].cf = AGX3_SLOT_CF_NONE;
+      CHECK(agx3_slot_assign(p, 3, 6, r));
+      CHECK(r[2].wait_mask == (1u << (r[0].slot - 1)));
+      p[1].cf = AGX3_SLOT_CF_DRAIN;
+      CHECK(agx3_slot_assign(p, 3, 6, r));
+      CHECK(r[2].wait_mask == 0);
+   }
+
+   /* Duplicate cf_else on the same cf_arm level must be rejected instead of
+    * overwriting then_end and dropping post-if waits. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr dup[] = {
+         open, ld(10), other, alu(12, 10, 10), other, close, alu(14, 10, 10),
+      };
+      CHECK(!agx3_slot_assign(dup, 7, 6, r));
+
+      /* Positive control: single cf_else and nested if/else inside else arm. */
+      struct agx3_slot_instr single[] = {
+         open, ld(10), other, alu(12, 10, 10), close, alu(14, 10, 10),
+      };
+      CHECK(agx3_slot_assign(single, 6, 6, r));
+      CHECK(r[5].wait_mask == (1u << (r[1].slot - 1)));
+
+      struct agx3_slot_instr nested[] = {
+         open, ld(10), other, open, ld(20), other, alu(22, 20, 20), close,
+         close, alu(30, 10, 20),
+      };
+      CHECK(agx3_slot_assign(nested, 10, 6, r));
+      CHECK(r[9].wait_mask ==
+            ((1u << (r[1].slot - 1)) | (1u << (r[4].slot - 1))));
+   }
+
+   /* Reserved join_class sentinel (UINT8_MAX = AGX3_SLOT_JOIN_MIXED) must be
+    * rejected so callers cannot join mixed-queue slots without waiting. */
+   {
+      struct agx3_slot_instr mixed = ld(10);
+      mixed.join_class = UINT8_MAX;
+      mixed.join_limit = 2;
+      CHECK(!agx3_slot_assign(&mixed, 1, 6, r));
+
+      /* Positive boundary: UINT8_MAX - 1 is the highest valid join_class. */
+      mixed.join_class = UINT8_MAX - 1u;
+      CHECK(agx3_slot_assign(&mixed, 1, 6, r));
+      CHECK(r[0].slot == 1 && r[0].wait_mask == 0);
+   }
+
+   /* Aliased output overlapping instrs/entry/live must be rejected cleanly
+    * without clobbering the input buffer. */
+   {
+      union {
+         struct agx3_slot_instr instrs[3];
+         struct agx3_slot_result out[3];
+      } alias_i;
+      memset(&alias_i, 0, sizeof(alias_i));
+      alias_i.instrs[0] = ld(10);
+      alias_i.instrs[1] = alu(12, 10, 10);
+      alias_i.instrs[2] = st(12);
+      struct agx3_slot_instr saved_i[3];
+      memcpy(saved_i, alias_i.instrs, sizeof(saved_i));
+      CHECK(!agx3_slot_assign(alias_i.instrs, 3, 6, alias_i.out));
+      CHECK(memcmp(alias_i.instrs, saved_i, sizeof(saved_i)) == 0);
+
+      union {
+         struct agx3_slot_entry entry[2];
+         struct agx3_slot_result out[2];
+      } alias_e;
+      memset(&alias_e, 0, sizeof(alias_e));
+      alias_e.entry[0] = (struct agx3_slot_entry){10, 2};
+      struct agx3_slot_entry saved_e[2];
+      memcpy(saved_e, alias_e.entry, sizeof(saved_e));
+      struct agx3_slot_instr use = st(10);
+      CHECK(!agx3_slot_assign_with_entry(&use, 1, 6, alias_e.entry, 1,
+                                         alias_e.out));
+      CHECK(memcmp(alias_e.entry, saved_e, sizeof(saved_e)) == 0);
+
+      union {
+         struct agx3_slot_live_range live[2];
+         struct agx3_slot_result out[2];
+      } alias_l;
+      memset(&alias_l, 0, sizeof(alias_l));
+      alias_l.live[0] = (struct agx3_slot_live_range){10, 2, 3};
+      struct agx3_slot_live_range saved_l[2];
+      memcpy(saved_l, alias_l.live, sizeof(saved_l));
+      CHECK(!agx3_slot_assign_with_live(&use, 1, 6, alias_l.live, 1,
+                                        alias_l.out));
+      CHECK(memcmp(alias_l.live, saved_l, sizeof(saved_l)) == 0);
+
+      /* Positive boundary: adjacent non-overlapping buffers succeed. */
+      struct {
+         struct agx3_slot_instr instrs[2];
+         struct agx3_slot_result out[2];
+      } adj = {
+         .instrs = { ld(10), alu(12, 10, 10) },
+      };
+      CHECK(agx3_slot_assign(adj.instrs, 2, 6, adj.out));
+      CHECK(adj.out[0].slot == 1 && adj.out[1].wait_mask == 1);
+   }
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

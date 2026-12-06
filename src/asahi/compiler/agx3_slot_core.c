@@ -7,10 +7,36 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define AGX3_SLOT_TRACK_CAP 32u
+
+static bool
+agx3_slot_span_bytes(size_t count, size_t elem_size, size_t *bytes_out)
+{
+   if (elem_size && count > SIZE_MAX / elem_size)
+      return false;
+   *bytes_out = count * elem_size;
+   return true;
+}
+
+static bool
+agx3_slot_spans_overlap(const void *a, size_t a_bytes,
+                        const void *b, size_t b_bytes)
+{
+   if (!a || !b || !a_bytes || !b_bytes)
+      return false;
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   const uintptr_t a_end = a_start + a_bytes;
+   const uintptr_t b_end = b_start + b_bytes;
+   if (a_end < a_start || b_end < b_start)
+      return true;
+   return a_start < b_end && b_start < a_end;
+}
 
 /* Most regions touch only GPRs. Do not scan the entire static TPS address
  * space every time a scoreboard generation retires. Every writer alias and
@@ -84,7 +110,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
 {
    if (instrs == NULL || out == NULL || nslots < 1 || nslots > 8 ||
        (entry_count && entry == NULL) || entry_count > AGX3_SLOT_NUM_TOKENS ||
-       (live_count && !live))
+       (live_count && !live) || live_count > AGX3_SLOT_NUM_TOKENS)
       return false;
 
    for (unsigned i = 0; i < entry_count; ++i) {
@@ -238,13 +264,16 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
 
    for (unsigned i = 0; i < n; ++i) {
       const struct agx3_slot_instr *I = &instrs[i];
+      if (I->cf != AGX3_SLOT_CF_NONE && I->cf != AGX3_SLOT_CF_DRAIN)
+         goto out_free;
       if (I->nr_srcs > AGX3_SLOT_MAX_REGS || I->nr_dsts > AGX3_SLOT_MAX_REGS)
          goto out_free;
       if (I->preferred_slot > nslots || (!I->is_async && I->preferred_slot))
          goto out_free;
       if (I->coalesce_src > I->nr_srcs || (!I->is_async && I->coalesce_src))
          goto out_free;
-      if ((I->join_class && (!I->is_async || !I->join_limit || I->join_limit > 8)) ||
+      if (I->join_class == AGX3_SLOT_JOIN_MIXED ||
+          (I->join_class && (!I->is_async || !I->join_limit || I->join_limit > 8)) ||
           (!I->join_class && (I->join_limit || I->prefer_join)))
          goto out_free;
       const uint16_t valid_slots = (uint16_t)((1u << nslots) - 1u);
@@ -672,6 +701,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             goto out_free;
          struct agx3_slot_level *L = &lv->levels[depth - 1];
          if (L->arm) {
+            if (L->has_else)
+               goto out_free;
             AGX3_SLOT_SAVE(&L->then_end);
             L->has_else = true;
             AGX3_SLOT_JOIN(&L->at_if);
@@ -727,14 +758,30 @@ agx3_slot_assign_initial(const struct agx3_slot_instr *instrs, unsigned n,
                          const struct agx3_slot_live_range *live,
                          unsigned live_count, struct agx3_slot_result *out)
 {
-   if (instrs == NULL)
+   if (instrs == NULL || out == NULL || nslots < 1 || nslots > 8 ||
+       (entry_count && entry == NULL) || entry_count > AGX3_SLOT_NUM_TOKENS ||
+       (live_count && live == NULL) || live_count > AGX3_SLOT_NUM_TOKENS)
+      return false;
+
+   size_t instr_bytes = 0, out_bytes = 0, entry_bytes = 0, live_bytes = 0;
+   if (!agx3_slot_span_bytes(n, sizeof(*instrs), &instr_bytes) ||
+       !agx3_slot_span_bytes(n, sizeof(*out), &out_bytes) ||
+       !agx3_slot_span_bytes(entry_count, sizeof(*entry), &entry_bytes) ||
+       !agx3_slot_span_bytes(live_count, sizeof(*live), &live_bytes))
+      return false;
+   if (agx3_slot_spans_overlap(out, out_bytes, instrs, instr_bytes) ||
+       agx3_slot_spans_overlap(out, out_bytes, entry, entry_bytes) ||
+       agx3_slot_spans_overlap(out, out_bytes, live, live_bytes))
       return false;
 
    unsigned depth = 0, max_depth = 0;
    for (unsigned i = 0; i < n; ++i) {
       if (instrs[i].cf_pop > depth)
          return false;
-      depth = depth - instrs[i].cf_pop + instrs[i].cf_push;
+      depth -= instrs[i].cf_pop;
+      if (instrs[i].cf_push > UINT_MAX - depth)
+         return false;
+      depth += instrs[i].cf_push;
       max_depth = MAX2(max_depth, depth);
    }
 
@@ -750,7 +797,17 @@ agx3_slot_assign_initial(const struct agx3_slot_instr *instrs, unsigned n,
    struct agx3_slot_levels lv = {.max_depth = max_depth};
    uint16_t *arena = NULL;
    if (max_depth) {
-      const size_t arena_elems = (size_t)(3 * max_depth + 1) * 2 * stride;
+      const size_t max_depth_sz = max_depth;
+      if (max_depth_sz > SIZE_MAX / sizeof(*lv.levels) ||
+          max_depth_sz > (SIZE_MAX - 1u) / 3u)
+         return false;
+      const size_t states = max_depth_sz * 3u + 1u;
+      const size_t state_elems = (size_t)stride * 2u;
+      if (state_elems == 0 || states > SIZE_MAX / state_elems)
+         return false;
+      const size_t arena_elems = states * state_elems;
+      if (arena_elems > SIZE_MAX / sizeof(uint16_t))
+         return false;
       lv.levels = max_depth <= ARRAY_SIZE(stack_levels)
                      ? stack_levels
                      : calloc(max_depth, sizeof(*lv.levels));
@@ -820,6 +877,18 @@ void
 agx3_slot_cf_drains(const struct agx3_slot_instr *instrs, unsigned n,
                     const struct agx3_slot_result *res, bool *drained)
 {
+   if (!n || !instrs || !res || !drained)
+      return;
+
+   size_t instr_bytes = 0, res_bytes = 0, drained_bytes = 0;
+   if (!agx3_slot_span_bytes(n, sizeof(*instrs), &instr_bytes) ||
+       !agx3_slot_span_bytes(n, sizeof(*res), &res_bytes) ||
+       !agx3_slot_span_bytes(n, sizeof(*drained), &drained_bytes))
+      return;
+   if (agx3_slot_spans_overlap(drained, drained_bytes, instrs, instr_bytes) ||
+       agx3_slot_spans_overlap(drained, drained_bytes, res, res_bytes))
+      return;
+
    for (unsigned i = 0; i < n; ++i) {
       drained[i] = instrs[i].cf == AGX3_SLOT_CF_DRAIN &&
                    (res[i].pending_before & ~res[i].wait_mask);
