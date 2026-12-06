@@ -3900,11 +3900,156 @@ hk_fused_compute_shader_eligible_ranges(
                                           range_count);
 }
 
+/* AGX2 (G13/G14) fused launch: the USC words hk_agx2_upload_usc_words()
+ * builds for a compute dispatch (root and set pointers at u0, then the linked
+ * shader's baked words) written into the submission's low-VA executable
+ * buffer, and the CDM launch plus flush hk_dispatch_with_usc_launch() emits.
+ * Each packed AGX2 member ends with that same launch and flush, so the fused
+ * dispatch keeps the member's ordering contract. */
+static bool
+hk_fused_compute_agx2(const struct hk_device *dev)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+          AGX_CS_GENERATION_AGX2;
+}
+
+#define HK_AGX2_FUSED_DISPATCH_SIZE                                            \
+   (AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +             \
+    AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_GLOBAL_SIZE_LENGTH +                     \
+    AGX_CDM_LOCAL_SIZE_LENGTH + AGX_CDM_BARRIER_LENGTH)
+
+/* hk_pack_runs() reserves the AGX3 launch size for a fused member. */
+static_assert(HK_AGX2_FUSED_DISPATCH_SIZE <=
+                 AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE,
+              "AGX2 fused launch fits the reserved member size");
+
+static size_t
+hk_fused_compute_agx2_usc_size(const struct hk_linked_shader *linked)
+{
+   return AGX_USC_UNIFORM_LENGTH + linked->usc.size;
+}
+
+static bool
+hk_fused_compute_agx2_eligible(const struct hk_device *dev, struct hk_shader *s,
+                               const struct hk_compute_pair_dispatch *p)
+{
+   struct hk_linked_shader *linked = s->only_linked;
+   if (s->info.stage != MESA_SHADER_COMPUTE ||
+       s->b.info.stage != MESA_SHADER_COMPUTE || !linked || !linked->b.bo ||
+       !linked->b.bo->va || linked->b.size == 0 || linked->usc.size == 0 ||
+       s->info.set_count + 1 > 16 /* 64 halfs in one USC uniform */)
+      return false;
+
+   /* What hk_dispatch_with_local_size() does around an AGX2 launch and the
+    * queue cannot: reserve scratch, upload constant data into the root, or
+    * widen the stream's barrier for image and sampler state. */
+   if (s->b.info.scratch_size || s->b.info.preamble_scratch_size ||
+       linked->b.scratch_size || s->data_size || s->info.reads_images ||
+       s->b.info.texture_state_count || s->b.info.sampler_state_count ||
+       s->b.info.uses_sampler_heap || s->b.info.uses_txf || linked->b.uses_txf)
+      return false;
+   if (s->b.info.has_preamble && (!s->bo || !s->bo->va))
+      return false;
+
+   if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
+      return false;
+   const size_t required_root =
+      s->root_descriptor_size ? s->root_descriptor_size
+                              : sizeof(struct hk_root_descriptor_table);
+   if (!p->root_va || p->root_size < required_root)
+      return false;
+   if (!p->exec_threads[0] || !p->exec_threads[1] || !p->exec_threads[2])
+      return false;
+
+   const struct agx_workgroup local = hk_fused_launch_local(s);
+   return local.x && local.y && local.z &&
+          (uint64_t)local.x * local.y * local.z <=
+             dev->vk.physical->properties.maxComputeWorkGroupInvocations &&
+          !(p->exec_threads[0] % local.x) && !(p->exec_threads[1] % local.y) &&
+          !(p->exec_threads[2] % local.z);
+}
+
+static bool
+hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
+                                    struct hk_shader *s,
+                                    const struct hk_compute_pair_dispatch *p,
+                                    uint8_t *ioto_map, uint64_t ioto_va,
+                                    size_t ioto_cap, size_t *ioto_used_out)
+{
+   if (!cs || !s || !p || !ioto_map || !ioto_va || !ioto_used_out ||
+       !hk_cs_space_fits((uint8_t *)cs->end - (uint8_t *)cs->current,
+                         HK_AGX2_FUSED_DISPATCH_SIZE,
+                         AGX_CDM_STREAM_LINK_LENGTH) ||
+       !hk_fused_compute_agx2_eligible(dev, s, p))
+      return false;
+
+   struct hk_linked_shader *linked = s->only_linked;
+   const size_t usc_size = hk_fused_compute_agx2_usc_size(linked);
+   /* CDM Launch Word 1 takes the USC words in 64-byte units, a USC uniform
+    * its buffer in 4-byte units. */
+   if (usc_size > ioto_cap || (ioto_va & 63) || (p->root_va & 3) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va + usc_size - 1))
+      return false;
+
+   struct agx_usc_builder b = agx_usc_builder(ioto_map, ioto_cap);
+   agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), p->root_va);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   assert((size_t)(b.head - ioto_map) == usc_size);
+
+   struct agx_cdm_launch_word_0_packed launch;
+   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+      cfg.texture_state_register_count = s->b.info.texture_state_count;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(s->b.info.sampler_state_count, false);
+      cfg.uniform_register_count = s->b.info.push_count;
+      cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+   }
+
+   const struct agx_workgroup local = hk_fused_launch_local(s);
+   uint32_t *out = agx_cdm_launch(
+      cs->current, dev->dev.chip,
+      agx_3d(p->exec_threads[0], p->exec_threads[1], p->exec_threads[2]),
+      local, launch, agx_usc_addr(&dev->dev, ioto_va));
+
+   /* hk_cdm_cache_flush() after the launch, with the device default word.
+    * The word is chosen at submit time, so the sparse upgrade a recorded
+    * word takes later (hk_cdm_note_sparse_site()) is already applied. */
+   const uint32_t mask = agx2_cdm_barrier_emit_word(
+      dev->cdm_barrier_default_mask, p_atomic_read(&dev->sparse_used),
+      HK_PERF(dev, FULLCDMBARRIER));
+   *out++ = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+
+   cs->current = out;
+   cs->cdm_flush_pending = false;
+   cs->strong_flush_end = cs->current;
+   cs->weak_barrier_end = NULL;
+   cs->memory_flush_end = NULL;
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
+   cs->stats.cmds++;
+   cs->stats.calls++;
+   cs->stats.flushes++;
+   cs->pack_dispatches++;
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, s);
+      const uint64_t wg = agx_workgroup_threads(local);
+      const uint64_t threads =
+         (uint64_t)p->exec_threads[0] * p->exec_threads[1] * p->exec_threads[2];
+      hk_frame_anatomy_note_grid(cs, s, threads, wg ? threads / wg : 0, false);
+   }
+   *ioto_used_out = usc_size;
+   return true;
+}
+
 bool
 hk_fused_compute_shader_eligible(const struct hk_device *dev,
                                  struct hk_shader *s,
                                  const struct hk_compute_pair_dispatch *p)
 {
+   if (dev && s && p && hk_fused_compute_agx2(dev))
+      return hk_fused_compute_agx2_eligible(dev, s, p);
+
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
    return hk_fused_compute_shader_eligible_ranges(dev, s, p, ranges,
@@ -3919,6 +4064,8 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       MAX2(HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
            HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE),
       64u);
+   if (dev && s && p && s->only_linked && hk_fused_compute_agx2(dev))
+      return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
    if (!dev || !s || !p || !agx_chip_native_or_m5(dev->dev.chip))
       return fallback;
 
@@ -3957,6 +4104,11 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
                                uint8_t *ioto_map, uint64_t ioto_va,
                                size_t ioto_cap, size_t *ioto_used_out)
 {
+   if (dev && hk_fused_compute_agx2(dev))
+      return hk_emit_fused_compute_dispatch_agx2(dev, cs, s, p, ioto_map,
+                                                 ioto_va, ioto_cap,
+                                                 ioto_used_out);
+
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
    if (!cs || !ioto_map || !ioto_va || !ioto_used_out ||
@@ -5074,7 +5226,8 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
        !api->compute_pair ||
        api->compute_pair->role != HK_COMPUTE_PAIR_GEMM)
       return normal;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
+        !agx_chip_native_or_m5(dev->dev.chip)) ||
        !agx_chip_cooperative_matrix_supported(dev->dev.chip) ||
        cmd->in_meta || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return normal;
@@ -5137,7 +5290,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
       tile_n == 32 ? api->gemm_cmat32 :
       tile_n == 64 ? api->gemm_cmat64 : NULL;
    if (!alt ||
-       !hk_g17p_compute_shader_supported(&dev->dev, alt, alt->only_linked, 1u << 16))
+       !hk_compute_alt_supported(dev, alt))
       return normal;
 
    const uint64_t n_u = (uint32_t)n_i;
@@ -5240,8 +5393,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k64,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s64 &&
-             hk_g17p_compute_shader_supported(&dev->dev, s64,
-                                              s64->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s64)) {
             alt = s64;
             tile_n = 64u;
             chosen_kind = k64;
@@ -5252,8 +5404,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s48 &&
-             hk_g17p_compute_shader_supported(&dev->dev, s48,
-                                              s48->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s48)) {
             alt = s48;
             tile_n = 48u;
             chosen_kind = HK_COMPUTE_PAIR_ALT_GEMM_CMAT48_UNGUARDED;
@@ -5268,8 +5419,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             dev, api->compute_pair_producer, NULL, k_small,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (s_sm &&
-             hk_g17p_compute_shader_supported(&dev->dev, s_sm,
-                                              s_sm->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, s_sm)) {
             alt = s_sm;
             tile_n = hk_compute_pair_alt_gemm_tile_n(k_small);
             chosen_kind = k_small;
@@ -5283,8 +5433,7 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
             HK_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED,
             HK_COMPUTE_PAIR_DUAL_NONE, NULL, false, NULL, NULL);
          if (ug24 &&
-             hk_g17p_compute_shader_supported(&dev->dev, ug24,
-                                              ug24->only_linked, 1u << 16)) {
+             hk_compute_alt_supported(dev, ug24)) {
             alt = ug24;
             tile_n = 24u;
             chosen_kind = HK_COMPUTE_PAIR_ALT_GEMM_CMAT24_UNGUARDED;
@@ -5527,17 +5676,17 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       memcpy(desc->root.push + im2col_push_off, saved_im2col_push, sizeof(saved_im2col_push));
       hk_root_mark_dirty(desc);
    }
-   const bool native_or_m5 =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
-   if (native_or_m5 && !in_threads && !invocation_stat && api && api->compute_pair &&
+   const bool pair_chip =
+      hk_compute_pair_fusion_chip(hk_cmd_buffer_device(cmd)->dev.chip);
+   if (pair_chip && !in_threads && !invocation_stat && api && api->compute_pair &&
        (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE))
       hk_record_compute_pair(cmd, cs, api, selected, selected_alt_kind,
                              pack_loop_params, orig_groups, grid);
-   else if (native_or_m5 && !in_threads && !invocation_stat &&
+   else if (pair_chip && !in_threads && !invocation_stat &&
             copy4_cert.role != HK_COMPUTE_PAIR_NONE)
       hk_record_copy4_pair(cmd, cs, api, selected, &copy4_cert, orig_groups,
                            grid);
-   else if (native_or_m5 && !in_threads && !invocation_stat && api && selected == s &&
+   else if (pair_chip && !in_threads && !invocation_stat && api && selected == s &&
             (api->stencil_2d || api->compute_opt))
       hk_record_canny_pair(cmd, cs, api, selected, orig_groups, grid,
                            local_size);

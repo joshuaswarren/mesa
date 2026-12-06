@@ -309,6 +309,16 @@ struct hk_compute_pair_dispatch {
    struct hk_compute_pair_producer *producer;
 };
 
+/* Chips whose queue can launch a fused compute pair
+ * (hk_emit_fused_compute_dispatch()): the native AGX3 and M5 compute
+ * encodings, and the AGX2 (G13/G14) USC + CDM launch. */
+static inline bool
+hk_compute_pair_fusion_chip(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
 bool hk_fused_compute_shader_eligible(const struct hk_device *dev,
                                       struct hk_shader *s,
                                       const struct hk_compute_pair_dispatch *p);
