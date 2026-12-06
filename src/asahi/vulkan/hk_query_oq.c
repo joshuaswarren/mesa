@@ -18,11 +18,18 @@
 #include "util/list.h"
 #include "util/u_dynarray.h"
 
+/* Whether a compute command can only see a render's occlusion stamps once the
+ * render has retired, so availability may ride on the render even when a
+ * later compute waits on it: COMPUTE_NO_QUERY_ACCESS (the kernel holds
+ * query-accessing computes until overlapping stamps are published), or
+ * RETIRED_RENDER_STAMPS (the kernel publishes the stamps before any later
+ * compute command of the queue starts). */
 static inline bool
 hk_oq_compute_no_query_access(const struct hk_cmd_buffer *cmd)
 {
    return (hk_cmd_buffer_device(cmd)->dev.params.features &
-           DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
+           (DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+            DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS)) != 0;
 }
 
 void
@@ -489,11 +496,18 @@ hk_oq_render_stamps_supported(const struct agx_device *dev)
     * aurora-g16, whose g16/poll.rs::publish_timestamps copies retirement stamps
     * before completion. Legacy aurora-g15 omits the bit and its firmware writes
     * vertex-end when tiling ends, before occlusion counts are ready.
+    *
+    * Any other kernel says so with RETIRED_RENDER_STAMPS: the AGX2 firmware
+    * 27.2 runtime (g14_v27_2.rs) points the render's Timestamp operations at
+    * kernel memory and copies the stamps to the user destinations once the
+    * whole render has retired, before its fence signals and before any later
+    * compute command or fragment stage of the queue starts.
     */
    return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
           chip == AGX_CHIP_G18G ||
           (agx_chip_native_agx3(chip) &&
-           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
+           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)) ||
+          (dev->params.features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS);
 }
 
 void
