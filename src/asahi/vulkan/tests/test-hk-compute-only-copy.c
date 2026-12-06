@@ -883,7 +883,12 @@ test_large_image_clears_and_host_copies(void)
           (uint32_t)(msaa_comp_img.planes[0].layout.layer_stride_B / 16));
 
    /* 4. Host image copies across 4 GiB layer strides using sparse anonymous
-    * mappings (only the few touched pages fault in). */
+    * mappings (only the few touched pages fault in). A 32-bit process cannot
+    * map 8 GiB, so those builds stop here.
+    */
+   if (sizeof(void *) < 8)
+      goto done;
+
    const size_t map_size = (size_t)(2 * gib4);
    uint8_t *host_buf = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -1116,6 +1121,7 @@ test_large_image_clears_and_host_copies(void)
    munmap(host_buf, map_size);
    munmap(img_a_buf, map_size);
    munmap(img_b_buf, map_size);
+done:
    vk_object_base_finish(&cmd->vk.base);
    vk_object_base_finish(&pool->vk.base);
    vk_object_base_finish(&dev->vk.base);
