@@ -15,7 +15,7 @@ struct hk_host_as_staging {
 bool hk_host_as_stage_layout(const VkAccelerationStructureGeometryKHR *g,
    const VkAccelerationStructureBuildRangeInfoKHR *r,
    struct hk_host_as_staging *layout, uint64_t *offset);
-void hk_host_as_stage_geometries(uint32_t count,
+bool hk_host_as_stage_geometries(uint32_t count,
    VkAccelerationStructureGeometryKHR *geometries,
    VkAccelerationStructureBuildRangeInfoKHR *ranges,
    const struct hk_host_as_staging *layouts,

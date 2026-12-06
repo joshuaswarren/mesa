@@ -4381,7 +4381,7 @@ hk_BuildAccelerationStructuresKHR(
             sizes.updateScratchSize : sizes.buildScratchSize;
       struct agx_bo *staging = hk_host_as_bo(&run, bytes, true, "Host AS build input");
       struct agx_bo *scratch = hk_host_as_bo(&run, scratch_bytes, false, "Host AS build scratch");
-      if (!staging || !scratch) {
+      if (!staging || !scratch || !staging->va || !scratch->va) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto out;
       }
@@ -4391,9 +4391,12 @@ hk_BuildAccelerationStructuresKHR(
          goto out;
       }
       const uint32_t first = k - info->geometryCount;
-      hk_host_as_stage_geometries(info->geometryCount, geometries + first,
-                                  ranges + first, layouts + first, map,
-                                  staging->va->addr, bytes);
+      if (!hk_host_as_stage_geometries(info->geometryCount, geometries + first,
+                                       ranges + first, layouts + first, map,
+                                       staging->va->addr, bytes)) {
+         result = vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+         goto out;
+      }
       infos[i].scratchData.deviceAddress = scratch->va->addr;
    }
 
