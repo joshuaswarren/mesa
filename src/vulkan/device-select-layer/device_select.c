@@ -33,10 +33,124 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef MAJOR_IN_MKDEV
+#include <sys/mkdev.h>
+#endif
+#ifdef MAJOR_IN_SYSMACROS
+#include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 
 #include "util/macros.h"
 #include "device_select.h"
+
+void
+device_select_query_device_extensions(const struct instance_info *info, VkPhysicalDevice device,
+                                      bool *has_pci_bus, bool *has_drm_props)
+{
+   *has_pci_bus = false;
+   *has_drm_props = false;
+   if (!info->EnumerateDeviceExtensionProperties)
+      return;
+
+   uint32_t count = 0;
+   if (info->EnumerateDeviceExtensionProperties(device, NULL, &count, NULL) != VK_SUCCESS ||
+       count == 0)
+      return;
+
+   VkExtensionProperties *extensions = calloc(count, sizeof(VkExtensionProperties));
+   if (!extensions)
+      return;
+
+   if (info->EnumerateDeviceExtensionProperties(device, NULL, &count, extensions) == VK_SUCCESS) {
+      for (unsigned j = 0; j < count; j++) {
+         if (!strcmp(extensions[j].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME))
+            *has_pci_bus = true;
+         else if (!strcmp(extensions[j].extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
+            *has_drm_props = true;
+      }
+   }
+   free(extensions);
+}
+
+static bool
+device_drm_info_matches_dev(const struct device_drm_info *drm_info, dev_t dev_id)
+{
+   int64_t maj = (int64_t)major(dev_id);
+   int64_t min = (int64_t)minor(dev_id);
+
+   if (drm_info->has_render && drm_info->render_major == maj && drm_info->render_minor == min)
+      return true;
+   if (drm_info->has_primary && drm_info->primary_major == maj && drm_info->primary_minor == min)
+      return true;
+   return false;
+}
+
+int
+device_select_match_drm_device(const struct device_pci_info *devices, uint32_t device_count,
+                               bool has_dev_id, dev_t dev_id, drmDevicePtr target)
+{
+   /* First match by exact DRM device major/minor (works for both PCI and platform GPUs). */
+   if (has_dev_id) {
+      for (unsigned i = 0; i < device_count; i++) {
+         if (devices[i].has_drm_info && device_drm_info_matches_dev(&devices[i].drm_info, dev_id))
+            return (int)i;
+      }
+   }
+
+   if (target != NULL) {
+      static const int node_types[] = {DRM_NODE_RENDER, DRM_NODE_PRIMARY};
+      for (unsigned n = 0; n < ARRAY_SIZE(node_types); n++) {
+         int nt = node_types[n];
+         if (!(target->available_nodes & (1 << nt)) || !target->nodes || !target->nodes[nt])
+            continue;
+         struct stat st;
+         if (stat(target->nodes[nt], &st) != 0)
+            continue;
+         for (unsigned i = 0; i < device_count; i++) {
+            if (devices[i].has_drm_info &&
+                device_drm_info_matches_dev(&devices[i].drm_info, st.st_rdev))
+               return (int)i;
+         }
+      }
+   }
+
+   /* Fall back to PCI bus / VID:DID matching only when the compositor device is actually PCI. */
+   if (target != NULL && target->bustype == DRM_BUS_PCI) {
+      for (unsigned i = 0; i < device_count; i++) {
+         if (devices[i].has_bus_info) {
+            if (target->businfo.pci && target->businfo.pci->domain == devices[i].bus_info.domain &&
+                target->businfo.pci->bus == devices[i].bus_info.bus &&
+                target->businfo.pci->dev == devices[i].bus_info.dev &&
+                target->businfo.pci->func == devices[i].bus_info.func)
+               return (int)i;
+         } else if (devices[i].device_type != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            if (target->deviceinfo.pci &&
+                target->deviceinfo.pci->vendor_id == devices[i].dev_info.vendor_id &&
+                target->deviceinfo.pci->device_id == devices[i].dev_info.device_id)
+               return (int)i;
+         }
+      }
+   }
+
+   /* On split display/render SoCs (e.g. DRM_BUS_PLATFORM display KMS node with a separate
+    * platform render node), prefer the integrated platform GPU over an external PCI eGPU.
+    */
+   if (target != NULL && target->bustype == DRM_BUS_PLATFORM) {
+      for (unsigned i = 0; i < device_count; i++) {
+         if (devices[i].device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+             !devices[i].has_bus_info)
+            return (int)i;
+      }
+      for (unsigned i = 0; i < device_count; i++) {
+         if (devices[i].device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+            return (int)i;
+      }
+   }
+
+   return -1;
+}
 
 static bool
 fill_drm_device_info(const struct instance_info *info, struct device_pci_info *drm_device,
@@ -45,23 +159,48 @@ fill_drm_device_info(const struct instance_info *info, struct device_pci_info *d
    VkPhysicalDevicePCIBusInfoPropertiesEXT ext_pci_properties =
       (VkPhysicalDevicePCIBusInfoPropertiesEXT){
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+   VkPhysicalDeviceDrmPropertiesEXT ext_drm_properties = (VkPhysicalDeviceDrmPropertiesEXT){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
 
    VkPhysicalDeviceProperties2 properties =
       (VkPhysicalDeviceProperties2){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
 
-   if (info->has_vulkan11 && info->has_pci_bus)
-      properties.pNext = &ext_pci_properties;
+   bool has_pci_bus = false;
+   bool has_drm_props = false;
+   if (info->has_vulkan11) {
+      device_select_query_device_extensions(info, device, &has_pci_bus, &has_drm_props);
+      void *next = NULL;
+      if (has_drm_props) {
+         ext_drm_properties.pNext = next;
+         next = &ext_drm_properties;
+      }
+      if (has_pci_bus) {
+         ext_pci_properties.pNext = next;
+         next = &ext_pci_properties;
+      }
+      properties.pNext = next;
+   }
    device_select_get_properties(info, device, &properties);
 
    drm_device->device_type = properties.properties.deviceType;
    drm_device->dev_info.vendor_id = properties.properties.vendorID;
    drm_device->dev_info.device_id = properties.properties.deviceID;
-   if (info->has_vulkan11 && info->has_pci_bus) {
+   if (info->has_vulkan11 && has_pci_bus) {
       drm_device->has_bus_info = true;
       drm_device->bus_info.domain = ext_pci_properties.pciDomain;
       drm_device->bus_info.bus = ext_pci_properties.pciBus;
       drm_device->bus_info.dev = ext_pci_properties.pciDevice;
       drm_device->bus_info.func = ext_pci_properties.pciFunction;
+   }
+   if (info->has_vulkan11 && has_drm_props &&
+       (ext_drm_properties.hasPrimary || ext_drm_properties.hasRender)) {
+      drm_device->has_drm_info = true;
+      drm_device->drm_info.has_primary = ext_drm_properties.hasPrimary;
+      drm_device->drm_info.primary_major = ext_drm_properties.primaryMajor;
+      drm_device->drm_info.primary_minor = ext_drm_properties.primaryMinor;
+      drm_device->drm_info.has_render = ext_drm_properties.hasRender;
+      drm_device->drm_info.render_major = ext_drm_properties.renderMajor;
+      drm_device->drm_info.render_minor = ext_drm_properties.renderMinor;
    }
    return drm_device->device_type == VK_PHYSICAL_DEVICE_TYPE_CPU;
 }
@@ -129,6 +268,8 @@ device_select_find_dri_prime_tag_default(struct device_pci_info *pci_infos, uint
       n--;
 
    for (unsigned i = 0; i < device_count; ++i) {
+      if (!pci_infos[i].has_bus_info)
+         continue;
       char *tag = NULL;
       if (asprintf(&tag, "pci-%04x_%02x_%02x_%1u", pci_infos[i].bus_info.domain,
                    pci_infos[i].bus_info.bus, pci_infos[i].bus_info.dev,
@@ -203,6 +344,8 @@ device_select_find_boot_vga_default(struct device_pci_info *pci_infos, uint32_t 
    char boot_vga_path[1024];
    int default_idx = -1;
    for (unsigned i = 0; i < device_count; ++i) {
+      if (!pci_infos[i].has_bus_info)
+         continue;
       /* fallback to probing the pci bus boot_vga device. */
       snprintf(boot_vga_path, 1023, "/sys/bus/pci/devices/%04x:%02x:%02x.%x/boot_vga",
                pci_infos[i].bus_info.domain, pci_infos[i].bus_info.bus, pci_infos[i].bus_info.dev,
