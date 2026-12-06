@@ -403,7 +403,7 @@ check_vs(struct pipe_context *pctx)
    }
    /* With a colour attachment, the launched FS can include its blend
     * epilog. Its bind tail remains valid across vertex-only updates. */
-   if (native_agx3 && agx_chip_native_preamble(agx_device(pctx->screen)->chip)) {
+   if (native_agx3 && agx_dev_native_graphics_preamble(agx_device(pctx->screen))) {
       const struct pipe_resource templ = {
          .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
          .width0 = 16, .height0 = 16, .depth0 = 1, .array_size = 1,

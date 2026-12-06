@@ -452,10 +452,13 @@ test_cprog_inputs(void)
          .lane_mask = native[i].mask,
          .source_wait_slot = 1,
       };
-      CHECK(agx3_ioto_pack_cprog_copy(AGX_CHIP_G17P, &d, &out));
-      CHECK(out.length == native[i].length);
-      CHECK(out.written_bytes == (native[i].mask == 3 ? 4 : 2));
-      CHECK(memcmp(out.bytes, native[i].bytes, sizeof(out.bytes)) == 0);
+      const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G15G, AGX_CHIP_G15S};
+      for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+         CHECK(agx3_ioto_pack_cprog_copy(chips[c], &d, &out));
+         CHECK(out.length == native[i].length);
+         CHECK(out.written_bytes == (native[i].mask == 3 ? 4 : 2));
+         CHECK(memcmp(out.bytes, native[i].bytes, sizeof(out.bytes)) == 0);
+      }
    }
 
    const struct agx3_ioto_cprog_copy_desc invalid[] = {
@@ -554,9 +557,10 @@ test_cprog_rounds(void)
          const struct agx_ioto_cprog_inputs inputs = {
             .known = true, .uniform_halfs = {native[n].mask},
          };
-         CHECK(fixture_init(&f, AGX_CHIP_G17P, true));
+         const enum agx_chip chip = (n & 1) ? AGX_CHIP_G15S : AGX_CHIP_G17P;
+         CHECK(fixture_init(&f, chip, true));
          CHECK(queue_two_dwords(&f));
-         CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+         CHECK(agx3_ioto_load_packer_init(&packer, chip));
          packer.cprog_inputs = &inputs;
          agx3_ioto_load_packer_ops(&packer, &ops);
          if (staged) {
@@ -643,7 +647,7 @@ test_cprog_round_failures(void)
       case 5: ops.pack_extra_copies = reject_extra_copy; break;
       case 6: ops.pack_extra_copies = invalid_extra_copy; break;
       case 7: f.core.loads[0].lane_mask = 1; break;
-      case 8: f.core.chip = packer.chip = AGX_CHIP_G15G; break;
+      case 8: f.core.chip = packer.chip = AGX_CHIP_G14G; break;
       }
       struct fixture before = f;
       CHECK(!agx_ioto_load_finish_round(&f.core, true, &ops, workspace(&f)));
