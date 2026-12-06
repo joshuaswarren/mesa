@@ -1487,6 +1487,107 @@ check_sysval_push_cap(void)
    ralloc_free(b.shader);
 }
 
+static void
+check_sysval_mixed_64_align_and_straddle(void)
+{
+   /* Case 1: 4x16-bit load at byte 4 overlapping an 8-byte-aligned 64-bit load
+    * at byte 8 must assign the 64-bit load a 4-half-aligned uniform base so
+    * agx_pack_memory_base() ((base & 3) == 0) is preserved.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sysval_mixed_64_align");
+      nir_def *v16 = nir_load_sysval_agx(&b, 4, 16,
+                                         .desc_set = AGX_SYSVAL_TABLE_FS,
+                                         .binding = 4);
+      nir_def *v64 = nir_load_sysval_agx(&b, 1, 64,
+                                         .desc_set = AGX_SYSVAL_TABLE_FS,
+                                         .binding = 8);
+      nir_def *lo = nir_unpack_64_2x32_split_x(&b, v64);
+      nir_def *sum = nir_iadd(&b, nir_u2u32(&b, nir_channel(&b, v16, 0)), lo);
+      nir_store_output(&b, nir_replicate(&b, sum, 4), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_FRAGMENT};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+
+      unsigned sysvals_left = 0, preambles_64 = 0, preambles_16 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sysval_agx) {
+               sysvals_left++;
+            } else if (intr->intrinsic == nir_intrinsic_load_preamble) {
+               if (intr->def.bit_size == 64) {
+                  CHECK((nir_intrinsic_base(intr) & 3u) == 0);
+                  preambles_64++;
+               } else if (intr->def.bit_size == 16) {
+                  preambles_16++;
+               }
+            }
+         }
+      }
+      CHECK(sysvals_left == 0 && preambles_64 == 1 && preambles_16 == 1);
+      nir_validate_shader(b.shader, "mixed 64-bit alignment");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: Overlapping loads straddling the 64-half range cap:
+    * 28 scalar 32-bit loads at halfs [0, 56), vec4 32-bit at [56, 64), and
+    * overlapping vec4 32-bit at [60, 68). All loads must be lowered to
+    * load_preamble with zero unlowered load_sysval_agx and every push range
+    * length <= 64.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sysval_straddle_64");
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 28; ++i) {
+         nir_def *s = nir_load_sysval_agx(&b, 1, 32,
+                                          .desc_set = AGX_SYSVAL_TABLE_FS,
+                                          .binding = i * 4);
+         acc = nir_iadd(&b, acc, s);
+      }
+      nir_def *x = nir_load_sysval_agx(&b, 4, 32,
+                                       .desc_set = AGX_SYSVAL_TABLE_FS,
+                                       .binding = 56 * 2);
+      nir_def *y = nir_load_sysval_agx(&b, 4, 32,
+                                       .desc_set = AGX_SYSVAL_TABLE_FS,
+                                       .binding = 60 * 2);
+      acc = nir_iadd(&b, acc, nir_channel(&b, x, 0));
+      acc = nir_iadd(&b, acc, nir_channel(&b, y, 3));
+      nir_store_output(&b, nir_replicate(&b, acc, 4), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      struct agx_compiled_shader compiled = {.stage = MESA_SHADER_FRAGMENT};
+      unsigned push_size = 0;
+      CHECK(agx_nir_layout_uniforms(b.shader, &compiled, &push_size, 0, true));
+
+      unsigned sysvals_left = 0, preambles = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sysval_agx)
+               sysvals_left++;
+            else if (intr->intrinsic == nir_intrinsic_load_preamble)
+               preambles++;
+         }
+      }
+      CHECK(sysvals_left == 0 && preambles == 30);
+      for (unsigned i = 0; i < compiled.push_range_count; ++i)
+         CHECK(compiled.push[i].length > 0 && compiled.push[i].length <= 64);
+      nir_validate_shader(b.shader, "straddle 64-half cap");
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1523,6 +1624,8 @@ main(int argc, char **argv)
          check_sysval_orphan_bindless();
       } else if (strcmp(single, "--check-sysval-push-cap") == 0) {
          check_sysval_push_cap();
+      } else if (strcmp(single, "--check-sysval-mixed-64-align-and-straddle") == 0) {
+         check_sysval_mixed_64_align_and_straddle();
       } else {
          fprintf(stderr, "unknown option: %s\n", single);
          return 2;
@@ -1548,6 +1651,7 @@ main(int argc, char **argv)
    check_sysval_mixed_elem_and_invalid();
    check_sysval_orphan_bindless();
    check_sysval_push_cap();
+   check_sysval_mixed_64_align_and_straddle();
 
    if (nir_only) {
       glsl_type_singleton_decref();

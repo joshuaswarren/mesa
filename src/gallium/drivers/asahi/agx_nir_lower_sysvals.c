@@ -419,8 +419,13 @@ record_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /* Step 3: Decide where to push the system values */
 static struct agx_push_range *
 find_push_range_containing(struct agx_compiled_shader *shader, uint8_t table,
-                           uint16_t offset, uint16_t load_length_B)
+                           uint16_t offset, uint16_t load_length_B,
+                           unsigned align_halfs)
 {
+   struct agx_push_range *fallback = NULL;
+   const bool naturally_aligned =
+      align_halfs > 1 && (offset % (align_halfs * 2u)) == 0;
+
    for (unsigned i = 0; i < shader->push_range_count; ++i) {
       struct agx_push_range *range = &shader->push[i];
 
@@ -432,11 +437,16 @@ find_push_range_containing(struct agx_compiled_shader *shader, uint8_t table,
          (uint32_t)range->offset + (uint32_t)range->length * 2u;
 
       if (range->offset <= offset &&
-          (uint32_t)offset + load_length_B <= range_end_B)
-         return range;
+          (uint32_t)offset + load_length_B <= range_end_B) {
+         const unsigned base = range->uniform + ((offset - range->offset) / 2);
+         if (!naturally_aligned || (base & (align_halfs - 1u)) == 0)
+            return range;
+         if (!fallback)
+            fallback = range;
+      }
    }
 
-   return NULL;
+   return fallback;
 }
 
 static bool
@@ -460,33 +470,58 @@ lay_out_table(struct agx_compiled_shader *shader, struct table_state *state,
       unsigned range_start = start;
 
       do {
-         /* Offsets must be aligned to 4 bytes, which may pull the push start
-          * down by one half-word. Account for that alignment before capping
-          * the run so neither rounding start down nor dword-padding end up
-          * can push length past the 64-half hardware limit.
+         /* Offsets must be aligned to at least 4 bytes (2 halfs) and to the
+          * maximum element size in the range (4 halfs / 8 bytes when 64-bit
+          * loads are present) so every naturally-aligned load keeps its
+          * natural alignment in the destination uniform file. Account for that
+          * alignment before capping the run so neither rounding start down nor
+          * dword-padding end up can push length past the 64-half hardware
+          * limit.
           */
-         const unsigned aligned_start = ROUND_DOWN_TO(range_start, 4 / 2);
-         const unsigned max_end = MIN2(end, aligned_start + 64);
-         uint8_t size = state->element_size[range_start];
+         uint8_t size = MAX2(1u, state->element_size[range_start]);
+         unsigned aligned_start = ROUND_DOWN_TO(range_start, MAX2(size, 2u));
+         unsigned max_end = MIN2(end, aligned_start + 64);
          unsigned min_end =
             MIN2(max_end, range_start + MAX2(1u, state->load_span[range_start]));
+         unsigned next_start = 0;
 
-         /* Find a range of constant element size within [range_start, max_end)
-          * without splitting an individual recorded load across ranges.
+         /* Find a range within [range_start, max_end) without splitting an
+          * individual recorded load across ranges. If an overlapping load
+          * starting inside (range_start, min_end) extends past max_end (or
+          * would require alignment widening that shrinks max_end below
+          * min_end), record next_start so the next iteration begins there and
+          * covers it cleanly.
           */
          unsigned range_end = range_start;
          while (range_end < max_end) {
+            const uint8_t cur_size = state->element_size[range_end];
+            const uint8_t new_size = MAX2(size, cur_size);
+            const unsigned new_aligned_start =
+               ROUND_DOWN_TO(range_start, MAX2(new_size, 2u));
+            const unsigned new_max_end = MIN2(end, new_aligned_start + 64);
             const unsigned span_end =
                state->load_span[range_end]
                   ? range_end + state->load_span[range_end]
                   : 0;
+
             if (range_end >= min_end) {
-               if (state->element_size[range_end] != size)
+               if (cur_size != size)
                   break;
-               if (span_end > max_end)
+               if (span_end > new_max_end)
                   break;
+            } else if (span_end > new_max_end ||
+                       (new_size != size && min_end > new_max_end)) {
+               if (!next_start && range_end > range_start)
+                  next_start = range_end;
+               ++range_end;
+               continue;
             }
-            size = MAX2(size, state->element_size[range_end]);
+
+            if (new_size != size) {
+               size = new_size;
+               aligned_start = new_aligned_start;
+               max_end = new_max_end;
+            }
             if (span_end > min_end && span_end <= max_end)
                min_end = span_end;
             ++range_end;
@@ -525,7 +560,7 @@ lay_out_table(struct agx_compiled_shader *shader, struct table_state *state,
             return uniform;
 
          uniform += length;
-         range_start = range_end;
+         range_start = next_start ? next_start : range_end;
       } while (range_start < end);
    }
 
@@ -634,8 +669,8 @@ lay_out_uniforms(struct agx_compiled_shader *shader, struct state *state,
          (uint16_t)(intr->def.num_components * (intr->def.bit_size / 8));
       bool bindless_image = nir_intrinsic_flags(intr);
 
-      struct agx_push_range *range =
-         find_push_range_containing(shader, table, offset, load_length_B);
+      struct agx_push_range *range = find_push_range_containing(
+         shader, table, offset, load_length_B, MAX2(1u, intr->def.bit_size / 16u));
       if (!range)
          continue;
       unsigned base = range->uniform + ((offset - range->offset) / 2);
