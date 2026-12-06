@@ -243,6 +243,13 @@ asahi_compute_blit_supported(enum agx_chip chip,
    if (agx_chip_command_stream_generation(chip) != AGX_CS_GENERATION_AGX2)
       return false;
 
+   if (info->src.level > info->src.resource->last_level ||
+       info->dst.level > info->dst.resource->last_level)
+      return false;
+
+   const uint32_t dst_w = u_minify(info->dst.resource->width0, info->dst.level);
+   const uint32_t dst_h = u_minify(info->dst.resource->height0, info->dst.level);
+
    return (info->src.box.depth == info->dst.box.depth) && !info->alpha_blend &&
           !info->num_window_rectangles && !info->sample0_only &&
           !info->scissor_enable && !info->window_rectangle_include &&
@@ -250,7 +257,13 @@ asahi_compute_blit_supported(enum agx_chip chip,
           info->dst.resource->nr_samples <= 1 &&
           !util_format_is_depth_and_stencil(info->src.format) &&
           !util_format_is_depth_and_stencil(info->dst.format) &&
-          info->src.box.depth >= 0 &&
+          info->filter < ARRAY_SIZE(((struct asahi_blitter *)0)->sampler) &&
+          info->src.box.z >= 0 && info->dst.box.x >= 0 &&
+          info->dst.box.y >= 0 && info->dst.box.z >= 0 &&
+          info->dst.box.width > 0 && info->dst.box.height > 0 &&
+          info->dst.box.depth > 0 &&
+          (uint64_t)info->dst.box.x + (uint32_t)info->dst.box.width <= dst_w &&
+          (uint64_t)info->dst.box.y + (uint32_t)info->dst.box.height <= dst_h &&
           info->mask == util_format_get_mask(info->src.format) &&
           /* XXX: texsubimage pbo failing otherwise, needs investigation */
           info->dst.format != PIPE_FORMAT_B5G6R5_UNORM &&
@@ -281,8 +294,9 @@ asahi_compute_save(struct agx_context *ctx)
              sizeof(struct pipe_image_view));
    }
 
-   pipe_sampler_view_reference(&blitter->saved_sampler_view,
-                               &stage->textures[0]->base);
+   pipe_sampler_view_reference(
+      &blitter->saved_sampler_view,
+      stage->textures[0] ? &stage->textures[0]->base : NULL);
 
    blitter->saved_num_sampler_states = stage->sampler_count;
    memcpy(blitter->saved_sampler_states, stage->samplers,
@@ -302,23 +316,36 @@ asahi_compute_restore(struct agx_context *ctx)
       pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1, 0,
                               &blitter->saved_image);
       pipe_resource_reference(&blitter->saved_image.resource, NULL);
+      blitter->has_saved_image = false;
+   } else {
+      pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
    }
 
-   /* take_ownership=true so do not unreference */
-   pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, &blitter->saved_cb);
-   blitter->saved_cb.buffer = NULL;
+   if (blitter->saved_cb.buffer || blitter->saved_cb.user_buffer) {
+      pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0,
+                                &blitter->saved_cb);
+      pipe_resource_reference(&blitter->saved_cb.buffer, NULL);
+      memset(&blitter->saved_cb, 0, sizeof(blitter->saved_cb));
+   } else {
+      pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, NULL);
+   }
 
    if (blitter->saved_sampler_view) {
       pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 1, 0,
                               &blitter->saved_sampler_view);
-
-      blitter->saved_sampler_view = NULL;
+      pipe_sampler_view_reference(&blitter->saved_sampler_view, NULL);
+   } else {
+      pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
    }
 
    if (blitter->saved_num_sampler_states) {
       pctx->bind_sampler_states(pctx, MESA_SHADER_COMPUTE, 0,
                                 blitter->saved_num_sampler_states,
                                 blitter->saved_sampler_states);
+   } else {
+      void *null_sampler = NULL;
+      pctx->bind_sampler_states(pctx, MESA_SHADER_COMPUTE, 0, 1,
+                                &null_sampler);
    }
 
    pctx->bind_compute_state(pctx, blitter->saved_cs);
@@ -331,7 +358,8 @@ asahi_compute_blit(struct pipe_context *ctx, const struct pipe_blit_info *info,
                    struct asahi_blitter *blitter)
 {
    if (info->src.box.width == 0 || info->src.box.height == 0 ||
-       info->dst.box.width == 0 || info->dst.box.height == 0)
+       info->dst.box.width <= 0 || info->dst.box.height <= 0 ||
+       info->dst.box.depth <= 0)
       return;
 
    assert(asahi_compute_blit_supported(agx_device(ctx->screen)->chip, info));
@@ -859,6 +887,11 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
 
+   if (info->src.box.width == 0 || info->src.box.height == 0 ||
+       info->src.box.depth == 0 || info->dst.box.width == 0 ||
+       info->dst.box.height == 0 || info->dst.box.depth == 0)
+      return;
+
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
@@ -1078,10 +1111,19 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
       assert(dst->format == src->format);
-      unsigned bs = util_format_get_blocksize(dst->format);
+      if (src_box->x < 0 || src_box->width <= 0)
+         return;
 
-      agx_copy_buffer_range(pctx, dst, dstx * bs, src, src_box->x * bs,
-                            bs * src_box->width);
+      const uint64_t bs = util_format_get_blocksize(dst->format);
+      const uint64_t dst_off = (uint64_t)dstx * bs;
+      const uint64_t src_off = (uint64_t)src_box->x * bs;
+      const uint64_t size = (uint64_t)src_box->width * bs;
+      if (dst_off > dst->width0 || size > (uint64_t)dst->width0 - dst_off ||
+          src_off > src->width0 || size > (uint64_t)src->width0 - src_off)
+         return;
+
+      agx_copy_buffer_range(pctx, dst, (unsigned)dst_off, src,
+                            (unsigned)src_off, (unsigned)size);
       return;
    }
 
@@ -2114,11 +2156,6 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
    }
 
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
-   pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, NULL);
-   pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
-   if (!ctx->compute_blitter.saved_num_sampler_states &&
-       block_last > base_level)
-      pctx->bind_sampler_states(pctx, MESA_SHADER_COMPUTE, 0, 0, NULL);
    asahi_compute_restore(ctx);
    return true;
 }
@@ -2717,9 +2754,17 @@ agx_g17p_tiled_buf2img_plan(const struct ail_layout *layout, unsigned level,
 
    const unsigned bw = util_format_get_blockwidth(layout->format);
    const unsigned bh = util_format_get_blockheight(layout->format);
+   const uint32_t mip_w = u_minify(layout->width_px, level);
+   const uint32_t mip_h = u_minify(layout->height_px, level);
+   const uint32_t mip_d =
+      layout->mipmapped_z ? u_minify(layout->depth_px, level)
+                          : layout->depth_px;
    if (box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
        box->height <= 0 || box->depth <= 0 || (box->x % bw) != 0 ||
-       (box->y % bh) != 0)
+       (box->y % bh) != 0 ||
+       (uint64_t)box->x + (uint32_t)box->width > mip_w ||
+       (uint64_t)box->y + (uint32_t)box->height > mip_h ||
+       (uint64_t)box->z + (uint32_t)box->depth > mip_d)
       return false;
 
    const uint32_t x0_el = (uint32_t)box->x / bw;
@@ -2922,12 +2967,6 @@ agx_image_copy_buffer_block(struct pipe_context *pctx,
       pctx->launch_grid(pctx, &grid);
    }
 
-   pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
-   if (partial && !ctx->compute_blitter.saved_sampler_view)
-      pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
-   if (!ctx->compute_blitter.saved_num_sampler_states)
-      pctx->bind_sampler_states(pctx, MESA_SHADER_COMPUTE, 0, 0, NULL);
-
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
    return true;
@@ -3047,27 +3086,54 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
                       unsigned buffer_stride, unsigned buffer_layer_stride,
                       unsigned level, const struct pipe_box *box)
 {
-   if (box->width <= 0 || box->height <= 0 || box->depth <= 0)
+   if (!box || box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
+       box->height <= 0 || box->depth <= 0)
       return;
 
    const bool to_image = dst->target != PIPE_BUFFER;
    struct pipe_resource *img = to_image ? dst : src;
    struct pipe_resource *buf = to_image ? src : dst;
+   if (level > img->last_level)
+      return;
+
+   const uint32_t mip_w = u_minify(img->width0, level);
+   const uint32_t mip_h = u_minify(img->height0, level);
+   const uint32_t mip_d = img->target == PIPE_TEXTURE_3D
+                             ? u_minify(img->depth0, level)
+                             : img->array_size;
+   if ((uint64_t)box->x + (uint32_t)box->width > mip_w ||
+       (uint64_t)box->y + (uint32_t)box->height > mip_h ||
+       (uint64_t)box->z + (uint32_t)box->depth > mip_d)
+      return;
+
    const enum pipe_format format = img->format;
    const unsigned blocksize = util_format_get_blocksize(format);
    const unsigned nblocksx = util_format_get_nblocksx(format, box->width);
    const unsigned nblocksy = util_format_get_nblocksy(format, box->height);
-   const unsigned row_stride =
-      buffer_stride ? buffer_stride : nblocksx * blocksize;
-   const unsigned layer_stride =
-      buffer_layer_stride ? buffer_layer_stride : nblocksy * row_stride;
+   const uint64_t row_stride_64 =
+      buffer_stride ? (uint64_t)buffer_stride : (uint64_t)nblocksx * blocksize;
+   const uint64_t layer_stride_64 =
+      buffer_layer_stride ? (uint64_t)buffer_layer_stride
+                          : (uint64_t)nblocksy * row_stride_64;
+   if (row_stride_64 > UINT32_MAX ||
+       (box->depth > 1 && layer_stride_64 > UINT32_MAX))
+      return;
 
-   const uint64_t copy_bytes = (uint64_t)(box->depth - 1) * layer_stride +
-                               (uint64_t)(nblocksy - 1) * row_stride +
-                               (uint64_t)nblocksx * blocksize;
+   const uint64_t row_bytes = (uint64_t)nblocksx * blocksize;
+   const uint64_t slice_rows = (uint64_t)(nblocksy - 1) * row_stride_64;
+   const uint64_t depth_span = (uint64_t)(box->depth - 1) * layer_stride_64;
+   if (slice_rows > UINT64_MAX - row_bytes ||
+       depth_span > UINT64_MAX - (slice_rows + row_bytes))
+      return;
+
+   const uint64_t copy_bytes = depth_span + slice_rows + row_bytes;
    if (buffer_offset >= buf->width0 ||
        copy_bytes > (uint64_t)buf->width0 - buffer_offset)
       return;
+
+   const unsigned row_stride = (unsigned)row_stride_64;
+   const unsigned layer_stride =
+      layer_stride_64 <= UINT32_MAX ? (unsigned)layer_stride_64 : 0;
 
    if (to_image) {
       struct agx_resource *dst_rsrc = agx_resource(dst);
