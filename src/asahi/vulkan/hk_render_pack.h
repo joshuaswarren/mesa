@@ -194,16 +194,37 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
                                  bool *undef_alias_overflow, bool undef_alias,
                                  const struct vk_image *image)
 {
+   if (!list || !count || !overflow || !undef_alias_mask ||
+       !undef_alias_overflow)
+      return;
+
+   const unsigned effective_cap = cap < UINT8_MAX ? cap : UINT8_MAX;
+   if (*count > effective_cap) {
+      *count = (uint8_t)effective_cap;
+      *overflow = true;
+      if (undef_alias)
+         *undef_alias_overflow = true;
+   }
+
    for (unsigned i = 0; i < *count; ++i) {
       if (list[i] == image) {
-         if (undef_alias)
-            *undef_alias_mask |= BITFIELD_BIT(i);
+         if (undef_alias) {
+            if (i < 8)
+               *undef_alias_mask |= (uint8_t)BITFIELD_BIT(i);
+            else
+               *undef_alias_overflow = true;
+         }
          return;
       }
    }
-   if (*count < cap) {
-      if (undef_alias)
-         *undef_alias_mask |= BITFIELD_BIT(*count);
+   if (*count < effective_cap) {
+      const unsigned slot = *count;
+      if (undef_alias) {
+         if (slot < 8)
+            *undef_alias_mask |= (uint8_t)BITFIELD_BIT(slot);
+         else
+            *undef_alias_overflow = true;
+      }
       list[(*count)++] = image;
    } else {
       *overflow = true;
@@ -215,6 +236,8 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
 static inline void
 hk_render_pack_reset(struct hk_render_pack_edges *e)
 {
+   if (!e)
+      return;
    static_assert(offsetof(struct hk_render_pack_edges, head) <
                     offsetof(struct hk_render_pack_edges, head_pass) &&
                  offsetof(struct hk_render_pack_edges, tail) <
