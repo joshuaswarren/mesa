@@ -73,10 +73,11 @@ hk_drm_attachment_set_copy(struct hk_drm_attachment_set *dst,
    const bool overflow = src->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
    const uint32_t count =
       overflow ? HK_DRM_MAX_FRAGMENT_ATTACHMENTS : src->count;
-   dst->count = count;
-   dst->complete = src->complete && !overflow;
+   const bool complete = src->complete && !overflow;
    if (count)
-      memcpy(dst->list, src->list, (size_t)count * sizeof(src->list[0]));
+      memmove(dst->list, src->list, (size_t)count * sizeof(src->list[0]));
+   dst->count = count;
+   dst->complete = complete;
 }
 
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
