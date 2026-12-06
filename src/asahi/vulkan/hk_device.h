@@ -593,6 +593,27 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
           dev->dev.chip == AGX_CHIP_G16G;
 }
 
+/* Whether host-availability dependencies require a memory-scoped CDM flush
+ * (either appended to an open compute stream or deferred to a standalone
+ * host-flush compute command at the end of the submission,
+ * hk_sync_host_flush() / hk_sync_defer_host_flush()).
+ *
+ * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * command completion alone does not reliably write GPU caches back for the
+ * host when render and compute share a queue.
+ *
+ * Off on G16G: G16G command completion already publishes writes to host
+ * memory (only intra-stream VA-aliased accesses need 0x600215fe via
+ * hk_cdm_alias_scope()), and submitting a standalone shader-less flush
+ * stream ([barrier, terminate], no compute launch) hangs G16G compute
+ * pipe 0 (no completion-stamp progress -> G16 fail-stop ETIMEDOUT). */
+static inline bool
+hk_cdm_host_flush_needed(const struct hk_device *dev)
+{
+   return agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+}
+
 /* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
  * grounded standalone strong flush, so its stream is left as it is. */
 static inline bool
