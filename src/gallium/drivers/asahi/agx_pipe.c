@@ -247,6 +247,14 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
 
    agx_resource_setup(dev, rsc);
 
+   /* An import can never move to another BO, so binding it as a writable
+    * shader image must not need the reallocation in agx_decompress(). That
+    * would leave the dma-buf behind. An uncompressed layout can be written as
+    * is, so mark it writeable up front, as the Vulkan driver marks every
+    * uncompressed image.
+    */
+   rsc->layout.writeable_image = !rsc->layout.compressed;
+
    if (rsc->layout.tiling == AIL_TILING_LINEAR) {
       rsc->layout.linear_stride_B = whandle->stride;
       rsc->layout.level_offsets_B[0] = whandle->offset;

@@ -131,6 +131,20 @@ if with_tests
     args : ['--unit-only'],
     suite : ['asahi'],
   )
+
+  # Hardware test, run by hand: needs the GPU and /dev/udmabuf.
+  dep_aurora_egl = cc.find_library('EGL', required : false)
+  dep_aurora_gles = cc.find_library('GLESv2', required : false)
+  if dep_aurora_egl.found() and dep_aurora_gles.found()
+    executable(
+      'aurora-dmabuf-image',
+      files('tests/aurora_dmabuf_image.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_aurora_gles],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+  endif
 endif
 
 if with_tests and with_tools.contains('drm-shim')
