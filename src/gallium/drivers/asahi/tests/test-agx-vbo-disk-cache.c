@@ -583,6 +583,387 @@ test_disk_cache_validation(struct pipe_screen *pscreen, const char *submode)
    return true;
 }
 
+static bool
+test_uniform_null_args(struct pipe_screen *pscreen)
+{
+   /* Public entry points must tolerate NULL batch without dereferencing. */
+   agx_upload_vbos(NULL);
+   agx_upload_uniforms(NULL, NULL);
+   agx_set_sampler_uniforms(NULL, MESA_SHADER_FRAGMENT);
+   agx_set_cbuf_uniforms(NULL, MESA_SHADER_FRAGMENT);
+   agx_set_ssbo_uniforms(NULL, MESA_SHADER_FRAGMENT);
+
+   /* agx_upload_vbos() with no bound vertex elements state (ctx->attributes ==
+    * NULL) must zero previously uploaded slots rather than crashing. */
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   batch->uniforms.attrib_base[0] = 0xdeadbeefULL;
+   batch->uniforms.attrib_clamp[0] = 123u;
+   batch->uploaded_attribs = 1;
+   ctx->attributes = NULL;
+   agx_upload_vbos(batch);
+   CHECK(batch->uniforms.attrib_base[0] == 0);
+   CHECK(batch->uniforms.attrib_clamp[0] == 0);
+   CHECK(batch->uploaded_attribs == 0);
+
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_stage_bounds(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   /* Signed mesa_shader_stage (MESA_SHADER_NONE = -1) and out-of-range stage
+    * indices must be rejected without out-of-bounds indexing into ctx->stage[]
+    * or batch->stage_uniforms[]. */
+   const mesa_shader_stage bad_stages[] = {
+      MESA_SHADER_NONE,
+      (mesa_shader_stage)-0x100000,
+      MESA_SHADER_STAGES,
+      (mesa_shader_stage)0x100000,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_stages); ++i) {
+      agx_set_sampler_uniforms(batch, bad_stages[i]);
+      agx_set_cbuf_uniforms(batch, bad_stages[i]);
+      agx_set_ssbo_uniforms(batch, bad_stages[i]);
+   }
+
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_cbuf_unbind_and_bounds(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   struct pipe_resource *ubo =
+      pipe_buffer_create(pscreen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
+                         64);
+   CHECK(ubo != NULL);
+   struct agx_resource *rsrc = agx_resource(ubo);
+   const uint64_t bo_va = agx_map_gpu(rsrc);
+   const uint64_t total_B =
+      rsrc->layout.size_B - rsrc->layout.level_offsets_B[0];
+   CHECK(total_B >= 64);
+
+   /* 1. Bind UBO slot 1 and upload uniforms. */
+   struct pipe_constant_buffer cb = {
+      .buffer = ubo,
+      .buffer_offset = 0,
+      .buffer_size = 64,
+   };
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 1, &cb);
+   agx_set_cbuf_uniforms(batch, MESA_SHADER_FRAGMENT);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] == bo_va);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_size[1] == 64);
+
+   /* 2. Unbinding slot 1 in the same batch must clear its stale VA and size to
+    * the zero sink / 0 rather than leaving the old BO pointer live. */
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 1, NULL);
+   agx_set_cbuf_uniforms(batch, MESA_SHADER_FRAGMENT);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_size[1] == 0);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] != bo_va);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[1] ==
+         batch->zero_sink);
+
+   /* 3. An out-of-range offset/size in st->cb[] must clamp to the resource
+    * bounds (or zero sink when past the end). */
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 2, &cb);
+   ctx->stage[MESA_SHADER_FRAGMENT].cb[2].buffer_offset = (unsigned)total_B + 32;
+   ctx->stage[MESA_SHADER_FRAGMENT].cb[2].buffer_size = 64;
+   agx_set_cbuf_uniforms(batch, MESA_SHADER_FRAGMENT);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_size[2] == 0);
+   CHECK(batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[2] ==
+         batch->zero_sink);
+
+   pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 2, NULL);
+   pipe_resource_reference(&ubo, NULL);
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_ssbo_bounds(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   struct pipe_resource *buf =
+      pipe_buffer_create(pscreen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+                         64);
+   CHECK(buf != NULL);
+   struct agx_resource *rsrc = agx_resource(buf);
+   const uint64_t bo_va = agx_map_gpu(rsrc);
+   const uint64_t total_B =
+      rsrc->layout.size_B - rsrc->layout.level_offsets_B[0];
+   CHECK(total_B >= 64);
+
+   /* 1. Positive control: valid SSBO range. */
+   struct pipe_shader_buffer sb = {
+      .buffer = buf,
+      .buffer_offset = 16,
+      .buffer_size = 32,
+   };
+   pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 1, &sb, 0);
+   agx_set_ssbo_uniforms(batch, MESA_SHADER_COMPUTE);
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_base[0] == bo_va + 16);
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_size[0] == 32);
+
+   /* 2. Out-of-bounds offset past end of resource must redirect to zero sink
+    * with size 0 rather than emitting an OOB GPU pointer. */
+   ctx->stage[MESA_SHADER_COMPUTE].ssbo[0].buffer_offset =
+      (unsigned)total_B + 64;
+   ctx->stage[MESA_SHADER_COMPUTE].ssbo[0].buffer_size = 32;
+   agx_set_ssbo_uniforms(batch, MESA_SHADER_COMPUTE);
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_size[0] == 0);
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_base[0] ==
+         batch->zero_sink);
+
+   /* 3. Partially overlapping range must clamp ssbo_size to remaining bytes. */
+   ctx->stage[MESA_SHADER_COMPUTE].ssbo[0].buffer_offset =
+      (unsigned)total_B - 16;
+   ctx->stage[MESA_SHADER_COMPUTE].ssbo[0].buffer_size = 128;
+   agx_set_ssbo_uniforms(batch, MESA_SHADER_COMPUTE);
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_base[0] ==
+         bo_va + (total_B - 16));
+   CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].ssbo_size[0] == 16);
+
+   pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 1, NULL, 0);
+   pipe_resource_reference(&buf, NULL);
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_vbo_user_and_index_bounds(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   struct pipe_vertex_element ve = {
+      .src_offset = 0,
+      .instance_divisor = 0,
+      .vertex_buffer_index = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .src_stride = 16,
+   };
+   void *ve_state = pctx->create_vertex_elements_state(pctx, 1, &ve);
+   CHECK(ve_state != NULL);
+   pctx->bind_vertex_elements_state(pctx, ve_state);
+
+   /* 1. A user-buffer flag set in ctx->vertex_buffers[] must NOT abort or
+    * dereference vb.buffer.user as a struct agx_resource*. */
+   static const uint32_t dummy_user[4] = {1, 2, 3, 4};
+   ctx->vb_mask = BITFIELD_BIT(0);
+   ctx->vertex_buffers[0] = (struct pipe_vertex_buffer){
+      .is_user_buffer = true,
+      .buffer_offset = 0,
+      .buffer.user = dummy_user,
+   };
+   agx_upload_vbos(batch);
+   CHECK(batch->uniforms.attrib_base[0] == AGX_ZERO_PAGE_ADDRESS);
+   CHECK(batch->uniforms.attrib_clamp[0] == 0);
+   ctx->vb_mask = 0;
+   memset(&ctx->vertex_buffers[0], 0, sizeof(ctx->vertex_buffers[0]));
+
+   /* 2. Out-of-range attribs->buffers[0] >= PIPE_MAX_ATTRIBS must NOT read
+    * past stack buffers[]/buf_sizes[] arrays. */
+   struct agx_vertex_elements *attribs = ctx->attributes;
+   const unsigned saved_buf = attribs->buffers[0];
+   attribs->buffers[0] = PIPE_MAX_ATTRIBS + 8;
+   agx_upload_vbos(batch);
+   attribs->buffers[0] = saved_buf;
+   CHECK(batch->uniforms.attrib_base[0] == AGX_ZERO_PAGE_ADDRESS);
+   CHECK(batch->uniforms.attrib_clamp[0] == 0);
+
+   pctx->bind_vertex_elements_state(pctx, NULL);
+   pctx->delete_vertex_elements_state(pctx, ve_state);
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_root_size_and_dirty(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   struct agx_compiled_shader vs = {0};
+   struct agx_compiled_shader fs = {0};
+   ctx->fs = &fs;
+   ctx->gs = NULL;
+   ctx->in_tess = false;
+   ctx->linked.fs = NULL;
+
+   /* 1. Oversized root_uniforms_upload_size (> sizeof(struct agx_draw_uniforms)
+    * and != UINT16_MAX) must clamp to sizeof(batch->uniforms) rather than
+    * overflowing batch->vs_root or reading past batch->uniforms. */
+   vs.root_uniforms_upload_size =
+      (uint16_t)(sizeof(struct agx_draw_uniforms) + 256u);
+   fs.root_uniforms_upload_size = 16u;
+   const uint32_t saved_draws = batch->draws;
+   const bool saved_vs_root_valid = batch->vs_root_valid;
+   batch->vs_root_valid = false;
+   agx_upload_uniforms(batch, &vs);
+   /* If memcpy(&batch->vs_root, ..., root_size) overflowed, neighboring fields
+    * in batch (including vs_root_valid or pool state) would be corrupted. */
+   CHECK(batch->draws == saved_draws);
+   CHECK(batch->uniforms.tables[AGX_SYSVAL_TABLE_ROOT] != 0);
+   (void)saved_vs_root_valid;
+
+   /* 2. Out-of-bounds ROOT push range in hw_vs must NOT trigger assert() or
+    * OOB memcmp in agx_upload_uniforms(). */
+   vs.root_uniforms_upload_size = 64u;
+   vs.push_range_count = 1;
+   vs.push[0] = (struct agx_push_range){
+      .table = AGX_SYSVAL_TABLE_ROOT,
+      .offset = (uint16_t)sizeof(struct agx_draw_uniforms),
+      .length = 4,
+      .uniform = 0,
+   };
+   batch->draws = 1;
+   batch->vs_root_valid = true;
+   ctx->dirty = AGX_DIRTY_VS;
+   agx_upload_uniforms(batch, &vs);
+   ctx->dirty = 0;
+   agx_upload_uniforms(batch, &vs);
+   if (agx_chip_native_agx3(dev->chip))
+      CHECK((ctx->dirty & AGX_DIRTY_VS) != 0);
+
+   ctx->fs = NULL;
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_root_dynamic_dirty(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   /* On native AGX3, when hw_vs reads the root table dynamically
+    * (root_uniforms_upload_size == UINT16_MAX) with no ROOT push ranges, a root
+    * upload while !(ctx->dirty & AGX_DIRTY_VS) must still flag AGX_DIRTY_VS so
+    * the hardware VS sees the new root pointer / uniforms. */
+   if (agx_chip_native_agx3(dev->chip)) {
+      struct agx_compiled_shader vs = {0};
+      struct agx_compiled_shader fs = {0};
+      ctx->fs = &fs;
+      ctx->gs = NULL;
+      ctx->in_tess = false;
+      ctx->linked.fs = NULL;
+      vs.root_uniforms_upload_size = UINT16_MAX;
+      vs.push_range_count = 0;
+      batch->vs_root_valid = true;
+      ctx->dirty = 0;
+      ctx->sample_mask ^= 0x5u;
+      agx_upload_uniforms(batch, &vs);
+      CHECK((ctx->dirty & AGX_DIRTY_VS) != 0);
+      ctx->fs = NULL;
+   }
+
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_sampler_null(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   /* valid_samplers bit with NULL samplers[s] must NOT SIGSEGV. */
+   struct agx_stage *st = &ctx->stage[MESA_SHADER_FRAGMENT];
+   st->valid_samplers = BITFIELD_BIT(0);
+   st->samplers[0] = NULL;
+   agx_set_sampler_uniforms(batch, MESA_SHADER_FRAGMENT);
+   st->valid_samplers = 0;
+
+   pctx->destroy(pctx);
+   return true;
+}
+
+static bool
+test_uniform_sampler_heap_full(struct pipe_screen *pscreen)
+{
+   struct pipe_context *pctx = pscreen->context_create(pscreen, NULL, 0);
+   CHECK(pctx != NULL);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   CHECK(batch != NULL);
+
+   /* On AGX2 (global sampler heap), a full sampler_heap must mark
+    * batch->pool.failed rather than aborting in agx_sampler_heap_add(). */
+   if (!agx_chip_agx3_path(dev->chip)) {
+      struct agx_stage *st = &ctx->stage[MESA_SHADER_FRAGMENT];
+      struct pipe_sampler_state sstate = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      };
+      void *so = pctx->create_sampler_state(pctx, &sstate);
+      CHECK(so != NULL);
+      struct agx_uncompiled_shader fake_shader = {
+         .uses_bindless_samplers = true,
+      };
+      st->shader = &fake_shader;
+      st->samplers[0] = so;
+      st->valid_samplers = BITFIELD_BIT(0);
+      agx_set_sampler_uniforms(batch, MESA_SHADER_FRAGMENT);
+      CHECK(batch->sampler_heap.bo != NULL);
+      batch->sampler_heap.count = AGX_SAMPLER_HEAP_SIZE;
+      batch->pool.failed = false;
+
+      agx_set_sampler_uniforms(batch, MESA_SHADER_FRAGMENT);
+      CHECK(batch->pool.failed);
+
+      batch->sampler_heap.count = 1;
+      batch->pool.failed = false;
+      st->valid_samplers = 0;
+      st->samplers[0] = NULL;
+      st->shader = NULL;
+      pctx->delete_sampler_state(pctx, so);
+   }
+
+   pctx->destroy(pctx);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -600,12 +981,30 @@ main(int argc, char **argv)
    if (!mode || strncmp(mode, "cache", 5) == 0)
       ok &= test_disk_cache_validation(
          pscreen, (mode && strcmp(mode, "cache") != 0) ? mode : NULL);
+   if (!mode || strcmp(mode, "unif-null-args") == 0)
+      ok &= test_uniform_null_args(pscreen);
+   if (!mode || strcmp(mode, "unif-stage-bounds") == 0)
+      ok &= test_uniform_stage_bounds(pscreen);
+   if (!mode || strcmp(mode, "unif-cbuf-unbind") == 0)
+      ok &= test_uniform_cbuf_unbind_and_bounds(pscreen);
+   if (!mode || strcmp(mode, "unif-ssbo-bounds") == 0)
+      ok &= test_uniform_ssbo_bounds(pscreen);
+   if (!mode || strcmp(mode, "unif-vbo-bounds") == 0)
+      ok &= test_uniform_vbo_user_and_index_bounds(pscreen);
+   if (!mode || strcmp(mode, "unif-root-size") == 0)
+      ok &= test_uniform_root_size_and_dirty(pscreen);
+   if (!mode || strcmp(mode, "unif-root-dirty") == 0)
+      ok &= test_uniform_root_dynamic_dirty(pscreen);
+   if (!mode || strcmp(mode, "unif-sampler-null") == 0)
+      ok &= test_uniform_sampler_null(pscreen);
+   if (!mode || strcmp(mode, "unif-sampler-heap-full") == 0)
+      ok &= test_uniform_sampler_heap_full(pscreen);
 
    pscreen->destroy(pscreen);
    close(fd);
    if (!ok)
       return 1;
 
-   printf("PASS: Gallium Asahi VBO bounds and disk-cache validation\n");
+   printf("PASS: Gallium Asahi VBO, uniform upload, and disk-cache validation\n");
    return 0;
 }
