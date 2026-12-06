@@ -672,9 +672,209 @@ test_rejection(void)
    return 0;
 }
 
-int
-main(void)
+static int
+check_mesh_uvs_limit_overflow(void)
 {
+   struct agx_vdm_mesh_state_info info;
+   memset(&info, 0x5a, sizeof(info));
+   const struct agx_vdm_mesh_state_info before = info;
+
+   /* uvs_words == 255 overflows ((uvs_words + 1) << 8) out of byte 1 into
+    * byte 2 (0x000100ff); must fail closed without mutating info. */
+   CHECK(!agx_vdm_m5_mesh_set_output_limits(&info, 192, 64, 255));
+   CHECK(memcmp(&info, &before, sizeof(info)) == 0);
+   CHECK(!agx_vdm_m5_mesh_set_output_limits(&info, 192, 64, 256));
+   CHECK(memcmp(&info, &before, sizeof(info)) == 0);
+   CHECK(!agx_vdm_m5_mesh_set_output_limits(NULL, 192, 64, 4));
+
+   /* Positive controls: exact max uvs_words == 254 and min uvs_words == 4. */
+   memset(&info, 0, sizeof(info));
+   CHECK(agx_vdm_m5_mesh_set_output_limits(&info, 256, 256, 254));
+   CHECK(info.raw_prefix[0] == UINT32_C(0x0000fffe));
+   CHECK(info.raw_tail[1] == UINT32_C(0x000f00ff));
+   CHECK(info.raw_tail[4] == 1u + 256u * 254u / 4u);
+
+   memset(&info, 0, sizeof(info));
+   CHECK(agx_vdm_m5_mesh_set_output_limits(&info, 6, 2, 4));
+   CHECK(info.raw_prefix[0] == UINT32_C(0x00000504));
+   CHECK(info.raw_tail[1] == UINT32_C(0x00000001));
+   CHECK(info.raw_tail[4] == UINT32_C(0x00000009));
+   return 0;
+}
+
+static int
+check_mesh_gen1_unpack_validation(void)
+{
+   static const enum agx_chip gen1_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   static const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+
+   struct agx_vdm_mesh_state_info m5_state = {
+      .raw_prefix = {UINT32_C(0x504), 0, 0, 0},
+      .object_pipeline = UINT64_C(0x0000123456780040),
+      .mesh_pipeline = UINT64_C(0x0000123456780080),
+      .raw_object_template = UINT32_C(0x20),
+      .raw_mesh_template = UINT32_C(0x40),
+      .raw_tail = {1, 1, 0, 0, 9},
+   };
+   uint8_t no_bit10[AGX_VDM_MESH_STATE_LENGTH];
+   CHECK(agx_vdm_mesh_state_pack(AGX_CHIP_G17S, &m5_state, no_bit10));
+
+   /* Gen1 mesh state records require bit 0x10 in raw_prefix[1] on both pack
+    * and unpack (and through agx_vdm_decode_one). */
+   for (unsigned i = 0; i < sizeof(gen1_chips) / sizeof(gen1_chips[0]); ++i) {
+      struct agx_vdm_mesh_state_info unpacked;
+      memset(&unpacked, 0xa5, sizeof(unpacked));
+      CHECK(!agx_vdm_mesh_state_unpack(gen1_chips[i], no_bit10,
+                                       sizeof(no_bit10), &unpacked));
+      const struct agx_vdm_mesh_state_info zero = {0};
+      CHECK(memcmp(&unpacked, &zero, sizeof(zero)) == 0);
+      CHECK(check_rejected(gen1_chips[i], no_bit10, sizeof(no_bit10)) == 0);
+
+      /* Positive control: with bit 0x10 set, pack/unpack/decode succeed. */
+      struct agx_vdm_mesh_state_info gen1_state = m5_state;
+      gen1_state.raw_prefix[1] = UINT32_C(0x10);
+      uint8_t valid_bytes[AGX_VDM_MESH_STATE_LENGTH];
+      CHECK(agx_vdm_mesh_state_pack(gen1_chips[i], &gen1_state, valid_bytes));
+      CHECK(agx_vdm_mesh_state_unpack(gen1_chips[i], valid_bytes,
+                                      sizeof(valid_bytes), &unpacked));
+      CHECK(unpacked.object_pipeline == gen1_state.object_pipeline);
+      CHECK(unpacked.mesh_pipeline == gen1_state.mesh_pipeline);
+      CHECK(unpacked.raw_prefix[1] == UINT32_C(0x10));
+
+      struct agx_vdm_decoded_record rec;
+      CHECK(agx_vdm_decode_one(gen1_chips[i], valid_bytes, sizeof(valid_bytes),
+                               &rec));
+      CHECK(rec.kind == AGX_VDM_RECORD_MESH_STATE);
+      CHECK(rec.length == AGX_VDM_MESH_STATE_LENGTH);
+   }
+
+   /* Positive control: M5 chips still accept raw_prefix[1] == 0. */
+   for (unsigned i = 0; i < sizeof(m5_chips) / sizeof(m5_chips[0]); ++i) {
+      struct agx_vdm_mesh_state_info unpacked;
+      CHECK(agx_vdm_mesh_state_unpack(m5_chips[i], no_bit10, sizeof(no_bit10),
+                                      &unpacked));
+      CHECK(unpacked.object_pipeline == m5_state.object_pipeline);
+      CHECK(unpacked.mesh_pipeline == m5_state.mesh_pipeline);
+   }
+   return 0;
+}
+
+static int
+check_mesh_pack_unpack_aliasing(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+
+   for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
+      const enum agx_chip chip = chips[i];
+      const struct agx_vdm_mesh_state_info ref_state = {
+         .raw_prefix = {UINT32_C(0x504), UINT32_C(0x10), UINT32_C(0x11),
+                        UINT32_C(0x22)},
+         .object_pipeline = UINT64_C(0x0000123456780040),
+         .mesh_pipeline = UINT64_C(0x0000abcd01230080),
+         .raw_object_template = UINT32_C(0x123),
+         .raw_mesh_template = UINT32_C(0x456),
+         .raw_tail = {1, 2, 3, 4, 9},
+      };
+      uint8_t ref_state_bytes[AGX_VDM_MESH_STATE_LENGTH];
+      CHECK(agx_vdm_mesh_state_pack(chip, &ref_state, ref_state_bytes));
+
+      /* Exact aliasing on mesh_state pack & unpack. */
+      union {
+         struct agx_vdm_mesh_state_info info;
+         uint8_t bytes[AGX_VDM_MESH_STATE_LENGTH];
+      } state_u;
+      memset(&state_u, 0, sizeof(state_u));
+      state_u.info = ref_state;
+      CHECK(agx_vdm_mesh_state_pack(chip, &state_u.info, state_u.bytes));
+      CHECK(memcmp(state_u.bytes, ref_state_bytes, sizeof(ref_state_bytes)) ==
+            0);
+      CHECK(agx_vdm_mesh_state_unpack(chip, state_u.bytes,
+                                      sizeof(state_u.bytes), &state_u.info));
+      CHECK(state_u.info.object_pipeline == ref_state.object_pipeline);
+      CHECK(state_u.info.mesh_pipeline == ref_state.mesh_pipeline);
+      CHECK(state_u.info.raw_object_template == ref_state.raw_object_template);
+      CHECK(state_u.info.raw_mesh_template == ref_state.raw_mesh_template);
+      CHECK(memcmp(state_u.info.raw_prefix, ref_state.raw_prefix,
+                   sizeof(ref_state.raw_prefix)) == 0);
+      CHECK(memcmp(state_u.info.raw_tail, ref_state.raw_tail,
+                   sizeof(ref_state.raw_tail)) == 0);
+
+      /* Partial-overlap aliasing (shifted by 4 bytes). */
+      _Alignas(8) uint8_t state_buf[sizeof(struct agx_vdm_mesh_state_info) + 16];
+      memset(state_buf, 0, sizeof(state_buf));
+      memcpy(state_buf, &ref_state, sizeof(ref_state));
+      CHECK(agx_vdm_mesh_state_pack(
+         chip, (const struct agx_vdm_mesh_state_info *)state_buf,
+         state_buf + 4));
+      CHECK(memcmp(state_buf + 4, ref_state_bytes, sizeof(ref_state_bytes)) ==
+            0);
+      CHECK(agx_vdm_mesh_state_unpack(
+         chip, state_buf + 4, AGX_VDM_MESH_STATE_LENGTH,
+         (struct agx_vdm_mesh_state_info *)state_buf));
+      struct agx_vdm_mesh_state_info partial_state;
+      memcpy(&partial_state, state_buf, sizeof(partial_state));
+      CHECK(partial_state.object_pipeline == ref_state.object_pipeline);
+      CHECK(partial_state.mesh_pipeline == ref_state.mesh_pipeline);
+
+      /* Exact aliasing on mesh_dispatch pack & unpack. */
+      const struct agx_vdm_mesh_dispatch_info ref_disp = {
+         .threads = {96, 4, 2},
+         .local_size = {32, 2, 1},
+         .primitive = 6,
+      };
+      uint8_t ref_disp_bytes[AGX_VDM_MESH_DISPATCH_LENGTH];
+      CHECK(agx_vdm_mesh_dispatch_pack(chip, &ref_disp, ref_disp_bytes));
+
+      union {
+         struct agx_vdm_mesh_dispatch_info info;
+         uint8_t bytes[AGX_VDM_MESH_DISPATCH_LENGTH];
+      } disp_u;
+      memset(&disp_u, 0, sizeof(disp_u));
+      disp_u.info = ref_disp;
+      CHECK(agx_vdm_mesh_dispatch_pack(chip, &disp_u.info, disp_u.bytes));
+      CHECK(memcmp(disp_u.bytes, ref_disp_bytes, sizeof(ref_disp_bytes)) == 0);
+      CHECK(agx_vdm_mesh_dispatch_unpack(chip, disp_u.bytes,
+                                         sizeof(disp_u.bytes), &disp_u.info));
+      CHECK(disp_u.info.primitive == ref_disp.primitive);
+      CHECK(memcmp(disp_u.info.threads, ref_disp.threads,
+                   sizeof(ref_disp.threads)) == 0);
+      CHECK(memcmp(disp_u.info.local_size, ref_disp.local_size,
+                   sizeof(ref_disp.local_size)) == 0);
+   }
+
+   /* Aliased threadgroup pack & failure non-mutation. */
+   uint32_t tg[3] = {32, 8, 4};
+   uint32_t expected_tg = 0;
+   CHECK(agx_vdm_mesh_threadgroup_pack(tg, &expected_tg));
+   CHECK(agx_vdm_mesh_threadgroup_pack(tg, &tg[0]));
+   CHECK(tg[0] == expected_tg);
+
+   uint32_t bad_tg[3] = {1025, 1, 1};
+   uint32_t keep = UINT32_C(0xdeadbeef);
+   CHECK(!agx_vdm_mesh_threadgroup_pack(bad_tg, &keep));
+   CHECK(keep == UINT32_C(0xdeadbeef));
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-mesh-uvs-limit-overflow"))
+         return check_mesh_uvs_limit_overflow();
+      if (!strcmp(argv[1], "--check-mesh-gen1-unpack-validation"))
+         return check_mesh_gen1_unpack_validation();
+      if (!strcmp(argv[1], "--check-mesh-pack-unpack-aliasing"))
+         return check_mesh_pack_unpack_aliasing();
+      fprintf(stderr, "unknown check: %s\n", argv[1]);
+      return 2;
+   }
+
    CHECK(test_ppp_state_update() == 0);
    CHECK(test_barrier() == 0);
    CHECK(test_state_update() == 0);
@@ -684,6 +884,9 @@ main(void)
    CHECK(test_tessellate_direct() == 0);
    CHECK(test_stream_terminate() == 0);
    CHECK(test_rejection() == 0);
+   CHECK(check_mesh_uvs_limit_overflow() == 0);
+   CHECK(check_mesh_gen1_unpack_validation() == 0);
+   CHECK(check_mesh_pack_unpack_aliasing() == 0);
 
    printf("agx_vdm_decode_core: %u checks passed\n", checks);
    return 0;
