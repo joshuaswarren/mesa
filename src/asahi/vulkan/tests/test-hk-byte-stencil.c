@@ -957,12 +957,374 @@ test_rgba8_matcher_builder_and_dispatch(void)
    free(layout);
 }
 
+static void
+check_push_base_wrap(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   /* Corrupt the first push-constant load to have signed negative base (-4)
+    * plus offset +4, which wraps to 0 under uint64_t cast without base >= 0
+    * validation. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+             nir_intrinsic_base(intr) == 0) {
+            b.cursor = nir_before_instr(instr);
+            nir_intrinsic_set_base(intr, -4);
+            nir_src_rewrite(&intr->src[0], nir_imm_int(&b, 4));
+            patched = true;
+            break;
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_oob_1src_alu(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Build a valid RGBA8 clamped stencil, then replace the stencil loop header
+    * break condition with a 1-input ALU op (nir_op_i2b(c_cur)). In unfixed
+    * match_iv_gt_bound(), alu->src[1] is read past the 1-src nir_alu_instr
+    * heap allocation and dereferenced in strip_mov(). */
+   nir_shader *nir = build_rgba8_stencil_variant(false, RV_NONE, 16, 16, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ilt && alu->def.bit_size == 1) {
+            bool used_by_if = false;
+            nir_foreach_use_including_if(use, &alu->def) {
+               if (nir_src_is_if(use)) {
+                  nir_if *nif = nir_src_use_if(use);
+                  if (nif->cf_node.parent &&
+                      nif->cf_node.parent->type == nir_cf_node_loop)
+                     used_by_if = true;
+               }
+            }
+            if (used_by_if) {
+               b.cursor = nir_before_instr(instr);
+               nir_def *cond = nir_b2b1(&b, alu->src[1].src.ssa);
+               nir_def_rewrite_uses(&alu->def, cond);
+               patched = true;
+               break;
+            }
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+   nir_validate_shader(nir, "check_oob_1src_alu");
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_null_plan_out(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, NULL);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_no_entrypoint(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir =
+      nir_shader_create(NULL, MESA_SHADER_COMPUTE, &test_nir_options);
+   nir->info.workgroup_size[0] = 16;
+   nir->info.workgroup_size[1] = 16;
+   nir->info.workgroup_size[2] = 1;
+   nir_function *fn = nir_function_create(nir, "decl_only");
+   fn->is_entrypoint = true;
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_build_null(void)
+{
+   struct hk_byte_stencil_plan plan = {0};
+   nir_shader *s0 = hk_nir_build_tiled_byte_stencil(
+      NULL, NULL, &plan, nir_address_format_64bit_bounded_global);
+   assert(s0 == NULL);
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   nir_shader *s1 = hk_nir_build_tiled_byte_stencil(
+      NULL, nir, NULL, nir_address_format_64bit_bounded_global);
+   ralloc_free(nir);
+   assert(s1 == NULL);
+}
+
+static void
+check_dispatch_null_out(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *h_nir = build_rgba8_stencil_variant(false, RV_NONE, 16, 16, true);
+   struct hk_byte_stencil_plan h_plan = {0};
+   assert(hk_nir_match_byte_stencil(h_nir, 1, layouts, &h_plan));
+   ralloc_free(h_nir);
+
+   struct hk_descriptor_state desc = {0};
+   const uint64_t img_bytes = (uint64_t)3840 * 2160 * 4u;
+   struct hk_buffer_address bufs[3] = {
+      {.base_addr = 0x10000000ULL, .size = img_bytes},
+      {.base_addr = 0x20000000ULL, .size = img_bytes},
+      {.base_addr = 0x30000000ULL, .size = 129 * 4u},
+   };
+   struct hk_descriptor_set ds = {
+      .layout = layout,
+      .mapped_ptr = bufs,
+      .size = sizeof(bufs),
+   };
+   desc.sets[0] = &ds;
+   desc.push_written_dwords = 0xFu;
+   int32_t pc[4] = {3840, 2160, 3840, 113};
+   memcpy(desc.root.push, pc, sizeof(pc));
+
+   uint32_t gx = 0, gy = 0;
+   assert(!hk_byte_stencil_validate_dispatch_core(
+      true, &desc, &h_plan, 0, 0, 0, 240, 135, 1, NULL, &gy));
+   assert(!hk_byte_stencil_validate_dispatch_core(
+      true, &desc, &h_plan, 0, 0, 0, 240, 135, 1, &gx, NULL));
+   free(layout);
+}
+
+static void
+check_volatile_access(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_mode_is(d, nir_var_mem_ssbo)) {
+               nir_intrinsic_set_access(intr, ACCESS_VOLATILE);
+               patched = true;
+               break;
+            }
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_neg_zero_init(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && d->deref_type == nir_deref_type_var &&
+                d->var->data.mode == nir_var_function_temp &&
+                d->var->type == glsl_float_type() &&
+                nir_src_is_const(intr->src[1]) &&
+                nir_src_as_uint(intr->src[1]) == 0) {
+               b.cursor = nir_before_instr(instr);
+               nir_src_rewrite(&intr->src[1], nir_imm_float(&b, -0.0f));
+               patched = true;
+               break;
+            }
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_push_64bit_wrap(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   nir_shader *nir = build_stencil_shader_variant(false, V_NONE, 16, 16, true);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+             nir_intrinsic_base(intr) == 4) {
+            b.cursor = nir_before_instr(instr);
+            nir_src_rewrite(&intr->src[0],
+                            nir_imm_int64(&b, 0xfffffffffffffffcULL));
+            patched = true;
+            break;
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
+static void
+check_rgba8_coherent_store(void)
+{
+   struct hk_descriptor_set_layout *layout = make_test_layout(false);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Build a valid RGBA8 clamped stencil whose dst store is marked coherent. */
+   nir_shader *nir = build_rgba8_stencil_variant(false, RV_NONE, 16, 16, true);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool patched = false;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_mode_is(d, nir_var_mem_ssbo)) {
+               nir_intrinsic_set_access(intr, ACCESS_COHERENT);
+               patched = true;
+               break;
+            }
+         }
+      }
+      if (patched)
+         break;
+   }
+   assert(patched);
+
+   struct hk_byte_stencil_plan plan = {0};
+   const bool got = hk_nir_match_byte_stencil(nir, 1, layouts, &plan);
+   ralloc_free(nir);
+   free(layout);
+   assert(!got);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc == 2) {
+      if (strcmp(argv[1], "--check-push-base-wrap") == 0) {
+         check_push_base_wrap();
+      } else if (strcmp(argv[1], "--check-push-64bit-wrap") == 0) {
+         check_push_64bit_wrap();
+      } else if (strcmp(argv[1], "--check-oob-1src-alu") == 0) {
+         check_oob_1src_alu();
+      } else if (strcmp(argv[1], "--check-null-plan-out") == 0) {
+         check_null_plan_out();
+      } else if (strcmp(argv[1], "--check-no-entrypoint") == 0) {
+         check_no_entrypoint();
+      } else if (strcmp(argv[1], "--check-build-null") == 0) {
+         check_build_null();
+      } else if (strcmp(argv[1], "--check-dispatch-null-out") == 0) {
+         check_dispatch_null_out();
+      } else if (strcmp(argv[1], "--check-volatile-access") == 0) {
+         check_volatile_access();
+      } else if (strcmp(argv[1], "--check-neg-zero-init") == 0) {
+         check_neg_zero_init();
+      } else if (strcmp(argv[1], "--check-rgba8-coherent-store") == 0) {
+         check_rgba8_coherent_store();
+      } else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
+
    test_matcher_and_builder();
    test_rgba8_matcher_builder_and_dispatch();
+   check_push_base_wrap();
+   check_push_64bit_wrap();
+   check_oob_1src_alu();
+   check_null_plan_out();
+   check_no_entrypoint();
+   check_build_null();
+   check_dispatch_null_out();
+   check_volatile_access();
+   check_neg_zero_init();
+   check_rgba8_coherent_store();
    glsl_type_singleton_decref();
    return 0;
 }
