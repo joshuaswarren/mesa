@@ -1968,9 +1968,14 @@ hk_CreateDescriptorPool(VkDevice _device,
           i < mutable_info->mutableDescriptorTypeListCount)
          type_list = &mutable_info->pMutableDescriptorTypeLists[i];
 
-      uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_type(pdev, pCreateInfo->pPoolSizes[i].type,
-                                          type_list, &stride, &alignment);
+      uint32_t stride = 0, alignment = 0;
+      if (!hk_descriptor_stride_align_for_type(
+             pdev, pCreateInfo->pPoolSizes[i].type, type_list, &stride,
+             &alignment)) {
+         *pDescriptorPool = VK_NULL_HANDLE;
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      }
       max_align = MAX2(max_align, alignment);
    }
 
@@ -1982,9 +1987,14 @@ hk_CreateDescriptorPool(VkDevice _device,
           i < mutable_info->mutableDescriptorTypeListCount)
          type_list = &mutable_info->pMutableDescriptorTypeLists[i];
 
-      uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_type(pdev, pCreateInfo->pPoolSizes[i].type,
-                                          type_list, &stride, &alignment);
+      uint32_t stride = 0, alignment = 0;
+      if (!hk_descriptor_stride_align_for_type(
+             pdev, pCreateInfo->pPoolSizes[i].type, type_list, &stride,
+             &alignment)) {
+         *pDescriptorPool = VK_NULL_HANDLE;
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      }
       const uint64_t entry_size =
          (uint64_t)MAX2(stride, max_align) *
          pCreateInfo->pPoolSizes[i].descriptorCount;

@@ -25,6 +25,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
+#include "vk_instance.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -912,6 +913,668 @@ check_null_immutable_sampler_safe(void)
    return ok;
 }
 
+static void
+init_test_instance(struct vk_instance *inst, struct hk_physical_device *pdev)
+{
+   memset(inst, 0, sizeof(*inst));
+   vk_object_base_init(NULL, &inst->base, VK_OBJECT_TYPE_INSTANCE);
+   inst->base.client_visible = true;
+   list_inithead(&inst->debug_utils.callbacks);
+   list_inithead(&inst->debug_report.callbacks);
+   pdev->vk.instance = inst;
+}
+
+static bool
+check_mutable_stride_align_guards(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+   struct vk_instance inst;
+   init_test_instance(&inst, pdev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+   bool ok = true;
+
+   /* (a) MUTABLE_EXT with non-zero count and NULL pDescriptorTypes must fail
+    * cleanly instead of dereferencing NULL. */
+   {
+      const VkMutableDescriptorTypeListEXT null_list = {
+         .descriptorTypeCount = 1,
+         .pDescriptorTypes = NULL,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &null_list,
+      };
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mut_info,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted MUTABLE_EXT with NULL pDescriptorTypes in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with NULL MUTABLE_EXT pDescriptorTypes\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (b) Nested MUTABLE_EXT inside pDescriptorTypes must be rejected rather
+    * than recursing infinitely or asserting. */
+   {
+      const VkDescriptorType nested_types[] = {VK_DESCRIPTOR_TYPE_MUTABLE_EXT};
+      const VkMutableDescriptorTypeListEXT nested_list = {
+         .descriptorTypeCount = ARRAY_SIZE(nested_types),
+         .pDescriptorTypes = nested_types,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &nested_list,
+      };
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mut_info,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted nested MUTABLE_EXT in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with nested MUTABLE_EXT\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (c) MUTABLE_EXT containing only dynamic buffer types must fail cleanly
+    * rather than calling align(0, 0). */
+   {
+      const VkDescriptorType dyn_types[] = {
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      };
+      const VkMutableDescriptorTypeListEXT dyn_list = {
+         .descriptorTypeCount = ARRAY_SIZE(dyn_types),
+         .pDescriptorTypes = dyn_types,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &dyn_list,
+      };
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mut_info,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted dynamic-only MUTABLE_EXT in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with dynamic-only MUTABLE_EXT\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (d) Invalid VkDescriptorType in layout creation, support query, and
+    * descriptor pool creation must fail cleanly rather than hitting UNREACHABLE. */
+   {
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = (VkDescriptorType)0x7fffu,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted invalid VkDescriptorType in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with invalid VkDescriptorType\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+      const VkDescriptorPoolSize pool_size = {
+         .type = (VkDescriptorType)0x7fffu,
+         .descriptorCount = 1,
+      };
+      const VkDescriptorPoolCreateInfo pool_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_size,
+      };
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      VkResult pool_res =
+         hk_CreateDescriptorPool(vk_dev, &pool_info, NULL, &pool);
+      if (pool_res == VK_SUCCESS || pool != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created descriptor pool with invalid type\n");
+         if (pool != VK_NULL_HANDLE)
+            hk_DestroyDescriptorPool(vk_dev, pool, NULL);
+         ok = false;
+      }
+   }
+
+   /* Positive control: valid MUTABLE_EXT with UBO + SAMPLED_IMAGE succeeds. */
+   {
+      const VkDescriptorType valid_types[] = {
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      };
+      const VkMutableDescriptorTypeListEXT valid_list = {
+         .descriptorTypeCount = ARRAY_SIZE(valid_types),
+         .pDescriptorTypes = valid_types,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &valid_list,
+      };
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 2,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mut_info,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (!support.supported || res != VK_SUCCESS || handle == VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: valid MUTABLE_EXT layout rejected\n");
+         ok = false;
+      }
+      if (handle != VK_NULL_HANDLE)
+         vk_descriptor_set_layout_unref(
+            &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+static bool
+check_variable_binding_and_duplicate_guards(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+   struct vk_instance inst;
+   init_test_instance(&inst, pdev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+   bool ok = true;
+
+   /* (a) NULL pBindings with non-zero bindingCount must fail cleanly. */
+   {
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = NULL,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted NULL pBindings in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with NULL pBindings\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (b) Non-final VARIABLE_DESCRIPTOR_COUNT_BIT must be rejected instead of
+    * asserting or overlapping the subsequent binding's offset. */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 4,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 2,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      const VkDescriptorBindingFlags bflags[2] = {
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+         0,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = bflags,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &flags_info,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: accepted non-final variable descriptor binding\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (c) Dynamic buffer binding with VARIABLE_DESCRIPTOR_COUNT_BIT must be
+    * rejected by both layout creation and support query. */
+   {
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+         .descriptorCount = 2,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorBindingFlags bflag =
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindingFlags = &bflag,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &flags_info,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted variable dynamic binding in support query\n");
+         ok = false;
+      }
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: created layout with variable dynamic binding\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (d) Duplicate binding numbers in pBindings must be rejected instead of
+    * silently dropping the earlier binding. */
+   {
+      const VkDescriptorSetLayoutBinding dup_bindings[2] = {
+         {
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 2,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindings = dup_bindings,
+      };
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (res == VK_SUCCESS || handle != VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: accepted duplicate binding number in pBindings\n");
+         if (handle != VK_NULL_HANDLE)
+            vk_descriptor_set_layout_unref(
+               &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+         ok = false;
+      }
+   }
+
+   /* (e) Two bindings with VARIABLE_DESCRIPTOR_COUNT_BIT must be rejected by
+    * hk_GetDescriptorSetLayoutSupport(). */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      const VkDescriptorBindingFlags bflags[2] = {
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = bflags,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &flags_info,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+         .supported = VK_TRUE,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      if (support.supported != VK_FALSE) {
+         fprintf(stderr, "FAIL: accepted multiple variable bindings in support query\n");
+         ok = false;
+      }
+   }
+
+   /* Positive control: final VARIABLE_DESCRIPTOR_COUNT_BIT succeeds. */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 4,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      const VkDescriptorBindingFlags bflags[2] = {
+         0,
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = bflags,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &flags_info,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      VkDescriptorSetLayoutSupport support = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+      };
+      hk_GetDescriptorSetLayoutSupport(vk_dev, &info, &support);
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      VkResult res = hk_CreateDescriptorSetLayout(vk_dev, &info, NULL, &handle);
+      if (!support.supported || res != VK_SUCCESS || handle == VK_NULL_HANDLE) {
+         fprintf(stderr, "FAIL: valid final variable binding rejected\n");
+         ok = false;
+      }
+      if (handle != VK_NULL_HANDLE)
+         vk_descriptor_set_layout_unref(
+            &dev->vk, &hk_descriptor_set_layout_from_handle(handle)->vk);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
+static bool
+check_binding_offset_oob_and_deserialize_invariants(void)
+{
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = make_test_device(AGX_CHIP_G17P, &pdev);
+   struct vk_instance inst;
+   init_test_instance(&inst, pdev);
+   VkDevice vk_dev = hk_device_to_handle(dev);
+   const bool has_sf = layout_blob_has_stage_flags(dev);
+   bool ok = true;
+
+   /* (a) Out-of-bounds binding query in hk_GetDescriptorSetLayoutBindingOffsetEXT
+    * and NULL layout guards must not read past layout->binding[]. */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      struct hk_descriptor_set_layout *layout =
+         create_layout(dev, 0, bindings, ARRAY_SIZE(bindings));
+      VkDescriptorSetLayout handle = hk_descriptor_set_layout_to_handle(layout);
+
+      VkDeviceSize off = 0xdeadbeefULL;
+      hk_GetDescriptorSetLayoutBindingOffsetEXT(vk_dev, handle, 1, &off);
+      if (off != layout->binding[1].offset) {
+         fprintf(stderr, "FAIL: valid binding offset mismatch\n");
+         ok = false;
+      }
+
+      off = 0xdeadbeefULL;
+      hk_GetDescriptorSetLayoutBindingOffsetEXT(vk_dev, handle, 2, &off);
+      if (off != 0) {
+         fprintf(stderr, "FAIL: OOB binding index returned %llu instead of 0\n",
+                 (unsigned long long)off);
+         ok = false;
+      }
+
+      off = 0xdeadbeefULL;
+      hk_GetDescriptorSetLayoutBindingOffsetEXT(vk_dev, VK_NULL_HANDLE, 0, &off);
+      if (off != 0) {
+         fprintf(stderr, "FAIL: NULL layout binding offset returned %llu\n",
+                 (unsigned long long)off);
+         ok = false;
+      }
+
+      VkDeviceSize sz = 0xdeadbeefULL;
+      hk_GetDescriptorSetLayoutSizeEXT(vk_dev, VK_NULL_HANDLE, &sz);
+      if (sz != 0) {
+         fprintf(stderr, "FAIL: NULL layout size returned %llu\n",
+                 (unsigned long long)sz);
+         ok = false;
+      }
+
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
+
+   /* (b) Deserializing a non-final VARIABLE_DESCRIPTOR_COUNT_BIT binding must fail. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 32, 128, 2);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT,
+                           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+                           2, 32, 16, 0);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 1, 0, 16, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: deserialized non-final variable binding\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (c) Deserializing a non-dynamic non-empty binding with stride == 0 and
+    * in-bounds offset == 0 must fail. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 0, 64, 64, 1);
+      write_layout_binding(&blob, has_sf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, 0, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: deserialized non-dynamic binding with stride == 0\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (d) Deserializing a dynamic binding with non-zero offset must fail. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 2, 64, 64, 1);
+      write_layout_binding(&blob, has_sf,
+                           VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 1, 16, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: deserialized dynamic binding with non-zero offset\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   /* (e) Deserializing a dynamic binding with VARIABLE_DESCRIPTOR_COUNT_BIT must fail. */
+   {
+      struct blob blob;
+      blob_init(&blob);
+      write_layout_header(&blob, AGX_CHIP_G17P, 0, 2, 0, 0, 1);
+      write_layout_binding(&blob, has_sf,
+                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                           VK_SHADER_STAGE_COMPUTE_BIT,
+                           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+                           1, 0, 0, 0);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct hk_descriptor_set_layout *l =
+         hk_descriptor_set_layout_deserialize(dev, &reader);
+      if (l) {
+         fprintf(stderr, "FAIL: deserialized variable dynamic binding\n");
+         vk_descriptor_set_layout_unref(&dev->vk, &l->vk);
+         ok = false;
+      }
+      blob_finish(&blob);
+   }
+
+   free(dev);
+   free(pdev);
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -926,6 +1589,12 @@ main(int argc, char **argv)
          return check_binding_flags_null_safe() ? 0 : 1;
       if (strcmp(argv[1], "--check-null-immutable-sampler-safe") == 0)
          return check_null_immutable_sampler_safe() ? 0 : 1;
+      if (strcmp(argv[1], "--check-mutable-stride-align-guards") == 0)
+         return check_mutable_stride_align_guards() ? 0 : 1;
+      if (strcmp(argv[1], "--check-variable-binding-and-duplicate-guards") == 0)
+         return check_variable_binding_and_duplicate_guards() ? 0 : 1;
+      if (strcmp(argv[1], "--check-binding-offset-oob-and-deserialize-invariants") == 0)
+         return check_binding_offset_oob_and_deserialize_invariants() ? 0 : 1;
       fprintf(stderr, "unknown check: %s\n", argv[1]);
       return 2;
    }
@@ -943,6 +1612,9 @@ main(int argc, char **argv)
    assert(check_deserialize_binding_validation());
    assert(check_binding_flags_null_safe());
    assert(check_null_immutable_sampler_safe());
+   assert(check_mutable_stride_align_guards());
+   assert(check_variable_binding_and_duplicate_guards());
+   assert(check_binding_offset_oob_and_deserialize_invariants());
 
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 1, true, 0x60000160);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 2, true, 0x60000160);
