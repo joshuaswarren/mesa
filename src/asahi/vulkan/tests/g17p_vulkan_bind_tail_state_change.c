@@ -7,11 +7,12 @@
  * cull mode, depth compare op, and color blend).
  *
  * Driven under asahi_noop_drm_shim with ASAHI_SHIM_VALIDATE_G17P_STREAM=1 and
- * ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,3,4 (or 6,3,0,4 with --vs-only-push):
+ * ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,3,4 (or 5,4,0,4,1 on G17P and
+ * 4,5,0,4,2 on G16G with --vs-only-push):
  *   Draw 0:  initial draw                    -> full bind tail (#1)
  *   Draw 1:  push-constant-only change       -> elided tail (#1) + 28B FS PPP (#1)
- *   Draw 2:  dynamic scissor + push const    -> full bind tail (#2)
- *   Draw 3:  dynamic viewport + push const   -> full bind tail (#3)
+ *   Draw 2:  dynamic scissor + push const    -> full bind tail (#2) (or elided tail + viewport/selector PPP with --vs-only-push)
+ *   Draw 3:  dynamic viewport + push const   -> full bind tail (#3; G17P height changes line_y_bias, G16G --vs-only-push elides + viewport/selector PPP)
  *   Draw 4:  dynamic cull mode + push const  -> elided tail (#2) + 28B FS PPP (#2) + 8B CULL PPP (#1)
  *   Draw 5:  pure cull-mode-only change      -> 8B CULL PPP (#2), no VDM state update
  *   Draw 6:  pure front-face-only change     -> 8B CULL PPP (#3), no VDM state update

@@ -12692,6 +12692,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
     * last state block and repack only the fragment record (and CULL record if
     * cull/winding changed). */
    if (gfx->g17p_bind_tail_memo.valid &&
+       gfx->g17p_bind_tail_memo.viewport_valid &&
        gfx->g17p_bind_tail_memo.fs == fs &&
        gfx->g17p_bind_tail_memo.hw_vs == hk_bound_hw_vs(gfx) &&
        hk_g17p_bind_tail_state_matches_impl(cmd, prepared, true)) {
@@ -13273,6 +13274,193 @@ hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static bool hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, uint32_t *offset);
+
+/* Emit standalone 8-byte VDM PPP State Update records for the HAL200 viewport
+ * payload and (when the clipped scissor or depth-bias records moved) the
+ * 8-byte draw-state selector record, leaving the rest of the latched bind
+ * tail untouched. Returns false without modifying stream output or scissor /
+ * depth-bias arrays if any root-dependent input (line_y_bias, fs_depth_clamp),
+ * scissor_enable (raster_control), viewport count, or index limit changed. */
+static ATTRIBUTE_NOINLINE bool
+hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 uint8_t **out, bool check_vp_root)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   if (unlikely(!cs->g17p_bind_tail.valid || !gfx->g17p_bind_tail_memo.valid ||
+                cs->g17p_bind_tail.state_compact !=
+                   gfx->g17p_bind_tail_memo.state_compact ||
+                cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
+                cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size ||
+                !hk_g17p_viewport_state_supported(dyn->vp.viewport_count,
+                                                  dyn->vp.scissor_count)))
+      return false;
+
+   const unsigned viewport_count = MAX2(dyn->vp.viewport_count, 1);
+   if (unlikely(cs->g17p_bind_tail.viewport_count != viewport_count))
+      return false;
+
+   if (check_vp_root) {
+      if (agx_chip_g17p_or_m5(dev->dev.chip) ||
+          (agx_chip_gen1_mesh(dev->dev.chip) &&
+           dev->vk.enabled_features.meshShader)) {
+         const float height = dyn->vp.viewports[0].height;
+         const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
+         if (unlikely(memcmp(&desc->root.line_y_bias, &bias, sizeof(bias)) != 0))
+            return false;
+      }
+      float clamp[2];
+      hk_fs_depth_clamp_range(dyn, clamp);
+      if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
+         return false;
+   }
+
+   struct agx_hal200_draw_state vp_state;
+   vp_state.viewport_count = viewport_count;
+   vp_state.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   vp_state.rasterizer_discard = hk_rast_discard(cmd);
+   vp_state.depth_bias_raw = 0;
+   vp_state.slope_scale_raw = 0;
+   vp_state.depth_bias_clamp_raw = 0;
+   hk_g17p_draw_state_viewports(cmd, &vp_state);
+
+   struct agx_hal200_draw_state_packed packed;
+   if (unlikely(!agx_hal200_draw_state_pack_viewports(dev->dev.chip, &vp_state,
+                                                      &packed) ||
+                packed.raster_control !=
+                   gfx->g17p_bind_tail_memo.raster_fragment_control))
+      return false;
+
+   const unsigned scissor_bytes = viewport_count * AGX_SCISSOR_LENGTH;
+   const unsigned depth_bias_bytes = viewport_count * AGX_DEPTH_BIAS_LENGTH;
+   const bool same_tail =
+      cs->scissor.size >= scissor_bytes &&
+      cs->depth_bias.size >= depth_bias_bytes &&
+      !memcmp((const uint8_t *)cs->scissor.data + cs->scissor.size -
+                 scissor_bytes,
+              packed.scissors, scissor_bytes) &&
+      !memcmp((const uint8_t *)cs->depth_bias.data + cs->depth_bias.size -
+                 depth_bias_bytes,
+              packed.depth_bias, depth_bias_bytes);
+
+   if (!same_tail) {
+      const unsigned ppp_margin = AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1;
+      if (unlikely(cs->scissor.size / AGX_SCISSOR_LENGTH + ppp_margin >
+                      UINT16_MAX ||
+                   cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH + ppp_margin >
+                      UINT16_MAX))
+         return false;
+      if (unlikely(!util_dynarray_ensure_cap(
+                      &cs->scissor, cs->scissor.size + scissor_bytes) ||
+                   !util_dynarray_ensure_cap(
+                      &cs->depth_bias, cs->depth_bias.size + depth_bias_bytes)))
+         return false;
+   }
+
+   struct agx_ptr vp_mem = hk_pool_vdm_alloc(cmd, packed.viewport.length, 64);
+   struct agx_vdm_ppp_state_core vp_ppp;
+   if (unlikely(!vp_mem.cpu ||
+                !agx_g17p_draw_state_range_valid(vp_mem.gpu,
+                                                 packed.viewport.length) ||
+                !agx_vdm_ppp_state_core_pack(dev->dev.chip,
+                                             (uint32_t)vp_mem.gpu,
+                                             packed.viewport.length / 4,
+                                             &vp_ppp)))
+      return false;
+
+   memcpy(vp_mem.cpu, packed.viewport.bytes, packed.viewport.length);
+
+   struct agx_vdm_ppp_state_core sel_ppp;
+   if (!same_tail) {
+      const size_t orig_scissor_size = cs->scissor.size;
+      const size_t orig_depth_bias_size = cs->depth_bias.size;
+      const uint32_t orig_ds_offset = cs->g17p_draw_state.offset;
+      const uint32_t orig_ds_scissor = cs->g17p_draw_state.scissor_size;
+      const uint32_t orig_ds_dbias = cs->g17p_draw_state.depth_bias_size;
+      const uint8_t orig_ds_vp = cs->g17p_draw_state.viewport_count;
+      uint8_t *scissors = util_dynarray_grow_bytes(
+         &cs->scissor, viewport_count, AGX_SCISSOR_LENGTH);
+      uint8_t *depth_bias = util_dynarray_grow_bytes(
+         &cs->depth_bias, viewport_count, AGX_DEPTH_BIAS_LENGTH);
+      assert(scissors && depth_bias);
+      memcpy(scissors, packed.scissors, scissor_bytes);
+      memcpy(depth_bias, packed.depth_bias, depth_bias_bytes);
+
+      uint32_t draw_state_offset = 0;
+      if (unlikely(!hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset) ||
+                   !agx_vdm_ppp_state_core_pack(dev->dev.chip,
+                                                draw_state_offset, 2,
+                                                &sel_ppp))) {
+         cs->scissor.size = orig_scissor_size;
+         cs->depth_bias.size = orig_depth_bias_size;
+         cs->g17p_draw_state.offset = orig_ds_offset;
+         cs->g17p_draw_state.scissor_size = orig_ds_scissor;
+         cs->g17p_draw_state.depth_bias_size = orig_ds_dbias;
+         cs->g17p_draw_state.viewport_count = orig_ds_vp;
+         return false;
+      }
+   }
+
+   memcpy(*out, vp_ppp.bytes, vp_ppp.length);
+   *out += vp_ppp.length;
+   if (!same_tail) {
+      memcpy(*out, sel_ppp.bytes, sel_ppp.length);
+      *out += sel_ppp.length;
+      cs->g17p_bind_tail.scissor_size = cs->scissor.size;
+      cs->g17p_bind_tail.depth_bias_size = cs->depth_bias.size;
+   }
+   if (unlikely(dev->frame_anatomy))
+      cs->anatomy_ppp += same_tail ? 1 : 2;
+   return true;
+}
+
+static inline void
+hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
+   const unsigned vp_count = MAX2(dyn->vp.viewport_count, 1);
+
+   if (likely(vp_count == 1)) {
+      gfx->g17p_bind_tail_dyn.viewports[0] = dyn->vp.viewports[0];
+   } else {
+      memcpy(gfx->g17p_bind_tail_dyn.viewports, dyn->vp.viewports,
+             vp_count * sizeof(VkViewport));
+   }
+   if (likely(dyn->vp.scissor_count == 1)) {
+      gfx->g17p_bind_tail_dyn.scissors[0] = dyn->vp.scissors[0];
+   } else if (dyn->vp.scissor_count) {
+      memcpy(gfx->g17p_bind_tail_dyn.scissors, dyn->vp.scissors,
+             dyn->vp.scissor_count * sizeof(VkRect2D));
+   }
+
+   gfx->g17p_bind_tail_memo.viewport_valid = false;
+   if (prepared->valid) {
+      const unsigned scissor_bytes = vp_count * AGX_SCISSOR_LENGTH;
+      const unsigned depth_bias_bytes = vp_count * AGX_DEPTH_BIAS_LENGTH;
+      if (cs->scissor.size >= scissor_bytes)
+         memcpy(prepared->scissors,
+                (const uint8_t *)cs->scissor.data + cs->scissor.size -
+                   scissor_bytes,
+                scissor_bytes);
+      if (cs->depth_bias.size >= depth_bias_bytes)
+         memcpy(prepared->depth_bias,
+                (const uint8_t *)cs->depth_bias.data + cs->depth_bias.size -
+                   depth_bias_bytes,
+                depth_bias_bytes);
+      prepared->fs_record_in_tail_valid = false;
+   }
+}
+
 /* known_match: the caller evaluated hk_g17p_prepared_bind_tail_matches()
  * for this draw and nothing it reads has changed since.
  * allow_incremental: when the stream already latched an identical bind tail
@@ -13496,6 +13684,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                prepared->fragment_dma_set_base = dma_set_base;
                prepared->valid = true;
                prepared->fs_record_in_tail_valid =
+                  gfx->g17p_bind_tail_memo.viewport_valid &&
                   fragment_program ==
                      gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                   new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
@@ -16861,6 +17050,10 @@ hk_dyn_g17p_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_VIEWPORTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
       if (w)
          return false;
    }
@@ -16930,6 +17123,11 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_descriptor_state *desc = &gfx->descriptors;
    if (desc->root.draw.pipeline_stats_flags ||
        gfx->fast_link_fs.key.prolog.statistics)
+      return false;
+
+   if (unlikely(any_dyn_dirty &&
+                (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+                 BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS))))
       return false;
 
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
@@ -17116,6 +17314,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                prepared->dynamic_generation = dyn->generation;
                prepared->fs_record_in_tail_valid =
                   gfx->g17p_bind_tail_memo.valid &&
+                  gfx->g17p_bind_tail_memo.viewport_valid &&
                   prepared->fragment_program ==
                      gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                   new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
@@ -19192,15 +19391,25 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    }
 
    bool restart_changed = false;
-   bool new_restart = fast->restart_enable;
+   bool new_restart = false;
    bool cull_changed = false;
-   uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
+   uint32_t new_cull_word = 0;
    bool stencil_changed = false;
-   uint16_t new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+   uint16_t new_stencil_ref = 0;
    bool blend_value_changed = false;
    bool need_blend_fs = false;
    bool need_blend_noop = false;
+   bool check_vp_rect = false;
+   bool check_vp_root = false;
    if (unlikely(dyn_moved || blend_dirty_allowed)) {
+      new_restart = fast->restart_enable;
+      new_cull_word = cs->g17p_bind_tail.cull_word;
+      new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+      check_vp_root =
+         dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      check_vp_rect =
+         check_vp_root ||
+         (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
       if (indexed && dyn_moved &&
           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) {
          new_restart = dyn->ia.primitive_restart_enable;
@@ -19302,6 +19511,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(stencil_changed))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
+   if (unlikely(check_vp_rect))
+      extra_vdm_bytes += 2u * AGX_VDM_PPP_STATE_CORE_LENGTH;
    const size_t total_bytes = draw_bytes + extra_vdm_bytes;
    if (unlikely(!hk_cs_space_fits(
           (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current), total_bytes,
@@ -19309,7 +19520,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       return false;
 
    uint8_t *out = cs->current;
-   uint64_t new_fs_program = cs->g17p_bind_tail.fs_program;
+   uint64_t new_fs_program = 0;
    bool fs_blend_emit = false;
    if (unlikely(blend_value_changed)) {
       memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
@@ -19327,11 +19538,30 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       fs_blend_emit = new_fs_program != cs->g17p_bind_tail.fs_program;
    }
 
-   const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
-   const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
-   const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
-   const uint32_t orig_ppp = cs->anatomy_ppp;
-   if (unlikely(fs_blend_emit || cull_changed || stencil_changed)) {
+   struct {
+      uint64_t fs;
+      uint32_t cull, bt_scissor, bt_dbias, ds_offset, ds_scissor, ds_dbias, ppp;
+      size_t scissor_size, depth_bias_size;
+      uint16_t stencil_ref;
+      uint8_t ds_vp;
+      bool active;
+   } ppp_rb = {0};
+   if (unlikely(fs_blend_emit || cull_changed || stencil_changed ||
+                check_vp_rect)) {
+      ppp_rb.fs = cs->g17p_bind_tail.fs_program;
+      ppp_rb.cull = cs->g17p_bind_tail.cull_word;
+      ppp_rb.stencil_ref = cs->g17p_bind_tail.stencil_ref;
+      ppp_rb.bt_scissor = cs->g17p_bind_tail.scissor_size;
+      ppp_rb.bt_dbias = cs->g17p_bind_tail.depth_bias_size;
+      ppp_rb.scissor_size = cs->scissor.size;
+      ppp_rb.depth_bias_size = cs->depth_bias.size;
+      ppp_rb.ds_offset = cs->g17p_draw_state.offset;
+      ppp_rb.ds_scissor = cs->g17p_draw_state.scissor_size;
+      ppp_rb.ds_dbias = cs->g17p_draw_state.depth_bias_size;
+      ppp_rb.ds_vp = cs->g17p_draw_state.viewport_count;
+      ppp_rb.ppp = cs->anatomy_ppp;
+      ppp_rb.active = true;
+
       bool ok = true;
       if (fs_blend_emit)
          ok = hk_g17p_emit_fs_ppp_update(cmd, cs, &out, new_fs_program);
@@ -19340,13 +19570,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       if (ok && stencil_changed)
          ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, &out,
                                                    new_stencil_ref);
-      if (unlikely(!ok)) {
-         cs->g17p_bind_tail.fs_program = orig_fs;
-         cs->g17p_bind_tail.cull_word = orig_cull;
-         cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
-         cs->anatomy_ppp = orig_ppp;
-         return false;
-      }
+      if (ok && check_vp_rect)
+         ok = hk_g17p_emit_viewport_ppp_update(cmd, cs, &out, check_vp_root);
+      if (unlikely(!ok))
+         goto fail_ppp_rollback;
    }
 
    if (need_bypass || patch_draw_params) {
@@ -19686,7 +19913,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    }
    if (unlikely(need_blend_fs || need_blend_noop))
       desc->root_change.blend_const_launched = true;
-   if (unlikely(dyn_moved || need_blend_fs || cull_changed || stencil_changed)) {
+   if (unlikely(dyn_moved || need_blend_fs || cull_changed || stencil_changed ||
+                check_vp_rect)) {
+      if (unlikely(check_vp_rect))
+         hk_g17p_commit_viewport_update(cmd, cs);
       if (unlikely(need_blend_fs || cull_changed || stencil_changed)) {
          gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
          gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
@@ -19709,6 +19939,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
             prepared->stencil_ref = new_stencil_ref;
             prepared->fs_record_in_tail_valid =
                gfx->g17p_bind_tail_memo.valid &&
+               gfx->g17p_bind_tail_memo.viewport_valid &&
                prepared->fragment_program ==
                   gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
@@ -19726,10 +19957,20 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    return true;
 
 fail_ppp_rollback:
-   cs->g17p_bind_tail.fs_program = orig_fs;
-   cs->g17p_bind_tail.cull_word = orig_cull;
-   cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
-   cs->anatomy_ppp = orig_ppp;
+   if (unlikely(ppp_rb.active)) {
+      cs->g17p_bind_tail.fs_program = ppp_rb.fs;
+      cs->g17p_bind_tail.cull_word = ppp_rb.cull;
+      cs->g17p_bind_tail.stencil_ref = ppp_rb.stencil_ref;
+      cs->g17p_bind_tail.scissor_size = ppp_rb.bt_scissor;
+      cs->g17p_bind_tail.depth_bias_size = ppp_rb.bt_dbias;
+      cs->scissor.size = ppp_rb.scissor_size;
+      cs->depth_bias.size = ppp_rb.depth_bias_size;
+      cs->g17p_draw_state.offset = ppp_rb.ds_offset;
+      cs->g17p_draw_state.scissor_size = ppp_rb.ds_scissor;
+      cs->g17p_draw_state.depth_bias_size = ppp_rb.ds_dbias;
+      cs->g17p_draw_state.viewport_count = ppp_rb.ds_vp;
+      cs->anatomy_ppp = ppp_rb.ppp;
+   }
    return false;
 }
 
