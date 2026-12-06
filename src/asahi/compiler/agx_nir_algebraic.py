@@ -411,6 +411,14 @@ cleanup_amul = [
    (('iadd', a, 0), a),
 ]
 
+# Word/element index from byte offset: (x >> s) * 2^s == x & ~((1 << s) - 1).
+# Exact in both 32-bit and 64-bit arithmetic (never overflows 32 bits) and lets
+# nir_opt_algebraic push the mask past aligned constant adds so CSE shares one
+# masked base across ByteAddressBuffer / structured buffer field reads.
+for s in range(1, 32):
+    cleanup_amul.append((('amul', ('ushr', 'a@32', s), 1 << s),
+                         ('iand', a, (~((1 << s) - 1)) & 0xffffffff)))
+
 fuse_lea = []
 
 # Handle 64-bit address arithmetic (OpenCL)
