@@ -2148,11 +2148,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
    /* Neither AGX3 generation publishes the ISP's depth/stencil dimensions the
     * way AGX2 does, and the two do not agree with each other either, so take
-    * the packing from the shared witness rather than the AGX2 struct. The
-    * Gallium path had been publishing G17P's 15-bit pair on G17G, which the
-    * kernel's M5 depth admission refused as soon as a render actually carried
-    * a depth attachment. */
-   if (dev->chip == AGX_CHIP_G18G || dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) {
+    * the packing from the shared witness rather than the AGX2 struct. Every
+    * AGX3 path (native AGX3 including G15/G16/G17P, HAL300 M5, and G18G)
+    * shares agx_zls_pixels(), matching Honeykrisp. */
+   if (agx_chip_agx3_path(dev->chip)) {
       c->isp_zls_pixels =
          agx_zls_pixels(dev->chip, c->width_px, c->height_px, c->depth.base,
                         c->depth.comp_base, c->stencil.base,
