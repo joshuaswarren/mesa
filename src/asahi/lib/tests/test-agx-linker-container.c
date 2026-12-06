@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int
@@ -100,6 +101,28 @@ main(void)
        agx3_build_m5_container_lead(NULL, sizeof(m5_lead), 1) ||
        memcmp(previous, m5_lead, sizeof(previous)))
       return fprintf(stderr, "M5 container bounds mismatch\n"), 1;
+
+   /* Cluster counts >= 86 have lead sizes > UINT16_MAX (86 * 0x300 + 0x40 =
+    * 0x10240); the 32-bit LE size header must preserve bytes 2..3. */
+   const unsigned wide_clusters = 86;
+   const size_t wide_size = (size_t)wide_clusters * 0x300u + 0x40u;
+   uint8_t *wide_lead = malloc(wide_size + 1);
+   if (!wide_lead)
+      return fprintf(stderr, "M5 wide lead alloc failed\n"), 1;
+   memset(wide_lead, 0xa5, wide_size + 1);
+   const bool wide_ok =
+      !agx3_build_m5_container_lead(wide_lead, wide_size - 1, wide_clusters) &&
+      agx3_build_m5_container_lead(wide_lead, wide_size + 1, wide_clusters) &&
+      !memcmp(wide_lead, (uint8_t[]){0x40, 0x02, 0x01, 0x00}, 4) &&
+      !memcmp(wide_lead + agx3_m5_container_group_offset(wide_clusters, false),
+              m5_lead + 0x100, 0x100) &&
+      !memcmp(wide_lead + agx3_m5_container_group_offset(wide_clusters, true) +
+                 (size_t)(wide_clusters - 1) * 0x100u,
+              m5_lead + 0x100, 0x100) &&
+      wide_lead[wide_size] == 0xa5;
+   free(wide_lead);
+   if (!wide_ok)
+      return fprintf(stderr, "M5 wide container lead mismatch\n"), 1;
 
    /* Apple Metal 32023.917, applegpu_g17p, one device-buffer float2 load and
     * one position output.  The nested vertex __TEXT,__text starts with this
