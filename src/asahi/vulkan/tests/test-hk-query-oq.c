@@ -922,6 +922,20 @@ test_stamp_chips(void)
    dev->chip = AGX_CHIP_G14G;
    T("the feature alone cannot enable stamps",
      !hk_oq_render_stamps_supported(dev));
+
+   /* A kernel that publishes render stamps at retirement enables them on
+    * any chip, AGX2 included. */
+   const enum agx_chip agx2[] = {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
+                                 AGX_CHIP_G14X};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2); ++i) {
+      dev->chip = agx2[i];
+      dev->params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      T("AGX2 without retired render stamps keeps the queued store",
+        !hk_oq_render_stamps_supported(dev));
+      dev->params.features |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      T("AGX2 with retired render stamps uses them",
+        hk_oq_render_stamps_supported(dev));
+   }
 }
 
 static void
@@ -1076,6 +1090,36 @@ test_no_query_access_and_m5_reverse(void)
    T("nqa-uncovered: CDM-only waiter without VDM edge keeps post",
      r1->oq_stamp[1].handle == 0 && listed(c, p1) && ndispatched == 1);
 
+   test_chip = AGX_CHIP_G17P;
+}
+
+static void
+test_retired_render_stamps_inline(void)
+{
+   /* An AGX2 kernel with RETIRED_RENDER_STAMPS publishes a render's stamps
+    * before any later compute command starts: inline pending OQ stamps stay
+    * on the render at EndCommandBuffer even when a tail barrier names it.
+    * Without the bit the store is kept. */
+   test_chip = AGX_CHIP_G14G;
+   struct hk_cmd_buffer *c = new_cmd();
+   const uint64_t saved_features = hk_cmd_buffer_device(c)->dev.params.features;
+   hk_cmd_buffer_device(c)->dev.params.features =
+      DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   struct hk_cs *r1 = add_inline_render(c, 1);
+   c->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut = r1;
+   hk_resolve_pending_oq_available(c);
+   T("rrs-inline: tail barrier still stamps inline on render",
+     slot_is(r1, 1, 1) && cs_allocs == 0 && !c->state.oq_pending_render);
+
+   c = new_cmd();
+   hk_cmd_buffer_device(c)->dev.params.features = 0;
+   r1 = add_inline_render(c, 1);
+   c->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut = r1;
+   hk_resolve_pending_oq_available(c);
+   T("rrs-inline: without the bit a tail barrier keeps the store",
+     r1->oq_stamp[1].handle == 0 && !c->state.oq_pending_render);
+
+   hk_cmd_buffer_device(c)->dev.params.features = saved_features;
    test_chip = AGX_CHIP_G17P;
 }
 
@@ -2138,6 +2182,7 @@ main(void)
    test_stamp_chips();
    test_join_moves_query_access_ranges();
    test_no_query_access_and_m5_reverse();
+   test_retired_render_stamps_inline();
    test_oq_post_gfx_stamp_kind();
    test_oq_post_gfx_heap_promotion();
    test_event_retirement_stamping();

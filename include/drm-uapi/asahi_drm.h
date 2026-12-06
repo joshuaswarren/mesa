@@ -599,6 +599,20 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES ((1ULL) << 52)
 
+/*
+ * DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: a render command's stage
+ * timestamps (ts_vtx, ts_frag) are written by the host after the whole render
+ * (both stages, with their end-of-render work) has retired: before its
+ * completion fence signals, before any later compute command of the queue
+ * starts and before a later render's fragment stage starts (only a later
+ * render's vertex stage, under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, may
+ * overlap it). A nonzero stamp therefore means the render retired,
+ * e.g. for occlusion query availability. Without this bit the firmware may
+ * write a stage's stamps while the render still runs. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS ((1ULL) << 53)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS_MIRROR 3
