@@ -24,6 +24,8 @@ unsigned
 agx3_bind_form_size(enum agx_isa_encoding encoding,
                     enum agx3_mnemonic mnemonic, int ep)
 {
+   if (ep < 0 || ep > UINT8_MAX)
+      return 0;
    const agx3_table *t = agx3_bind_table(encoding);
    const int32_t form = t ? agx3_form_index(t, mnemonic, (uint8_t)ep) : -1;
    return form < 0 ? 0 : t->forms[form].size;
@@ -116,6 +118,8 @@ agx3_bind_fields_populate(const struct agx3_field_kv *baseline,
                           uint64_t fields[AGX3_MAX_FIELDS],
                           uint64_t nonzero[3])
 {
+   if ((nbaseline && !baseline) || (noverrides && !overrides))
+      return false;
    for (unsigned i = 0; i < nbaseline; ++i) {
       const unsigned field = baseline[i].field;
       if (unlikely(field >= AGX3_MAX_FIELDS)) {
@@ -307,6 +311,8 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
 
    int32_t form = -1;
    if (ep != AGX3_BIND_APPLE_ORDER) {
+      if (ep < 0 || ep > UINT8_MAX)
+         return false;
       form = agx3_form_index(t, mnemonic, (uint8_t)ep);
       if (form < 0)
          return false;
@@ -371,7 +377,7 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
                            const struct agx3_field_kv *overrides,
                            unsigned noverrides, uint8_t *out, uint8_t *len)
 {
-   if (out == NULL || len == NULL || first_ep > last_ep)
+   if (out == NULL || len == NULL || first_ep > last_ep || last_ep > UINT8_MAX)
       return false;
 
    const agx3_table *t;
