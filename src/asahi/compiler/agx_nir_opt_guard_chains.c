@@ -330,6 +330,7 @@ match_ine(nir_def *cond, nir_def **a, nir_def **b)
    if (alu->op == nir_op_inot && alu->def.num_components == 1) {
       nir_alu_instr *inner = nir_def_as_alu_or_null(alu->src[0].src.ssa);
       if (!inner || inner->op != nir_op_ieq ||
+          inner->def.num_components != 1 ||
           inner->src[0].src.ssa->num_components != 1 ||
           inner->src[1].src.ssa->num_components != 1)
          return false;
@@ -443,6 +444,10 @@ dominating_load_proves_safe(nir_block *prev_block, nir_def *cond,
          if (dom->intrinsic != nir_intrinsic_load_global &&
              dom->intrinsic != nir_intrinsic_load_global_constant)
             continue;
+         /* A speculatable/soft-fault load does not prove its address is mapped
+          * and fault-free for a non-speculative guarded load. */
+         if (nir_intrinsic_access(dom) & ACCESS_CAN_SPECULATE)
+            continue;
          if (load_bytes(dom) < need_bytes)
             continue;
          const unsigned dom_mul = MAX2(nir_intrinsic_align_mul(dom), 1);
@@ -547,7 +552,8 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
 
    nir_block *prev_block =
       nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (prev_block->dom_pre_index == UINT32_MAX ||
+       nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_block *prefix_block = nir_if_first_then_block(outer);
@@ -870,7 +876,8 @@ hoist_independent_blocks_in_list(struct exec_list *list)
       nir_if *first_if = nir_cf_node_as_if(node);
       nir_block *prev_block =
          nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
-      if (nir_block_ends_in_jump(prev_block) ||
+      if (prev_block->dom_pre_index == UINT32_MAX ||
+          nir_block_ends_in_jump(prev_block) ||
           !cf_node_is_pure_read_only(&first_if->cf_node)) {
          node = nir_cf_node_next(node);
          continue;
@@ -1095,7 +1102,9 @@ if_body_is_coalesce_candidate(nir_if *nif)
 static bool
 block_dominates(const nir_block *parent, const nir_block *child)
 {
-   return child->dom_pre_index >= parent->dom_pre_index &&
+   return parent->dom_pre_index != UINT32_MAX &&
+          child->dom_pre_index != UINT32_MAX &&
+          child->dom_pre_index >= parent->dom_pre_index &&
           child->dom_post_index <= parent->dom_post_index;
 }
 
@@ -1315,6 +1324,11 @@ try_unwrap_zero_fadd_bias(nir_builder *b, nir_block *prev_block,
                           nir_def **thresh_inout)
 {
    if (!def_is_float_zero(*thresh_inout))
+      return false;
+   /* Under FP32 FTZ, fadd(x, bias) can flush a small subnormal difference to
+    * +/-0.0 so fge/flt against 0.0 differs from comparing x against -bias. */
+   if (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32)
       return false;
 
    nir_alu_instr *fadds[MAX_GROUP_IFS];
@@ -1614,7 +1628,8 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
       nir_if *first_if = nir_cf_node_as_if(node);
       nir_block *prev_block =
          nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
-      if (nir_block_ends_in_jump(prev_block) ||
+      if (prev_block->dom_pre_index == UINT32_MAX ||
+          nir_block_ends_in_jump(prev_block) ||
           !if_body_is_coalesce_candidate(first_if)) {
          node = nir_cf_node_next(node);
          continue;
@@ -1721,7 +1736,9 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
                continue;
 
             nir_def *init = trace_all_false_value(&phi->def, ifs, mids, k);
-            if (!init) {
+            if (!init ||
+                (!_mesa_set_search(hoisted_defs, init) &&
+                 !block_dominates(nir_def_block(init), prev_block))) {
                ok = false;
                break;
             }
@@ -1789,9 +1806,6 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
                      nir_after_phis(mids[k - 1]));
       nir_cf_reinsert(&chain, nir_before_cf_list(&outer->then_list));
 
-      if (simplified_outer)
-         sink_superseded_cond_alu(prev_block, outer, ifs, k);
-
       nir_block *outer_then_last = nir_if_last_then_block(outer);
       nir_block *outer_else = nir_if_first_else_block(outer);
       nir_block *outer_merge =
@@ -1821,6 +1835,12 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
             nir_src_rewrite(use, &new_phi->def);
          }
       }
+
+      /* Sink superseded condition ALU only after outer_merge phis are wired so
+       * any all-false init value referenced on the outer_else edge stays in
+       * prev_block and dominates outer_else. */
+      if (simplified_outer)
+         sink_superseded_cond_alu(prev_block, outer, ifs, k);
 
       util_dynarray_fini(&esc_phis);
       util_dynarray_fini(&esc_inits);
@@ -1859,6 +1879,7 @@ agx_nir_opt_guard_chains(nir_shader *shader)
       if (fuse_nested_guards_in_list(&b, &impl->body)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_none);
+         nir_metadata_require(impl, nir_metadata_dominance);
       }
 
       if (hoist_independent_blocks_in_list(&impl->body)) {
