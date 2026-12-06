@@ -482,12 +482,9 @@ agx_twiddled_allowed(const struct agx_resource *pres)
 
 /* G17P depth: a private, single-level Z32_FLOAT or Z16_UNORM depth buffer,
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
- * 1x/2x/4x 2D targets are admitted across AGX_CHIP_G17P (matching Borealis for
- * Z16/Z32F 2D). Single-sample 2D arrays are currently gated to A18 Pro
- * (AGX_CHIP_ID_A18_PRO), where the layered ZLS, Gen9 compressed 2D-array
- * texture, and per-layer compressed 2D PBE paths have been verified on
- * hardware (Borealis currently gates depth arrays to M4 Pro; M4 Pro/Max can be
- * enabled here once their Gallium layered runs are collected).
+ * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
+ * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
+ * textures, and per-layer compressed 2D PBE paths are qualified).
  *
  * The width0/height0 >= 16 check is intentionally in pixels (stricter than
  * ail_can_compress(), which measures in samples at 2x/4x) so sub-16px

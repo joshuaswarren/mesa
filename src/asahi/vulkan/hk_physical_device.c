@@ -1594,13 +1594,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxComputeWorkgroupSubgroups = 1024 / 32,
       /* The only subgroup size is 32, so requiring it is always satisfied,
        * also in ray tracing stages, which are inlined into compute kernels,
-       * and in G17P task (compute) and mesh stages. */
+       * and in exposed task and mesh stages on GEN1 mesh and M5 chips. */
       .requiredSubgroupSizeStages =
          VK_SHADER_STAGE_COMPUTE_BIT |
          (features->rayTracingPipeline ? HK_RAY_TRACING_STAGES : 0) |
-         (agx_chip_gen1_mesh(dev->chip) && features->meshShader
-             ? VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
-             : 0),
+         hk_required_subgroup_size_mesh_stages(
+            dev->chip, features->taskShader, features->meshShader),
       .maxInlineUniformBlockSize = HK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks = 32,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,
