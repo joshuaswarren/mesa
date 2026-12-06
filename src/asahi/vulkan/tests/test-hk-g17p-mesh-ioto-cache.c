@@ -367,9 +367,132 @@ test_mesh_and_object_loader_caching(void)
    printf("PASS test_mesh_and_object_loader_caching\n");
 }
 
+static void
+count_cf_ops(struct exec_list *cf_list, unsigned *alu_out, unsigned *div_out)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            (*alu_out)++;
+            if (alu->op == nir_op_udiv || alu->op == nir_op_umod ||
+                alu->op == nir_op_frcp)
+               (*div_out)++;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count_cf_ops(&nif->then_list, alu_out, div_out);
+         count_cf_ops(&nif->else_list, alu_out, div_out);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         count_cf_ops(&loop->body, alu_out, div_out);
+      }
+   }
+}
+
+static void
+assert_object_whole_fastpath(nir_shader *nir, const char *name)
+{
+   CHECK(nir != NULL);
+   nir_validate_shader(nir, name);
+
+   /* Find the deepest dont_flatten if/else whose else branch holds the
+    * multi-launch division fallback while then holds the whole-grid path. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool found_whole_split = false;
+   nir_foreach_block(block, impl) {
+      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+      if (!next || next->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(next);
+      unsigned then_alu = 0, then_div = 0;
+      unsigned else_alu = 0, else_div = 0;
+      count_cf_ops(&nif->then_list, &then_alu, &then_div);
+      count_cf_ops(&nif->else_list, &else_alu, &else_div);
+      if (else_div > 0) {
+         CHECK(nif->control == nir_selection_control_dont_flatten);
+         CHECK(then_div == 0);
+         CHECK(then_alu < else_alu);
+         found_whole_split = true;
+      }
+   }
+   CHECK(found_whole_split);
+   ralloc_free(nir);
+}
+
+static void
+test_g17p_mesh_object_nir_fastpath(void)
+{
+   assert_object_whole_fastpath(
+      hk_build_predicated_mesh_object(AGX_CHIP_G17P),
+      "predicated_mesh_object_g17p");
+   assert_object_whole_fastpath(
+      hk_build_task_mesh_object(AGX_CHIP_G17P),
+      "task_mesh_object_g17p");
+
+   /* Non-gen1 mesh chips keep a valid passthrough predicated object. */
+   nir_shader *m5 = hk_build_predicated_mesh_object(AGX_CHIP_G17S);
+   CHECK(m5 != NULL);
+   nir_validate_shader(m5, "predicated_mesh_object_g17s");
+   ralloc_free(m5);
+
+   printf("PASS test_g17p_mesh_object_nir_fastpath\n");
+}
+
+static void
+test_vdm_mesh_state_elision(void)
+{
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+
+   struct agx_vdm_mesh_state_info info = {
+      .raw_prefix = {4u | (5u << 8), 0x30u, 0, 0},
+      .object_pipeline = UINT64_C(0x1000040000),
+      .mesh_pipeline = UINT64_C(0x1000040100),
+      .raw_object_template = 0,
+      .raw_mesh_template = 0x40,
+      .raw_tail = {0, 63u | ((63u >> 4) << 16), 32u | (1u << 11) | (1u << 22), 0, 0},
+   };
+   CHECK(agx_vdm_m5_mesh_set_output_limits(&info, 64, 64, 4));
+
+   uint8_t mesh_a[AGX_VDM_MESH_STATE_LENGTH];
+   uint8_t mesh_b[AGX_VDM_MESH_STATE_LENGTH];
+   CHECK(agx_vdm_mesh_state_pack(AGX_CHIP_G17P, &info, mesh_a));
+
+   /* 1. First mesh state emits; identical repeat elides. */
+   CHECK(hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_a, sizeof(mesh_a)));
+   CHECK(!hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_a, sizeof(mesh_a)));
+
+   /* 2. Changing object_pipeline forces emission; repeat elides. */
+   info.object_pipeline += 0x40;
+   CHECK(agx_vdm_mesh_state_pack(AGX_CHIP_G17P, &info, mesh_b));
+   CHECK(hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_b, sizeof(mesh_b)));
+   CHECK(!hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_b, sizeof(mesh_b)));
+
+   /* 3. Interleaving a 28-byte VDM vertex state invalidates the 56-byte mesh
+    *    state cleanly (and vice versa). */
+   uint8_t vs_state[AGX_VDM_STATE_UPDATE_LENGTH];
+   memset(vs_state, 0x5a, sizeof(vs_state));
+   CHECK(hk_cs_should_emit_agx3_vdm_vs(&cs, vs_state, sizeof(vs_state)));
+   CHECK(!hk_cs_should_emit_agx3_vdm_vs(&cs, vs_state, sizeof(vs_state)));
+   CHECK(hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_b, sizeof(mesh_b)));
+   CHECK(!hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_b, sizeof(mesh_b)));
+
+   /* 4. Explicit stream invalidation forces re-emission. */
+   hk_cs_invalidate_vdm_vertex_state(&cs);
+   CHECK(hk_cs_should_emit_agx3_vdm_vs(&cs, mesh_b, sizeof(mesh_b)));
+
+   printf("PASS test_vdm_mesh_state_elision\n");
+}
+
 int
 main(void)
 {
    test_mesh_and_object_loader_caching();
+   test_g17p_mesh_object_nir_fastpath();
+   test_vdm_mesh_state_elision();
    return 0;
 }

@@ -16732,7 +16732,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * legacy aggregate layout into an otherwise native stream. The initial
     * draw hid this because all shader state was dirty on stream creation. */
    if (agx_chip_native_agx3(dev->dev.chip) ||
-      (gfx->dirty & (HK_DIRTY_PROVOKING | HK_DIRTY_VARYINGS)) ||
+      (gfx->dirty & (HK_DIRTY_PROVOKING | HK_DIRTY_VARYINGS |
+                     HK_DIRTY_MESH_LAUNCH)) ||
       IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) || linked_vs_dirty || vgt_dirty ||
       hk_root_dirty(&gfx->descriptors) || gfx->draw_id_ptr || gfx->draw_params ||
       IS_DIRTY(RS_DEPTH_BIAS_ENABLE) || IS_DIRTY(RS_DEPTH_BIAS_FACTORS) ||
@@ -16837,12 +16838,30 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                }
             }
          }
-         if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, out)) {
+         uint8_t mesh_vdm[AGX_VDM_MESH_STATE_LENGTH];
+         if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, mesh_vdm)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         out += AGX_VDM_MESH_STATE_LENGTH;
-         hk_cs_invalidate_vdm_vertex_state(cs);
+         bool mesh_vdm_emitted = true;
+         if (agx_chip_gen1_mesh(dev->dev.chip)) {
+            mesh_vdm_emitted = hk_cs_should_emit_agx3_vdm_vs(
+               cs, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
+            if (mesh_vdm_emitted) {
+               memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
+               out += AGX_VDM_MESH_STATE_LENGTH;
+            }
+         } else {
+            memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
+            out += AGX_VDM_MESH_STATE_LENGTH;
+            hk_cs_invalidate_vdm_vertex_state(cs);
+         }
+         if (unlikely(dev->frame_anatomy) && mesh_vdm_emitted) {
+            cs->anatomy_vdm++;
+            if (pipeline_program != cs->anatomy_last_program)
+               cs->anatomy_vdm_new++;
+            cs->anatomy_last_program = pipeline_program;
+         }
          if (agx_chip_gen1_mesh(dev->dev.chip)) {
             bool mesh_tail_emitted = false;
             if (!hk_g17p_emit_native_bind_tail(
@@ -20810,7 +20829,7 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_mesh_info *mesh_info =
       &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
-   gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_MESH);
+   gfx->dirty |= HK_DIRTY_MESH_LAUNCH;
    hk_g17p_note_depth_use(cmd);
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;
@@ -20841,6 +20860,10 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
       return;
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+   }
    cs->stats.calls++;
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
@@ -21170,7 +21193,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
          draw_id, conditional && cmd->state.conditional.inverted};
       gfx->mesh.object_params = hk_pool_upload(cmd, &params, sizeof(params), 8);
    }
-   gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_MESH);
+   gfx->dirty |= HK_DIRTY_MESH_LAUNCH;
    hk_g17p_note_depth_use(cmd);
    struct agx_draw dummy = {.b = agx_1d(3)};
    bool robust = false, tail = false;

@@ -14103,7 +14103,7 @@ hk_mesh_launch_whole(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 
 /* Parameter block addressed by the predicated object's uniform0 pointer.
  * The ordinary mesh-only object keeps its smaller native passthrough ABI. */
-static nir_shader *
+nir_shader *
 hk_build_predicated_mesh_object(enum agx_chip chip)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -14139,31 +14139,57 @@ hk_build_predicated_mesh_object(enum agx_chip chip)
    }
    nir_pop_if(&b, NULL);
    nir_def *lane = nir_load_local_invocation_index(&b);
-   nir_def *value;
    if (agx_chip_gen1_mesh(chip)) {
-      /* This launch's rows of the grid (hk_mesh_launch_shape()). */
-      nir_def *g = nir_load_global_constant(&b, 3, 32, grid, .align_mul = 4);
-      nir_def *launch = nir_load_global_constant(&b, 1, 32,
-         nir_iadd_imm(&b, params, 32), .align_mul = 4);
-      nir_def *x = nir_channel(&b, g, 0);
-      nir_def *gy = nir_channel(&b, g, 1), *gz = nir_channel(&b, g, 2);
-      struct hk_mesh_launch l = hk_mesh_launch_shape(&b, x, nir_imul(&b, gy, gz), launch);
-      nir_def *whole = hk_mesh_launch_whole(&b, x, gy, gz);
-      nir_def *any = nir_bcsel(&b, whole,
-         nir_iand(&b, nir_ieq_imm(&b, launch, 0),
-                  nir_ine_imm(&b, nir_imul(&b, x, nir_imul(&b, gy, gz)), 0)),
-         nir_ine_imm(&b, l.count, 0));
-      nir_store_var(&b, enabled, nir_iand(&b, nir_load_var(&b, enabled), any), 1);
-      value = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
-                        nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
-                                  nir_bcsel(&b, whole, gy, l.y),
-                                  nir_bcsel(&b, whole, gz, l.z)));
+      nir_variable *out_val = nir_local_variable_create(
+         nir_shader_get_entrypoint(b.shader), glsl_uint_type(), "value");
+      nir_store_var(&b, out_val, nir_imm_int(&b, 0), 1);
+      /* Skip loading the grid and computing launch rows when the draw is
+       * already disabled by indirect count or conditional rendering. */
+      nir_push_if(&b, nir_load_var(&b, enabled))->control =
+         nir_selection_control_dont_flatten;
+      {
+         nir_def *g = nir_load_global_constant(&b, 3, 32, grid, .align_mul = 4);
+         nir_def *launch = nir_load_global_constant(&b, 1, 32,
+            nir_iadd_imm(&b, params, 32), .align_mul = 4);
+         nir_def *x = nir_channel(&b, g, 0);
+         nir_def *gy = nir_channel(&b, g, 1), *gz = nir_channel(&b, g, 2);
+         nir_def *rows = nir_imul(&b, gy, gz);
+         /* A grid that fits one launch needs no divisions: publish it directly
+          * on launch 0 and zero on later launches. Only oversized grids take
+          * hk_mesh_launch_shape(). */
+         nir_push_if(&b, hk_mesh_launch_whole(&b, x, gy, gz))->control =
+            nir_selection_control_dont_flatten;
+         {
+            nir_def *any = nir_iand(&b, nir_ieq_imm(&b, launch, 0),
+                                    nir_ine_imm(&b, nir_imul(&b, x, rows), 0));
+            nir_def *wval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
+                                      nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
+                                                gy, gz));
+            nir_store_var(&b, out_val,
+                          nir_bcsel(&b, any, wval, nir_imm_int(&b, 0)), 1);
+         }
+         nir_push_else(&b, NULL);
+         {
+            /* This launch's rows of the grid (hk_mesh_launch_shape()). */
+            struct hk_mesh_launch l =
+               hk_mesh_launch_shape(&b, x, rows, launch);
+            nir_def *any = nir_ine_imm(&b, l.count, 0);
+            nir_def *sval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), x,
+                                      nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
+                                                l.y, l.z));
+            nir_store_var(&b, out_val,
+                          nir_bcsel(&b, any, sval, nir_imm_int(&b, 0)), 1);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_store_object_childcount_agx(&b, nir_load_var(&b, out_val));
    } else {
-      value = nir_load_global_constant(&b, 1, 32,
+      nir_def *value = nir_load_global_constant(&b, 1, 32,
          nir_iadd(&b, grid, nir_u2u64(&b, nir_imul_imm(&b, lane, 4))), .align_mul = 4);
+      nir_store_object_childcount_agx(&b, nir_bcsel(&b, nir_load_var(&b, enabled),
+                                                  value, nir_imm_int(&b, 0)));
    }
-   nir_store_object_childcount_agx(&b, nir_bcsel(&b, nir_load_var(&b, enabled),
-                                               value, nir_imm_int(&b, 0)));
    if (agx_chip_g17_m5(chip))
       agx_preprocess_nir_m5_chip(b.shader, chip);
    else
@@ -14174,7 +14200,6 @@ hk_build_predicated_mesh_object(enum agx_chip chip)
 /* The mesh object of a software task draw: launch the children of every task
  * entry (hk_g17p_mesh_task_record() decodes the grid). uniform0 points at the
  * task record. */
-static nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* twin_of: compile the custom-border-emulating twin of the shader that
  * saved these inputs; info then names its NIR and saved create inputs. */
@@ -14679,7 +14704,7 @@ hk_g17p_lower_task_kernel(nir_shader *nir)
    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
 }
 
-static nir_shader *
+nir_shader *
 hk_build_task_mesh_object(enum agx_chip chip)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -14694,21 +14719,36 @@ hk_build_task_mesh_object(enum agx_chip chip)
    nir_def *launch = nir_load_global_constant(&b, 1, 32,
       nir_iadd_imm(&b, params, 8), .align_mul = 4);
    nir_def *hdr = nir_load_global(&b, 2, 32, rec, .align_mul = 8);
-   struct hk_task_rows r = hk_task_rows(&b, nir_channel(&b, hdr, 0),
-                                        nir_channel(&b, hdr, 1), launch);
+   nir_def *max_children = nir_channel(&b, hdr, 0);
    nir_def *tasks = nir_channel(&b, hdr, 1);
-   nir_def *whole = hk_task_whole(&b, nir_channel(&b, hdr, 0), tasks);
-   nir_def *enabled = nir_bcsel(&b, whole,
-      nir_iand(&b, nir_ieq_imm(&b, launch, 0),
-               nir_ine_imm(&b, nir_imul(&b, r.x, tasks), 0)),
-      nir_ine_imm(&b, r.l.count, 0));
    nir_def *lane = nir_load_local_invocation_index(&b);
-   nir_def *value = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), r.x,
-                              nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
-                                        nir_bcsel(&b, whole, tasks, r.l.y),
-                                        nir_bcsel(&b, whole, nir_imm_int(&b, 1), r.l.z)));
-   nir_store_object_childcount_agx(&b, nir_bcsel(&b, enabled, value,
-                                                nir_imm_int(&b, 0)));
+   nir_variable *out_val = nir_local_variable_create(
+      nir_shader_get_entrypoint(b.shader), glsl_uint_type(), "value");
+   /* Keep hk_task_rows()'s software divisions off the single-launch whole path
+    * (hk_task_whole()), matching hk_g17p_mesh_task_record(). */
+   nir_push_if(&b, hk_task_whole(&b, max_children, tasks))->control =
+      nir_selection_control_dont_flatten;
+   {
+      nir_def *any = nir_iand(&b, nir_ieq_imm(&b, launch, 0),
+                              nir_ine_imm(&b, nir_imul(&b, max_children, tasks), 0));
+      nir_def *wval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), max_children,
+                                nir_bcsel(&b, nir_ieq_imm(&b, lane, 1), tasks,
+                                          nir_imm_int(&b, 1)));
+      nir_store_var(&b, out_val,
+                    nir_bcsel(&b, any, wval, nir_imm_int(&b, 0)), 1);
+   }
+   nir_push_else(&b, NULL);
+   {
+      struct hk_task_rows r = hk_task_rows(&b, max_children, tasks, launch);
+      nir_def *any = nir_ine_imm(&b, r.l.count, 0);
+      nir_def *sval = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0), r.x,
+                                nir_bcsel(&b, nir_ieq_imm(&b, lane, 1),
+                                          r.l.y, r.l.z));
+      nir_store_var(&b, out_val,
+                    nir_bcsel(&b, any, sval, nir_imm_int(&b, 0)), 1);
+   }
+   nir_pop_if(&b, NULL);
+   nir_store_object_childcount_agx(&b, nir_load_var(&b, out_val));
    agx_preprocess_nir_native(b.shader, chip);
    return b.shader;
 }
