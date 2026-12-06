@@ -875,6 +875,11 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       img->texture = tex;
    }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   /* The decoded planes hold 10-bit samples in the high bits of 16-bit words. */
+   img->p030_as_p010 = use_lowered && map->pipe_format == PIPE_FORMAT_P030 &&
+                       modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+#endif
    img->level = 0;
    img->layer = 0;
    img->use = 0;
@@ -1388,6 +1393,7 @@ dri2_dup_image(struct dri_image *image, void *loaderPrivate)
    img->layer = image->layer;
    img->dri_format = image->dri_format;
    img->dri_fourcc = image->dri_fourcc;
+   img->p030_as_p010 = image->p030_as_p010;
    img->internal_format = image->internal_format;
    img->use = image->use;
    img->in_fence_fd = (image->in_fence_fd > 0) ?
