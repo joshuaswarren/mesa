@@ -237,5 +237,114 @@ main(void)
          CHECK(sr14_bases == 1);
       }
    }
+
+   /* Transcode failures and buffer-overflow refusals must handle NULL why/at
+    * outputs, overwrite stale *why on overflow, reject oversized lengths, and
+    * fail closed on NULL arguments without corrupting caller state. */
+   {
+      struct agx3_g17p_graphics_program bad;
+      memset(&bad, 0x5a, sizeof(bad));
+      bad.bytes[0] = 0xff;
+      bad.bytes[1] = 0xff;
+      bad.length = 2;
+      const struct agx3_g17p_graphics_program bad_before = bad;
+      CHECK(!agx3_reencode_program(&bad, &tile_ioto, NULL, NULL));
+      CHECK(!memcmp(&bad, &bad_before, sizeof(bad)));
+      CHECK(agx3_reencode_cached(&cache, &bad, &tile_ioto, NULL, NULL) ==
+            AGX3_REENCODE_UNCACHEABLE);
+      CHECK(!memcmp(&bad, &bad_before, sizeof(bad)));
+      CHECK(!agx3_reencode_template_create(NULL, &bad, &tile_ioto, NULL, 0,
+                                           NULL, NULL));
+
+      /* Find an agx3c instruction from a generated graphics program whose
+       * agx3d encoding is strictly longer, then tile it to fill program.bytes
+       * so transcoding succeeds while the output overflows program.bytes. */
+      struct agx3_ioto_uniform_range ur = {
+         .start_halfs = 0,
+         .size_halfs = 4,
+         .address = UINT64_C(0x4000001000),
+      };
+      struct agx3_g17p_graphics_program_desc gdesc = {
+         .program_va = UINT64_C(0x10000100000),
+         .shader_va = UINT64_C(0x10000000480),
+         .shader_binary_size = 128,
+         .nr_gprs = 16,
+         .compiler_d_valid = true,
+         .compiler_d = 32,
+         .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+         .uniform_ranges = &ur,
+         .uniform_range_count = 1,
+      };
+      const struct agx3_transcode_ioto api_ioto = {
+         .api_program = true,
+         .shader_gprs = 16,
+      };
+      struct agx3_g17p_graphics_program sample;
+      CHECK(agx3_g18g_graphics_program_generate(&gdesc, &sample));
+      uint8_t exp_instr[32];
+      unsigned exp_len = 0;
+      for (unsigned off = 0; off < sample.length;) {
+         const signed n = agx3c_instr_length(sample.bytes + off,
+                                             sample.length - off, NULL);
+         CHECK(n > 0 && (unsigned)n <= sample.length - off);
+         struct agx3_g17p_graphics_program one = {.length = (unsigned)n};
+         memcpy(one.bytes, sample.bytes + off, (unsigned)n);
+         if (agx3_reencode_program(&one, &api_ioto, NULL, NULL) &&
+             one.length > (unsigned)n) {
+            memcpy(exp_instr, sample.bytes + off, (unsigned)n);
+            exp_len = (unsigned)n;
+            break;
+         }
+         off += (unsigned)n;
+      }
+      CHECK(exp_len > 0);
+
+      struct agx3_g17p_graphics_program expanding;
+      memset(&expanding, 0, sizeof(expanding));
+      const unsigned copies = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE / exp_len;
+      for (unsigned i = 0; i < copies; ++i)
+         memcpy(expanding.bytes + exp_len * i, exp_instr, exp_len);
+      expanding.length = exp_len * copies;
+      const struct agx3_g17p_graphics_program expanding_before = expanding;
+
+      const char *why = "stale error";
+      unsigned at = 0xdeadbeefu;
+      CHECK(!agx3_reencode_program(&expanding, &api_ioto, &why, &at));
+      CHECK(why && !strcmp(why, "longer than the program buffer"));
+      CHECK(!memcmp(&expanding, &expanding_before, sizeof(expanding)));
+      CHECK(!agx3_reencode_program(&expanding, &api_ioto, NULL, NULL));
+      CHECK(!memcmp(&expanding, &expanding_before, sizeof(expanding)));
+
+      struct agx3_g17p_graphics_program oversized;
+      memset(&oversized, 0, sizeof(oversized));
+      oversized.length = sizeof(oversized.bytes) + 16u;
+      why = "stale error";
+      at = 0xdeadbeefu;
+      CHECK(!agx3_reencode_program(&oversized, &tile_ioto, &why, &at));
+      CHECK(why && !strcmp(why, "longer than the program buffer"));
+      CHECK(at == 0);
+      CHECK(!agx3_reencode_program(&oversized, &tile_ioto, NULL, NULL));
+
+      why = "stale error";
+      at = 0xdeadbeefu;
+      CHECK(!agx3_reencode_program(NULL, &tile_ioto, &why, &at));
+      CHECK(why && strcmp(why, "stale error") != 0);
+      CHECK(!agx3_reencode_program(&bad, NULL, &why, &at));
+      CHECK(agx3_reencode_cached(NULL, &bad, &tile_ioto, NULL, NULL) ==
+            AGX3_REENCODE_UNCACHEABLE);
+      CHECK(agx3_reencode_cached(&cache, NULL, &tile_ioto, NULL, NULL) ==
+            AGX3_REENCODE_UNCACHEABLE);
+      CHECK(agx3_reencode_cached(&cache, &bad, NULL, NULL, NULL) ==
+            AGX3_REENCODE_UNCACHEABLE);
+      agx3_reencode_cache_clear(NULL);
+      CHECK(!agx3_reencode_template_create(NULL, NULL, &tile_ioto, NULL, 0,
+                                           NULL, NULL));
+      CHECK(!agx3_reencode_template_create(NULL, &bad, NULL, NULL, 0,
+                                           NULL, NULL));
+      CHECK(!agx3_reencode_template_create(NULL, &bad, &tile_ioto, NULL, 1,
+                                           NULL, NULL));
+      CHECK(agx3_reencode_template_fast_ldimms(NULL) == 0);
+      CHECK(!agx3_reencode_template_emit(NULL, NULL, &bad));
+   }
    return 0;
 }

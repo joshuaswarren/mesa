@@ -168,8 +168,13 @@ main(void)
             CHECK(generate_full(&desc, &full));
             CHECK(agx3_reencode_program(&full, &ioto, &why, &at));
             hk_g17p_patch_plan_ldimms(&plan, ranges, NULL, immediates);
+            memset(&patched, 0xa5, sizeof(patched));
+            patched.length = 0x5a5au;
+            const struct agx3_g17p_graphics_program before = patched;
             if (!agx3_reencode_template_emit(t, immediates, &patched)) {
-               /* Only for addresses whose LDIMMs take another size */
+               /* Only for addresses whose LDIMMs take another size; a refused
+                * emit must leave the destination program unchanged. */
+               CHECK(!memcmp(&patched, &before, sizeof(patched)));
                ++refused[class];
                CHECK(class != 0);
                continue;
@@ -228,6 +233,10 @@ main(void)
       CHECK(agx3_reencode_program(&full, &ioto, &why, &at));
       CHECK(patched.length == full.length &&
             !memcmp(patched.bytes, full.bytes, full.length));
+      const struct agx3_g17p_graphics_program before_null = patched;
+      CHECK(!agx3_reencode_template_emit(t, NULL, &patched));
+      CHECK(!memcmp(&patched, &before_null, sizeof(patched)));
+      CHECK(!agx3_reencode_template_emit(t, immediates, NULL));
    }
 
    for (unsigned c = 0; c < CLASSES; ++c)
