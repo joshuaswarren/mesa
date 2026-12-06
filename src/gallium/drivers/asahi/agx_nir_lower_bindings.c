@@ -26,6 +26,12 @@
  *       software tail record, so images are options->image_records apart)
  */
 
+static bool
+shader_stage_valid(const nir_shader *shader)
+{
+   return shader && (unsigned)shader->info.stage < MESA_SHADER_STAGES;
+}
+
 static mesa_shader_stage
 stage_for_descriptors(nir_shader *shader)
 {
@@ -34,8 +40,35 @@ stage_for_descriptors(nir_shader *shader)
    if (stage == MESA_SHADER_VERTEX && shader->info.vs.tes_poly)
       stage = MESA_SHADER_TESS_EVAL;
 
-   assert(stage < MESA_SHADER_STAGES);
+   assert((unsigned)stage < MESA_SHADER_STAGES);
    return stage;
+}
+
+static nir_def *
+clamp_index_u32(nir_builder *b, nir_def *index, unsigned max_slot)
+{
+   if (index->bit_size < 32)
+      index = nir_u2u32(b, index);
+   index = nir_umin(b, index, nir_imm_intN_t(b, max_slot, index->bit_size));
+   if (index->bit_size > 32)
+      index = nir_u2u32(b, index);
+   return index;
+}
+
+static nir_def *
+add_base_index_u32(nir_builder *b, nir_def *offset, unsigned base)
+{
+   if (offset->bit_size < 32)
+      offset = nir_u2u32(b, offset);
+   if (!base)
+      return offset->bit_size > 32 ? clamp_index_u32(b, offset, UINT32_MAX)
+                                   : offset;
+
+   offset =
+      nir_umin(b, offset, nir_imm_intN_t(b, UINT32_MAX - base, offset->bit_size));
+   if (offset->bit_size > 32)
+      offset = nir_u2u32(b, offset);
+   return nir_iadd_imm(b, offset, base);
 }
 
 static nir_def *
@@ -55,11 +88,7 @@ load_stage_array(nir_builder *b, nir_def *index, unsigned components,
 
    /* Keep a bad dynamic GL index from escaping the fixed driver table, and
     * promote narrow indices to 32 bits before byte-offset arithmetic. */
-   if (index->bit_size < 32)
-      index = nir_u2u32(b, index);
-   index = nir_umin(b, index, nir_imm_intN_t(b, count - 1, index->bit_size));
-   if (index->bit_size > 32)
-      index = nir_u2u32(b, index);
+   index = clamp_index_u32(b, index, count - 1);
 
    struct agx_draw_uniforms *u = NULL;
    nir_def *table_base = nir_load_sysval_agx(
@@ -77,8 +106,7 @@ sampler_index(nir_builder *b, nir_tex_instr *tex, bool native)
    const int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
    if (offset_idx >= 0) {
       nir_def *offset = tex->src[offset_idx].src.ssa;
-      return tex->sampler_index ? nir_iadd_imm(b, offset, tex->sampler_index)
-                                : offset;
+      return add_base_index_u32(b, offset, tex->sampler_index);
    }
 
    const int handle_idx =
@@ -98,8 +126,17 @@ sampler_index(nir_builder *b, nir_tex_instr *tex, bool native)
       /* Texture lowering has already mapped a native API index i to i+1.
        * This also covers dynamic indices inside the immediate sampler bank,
        * which did not need load_sampler_handle_agx during binding lowering. */
-      if (native)
-         return nir_iadd_imm(b, nir_u2u16(b, tex->src[handle_idx].src.ssa), -1);
+      if (native) {
+         if (nir_src_is_const(tex->src[handle_idx].src)) {
+            const uint64_t val = nir_src_as_uint(tex->src[handle_idx].src);
+            return nir_imm_int(
+               b, val ? (uint32_t)MIN2(val - 1, (uint64_t)UINT32_MAX) : 0);
+         }
+         nir_def *raw = tex->src[handle_idx].src.ssa;
+         nir_def *clamped = clamp_index_u32(b, raw, UINT32_MAX);
+         return nir_bcsel(b, nir_ieq_imm(b, clamped, 0), nir_imm_int(b, 0),
+                          nir_iadd_imm(b, clamped, -1));
+      }
    }
 
    return nir_imm_int(b, tex->sampler_index);
@@ -152,18 +189,18 @@ lower_sampler(nir_builder *b, nir_tex_instr *tex, bool wide_native_handle,
    /* G18G uploads no G17P query-LOD bank; its LOD queries keep the ordinary
     * sampler handle. */
 
-   /* Custom-border variants revisit binding lowering after the query's
-    * indirect handle has already been built (and possibly optimized).
-    * Preserve that handle, including a dynamic API sampler index. */
-   if (query_lod_bank &&
+   const bool noncompare =
+      tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_NONCOMPARE;
+
+   /* Preserve an existing sampler handle (real bindless, a prior binding
+    * lowering pass, or query-LOD pass) unless redirecting to a custom-border
+    * companion bank. */
+   if (!clamp_to_zero && !noncompare &&
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
 
    nir_def *index = sampler_index(b, tex, native_index);
    nir_steal_tex_src(tex, nir_tex_src_sampler_offset);
-
-   const bool noncompare =
-      tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_NONCOMPARE;
 
    if (clamp_to_zero || noncompare)
       nir_steal_tex_src(tex, nir_tex_src_sampler_handle);
@@ -275,12 +312,11 @@ lower(nir_builder *b, nir_instr *instr, void *data)
             const unsigned slot =
                MIN2(nir_scalar_as_uint(index_scalar), max_slot);
             *options->image_address_mask |= BITFIELD64_BIT(slot);
-            index = nir_imm_intN_t(b, slot, index->bit_size);
+            index = nir_imm_int(b, slot);
          } else {
             *options->image_address_mask |=
                count ? BITFIELD64_MASK(count) : BITFIELD64_BIT(0);
-            index =
-               nir_umin(b, index, nir_imm_intN_t(b, max_slot, index->bit_size));
+            index = clamp_index_u32(b, index, max_slot);
          }
 
          struct agx_stage_uniforms *s = NULL;
@@ -311,10 +347,13 @@ lower(nir_builder *b, nir_instr *instr, void *data)
          nir_def *samples = msaa ? nir_load_global_constant(
             b, 1, 32, nir_iadd_imm(b, metadata, 32), .align_mul = 4) :
             nir_imm_int(b, 1);
-         nir_def *bytes = nir_intrinsic_format(intr) == PIPE_FORMAT_NONE
-            ? nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, metadata, 36),
-                                        .align_mul = 4)
-            : nir_imm_int(b, util_format_get_blocksize(nir_intrinsic_format(intr)));
+         const enum pipe_format format = nir_intrinsic_format(intr);
+         nir_def *bytes =
+            (format == PIPE_FORMAT_NONE ||
+             (unsigned)format >= PIPE_FORMAT_COUNT)
+               ? nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, metadata, 36),
+                                          .align_mul = 4)
+               : nir_imm_int(b, util_format_get_blocksize(format));
          const bool layered = nir_intrinsic_image_array(intr) ||
                               dim == GLSL_SAMPLER_DIM_CUBE ||
                               dim == GLSL_SAMPLER_DIM_3D;
@@ -409,8 +448,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
        * The GL spec says out-of-bounds image indexing is undefined, but
        * faulting is not acceptable for robustness.
        */
-      index =
-         nir_umin(b, index, nir_imm_intN_t(b, max_image_slot, index->bit_size));
+      index = clamp_index_u32(b, index, max_image_slot);
 
       index = nir_iadd_imm(b, nir_imul_imm(b, index, options->image_records),
                            offset);
@@ -421,13 +459,16 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       nir_tex_instr *tex = nir_instr_as_tex(instr);
 
       if (options->native_buffer_metadata &&
-          (tex->op == nir_texop_txs || tex->op == nir_texop_txf) &&
+          (tex->op == nir_texop_txs ||
+           (tex->op == nir_texop_txf &&
+            !(tex->backend_flags & AGX_TEXTURE_FLAG_BUFFER_METADATA) &&
+            nir_tex_instr_src_index(tex, nir_tex_src_backend2) < 0)) &&
           tex->sampler_dim == GLSL_SAMPLER_DIM_BUF &&
           nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0) {
          struct agx_stage_uniforms *s = NULL;
          int offset = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
          nir_def *index = offset >= 0 ? tex->src[offset].src.ssa : NULL;
-         index = index ? nir_iadd_imm(b, index, tex->texture_index)
+         index = index ? add_base_index_u32(b, index, tex->texture_index)
                        : nir_imm_int(b, tex->texture_index);
          nir_def *size = load_stage_array(
             b, index, 1, 32, (uintptr_t)&s->texture_buffer_size,
@@ -517,8 +558,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       /* Otherwise, lower to bindless. Could be optimized. */
       nir_def *index = nir_steal_tex_src(tex, nir_tex_src_texture_offset);
       if (index) {
-         if (tex->texture_index)
-            index = nir_iadd_imm(b, index, tex->texture_index);
+         index = add_base_index_u32(b, index, tex->texture_index);
       } else {
          index = nir_imm_int(b, tex->texture_index);
       }
@@ -529,8 +569,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
               BITSET_LAST_BIT(b->shader->info.textures_used)),
          PIPE_MAX_SHADER_SAMPLER_VIEWS);
       const unsigned max_tex_slot = tex_count ? tex_count - 1 : 0;
-      index =
-         nir_umin(b, index, nir_imm_intN_t(b, max_tex_slot, index->bit_size));
+      index = clamp_index_u32(b, index, max_tex_slot);
 
       nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
                             nir_load_texture_handle_agx(b, index));
@@ -974,6 +1013,12 @@ bool
 agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
                                    bool g18, bool *fully_supported)
 {
+   if (!shader_stage_valid(shader)) {
+      if (fully_supported)
+         *fully_supported = false;
+      return false;
+   }
+
    struct custom_border_options options = {
       .shadow_gather = shadow_gather,
       .g18 = g18,
@@ -1026,6 +1071,9 @@ agx_nir_lower_custom_border_native(nir_shader *shader, bool shadow_gather,
 bool
 agx_nir_lower_custom_border_g17g(nir_shader *shader)
 {
+   if (!shader_stage_valid(shader))
+      return false;
+
    struct custom_border_options lowering = {
       .shadow_gather = true,
       .g17g = true,
@@ -1066,13 +1114,48 @@ agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather)
                                              &fully_supported);
 }
 
+static bool
+lower_index_to_offset_sat(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   bool progress = false;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      unsigned *index;
+      switch (tex->src[i].src_type) {
+      case nir_tex_src_texture_offset:
+         index = &tex->texture_index;
+         break;
+      case nir_tex_src_sampler_offset:
+         index = &tex->sampler_index;
+         break;
+      default:
+         continue;
+      }
+
+      if (*index == 0)
+         continue;
+
+      nir_def *sum = add_base_index_u32(b, tex->src[i].src.ssa, *index);
+      nir_src_rewrite(&tex->src[i].src, sum);
+      *index = 0;
+      progress = true;
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options)
 {
-   /* First lower index to offset so we can lower more naturally */
-   bool progress = nir_lower_tex(
-      shader, &(nir_lower_tex_options){.lower_index_to_offset = true});
+   if (!shader_stage_valid(shader) || !options)
+      return false;
+
+   /* First lower index to offset with saturating 32-bit arithmetic so huge
+    * dynamic offsets cannot wrap around past UINT32_MAX before clamping. */
+   bool progress = nir_shader_tex_pass(shader, lower_index_to_offset_sat,
+                                       nir_metadata_control_flow, NULL);
 
    /* Next run constant folding so the constant optimizations above have a
     * chance.
@@ -1123,6 +1206,9 @@ rebind_g17g_image_load(nir_builder *b, nir_intrinsic_instr *intr,
 bool
 agx_nir_rebind_g17g_image_loads(nir_shader *shader)
 {
+   if (!shader)
+      return false;
+
    bool progress = nir_shader_intrinsics_pass(
       shader, rebind_g17g_image_load, nir_metadata_control_flow, NULL);
    if (progress)
@@ -1148,6 +1234,9 @@ agx_nir_rebind_g17g_image_loads(nir_shader *shader)
 bool
 agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
 {
+   if (!shader_stage_valid(shader))
+      return false;
+
    bool progress = false;
 
    /* Fold bound samplers' API index + 1 so only register samplers remain
@@ -1205,6 +1294,7 @@ agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
                tex->texture_index = nir_src_as_uint(handle->src[0]);
             } else {
                tex->texture_index = 0;
+               nir_steal_tex_src(tex, nir_tex_src_texture_offset);
                nir_tex_instr_add_src(
                   tex, nir_tex_src_texture_offset,
                   load_g17p_texture_index(&b, handle->src[0].ssa));
@@ -1243,7 +1333,8 @@ agx_nir_rebind_g17p_texture_crawls(nir_shader *shader)
 bool
 agx_nir_lower_g17p_storage_records(nir_shader *shader, unsigned record_size_B)
 {
-   assert(util_is_power_of_two_nonzero(record_size_B));
+   if (!shader || !util_is_power_of_two_nonzero(record_size_B))
+      return false;
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
