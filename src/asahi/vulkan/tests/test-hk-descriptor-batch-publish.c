@@ -2155,11 +2155,32 @@ test_desc_set_plane_and_storage_bounds(void)
       .data.pCombinedImageSampler = &bad_samp_info,
    };
    uint8_t out[256];
+   const size_t comb_sz = hk_descriptor_buffer_size(
+      &e_agx3->dev.dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
    memset(out, 0xaa, sizeof(out));
-   hk_GetDescriptorEXT(dev3, &get_zero_samp,
-                       hk_descriptor_buffer_size(&e_agx3->dev.dev,
-                                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                       out);
+   hk_GetDescriptorEXT(dev3, &get_zero_samp, comb_sz, out);
+   const struct hk_sampled_image_descriptor *d_zero = (const void *)out;
+   assert(d_zero->sw.sampler_index == 0);
+   assert(d_zero->sw.clamp_0_sampler_index_or_negative == -1);
+
+   /* 1b. Sampler with plane_count == 3 (> ARRAY_SIZE(sampler->planes) == 2)
+    * must not read past sampler->planes[2]. */
+   struct hk_sampler bad_3p_samp = e_agx3->samplers_1p[0];
+   bad_3p_samp.plane_count = 3;
+   VkDescriptorImageInfo bad_3p_samp_info = {
+      .sampler = hk_sampler_to_handle(&bad_3p_samp),
+      .imageView = hk_image_view_to_handle(&e_agx3->views_1p[0]),
+   };
+   const VkDescriptorGetInfoEXT get_3p_samp = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .data.pCombinedImageSampler = &bad_3p_samp_info,
+   };
+   memset(out, 0xaa, sizeof(out));
+   hk_GetDescriptorEXT(dev3, &get_3p_samp, sizeof(out), out);
+   const struct hk_sampled_image_descriptor *d_3p = (const void *)out;
+   assert(d_3p->sw.sampler_index == 0);
+   assert(d_3p->sw.clamp_0_sampler_index_or_negative == -1);
 
    /* 2. Custom-border sampler paired with 3-plane YCbCr view must not abort. */
    struct hk_sampler border_samp = e_agx3->samplers_1p[0];
@@ -2177,6 +2198,9 @@ test_desc_set_plane_and_storage_bounds(void)
    };
    memset(out, 0xaa, sizeof(out));
    hk_GetDescriptorEXT(dev3, &get_border_3p, sizeof(out), out);
+   const struct hk_sampled_image_descriptor *d_b3p = (const void *)out;
+   assert(d_b3p->sw.sampler_index == 0);
+   assert(d_b3p->sw.clamp_0_sampler_index_or_negative == -1);
 
    /* 3. View with plane_count > 3 must not overflow stack desc[3]. */
    struct hk_image_view bad_4p_view = e_agx3->views_3p[0];
@@ -2191,6 +2215,9 @@ test_desc_set_plane_and_storage_bounds(void)
    };
    memset(out, 0xaa, sizeof(out));
    hk_GetDescriptorEXT(dev3, &get_4p, sizeof(out), out);
+   const struct hk_sampled_image_descriptor *d_4p = (const void *)out;
+   assert(d_4p->sw.sampled_heap_index == 0);
+   assert(d_4p->sw.sampler_index == 0);
 
    /* 4. AGX2 storage image with multi-plane view must not hit assert(plane_count == 1). */
    VkDescriptorImageInfo stor_3p_info = {
@@ -2201,13 +2228,23 @@ test_desc_set_plane_and_storage_bounds(void)
       .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       .data.pStorageImage = &stor_3p_info,
    };
+   const size_t stor2_sz = hk_descriptor_buffer_size(
+      &e_agx2->dev.dev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+   uint8_t null_stor2[256];
+   const VkDescriptorImageInfo null_img_info = {.imageView = VK_NULL_HANDLE};
+   const VkDescriptorGetInfoEXT get_null_stor = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .data.pStorageImage = &null_img_info,
+   };
+   memset(null_stor2, 0x55, sizeof(null_stor2));
+   hk_GetDescriptorEXT(dev2, &get_null_stor, stor2_sz, null_stor2);
    memset(out, 0xaa, sizeof(out));
-   hk_GetDescriptorEXT(dev2, &get_stor_3p,
-                       hk_descriptor_buffer_size(&e_agx2->dev.dev,
-                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                       out);
+   hk_GetDescriptorEXT(dev2, &get_stor_3p, stor2_sz, out);
+   assert(memcmp(out, null_stor2, stor2_sz) == 0);
 
-   /* 5. AGX3 storage image with NULL view->vk.image must not SIGSEGV. */
+   /* 5. AGX3 storage image with NULL view->vk.image must not SIGSEGV; PBE half
+    * falls back to null while texture half remains readable. */
    struct hk_image_view null_img_view = e_agx3->views_1p[0];
    null_img_view.vk.image = NULL;
    VkDescriptorImageInfo stor_null_img = {
@@ -2218,11 +2255,36 @@ test_desc_set_plane_and_storage_bounds(void)
       .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       .data.pStorageImage = &stor_null_img,
    };
+   const size_t stor3_sz = hk_descriptor_buffer_size(
+      &e_agx3->dev.dev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+   uint8_t null_stor3[256];
+   memset(null_stor3, 0x55, sizeof(null_stor3));
+   hk_GetDescriptorEXT(dev3, &get_null_stor, stor3_sz, null_stor3);
    memset(out, 0xaa, sizeof(out));
-   hk_GetDescriptorEXT(dev3, &get_stor_null_img,
-                       hk_descriptor_buffer_size(&e_agx3->dev.dev,
-                                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                       out);
+   hk_GetDescriptorEXT(dev3, &get_stor_null_img, stor3_sz, out);
+   assert(memcmp(out, &e_agx3->views_1p[0].planes[0].ro_storage, 32) == 0);
+   assert(memcmp(out + 32, null_stor3 + 32, 32) == 0);
+
+   /* Positive control: valid 2-plane sampler paired with 3-plane YCbCr view
+    * replicates sampler->planes[1] to plane 2 cleanly. */
+   struct hk_sampler valid_2p_samp = e_agx3->samplers_1p[0];
+   valid_2p_samp.plane_count = 2;
+   valid_2p_samp.planes[1].hw = &e_agx3->rc_samplers[1];
+   VkDescriptorImageInfo ycbcr_3p_info = {
+      .sampler = hk_sampler_to_handle(&valid_2p_samp),
+      .imageView = hk_image_view_to_handle(&e_agx3->views_3p[0]),
+   };
+   const VkDescriptorGetInfoEXT get_ycbcr_3p = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .data.pCombinedImageSampler = &ycbcr_3p_info,
+   };
+   memset(out, 0, sizeof(out));
+   hk_GetDescriptorEXT(dev3, &get_ycbcr_3p, sizeof(out), out);
+   const struct hk_sampled_image_descriptor *d_ycbcr = (const void *)out;
+   assert(d_ycbcr[0].sw.sampler_index == e_agx3->rc_samplers[0].index);
+   assert(d_ycbcr[1].sw.sampler_index == e_agx3->rc_samplers[1].index);
+   assert(d_ycbcr[2].sw.sampler_index == e_agx3->rc_samplers[1].index);
 
    /* Positive boundary controls: valid 1-plane custom-border sampler and
     * valid 1-plane storage views on both AGX2 and AGX3 pack non-null data. */
@@ -2290,12 +2352,13 @@ test_desc_set_buffer_range_and_accel_guards(void)
    assert(got.base_addr == UINT64_C(0x40000000));
    assert(got.size == UINT32_MAX);
 
-   /* Negative control: hk_UpdateDescriptorSets with offset > buffer->size
-    * and with >4 GiB buffer + VK_WHOLE_SIZE must not SIGABRT. */
+   /* Negative control: hk_UpdateDescriptorSets with offset > buffer->size,
+    * >4 GiB buffer + VK_WHOLE_SIZE, 64-bit offset+range wraparound, and
+    * offset+range > buffer->size must not SIGABRT. */
    const VkDescriptorSetLayoutBinding b = {
       .binding = 0,
       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-      .descriptorCount = 2,
+      .descriptorCount = 4,
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
    };
    struct hk_descriptor_set_layout *layout = create_layout(e, 0, &b, 1, NULL);
@@ -2305,19 +2368,27 @@ test_desc_set_buffer_range_and_accel_guards(void)
 
    struct hk_buffer large_buf = e->buffers[0];
    large_buf.vk.size = UINT64_C(1) << 33;
-   const VkDescriptorBufferInfo binfos[2] = {
+   struct hk_buffer small_buf = e->buffers[0];
+   small_buf.vk.size = 4096;
+   const VkDescriptorBufferInfo binfos[4] = {
       {.buffer = hk_buffer_to_handle(&e->buffers[0]),
        .offset = e->buffers[0].vk.size + 64,
        .range = 128},
       {.buffer = hk_buffer_to_handle(&large_buf),
        .offset = 0,
        .range = VK_WHOLE_SIZE},
+      {.buffer = hk_buffer_to_handle(&small_buf),
+       .offset = 64,
+       .range = UINT64_MAX - 1},
+      {.buffer = hk_buffer_to_handle(&small_buf),
+       .offset = 2048,
+       .range = 4096},
    };
    const VkWriteDescriptorSet w = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set),
       .dstBinding = 0,
-      .descriptorCount = 2,
+      .descriptorCount = 4,
       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
       .pBufferInfo = binfos,
    };
@@ -2327,6 +2398,46 @@ test_desc_set_buffer_range_and_accel_guards(void)
    assert(slots[0].base_addr == AGX_ZERO_PAGE_ADDRESS && slots[0].size == 0);
    assert(slots[1].base_addr == large_buf.vk.device_address &&
           slots[1].size == UINT32_MAX);
+   assert(slots[2].base_addr == small_buf.vk.device_address + 64 &&
+          slots[2].size == 4096 - 64);
+   assert(slots[3].base_addr == small_buf.vk.device_address + 2048 &&
+          slots[3].size == 2048);
+
+   /* Zero-page / OOB storage buffer write must not record non-zero backing. */
+   const VkDescriptorSetLayoutBinding b1 = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   struct hk_descriptor_set_layout *layout1 = create_layout(e, 0, &b1, 1, NULL);
+   uint8_t buf1[64] = {0};
+   struct hk_descriptor_set set1;
+   init_set(&set1, layout1, buf1, sizeof(buf1), false);
+   set1.storage_backings = calloc(1, sizeof(*set1.storage_backings));
+   assert(set1.storage_backings);
+   struct hk_buffer backed_buf = e->buffers[0];
+   backed_buf.storage_backing_handle = 42;
+   backed_buf.storage_backing_offset = 128;
+   const VkDescriptorBufferInfo oob_backed = {
+      .buffer = hk_buffer_to_handle(&backed_buf),
+      .offset = backed_buf.vk.size + 64,
+      .range = 64,
+   };
+   const VkWriteDescriptorSet w_oob = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set1),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &oob_backed,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_oob, 0, NULL);
+   struct hk_storage_backing got_backing = {.handle = 99};
+   assert(!hk_descriptor_set_storage_backing(&set1, 0, &got_backing));
+   free(set1.storage_backings);
+   vk_object_base_finish(&set1.base);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout1->vk);
 
    /* Negative + positive boundary controls for M5 1024-byte AS VA alignment. */
    uint64_t as_out = 0xdeadbeef;
@@ -2477,14 +2588,19 @@ test_desc_set_null_and_pool_guards(void)
 
    /* Empty pool (0 bytes) with valid allocation info using NULL pSetLayouts[0]
     * or NULL descriptorPool must fail cleanly and zero pDescriptorSets. */
-   const VkDescriptorPoolCreateInfo zero_pool_info = {
+   const VkDescriptorPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 0,
       .poolSizeCount = 0,
       .pPoolSizes = NULL,
    };
-   assert(hk_CreateDescriptorPool(dev, &zero_pool_info, NULL, &pool) == VK_SUCCESS);
+   assert(hk_CreateDescriptorPool(dev, &pool_info, NULL, &pool) == VK_SUCCESS);
    assert(pool != VK_NULL_HANDLE);
+
+   /* Empty layout (0-byte BO requirement) lets set 0 allocate from the mock
+    * pool before index 1's VK_NULL_HANDLE triggers multi-set rollback. */
+   struct hk_descriptor_set_layout *empty_layout =
+      create_layout(e, 0, NULL, 0, NULL);
 
    VkDescriptorSet out_sets[2] = {
       (VkDescriptorSet)(uintptr_t)0xdead,
@@ -2492,9 +2608,10 @@ test_desc_set_null_and_pool_guards(void)
    };
    assert(hk_AllocateDescriptorSets(dev, NULL, out_sets) != VK_SUCCESS);
 
+   /* Place VK_NULL_HANDLE at index 1 so index 0 is allocated and rolled back. */
    const VkDescriptorSetLayout layouts_with_null[2] = {
+      hk_descriptor_set_layout_to_handle(empty_layout),
       VK_NULL_HANDLE,
-      hk_descriptor_set_layout_to_handle(layout),
    };
    const VkDescriptorSetAllocateInfo alloc_null_layout = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -2504,16 +2621,19 @@ test_desc_set_null_and_pool_guards(void)
    };
    assert(hk_AllocateDescriptorSets(dev, &alloc_null_layout, out_sets) != VK_SUCCESS);
    assert(out_sets[0] == VK_NULL_HANDLE && out_sets[1] == VK_NULL_HANDLE);
+   struct hk_descriptor_pool *hk_pool = hk_descriptor_pool_from_handle(pool);
+   assert(list_is_empty(&hk_pool->sets));
 
    const VkDescriptorSetAllocateInfo alloc_null_pool = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .descriptorPool = VK_NULL_HANDLE,
       .descriptorSetCount = 1,
-      .pSetLayouts = &layouts_with_null[1],
+      .pSetLayouts = &layouts_with_null[0],
    };
    out_sets[0] = (VkDescriptorSet)(uintptr_t)0xdead;
    assert(hk_AllocateDescriptorSets(dev, &alloc_null_pool, out_sets) != VK_SUCCESS);
    assert(out_sets[0] == VK_NULL_HANDLE);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &empty_layout->vk);
 
    /* Free/Reset/Update/Push/StorageBacking/GetDescriptorEXT NULL guards. */
    assert(hk_FreeDescriptorSets(dev, VK_NULL_HANDLE, 1, out_sets) == VK_SUCCESS);

@@ -344,7 +344,8 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if ((vk_img->create_flags & unsafe_flags) || vk_img->external_handle_types ||
        vk_img->tiling == VK_IMAGE_TILING_LINEAR || image->swapchain_memory ||
-       image->plane_count == 0) {
+       image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes)) {
       __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
@@ -523,7 +524,8 @@ write_sampled_image_view_desc_general(
        info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_image_view, view, info->imageView);
 
-      if (view->plane_count > 0 && view->plane_count <= ARRAY_SIZE(desc)) {
+      if (view->plane_count > 0 &&
+          view->plane_count <= MIN2(ARRAY_SIZE(desc), ARRAY_SIZE(view->planes))) {
          plane_count = view->plane_count;
          view_planes = view->plane_count;
          for (uint8_t plane = 0; plane < plane_count; plane++) {
@@ -590,7 +592,7 @@ write_sampled_image_view_desc_general(
 
       const bool sampler_planes_valid =
          sampler && sampler->plane_count > 0 &&
-         sampler->plane_count <= ARRAY_SIZE(desc) &&
+         sampler->plane_count <= ARRAY_SIZE(sampler->planes) &&
          (!sampler->has_border ||
           (plane_count == 1 && sampler->plane_count == 2 &&
            sampler->planes[1].hw != NULL &&
@@ -1015,8 +1017,11 @@ get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
    if (!buffer || info->range == 0 || info->offset >= buffer->vk.size)
       return (struct hk_buffer_address){.base_addr = AGX_ZERO_PAGE_ADDRESS};
 
+   const uint64_t avail = buffer->vk.size - info->offset;
+   const uint64_t range =
+      info->range == VK_WHOLE_SIZE ? avail : MIN2(info->range, avail);
    const struct hk_addr_range addr_range =
-      hk_buffer_addr_range(buffer, info->offset, info->range, read_only);
+      hk_buffer_addr_range(buffer, info->offset, range, read_only);
    const uint32_t clamped_size =
       (uint32_t)MIN2(addr_range.range, (uint64_t)UINT32_MAX);
 
@@ -1082,7 +1087,8 @@ write_buffer_desc(struct hk_descriptor_set *set,
       VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
       struct hk_storage_backing *backing = &set->storage_backings[binding];
       *backing = (struct hk_storage_backing){0};
-      if (!read_only && buffer && buffer->storage_backing_handle &&
+      if (!read_only && buffer && desc.size > 0 &&
+          buffer->storage_backing_handle &&
           info->offset <= UINT64_MAX - buffer->storage_backing_offset) {
          *backing = (struct hk_storage_backing){
             .address = desc.base_addr,
