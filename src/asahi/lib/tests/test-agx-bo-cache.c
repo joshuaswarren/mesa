@@ -963,9 +963,258 @@ test_extra_user_heap_spill_and_sparse_isolation(void)
    finish_mock_device(&dev);
 }
 
-int
-main(void)
+static uint64_t
+scratch_header_core_blocklist(const void *header, unsigned core_id)
 {
+   /* Matches struct agx_helper_header in src/asahi/libagx/helper.h:
+    * 8-byte header followed by 88-byte per-core records whose first field is
+    * the 64-bit blocklist GPU VA. */
+   uint64_t va = 0;
+   memcpy(&va, (const uint8_t *)header + 8u + (size_t)core_id * 88u, sizeof(va));
+   return va;
+}
+
+static void
+test_scratch_max_log4_block(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+   mock.real_maps = true;
+   dev.params.num_cores_per_cluster = 1;
+   dev.params.num_clusters_total = 1;
+   dev.params.core_masks[0] = 1;
+
+   /* dwords in [98305, 131072] (3 * 32768 + 1 .. AGX_MAX_SCRATCH_DWORDS) must
+    * stay at AGX_MAX_SCRATCH_BLOCK_LOG4 (6 -> 4 MiB blocks, 4 blocks, mask
+    * 0x7f) instead of incrementing log4 to 7 (16 MiB block, mask 0xff). */
+   const uint32_t cases[] = { 98305u, 131071u, 131072u };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      assert(agx_scratch_alloc(&scratch, cases[i], 1));
+      assert(scratch.size_dwords == 131072u);
+      assert(scratch.buf != NULL && scratch.buf->va != NULL);
+      if (scratch.buf->align != 4 * MIB) {
+         fprintf(stderr, "FAIL: dwords=%u got align=0x%zx expected 0x%llx\n",
+                 cases[i], scratch.buf->align, (unsigned long long)(4 * MIB));
+         exit(1);
+      }
+
+      const uint64_t bl_va = scratch_header_core_blocklist(scratch.header, 0);
+      assert(bl_va >= scratch.buf->va->addr);
+      const uint64_t bl_off = bl_va - scratch.buf->va->addr;
+      assert(bl_off + 16u <= scratch.buf->size);
+      uint32_t blocks[4];
+      memcpy(blocks, (const uint8_t *)scratch.buf->_map + bl_off,
+             sizeof(blocks));
+      if ((blocks[0] & 0xffu) != 0x7fu || !blocks[1] || !blocks[2] ||
+          !blocks[3]) {
+         fprintf(stderr,
+                 "FAIL: dwords=%u got blocks=[0x%x, 0x%x, 0x%x, 0x%x] "
+                 "(mask=0x%x)\n",
+                 cases[i], blocks[0], blocks[1], blocks[2], blocks[3],
+                 blocks[0] & 0xffu);
+         exit(1);
+      }
+      agx_scratch_fini(&scratch);
+   }
+
+   finish_mock_device(&dev);
+}
+
+static void
+test_scratch_dwords_bounds(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+   mock.real_maps = true;
+   dev.params.num_cores_per_cluster = 1;
+   dev.params.num_clusters_total = 1;
+   dev.params.core_masks[0] = 1;
+
+   struct agx_scratch scratch;
+   agx_scratch_init(&dev, &scratch);
+   assert(agx_scratch_alloc(&scratch, 8, 1));
+   struct agx_bo *old_buf = scratch.buf;
+   const uint32_t old_size = scratch.size_dwords;
+
+   /* Oversized requests must be rejected cleanly without truncating size,
+    * wrapping DIV_ROUND_UP, or triggering C11 shift UB. */
+   const uint32_t bad_dwords[] = { 131072u + 1u, 1u << 31, UINT32_MAX };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_dwords); ++i) {
+      if (agx_scratch_alloc(&scratch, bad_dwords[i], 1)) {
+         fprintf(stderr, "FAIL: accepted oversized dwords=%u (size=%u)\n",
+                 bad_dwords[i], scratch.size_dwords);
+         exit(1);
+      }
+      assert(scratch.buf == old_buf && scratch.size_dwords == old_size);
+   }
+
+   /* Bucket calculation must saturate at AGX_SPILL_SIZE_BUCKETS - 1 (15)
+    * instead of wrapping DIV_ROUND_UP. */
+   const uint32_t max_bucket = agx_scratch_get_bucket(UINT32_MAX);
+   if (max_bucket != 15u) {
+      fprintf(stderr, "FAIL: bucket(UINT32_MAX)=%u expected 15\n", max_bucket);
+      exit(1);
+   }
+   assert(agx_scratch_get_bucket(131072u + 1u) == 15u);
+
+   agx_scratch_fini(&scratch);
+   finish_mock_device(&dev);
+}
+
+static void
+test_scratch_core_mask_and_bounds(void)
+{
+   /* Case 1: core index >= 32 in 64-bit core_masks must not trigger 32-bit
+    * BITFIELD_BIT shift UB and must populate hdr->cores[33].blocklist. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 36;
+      dev.params.core_masks[0] = UINT64_C(1) << 33;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (scratch.num_cores != 1 || !agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: high core_mask bit 33 failed (num_cores=%u)\n",
+                 scratch.num_cores);
+         exit(1);
+      }
+      assert(scratch_header_core_blocklist(scratch.header, 33) != 0);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 2: num_clusters_total > DRM_ASAHI_MAX_CLUSTERS must clamp to
+    * ARRAY_SIZE(core_masks) rather than reading core_masks out of bounds. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = DRM_ASAHI_MAX_CLUSTERS + 4;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (scratch.num_cores != 1 || !agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: oversized num_clusters_total failed (num_cores=%u)\n",
+                 scratch.num_cores);
+         exit(1);
+      }
+      assert(scratch_header_core_blocklist(scratch.header, 0) != 0);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 3: zero active cores must refuse allocation cleanly. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 0;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: allocated scratch with zero active cores\n");
+         exit(1);
+      }
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+}
+
+static void
+test_scratch_va_and_null_guards(void)
+{
+   /* Case 1: NULL pointers must not crash. */
+   assert(!agx_scratch_alloc(NULL, 8, 1));
+   agx_scratch_init(NULL, NULL);
+   agx_scratch_fini(NULL);
+
+   /* Case 2: BO without VA (bo->va == NULL) must fail cleanly instead of
+    * dereferencing NULL. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = false;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: accepted BO without VA\n");
+         exit(1);
+      }
+      assert(scratch.buf == NULL);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 3: GPU VA >= 1 TiB (1ULL << 40) cannot fit in 32-bit >>8 hardware
+    * blocklist fields and must be rejected rather than silently truncated. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      util_vma_heap_finish(&dev.main_heap);
+      util_vma_heap_init(&dev.main_heap, UINT64_C(1) << 40, UINT64_C(1) << 30);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: accepted >40-bit VA 0x%llx (truncated)\n",
+                 (unsigned long long)scratch.buf->va->addr);
+         exit(1);
+      }
+      assert(scratch.buf == NULL);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2) {
+      if (!strcmp(argv[1], "--check-scratch-max-log4-block")) {
+         test_scratch_max_log4_block();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-dwords-bounds")) {
+         test_scratch_dwords_bounds();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-core-mask-and-bounds")) {
+         test_scratch_core_mask_and_bounds();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-va-and-null-guards")) {
+         test_scratch_va_and_null_guards();
+         return 0;
+      }
+      fprintf(stderr, "unknown option: %s\n", argv[1]);
+      return 2;
+   }
+
    test_lifo_bucket_reuse();
    test_lifo_avoids_purgeable_willneed();
    test_lru_stale_eviction_drops_oldest();
@@ -978,6 +1227,10 @@ main(void)
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
    test_scratch_map_failure();
+   test_scratch_max_log4_block();
+   test_scratch_dwords_bounds();
+   test_scratch_core_mask_and_bounds();
+   test_scratch_va_and_null_guards();
    test_willneed_runs_outside_bo_cache_lock();
    test_usc_vma_lock_independent_of_main_vma_lock();
    test_extra_user_heap_spill_and_sparse_isolation();
