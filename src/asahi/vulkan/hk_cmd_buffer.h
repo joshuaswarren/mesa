@@ -638,6 +638,8 @@ struct hk_descriptor_state {
       uint8_t dirty_mask;
       bool bypass_launched;
       bool blend_const_launched;
+      bool desc_rebind_launched;
+      bool other_non_sets_dirty;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
    } root_change;
@@ -670,6 +672,7 @@ struct hk_descriptor_state {
    struct hk_descriptor_set *sets[HK_MAX_SETS];
    uint32_t set_update_seq[HK_MAX_SETS];
    uint32_t sets_dirty;
+   uint16_t fast_sets_dirty;
 
    /* Bitmasks of currently bound descriptor sets (sets[s] != NULL), those
     * whose layout allows update-after-bind, and those whose dynamic buffer
@@ -795,6 +798,20 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_OTHER;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
+   desc->root_change.other_non_sets_dirty = true;
+}
+
+/* Root changed only in descriptor set pointers/tables (root.sets[],
+ * root.dynamic_buffers[], and/or root.set_dynamic_buffer_start[]), leaving
+ * push constants, vertex attributes, and blend constants untouched. */
+static inline void
+hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
+{
+   desc->root_change.dirty_mask |= HK_ROOT_DIRTY_OTHER;
+   desc->root_change.bypass_launched = false;
+   desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
 }
 
 /* Root changed only in draw.blend_constant[4]. */
@@ -804,6 +821,7 @@ hk_root_mark_blend_const_dirty(struct hk_descriptor_state *desc)
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_BLEND_CONST;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
 }
 
 /* Keep the changed push dwords alongside changes from earlier pushes. */
@@ -814,6 +832,7 @@ hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
    desc->root_change.push_dirty_dwords |= mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
 }
 
 /* Root changed in its push constants at [offset, offset + size). */
@@ -842,6 +861,7 @@ hk_root_mark_dynbuf_dirty(struct hk_descriptor_state *desc, uint64_t slot_mask)
    desc->root_change.dynbuf_dirty_mask |= slot_mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
 }
 
 /* Root changed only in draw.attrib_base[] and/or draw.attrib_clamps[]
@@ -856,6 +876,7 @@ hk_root_mark_vb_dirty(struct hk_descriptor_state *desc, bool base_changed,
       desc->root_change.dirty_mask |= HK_ROOT_DIRTY_VB_CLAMP;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
 }
 
 /* The vertex program was launched bypassing a root upload, and the uploaded
@@ -881,6 +902,8 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
    desc->root_change.dirty_mask = 0;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
+   desc->root_change.desc_rebind_launched = false;
+   desc->root_change.other_non_sets_dirty = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
 }
@@ -1242,6 +1265,19 @@ struct hk_g17p_launch {
    /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
    bool has_general_root;
+   /* Bitmask of hk_root_dirty_bits that invalidate a root-backed range in this
+    * launch (0 when every range comes from sets/buffers/constants rather than
+    * gfx->root), bitmask of descriptor sets referenced by SET/BUFFER/sets-only
+    * ROOT ranges, and whether any BUFFER range reads root.dynamic_buffers[]. */
+   uint16_t set_mask;
+   uint8_t root_dirty_deps;
+   /* Non-zero (8 * (1 + set_count)) when the launch's only ROOT range is the
+    * offset-0 [root_desc_addr, sets[]] header and neither the shader, its
+    * preamble, nor its prolog reads root_desc_addr; then a narrow sets-only
+    * slice can feed that range without republishing gfx->root. */
+   uint8_t root_sets_only_bytes;
+   bool reads_dynbuf;
+   bool root_sets_only;
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
    uint16_t push_min_B;
@@ -1361,7 +1397,11 @@ struct hk_agx3_direct_draw_fast {
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
-   const struct hk_linked_shader *linked_vs;
+   struct hk_shader *hw_vs;
+   struct hk_shader *fs;
+   struct hk_linked_shader *linked_vs;
+   struct hk_linked_shader *linked_fs;
+   uint64_t last_vs_program;
 
    /* Fragment and vertex general-root read masks snapshotted at arm time so
     * bypass draws re-verify hk_root_reads_ignore_dirty() in O(1). */
@@ -1390,23 +1430,6 @@ struct hk_agx3_direct_draw_fast {
    struct hk_addr_range index_buffer;
    enum agx_index_size index_size;
    uint32_t restart_index;
-
-   /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
-   uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   struct hk_agx3_push_ioto_reloc push_relocs[HK_G17P_PATCH_MAX_RELOCS];
-   struct hk_agx3_push_range_sync push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
-   uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
-   uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
-   uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
-   uint64_t draw_params_inline_dest[2];
-   uint16_t draw_params_inline_offset[2];
-   struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
-   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
-   struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
-   struct hk_agx3_push_ioto_reloc vb_clamp_relocs[4];
-   struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
    uint32_t vb_attribs_read;
    uint32_t vb_unaligned_slots;
    uint32_t last_base_vertex;
@@ -1434,6 +1457,8 @@ struct hk_agx3_direct_draw_fast {
    bool restart_enable;
    bool emit_restart_record;
    bool is_native_agx3;
+   bool desc_rebind_ready;
+   bool vs_template_stale;
    bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
@@ -1450,6 +1475,24 @@ struct hk_agx3_direct_draw_fast {
    bool vb_needs_unaligned_check;
    bool root_growth_ok;
    bool uses_blend_constant;
+
+   /* Cold template and relocation tables placed after hot scalar guards. */
+   struct hk_agx3_push_ioto_reloc push_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_range_sync push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint64_t draw_params_inline_dest[2];
+   uint16_t draw_params_inline_offset[2];
+   struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
+   struct hk_agx3_push_ioto_reloc vb_clamp_relocs[4];
+   struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
+   /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
+   uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 
 struct hk_graphics_state {
@@ -5076,6 +5119,18 @@ bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,
                                       struct hk_linked_shader *linked,
                                       struct hk_agx3_direct_draw_fast *fast);
+
+void hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
+                                   struct hk_agx3_direct_draw_fast *fast);
+
+bool hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
+                                       struct hk_agx3_direct_draw_fast *fast,
+                                       bool vb_base_changed,
+                                       bool vb_clamp_changed,
+                                       uint64_t current_fs_program,
+                                       uint64_t *vs_prog_out,
+                                       uint64_t *fs_prog_out,
+                                       bool *uploaded_root_out);
 
 bool hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                                           uint32_t indexCount,

@@ -251,6 +251,7 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->root.sets[0] = save->buffer_set0;
       desc->set_sizes[0] = save->buffer_set_size0;
       desc->sets_dirty |= BITFIELD_BIT(0);
+      desc->fast_sets_dirty |= (uint16_t)BITFIELD_BIT(0);
       desc->push_dirty &= ~BITFIELD_BIT(0);
       desc->push_active &= ~BITFIELD_BIT(0);
       desc->buffer_active |= BITFIELD_BIT(0);
@@ -267,6 +268,7 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
          desc->uab_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
       desc->root.sets[0] = hk_descriptor_set_addr(save->desc0);
       desc->sets_dirty |= BITFIELD_BIT(0);
+      desc->fast_sets_dirty |= (uint16_t)BITFIELD_BIT(0);
       desc->push_dirty &= ~BITFIELD_BIT(0);
       desc->push_active &= ~BITFIELD_BIT(0);
    } else if (save->has_push_desc0) {
