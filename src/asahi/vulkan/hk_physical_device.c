@@ -1177,9 +1177,10 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
-    * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
+   /* Gen1 mesh on G15/G16G stays capped at 256 until larger workgroups are
+    * qualified there; G17P is qualified up to 1024 invocations per workgroup. */
+   const uint32_t mesh_threads =
+      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =

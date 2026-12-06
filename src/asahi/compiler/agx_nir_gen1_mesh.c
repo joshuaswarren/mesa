@@ -491,7 +491,7 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    unsigned threads=s->info.workgroup_size[0]*s->info.workgroup_size[1]*
                     s->info.workgroup_size[2];
    if(s->info.stage!=MESA_SHADER_MESH || s->info.shared_size>32768 ||
-      s->info.workgroup_size_variable || threads==0 || threads>256 ||
+      s->info.workgroup_size_variable || threads==0 || threads>1024 ||
       s->info.mesh.max_vertices_out==0 || s->info.mesh.max_vertices_out>256 ||
       s->info.mesh.max_primitives_out==0 || s->info.mesh.max_primitives_out>256 ||
       prim_vertices(s)==0 ||
@@ -637,10 +637,9 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       }
    }
    if(!counts)M5_REFUSE();
-   if (physical_threads != threads) {
-      
-
-
+   if (physical_threads != threads || s->info.workgroup_size[2] > 1023) {
+      /* Also flatten workgroup_size[2] > 1023 (e.g. 1x1x1024) because
+       * agx_vdm_mesh_threadgroup_pack() encodes Z in 10 bits (max 1023). */
       nir_function_impl *entry=nir_shader_get_entrypoint(s);
       nir_foreach_block(block,entry) {
          nir_foreach_instr_safe(in,block) {
@@ -659,8 +658,6 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                   nir_umod_imm(&b,nir_udiv_imm(&b,index,x),y),
                   nir_udiv_imm(&b,index,x*y));
                if (i->intrinsic == nir_intrinsic_load_global_invocation_id) {
-                  
-
                   nir_def *size=nir_imm_ivec3(&b,s->info.workgroup_size[0],
                      s->info.workgroup_size[1],s->info.workgroup_size[2]);
                   replacement=nir_iadd(&b,nir_imul(&b,nir_load_workgroup_id(&b),size),
@@ -674,14 +671,16 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             }
          }
       }
-      nir_cf_list body;
-      nir_cf_extract(&body,nir_before_cf_list(&entry->body),
-                            nir_after_cf_list(&entry->body));
-      nir_builder b=nir_builder_at(nir_before_impl(entry));
-      nir_if *active=nir_push_if(&b,nir_ult_imm(&b,
-                                  nir_load_local_invocation_index(&b),threads));
-      b.cursor=nir_cf_reinsert(&body,b.cursor);
-      nir_pop_if(&b,active);
+      if (physical_threads != threads) {
+         nir_cf_list body;
+         nir_cf_extract(&body,nir_before_cf_list(&entry->body),
+                               nir_after_cf_list(&entry->body));
+         nir_builder b=nir_builder_at(nir_before_impl(entry));
+         nir_if *active=nir_push_if(&b,nir_ult_imm(&b,
+                                     nir_load_local_invocation_index(&b),threads));
+         b.cursor=nir_cf_reinsert(&body,b.cursor);
+         nir_pop_if(&b,active);
+      }
       s->info.workgroup_size[0]=physical_threads;
       s->info.workgroup_size[1]=s->info.workgroup_size[2]=1;
    }
