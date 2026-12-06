@@ -4110,13 +4110,14 @@ hk_compile_rt_kernel(
 }
 
 /*
- * On G16G, G17P, and M5, one kernel per ray-generation group; elsewhere the
+ * On G15S, G16G, G17P, and M5, one kernel per ray-generation group; elsewhere the
  * pipeline is compiled as a single megakernel.
  */
 static bool
 hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G16G;
+   return agx_chip_g17p_or_m5(dev->dev.chip) ||
+          dev->dev.chip == AGX_CHIP_G15S || dev->dev.chip == AGX_CHIP_G16G;
 }
 
 /*
@@ -4187,7 +4188,7 @@ hk_compile_ray_tracing_pipeline(
 enum hk_rt_binary_executable {
    HK_RT_BINARY_LIBRARY = 0,
    HK_RT_BINARY_MEGAKERNEL = 1,
-   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* G16G, G17P, and M5 */
+   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* G15S, G16G, G17P, and M5 */
 };
 
 static bool
