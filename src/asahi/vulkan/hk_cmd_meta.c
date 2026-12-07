@@ -9584,12 +9584,24 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 /* Transfer entry points name their destination for the G17P transfer write
  * tracking (hk_sync_xfer_write in hk_sync.h). */
 static void
+hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
+                             VkImage _src)
+{
+   VK_FROM_HANDLE(hk_image, dst, _dst);
+   uint64_t lo, hi;
+   hk_image_va_range(dst, &lo, &hi);
+   uint64_t bloom = hk_image_att_bloom(&dst->vk);
+   if (_src != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(hk_image, src, _src);
+      bloom |= hk_image_att_bloom(&src->vk);
+   }
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, bloom);
+}
+
+static void
 hk_xfer_begin_image(struct hk_cmd_buffer *cmd, VkImage _image)
 {
-   VK_FROM_HANDLE(hk_image, image, _image);
-   uint64_t lo, hi;
-   hk_image_va_range(image, &lo, &hi);
-   hk_sync_xfer_begin_dst(cmd, lo, hi, false);
+   hk_xfer_begin_image_with_src(cmd, _image, VK_NULL_HANDLE);
 }
 
 static void
@@ -9619,7 +9631,7 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
-   hk_xfer_begin_image(cmd, pBlitImageInfo->dstImage);
+   hk_xfer_begin_image_with_src(cmd, pBlitImageInfo->dstImage, pBlitImageInfo->srcImage);
    hk_xfer_blitimage2(commandBuffer, pBlitImageInfo);
    hk_sync_xfer_end(cmd);
 }
@@ -9636,7 +9648,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
-   hk_xfer_begin_image(cmd, pResolveImageInfo->dstImage);
+   hk_xfer_begin_image_with_src(cmd, pResolveImageInfo->dstImage, pResolveImageInfo->srcImage);
    hk_xfer_resolveimage2(commandBuffer, pResolveImageInfo);
    hk_sync_xfer_end(cmd);
 }
@@ -9879,6 +9891,10 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
+   {
+      VK_FROM_HANDLE(hk_image, src, pCopyImageToBufferInfo->srcImage);
+      cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom(&src->vk);
+   }
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
    hk_sync_xfer_end(cmd);
 }
@@ -9892,7 +9908,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
-   hk_xfer_begin_image(cmd, pCopyImageInfo->dstImage);
+   hk_xfer_begin_image_with_src(cmd, pCopyImageInfo->dstImage, pCopyImageInfo->srcImage);
    hk_xfer_copyimage2(commandBuffer, pCopyImageInfo);
    hk_sync_xfer_end(cmd);
 }

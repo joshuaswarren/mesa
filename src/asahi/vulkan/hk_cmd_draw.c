@@ -5285,30 +5285,6 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
    return NULL;
 }
 
-static uint64_t
-hk_image_att_bloom(const struct vk_image *image)
-{
-   if (!image)
-      return 0;
-
-   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
-   const VkImageCreateFlags unsafe_flags =
-      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
-   if (hk_img->plane_count == 0 || hk_img->swapchain_memory ||
-       image->external_handle_types ||
-       (image->create_flags & unsafe_flags) ||
-       image->tiling == VK_IMAGE_TILING_LINEAR)
-      return UINT64_MAX;
-
-   uint64_t bloom = 0;
-   for (uint8_t p = 0; p < hk_img->plane_count; ++p) {
-      if (!hk_img->planes[p].addr)
-         return UINT64_MAX;
-      bloom |= hk_sync_image_bloom(hk_img->planes[p].addr);
-   }
-   return bloom;
-}
 
 /* Continue the ended instance's render stream with the instance beginning
  * with info when everything above holds. Returns false, with the candidacy

@@ -564,7 +564,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
       }
-      hk_sync_barrier(cmd, src_kinds, dst_kinds);
+      hk_sync_pipeline_barrier_info(cmd, &pDependencyInfos[i],
+                                    hk_sync_image_class(cmd));
       if (init)
          brl_discard_init_record(cmd, &pDependencyInfos[i], init_dst);
    }
