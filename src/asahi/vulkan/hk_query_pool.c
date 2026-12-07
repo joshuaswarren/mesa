@@ -1544,6 +1544,22 @@ struct hk_pending_query_stamp {
    uint64_t point;
 };
 
+/* The conflict scan is linear: every pending stamp is compared with every
+ * range of the stream, without the hash index. This caps that work at a fixed
+ * number of comparisons under dev->query_stamps.lock. A stream whose scan
+ * would exceed it fails closed: it gets no NO_QUERY_ACCESS, as if it
+ * conflicted. */
+#define HK_QUERY_STAMPS_CONFLICT_BUDGET 4096u
+
+static size_t
+hk_query_stamps_next_prune_threshold(size_t count)
+{
+   /* Double while small for O(1) amortized pruning, but cap linear growth
+    * above 512 entries so retired stamps cannot accumulate past
+    * HK_QUERY_STAMPS_CONFLICT_BUDGET and force false fail-closed conflicts. */
+   return MIN2(MAX2(64u, count * 2), count + 512u);
+}
+
 void
 hk_query_stamps_init(struct hk_device *dev)
 {
@@ -1552,6 +1568,7 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.slot_index = NULL;
    dev->query_stamps.slot_cap = 0;
    dev->query_stamps.prune_threshold = 64;
+   dev->query_stamps.updates_since_prune = 0;
    dev->query_stamps.pending_count = 0;
    dev->query_stamps.oom = false;
    dev->query_stamps.ready = true;
@@ -1795,7 +1812,9 @@ hk_query_stamps_prune_locked(struct hk_device *dev, bool query_queues,
       count * sizeof(struct hk_pending_query_stamp);
    __atomic_store_n(&dev->query_stamps.pending_count, (uint32_t)count,
                     __ATOMIC_RELEASE);
-   dev->query_stamps.prune_threshold = MAX2(64u, count * 2);
+   dev->query_stamps.prune_threshold =
+      hk_query_stamps_next_prune_threshold(count);
+   dev->query_stamps.updates_since_prune = 0;
    if (count != old_count)
       hk_query_stamps_rebuild_index_locked(dev, count);
 }
@@ -1827,7 +1846,9 @@ hk_query_stamps_drop(struct hk_device *dev, uint32_t handle,
    __atomic_store_n(&dev->query_stamps.pending_count, (uint32_t)count,
                     __ATOMIC_RELEASE);
    dev->query_stamps.prune_threshold =
-      MIN2(dev->query_stamps.prune_threshold, MAX2(64u, count * 2));
+      MIN2(dev->query_stamps.prune_threshold,
+           hk_query_stamps_next_prune_threshold(count));
+   dev->query_stamps.updates_since_prune = 0;
    if (count != old_count)
       hk_query_stamps_rebuild_index_locked(dev, count);
    simple_mtx_unlock(&dev->query_stamps.lock);
@@ -1861,13 +1882,6 @@ hk_query_stamp_overlaps_cs(const struct hk_pending_query_stamp *e,
    }
    return false;
 }
-
-/* The conflict scan is linear: every pending stamp is compared with every
- * range of the stream, without the hash index. This caps that work at a fixed
- * number of comparisons under dev->query_stamps.lock. A stream whose scan
- * would exceed it fails closed: it gets no NO_QUERY_ACCESS, as if it
- * conflicted. */
-#define HK_QUERY_STAMPS_CONFLICT_BUDGET 4096u
 
 /* Whether cs may touch a query word whose host publication is still pending,
  * so it must not get DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS. True whenever the
@@ -1965,6 +1979,17 @@ hk_query_stamps_note_one_locked(struct hk_device *dev, struct hk_queue *queue,
    if (existing) {
       if (point > existing->point)
          existing->point = point;
+      /* Fixed-size query pools reuse existing slots every frame. Without
+       * amortized pruning on reuse, once pending[] has grown past
+       * HK_QUERY_STAMPS_CONFLICT_BUDGET (e.g. after a startup burst), retired
+       * entries stay wedged above the budget forever and force every
+       * conflict check to fail closed. */
+      size_t count = util_dynarray_num_elements(
+         &dev->query_stamps.pending, struct hk_pending_query_stamp);
+      if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+          ++dev->query_stamps.updates_since_prune >= MAX2(128u, count / 16)) {
+         hk_query_stamps_prune_locked(dev, true, queue, point);
+      }
       return;
    }
 
