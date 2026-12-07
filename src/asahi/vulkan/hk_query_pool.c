@@ -656,6 +656,148 @@ hk_note_query_access(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    }
 }
 
+static VkResult hk_ensure_occlusion_query(struct hk_device *dev,
+                                          struct hk_query_pool *pool,
+                                          uint32_t query);
+
+/* See hk_graphics_state::occlusion. */
+static void
+hk_oq_end_segment(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (!gfx->occlusion.in_segment)
+      return;
+
+   for (unsigned i = 0; i < gfx->occlusion.active_count; ++i) {
+      /* The segment's count goes to the query's own counter, so it needs one
+       * now even if no draw assigned it (hk_ensure_occlusion_query_for_draw). */
+      struct hk_query_pool *pool = gfx->occlusion.active[i].pool;
+      const uint32_t query = gfx->occlusion.active[i].query;
+      VkResult result =
+         hk_ensure_occlusion_query(hk_cmd_buffer_device(cmd), pool, query);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      const uint32_t merge =
+         p_atomic_read(&hk_pool_oq_index_ptr(pool)[query]) |
+         (gfx->occlusion.segment << 16);
+      util_dynarray_append(&cmd->oq_merges, merge);
+      gfx->occlusion.active[i].overlapped = true;
+   }
+   gfx->occlusion.in_segment = false;
+}
+
+/* Point draws at what the active queries now need. */
+static void
+hk_oq_select_counter(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   gfx->occlusion.pending_pool = NULL;
+   if (gfx->occlusion.active_count == 0) {
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+   } else if (gfx->occlusion.active_count == 1) {
+      /* Draws count into the query's counter; the first draw assigns it if
+       * nothing has yet. */
+      struct hk_query_pool *pool = gfx->occlusion.active[0].pool;
+      const uint32_t query = gfx->occlusion.active[0].query;
+      const uint16_t index = p_atomic_read(&hk_pool_oq_index_ptr(pool)[query]);
+      if (index != LIBAGX_QUERY_INDEX_UNUSED) {
+         gfx->occlusion.index = index;
+      } else {
+         gfx->occlusion.pending_pool = pool;
+         gfx->occlusion.pending_query = query;
+      }
+      gfx->occlusion.mode = gfx->occlusion.active[0].precise
+                               ? AGX_VISIBILITY_MODE_COUNTING
+                               : AGX_VISIBILITY_MODE_BOOLEAN;
+   } else {
+      const uint64_t zero = 0;
+      unsigned index;
+      VkResult result = hk_descriptor_table_add(
+         dev, &dev->occlusion_queries, &zero, sizeof(zero), &index);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+
+      const uint16_t segment = index;
+      util_dynarray_append(&cmd->oq_segments, segment);
+      gfx->occlusion.segment = segment;
+      gfx->occlusion.in_segment = true;
+      gfx->occlusion.index = segment;
+      gfx->occlusion.mode = AGX_VISIBILITY_MODE_COUNTING;
+   }
+}
+
+void
+hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
+{
+   const unsigned count =
+      util_dynarray_num_elements(&cmd->oq_merges, uint32_t);
+   /* A query still active at the previous flush ends overlapped with no
+    * merge left: its availability still waits here. */
+   if (!count && !cmd->oq_merged_available.size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint32_t kind_override = cmd->sync.kind_override;
+
+   /* The counters arrive when the render finishes. */
+   cmd->sync.kind_override = HK_SYNC_ALL;
+   hk_cmd_buffer_end_graphics(cmd);
+   hk_cmd_buffer_end_compute(cmd);
+   struct hk_cs *cs = hk_query_command_cs(cmd);
+   const uint64_t merges =
+      cs && count
+         ? hk_pool_upload(cmd, cmd->oq_merges.data, count * sizeof(uint32_t), 4)
+         : 0;
+   if (!cs || (count && !merges)) {
+      cmd->sync.kind_override = kind_override;
+      return;
+   }
+
+   if (count) {
+      struct libagx_merge_occlusion_args info = {
+         .results = dev->occlusion_queries.bo->va->addr,
+         .merges = merges,
+         .count = count,
+      };
+      libagx_merge_occlusion_struct(cmd, agx_1d(1), AGX_BARRIER_ALL, info);
+   }
+   /* The merged counters and availability words are not recorded as ranges */
+   if (cmd->current_cs.cs) {
+      cmd->current_cs.cs->query_access = true;
+      cmd->current_cs.cs->query_access_untracked = true;
+   }
+
+   util_dynarray_foreach(&cmd->oq_merged_available, uint64_t, address)
+      hk_queue_write(cmd, *address, 1, false);
+
+   /* Draws into a query that is still active must not race the addition. */
+   hk_sync_after_stream(cmd, cmd->current_cs.cs ? cmd->current_cs.cs : cs,
+                        HK_SYNC_ALL);
+
+   cmd->sync.kind_override = kind_override;
+   util_dynarray_clear(&cmd->oq_merges);
+   util_dynarray_clear(&cmd->oq_merged_available);
+}
+
+void
+hk_release_oq_segments(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   util_dynarray_foreach(&cmd->oq_segments, uint16_t, segment)
+      hk_descriptor_table_remove(dev, &dev->occlusion_queries, *segment);
+   util_dynarray_clear(&cmd->oq_segments);
+   util_dynarray_clear(&cmd->oq_merges);
+   util_dynarray_clear(&cmd->oq_merged_available);
+}
+
 static void
 hk_dispatch_query_reset(struct hk_cmd_buffer *cmd, uint32_t num_queries,
                         unsigned barrier, struct libagx_reset_query_args args)
@@ -1139,6 +1281,10 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    if (!queryCount)
       return;
 
+   /* Additions recorded before the reset must not land after it. */
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+      hk_flush_oq_merges(cmd);
+
    const bool stamps = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
    cmd->sync.kind_override = stamps ? HK_SYNC_QRESET : HK_SYNC_ALL;
    cmd->state.query_reset_recording = true;
@@ -1287,7 +1433,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                        VkQueryControlFlags flags, bool end)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   bool graphics = false, pre_gfx = false;
+   bool graphics = false, pre_gfx = false, overlapped = false;
 
    if (!hk_query_type_supported(pool->vk.query_type) ||
        query >= pool->vk.query_count) {
@@ -1318,7 +1464,37 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
          cmd->state.gfx.occlusion.index = oq_index[query];
       }
 
-      if (end) {
+      if (agx_chip_native_agx3(dev->dev.chip)) {
+         struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+         hk_oq_end_segment(cmd);
+         if (end) {
+            for (unsigned i = 0; i < gfx->occlusion.active_count; ++i) {
+               if (gfx->occlusion.active[i].pool == pool &&
+                   gfx->occlusion.active[i].query == query) {
+                  overlapped = gfx->occlusion.active[i].overlapped;
+                  gfx->occlusion.active[i] =
+                     gfx->occlusion.active[--gfx->occlusion.active_count];
+                  break;
+               }
+            }
+         } else if (gfx->occlusion.active_count <
+                    HK_MAX_ACTIVE_OCCLUSION_QUERIES) {
+            unsigned i = gfx->occlusion.active_count++;
+            gfx->occlusion.active[i].pool = pool;
+            gfx->occlusion.active[i].query = query;
+            gfx->occlusion.active[i].precise =
+               flags & VK_QUERY_CONTROL_PRECISE_BIT;
+            gfx->occlusion.active[i].overlapped = false;
+         } else {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         }
+         hk_oq_select_counter(cmd);
+         if (!end) {
+            gfx->occlusion.begin_render_seq =
+               cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : 0;
+         }
+      } else if (end) {
          cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_NONE;
       } else {
          cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
@@ -1421,7 +1597,10 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
        * Only native AGX3 occlusion pools have a bound availability buffer
        * (pool->handle, see hk_CreateQueryPool()); M5 transform feedback
        * queries publish after their pre-graphics helpers. */
-      if (pre_gfx) {
+      if (overlapped) {
+         const uint64_t address = hk_query_available_addr(pool, query);
+         util_dynarray_append(&cmd->oq_merged_available, address);
+      } else if (pre_gfx) {
          hk_queue_write_pre_gfx(cmd, hk_query_available_addr(pool, query), 1);
          if (pool->handle && !vk_command_buffer_has_error(&cmd->vk)) {
             hk_cmd_note_query_range(cmd, cmd->current_cs.pre_gfx,
@@ -2382,6 +2561,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+      hk_flush_oq_merges(cmd);
 
    /* Query availability writes may be deferred to the post-graphics stream.
     * Finish the producing streams before creating a waiting consumer so it

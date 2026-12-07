@@ -467,6 +467,10 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->oq_ends);
+   hk_release_oq_segments(cmd);
+   util_dynarray_fini(&cmd->oq_segments);
+   util_dynarray_fini(&cmd->oq_merges);
+   util_dynarray_fini(&cmd->oq_merged_available);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -612,6 +616,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
+   hk_release_oq_segments(cmd);
 
    /* Reset the small common prefix of `state`, leaving the guarded tail
     * (deferred_clear, pending_msaa_resolve, cs, gfx) to their individual
@@ -1577,6 +1582,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
    perf_debug(cmd, "End command buffer");
    hk_flush_deferred_clears(cmd);
+   hk_flush_oq_merges(cmd);
    hk_sync_flush_stamp_copies(cmd);
    hk_sync_flush_pending_timestamp(cmd);
    hk_cmd_buffer_end_compute(cmd);

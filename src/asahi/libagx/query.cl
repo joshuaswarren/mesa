@@ -130,6 +130,19 @@ libagx_copy_xfb_counters(constant struct libagx_xfb_counter_copy *push)
    *(push->dest[i]) = push->src[i] ? *(push->src[i]) : 0;
 }
 
+/* Add segment counters to the queries they cover, then clear them for the next
+ * submission of this command buffer. A merge is destination | source << 16. */
+KERNEL(1)
+libagx_merge_occlusion(global uint64_t *results, constant uint32_t *merges,
+                       uint32_t count)
+{
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] & 0xffff] += results[merges[i] >> 16];
+
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] >> 16] = 0;
+}
+
 KERNEL(1)
 libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
 {

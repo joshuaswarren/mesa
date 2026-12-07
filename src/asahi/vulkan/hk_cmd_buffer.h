@@ -1496,6 +1496,9 @@ struct hk_agx3_direct_draw_fast {
    /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
+/* shortcut: more active occlusion queries fail the command buffer; grow the
+ * set if a workload nests deeper. */
+#define HK_MAX_ACTIVE_OCCLUSION_QUERIES 16
 
 struct hk_graphics_state {
    /* The slot pool of mesh shaders that spill their outputs, as the root
@@ -1633,6 +1636,20 @@ struct hk_graphics_state {
        * began in, 0 if none: only a query that also ends there may become
        * available with that render's retirement. */
       uint32_t begin_render_seq;
+
+      /* D3D12 lets occlusion queries overlap and a draw counts into one
+       * index, so overlapping queries share a segment counter that is added
+       * to each of them once the set of active queries changes. */
+      struct {
+         /* The counter is assigned lazily, as for pending_pool. */
+         struct hk_query_pool *pool;
+         uint32_t query;
+         bool precise;
+         bool overlapped;
+      } active[HK_MAX_ACTIVE_OCCLUSION_QUERIES];
+      uint8_t active_count;
+      bool in_segment;
+      uint16_t segment;
    } occlusion;
 
    /* Fast linked shader data structures */
@@ -3442,6 +3459,15 @@ struct hk_cmd_buffer {
 
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
+
+   /* Segment counters this command buffer owns (uint16_t), and the additions
+    * not yet recorded (uint32_t, destination | source << 16). */
+   struct util_dynarray oq_segments;
+   struct util_dynarray oq_merges;
+
+   /* Availability addresses (uint64_t) of queries that ended overlapped. A
+    * waiting copy must not start before the additions reach them. */
+   struct util_dynarray oq_merged_available;
 
    /* Are we currently inside a vk_meta operation? This alters sample location
     * behaviour.
@@ -5261,6 +5287,8 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                           struct hk_descriptor_state *desc);
+void hk_flush_oq_merges(struct hk_cmd_buffer *cmd);
+void hk_release_oq_segments(struct hk_cmd_buffer *cmd);
 
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
