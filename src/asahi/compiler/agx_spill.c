@@ -671,7 +671,7 @@ struct repeat_plan {
 
 static bool
 collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
-                       const BITSET_WORD *regs, bool in_loop, bool is_root,
+                       const BITSET_WORD *regs, bool in_loop,
                        unsigned tree[AGX_REPEAT_DAG_MAX],
                        uint32_t remat_mask[AGX_REPEAT_DAG_MAX],
                        uint8_t *len, unsigned *n_loads, unsigned depth)
@@ -697,11 +697,12 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
       int16_t off;
       /* Allow up to AGX_REPEAT_DAG_MAX_LOADS reorderable device_loads outside
        * loops (e.g. a 64-bit descriptor load pair collected into a dependent
-       * device_load). Inside loops, still allow only a direct root load whose
-       * address operands are already resident or rematerializable. */
-      if ((in_loop && !is_root) || *n_loads >= AGX_REPEAT_DAG_MAX_LOADS ||
-          !I->memory_can_reorder || I->memory_is_packed ||
-          ctx->shader->uniforms_written ||
+       * device_load). Inside loops, allow at most one reorderable device_load
+       * in the DAG (whether directly at the root or feeding pure repeatable
+       * ALU/collect/split ops) so nested or multi-load chains stay spilled. */
+      const unsigned max_loads = in_loop ? 1u : AGX_REPEAT_DAG_MAX_LOADS;
+      if (*n_loads >= max_loads || !I->memory_can_reorder ||
+          I->memory_is_packed || ctx->shader->uniforms_written ||
           !remat_load_offset(I, ctx->repeat_comp[node], &off))
          return false;
       (*n_loads)++;
@@ -718,10 +719,8 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
          mask |= BITFIELD_BIT(s);
          continue;
       }
-      if (is_load && in_loop)
-         return false;
-      if (!collect_repeat_dag_rec(ctx, v, regs, in_loop, false, tree,
-                                  remat_mask, len, n_loads, depth + 1))
+      if (!collect_repeat_dag_rec(ctx, v, regs, in_loop, tree, remat_mask, len,
+                                  n_loads, depth + 1))
          return false;
    }
 
@@ -741,7 +740,7 @@ plan_repeat_dag(const struct spill_ctx *ctx, unsigned node,
 {
    uint8_t len = 0;
    unsigned n_loads = 0;
-   if (!collect_repeat_dag_rec(ctx, node, regs, in_loop, true, plan->tree,
+   if (!collect_repeat_dag_rec(ctx, node, regs, in_loop, plan->tree,
                                plan->tree_remat_mask, &len, &n_loads, 0) ||
        len == 0)
       return false;
