@@ -2826,18 +2826,37 @@ constant_phi_scalar(agx_index x)
 {
    return x.type == AGX_INDEX_NORMAL && !x.memory && !x.has_reg &&
           !x.abs && !x.neg && agx_channels(x) == 1 &&
-          (x.size == AGX_SIZE_16 || x.size == AGX_SIZE_32);
+          (x.size == AGX_SIZE_16 || x.size == AGX_SIZE_32 ||
+           x.size == AGX_SIZE_64);
 }
 
 static bool
-constant_phi_transparent(const agx_instr *I)
+constant_phi_is_leaf(const agx_context *ctx, const agx_instr *I)
+{
+   if (I->op == AGX_OPCODE_MOV_IMM) {
+      return I->nr_srcs == 0 &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32);
+   }
+
+   if (I->op == AGX_OPCODE_GET_SR) {
+      return I->nr_srcs == 0 &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32);
+   }
+
+   return agx_can_rematerialize_uniform(ctx, I);
+}
+
+static bool
+constant_phi_transparent(const agx_context *ctx, const agx_instr *I)
 {
    if (!I || I->nr_dests != 1 || !constant_phi_scalar(I->dest[0]) ||
        I->saturate || I->invert_cond)
       return false;
 
-   if (I->op == AGX_OPCODE_MOV_IMM)
-      return I->nr_srcs == 0;
+   if (constant_phi_is_leaf(ctx, I))
+      return true;
 
    if ((I->op != AGX_OPCODE_MOV || I->nr_srcs != 1) &&
        (I->op != AGX_OPCODE_PHI || I->nr_srcs == 0))
@@ -2853,15 +2872,38 @@ constant_phi_transparent(const agx_instr *I)
 }
 
 static bool
-constant_phi_prove(agx_instr **defs, const int *parents,
+constant_phi_leaves_match(const agx_instr *a, const agx_instr *b,
+                          enum agx_size size)
+{
+   if (a->op != b->op)
+      return false;
+
+   switch (a->op) {
+   case AGX_OPCODE_MOV_IMM: {
+      uint64_t mask =
+         size == AGX_SIZE_16 ? UINT64_C(0xffff) : UINT64_C(0xffffffff);
+      return (a->imm & mask) == (b->imm & mask);
+   }
+   case AGX_OPCODE_GET_SR:
+      return a->sr == b->sr;
+   case AGX_OPCODE_MOV:
+      return agx_is_equiv(a->src[0], b->src[0]) &&
+             a->src[0].size == b->src[0].size;
+   default:
+      return false;
+   }
+}
+
+static bool
+constant_phi_prove(const agx_context *ctx, agx_instr **defs, const int *parents,
                    const struct constant_phi_edge *edges, unsigned n,
                    unsigned start, BITSET_WORD *visited, BITSET_WORD *grounded,
-                   unsigned *nodes, unsigned *work, uint64_t *literal)
+                   unsigned *nodes, unsigned *work, const agx_instr **root_leaf)
 {
    memset(visited, 0, BITSET_BYTES(n));
    memset(grounded, 0, BITSET_BYTES(n));
    unsigned count = 1, read = 0, roots = 0;
-   bool have_literal = false;
+   const agx_instr *leaf = NULL;
    enum agx_size size = defs[start]->dest[0].size;
    nodes[0] = start;
    BITSET_SET(visited, start);
@@ -2869,16 +2911,13 @@ constant_phi_prove(agx_instr **defs, const int *parents,
    while (read < count) {
       unsigned v = nodes[read++];
       const agx_instr *I = defs[v];
-      if (!constant_phi_transparent(I) || I->dest[0].size != size)
+      if (!constant_phi_transparent(ctx, I) || I->dest[0].size != size)
          return false;
 
-      if (I->op == AGX_OPCODE_MOV_IMM) {
-         uint64_t value = I->imm &
-            (size == AGX_SIZE_16 ? UINT64_C(0xffff) : UINT64_C(0xffffffff));
-         if (have_literal && value != *literal)
+      if (constant_phi_is_leaf(ctx, I)) {
+         if (leaf && !constant_phi_leaves_match(leaf, I, size))
             return false;
-         have_literal = true;
-         *literal = value;
+         leaf = I;
          BITSET_SET(grounded, v);
          work[roots++] = v;
          continue;
@@ -2895,12 +2934,12 @@ constant_phi_prove(agx_instr **defs, const int *parents,
       }
    }
 
-   if (!have_literal)
+   if (!leaf)
       return false;
 
-   /* Every node must have a path to a literal. Otherwise a root-free cycle
-    * could have contributed an unknown input beside a known literal. Traverse
-    * reverse edges from the actual literal definitions, rather than guessing
+   /* Every node must have a path to a proven leaf. Otherwise a root-free cycle
+    * could have contributed an unknown input beside a known leaf. Traverse
+    * reverse edges from the actual leaf definitions, rather than guessing
     * that an unresolved PHI input agrees with an already-known one. */
    unsigned proven = roots;
    read = 0;
@@ -2916,7 +2955,11 @@ constant_phi_prove(agx_instr **defs, const int *parents,
       }
    }
 
-   return proven == count;
+   if (proven != count)
+      return false;
+
+   *root_leaf = leaf;
+   return true;
 }
 
 bool
@@ -2939,7 +2982,7 @@ agx_fold_agx3_spill_constant_phis(agx_context *ctx)
           !I->dest[0].memory && !I->dest[0].has_reg)
          defs[I->dest[0].value] = I;
 
-      if (!constant_phi_transparent(I) || I->op == AGX_OPCODE_MOV_IMM)
+      if (!constant_phi_transparent(ctx, I) || constant_phi_is_leaf(ctx, I))
          continue;
 
       agx_foreach_src(I, s) {
@@ -2973,12 +3016,21 @@ agx_fold_agx3_spill_constant_phis(agx_context *ctx)
       }
       agx_builder b = agx_init_builder(ctx, cursor);
       agx_foreach_phi_in_block_safe(block, phi) {
-         uint64_t literal = 0;
-         if (constant_phi_transparent(phi) &&
-             constant_phi_prove(defs, parents, util_dynarray_begin(&edges), n,
-                                phi->dest[0].value, visited, grounded,
-                                nodes, work, &literal)) {
-            agx_mov_imm_to(&b, phi->dest[0], literal);
+         const agx_instr *leaf = NULL;
+         if (constant_phi_transparent(ctx, phi) &&
+             constant_phi_prove(ctx, defs, parents, util_dynarray_begin(&edges),
+                                n, phi->dest[0].value, visited, grounded, nodes,
+                                work, &leaf)) {
+            if (leaf->op == AGX_OPCODE_MOV_IMM) {
+               uint64_t mask = phi->dest[0].size == AGX_SIZE_16
+                                  ? UINT64_C(0xffff)
+                                  : UINT64_C(0xffffffff);
+               agx_mov_imm_to(&b, phi->dest[0], leaf->imm & mask);
+            } else if (leaf->op == AGX_OPCODE_GET_SR) {
+               agx_get_sr_to(&b, phi->dest[0], leaf->sr);
+            } else {
+               agx_mov_to(&b, phi->dest[0], leaf->src[0]);
+            }
             agx_remove_instruction(phi);
             progress = true;
          }
