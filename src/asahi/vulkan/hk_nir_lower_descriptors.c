@@ -2464,6 +2464,16 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
+hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs)
+{
+   return rs->storage_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs->uniform_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+}
+
+bool
 hk_nir_lower_descriptors_ex(nir_shader *nir,
                             const struct vk_pipeline_robustness_state *rs,
                             uint32_t set_layout_count,
@@ -2491,14 +2501,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .sparse_buffer_residency = sparse_buffer_residency,
       .sparse_soft_unmapped = sparse_soft_unmapped,
       .sparse_ro_offset = sparse_ro_offset,
-      .clamp_desc_array_bounds =
-         rs->storage_buffers !=
-            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-
-         rs->uniform_buffers !=
-            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-
-         rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .clamp_desc_array_bounds = hk_desc_index_clamped(rs),
 
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor, false),
