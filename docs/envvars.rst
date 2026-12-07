@@ -2195,6 +2195,13 @@ Asahi driver environment variables
       commands were packed (``HK_PACK`` lines), and on M5 which enabled
       features let memory alias, the rule the device took and when the
       memory-scoped flush was patched in (``M5_HOST_ALIAS`` lines).
+   ``botrace``
+      Log every GPU virtual address bind and unbind (address, range, handle,
+      offset, flags, result) and every buffer object creation and release
+      (handle, address, size, label) to the Mesa log (``botrace`` lines), each
+      prefixed with the ``CLOCK_MONOTONIC`` time in nanoseconds, so that a GPU
+      fault address in the kernel log can be matched to the buffer mapped
+      there. Set ``MESA_LOG_FILE`` to write the lines to a file.
 
 .. envvar:: AGX_MESA_DEBUG
 

@@ -480,8 +480,9 @@ hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
  * metadata over zero tiles. On M5 every compressed layout reads back zero
  * from memory that held clears and arbitrary data before it was zeroed:
  * colour and depth formats, mipmapped, layered and MSAA images.
- * Elsewhere this is not known, so VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
- * images stay uncompressed there. */
+ * On AGX2 and Gen9/HAL200 zeroed compression metadata does not decode as zero,
+ * so transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT initialize
+ * compressed metadata to solid zero (brl_discard_init_record()). */
 static inline bool
 hk_chip_zeroed_compression_reads_zero(enum agx_chip chip)
 {

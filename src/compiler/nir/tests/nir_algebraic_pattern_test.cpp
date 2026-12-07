@@ -479,9 +479,10 @@ nir_algebraic_pattern_test::check_variable_conds()
       return true;
 
    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(b->impl);
+   nir_num_lsb_cache numlsb = {};
    nir_search_state state = {
       .range_ht = &range_ht,
-      .numlsb_ht = _mesa_pointer_hash_table_create(NULL),
+      .numlsb = &numlsb,
    };
 
    bool result = true;
@@ -496,7 +497,7 @@ nir_algebraic_pattern_test::check_variable_conds()
       }
    }
 
-   _mesa_hash_table_destroy(state.numlsb_ht, NULL);
+   nir_num_lsb_cache_fini(&numlsb);
    nir_free_fp_analysis_state(state.range_ht);
 
    return result;

@@ -12385,6 +12385,10 @@ agx3_early_compare_crossable(const agx_instr *I)
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_F2BF_AGX3:
+   case AGX_OPCODE_FADD_BF16_AGX3:
+   case AGX_OPCODE_FMUL_BF16_AGX3:
+   case AGX_OPCODE_FFMA_BF16_AGX3:
       return true;
    default:
       return false;
@@ -22323,6 +22327,57 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
                continue;
             }
+         }
+
+         if ((enc == AGX_ISA_ENCODING_AGX3B ||
+              (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+             (I->op == AGX_OPCODE_F2BF_AGX3 ||
+              I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
+              I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
+              I->op == AGX_OPCODE_FFMA_BF16_AGX3)) {
+            const unsigned expect_srcs =
+               I->op == AGX_OPCODE_F2BF_AGX3 ? 1 :
+               I->op == AGX_OPCODE_FFMA_BF16_AGX3 ? 3 : 2;
+            if (I->nr_dests != 1 || I->nr_srcs != expect_srcs || I->saturate ||
+                !agx3_src_is_register(I->dest[0]) || I->dest[0].memory ||
+                I->dest[0].size != AGX_SIZE_16 ||
+                agx_channels(I->dest[0]) != 1)
+               AGX3_REFUSE(I);
+            uint16_t src[3] = {0};
+            enum agx3_alu_hint hints[3] = {AGX3_ALU_HINT_NONE};
+            for (unsigned i = 0; i < expect_srcs; i++) {
+               const agx_index x = I->src[i];
+               if (!agx3_vary_reg32(x) || agx_channels(x) != 1 || x.abs ||
+                   x.neg || x.kill || (x.cache && x.discard))
+                  AGX3_REFUSE(I);
+               src[i] = x.value;
+               hints[i] = agx3_post_ra_hint(x);
+            }
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            bool encoded = false;
+            switch (I->op) {
+            case AGX_OPCODE_F2BF_AGX3:
+               encoded = agx3_alu_f2bf(enc, I->dest[0].value, src[0], hints[0],
+                                       I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FADD_BF16_AGX3:
+               encoded = agx3_alu_fadd_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FMUL_BF16_AGX3:
+               encoded = agx3_alu_fmul_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            case AGX_OPCODE_FFMA_BF16_AGX3:
+               encoded = agx3_alu_ffma_bf16(enc, I->dest[0].value, src, hints,
+                                            I->dest[0].cache, wait, bytes, &len);
+               break;
+            default:
+               break;
+            }
+            if (!encoded || !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
          }
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&

@@ -581,8 +581,10 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    /* So does the move a phi reading the uniform file becomes on that edge.
     * G17P's 32-bit uniform copy also names the upper registers; its 16-bit
-    * one, like G18G's at both widths, does not. */
-   if (I->op == AGX_OPCODE_PHI && phi_reads_uniform(I) &&
+    * one, like G18G's at both widths, does not. A spilled phi gets the
+    * uniform through a scratch register instead, and the memory file cannot
+    * split live ranges to make room under the bound. */
+   if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
        (agx_is_g18g(&rctx->shader->key->dev) ||
         (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->dest[d].size == AGX_SIZE_16)))
@@ -2308,6 +2310,12 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
    unsigned reg = ~0u;
 
    agx_foreach_ssa_src(I, s) {
+      /* Direct GPR sources on a spilled phi cannot coalesce with any scratch
+       * slot (like immediates/uniforms); ignore them so agreeing memory
+       * sources can still claim their slot in the pre-pass. */
+      if (cls == RA_MEM && ra_class_for_index(I->src[s]) != RA_MEM)
+         continue;
+
       if (!I->src[s].has_reg || ra_class_for_index(I->src[s]) != cls ||
           (reg != ~0u && I->src[s].reg != reg))
          return false;
@@ -2489,6 +2497,9 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       if (pick_phi_edge_affinity(rctx, I, d, count, align, &edge_reg))
          return edge_reg;
       agx_foreach_ssa_src(I, s) {
+         if (ra_class_for_index(I->src[s]) != cls)
+            continue;
+
          /* Loop headers have phis with a source preceding the definition */
          bool may_be_unvisited = rctx->block->loop_header;
 
@@ -2554,11 +2565,14 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       return collect_reg;
 
    /* Try to allocate phi sources compatibly with their phis */
-   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI) {
+   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI &&
+       ra_class_for_index(collect_phi->dest[0]) == cls) {
       agx_instr *phi = collect_phi;
       unsigned out;
 
       agx_foreach_ssa_src(phi, s) {
+         if (ra_class_for_index(phi->src[s]) != cls)
+            continue;
          if (try_coalesce_with(rctx, phi->src[s], count, true, &out))
             return out;
       }
@@ -4600,7 +4614,8 @@ agx_ra(agx_context *ctx)
 
          for (unsigned s = 0; s < max_srcs; ++s) {
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const uint32_t owner = phi->dest[0].value + 1;
                const unsigned v = phi->src[s].value;
@@ -4611,7 +4626,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const unsigned v = phi->src[s].value;
                if (phi_edge_owner[v] != UINT32_MAX)
@@ -4619,7 +4635,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                phi_edge_owner[phi->src[s].value] = 0;
             }
@@ -5130,6 +5147,9 @@ agx_ra(agx_context *ctx)
       if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI ||
           I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_SPLIT) {
          agx_foreach_ssa_src(I, s) {
+            if (I->op == AGX_OPCODE_PHI &&
+                I->src[s].memory != I->dest[0].memory)
+               continue;
             src_to_collect_phi[I->src[s].value] = I;
          }
       }

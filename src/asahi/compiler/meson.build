@@ -939,6 +939,7 @@ if with_tests
          'test/test-denorm-preserve-fma.cpp',
          'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fminmax-signed-zero.cpp',
+         'test/test-drop-operand-flushes.cpp',
          'test/test-shared-byte-offsets.cpp',
          'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
@@ -959,6 +960,7 @@ if with_tests
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
+         'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
          'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
@@ -1116,6 +1118,18 @@ if with_tests
     executable(
       'agx_nir_factor_loop_mac_test',
       files('test/test-factor-loop-mac.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_image_atomic_fences',
+    executable(
+      'agx_nir_image_atomic_fences_test',
+      files('test/test-image-atomic-fences.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

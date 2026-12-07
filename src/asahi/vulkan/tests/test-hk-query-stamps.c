@@ -710,6 +710,69 @@ main(int argc, char **argv)
    util_dynarray_fini(&cons.query_access_ranges);
    hk_query_stamps_unbind(&dev, 300);
 
+   /* Fixed-size query pool reuse: once a startup burst populates > 4096 slots
+    * and those stamps retire, reusing existing slots (in-place updates with no
+    * new insertions) must amortize-prune the retired entries so subsequent
+    * disjoint conflict checks do not stay wedged above the 4096 scan budget. */
+   p_atomic_set(&q1.drm.signalled_value, 209);
+   mock_syncobj_points[1] = 209;
+   for (unsigned k = 0; k < 4200; ++k) {
+      struct hk_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 302,
+         .offset_B = k * 8,
+      };
+      hk_query_stamps_note_cs(&dev, &q1, 210, &p);
+   }
+   assert(dev.query_stamps.pending_count >= 4200);
+   p_atomic_set(&q1.drm.signalled_value, 210);
+   mock_syncobj_points[1] = 210;
+   for (unsigned k = 0; k < 512; ++k) {
+      struct hk_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 302,
+         .offset_B = (k % 32) * 8,
+      };
+      hk_query_stamps_note_cs(&dev, &q1, 211, &p);
+   }
+   assert(dev.query_stamps.pending_count <= 32 + 16);
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 302, 40 * 8, 8);
+   assert(!hk_query_stamps_conflict(&dev, &q1, 212, &cons));
+   util_dynarray_fini(&cons.query_access_ranges);
+   hk_query_stamps_unbind(&dev, 302);
+
+   /* Capped prune_threshold: after a 2500-stamp burst, prune_threshold stays
+    * bounded (count + 512) instead of doubling to 5000, so retired entries
+    * prune well before accumulating past HK_QUERY_STAMPS_CONFLICT_BUDGET. */
+   p_atomic_set(&q1.drm.signalled_value, 219);
+   mock_syncobj_points[1] = 219;
+   for (unsigned k = 0; k < 2500; ++k) {
+      struct hk_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 303,
+         .offset_B = k * 8,
+      };
+      hk_query_stamps_note_cs(&dev, &q1, 220, &p);
+   }
+   assert(dev.query_stamps.prune_threshold <= 3100);
+   p_atomic_set(&q1.drm.signalled_value, 220);
+   mock_syncobj_points[1] = 220;
+   for (unsigned k = 2500; k < 3100; ++k) {
+      struct hk_cs p;
+      init_cdm_cs(&p);
+      p.timestamp.end = (struct agx_timestamp_req){
+         .handle = 303,
+         .offset_B = k * 8,
+      };
+      hk_query_stamps_note_cs(&dev, &q1, 221, &p);
+   }
+   assert(dev.query_stamps.pending_count <= 600 + 16);
+   hk_query_stamps_unbind(&dev, 303);
+
    /* Oversized timestamp pool (> 4 GiB) is rejected at creation time rather
     * than failing recording with VK_ERROR_FEATURE_NOT_PRESENT. */
    struct vk_instance dummy_inst;

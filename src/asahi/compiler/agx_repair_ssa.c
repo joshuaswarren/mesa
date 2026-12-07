@@ -294,7 +294,8 @@ agx_opt_trivial_phi(agx_context *ctx)
                 *
                 * TODO: Handle cycles faster.
                 */
-               if (phi->src[s].type != AGX_INDEX_NORMAL) {
+               if (phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory) {
                   all_same = false;
                   break;
                }

@@ -1163,6 +1163,20 @@ hk_supported_shader_stages(const struct vk_features *features)
    return stages;
 }
 
+static uint64_t
+hk_sparse_address_space_size(const struct agx_device *dev)
+{
+   /* Sparse buffers come out of main_heap, never extra_heap: report what is
+    * free there after the fixed reservations and the capture/replay heap.
+    * M5's SPTM scratch-fill budget caps each device lower still
+    * (hk_reserve_sparse_scratch()).
+    */
+   uint64_t size = dev->main_heap.free_size;
+   if (agx_chip_g17_m5(dev->chip))
+      size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
+   return size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1177,12 +1191,13 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* Gen1 mesh on G15G/G15C/G16G stays capped at 256 until larger workgroups
-    * are qualified there; G15S and G17P are qualified up to 1024 invocations
-    * per workgroup. */
+   /* Gen1 mesh on G15C stays capped at 256 until larger workgroups
+    * are qualified there; G15G, G15S, G16G and G17P are qualified up to 1024
+    * invocations per workgroup. */
    const uint32_t mesh_threads =
       (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
-       dev->chip != AGX_CHIP_G15S) ? 256 : 1024;
+       dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
+       dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1283,9 +1298,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
-      .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
-                                   ? HK_M5_SPARSE_ADDR_SPACE_SIZE
-                                   : HK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = hk_sparse_address_space_size(dev),
       /* The classic AGX2 root upload has one USC uniform record, limited
        * to 64 halfwords, so it keeps upstream's eight-set limit. The native
        * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and

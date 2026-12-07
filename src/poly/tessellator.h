@@ -105,6 +105,13 @@ struct poly_tess_params {
     * see when the driver asks for it. Zero otherwise.
     */
    uint32_t first_patch;
+
+   /* Non-zero when the caller handles geometry heap exhaustion through a
+    * post-graphics heap status check (e.g. Borealis growing geometry heap
+    * slots), so overflowing point reservations drop the draw without raising
+    * a GPU printf abort. Zero preserves abort() for callers without one.
+    */
+   uint32_t no_abort_on_overflow;
 } PACKED;
-static_assert(sizeof(struct poly_tess_params) == 35 * 4,
-              "struct poly_tess_params must be 35 words");
+static_assert(sizeof(struct poly_tess_params) == 36 * 4,
+              "struct poly_tess_params must be 36 words");

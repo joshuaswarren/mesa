@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #ifdef HAVE_LIBDRM
@@ -13,6 +14,8 @@
 #include "drm-uapi/asahi_drm.h"
 #include "util/ralloc.h"
 #include "util/cnd_monotonic.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/u_thread.h"
 #include "util/simple_mtx.h"
 #include "util/sparse_array.h"
@@ -71,6 +74,8 @@ enum agx_dbg {
    AGX_DBG_VERIFY = BITFIELD_BIT(25),
    /* Vulkan: log compute packing and memory-alias scope decisions. */
    AGX_DBG_HKTRACE = BITFIELD_BIT(26),
+   /* Log every GPU VA bind and unbind and every BO create and free. */
+   AGX_DBG_BOTRACE = BITFIELD_BIT(27),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
@@ -155,6 +160,16 @@ int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
 int asahi_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req);
 void agx_drm_bo_munmap(struct agx_device *dev, struct agx_bo *bo);
 void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
+
+/* One AGX_DBG_BOTRACE line, prefixed with CLOCK_MONOTONIC nanoseconds so a
+ * GPU fault address in the kernel log can be tied to a buffer and its
+ * lifetime. */
+#define agx_bo_trace(dev, fmt, ...)                                            \
+   do {                                                                        \
+      if (unlikely((dev)->debug & AGX_DBG_BOTRACE))                            \
+         mesa_logi("botrace %" PRId64 " " fmt, os_time_get_nano(),             \
+                   ##__VA_ARGS__);                                             \
+   } while (0)
 
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with

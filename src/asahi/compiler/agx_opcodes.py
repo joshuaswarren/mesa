@@ -256,6 +256,13 @@ iunop("ffs",       0b11)
 op("fadd", encoding = (0x2A, 4, 6), srcs = 2, is_float = True)
 op("ffma", encoding = (0x3A, 6, 8), srcs = 3, is_float = True)
 op("fmul", encoding = (0x1A, 4, 6), srcs = 2, is_float = True)
+# Native AGX3B/AGX3C f32 -> bf16 narrowing and fused arithmetic: f32add/f32mul/
+# f32fma with dest_type = 4 (bf16). Left non-float in IR so float modifiers and
+# uniform/immediate folding stay off their plain 32-bit GPR operands.
+op("f2bf_agx3", None, srcs = 1, is_float = False, agx3_mnemonic = "f32add")
+op("fadd_bf16_agx3", None, srcs = 2, is_float = False, agx3_mnemonic = "f32add")
+op("fmul_bf16_agx3", None, srcs = 2, is_float = False, agx3_mnemonic = "f32mul")
+op("ffma_bf16_agx3", None, srcs = 3, is_float = False, agx3_mnemonic = "f32fma")
 op("hadd", encoding = (0x26, 4, 6), srcs = 2, is_float = True)
 op("hfma", encoding = (0x36, 6, 8), srcs = 3, is_float = True)
 op("hmul", encoding = (0x16, 4, 6), srcs = 2, is_float = True)

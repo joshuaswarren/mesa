@@ -5550,6 +5550,180 @@ agx3_alu_fmul_narrow(enum agx_isa_encoding enc, uint16_t dest,
    return false;
 }
 
+/* Native f32 -> bf16 conversion: f32add(src, -0.0) with dest_type = 4 (bf16). */
+bool
+agx3_alu_f2bf(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+              enum agx3_alu_hint hint, bool dest_cache, uint16_t wait_mask,
+              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !out || !len || dest >= 256 ||
+       src >= 256 || (src & 1) || (wait_mask & ~(m5 ? 0xffu : 0x3fu)) ||
+       (unsigned)hint > AGX3_ALU_HINT_CACHE)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, 4}, {25, 2}, {26, 2}, {42, 1}, {43, 2},
+   };
+   struct agx3_field_kv fields[16] = {
+      {2, dest},
+      {18, src},
+      {34, 0x80},
+      {11, dest_cache},
+      {27, hint == AGX3_ALU_HINT_CACHE},
+      {29, hint == AGX3_ALU_HINT_DISCARD},
+   };
+   for (unsigned i = 0; i < 6; i++)
+      fields[6 + i] = (struct agx3_field_kv){52 + i, !!(wait_mask & (1u << i))};
+   if (m5) {
+      fields[12] = (struct agx3_field_kv){50, 3};
+      fields[13] = (struct agx3_field_kv){51, 48};
+      fields[14] = (struct agx3_field_kv){58, !!(wait_mask & 64)};
+      fields[15] = (struct agx3_field_kv){59, !!(wait_mask & 128)};
+   }
+   for (unsigned ep = 0; ep < 4; ep++)
+      if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, 6, fields,
+                            m5 ? 16 : 12, out, len))
+         return true;
+   return false;
+}
+
+/* Native f32 add rounding directly to a bf16 destination (dest_type = 4). */
+bool
+agx3_alu_fadd_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                   const uint16_t src[2], const enum agx3_alu_hint hints[2],
+                   bool dest_cache, uint16_t wait_mask,
+                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !src || !hints || !out ||
+       !len || dest >= 256 || src[0] >= 256 || src[1] >= 256 ||
+       ((src[0] | src[1]) & 1) || (wait_mask & ~(m5 ? 0xffu : 0x3fu)) ||
+       (unsigned)hints[0] > AGX3_ALU_HINT_CACHE ||
+       (unsigned)hints[1] > AGX3_ALU_HINT_CACHE)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, 4}, {25, 2}, {26, 2}, {42, 2}, {43, 2},
+   };
+   struct agx3_field_kv fields[18] = {
+      {2, dest},
+      {18, src[0]},
+      {35, src[1]},
+      {11, dest_cache},
+      {27, hints[0] == AGX3_ALU_HINT_CACHE},
+      {29, hints[0] == AGX3_ALU_HINT_DISCARD},
+      {44, hints[1] == AGX3_ALU_HINT_CACHE},
+      {46, hints[1] == AGX3_ALU_HINT_DISCARD},
+   };
+   for (unsigned i = 0; i < 6; i++)
+      fields[8 + i] = (struct agx3_field_kv){52 + i, !!(wait_mask & (1u << i))};
+   if (m5) {
+      fields[14] = (struct agx3_field_kv){50, 3};
+      fields[15] = (struct agx3_field_kv){51, 48};
+      fields[16] = (struct agx3_field_kv){58, !!(wait_mask & 64)};
+      fields[17] = (struct agx3_field_kv){59, !!(wait_mask & 128)};
+   }
+   for (unsigned ep = 0; ep < 4; ep++)
+      if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, 6, fields,
+                            m5 ? 18 : 14, out, len))
+         return true;
+   return false;
+}
+
+/* Native f32 multiply rounding directly to a bf16 destination (dest_type = 4). */
+bool
+agx3_alu_fmul_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                   const uint16_t src[2], const enum agx3_alu_hint hints[2],
+                   bool dest_cache, uint16_t wait_mask,
+                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !src || !hints || !out ||
+       !len || dest >= 256 || src[0] >= 256 || src[1] >= 256 ||
+       ((src[0] | src[1]) & 1) || (wait_mask & ~(m5 ? 0xffu : 0x3fu)) ||
+       (unsigned)hints[0] > AGX3_ALU_HINT_CACHE ||
+       (unsigned)hints[1] > AGX3_ALU_HINT_CACHE)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, 4}, {25, 2}, {26, 2}, {42, 2}, {43, 2}, {60, 2}, {74, 2},
+   };
+   struct agx3_field_kv fields[18] = {
+      {2, dest},
+      {18, src[0]},
+      {35, src[1]},
+      {11, dest_cache},
+      {27, hints[0] == AGX3_ALU_HINT_CACHE},
+      {29, hints[0] == AGX3_ALU_HINT_DISCARD},
+      {44, hints[1] == AGX3_ALU_HINT_CACHE},
+      {46, hints[1] == AGX3_ALU_HINT_DISCARD},
+   };
+   for (unsigned i = 0; i < 6; i++)
+      fields[8 + i] = (struct agx3_field_kv){80 + i, !!(wait_mask & (1u << i))};
+   if (m5) {
+      fields[14] = (struct agx3_field_kv){78, 3};
+      fields[15] = (struct agx3_field_kv){79, 62};
+      fields[16] = (struct agx3_field_kv){86, !!(wait_mask & 64)};
+      fields[17] = (struct agx3_field_kv){87, !!(wait_mask & 128)};
+   }
+   for (unsigned ep = 0; ep < 4; ep++)
+      if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, 8, fields,
+                            m5 ? 18 : 14, out, len))
+         return true;
+   return false;
+}
+
+/* Native f32 FMA rounding directly to a bf16 destination (dest_type = 4). */
+bool
+agx3_alu_ffma_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                   const uint16_t src[3], const enum agx3_alu_hint hints[3],
+                   bool dest_cache, uint16_t wait_mask,
+                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !src || !hints || !out ||
+       !len || dest >= 256 || src[0] >= 256 || src[1] >= 256 ||
+       src[2] >= 256 || ((src[0] | src[1] | src[2]) & 1) ||
+       (wait_mask & ~(m5 ? 0xffu : 0x3fu)) ||
+       (unsigned)hints[0] > AGX3_ALU_HINT_CACHE ||
+       (unsigned)hints[1] > AGX3_ALU_HINT_CACHE ||
+       (unsigned)hints[2] > AGX3_ALU_HINT_CACHE)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, 4}, {25, 2}, {26, 2}, {42, 2},
+      {43, 2}, {59, 2}, {60, 2}, {77, 2}, {91, 2},
+   };
+   struct agx3_field_kv fields[21] = {
+      {2, dest},
+      {18, src[0]},
+      {35, src[1]},
+      {52, src[2]},
+      {11, dest_cache},
+      {27, hints[0] == AGX3_ALU_HINT_CACHE},
+      {29, hints[0] == AGX3_ALU_HINT_DISCARD},
+      {44, hints[1] == AGX3_ALU_HINT_CACHE},
+      {46, hints[1] == AGX3_ALU_HINT_DISCARD},
+      {61, hints[2] == AGX3_ALU_HINT_CACHE},
+      {63, hints[2] == AGX3_ALU_HINT_DISCARD},
+   };
+   for (unsigned i = 0; i < 6; i++)
+      fields[11 + i] =
+         (struct agx3_field_kv){97 + i, !!(wait_mask & (1u << i))};
+   if (m5) {
+      fields[17] = (struct agx3_field_kv){95, 3};
+      fields[18] = (struct agx3_field_kv){96, 55};
+      fields[19] = (struct agx3_field_kv){103, !!(wait_mask & 64)};
+      fields[20] = (struct agx3_field_kv){104, !!(wait_mask & 128)};
+   }
+   for (unsigned ep = 0; ep < 8; ep++)
+      if (agx3_bind_compose(enc, AGX3_MN_f32fma, ep, base, 10, fields,
+                            m5 ? 21 : 17, out, len))
+         return true;
+   return false;
+}
+
 /*
  * Shared body for the scalar-half register/register multiply and add.
  *

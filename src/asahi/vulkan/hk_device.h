@@ -132,8 +132,13 @@ struct hk_gen1_as_window {
 struct hk_frame_anatomy;
 struct hk_compute_kick;
 
-/* Size of one geometry heap slot (hk_cmd_draw.c). */
+/* Initial size of a geometry heap slot (hk_cmd_draw.c). A pass that needs
+ * more grows the slots of a single-backing-queue device; see
+ * hk_device_grow_geometry_heap(). */
 #define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
+
+/* Largest slot: poly_heap::size is a 32-bit byte count. */
+#define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
 
 struct hk_device {
    struct vk_device vk;
@@ -366,10 +371,11 @@ struct hk_device {
        * mutation cannot reach the sampler table above. */
       struct agx_bo *heap_bo;
       uint64_t heap;
-      /* After the heap descriptors: set by the GPU when a pass ran past its
-       * heap (hk_queue_reset_heap()), read by hk_check_status(). */
+      /* After the heap descriptors, one word per slot: raised by the GPU to
+       * the slot's size in MiB when a pass ran past it
+       * (hk_queue_reset_heap()), read by hk_check_status(). */
       uint64_t heap_overflow_addr;
-      const uint32_t *heap_overflow;
+      uint32_t *heap_overflow;
    } rodata;
 
    struct hk_internal_shaders prolog_epilog;
@@ -433,6 +439,7 @@ struct hk_device {
       uint32_t *slot_index;
       size_t slot_cap;
       size_t prune_threshold;
+      size_t updates_since_prune;
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab
@@ -486,6 +493,23 @@ struct hk_device {
    /* Allocated slots other than 0 that no command buffer holds; read without
     * the lock to skip trimming on command buffer reset. */
    uint32_t heap_idle_extra;
+   /* Size of slots allocated from now on: HK_GEOMETRY_HEAP_SIZE_B at first,
+    * doubled up to heap_slot_max_B each time a pass overflows a slot of the
+    * current size (hk_device_grow_geometry_heap()). Idle smaller slots are
+    * replaced when next leased. Under heap_lock. */
+   uint32_t heap_slot_size_B;
+   uint32_t heap_slot_max_B;
+   /* Size of each allocated slot as its descriptor holds it (the BO may be
+    * larger: the BO cache hands out up to twice the request). Under
+    * heap_lock; stable while the slot is leased. */
+   uint32_t heap_slot_bytes[HK_HEAP_SLOTS];
+   /* Submissions of command buffers that lease each slot (hk_queue_submit(),
+    * atomic). */
+   uint32_t heap_slot_submits[HK_HEAP_SLOTS];
+   /* For a leased slot smaller than heap_slot_size_B that reported an
+    * overflow: 1 + heap_slot_submits[] when it first did, else 0. Cleared
+    * when its last lease ends. Under heap_lock. */
+   uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
    simple_mtx_t heap_lock;
 
    struct {
@@ -765,6 +789,12 @@ bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
 void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
+VkResult hk_upload_rodata(struct hk_device *dev);
+bool hk_device_grow_geometry_heap(struct hk_device *dev);
+void hk_submit_count_heap_slots(struct hk_device *dev,
+                                struct vk_command_buffer *const *cmds,
+                                uint32_t count);
+uint32_t hk_geometry_heap_max_size_B(uint64_t sysmem_B);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
                              const struct hk_native_sampler_descriptor *desc,

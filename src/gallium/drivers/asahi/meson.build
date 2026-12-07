@@ -579,6 +579,32 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_lazy_queue_test = executable(
+    'asahi-lazy-queue',
+    files('tests/test-agx-lazy-queue.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g17p']
+    test(
+      'asahi-lazy-queue-' + chip,
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_lazy_queue_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+  endforeach
+
   test(
     'asahi-priority-shared',
     prog_python,

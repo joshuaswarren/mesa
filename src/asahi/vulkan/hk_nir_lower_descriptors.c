@@ -420,9 +420,14 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       unsigned desc_align_offset = binding_layout->offset + offset_B;
       desc_align_offset %= desc_align_mul;
 
-      /* Unless it may be partly bound, a statically used descriptor is valid
-       * on every path, so G17P can hoist constant reads through it past the
-       * branches that guard them, see agx_nir_opt_preamble.
+      /* Unless it may be partly bound, a statically used descriptor in a
+       * bound set is valid on every path (VUID-vkCmdDraw-None-08114), so
+       * G17P can hoist constant reads through it past the branches that guard
+       * them, see agx_nir_opt_preamble. A descriptor buffer only has to hold
+       * valid descriptors where they are dynamically used
+       * (VUID-vkCmdDraw-None-08116), and a descriptor updated while the
+       * command runs (UPDATE_UNUSED_WHILE_PENDING) may be read half old and
+       * half new, so neither is always valid.
        */
       const bool always_valid =
          (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
@@ -430,9 +435,12 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          nir_def_is_const(index) &&
          (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&
+         !(ctx->set_layouts[set]->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
-            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
 
       nir_def *desc;
       nir_def *set_addr = nir_load_descriptor_set_agx(b, set);
@@ -2464,6 +2472,16 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
+hk_desc_index_clamped(const struct vk_pipeline_robustness_state *rs)
+{
+   return rs->storage_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs->uniform_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+}
+
+bool
 hk_nir_lower_descriptors_ex(nir_shader *nir,
                             const struct vk_pipeline_robustness_state *rs,
                             uint32_t set_layout_count,
@@ -2491,14 +2509,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .sparse_buffer_residency = sparse_buffer_residency,
       .sparse_soft_unmapped = sparse_soft_unmapped,
       .sparse_ro_offset = sparse_ro_offset,
-      .clamp_desc_array_bounds =
-         rs->storage_buffers !=
-            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-
-         rs->uniform_buffers !=
-            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
-
-         rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .clamp_desc_array_bounds = hk_desc_index_clamped(rs),
 
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor, false),

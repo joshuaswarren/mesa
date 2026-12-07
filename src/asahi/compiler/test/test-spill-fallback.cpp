@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
+#include "agx_debug.h"
 #include "agx_test.h"
 
 /* The remat-only pass runs where the register file is split statically:
@@ -729,4 +730,75 @@ TEST(SpillFallback, Agx3OccupancyCliffRematerializesWithoutScratch)
       EXPECT_LE(b->shader->max_reg, 104u);
       ralloc_free(mem);
    }
+}
+
+/* A spilled phi with a uniform source takes the uniform through a scratch
+ * register, so the G17P bound on a 16-bit uniform copy's destination does
+ * not apply to it. With more than that bound of spill slots live, bounding it anyway
+ * asked the memory file for a live range split, and the edge's parallel copy
+ * wrote a uniform (Cyberpunk 2077's compute shaders: "packer refused bitop
+ * [d32:uni482 s0=32:reg4 ...]"). */
+TEST(SpillPhi, SpilledPhiWithUniformSourceTakesAnySlot)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   /* 400 halves live through the join: over half of them spill. Rcps, so
+    * the spiller cannot recompute them instead. */
+   b->cursor = agx_after_block(entry);
+   agx_index values[200];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+      values[i] = agx_rcp(b, agx_uniform(2 * (i % 64), AGX_SIZE_32));
+
+   b->cursor = agx_after_block(right);
+   agx_index computed = agx_fadd(b, agx_uniform(140, AGX_SIZE_16),
+                                 agx_uniform(142, AGX_SIZE_16));
+
+   /* Used last, so the phis spill too. */
+   b->cursor = agx_after_block(join);
+   agx_index phis[8];
+   for (agx_index &phi : phis) {
+      phi = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *I = agx_phi_to(b, phi, 2);
+      I->src[0] = agx_uniform(144, AGX_SIZE_16);
+      I->src[1] = computed;
+   }
+   for (agx_index value : values)
+      agx_unit_test(b, value);
+   for (agx_index phi : phis)
+      agx_unit_test(b, phi);
+
+   /* Spill everything, so the phis land in the memory file too. */
+   const unsigned saved_debug = agx_compiler_debug;
+   agx_compiler_debug |= AGX_DBG_SPILL;
+   agx_ra(b->shader);
+   agx_compiler_debug = saved_debug;
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   agx_foreach_instr_global(b->shader, I) {
+      agx_foreach_dest(I, d)
+         EXPECT_NE(I->dest[d].type, AGX_INDEX_UNIFORM);
+   }
+   ralloc_free(mem);
 }

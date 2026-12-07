@@ -111,11 +111,22 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
           */
          bool texture_offset = I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 5 &&
                                I->offset && !I->shadow;
-         agx_validate_assert(src.size ==
-                             (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
-         const unsigned immediate_bits = ldst ? 16 :
-            (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
-         agx_validate_assert(src.value < (1u << immediate_bits));
+         if (I->op == AGX_OPCODE_PHI && I->dest[0].memory) {
+            if (src.size == AGX_SIZE_16 && src.value <= UINT16_MAX) {
+               /* Standard 16-bit immediate (as allowed by
+                * agx_allows_16bit_immediate(), e.g. optimizer-folded
+                * #65535.abs) on any scalar phi width. */
+            } else {
+               agx_validate_assert(src.size == I->dest[0].size &&
+                                   src.size == AGX_SIZE_32);
+            }
+         } else {
+            agx_validate_assert(src.size ==
+                                (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
+            const unsigned immediate_bits = ldst ? 16 :
+               (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
+            agx_validate_assert(src.value < (1u << immediate_bits));
+         }
       } else if (I->op == AGX_OPCODE_COLLECT && !agx_is_null(src)) {
          agx_validate_assert(src.size == I->src[0].size);
       } else if (I->op == AGX_OPCODE_PHI) {

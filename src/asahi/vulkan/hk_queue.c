@@ -9381,6 +9381,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * reset them while this callback is still running on a submit thread. */
    const bool has_compute =
       queue->kick.watched && hk_submit_has_compute(submit);
+   hk_submit_count_heap_slots(dev, submit->command_buffers,
+                              submit->command_buffer_count);
 
    bool untouched;
    VkResult result = queue_submit(dev, queue, submit, &untouched);

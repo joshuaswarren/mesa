@@ -38,6 +38,7 @@
 #define DIST_INFINITY (UINT32_MAX)
 typedef uint32_t dist_t;
 #define AGX_SPILL_LOOP_EXIT_PENALTY 10000u
+#define AGX_SPILL_CLEAN_EVICT_BIAS 32u
 
 static inline dist_t
 dist_sum(dist_t A, dist_t B)
@@ -206,12 +207,16 @@ struct spill_ctx {
 
    /* Reusable scratch buffers for compute_w_entry() and insert_coupling_code(). */
    unsigned *freq;
+   unsigned *sfreq;
    struct candidate *candidates;
    BITSET_WORD *pred_W;
    BITSET_WORD *pred_S;
    BITSET_WORD *phi_any_dests;
    BITSET_WORD *phi_raw_dests;
    BITSET_WORD *remat_spilled;
+   BITSET_WORD *preloaded;
+   BITSET_WORD *phi_mem_srcs;
+   BITSET_WORD *edge_live_gpr;
 
    /* Current local IP relative to the start of the block */
    uint32_t ip;
@@ -256,6 +261,13 @@ struct spill_ctx {
     */
    bool remat_only;
    bool allow_repeat_load_evict;
+
+   /* Simulation mode used to inspect loop-body survival before emitting code. */
+   bool dry_run;
+
+   /* Optional allow-list for loop-header W_entry after pruning values that are
+    * evicted before every backedge. */
+   const BITSET_WORD *hdr_keep;
 };
 
 static inline struct spill_block *
@@ -511,6 +523,10 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_F2BF_AGX3:
+   case AGX_OPCODE_FADD_BF16_AGX3:
+   case AGX_OPCODE_FMUL_BF16_AGX3:
+   case AGX_OPCODE_FFMA_BF16_AGX3:
    case AGX_OPCODE_HADD:
    case AGX_OPCODE_HMUL:
    case AGX_OPCODE_HFMA:
@@ -837,6 +853,22 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
                plan->leaf = missing;
             }
          }
+      } else if (!load && J->op == AGX_OPCODE_DEVICE_LOAD) {
+         int16_t joff;
+         if (in_loop || !J->memory_can_reorder || J->memory_is_packed ||
+             ctx->shader->uniforms_written ||
+             !remat_load_offset(J, ctx->repeat_comp[v], &joff))
+            return false;
+         unsigned missing = ~0u;
+         agx_foreach_ssa_src(J, js) {
+            unsigned jv = J->src[js].value;
+            if (BITSET_TEST(regs, jv) || jv == missing)
+               continue;
+            if (missing != ~0u || !ctx->remat[jv])
+               return false;
+            missing = jv;
+         }
+         plan->leaf = missing;
       } else {
          unsigned missing = ~0u;
          if (!repeat_alu_source(J, regs, &missing))
@@ -1040,6 +1072,8 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
                ASSERTED bool jok = remat_load_offset(ctx->repeat[operand],
                                                      ctx->repeat_comp[operand], &joff);
                assert(jok);
+               if (plan->leaf != ~0u)
+                  repeat_replace_src(J, plan->leaf, leaf);
                J->mask = BITFIELD_MASK(agx_channels(tmp[j]));
                J->memory_byte_offset = joff;
                ctx->shader->spilled_by_load = true;
@@ -1526,11 +1560,28 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    BITSET_FOREACH_SET(i, ctx->W, ctx->n) {
       assert(j < ctx->nW);
 
-      const dist_t dist = ctx->next_uses[i] - ctx->ip;
+      const dist_t raw_dist = ctx->next_uses[i] - ctx->ip;
+      const uint8_t tier = candidate_eviction_tier(ctx, i, raw_dist, false);
+      dist_t dist = raw_dist;
+
+      /* Evicting a value that is already in S is a clean eviction (no stack
+       * store and no new spill slot), whereas evicting a non-S value emits a
+       * spill store now. Within tier 0 (ordinary spillable values), add a
+       * modest distance bias to already-spilled live values so a nearby
+       * unspilled value is kept over an already-spilled value whose next use
+       * is only slightly closer. Cap below DIST_INFINITY so live values never
+       * appear dead to the eviction loop below.
+       */
+      if (!ctx->remat_only && tier == 0 && BITSET_TEST(ctx->S, i) &&
+          raw_dist > 0 && raw_dist < DIST_INFINITY) {
+         dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
+                     DIST_INFINITY - 1);
+      }
+
       candidates[j++] = (struct candidate){
          .node = i,
          .dist = dist,
-         .tier = candidate_eviction_tier(ctx, i, dist, false),
+         .tier = tier,
       };
    }
 
@@ -1554,10 +1605,12 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
           * another use
           */
          if (!BITSET_TEST(ctx->S, v) && candidates[i].dist < DIST_INFINITY) {
-            agx_builder b = agx_init_builder(
-               ctx->shader,
-               agx_before_instr_logical(ctx->shader, ctx->block, I));
-            insert_spill(&b, ctx, v);
+            if (!ctx->dry_run) {
+               agx_builder b = agx_init_builder(
+                  ctx->shader,
+                  agx_before_instr_logical(ctx->shader, ctx->block, I));
+               insert_spill(&b, ctx, v);
+            }
             BITSET_SET(ctx->S, v);
          }
 
@@ -1589,6 +1642,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    BITSET_WORD *phi_any_dests = ctx->phi_any_dests;
    BITSET_WORD *phi_raw_dests = ctx->phi_raw_dests;
    BITSET_WORD *edge_regs = ctx->W;
+   BITSET_WORD *succ_S_entry = ctx->S;
+   BITSET_WORD *phi_mem_srcs = ctx->phi_mem_srcs;
+   BITSET_WORD *edge_live_gpr = ctx->edge_live_gpr;
 
    for (unsigned i = 0; i < sp->nW_exit; ++i)
       BITSET_SET(pred_W, sp->W_exit[i]);
@@ -1596,20 +1652,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    for (unsigned i = 0; i < sp->nS_exit; ++i)
       BITSET_SET(pred_S, sp->S_exit[i]);
 
-   /* Values in registers on both sides of the edge, where a reload may read
-    * them without extending their live ranges. Nothing else is in a register
-    * along the edge, so what the start of succ does not use is free there.
-    * There is none when the entry exceeds k, which a remat-only pass allows.
-    */
-   unsigned entry_size = 0;
-   for (unsigned j = 0; j < ss->nW_entry; ++j) {
-      unsigned v = ss->W_entry[j];
-      entry_size += node_size(ctx, v);
-      if (BITSET_TEST(pred_W, v))
-         BITSET_SET(edge_regs, v);
-   }
-
-   const unsigned room = entry_size < ctx->k ? ctx->k - entry_size : 0;
+   for (unsigned i = 0; i < ss->nS_entry; ++i)
+      BITSET_SET(succ_S_entry, ss->S_entry[i]);
 
    agx_foreach_phi_in_block(succ, phi) {
       unsigned chased = chase_mem_index(phi->dest[0], ctx->spill_base);
@@ -1620,6 +1664,38 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    }
 
    unsigned s = agx_predecessor_index(succ, pred);
+
+   /* Values in registers on both sides of the edge, where a reload may read
+    * them without extending their live ranges. Also track the exact set of
+    * GPRs live out of pred across edge reloads so direct GPR sources on
+    * spilled phis never push edge demand past ctx->k.
+    */
+   unsigned entry_size = 0;
+   unsigned edge_live_size = 0;
+   for (unsigned j = 0; j < ss->nW_entry; ++j) {
+      unsigned v = ss->W_entry[j];
+      unsigned sz = node_size(ctx, v);
+      entry_size += sz;
+      if (BITSET_TEST(pred_W, v))
+         BITSET_SET(edge_regs, v);
+      if (!BITSET_TEST(phi_raw_dests, v)) {
+         BITSET_SET(edge_live_gpr, v);
+         edge_live_size += sz;
+      }
+   }
+
+   bool gpr_phi_reads_preloaded = false;
+   agx_foreach_phi_in_block(succ, phi) {
+      if (phi->dest[0].memory || phi->src[s].type != AGX_INDEX_NORMAL)
+         continue;
+      unsigned v = phi->src[s].value;
+      if (BITSET_TEST(ctx->preloaded, v))
+         gpr_phi_reads_preloaded = true;
+      if (!BITSET_TEST(edge_live_gpr, v)) {
+         BITSET_SET(edge_live_gpr, v);
+         edge_live_size += node_size(ctx, v);
+      }
+   }
 
    agx_foreach_phi_in_block(succ, I) {
       if (!I->dest[0].memory)
@@ -1675,9 +1751,20 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
        * written directly into the phi's spill slot on the edge by parallel copy
        * lowering, avoiding a function-entry spill store and live stack slot. */
       if (remat && agx_channels(I->dest[0]) == 1) {
-         if (remat->op == AGX_OPCODE_MOV_IMM && remat->imm < 256) {
+         if (remat->op == AGX_OPCODE_MOV_IMM &&
+             (remat->imm < 256 ||
+              (I->dest[0].size == AGX_SIZE_16 && remat->imm <= UINT16_MAX) ||
+              (I->dest[0].size == AGX_SIZE_32 && remat->imm <= UINT32_MAX))) {
             record_spill(ctx);
-            I->src[s] = agx_immediate(remat->imm);
+            if (remat->imm < 256) {
+               I->src[s] = agx_immediate(remat->imm);
+            } else {
+               I->src[s] = (agx_index){
+                  .value = remat->imm,
+                  .size = I->dest[0].size,
+                  .type = AGX_INDEX_IMMEDIATE,
+               };
+            }
             continue;
          }
          if (remat->op == AGX_OPCODE_MOV &&
@@ -1692,6 +1779,38 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       }
 
       bool spilled = BITSET_TEST(pred_S, src_node);
+
+      /* If the source is already resident in a GPR at the end of pred (and not
+       * a preload that could occupy the reserved parallel-copy scratch prefix),
+       * parallel copy lowering can store it directly into the phi's spill slot
+       * (1 store, 0 fills, 0 extra stack slot). Prefer this whenever:
+       *  - it has not been spilled yet (avoiding a separate m[src_node] spill
+       *    slot that would also incur a fill + store when coalescing fails), or
+       *  - it is already spilled, but m[src_node] cannot coalesce with m[phi]
+       *    anyway because it is live-in to succ or already feeds another
+       *    spilled phi on this edge.
+       * When m[src_node] is already spilled and free to coalesce with m[phi],
+       * keep the memory source so RA can eliminate the edge store altogether.
+       */
+      const bool live_mem_in_succ =
+         BITSET_TEST(succ_S_entry, src_node) &&
+         !BITSET_TEST(phi_any_dests, src_node);
+      const bool already_edge_live = BITSET_TEST(edge_live_gpr, src_node);
+      const unsigned extra_gpr = already_edge_live ? 0 : node_size(ctx, src_node);
+      if (!ctx->remat_only && !remat && !gpr_phi_reads_preloaded &&
+          BITSET_TEST(pred_W, src_node) &&
+          !BITSET_TEST(ctx->preloaded, src_node) && !I->src[s].abs &&
+          !I->src[s].neg &&
+          edge_live_size + extra_gpr <= ctx->k &&
+          (!spilled || live_mem_in_succ ||
+           BITSET_TEST(phi_mem_srcs, src_node))) {
+         if (!already_edge_live) {
+            BITSET_SET(edge_live_gpr, src_node);
+            edge_live_size += extra_gpr;
+         }
+         record_spill(ctx);
+         continue;
+      }
 
       if (!spilled && !remat) {
          /* Spill the phi source once at the end of pred and record it in
@@ -1717,6 +1836,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          BITSET_SET(ctx->remat_spilled, src_node);
       }
 
+      BITSET_SET(phi_mem_srcs, src_node);
+
       /* Use the spilled version */
       I->src[s] = agx_index_as_mem(I->src[s], ctx->spill_base);
    }
@@ -1734,6 +1855,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       agx_builder b = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
       insert_spill(&b, ctx, v);
    }
+
+   const unsigned edge_demand = MAX2(entry_size, edge_live_size);
+   const unsigned room = edge_demand < ctx->k ? ctx->k - edge_demand : 0;
 
    /* Variables in W at the start of succ must be defined along the edge. */
    for (unsigned i = 0; i < ss->nW_entry; ++i) {
@@ -1795,12 +1919,27 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    for (unsigned j = 0; j < ss->nW_entry; ++j)
       BITSET_CLEAR(edge_regs, ss->W_entry[j]);
 
+   for (unsigned i = 0; i < ss->nW_entry; ++i)
+      BITSET_CLEAR(edge_live_gpr, ss->W_entry[i]);
+
+   for (unsigned i = 0; i < ss->nS_entry; ++i)
+      BITSET_CLEAR(succ_S_entry, ss->S_entry[i]);
+
    agx_foreach_phi_in_block(succ, phi) {
       unsigned chased = chase_mem_index(phi->dest[0], ctx->spill_base);
       if (chased < ctx->n)
          BITSET_CLEAR(phi_any_dests, chased);
       if (phi->dest[0].value < ctx->n)
          BITSET_CLEAR(phi_raw_dests, phi->dest[0].value);
+      if (phi->src[s].type == AGX_INDEX_NORMAL) {
+         if (!phi->src[s].memory) {
+            BITSET_CLEAR(edge_live_gpr, phi->src[s].value);
+         } else if (phi->dest[0].memory) {
+            unsigned m = chase_mem_index(phi->src[s], ctx->spill_base);
+            if (m < ctx->n)
+               BITSET_CLEAR(phi_mem_srcs, m);
+         }
+      }
    }
 }
 
@@ -1933,7 +2072,7 @@ min_algorithm(struct spill_ctx *ctx)
        * Phi sources are handled later.
        */
       if (I->op == AGX_OPCODE_PHI) {
-         if (!BITSET_TEST(ctx->W, I->dest[0].value)) {
+         if (!BITSET_TEST(ctx->W, I->dest[0].value) && !ctx->dry_run) {
             I->dest[0] = agx_index_as_mem(I->dest[0], ctx->spill_base);
          }
 
@@ -2000,23 +2139,25 @@ min_algorithm(struct spill_ctx *ctx)
        * are all live there, so they do not get that room, and there is none
        * while W exceeds k, which a remat-only pass allows.
        */
-      const bool hoist_group =
-         I->op == AGX_OPCODE_EXPORT ||
-         agx_spill_hoist_st_tile(ctx->shader, I);
-      const unsigned room =
-         hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
       bool by_repeat[AGX_MAX_NORMAL_SOURCES];
       struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
-      for (unsigned i = 0; i < nR; ++i) {
-         by_repeat[i] =
-            can_reload_by_repeat(ctx, R[i], ctx->W, room,
-                                 sblock->in_loop, &plan[i]);
-      }
+      if (!ctx->dry_run) {
+         const bool hoist_group =
+            I->op == AGX_OPCODE_EXPORT ||
+            agx_spill_hoist_st_tile(ctx->shader, I);
+         const unsigned room =
+            hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
+         for (unsigned i = 0; i < nR; ++i) {
+            by_repeat[i] =
+               can_reload_by_repeat(ctx, R[i], ctx->W, room,
+                                    sblock->in_loop, &plan[i]);
+         }
 
-      for (unsigned i = 0; i < nR; ++i) {
-         for (unsigned j = 0; j < nR && by_repeat[i]; ++j) {
-            if (by_repeat[j] && repeat_reads(ctx, R[i], &plan[i], R[j]))
-               by_repeat[i] = false;
+         for (unsigned i = 0; i < nR; ++i) {
+            for (unsigned j = 0; j < nR && by_repeat[i]; ++j) {
+               if (by_repeat[j] && repeat_reads(ctx, R[i], &plan[i], R[j]))
+                  by_repeat[i] = false;
+            }
          }
       }
 
@@ -2061,12 +2202,14 @@ min_algorithm(struct spill_ctx *ctx)
        * must be big enough for everything exported, so it must be big enough
        * for all the reloaded values right before the parallel exports.
        */
-      for (unsigned pass = 0; pass < 2; ++pass) {
-         for (unsigned i = 0; i < nR; ++i) {
-            if (by_repeat[i] == (pass == 1)) {
-               insert_reload(ctx, ctx->block,
-                             agx_before_instr_logical(ctx->shader, ctx->block, I),
-                             R[i], by_repeat[i], &plan[i]);
+      if (!ctx->dry_run) {
+         for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < nR; ++i) {
+               if (by_repeat[i] == (pass == 1)) {
+                  insert_reload(ctx, ctx->block,
+                                agx_before_instr_logical(ctx->shader, ctx->block, I),
+                                R[i], by_repeat[i], &plan[i]);
+               }
             }
          }
       }
@@ -2289,6 +2432,10 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
             through += comps;
          }
 
+         if (ctx->hdr_keep && !BITSET_TEST(ctx->hdr_keep, node) &&
+             !keep_in_registers(ctx, node))
+            continue;
+
          if ((ctx->nW + comps) <= ctx->k || keep_in_registers(ctx, node)) {
             insert_W(ctx, node);
             sb->W_entry[sb->nW_entry++] = node;
@@ -2322,6 +2469,8 @@ compute_w_entry(struct spill_ctx *ctx)
 
    /* Usual blocks follow */
    unsigned *freq = ctx->freq;
+   unsigned *sfreq = ctx->sfreq;
+   const unsigned n_preds = agx_num_predecessors(ctx->block);
 
    /* Record what's written at the end of each predecessor */
    agx_foreach_predecessor(ctx->block, P) {
@@ -2331,6 +2480,10 @@ compute_w_entry(struct spill_ctx *ctx)
          unsigned v = sp->W_exit[i];
          freq[v]++;
       }
+      if (sfreq) {
+         for (unsigned i = 0; i < sp->nS_exit; ++i)
+            sfreq[sp->S_exit[i]]++;
+      }
    }
 
    struct candidate *candidates = ctx->candidates;
@@ -2339,12 +2492,19 @@ compute_w_entry(struct spill_ctx *ctx)
    /* Variables that are in all predecessors are assumed in W_entry. Phis and
     * variables in some predecessors are scored by next-use. W_entry lists
     * them all, so the coupling code knows every register live into the block.
+    *
+    * A partially-resident non-remat value that is already spilled on every
+    * predecessor and not read in this block stays spilled instead of forcing
+    * an eager merge-edge reload that can cascade across sequential branches.
     */
    foreach_next_use(&sb->next_use_in, i, dist) {
-      if (freq[i] == agx_num_predecessors(ctx->block)) {
+      if (freq[i] == n_preds) {
          insert_W(ctx, i);
          sb->W_entry[sb->nW_entry++] = i;
       } else if (freq[i]) {
+         if (sfreq && !ctx->remat[i] && sfreq[i] == n_preds &&
+             dist >= sb->cycles)
+            continue;
          candidates[j++] = (struct candidate){
             .node = i,
             .dist = dist,
@@ -2426,12 +2586,16 @@ compute_w_entry(struct spill_ctx *ctx)
            (ctx->remat_only && ctx->nW <= AGX_NUM_REGS)) &&
           "invariant");
 
-   /* Restore touched freq[] entries sparsely for the next block. */
+   /* Restore touched freq[] and sfreq[] entries sparsely for the next block. */
    agx_foreach_predecessor(ctx->block, P) {
       struct spill_block *sp = spill_block(ctx, *P);
 
       for (unsigned i = 0; i < sp->nW_exit; ++i)
          freq[sp->W_exit[i]] = 0;
+      if (sfreq) {
+         for (unsigned i = 0; i < sp->nS_exit; ++i)
+            sfreq[sp->S_exit[i]] = 0;
+      }
    }
 }
 
@@ -2960,6 +3124,364 @@ agx_spill_dce(agx_context *ctx)
    free(live);
 }
 
+static bool
+is_direct_spill_mov(const agx_instr *I, unsigned n)
+{
+   return I->op == AGX_OPCODE_MOV && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].memory && I->dest[0].value >= n &&
+          I->dest[0].value < 2 * n && I->src[0].type == AGX_INDEX_NORMAL &&
+          !I->src[0].memory && I->src[0].value == I->dest[0].value - n &&
+          !I->src[0].abs && !I->src[0].neg;
+}
+
+static void
+compute_spill_availability(agx_context *ctx, agx_block **idx_to_blk,
+                           const BITSET_WORD *gen_any, const BITSET_WORD *kill,
+                           BITSET_WORD *avail_in, BITSET_WORD *avail_out,
+                           unsigned nb, unsigned words)
+{
+   for (unsigned b = 0; b < nb; ++b) {
+      agx_block *block = idx_to_blk[b];
+      if (!block)
+         continue;
+      BITSET_WORD *av_out = avail_out + (size_t)b * words;
+      if (agx_num_predecessors(block) == 0)
+         memcpy(av_out, gen_any + (size_t)b * words, words * sizeof(BITSET_WORD));
+      else
+         memset(av_out, 0xff, words * sizeof(BITSET_WORD));
+   }
+
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      agx_foreach_block(ctx, block) {
+         unsigned b = block->index;
+         BITSET_WORD *av_in = avail_in + (size_t)b * words;
+         BITSET_WORD *av_out = avail_out + (size_t)b * words;
+         const BITSET_WORD *ga = gen_any + (size_t)b * words;
+         const BITSET_WORD *k = kill + (size_t)b * words;
+
+         if (agx_num_predecessors(block) == 0) {
+            memset(av_in, 0, words * sizeof(BITSET_WORD));
+         } else {
+            bool first = true;
+            agx_foreach_predecessor(block, pred) {
+               const BITSET_WORD *po =
+                  avail_out + (size_t)(*pred)->index * words;
+               if (first) {
+                  memcpy(av_in, po, words * sizeof(BITSET_WORD));
+                  first = false;
+               } else {
+                  for (unsigned w = 0; w < words; ++w)
+                     av_in[w] &= po[w];
+               }
+            }
+         }
+
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD nv = (av_in[w] & ~k[w]) | ga[w];
+            if (nv != av_out[w]) {
+               av_out[w] = nv;
+               changed = true;
+            }
+         }
+      }
+   }
+}
+
+/*
+ * Hoist anticipated spill stores out of diverging control flow and loops.
+ *
+ * When a value v is resident in a GPR at the exit of a forward-branching block
+ * B (or a unique forward loop preheader), is not yet available on the stack at
+ * B's exit, and every path leaving B spills m[v] = mov v before exiting or
+ * redefining v, inserting one m[v] = mov v at the logical end of B and deleting
+ * the now-redundant dominated stores replaces O(branches) or O(iterations)
+ * duplicate stores with a single converged store while adding zero GPR pressure
+ * (v is already in W_exit(B)).
+ */
+static void
+hoist_anticipated_spills(agx_context *ctx, void *memctx,
+                         struct spill_block *blocks, const uint8_t *channels,
+                         const enum agx_size *sizes, const uint32_t *def_blk,
+                         unsigned n)
+{
+   unsigned nb = ctx->num_blocks;
+   if (nb < 3 || n == 0)
+      return;
+
+   void *tmpctx = ralloc_context(memctx);
+
+   /* Compact the analysis to SSA values that actually have at least one direct
+    * spill store m[v] = mov v, keeping memory and dataflow sweeps proportional
+    * to spilled values rather than total SSA count. */
+   BITSET_WORD *is_cand = rzalloc_array(tmpctx, BITSET_WORD, BITSET_WORDS(n));
+   unsigned num_cands = 0;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (is_direct_spill_mov(I, n)) {
+            unsigned v = I->src[0].value;
+            if (!BITSET_TEST(is_cand, v)) {
+               BITSET_SET(is_cand, v);
+               num_cands++;
+            }
+         }
+      }
+   }
+
+   if (num_cands == 0) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   unsigned words = BITSET_WORDS(num_cands);
+   if ((uint64_t)nb * words > 262144) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   unsigned *cand_to_ssa = ralloc_array(tmpctx, unsigned, num_cands);
+   unsigned *ssa_to_cand = ralloc_array(tmpctx, unsigned, n);
+   memset(ssa_to_cand, 0xff, n * sizeof(unsigned));
+   {
+      unsigned c = 0;
+      int v;
+      BITSET_FOREACH_SET(v, is_cand, n) {
+         cand_to_ssa[c] = v;
+         ssa_to_cand[v] = c;
+         c++;
+      }
+   }
+
+   BITSET_WORD *gen = rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *gen_any =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *kill = rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *antic_in =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *antic_out =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *avail_in =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *avail_out =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *w_exit = rzalloc_array(tmpctx, BITSET_WORD, words);
+   BITSET_WORD *w_succ_entry = rzalloc_array(tmpctx, BITSET_WORD, words);
+   BITSET_WORD *tmp = rzalloc_array(tmpctx, BITSET_WORD, words);
+   agx_block **idx_to_blk = rzalloc_array(tmpctx, agx_block *, nb);
+
+   for (unsigned c = 0; c < num_cands; ++c) {
+      unsigned v = cand_to_ssa[c];
+      if (def_blk[v] < nb)
+         BITSET_SET(kill + (size_t)def_blk[v] * words, c);
+   }
+
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      idx_to_blk[b] = block;
+      BITSET_WORD *g = gen + (size_t)b * words;
+      BITSET_WORD *ga = gen_any + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (is_direct_spill_mov(I, n)) {
+            unsigned c = ssa_to_cand[I->src[0].value];
+            BITSET_SET(ga, c);
+            if (!BITSET_TEST(k, c))
+               BITSET_SET(g, c);
+         }
+      }
+   }
+
+   /* Backwards fixed-point: spills anticipated along every path out of B. */
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (int bi = (int)nb - 1; bi >= 0; --bi) {
+         agx_block *block = idx_to_blk[bi];
+         if (!block)
+            continue;
+         BITSET_WORD *ao = antic_out + (size_t)bi * words;
+         BITSET_WORD *ai = antic_in + (size_t)bi * words;
+         const BITSET_WORD *g = gen + (size_t)bi * words;
+         const BITSET_WORD *k = kill + (size_t)bi * words;
+
+         unsigned nsucc = 0;
+         agx_foreach_successor(block, succ) {
+            const BITSET_WORD *si = antic_in + (size_t)succ->index * words;
+            if (nsucc == 0)
+               memcpy(tmp, si, words * sizeof(BITSET_WORD));
+            else {
+               for (unsigned w = 0; w < words; ++w)
+                  tmp[w] &= si[w];
+            }
+            nsucc++;
+         }
+         if (nsucc == 0)
+            memset(tmp, 0, words * sizeof(BITSET_WORD));
+
+         memcpy(ao, tmp, words * sizeof(BITSET_WORD));
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD nv = g[w] | (ao[w] & ~k[w]);
+            if (nv != ai[w]) {
+               ai[w] = nv;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   compute_spill_availability(ctx, idx_to_blk, gen_any, kill, avail_in,
+                              avail_out, nb, words);
+
+   /* Hoist into the earliest forward split or unique loop preheader where v is
+    * resident in W_exit and not yet available on the stack. Propagating
+    * avail_out forward in block order ensures nested if/else chains hoist once
+    * to the outermost dominating split. */
+   bool hoisted_any = false;
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      BITSET_WORD *av_in = avail_in + (size_t)b * words;
+      BITSET_WORD *av_out = avail_out + (size_t)b * words;
+      BITSET_WORD *ga = gen_any + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+
+      if (agx_num_predecessors(block) > 0) {
+         bool first = true;
+         agx_foreach_predecessor(block, pred) {
+            if (block->loop_header && (*pred)->index >= b)
+               continue;
+            const BITSET_WORD *po = avail_out + (size_t)(*pred)->index * words;
+            if (first) {
+               memcpy(av_in, po, words * sizeof(BITSET_WORD));
+               first = false;
+            } else {
+               for (unsigned w = 0; w < words; ++w)
+                  av_in[w] &= po[w];
+            }
+         }
+      }
+
+      for (unsigned w = 0; w < words; ++w)
+         av_out[w] = (av_in[w] & ~k[w]) | ga[w];
+
+      unsigned nsucc = agx_num_successors(block);
+      bool can_hoist_here = nsucc >= 2;
+      agx_block *preheader_succ = NULL;
+      if (nsucc == 1) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index > b) {
+               unsigned fwd_preds = 0;
+               agx_foreach_predecessor(succ, spred) {
+                  if ((*spred)->index < succ->index)
+                     fwd_preds++;
+               }
+               if (fwd_preds == 1) {
+                  can_hoist_here = true;
+                  preheader_succ = succ;
+               }
+            }
+         }
+      }
+      agx_foreach_successor(block, succ) {
+         if (succ->index <= b)
+            can_hoist_here = false;
+      }
+      if (!can_hoist_here)
+         continue;
+
+      const BITSET_WORD *ao = antic_out + (size_t)b * words;
+      bool any_cand = false;
+      for (unsigned w = 0; w < words; ++w) {
+         tmp[w] = ao[w] & ~av_out[w];
+         if (tmp[w])
+            any_cand = true;
+      }
+      if (!any_cand)
+         continue;
+
+      struct spill_block *sb = &blocks[b];
+      for (unsigned i = 0; i < sb->nW_exit; ++i) {
+         unsigned v = sb->W_exit[i];
+         if (v < n && ssa_to_cand[v] != UINT32_MAX)
+            BITSET_SET(w_exit, ssa_to_cand[v]);
+      }
+
+      /* For a unique loop preheader (nsucc == 1), insert_coupling_code() has
+       * already appended any edge reloads for W_entry(succ) \ W_exit(block) at
+       * agx_after_block_logical(block). Require v to also be in W_entry(succ)
+       * so placing m[v] = mov v after those reloads cannot extend v's live
+       * range across them and exceed the k-register budget. */
+      struct spill_block *succ_sb =
+         preheader_succ ? &blocks[preheader_succ->index] : NULL;
+      if (succ_sb) {
+         for (unsigned i = 0; i < succ_sb->nW_entry; ++i) {
+            unsigned v = succ_sb->W_entry[i];
+            if (v < n && ssa_to_cand[v] != UINT32_MAX)
+               BITSET_SET(w_succ_entry, ssa_to_cand[v]);
+         }
+      }
+
+      agx_builder bld = agx_init_builder(ctx, agx_after_block_logical(block));
+      int c;
+      BITSET_FOREACH_SET(c, tmp, num_cands) {
+         if (!BITSET_TEST(w_exit, c))
+            continue;
+         if (succ_sb && !BITSET_TEST(w_succ_entry, c))
+            continue;
+         unsigned v = cand_to_ssa[c];
+         agx_index idx = agx_get_index(v, sizes[v]);
+         idx.channels_m1 = channels[v] - 1;
+         agx_mov_to(&bld, agx_index_as_mem(idx, n), idx);
+         BITSET_SET(av_out, c);
+         BITSET_SET(ga, c);
+         hoisted_any = true;
+      }
+
+      for (unsigned i = 0; i < sb->nW_exit; ++i) {
+         unsigned v = sb->W_exit[i];
+         if (v < n && ssa_to_cand[v] != UINT32_MAX)
+            BITSET_CLEAR(w_exit, ssa_to_cand[v]);
+      }
+      if (succ_sb) {
+         for (unsigned i = 0; i < succ_sb->nW_entry; ++i) {
+            unsigned v = succ_sb->W_entry[i];
+            if (v < n && ssa_to_cand[v] != UINT32_MAX)
+               BITSET_CLEAR(w_succ_entry, ssa_to_cand[v]);
+         }
+      }
+   }
+
+   if (!hoisted_any) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   /* Recompute exact availability and delete all redundant m[v] = mov v. */
+   compute_spill_availability(ctx, idx_to_blk, gen_any, kill, avail_in,
+                              avail_out, nb, words);
+
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      const BITSET_WORD *av_in = avail_in + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+      for (unsigned w = 0; w < words; ++w)
+         tmp[w] = av_in[w] & ~k[w];
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (!is_direct_spill_mov(I, n))
+            continue;
+         unsigned c = ssa_to_cand[I->src[0].value];
+         if (BITSET_TEST(tmp, c))
+            agx_remove_instruction(I);
+         else
+            BITSET_SET(tmp, c);
+      }
+   }
+
+   ralloc_free(tmpctx);
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
@@ -2981,8 +3503,27 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
+   uint32_t *def_blk = ralloc_array(memctx, uint32_t, ctx->alloc);
+   memset(def_blk, 0xff, ctx->alloc * sizeof(*def_blk));
+   BITSET_WORD *preloaded =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
 
    agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_PRELOAD && I->dest[0].type == AGX_INDEX_NORMAL) {
+         BITSET_SET(preloaded, I->dest[0].value);
+      } else if (I->op == AGX_OPCODE_SPLIT &&
+                 I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                 BITSET_TEST(preloaded, I->src[0].value)) {
+         /* Killed splits reuse their source registers in place during RA
+          * (agx_register_allocate.c), so components split from a preload
+          * (including chained splits) can still occupy the reserved
+          * parallel-copy scratch prefix r2..r7. */
+         agx_foreach_ssa_dest(I, d) {
+            if (!I->dest[d].memory)
+               BITSET_SET(preloaded, I->dest[d].value);
+         }
+      }
+
       if (can_remat(ctx, I))
          remat[I->dest[0].value] = I;
 
@@ -3027,6 +3568,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value < ctx->alloc)
+               def_blk[I->dest[d].value] = block->index;
+         }
          agx_foreach_ssa_src(I, src) {
             unsigned v = I->src[src].value;
             if (v < ctx->alloc)
@@ -3052,11 +3597,19 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    dist_t *local_nu = ralloc_array(memctx, dist_t, n);
    memset(local_nu, 0xff, n * sizeof(dist_t));
    unsigned *freq = rzalloc_array(memctx, unsigned, n);
+   unsigned *sfreq = !remat_only ? rzalloc_array(memctx, unsigned, n) : NULL;
    struct candidate *candidates = ralloc_array(memctx, struct candidate, n);
 
    bool has_loop = false;
    agx_foreach_block(ctx, block)
       has_loop |= block->loop_header;
+
+   BITSET_WORD *hdr_keep =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *be_surv =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_phis =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
 
    /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
     * values that must spill to scratch. Skip vertex shaders (whose no-preamble
@@ -3070,6 +3623,105 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!ctx->sampled_cap_applied || !has_loop);
 
    agx_foreach_block(ctx, block) {
+      bool use_hdr_keep = false;
+      if (hdr_keep && block->loop_header) {
+         unsigned last = block->index;
+         bool has_backedge = false;
+         agx_foreach_predecessor(block, P) {
+            if ((*P)->index >= block->index) {
+               has_backedge = true;
+               last = MAX2(last, (*P)->index);
+            }
+         }
+
+         /* Dry-run the loop body without mutating IR to see which values in
+          * W_entry(header) actually survive to at least one backedge. Values
+          * evicted before every backedge would otherwise be reloaded on every
+          * iteration's backedge even if they are only used conditionally or
+          * evicted again before reuse.
+          */
+         if (has_backedge) {
+            agx_foreach_block_from(ctx, block, b2) {
+               if (b2->index > last)
+                  break;
+               blocks[b2->index].nW_entry = 0;
+               blocks[b2->index].nW_exit = 0;
+               blocks[b2->index].nS_entry = 0;
+               blocks[b2->index].nS_exit = 0;
+               memset(W, 0, BITSET_BYTES(n));
+               memset(S, 0, BITSET_BYTES(n));
+               struct spill_ctx dctx = {
+                  .memctx = memctx,
+                  .shader = ctx,
+                  .n = n,
+                  .channels = channels,
+                  .size = sizes,
+                  .remat = remat,
+                  .repeat = repeat,
+                  .repeat_comp = repeat_comp,
+                  .last_use_blk = last_use_blk,
+                  .local_nu = local_nu,
+                  .freq = freq,
+                  .sfreq = sfreq,
+                  .candidates = candidates,
+                  .block = b2,
+                  .blocks = blocks,
+                  .k = k,
+                  .W = W,
+                  .S = S,
+                  .spill_base = n,
+                  .remat_only = remat_only,
+                  .allow_repeat_load_evict = allow_repeat_load_evict,
+                  .dry_run = true,
+               };
+               compute_w_entry(&dctx);
+               compute_s_entry(&dctx);
+               dctx.next_uses = next_uses;
+               min_algorithm(&dctx);
+            }
+
+            memset(hdr_keep, 0, BITSET_BYTES(n));
+            memset(be_surv, 0, BITSET_BYTES(n));
+            memset(hdr_phis, 0, BITSET_BYTES(n));
+            agx_foreach_phi_in_block(block, phi) {
+               if (phi->dest[0].value < n)
+                  BITSET_SET(hdr_phis, phi->dest[0].value);
+            }
+            agx_foreach_predecessor(block, P) {
+               if ((*P)->index >= block->index) {
+                  struct spill_block *psp = &blocks[(*P)->index];
+                  for (unsigned wi = 0; wi < psp->nW_exit; ++wi)
+                     BITSET_SET(be_surv, psp->W_exit[wi]);
+               }
+            }
+
+            struct spill_block *hsb = &blocks[block->index];
+            for (unsigned wi = 0; wi < hsb->nW_entry; ++wi) {
+               unsigned v = hsb->W_entry[wi];
+               if (BITSET_TEST(be_surv, v) || BITSET_TEST(hdr_phis, v) ||
+                   remat[v]) {
+                  BITSET_SET(hdr_keep, v);
+               } else {
+                  use_hdr_keep = true;
+               }
+            }
+
+            agx_foreach_block_from(ctx, block, b2) {
+               if (b2->index > last)
+                  break;
+               struct spill_block *sb2 = &blocks[b2->index];
+               ralloc_free(sb2->S_entry);
+               ralloc_free(sb2->S_exit);
+               sb2->S_entry = NULL;
+               sb2->S_exit = NULL;
+               sb2->nW_entry = 0;
+               sb2->nW_exit = 0;
+               sb2->nS_entry = 0;
+               sb2->nS_exit = 0;
+            }
+         }
+      }
+
       memset(W, 0, BITSET_BYTES(n));
       memset(S, 0, BITSET_BYTES(n));
 
@@ -3086,6 +3738,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .next_uses = NULL,
          .local_nu = local_nu,
          .freq = freq,
+         .sfreq = sfreq,
          .candidates = candidates,
          .block = block,
          .blocks = blocks,
@@ -3095,6 +3748,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .spill_base = n,
          .remat_only = remat_only,
          .allow_repeat_load_evict = allow_repeat_load_evict,
+         .hdr_keep = use_hdr_keep ? hdr_keep : NULL,
       };
 
       compute_w_entry(&sctx);
@@ -3105,6 +3759,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 
    /* Now that all blocks are processed separately, stitch it together */
    memset(W, 0, BITSET_BYTES(n));
+   memset(S, 0, BITSET_BYTES(n));
    BITSET_WORD *pred_W = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *pred_S = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *phi_any_dests =
@@ -3112,6 +3767,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    BITSET_WORD *phi_raw_dests =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *remat_spilled =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   BITSET_WORD *phi_mem_srcs =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   BITSET_WORD *edge_live_gpr =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
 
    agx_foreach_block(ctx, block) {
@@ -3129,6 +3788,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .phi_any_dests = phi_any_dests,
          .phi_raw_dests = phi_raw_dests,
          .remat_spilled = remat_spilled,
+         .preloaded = preloaded,
+         .phi_mem_srcs = phi_mem_srcs,
+         .edge_live_gpr = edge_live_gpr,
          .block = block,
          .blocks = blocks,
          .k = k,
@@ -3143,6 +3805,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          insert_coupling_code(&sctx, *pred, block);
       }
    }
+
+   if (!remat_only)
+      hoist_anticipated_spills(ctx, memctx, blocks, channels, sizes, def_blk,
+                               n);
 
    ralloc_free(memctx);
 
