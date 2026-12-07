@@ -356,3 +356,100 @@ TEST_F(SpillPhiSources, PredPhiSpillReusedByLiveInSEntry)
    /* y must be spilled only once in then, not a second time for merge->S_entry. */
    EXPECT_EQ(memory_writes(then), 1u);
 }
+
+/* A non-rematerializable value that is already spilled on every predecessor
+ * of a merge block and not read in the merge block itself should stay spilled
+ * across the merge instead of forcing an eager edge fill on predecessors where
+ * it is not resident. */
+TEST_F(SpillPhiSources, MergeBlockSkipsAlreadySpilledUnusedValue)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index x = leaf(1);
+   agx_index e[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(e); ++i)
+      e[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(e); ++i)
+      agx_unit_test(b, e[i]);
+
+   /* then reloads x, so x is in W_exit(then) and S_exit(then). */
+   b->cursor = agx_after_block(then);
+   agx_unit_test(b, x);
+
+   /* els does not read x, so x is only in S_exit(els). */
+   b->cursor = agx_after_block(els);
+   agx_unit_test(b, leaf(20));
+
+   /* merge has ample register room, but does not read x itself. */
+   b->cursor = agx_after_block(merge);
+   agx_unit_test(b, leaf(21));
+
+   b->cursor = agx_after_block(tail);
+   agx_unit_test(b, x);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+   EXPECT_EQ(fills(els), 0u);
+   EXPECT_EQ(fills(tail), 1u);
+}
+
+/* A value live into a loop header that is evicted before every backedge must
+ * not be kept in W_entry(header), otherwise the backedge reloads it on every
+ * iteration even when its in-loop use sits on a cold path. */
+TEST_F(SpillPhiSources, LoopHeaderPrunesBackedgeEvictedValue)
+{
+   ralloc_free(mem);
+   mem = ralloc_context(NULL);
+   b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *pre = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *cold = agx_test_block(b->shader);
+   agx_block *hot = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+
+   agx_block_add_successor(pre, header);
+   agx_block_add_successor(header, cold);
+   agx_block_add_successor(header, hot);
+   agx_block_add_successor(cold, latch);
+   agx_block_add_successor(hot, latch);
+   agx_block_add_successor(latch, header);
+   agx_block_add_successor(latch, exit);
+
+   b->cursor = agx_after_block(pre);
+   agx_index x = leaf(1);
+
+   b->cursor = agx_after_block(header);
+   agx_unit_test(b, leaf(2));
+
+   b->cursor = agx_after_block(cold);
+   agx_unit_test(b, x);
+
+   b->cursor = agx_after_block(hot);
+   agx_unit_test(b, leaf(3));
+
+   /* Latch fills the register file (8 * 2 = 16 halves), evicting x before the
+    * backedge latch -> header. */
+   b->cursor = agx_after_block(latch);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(b, t[i]);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, x);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+   EXPECT_EQ(fills(latch), 0u);
+   EXPECT_EQ(fills(cold), 1u);
+}
