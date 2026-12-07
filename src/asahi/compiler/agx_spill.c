@@ -3042,6 +3042,364 @@ agx_spill_dce(agx_context *ctx)
    free(live);
 }
 
+static bool
+is_direct_spill_mov(const agx_instr *I, unsigned n)
+{
+   return I->op == AGX_OPCODE_MOV && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].memory && I->dest[0].value >= n &&
+          I->dest[0].value < 2 * n && I->src[0].type == AGX_INDEX_NORMAL &&
+          !I->src[0].memory && I->src[0].value == I->dest[0].value - n &&
+          !I->src[0].abs && !I->src[0].neg;
+}
+
+static void
+compute_spill_availability(agx_context *ctx, agx_block **idx_to_blk,
+                           const BITSET_WORD *gen_any, const BITSET_WORD *kill,
+                           BITSET_WORD *avail_in, BITSET_WORD *avail_out,
+                           unsigned nb, unsigned words)
+{
+   for (unsigned b = 0; b < nb; ++b) {
+      agx_block *block = idx_to_blk[b];
+      if (!block)
+         continue;
+      BITSET_WORD *av_out = avail_out + (size_t)b * words;
+      if (agx_num_predecessors(block) == 0)
+         memcpy(av_out, gen_any + (size_t)b * words, words * sizeof(BITSET_WORD));
+      else
+         memset(av_out, 0xff, words * sizeof(BITSET_WORD));
+   }
+
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      agx_foreach_block(ctx, block) {
+         unsigned b = block->index;
+         BITSET_WORD *av_in = avail_in + (size_t)b * words;
+         BITSET_WORD *av_out = avail_out + (size_t)b * words;
+         const BITSET_WORD *ga = gen_any + (size_t)b * words;
+         const BITSET_WORD *k = kill + (size_t)b * words;
+
+         if (agx_num_predecessors(block) == 0) {
+            memset(av_in, 0, words * sizeof(BITSET_WORD));
+         } else {
+            bool first = true;
+            agx_foreach_predecessor(block, pred) {
+               const BITSET_WORD *po =
+                  avail_out + (size_t)(*pred)->index * words;
+               if (first) {
+                  memcpy(av_in, po, words * sizeof(BITSET_WORD));
+                  first = false;
+               } else {
+                  for (unsigned w = 0; w < words; ++w)
+                     av_in[w] &= po[w];
+               }
+            }
+         }
+
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD nv = (av_in[w] & ~k[w]) | ga[w];
+            if (nv != av_out[w]) {
+               av_out[w] = nv;
+               changed = true;
+            }
+         }
+      }
+   }
+}
+
+/*
+ * Hoist anticipated spill stores out of diverging control flow and loops.
+ *
+ * When a value v is resident in a GPR at the exit of a forward-branching block
+ * B (or a unique forward loop preheader), is not yet available on the stack at
+ * B's exit, and every path leaving B spills m[v] = mov v before exiting or
+ * redefining v, inserting one m[v] = mov v at the logical end of B and deleting
+ * the now-redundant dominated stores replaces O(branches) or O(iterations)
+ * duplicate stores with a single converged store while adding zero GPR pressure
+ * (v is already in W_exit(B)).
+ */
+static void
+hoist_anticipated_spills(agx_context *ctx, void *memctx,
+                         struct spill_block *blocks, const uint8_t *channels,
+                         const enum agx_size *sizes, const uint32_t *def_blk,
+                         unsigned n)
+{
+   unsigned nb = ctx->num_blocks;
+   if (nb < 3 || n == 0)
+      return;
+
+   void *tmpctx = ralloc_context(memctx);
+
+   /* Compact the analysis to SSA values that actually have at least one direct
+    * spill store m[v] = mov v, keeping memory and dataflow sweeps proportional
+    * to spilled values rather than total SSA count. */
+   BITSET_WORD *is_cand = rzalloc_array(tmpctx, BITSET_WORD, BITSET_WORDS(n));
+   unsigned num_cands = 0;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (is_direct_spill_mov(I, n)) {
+            unsigned v = I->src[0].value;
+            if (!BITSET_TEST(is_cand, v)) {
+               BITSET_SET(is_cand, v);
+               num_cands++;
+            }
+         }
+      }
+   }
+
+   if (num_cands == 0) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   unsigned words = BITSET_WORDS(num_cands);
+   if ((uint64_t)nb * words > 262144) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   unsigned *cand_to_ssa = ralloc_array(tmpctx, unsigned, num_cands);
+   unsigned *ssa_to_cand = ralloc_array(tmpctx, unsigned, n);
+   memset(ssa_to_cand, 0xff, n * sizeof(unsigned));
+   {
+      unsigned c = 0;
+      int v;
+      BITSET_FOREACH_SET(v, is_cand, n) {
+         cand_to_ssa[c] = v;
+         ssa_to_cand[v] = c;
+         c++;
+      }
+   }
+
+   BITSET_WORD *gen = rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *gen_any =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *kill = rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *antic_in =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *antic_out =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *avail_in =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *avail_out =
+      rzalloc_array(tmpctx, BITSET_WORD, (size_t)nb * words);
+   BITSET_WORD *w_exit = rzalloc_array(tmpctx, BITSET_WORD, words);
+   BITSET_WORD *w_succ_entry = rzalloc_array(tmpctx, BITSET_WORD, words);
+   BITSET_WORD *tmp = rzalloc_array(tmpctx, BITSET_WORD, words);
+   agx_block **idx_to_blk = rzalloc_array(tmpctx, agx_block *, nb);
+
+   for (unsigned c = 0; c < num_cands; ++c) {
+      unsigned v = cand_to_ssa[c];
+      if (def_blk[v] < nb)
+         BITSET_SET(kill + (size_t)def_blk[v] * words, c);
+   }
+
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      idx_to_blk[b] = block;
+      BITSET_WORD *g = gen + (size_t)b * words;
+      BITSET_WORD *ga = gen_any + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (is_direct_spill_mov(I, n)) {
+            unsigned c = ssa_to_cand[I->src[0].value];
+            BITSET_SET(ga, c);
+            if (!BITSET_TEST(k, c))
+               BITSET_SET(g, c);
+         }
+      }
+   }
+
+   /* Backwards fixed-point: spills anticipated along every path out of B. */
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (int bi = (int)nb - 1; bi >= 0; --bi) {
+         agx_block *block = idx_to_blk[bi];
+         if (!block)
+            continue;
+         BITSET_WORD *ao = antic_out + (size_t)bi * words;
+         BITSET_WORD *ai = antic_in + (size_t)bi * words;
+         const BITSET_WORD *g = gen + (size_t)bi * words;
+         const BITSET_WORD *k = kill + (size_t)bi * words;
+
+         unsigned nsucc = 0;
+         agx_foreach_successor(block, succ) {
+            const BITSET_WORD *si = antic_in + (size_t)succ->index * words;
+            if (nsucc == 0)
+               memcpy(tmp, si, words * sizeof(BITSET_WORD));
+            else {
+               for (unsigned w = 0; w < words; ++w)
+                  tmp[w] &= si[w];
+            }
+            nsucc++;
+         }
+         if (nsucc == 0)
+            memset(tmp, 0, words * sizeof(BITSET_WORD));
+
+         memcpy(ao, tmp, words * sizeof(BITSET_WORD));
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD nv = g[w] | (ao[w] & ~k[w]);
+            if (nv != ai[w]) {
+               ai[w] = nv;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   compute_spill_availability(ctx, idx_to_blk, gen_any, kill, avail_in,
+                              avail_out, nb, words);
+
+   /* Hoist into the earliest forward split or unique loop preheader where v is
+    * resident in W_exit and not yet available on the stack. Propagating
+    * avail_out forward in block order ensures nested if/else chains hoist once
+    * to the outermost dominating split. */
+   bool hoisted_any = false;
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      BITSET_WORD *av_in = avail_in + (size_t)b * words;
+      BITSET_WORD *av_out = avail_out + (size_t)b * words;
+      BITSET_WORD *ga = gen_any + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+
+      if (agx_num_predecessors(block) > 0) {
+         bool first = true;
+         agx_foreach_predecessor(block, pred) {
+            if (block->loop_header && (*pred)->index >= b)
+               continue;
+            const BITSET_WORD *po = avail_out + (size_t)(*pred)->index * words;
+            if (first) {
+               memcpy(av_in, po, words * sizeof(BITSET_WORD));
+               first = false;
+            } else {
+               for (unsigned w = 0; w < words; ++w)
+                  av_in[w] &= po[w];
+            }
+         }
+      }
+
+      for (unsigned w = 0; w < words; ++w)
+         av_out[w] = (av_in[w] & ~k[w]) | ga[w];
+
+      unsigned nsucc = agx_num_successors(block);
+      bool can_hoist_here = nsucc >= 2;
+      agx_block *preheader_succ = NULL;
+      if (nsucc == 1) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index > b) {
+               unsigned fwd_preds = 0;
+               agx_foreach_predecessor(succ, spred) {
+                  if ((*spred)->index < succ->index)
+                     fwd_preds++;
+               }
+               if (fwd_preds == 1) {
+                  can_hoist_here = true;
+                  preheader_succ = succ;
+               }
+            }
+         }
+      }
+      agx_foreach_successor(block, succ) {
+         if (succ->index <= b)
+            can_hoist_here = false;
+      }
+      if (!can_hoist_here)
+         continue;
+
+      const BITSET_WORD *ao = antic_out + (size_t)b * words;
+      bool any_cand = false;
+      for (unsigned w = 0; w < words; ++w) {
+         tmp[w] = ao[w] & ~av_out[w];
+         if (tmp[w])
+            any_cand = true;
+      }
+      if (!any_cand)
+         continue;
+
+      struct spill_block *sb = &blocks[b];
+      for (unsigned i = 0; i < sb->nW_exit; ++i) {
+         unsigned v = sb->W_exit[i];
+         if (v < n && ssa_to_cand[v] != UINT32_MAX)
+            BITSET_SET(w_exit, ssa_to_cand[v]);
+      }
+
+      /* For a unique loop preheader (nsucc == 1), insert_coupling_code() has
+       * already appended any edge reloads for W_entry(succ) \ W_exit(block) at
+       * agx_after_block_logical(block). Require v to also be in W_entry(succ)
+       * so placing m[v] = mov v after those reloads cannot extend v's live
+       * range across them and exceed the k-register budget. */
+      struct spill_block *succ_sb =
+         preheader_succ ? &blocks[preheader_succ->index] : NULL;
+      if (succ_sb) {
+         for (unsigned i = 0; i < succ_sb->nW_entry; ++i) {
+            unsigned v = succ_sb->W_entry[i];
+            if (v < n && ssa_to_cand[v] != UINT32_MAX)
+               BITSET_SET(w_succ_entry, ssa_to_cand[v]);
+         }
+      }
+
+      agx_builder bld = agx_init_builder(ctx, agx_after_block_logical(block));
+      int c;
+      BITSET_FOREACH_SET(c, tmp, num_cands) {
+         if (!BITSET_TEST(w_exit, c))
+            continue;
+         if (succ_sb && !BITSET_TEST(w_succ_entry, c))
+            continue;
+         unsigned v = cand_to_ssa[c];
+         agx_index idx = agx_get_index(v, sizes[v]);
+         idx.channels_m1 = channels[v] - 1;
+         agx_mov_to(&bld, agx_index_as_mem(idx, n), idx);
+         BITSET_SET(av_out, c);
+         BITSET_SET(ga, c);
+         hoisted_any = true;
+      }
+
+      for (unsigned i = 0; i < sb->nW_exit; ++i) {
+         unsigned v = sb->W_exit[i];
+         if (v < n && ssa_to_cand[v] != UINT32_MAX)
+            BITSET_CLEAR(w_exit, ssa_to_cand[v]);
+      }
+      if (succ_sb) {
+         for (unsigned i = 0; i < succ_sb->nW_entry; ++i) {
+            unsigned v = succ_sb->W_entry[i];
+            if (v < n && ssa_to_cand[v] != UINT32_MAX)
+               BITSET_CLEAR(w_succ_entry, ssa_to_cand[v]);
+         }
+      }
+   }
+
+   if (!hoisted_any) {
+      ralloc_free(tmpctx);
+      return;
+   }
+
+   /* Recompute exact availability and delete all redundant m[v] = mov v. */
+   compute_spill_availability(ctx, idx_to_blk, gen_any, kill, avail_in,
+                              avail_out, nb, words);
+
+   agx_foreach_block(ctx, block) {
+      unsigned b = block->index;
+      const BITSET_WORD *av_in = avail_in + (size_t)b * words;
+      const BITSET_WORD *k = kill + (size_t)b * words;
+      for (unsigned w = 0; w < words; ++w)
+         tmp[w] = av_in[w] & ~k[w];
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (!is_direct_spill_mov(I, n))
+            continue;
+         unsigned c = ssa_to_cand[I->src[0].value];
+         if (BITSET_TEST(tmp, c))
+            agx_remove_instruction(I);
+         else
+            BITSET_SET(tmp, c);
+      }
+   }
+
+   ralloc_free(tmpctx);
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
@@ -3063,6 +3421,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
+   uint32_t *def_blk = ralloc_array(memctx, uint32_t, ctx->alloc);
+   memset(def_blk, 0xff, ctx->alloc * sizeof(*def_blk));
 
    agx_foreach_instr_global(ctx, I) {
       if (can_remat(ctx, I))
@@ -3109,6 +3469,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value < ctx->alloc)
+               def_blk[I->dest[d].value] = block->index;
+         }
          agx_foreach_ssa_src(I, src) {
             unsigned v = I->src[src].value;
             if (v < ctx->alloc)
@@ -3334,6 +3698,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          insert_coupling_code(&sctx, *pred, block);
       }
    }
+
+   if (!remat_only)
+      hoist_anticipated_spills(ctx, memctx, blocks, channels, sizes, def_blk,
+                               n);
 
    ralloc_free(memctx);
 

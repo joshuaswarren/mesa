@@ -374,8 +374,124 @@ TEST_F(SpillPhiSources, PredPhiSpillReusedByLiveInSEntry)
 
    spill();
 
-   /* y must be spilled only once in then, not a second time for merge->S_entry. */
-   EXPECT_EQ(memory_writes(then), 1u);
+   /* Both then and els spill y; anticipated spill hoisting collapses them into
+    * a single converged spill store in entry with zero stores in then (els
+    * still has its own spill of x). */
+   EXPECT_EQ(memory_writes(entry), 1u);
+   EXPECT_EQ(memory_writes(then), 0u);
+   EXPECT_EQ(memory_writes(els), 1u);
+}
+
+/* Anticipated spill stores across nested if/else branches hoist to the
+ * outermost dominating branch where the value is still resident in a GPR,
+ * eliminating duplicate stores across sibling else blocks. */
+TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
+{
+   /* Build: entry -> (outer_then, outer_else),
+    *        outer_then -> (inner_then, inner_else) -> inner_merge -> outer_merge,
+    *        outer_else -> outer_merge. */
+   agx_builder *sb = agx_test_builder(mem);
+   agx_context *sh = sb->shader;
+   sh->key = &key;
+   sh->stage = MESA_SHADER_COMPUTE;
+   sh->any_cf = true;
+
+   agx_block *b_entry = agx_start_block(sh);
+   agx_block *b_othen = agx_test_block(sh);
+   agx_block *b_ithen = agx_test_block(sh);
+   agx_block *b_ielse = agx_test_block(sh);
+   agx_block *b_imerge = agx_test_block(sh);
+   agx_block *b_oelse = agx_test_block(sh);
+   agx_block *b_omerge = agx_test_block(sh);
+
+   agx_block_add_successor(b_entry, b_othen);
+   agx_block_add_successor(b_entry, b_oelse);
+   agx_block_add_successor(b_othen, b_ithen);
+   agx_block_add_successor(b_othen, b_ielse);
+   agx_block_add_successor(b_ithen, b_imerge);
+   agx_block_add_successor(b_ielse, b_imerge);
+   agx_block_add_successor(b_imerge, b_omerge);
+   agx_block_add_successor(b_oelse, b_omerge);
+
+   sb->cursor = agx_after_block(b_entry);
+   agx_index y = agx_rcp(sb, u(1));
+
+   /* Inner then branch spikes pressure and evicts y to memory. */
+   sb->cursor = agx_after_block(b_ithen);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = agx_rcp(sb, u(10 + i));
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(sb, t[i]);
+
+   /* Outer merge reads y after spilling pressure so both outer_else and
+    * inner_else would otherwise emit duplicate coupling spills for y. */
+   sb->cursor = agx_after_block(b_omerge);
+   agx_index m[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      m[i] = agx_rcp(sb, u(30 + i));
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      agx_unit_test(sb, m[i]);
+   agx_unit_test(sb, y);
+
+   agx_compute_liveness(sh);
+   agx_spill(sh, 24, false);
+
+   EXPECT_EQ(memory_writes(b_entry), 1u);
+   EXPECT_EQ(memory_writes(b_othen), 0u);
+   EXPECT_EQ(memory_writes(b_ithen), 0u);
+   EXPECT_EQ(memory_writes(b_ielse), 0u);
+   EXPECT_EQ(memory_writes(b_oelse), 0u);
+}
+
+/* A value defined before a loop and spilled inside the loop header on every
+ * path is hoisted out to the unique forward loop preheader. Reading y inside
+ * the header after the pressure spike keeps y in W_entry(hdr) so the spiller
+ * would otherwise emit an in-loop spill store on every iteration. */
+TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
+{
+   agx_builder *sb = agx_test_builder(mem);
+   agx_context *sh = sb->shader;
+   sh->key = &key;
+   sh->stage = MESA_SHADER_COMPUTE;
+   sh->any_cf = true;
+
+   agx_block *pre = agx_start_block(sh);
+   agx_block *hdr = agx_test_block(sh);
+   agx_block *body = agx_test_block(sh);
+   agx_block *exit_blk = agx_test_block(sh);
+   hdr->loop_header = true;
+
+   agx_block_add_successor(pre, hdr);
+   agx_block_add_successor(hdr, body);
+   agx_block_add_successor(hdr, exit_blk);
+   agx_block_add_successor(body, hdr);
+
+   sb->cursor = agx_after_block(pre);
+   agx_index y = agx_rcp(sb, u(1));
+
+   /* Header spikes pressure before reading y, so y enters W_entry(hdr) and is
+    * evicted inside the header unless anticipated spill hoisting moves its
+    * spill store to the unique preheader. */
+   sb->cursor = agx_after_block(hdr);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = agx_rcp(sb, u(10 + i));
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(sb, t[i]);
+   agx_unit_test(sb, y);
+
+   sb->cursor = agx_after_block(exit_blk);
+   agx_unit_test(sb, y);
+
+   agx_compute_liveness(sh);
+   agx_spill(sh, 24, false);
+   agx_compute_liveness(sh);
+
+   EXPECT_LE(agx_calc_register_demand(sh, false), 24u);
+   EXPECT_EQ(memory_writes(pre), 1u);
+   EXPECT_EQ(memory_writes(hdr), 0u);
+   EXPECT_EQ(memory_writes(body), 0u);
 }
 
 /* A non-rematerializable value that is already spilled on every predecessor
