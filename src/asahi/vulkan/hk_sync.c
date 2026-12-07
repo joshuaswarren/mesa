@@ -3997,7 +3997,7 @@ hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
              cs->sync.dep_ta[HK_SYNC_VDM].prior ||
              cs->sync.dep_ta[HK_SYNC_CDM].prior ||
              cs->sync.dep_ta_img_prior || cs->sync.vtx_images ||
-             cs->sync.heap_slot)
+             hk_sync_heap_slots(&cs->sync))
             return true;
       }
    }
@@ -4436,7 +4436,7 @@ resolve_submit_single_stream(struct hk_queue *queue,
    const unsigned sq = hk_sync_sq(cs);
    struct hk_sync_queue *q = &queue->sync;
    if (unlikely(q->submitted[sq] == UINT64_MAX) ||
-       unlikely(cs->sync.heap_slot > 0) ||
+       unlikely(hk_sync_heap_slots(&cs->sync) != 0) ||
        unlikely(cs->type == HK_CS_VDM && !cs->sync.brl_transition &&
                 cs->sync.vtx_images && !cs->sync.vtx_img_unsafe))
       return false;
@@ -4807,8 +4807,7 @@ resolve_submit_general(struct hk_queue *queue,
                r->barrier_ta[sq] = r->barrier[sq];
                r->prior_ta[sq] = r->prior[sq];
             }
-            if (cs->sync.heap_slot > 0) {
-               const unsigned hs = cs->sync.heap_slot - 1;
+            u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
                if (ss.heap_mask[sq] & BITFIELD_BIT(hs)) {
                   const hk_sync_value hv = ss.last_heap_slot[hs][sq];
                   barrier_at_least(queue, sq, &r->barrier[sq],
@@ -4987,8 +4986,7 @@ resolve_submit_general(struct hk_queue *queue,
          const uint8_t kind = submit_stream_kind(cs, alias_mem_stale);
          submit_ever[sq] |= kind;
 
-         if (cs->sync.heap_slot > 0) {
-            const unsigned hs = cs->sync.heap_slot - 1;
+         u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
             const hk_sync_value idx = (hk_sync_value)r->index;
             if (ss.heap_mask[sq] & BITFIELD_BIT(hs)) {
                ss.last_heap_slot[hs][sq] =

@@ -744,7 +744,10 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
    if (cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq)
       return "aux ray query";
-   if (cs->alias_sites || cs->sparse_sites)
+   /* hk_queue_submit() patches active alias sites before packing. The
+    * render packet executes this CDM stream in its original BO, so a later
+    * alias activation still patches the words the GPU reads. */
+   if (cs->sparse_sites)
       return "aux submission patch";
    if (cs->as_build)
       return "aux acceleration structure";
@@ -790,8 +793,10 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
     * at submission. */
    if (cmd->state.uses_events)
       return "events";
-   if (cmd->uses_heap)
+   if (cmd->uses_heap && cs->sync.heap_slot == 0)
       return "geometry heap";
+   if (cs->sync.heap_slot && !post)
+      return "missing heap reset";
    if (cmd->sync.pending_start_ts.handle || cmd->sync.has_unordered_start_ts)
       return "start stamp";
    if (cmd->sync.has_gpu_query_reset)
@@ -1071,7 +1076,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
    }
 
-   uint8_t kinds = 0;
+   uint8_t kinds = 0, heap_slots = 0;
    bool vtx_images = false;
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
@@ -1084,6 +1089,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       if (!item)
          item = list_first_entry(&members[m]->control_streams, struct hk_cs, node);
       kinds |= item->sync.kind;
+      heap_slots |= hk_sync_heap_slots(&item->sync);
       vtx_images |= item->sync.vtx_images;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
@@ -1112,6 +1118,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    memset(&cs->sync, 0, sizeof(cs->sync));
    cs->sync.seq = 1;
    cs->sync.kind = kinds;
+   cs->sync.packed_heap_slots = heap_slots;
    /* Whether a carried requirement reaches the vertex half depends on every
     * member, a later one included: a member's tail requirement on images
     * applies to the vertex half of every member after it that reads images
