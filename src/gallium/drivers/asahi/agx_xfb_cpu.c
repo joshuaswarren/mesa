@@ -460,7 +460,7 @@ agx_xfb_cpu_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          tc_buffer_write(&ctx->base, atgt->offset, 0, 4, &offset_B);
       }
    } else {
-      mesa_loge_once("asahi: transform feedback on the CPU: a buffer could "
+      mesa_loge_once("aurora: transform feedback on the CPU: a buffer could "
                      "not be mapped, draw skipped");
    }
 

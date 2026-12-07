@@ -112,7 +112,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
         main_offset != AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE) ||
        main_offset > bin->info.binary_size ||
        bin->info.main_size > bin->info.binary_size - main_offset) {
-      mesa_loge("asahi: G17P %s program geometry is unproven: binary=%u "
+      mesa_loge("aurora: G17P %s program geometry is unproven: binary=%u "
                 "main=%u@%u preamble=%u rodata=%u",
                 bin->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                        : "background",
@@ -223,7 +223,7 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
       unsigned descriptor_size = agx_bg_eot_texture_descriptor_size(dev);
 
       if (!descriptor_size) {
-         mesa_loge("asahi: background shader has no proven native descriptor geometry");
+         mesa_loge("aurora: background shader has no proven native descriptor geometry");
          ralloc_free(shader);
          return false;
       }
@@ -282,7 +282,7 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
    }
 
    if (!agx_compile_shader_nir(shader, key, bin)) {
-      mesa_loge("asahi: the %s shader did not compile for this chip",
+      mesa_loge("aurora: the %s shader did not compile for this chip",
                 shader->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                           : "background");
       ralloc_free(shader);
@@ -759,7 +759,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             memcpy(text, code.data, code.size);
             size = code.size;
          } else {
-            mesa_loge("asahi: G18G MRT EOT not re-encoded: %s at +0x%x",
+            mesa_loge("aurora: G18G MRT EOT not re-encoded: %s at +0x%x",
                       why ? why : "exceeds buffer", at);
          }
          util_dynarray_fini(&code);
@@ -1117,7 +1117,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    const uint32_t *bin = cache->dev->libagx_programs[program];
    if (!bin) {
-      mesa_loge("asahi: libagx program %u is not built for this chip", program);
+      mesa_loge("aurora: libagx program %u is not built for this chip", program);
       ralloc_free(p);
       return NULL;
    }
@@ -1159,7 +1159,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
             rodata_size > info->binary_size - info->rodata.offset)) ||
           info->preamble_offset || info->preamble_size ||
           info->nr_preamble_gprs) {
-         mesa_loge("asahi: libagx program %u has no G17P launch shape: "
+         mesa_loge("aurora: libagx program %u has no G17P launch shape: "
                    "main %u@%u of %u, preamble %u@%u/%u, rodata %u",
                    program, info->main_size, info->main_offset,
                    info->binary_size, info->preamble_size, info->preamble_offset,

@@ -365,7 +365,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
             fd = -1;
          }
       } else if (agx_drm_error(ret) == ETIME) {
-         int merged = sync_merge("asahi-fence", fd, ctx->in_sync_fd);
+         int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
          if (merged >= 0) {
             close(fd);
             fd = merged;

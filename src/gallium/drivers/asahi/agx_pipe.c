@@ -1877,7 +1877,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
    if (!new_res) {
-      mesa_loge("asahi: no memory to reallocate a resource");
+      mesa_loge("aurora: no memory to reallocate a resource");
       return false;
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
