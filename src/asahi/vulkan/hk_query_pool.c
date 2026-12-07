@@ -738,7 +738,9 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
 {
    const unsigned count =
       util_dynarray_num_elements(&cmd->oq_merges, uint32_t);
-   if (!count)
+   /* A query still active at the previous flush ends overlapped with no
+    * merge left: its availability still waits here. */
+   if (!count && !cmd->oq_merged_available.size)
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -748,21 +750,24 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
    cmd->sync.kind_override = HK_SYNC_ALL;
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
+   struct hk_cs *cs = hk_query_command_cs(cmd);
    const uint64_t merges =
-      hk_query_command_cs(cmd)
+      cs && count
          ? hk_pool_upload(cmd, cmd->oq_merges.data, count * sizeof(uint32_t), 4)
          : 0;
-   if (!merges) {
+   if (!cs || (count && !merges)) {
       cmd->sync.kind_override = kind_override;
       return;
    }
 
-   struct libagx_merge_occlusion_args info = {
-      .results = dev->occlusion_queries.bo->va->addr,
-      .merges = merges,
-      .count = count,
-   };
-   libagx_merge_occlusion_struct(cmd, agx_1d(1), AGX_BARRIER_ALL, info);
+   if (count) {
+      struct libagx_merge_occlusion_args info = {
+         .results = dev->occlusion_queries.bo->va->addr,
+         .merges = merges,
+         .count = count,
+      };
+      libagx_merge_occlusion_struct(cmd, agx_1d(1), AGX_BARRIER_ALL, info);
+   }
    /* The merged counters and availability words are not recorded as ranges */
    if (cmd->current_cs.cs) {
       cmd->current_cs.cs->query_access = true;
@@ -771,6 +776,10 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
 
    util_dynarray_foreach(&cmd->oq_merged_available, uint64_t, address)
       hk_queue_write(cmd, *address, 1, false);
+
+   /* Draws into a query that is still active must not race the addition. */
+   hk_sync_after_stream(cmd, cmd->current_cs.cs ? cmd->current_cs.cs : cs,
+                        HK_SYNC_ALL);
 
    cmd->sync.kind_override = kind_override;
    util_dynarray_clear(&cmd->oq_merges);
@@ -2528,7 +2537,8 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   hk_flush_oq_merges(cmd);
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+      hk_flush_oq_merges(cmd);
 
    /* Query availability writes may be deferred to the post-graphics stream.
     * Finish the producing streams before creating a waiting consumer so it
