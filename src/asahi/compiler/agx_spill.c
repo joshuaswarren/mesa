@@ -206,6 +206,7 @@ struct spill_ctx {
 
    /* Reusable scratch buffers for compute_w_entry() and insert_coupling_code(). */
    unsigned *freq;
+   unsigned *sfreq;
    struct candidate *candidates;
    BITSET_WORD *pred_W;
    BITSET_WORD *pred_S;
@@ -256,6 +257,13 @@ struct spill_ctx {
     */
    bool remat_only;
    bool allow_repeat_load_evict;
+
+   /* Simulation mode used to inspect loop-body survival before emitting code. */
+   bool dry_run;
+
+   /* Optional allow-list for loop-header W_entry after pruning values that are
+    * evicted before every backedge. */
+   const BITSET_WORD *hdr_keep;
 };
 
 static inline struct spill_block *
@@ -1554,10 +1562,12 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
           * another use
           */
          if (!BITSET_TEST(ctx->S, v) && candidates[i].dist < DIST_INFINITY) {
-            agx_builder b = agx_init_builder(
-               ctx->shader,
-               agx_before_instr_logical(ctx->shader, ctx->block, I));
-            insert_spill(&b, ctx, v);
+            if (!ctx->dry_run) {
+               agx_builder b = agx_init_builder(
+                  ctx->shader,
+                  agx_before_instr_logical(ctx->shader, ctx->block, I));
+               insert_spill(&b, ctx, v);
+            }
             BITSET_SET(ctx->S, v);
          }
 
@@ -1933,7 +1943,7 @@ min_algorithm(struct spill_ctx *ctx)
        * Phi sources are handled later.
        */
       if (I->op == AGX_OPCODE_PHI) {
-         if (!BITSET_TEST(ctx->W, I->dest[0].value)) {
+         if (!BITSET_TEST(ctx->W, I->dest[0].value) && !ctx->dry_run) {
             I->dest[0] = agx_index_as_mem(I->dest[0], ctx->spill_base);
          }
 
@@ -2000,23 +2010,25 @@ min_algorithm(struct spill_ctx *ctx)
        * are all live there, so they do not get that room, and there is none
        * while W exceeds k, which a remat-only pass allows.
        */
-      const bool hoist_group =
-         I->op == AGX_OPCODE_EXPORT ||
-         agx_spill_hoist_st_tile(ctx->shader, I);
-      const unsigned room =
-         hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
       bool by_repeat[AGX_MAX_NORMAL_SOURCES];
       struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
-      for (unsigned i = 0; i < nR; ++i) {
-         by_repeat[i] =
-            can_reload_by_repeat(ctx, R[i], ctx->W, room,
-                                 sblock->in_loop, &plan[i]);
-      }
+      if (!ctx->dry_run) {
+         const bool hoist_group =
+            I->op == AGX_OPCODE_EXPORT ||
+            agx_spill_hoist_st_tile(ctx->shader, I);
+         const unsigned room =
+            hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
+         for (unsigned i = 0; i < nR; ++i) {
+            by_repeat[i] =
+               can_reload_by_repeat(ctx, R[i], ctx->W, room,
+                                    sblock->in_loop, &plan[i]);
+         }
 
-      for (unsigned i = 0; i < nR; ++i) {
-         for (unsigned j = 0; j < nR && by_repeat[i]; ++j) {
-            if (by_repeat[j] && repeat_reads(ctx, R[i], &plan[i], R[j]))
-               by_repeat[i] = false;
+         for (unsigned i = 0; i < nR; ++i) {
+            for (unsigned j = 0; j < nR && by_repeat[i]; ++j) {
+               if (by_repeat[j] && repeat_reads(ctx, R[i], &plan[i], R[j]))
+                  by_repeat[i] = false;
+            }
          }
       }
 
@@ -2061,12 +2073,14 @@ min_algorithm(struct spill_ctx *ctx)
        * must be big enough for everything exported, so it must be big enough
        * for all the reloaded values right before the parallel exports.
        */
-      for (unsigned pass = 0; pass < 2; ++pass) {
-         for (unsigned i = 0; i < nR; ++i) {
-            if (by_repeat[i] == (pass == 1)) {
-               insert_reload(ctx, ctx->block,
-                             agx_before_instr_logical(ctx->shader, ctx->block, I),
-                             R[i], by_repeat[i], &plan[i]);
+      if (!ctx->dry_run) {
+         for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < nR; ++i) {
+               if (by_repeat[i] == (pass == 1)) {
+                  insert_reload(ctx, ctx->block,
+                                agx_before_instr_logical(ctx->shader, ctx->block, I),
+                                R[i], by_repeat[i], &plan[i]);
+               }
             }
          }
       }
@@ -2289,6 +2303,10 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
             through += comps;
          }
 
+         if (ctx->hdr_keep && !BITSET_TEST(ctx->hdr_keep, node) &&
+             !keep_in_registers(ctx, node))
+            continue;
+
          if ((ctx->nW + comps) <= ctx->k || keep_in_registers(ctx, node)) {
             insert_W(ctx, node);
             sb->W_entry[sb->nW_entry++] = node;
@@ -2322,6 +2340,8 @@ compute_w_entry(struct spill_ctx *ctx)
 
    /* Usual blocks follow */
    unsigned *freq = ctx->freq;
+   unsigned *sfreq = ctx->sfreq;
+   const unsigned n_preds = agx_num_predecessors(ctx->block);
 
    /* Record what's written at the end of each predecessor */
    agx_foreach_predecessor(ctx->block, P) {
@@ -2331,6 +2351,10 @@ compute_w_entry(struct spill_ctx *ctx)
          unsigned v = sp->W_exit[i];
          freq[v]++;
       }
+      if (sfreq) {
+         for (unsigned i = 0; i < sp->nS_exit; ++i)
+            sfreq[sp->S_exit[i]]++;
+      }
    }
 
    struct candidate *candidates = ctx->candidates;
@@ -2339,12 +2363,19 @@ compute_w_entry(struct spill_ctx *ctx)
    /* Variables that are in all predecessors are assumed in W_entry. Phis and
     * variables in some predecessors are scored by next-use. W_entry lists
     * them all, so the coupling code knows every register live into the block.
+    *
+    * A partially-resident non-remat value that is already spilled on every
+    * predecessor and not read in this block stays spilled instead of forcing
+    * an eager merge-edge reload that can cascade across sequential branches.
     */
    foreach_next_use(&sb->next_use_in, i, dist) {
-      if (freq[i] == agx_num_predecessors(ctx->block)) {
+      if (freq[i] == n_preds) {
          insert_W(ctx, i);
          sb->W_entry[sb->nW_entry++] = i;
       } else if (freq[i]) {
+         if (sfreq && !ctx->remat[i] && sfreq[i] == n_preds &&
+             dist >= sb->cycles)
+            continue;
          candidates[j++] = (struct candidate){
             .node = i,
             .dist = dist,
@@ -2426,12 +2457,16 @@ compute_w_entry(struct spill_ctx *ctx)
            (ctx->remat_only && ctx->nW <= AGX_NUM_REGS)) &&
           "invariant");
 
-   /* Restore touched freq[] entries sparsely for the next block. */
+   /* Restore touched freq[] and sfreq[] entries sparsely for the next block. */
    agx_foreach_predecessor(ctx->block, P) {
       struct spill_block *sp = spill_block(ctx, *P);
 
       for (unsigned i = 0; i < sp->nW_exit; ++i)
          freq[sp->W_exit[i]] = 0;
+      if (sfreq) {
+         for (unsigned i = 0; i < sp->nS_exit; ++i)
+            sfreq[sp->S_exit[i]] = 0;
+      }
    }
 }
 
@@ -3052,11 +3087,19 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    dist_t *local_nu = ralloc_array(memctx, dist_t, n);
    memset(local_nu, 0xff, n * sizeof(dist_t));
    unsigned *freq = rzalloc_array(memctx, unsigned, n);
+   unsigned *sfreq = !remat_only ? rzalloc_array(memctx, unsigned, n) : NULL;
    struct candidate *candidates = ralloc_array(memctx, struct candidate, n);
 
    bool has_loop = false;
    agx_foreach_block(ctx, block)
       has_loop |= block->loop_header;
+
+   BITSET_WORD *hdr_keep =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *be_surv =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_phis =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
 
    /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
     * values that must spill to scratch. Skip vertex shaders (whose no-preamble
@@ -3070,6 +3113,105 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!ctx->sampled_cap_applied || !has_loop);
 
    agx_foreach_block(ctx, block) {
+      bool use_hdr_keep = false;
+      if (hdr_keep && block->loop_header) {
+         unsigned last = block->index;
+         bool has_backedge = false;
+         agx_foreach_predecessor(block, P) {
+            if ((*P)->index >= block->index) {
+               has_backedge = true;
+               last = MAX2(last, (*P)->index);
+            }
+         }
+
+         /* Dry-run the loop body without mutating IR to see which values in
+          * W_entry(header) actually survive to at least one backedge. Values
+          * evicted before every backedge would otherwise be reloaded on every
+          * iteration's backedge even if they are only used conditionally or
+          * evicted again before reuse.
+          */
+         if (has_backedge) {
+            agx_foreach_block_from(ctx, block, b2) {
+               if (b2->index > last)
+                  break;
+               blocks[b2->index].nW_entry = 0;
+               blocks[b2->index].nW_exit = 0;
+               blocks[b2->index].nS_entry = 0;
+               blocks[b2->index].nS_exit = 0;
+               memset(W, 0, BITSET_BYTES(n));
+               memset(S, 0, BITSET_BYTES(n));
+               struct spill_ctx dctx = {
+                  .memctx = memctx,
+                  .shader = ctx,
+                  .n = n,
+                  .channels = channels,
+                  .size = sizes,
+                  .remat = remat,
+                  .repeat = repeat,
+                  .repeat_comp = repeat_comp,
+                  .last_use_blk = last_use_blk,
+                  .local_nu = local_nu,
+                  .freq = freq,
+                  .sfreq = sfreq,
+                  .candidates = candidates,
+                  .block = b2,
+                  .blocks = blocks,
+                  .k = k,
+                  .W = W,
+                  .S = S,
+                  .spill_base = n,
+                  .remat_only = remat_only,
+                  .allow_repeat_load_evict = allow_repeat_load_evict,
+                  .dry_run = true,
+               };
+               compute_w_entry(&dctx);
+               compute_s_entry(&dctx);
+               dctx.next_uses = next_uses;
+               min_algorithm(&dctx);
+            }
+
+            memset(hdr_keep, 0, BITSET_BYTES(n));
+            memset(be_surv, 0, BITSET_BYTES(n));
+            memset(hdr_phis, 0, BITSET_BYTES(n));
+            agx_foreach_phi_in_block(block, phi) {
+               if (phi->dest[0].value < n)
+                  BITSET_SET(hdr_phis, phi->dest[0].value);
+            }
+            agx_foreach_predecessor(block, P) {
+               if ((*P)->index >= block->index) {
+                  struct spill_block *psp = &blocks[(*P)->index];
+                  for (unsigned wi = 0; wi < psp->nW_exit; ++wi)
+                     BITSET_SET(be_surv, psp->W_exit[wi]);
+               }
+            }
+
+            struct spill_block *hsb = &blocks[block->index];
+            for (unsigned wi = 0; wi < hsb->nW_entry; ++wi) {
+               unsigned v = hsb->W_entry[wi];
+               if (BITSET_TEST(be_surv, v) || BITSET_TEST(hdr_phis, v) ||
+                   remat[v]) {
+                  BITSET_SET(hdr_keep, v);
+               } else {
+                  use_hdr_keep = true;
+               }
+            }
+
+            agx_foreach_block_from(ctx, block, b2) {
+               if (b2->index > last)
+                  break;
+               struct spill_block *sb2 = &blocks[b2->index];
+               ralloc_free(sb2->S_entry);
+               ralloc_free(sb2->S_exit);
+               sb2->S_entry = NULL;
+               sb2->S_exit = NULL;
+               sb2->nW_entry = 0;
+               sb2->nW_exit = 0;
+               sb2->nS_entry = 0;
+               sb2->nS_exit = 0;
+            }
+         }
+      }
+
       memset(W, 0, BITSET_BYTES(n));
       memset(S, 0, BITSET_BYTES(n));
 
@@ -3086,6 +3228,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .next_uses = NULL,
          .local_nu = local_nu,
          .freq = freq,
+         .sfreq = sfreq,
          .candidates = candidates,
          .block = block,
          .blocks = blocks,
@@ -3095,6 +3238,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .spill_base = n,
          .remat_only = remat_only,
          .allow_repeat_load_evict = allow_repeat_load_evict,
+         .hdr_keep = use_hdr_keep ? hdr_keep : NULL,
       };
 
       compute_w_entry(&sctx);
