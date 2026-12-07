@@ -30,7 +30,7 @@
 
 struct field {
    nir_def *masked; /* x & mask, if it exists already */
-   nir_scalar x;
+   nir_scalar x;    /* 32-bit, or 16-bit to be zero-extended */
    uint32_t mask;
    unsigned shift;
 };
@@ -44,22 +44,35 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
 
    /* Each field op below has at least two sources; other ops may have one. */
    const nir_op op = nir_scalar_alu_op(v);
-   if (op != nir_op_ubitfield_extract && op != nir_op_ushr &&
-       op != nir_op_iand)
+   if (op != nir_op_ubitfield_extract && op != nir_op_ubfe &&
+       op != nir_op_ushr && op != nir_op_iand)
+      return false;
+
+   /* A 16-bit field (a u16-to-float conversion narrowed to 16-bit ALU) is
+    * zero-extended first; only a shift or a mask comes in that size. */
+   const bool narrow = v.def->bit_size == 16;
+   if ((narrow && op != nir_op_ushr && op != nir_op_iand) ||
+       (!narrow && v.def->bit_size != 32))
       return false;
 
    nir_scalar src0 = nir_scalar_chase_alu_src(v, 0);
    nir_scalar src1 = nir_scalar_chase_alu_src(v, 1);
 
    switch (op) {
-   case nir_op_ubitfield_extract: {
+   case nir_op_ubitfield_extract:
+   case nir_op_ubfe: {
       nir_scalar bits = nir_scalar_chase_alu_src(v, 2);
       if (!nir_scalar_is_const(src1) || !nir_scalar_is_const(bits))
          return false;
-      /* NIR reads both as signed and gives poison when negative or past the
-       * bit size, so take only a well-defined field below bit 23. */
+      /* ubitfield_extract reads both as signed and gives poison when negative
+       * or past the bit size; ubfe takes both modulo 32, and a width of zero
+       * reads zero. Either way take only a nonzero field below bit 23. */
       unsigned offset = nir_scalar_as_uint(src1);
       unsigned width = nir_scalar_as_uint(bits);
+      if (op == nir_op_ubfe) {
+         offset &= 31;
+         width &= 31;
+      }
       if (width == 0 || width > 23 || offset > 23 - width)
          return false;
       *f = (struct field){NULL, src0, BITFIELD_MASK(width) << offset, offset};
@@ -68,13 +81,14 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
 
    case nir_op_ushr: {
       if (!nir_scalar_is_const(src1) ||
-          nir_unsigned_upper_bound(shader, ranges, src0) >= (1u << 23))
+          (!narrow &&
+           nir_unsigned_upper_bound(shader, ranges, src0) >= (1u << 23)))
          return false;
-      unsigned shift = nir_scalar_as_uint(src1) & 31;
+      unsigned shift = nir_scalar_as_uint(src1) & (narrow ? 15 : 31);
       if (shift >= 23)
          return false;
-      *f = (struct field){NULL, src0, BITFIELD_MASK(23) & ~BITFIELD_MASK(shift),
-                          shift};
+      const uint32_t top = narrow ? BITFIELD_MASK(16) : BITFIELD_MASK(23);
+      *f = (struct field){NULL, src0, top & ~BITFIELD_MASK(shift), shift};
       return true;
    }
 
@@ -89,7 +103,8 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
           nir_scalar_as_uint(src1) >= (1u << 23) || v.comp != 0 ||
           v.def->num_components != 1)
          return false;
-      *f = (struct field){v.def, src0, nir_scalar_as_uint(src1), 0};
+      *f = (struct field){narrow ? NULL : v.def, src0,
+                          nir_scalar_as_uint(src1), 0};
       return true;
    }
 
@@ -131,8 +146,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->op != nir_op_u2f32 || alu->def.num_components != 1 ||
-       nir_src_bit_size(alu->src[0].src) != 32)
+   if (alu->op != nir_op_u2f32 || alu->def.num_components != 1)
       return false;
 
    struct field f;
@@ -158,9 +172,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    }
 
    b->cursor = nir_before_instr(&alu->instr);
-   nir_def *masked =
-      f.masked ? f.masked
-               : nir_iand_imm(b, nir_mov_scalar(b, f.x), f.mask);
+   nir_def *x = nir_mov_scalar(b, f.x);
+   if (x->bit_size == 16)
+      x = nir_u2u32(b, x);
+   nir_def *masked = f.masked ? f.masked : nir_iand_imm(b, x, f.mask);
    nir_def *biased = nir_ior_imm(b, masked, (150 - f.shift) << 23);
 
    if (add) {

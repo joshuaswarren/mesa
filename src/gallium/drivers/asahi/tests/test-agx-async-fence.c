@@ -574,8 +574,12 @@ main(int argc, char **argv)
       struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
       CHECK(pctx);
       struct agx_context *ctx = agx_context(pctx);
-      /* The shim's queue creation never grants async submission. */
-      ctx->async_submit = s->async;
+      /* The context creates its queue at the first submission, which gets
+       * async submission when the kernel offers it. */
+      if (s->async)
+         dev->params.features |= DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
+      else
+         dev->params.features &= ~DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
       if (s->callback) {
          struct pipe_device_reset_callback cb = {.reset = on_reset};
          pctx->set_device_reset_callback(pctx, &cb);
@@ -588,6 +592,7 @@ main(int argc, char **argv)
       exports = infos = resets = 0;
       last_reset = PIPE_NO_RESET;
       run(pctx, s->batches);
+      CHECK(ctx->async_submit == s->async);
 
       fprintf(stderr, "%s: exports %u infos %u resets %u fault %d\n", s->name,
               exports, infos, resets, ctx->any_faults);

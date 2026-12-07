@@ -220,3 +220,139 @@ TEST_F(SpillPhiSources, PhiReadOnlyLaterIsSpilled)
    EXPECT_TRUE(phi->dest[0].memory);
    EXPECT_EQ(fills(tail), 1u);
 }
+
+/* A rematerializable small mov_imm SSA source folds directly into a spilled
+ * phi as an immediate instead of emitting a function-entry spill store. */
+TEST_F(SpillPhiSources, SpilledPhiFoldsSmallMovImmSource)
+{
+   b->cursor = agx_after_block(then);
+   agx_index k = agx_mov_imm(b, 32, 7);
+   agx_instr *phi = build(k, false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi->src[0].value, 7u);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+/* A rematerializable scalar uniform mov SSA source folds directly into a
+ * spilled phi as a uniform when uniforms are not written. */
+TEST_F(SpillPhiSources, SpilledPhiFoldsUniformMovSource)
+{
+   b->cursor = agx_after_block(then);
+   agx_index uv = agx_mov(b, u(20));
+   agx_instr *phi = build(uv, false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(phi->src[0].value, 40u);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+/* Multiple spilled phis sharing an unspilled predecessor value or a large
+ * rematerializable immediate each spill that source only once. */
+TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index x1 = leaf(1);
+   agx_index x2 = leaf(2);
+   agx_index big = agx_mov_imm(b, 32, 0x3f800000u);
+
+   b->cursor = agx_after_block(then);
+   agx_index y = leaf(3);
+
+   b->cursor = agx_after_block(els);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(b, t[i]);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi1 = agx_phi_to(b, p1, 2);
+   phi1->src[0] = y;
+   phi1->src[1] = x1;
+
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi2 = agx_phi_to(b, p2, 2);
+   phi2->src[0] = y;
+   phi2->src[1] = x2;
+
+   agx_index p3 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi3 = agx_phi_to(b, p3, 2);
+   phi3->src[0] = big;
+   phi3->src[1] = x1;
+
+   agx_index p4 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi4 = agx_phi_to(b, p4, 2);
+   phi4->src[0] = big;
+   phi4->src[1] = x2;
+
+   agx_index m[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      m[i] = leaf(30 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      agx_unit_test(b, m[i]);
+
+   b->cursor = agx_after_block(tail);
+   agx_unit_test(b, p1);
+   agx_unit_test(b, p2);
+   agx_unit_test(b, p3);
+   agx_unit_test(b, p4);
+
+   spill();
+
+   /* y is spilled once in then (shared by phi1 & phi2); big is spilled once
+    * at function entry (shared by phi3 & phi4). */
+   EXPECT_EQ(memory_writes(then), 1u);
+   EXPECT_EQ(memory_writes(entry), 1u);
+}
+
+/* When a predecessor spills a value for a phi in succ and the same value is
+ * also live-in spilled in succ->S_entry, insert_coupling_code() must not emit
+ * a second redundant spill store on the (pred, succ) edge. */
+TEST_F(SpillPhiSources, PredPhiSpillReusedByLiveInSEntry)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index x = leaf(1);
+   agx_index y = leaf(2);
+
+   b->cursor = agx_after_block(els);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(b, t[i]);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = y;
+   phi->src[1] = x;
+
+   agx_index m[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      m[i] = leaf(30 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      agx_unit_test(b, m[i]);
+
+   /* Reading y in tail keeps y live across merge and puts y in merge->S_entry
+    * (because els spilled y). */
+   b->cursor = agx_after_block(tail);
+   agx_unit_test(b, p);
+   agx_unit_test(b, y);
+
+   spill();
+
+   /* y must be spilled only once in then, not a second time for merge->S_entry. */
+   EXPECT_EQ(memory_writes(then), 1u);
+}

@@ -40,8 +40,8 @@ static struct hk_physical_device *pdev;
 
 /* The budget and the queue choice read nothing of the chip. */
 static const enum agx_chip chips[] = {
-   AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15S, AGX_CHIP_G16G,
-   AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+   AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
 };
 
 static void
@@ -382,7 +382,7 @@ static void
 test_priority(void)
 {
    const enum agx_chip chip = dev->dev.chip;
-   const bool quantizes = agx_chip_g17p_or_m5(chip);
+   const bool quantizes = agx_chip_native_or_m5(chip);
    const float rel[] = { 0.0f, 0.49f, 0.5f, 1.0f };
    const VkDeviceQueueCreateInfo rel_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,

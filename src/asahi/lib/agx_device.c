@@ -1113,7 +1113,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
          if (!agx_virtio_open_device(dev)) {
             fprintf(
                stderr,
-               "Error opening virtio-gpu device for Asahi native context\n");
+               "Error opening virtio-gpu device for Aurora native context\n");
             drmFreeVersion(version);
             goto fail;
          }

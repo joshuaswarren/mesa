@@ -14499,6 +14499,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    NIR_PASS(pre_fuse_dirty, nir, agx_nir_lower_fminmax, agx2 || agx3b || m5);
 
+   /* The AGX3B fp32 ALU flushes denormal operands itself (measured on G17P),
+    * so a shader's hand-written flush before such a reader is redundant. */
+   if (agx3b)
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_drop_operand_flushes);
+
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
 

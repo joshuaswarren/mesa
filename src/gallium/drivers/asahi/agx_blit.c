@@ -1058,7 +1058,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
         info->src.level != 0 || info->src.box.z < 0 ||
         (unsigned)info->src.box.z >= info->src.resource->array_size ||
         info->src.box.depth != 1)) {
-      mesa_loge("asahi: G18G multisample blit source %s %ux%u has "
+      mesa_loge("aurora: G18G multisample blit source %s %ux%u has "
                 "unsupported sample count, format or storage layout "
                 "(level=%u layer=%d depth=%d samples=%u target=%u)",
                 util_format_name(info->src.format), info->src.box.width,
@@ -1075,7 +1075,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 
    if (!util_blitter_is_blit_supported(ctx->blitter, info)) {
-      mesa_loge("asahi: unsupported blit %s -> %s",
+      mesa_loge("aurora: unsupported blit %s -> %s",
                 util_format_name(info->src.format),
                 util_format_name(info->dst.format));
       return;

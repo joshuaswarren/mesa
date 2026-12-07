@@ -720,7 +720,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Invalid internal Asahi command stream framing");
+            &dev->vk, "Invalid internal Borealis command stream framing");
       }
       offs = span.end_offset;
       unsigned cdm_count = span.compute_count;
@@ -729,7 +729,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
-            &dev->vk, "Trailing synthetic Asahi commands without hardware");
+            &dev->vk, "Trailing synthetic Borealis commands without hardware");
       }
 
       /* We need to fix up the barriers since barriers are ioctl-relative */
@@ -758,7 +758,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
             if (chunk_timelines)
                queue->drm.timeline_value = last_attempted_point;
             return vk_device_set_lost(&dev->vk,
-                                      "Invalid historical Asahi prefix");
+                                      "Invalid historical Borealis prefix");
          }
       }
 
@@ -2156,7 +2156,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                 queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
                 submit->command_buffer_count, false, false, 0, NULL,
                 &tail_raised))
-            return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+            return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
          if (tail_raised) {
             uint64_t sq_pt = MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
                                   queue->drm.last_sq_point[HK_SYNC_CDM]);
@@ -2380,7 +2380,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi queue timeline overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis queue timeline overflow");
    }
    const uint64_t first_chunk_point = queue->drm.timeline_value + 1;
    queue->drm.timeline_value += point_count;
@@ -2603,7 +2603,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* The deferred host flush follows the first scopes of the dependencies
@@ -2624,7 +2624,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Asahi command ordinal overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
 
    /* Sibling kernel queues (hk_queue::sib): an eligible submission takes the
@@ -2766,7 +2766,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
             free(syncs_heap);
             return vk_device_set_lost(&dev->vk,
-                                      "Asahi serialization ordinal overflow");
+                                      "Borealis serialization ordinal overflow");
          }
          assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
                 header.vdm_barrier <= nr_vdm);
@@ -3191,7 +3191,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
          free(syncs_heap);
          return vk_device_set_lost(&dev->vk,
-                                   "Asahi serialization ordinal overflow");
+                                   "Borealis serialization ordinal overflow");
       }
       assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
              header.vdm_barrier <= nr_vdm);
@@ -9608,15 +9608,15 @@ hk_queue_resolve_drm_priority(enum agx_chip chip,
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
    enum drm_asahi_priority drm_priority = translate_priority(priority);
 
-   /* On G17P and M5, quantize relative priorities to the two unprivileged
-    * classes; both backends map LOW, MEDIUM and HIGH to distinct firmware
-    * scheduling policies. Vulkan queues of one class past the device's budget
-    * share kernel queues (hk_queue_share()), and the class is then the only
-    * scheduling distinction left between them. Elsewhere relative priorities
-    * stay a hint, as the spec allows. An explicit global class takes
-    * precedence. No scheduling work is needed during submission.
+   /* On native AGX3 (G15, G16G, G17P) and M5, quantize relative priorities to
+    * the two unprivileged classes; these backends map LOW, MEDIUM and HIGH to
+    * distinct scheduling policies. Vulkan queues of one class past the
+    * device's budget share kernel queues (hk_queue_share()), and the class is
+    * then the only scheduling distinction left between them. Elsewhere
+    * relative priorities stay a hint, as the spec allows. An explicit global
+    * class takes precedence. No scheduling work is needed during submission.
     */
-   if (agx_chip_g17p_or_m5(chip) && !priority_info &&
+   if (agx_chip_native_or_m5(chip) && !priority_info &&
        pCreateInfo->pQueuePriorities &&
        pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
       drm_priority = DRM_ASAHI_PRIORITY_LOW;

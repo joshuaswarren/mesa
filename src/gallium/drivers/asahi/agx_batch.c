@@ -1608,6 +1608,31 @@ agx_submit_ioctl(struct agx_device *dev, struct drm_asahi_submit *submit,
    return ret;
 }
 
+/* The first submission creates the context's kernel queue
+ * (agx_create_context). If the device has none left, the batch is lost
+ * like any refused submission and the context reports a reset. Returns 0 or
+ * the errno of the failed creation.
+ */
+static int
+agx_context_queue(struct agx_context *ctx)
+{
+   if (ctx->queue_id != UINT32_MAX || ctx->any_faults)
+      return 0;
+
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   int error = 0;
+   ctx->queue_id = agx_create_async_command_queue(
+      dev, ctx->virt_ring_idx - 1, &ctx->async_submit);
+   if (ctx->queue_id == UINT32_MAX) {
+      error = errno ? errno : EIO;
+      mesa_loge("asahi: no kernel queue for this context: %s",
+                strerror(error));
+   }
+   /* The context's own queue is also sibling 0 (agx_batch_sibling_queue). */
+   ctx->sib.id[0] = ctx->queue_id;
+   return error;
+}
+
 static bool
 agx_wait_failed_submit(struct agx_device *dev, uint32_t syncobj, bool accepted)
 {
@@ -1777,7 +1802,7 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    /* A refused batch is lost on its own; the context stays usable. */
    if (untouched && complete)
-      mesa_loge("asahi: the kernel refused batch %u twice (%s); its work is "
+      mesa_loge("aurora: the kernel refused batch %u twice (%s); its work is "
                 "dropped, the context stays usable",
                 agx_batch_idx(batch), strerror(error));
    if (!((refused || g17_refused || untouched) && complete))
@@ -1805,7 +1830,7 @@ agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
    }
 
    batch_debug(batch, "DROP");
-   mesa_loge("asahi: out of GPU memory: dropping batch %u, nothing was "
+   mesa_loge("aurora: out of GPU memory: dropping batch %u, nothing was "
              "submitted",
              agx_batch_idx(batch));
    if (ctx->batch == batch)
@@ -1895,7 +1920,7 @@ agx_cmdtrace_dump_cmdbuf(struct agx_device *dev, struct agx_batch *batch,
                          uint64_t seqid, int submit_errno)
 {
    fprintf(stderr,
-           "asahi: cmdtrace role=%s queue=%u batch=%u seqid=%" PRIu64
+           "aurora: cmdtrace role=%s queue=%u batch=%u seqid=%" PRIu64
            " syncobj=%u draws=%u errno=%d cmdbuf-bytes=%u\n",
            role, batch->ctx->queue_id, agx_batch_idx(batch), seqid,
            batch->syncobj, batch->draws, submit_errno, cmdbuf->size);
@@ -2142,7 +2167,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (render && batch->g18.scratch && !batch->native_rejected &&
        (!batch->g18.resources.vertex_registers_16 ||
         !batch->g18.resources.fragment_registers_16)) {
-      mesa_loge("asahi: a G18 render with a TPS frame has no recorded %s "
+      mesa_loge("aurora: a G18 render with a TPS frame has no recorded %s "
                 "program on %s", batch->g18.resources.vertex_registers_16
                 ? "fragment" : "vertex", agx_chip_name(dev->chip));
       batch->native_rejected = true;
@@ -2159,7 +2184,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
       compute = NULL;
       batch->compute_dropped = true;
       if (!render) {
-         mesa_loge("asahi: a G18G compute batch without a dispatch carries "
+         mesa_loge("aurora: a G18G compute batch without a dispatch carries "
                    "no work");
          batch->native_rejected = true;
       }
@@ -2167,7 +2192,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    if (batch->native_rejected) {
       batch_debug(batch, "DROP");
-      mesa_loge("asahi: dropping work: batch %u used state with no proven "
+      mesa_loge("aurora: dropping work: batch %u used state with no proven "
                 "native encoding on %s; nothing was submitted",
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
@@ -2189,7 +2214,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * has no refusals and still submits its render. */
    if (render && batch->draws_refused && !batch->draws &&
        agx_chip_hal300_path(dev->chip)) {
-      mesa_loge("asahi: dropping a render whose %u draws were all outside the "
+      mesa_loge("aurora: dropping a render whose %u draws were all outside the "
                 "native profile on %s; the batch's compute work still runs",
                 batch->draws_refused, agx_chip_name(dev->chip));
       render = NULL;
@@ -2237,7 +2262,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          render_stride;
       if ((render && render_bytes > UINT16_MAX) ||
           (compute && batch->m5_compute_programs.size > UINT16_MAX)) {
-         mesa_loge("asahi: the program storage list of batch %u does not fit "
+         mesa_loge("aurora: the program storage list of batch %u does not fit "
                    "one command (%zu render, %u compute bytes)",
                    agx_batch_idx(batch), render ? render_bytes : 0,
                    compute ? batch->m5_compute_programs.size : 0);
@@ -2247,7 +2272,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    if (batch->native_rejected) {
       batch_debug(batch, "DROP");
-      mesa_loge("asahi: dropping work: batch %u used state with no proven "
+      mesa_loge("aurora: dropping work: batch %u used state with no proven "
                 "native encoding on %s; nothing was submitted",
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
@@ -2305,10 +2330,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       malloc(MAX2(bo_count, 1) * sizeof(*shared_bos));
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
-   if (!syncs || !shared_bos || ctx->any_faults) {
+   int queue_error = agx_context_queue(ctx);
+
+   if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
       agx_retire_failed_submit(ctx, batch, syncs, shared_bos, 0, NULL,
-                               &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0, 0,
-                               0);
+                               &cmdbuf,
+                               queue_error ? queue_error :
+                               ctx->any_faults ? EIO : ENOMEM, 0, 0, 0);
       return;
    }
 
@@ -2828,7 +2856,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             for (unsigned i = 0; i < cdm_dispatch_count; ++i) {
                if (cdm_dispatch[i].texture_state) {
                   fprintf(stderr,
-                          "asahi: G18 textured compute requires "
+                          "aurora: G18 textured compute requires "
                           "DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES\n");
                   drmSyncobjDestroy(dev->fd, submit_syncobj);
                   u_rwlock_rdunlock(&screen->destroy_lock);
@@ -2872,7 +2900,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             const int error = g18g
                ? agx_g18_indirect_empty(batch, &cdm_dispatch[i], &empty) : 0;
             if (error) {
-               fprintf(stderr, "asahi: cannot resolve indirect dispatch %u: %s\n",
+               fprintf(stderr, "aurora: cannot resolve indirect dispatch %u: %s\n",
                        i + 1, strerror(error));
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
@@ -2932,7 +2960,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             const int error = g18g
                ? agx_g18_indirect_empty(batch, &cdm_dispatch[last], &empty) : 0;
             if (error) {
-               fprintf(stderr, "asahi: cannot resolve indirect tail: %s\n", strerror(error));
+               fprintf(stderr, "aurora: cannot resolve indirect tail: %s\n", strerror(error));
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
@@ -3191,7 +3219,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
       /* But any BOs written by active batches are ours */
       if (unlikely(writer != batch) && agx_chip_m5_paths(dev->chip)) {
-         mesa_loge("asahi: batch %u lists BO %u (%s, %zu bytes @ 0x%" PRIx64
+         mesa_loge("aurora: batch %u lists BO %u (%s, %zu bytes @ 0x%" PRIx64
                    ") whose active writer is batch %u",
                    agx_batch_idx(batch), bo->handle,
                    bo->label ? bo->label : "unlabelled", bo->size,
@@ -3322,7 +3350,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
    }
 
    if (untouched && complete)
-      mesa_loge("asahi: the kernel refused %u batches twice (%s); their work "
+      mesa_loge("aurora: the kernel refused %u batches twice (%s); their work "
                 "is dropped, the context stays usable",
                 count, strerror(error));
    if (!refused && !((g17_refused || untouched) && complete))
@@ -3364,9 +3392,12 @@ agx_submit_pending(struct agx_context *ctx)
       malloc(MAX2(total_bo_count, 1) * sizeof(*shared_bos));
    struct util_dynarray cmdbuf = UTIL_DYNARRAY_INIT;
 
-   if (!syncs || !shared_bos || ctx->any_faults) {
+   const int queue_error = agx_context_queue(ctx);
+   if (!syncs || !shared_bos || ctx->any_faults || queue_error) {
       agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos, 0, NULL,
-                                &cmdbuf, ctx->any_faults ? EIO : ENOMEM, 0);
+                                &cmdbuf,
+                                queue_error ? queue_error :
+                                ctx->any_faults ? EIO : ENOMEM, 0);
       util_dynarray_fini(&pending);
       return;
    }

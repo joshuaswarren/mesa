@@ -2332,7 +2332,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    void *dtes = tes ? agx_swtnl_shader(ctx, tes) : NULL;
    void *dgs = gs ? agx_swtnl_shader(ctx, gs) : NULL;
    if (!dvs || (tcs && !dtcs) || (tes && !dtes) || (gs && !dgs)) {
-      mesa_loge("asahi: G17G CPU vertex stages: a shader did not translate");
+      mesa_loge("aurora: G17G CPU vertex stages: a shader did not translate");
       return;
    }
 
@@ -2616,7 +2616,7 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       draw_vbo(draw, info, 0, NULL, draw_info, 1, ctx->patch_vertices);
       draw_flush(draw);
    } else {
-      mesa_loge_once("asahi: CPU vertex stages: a buffer or texture could "
+      mesa_loge_once("aurora: CPU vertex stages: a buffer or texture could "
                      "not be mapped, draw skipped");
    }
 
