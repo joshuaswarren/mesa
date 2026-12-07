@@ -203,6 +203,19 @@ hk_pack_member_static_work(const struct hk_cs *cs, bool query_reset)
    return work;
 }
 
+bool
+hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope)
+{
+   if (!cs->alias_sites)
+      return true;
+
+   /* A packet's copy cannot be patched on a later alias activation. Also
+    * check the recording owner: alias_live can rise before the patcher has
+    * acquired the exclusive lock and strengthened this stream. */
+   const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+   return alias_scope && owner && p_atomic_read(&owner->alias_patched);
+}
+
 const struct hk_cs *
 hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
                    const uint8_t *terminate, bool atomics)
@@ -222,6 +235,13 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
 
    const struct hk_cs *cs =
       list_first_entry(&cmd->control_streams, struct hk_cs, node);
+   /* Compute pair fusion can replace a whole dispatch and its trailing
+    * barrier without copying either. The emission path checks again if
+    * fusion does not take place. */
+   if (!hk_pack_stream_copy_eligible(cs, hk_cdm_alias_scope(dev)) &&
+       !hk_compute_pair_stream_eligible(cs))
+      return NULL;
+
    const bool query_reset = hk_pack_is_query_reset_stream(cs);
    const unsigned kinds = cs->sync.kind & ~HK_SYNC_GFX_MEM;
    if (cs->type != HK_CS_CDM || !kinds ||

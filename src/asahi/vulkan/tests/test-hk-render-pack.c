@@ -1362,6 +1362,7 @@ test_pregfx_and_union_elision(void)
    /* 1. Driver-only [pre_gfx, VDM, post_gfx] CB on a ring heap slot. */
    struct hk_cmd_buffer *c = split(4);
    struct hk_cs *vdm = first_cs(c);
+   c->uses_heap = true;
    struct hk_cs *pre = test_alloc(sizeof(*pre));
    struct hk_cs *post = test_alloc(sizeof(*post));
    pre->type = HK_CS_CDM;
@@ -1389,6 +1390,22 @@ test_pregfx_and_union_elision(void)
       hk_render_pack_member_streams(c, false, &got_pre, &got_post);
    T("driver-only [pre, VDM, post] with matching ring slot is a member",
      got_vdm == vdm && got_pre == pre && got_post == post);
+   vdm->sync.heap_slot = 0;
+   T("geometry heap without a ring slot is refused",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "geometry heap"));
+   vdm->sync.heap_slot = 2;
+   list_del(&post->node);
+   T("a packed heap slot must have a matching reset",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "missing heap reset"));
+   list_addtail(&post->node, &c->control_streams);
+
+   pre->alias_sites = 1;
+   T("pre-render CDM stream with alias sites is admitted",
+     hk_render_pack_member(c) == vdm);
+   pre->sparse_sites = 1;
+   T("pre-render CDM stream with sparse sites is refused",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux submission patch"));
+   pre->alias_sites = pre->sparse_sites = 0;
 
    pre->stats.calls = 1;
    pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
@@ -1567,6 +1584,34 @@ test_pregfx_and_union_elision(void)
 
    util_dynarray_fini(&pcs.render_resources);
    util_dynarray_fini(&pkt.sync_pass_records);
+}
+
+static void
+test_packed_heap_slots(void)
+{
+   struct hk_cmd_buffer *a = split(2), *b = split(3);
+   struct hk_cs *as = first_cs(a), *bs = first_cs(b);
+   as->sync.heap_slot = 2;
+   bs->sync.heap_slot = HK_HEAP_SLOTS;
+   struct hk_cmd_buffer *packet = new_cmd();
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   struct hk_cmd_buffer *members[] = {a, b};
+   hk_render_pack_init(packet, render, members, ARRAY_SIZE(members));
+   hk_render_pack_finish(packet, render);
+
+   struct hk_queue *q = new_queue(true);
+   q->sync.submitted[HK_SYNC_VDM] = 20;
+   q->sync.submitted[HK_SYNC_CDM] = 25;
+   q->sync.last_heap_slot[1][HK_SYNC_CDM] = 22;
+   q->sync.last_heap_slot[HK_HEAP_SLOTS - 1][HK_SYNC_CDM] = 24;
+   struct hk_cmd_buffer *submit[] = {packet};
+   T("a packed VDM resolves both earlier heap-slot waits",
+     hk_sync_resolve_submit(q, submit, 1, false, false, 0, NULL) &&
+     render->sync.resolved.prior[HK_SYNC_CDM] == 24 &&
+     render->sync.resolved.prior_ta[HK_SYNC_CDM] == 24);
+   T("the packed VDM registers its ordinal under both slots",
+     q->sync.last_heap_slot[1][HK_SYNC_VDM] == 21 &&
+     q->sync.last_heap_slot[HK_HEAP_SLOTS - 1][HK_SYNC_VDM] == 21);
 }
 
 static void
@@ -2171,6 +2216,7 @@ main(int argc, char **argv)
       test_fold(false);
       test_fold(true);
       test_pregfx_and_union_elision();
+      test_packed_heap_slots();
       test_vtx_img_bloom();
       test_color_and_attachment_bounds();
       test_shift_ub_and_mask_bounds();

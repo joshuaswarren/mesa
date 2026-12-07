@@ -170,6 +170,27 @@ member(const struct hk_cmd_buffer *c, bool atomics)
 }
 
 static void
+test_alias_stream_copy(void)
+{
+   struct hk_cmd_buffer *owner = new_cmd();
+   struct hk_cmd_buffer *packet = plain(2);
+   struct hk_cs *pre = first_cs(packet);
+   pre->cmd = packet;
+   pre->stream_owner = owner;
+   pre->alias_sites = 1;
+
+   T("a render packet's borrowed CDM stream cannot be copied without alias scope",
+     !hk_pack_stream_copy_eligible(pre, false) && !member(packet, false));
+   T("alias scope alone does not make unpatched recorded words safe to copy",
+     !hk_pack_stream_copy_eligible(pre, true));
+   p_atomic_set(&owner->alias_patched, 1);
+   T("alias-scoped copies use the original recording's patch status",
+     hk_pack_stream_copy_eligible(pre, true));
+   T("a patchable stream still needs alias scope after patching",
+     !hk_pack_stream_copy_eligible(pre, false));
+}
+
+static void
 test_rejections(void)
 {
    struct hk_cmd_buffer *c = plain(2);
@@ -2781,6 +2802,7 @@ main(int argc, char **argv)
    }
    test_boundary();
    test_atomics_choice();
+   test_alias_stream_copy();
    test_rejections();
    test_m5_tails();
    test_m5_window();

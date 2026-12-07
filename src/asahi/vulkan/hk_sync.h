@@ -418,6 +418,8 @@ struct hk_sync_stream {
    bool depth_only_pre_gfx;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
+   /* A render packet can use several disjoint slots in one VDM stream. */
+   uint8_t packed_heap_slots;
 };
 
 static inline uint8_t
@@ -433,6 +435,13 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint8_t kind)
 }
 
 #define HK_HEAP_SLOTS 8u
+
+static inline uint8_t
+hk_sync_heap_slots(const struct hk_sync_stream *sync)
+{
+   return sync->packed_heap_slots |
+          (sync->heap_slot ? (1u << (sync->heap_slot - 1)) : 0);
+}
 
 /* Per-command-buffer state. */
 struct hk_sync_state {
