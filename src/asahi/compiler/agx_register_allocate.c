@@ -5228,6 +5228,31 @@ agx_ra(agx_context *ctx)
       }
    }
 
+   /* A split channel inherits its source vector's register, so any bank
+    * constraint placed on a split result (including split texture coordinates
+    * on AGX3B) must also constrain its source vector. */
+   for (unsigned ssa = 0; ssa < ctx->alloc; ++ssa) {
+      if (!split_source[ssa])
+         continue;
+      const bool in_tex = BITSET_TEST(texture_gpr, ssa);
+      const bool in_low = BITSET_TEST(low_gpr, ssa);
+      const bool in_log2 = BITSET_TEST(log2_gpr, ssa);
+      const bool in_t128 = BITSET_TEST(tex_low128, ssa);
+      if (!in_tex && !in_low && !in_log2 && !in_t128)
+         continue;
+      for (unsigned cur = split_source[ssa]; cur; cur = split_source[cur - 1]) {
+         unsigned src = cur - 1;
+         if (in_tex)
+            BITSET_SET(texture_gpr, src);
+         if (in_low)
+            BITSET_SET(low_gpr, src);
+         if (in_log2)
+            BITSET_SET(log2_gpr, src);
+         if (in_t128)
+            BITSET_SET(tex_low128, src);
+      }
+   }
+
    /* The ordered eight-target RGBA8 reload keeps sixteen packed halves live
     * until its terminal tile stores. Its shared texture coordinates are also
     * bank-constrained, so the shuffler cannot evict them from that low bank.
