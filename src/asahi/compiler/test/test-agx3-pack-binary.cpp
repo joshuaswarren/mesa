@@ -22360,3 +22360,97 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
       EXPECT_EQ(lds[1].second, 0u);
    }
 }
+
+TEST_F(AGX3PackBinary, WaitCarrierProtectsInflightR0AcrossEncodings)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (const agx_index r0_dst :
+           {agx_register(0, AGX_SIZE_32), agx_register(1, AGX_SIZE_16)}) {
+         SCOPED_TRACE(enc);
+         SCOPED_TRACE(r0_dst.value);
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         /* Slot 1 writes r0 (or r0h); slot 2 writes an unrelated register r2.
+          * The second LDCF to r2 retires slot 2 via agx3_retire_slots_noop(),
+          * whose band(r0, r0, r0) carrier must also wait for slot 1 before
+          * reading and rewriting r0. */
+         agx_device_load_to(
+            b, r0_dst, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+            r0_dst.size == AGX_SIZE_16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32, 1, 0,
+            false);
+         agx_ldcf_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(1), 1);
+         agx_ldcf_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(2), 1);
+         agx_index live = r0_dst;
+         live.discard = true;
+         agx_iadd_to(b, agx_register(6, r0_dst.size), live, agx_immediate(1),
+                     0);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+
+         uint8_t safe[AGX3_ALU_MAX_LENGTH], unsafe[AGX3_ALU_MAX_LENGTH];
+         uint8_t safe_len = 0, unsafe_len = 0;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 0, 0x3, safe, &safe_len));
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 0, 0x2, unsafe, &unsafe_len));
+
+         EXPECT_NE(std::search(code.begin(), code.end(), safe, safe + safe_len),
+                   code.end());
+         EXPECT_EQ(
+            std::search(code.begin(), code.end(), unsafe, unsafe + unsafe_len),
+            code.end());
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, SplitWaitCarrierProtectsInflightR0)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* Slot 1 writes r0, slot 2 writes r1. The 2D LOD query consumes both
+       * registers (wait_mask = 0x3) without staged_sample and splits the wait,
+       * retiring slot 2 via agx3_retire_slots_noop() before the first
+       * coordinate COPY waits on slot 1. That split carrier must also wait on
+       * slot 1 so it cannot clobber r0 while slot 1 is still in flight. */
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 3;
+      I->query_lod = true;
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+
+      uint8_t safe[AGX3_ALU_MAX_LENGTH], unsafe[AGX3_ALU_MAX_LENGTH];
+      uint8_t safe_len = 0, unsafe_len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0x3, safe, &safe_len));
+      ASSERT_TRUE(
+         agx3_alu_band_identity_wait(enc, 0, 0x2, unsafe, &unsafe_len));
+
+      EXPECT_NE(std::search(code.begin(), code.end(), safe, safe + safe_len),
+                code.end());
+      EXPECT_EQ(
+         std::search(code.begin(), code.end(), unsafe, unsafe + unsafe_len),
+         code.end());
+   }
+}
