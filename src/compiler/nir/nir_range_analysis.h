@@ -24,6 +24,8 @@
 #define _NIR_RANGE_ANALYSIS_H_
 
 #include "nir.h"
+#include "util/hash_table.h"
+#include "util/u_dynarray.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,6 +80,22 @@ fp_class_mask nir_analyze_fp_class(nir_fp_analysis_state *state, const nir_def *
 uint64_t nir_def_bits_used(nir_scalar def);
 
 unsigned nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def);
+
+/* A nir_def_num_lsb_zero() cache for many queries on one impl, as
+ * nir_opt_algebraic makes them: components 0-3 of a def are kept in arrays
+ * indexed by def index, the rest in a hash table. Zero-initialize it. */
+typedef struct {
+   uint8_t *value;
+   BITSET_WORD *valid;
+   uint32_t size;
+   /* The array slots set since the last clear. */
+   struct util_dynarray set_slots;
+   struct hash_table wide;
+} nir_num_lsb_cache;
+
+unsigned nir_def_num_lsb_zero_cached(nir_num_lsb_cache *cache, nir_scalar def);
+void nir_num_lsb_cache_clear(nir_num_lsb_cache *cache);
+void nir_num_lsb_cache_fini(nir_num_lsb_cache *cache);
 
 void
 nir_gather_type_uses_of_float_def(nir_def *def,

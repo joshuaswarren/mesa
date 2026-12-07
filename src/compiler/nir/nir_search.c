@@ -1045,8 +1045,7 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
    exec_list_push_tail(dead_instrs, &instr->instr.node);
 
    nir_invalidate_fp_analysis_state(state->state->range_ht);
-   if (state->state->numlsb_ht->entries)
-      _mesa_hash_table_clear(state->state->numlsb_ht, NULL);
+   nir_num_lsb_cache_clear(state->state->numlsb);
 }
 
 static bool
@@ -1244,11 +1243,11 @@ nir_algebraic_impl(nir_function_impl *impl,
 
    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(impl);
 
-   struct hash_table numlsb_ht = { 0 };
+   nir_num_lsb_cache numlsb = { 0 };
 
    nir_search_state state;
    state.range_ht = &range_ht;
-   state.numlsb_ht = &numlsb_ht;
+   state.numlsb = &numlsb;
 
    /* Put our instrs in the worklist such that we're popping the last instr
     * first.  This will encourage us to match the biggest source patterns when
@@ -1283,8 +1282,7 @@ nir_algebraic_impl(nir_function_impl *impl,
    nir_instr_free_list(&dead_instrs);
 
    nir_instr_worklist_fini(&worklist);
-   if (numlsb_ht.table)
-      _mesa_hash_table_fini(&numlsb_ht, NULL);
+   nir_num_lsb_cache_fini(&numlsb);
    nir_free_fp_analysis_state(&range_ht);
    util_dynarray_fini(&states);
 

@@ -543,3 +543,43 @@ TEST_F(num_lsb_zero_test, address_multiply)
    }
    ralloc_free(cache);
 }
+
+/* The array cache nir_opt_algebraic uses answers like a hash table: through a
+ * loop phi's cycle, for components above 3, and after a clear. */
+TEST_F(num_lsb_zero_test, cache_matches_hash_table)
+{
+   nir_def *four = nir_imm_int(b, 4);
+   nir_def *wide = nir_load_global(b, 8, 32, nir_imm_int64(b, 0x10000));
+
+   nir_phi_instr *const phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   nir_push_loop(b);
+   nir_def *next = nir_iadd_imm(b, &phi->def, 8);
+   nir_pop_loop(b, NULL);
+
+   nir_phi_instr_add_src(phi, nir_def_block(four), four);
+   nir_phi_instr_add_src(phi, nir_def_block(next), next);
+   b->cursor = nir_before_instr(nir_def_instr(next));
+   nir_builder_instr_insert(b, &phi->instr);
+   nir_def *shifted = nir_ishl_imm(b, nir_channel(b, wide, 6), 3);
+
+   nir_validate_shader(b->shader, NULL);
+
+   nir_scalar scalars[] = {
+      nir_get_scalar(&phi->def, 0), nir_get_scalar(next, 0),
+      nir_get_scalar(wide, 1), nir_get_scalar(wide, 5),
+      nir_get_scalar(shifted, 0),
+   };
+
+   nir_num_lsb_cache cache = {};
+   for (unsigned round = 0; round < 2; round++) {
+      struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+      for (nir_scalar s : scalars)
+         EXPECT_EQ(nir_def_num_lsb_zero_cached(&cache, s), nir_def_num_lsb_zero(ht, s));
+      EXPECT_EQ(nir_def_num_lsb_zero_cached(&cache, scalars[4]), 3);
+      _mesa_hash_table_destroy(ht, NULL);
+      nir_num_lsb_cache_clear(&cache);
+   }
+   nir_num_lsb_cache_fini(&cache);
+}
