@@ -3854,3 +3854,78 @@ TEST_F(Optimizer, Mov64DoesNotInlineImmediate)
       agx_lower_64bit_postra(actual->shader);
    }
 }
+
+TEST_F(Optimizer, Agx3FusedBf16Narrow)
+{
+   const struct {
+      const char *name;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+      enum agx_opcode src_op;
+      enum agx_opcode expect_op;
+      bool saturate;
+      bool src_neg;
+      bool multi_use;
+   } cases[] = {
+      {"agx3b_fadd", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FADD,
+       AGX_OPCODE_FADD_BF16_AGX3, false, false, false},
+      {"agx3b_fmul", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FMUL,
+       AGX_OPCODE_FMUL_BF16_AGX3, false, false, false},
+      {"agx3b_ffma", AGX_ISA_ENCODING_AGX3B, false, AGX_OPCODE_FFMA,
+       AGX_OPCODE_FFMA_BF16_AGX3, false, false, false},
+      {"agx3c_fadd", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FADD,
+       AGX_OPCODE_FADD_BF16_AGX3, false, false, false},
+      {"agx3c_fmul", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FMUL,
+       AGX_OPCODE_FMUL_BF16_AGX3, false, false, false},
+      {"agx3c_ffma", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FFMA,
+       AGX_OPCODE_FFMA_BF16_AGX3, false, false, false},
+      {"g18g_no_fuse", AGX_ISA_ENCODING_AGX3C, true, AGX_OPCODE_FFMA,
+       AGX_OPCODE_F2BF_AGX3, false, false, false},
+      {"saturate_no_fuse", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FFMA,
+       AGX_OPCODE_F2BF_AGX3, true, false, false},
+      {"neg_no_fuse", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FMUL,
+       AGX_OPCODE_F2BF_AGX3, false, true, false},
+      {"multi_use_no_fuse", AGX_ISA_ENCODING_AGX3C, false, AGX_OPCODE_FADD,
+       AGX_OPCODE_F2BF_AGX3, false, false, true},
+   };
+
+   for (const auto &c : cases) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = c.enc;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      b->shader->key = &key;
+
+      agx_index a = agx_preload(b, wx);
+      agx_index y = agx_preload(b, wy);
+      agx_index z = agx_preload(b, wz);
+      if (c.src_neg)
+         a = agx_neg(a);
+
+      agx_index prod = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *P = c.src_op == AGX_OPCODE_FADD ? agx_fadd_to(b, prod, a, y)
+                     : c.src_op == AGX_OPCODE_FMUL ? agx_fmul_to(b, prod, a, y)
+                                                   : agx_ffma_to(b, prod, a, y, z);
+      P->saturate = c.saturate;
+
+      agx_index bf = agx_temp(b->shader, AGX_SIZE_16);
+      agx_f2bf_agx3_to(b, bf, prod);
+      agx_unit_test(b, bf);
+      if (c.multi_use)
+         agx_unit_test(b, prod);
+
+      agx_optimize_and_dce(b->shader);
+
+      bool found_expect = false;
+      bool found_f2bf = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == c.expect_op)
+            found_expect = true;
+         if (I->op == AGX_OPCODE_F2BF_AGX3)
+            found_f2bf = true;
+      }
+      EXPECT_TRUE(found_expect) << c.name;
+      if (c.expect_op != AGX_OPCODE_F2BF_AGX3)
+         EXPECT_FALSE(found_f2bf) << c.name;
+   }
+}

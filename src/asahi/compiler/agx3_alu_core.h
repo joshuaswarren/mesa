@@ -918,6 +918,27 @@ bool agx3_alu_fmul_narrow(enum agx_isa_encoding enc, uint16_t dest,
                            bool dest_cache, uint16_t wait_mask,
                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+/* Native AGX3B/AGX3C f32 -> bf16 conversion and fused arithmetic (dest_type=4). */
+bool agx3_alu_f2bf(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+                   enum agx3_alu_hint hint, bool dest_cache,
+                   uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                   uint8_t *len);
+bool agx3_alu_fadd_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                        const uint16_t src[2],
+                        const enum agx3_alu_hint hints[2], bool dest_cache,
+                        uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                        uint8_t *len);
+bool agx3_alu_fmul_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                        const uint16_t src[2],
+                        const enum agx3_alu_hint hints[2], bool dest_cache,
+                        uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                        uint8_t *len);
+bool agx3_alu_ffma_bf16(enum agx_isa_encoding enc, uint16_t dest,
+                        const uint16_t src[3],
+                        const enum agx3_alu_hint hints[3], bool dest_cache,
+                        uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                        uint8_t *len);
+
 bool agx3_alu_hmul(enum agx_isa_encoding enc, uint16_t dest,
                    const uint16_t src[2], const enum agx3_alu_hint hints[2],
                    bool dest_cache, uint16_t wait_mask,

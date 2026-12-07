@@ -22151,3 +22151,43 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
       EXPECT_EQ(agx3_native_stats.loop_cf_drains, unconditional ? 0u : 1u);
    }
 }
+
+TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (enum agx_opcode op :
+           {AGX_OPCODE_F2BF_AGX3, AGX_OPCODE_FADD_BF16_AGX3,
+            AGX_OPCODE_FMUL_BF16_AGX3, AGX_OPCODE_FFMA_BF16_AGX3}) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_index dst = agx_register(1, AGX_SIZE_16);
+         dst.cache = true;
+         agx_index s0 = agx_register(4, AGX_SIZE_32);
+         s0.discard = true;
+         agx_index s1 = agx_register(6, AGX_SIZE_32);
+         s1.cache = true;
+         agx_index s2 = agx_register(8, AGX_SIZE_32);
+
+         if (op == AGX_OPCODE_F2BF_AGX3)
+            agx_f2bf_agx3_to(b, dst, s0);
+         else if (op == AGX_OPCODE_FADD_BF16_AGX3)
+            agx_fadd_bf16_agx3_to(b, dst, s0, s1);
+         else if (op == AGX_OPCODE_FMUL_BF16_AGX3)
+            agx_fmul_bf16_agx3_to(b, dst, s0, s1);
+         else
+            agx_ffma_bf16_agx3_to(b, dst, s0, s1, s2);
+         agx_stop(b);
+
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty())
+            << "enc=" << enc << " op=" << op << ": " << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
+            << "enc=" << enc << " op=" << op;
+      }
+   }
+}
