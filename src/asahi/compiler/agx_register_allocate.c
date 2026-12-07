@@ -4509,6 +4509,9 @@ agx_ra(agx_context *ctx)
             if (effective_demand <= licm_demand &&
                 agx_opt_cse_uniform_dom(ctx, licm_demand, licm_file))
                effective_demand = agx_calc_register_demand(ctx, false);
+            if (effective_demand <= licm_demand &&
+                agx_opt_cse_bounded_cap(ctx, licm_demand))
+               effective_demand = agx_calc_register_demand(ctx, false);
          }
          assert(effective_demand <= max_possible_regs &&
                 "post-spill LICM/CSE invariant");
