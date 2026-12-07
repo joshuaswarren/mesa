@@ -60,12 +60,18 @@ enum hk_host_map_class
 hk_host_maps_cover_result(const struct hk_host_maps_cover *c);
 
 /* The class of [start, end) in maps text, or read from an open maps file
- * (only up to the line that decides it). */
+ * (using Linux PROCMAP_QUERY ioctl when supported, otherwise scanning text
+ * only up to the line that decides it). */
 enum hk_host_map_class hk_host_maps_classify_text(const char *text,
                                                   size_t len, uintptr_t start,
                                                   uintptr_t end);
 enum hk_host_map_class hk_host_maps_classify_fd(int fd, uintptr_t start,
                                                 uintptr_t end);
+/* Text-only and PROCMAP_QUERY-only paths of hk_host_maps_classify_fd(). */
+enum hk_host_map_class hk_host_maps_classify_fd_text(int fd, uintptr_t start,
+                                                     uintptr_t end);
+bool hk_host_maps_classify_fd_procmap(int fd, uintptr_t start, uintptr_t end,
+                                      enum hk_host_map_class *out);
 
 /* A live host import of a device. It aliases (hk_host_import_aliases()) when
  * its own mappings allow another address of its pages, or while it overlaps
