@@ -513,7 +513,7 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
       return;
    }
 
-   ret = sync_accumulate("asahi", &ctx->in_sync_fd, fd);
+   ret = sync_accumulate("aurora", &ctx->in_sync_fd, fd);
    if (ret || ctx->in_sync_fd < 0) {
       /* Keep the previous accumulated fence and consume this dependency on
        * the CPU if the kernel cannot allocate a merged sync file. Dropping it
