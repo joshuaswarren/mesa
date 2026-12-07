@@ -2457,8 +2457,9 @@ min_algorithm(struct spill_ctx *ctx)
                   continue;
 
                /* 2. If a repeatable reload fails only for temporary room,
-                * evict farthest-next-use rematerializable values not needed by
-                * I or the candidate DAG (zero spill cost). */
+                * evict farthest-next-use rematerializable values first, then
+                * far-next-use values already in S (zero spill-store cost), not
+                * needed by I or the candidate DAG. */
                for (unsigned i = 0; i < nR; ++i) {
                   if (scheduled[i] || ctx->remat[R[i]] || !ctx->repeat[R[i]])
                      continue;
@@ -2492,11 +2493,18 @@ min_algorithm(struct spill_ctx *ctx)
                      }
                   }
                   unsigned evict_cand[16];
+                  bool evict_remat[16];
                   dist_t evict_dist[16];
                   unsigned n_cand = 0;
                   int w;
                   BITSET_FOREACH_SET(w, ctx->W, ctx->n) {
-                     if (!ctx->remat[w])
+                     const bool is_rem = ctx->remat[w] != NULL;
+                     const dist_t wd =
+                        ctx->next_uses[w] >= ctx->ip ? ctx->next_uses[w] - ctx->ip
+                                                     : 0;
+                     if (!is_rem &&
+                         (ctx->remat_only || !BITSET_TEST(ctx->S, w) ||
+                          wd < 16 || keep_in_registers(ctx, w)))
                         continue;
                      bool used_by_I = false;
                      agx_foreach_ssa_src(I, s_i) {
@@ -2510,18 +2518,25 @@ min_algorithm(struct spill_ctx *ctx)
                      dist_t d = ctx->next_uses[w];
                      unsigned pos = n_cand;
                      if (pos == ARRAY_SIZE(evict_cand)) {
-                        if (d <= evict_dist[pos - 1])
+                        if (is_rem < evict_remat[pos - 1] ||
+                            (is_rem == evict_remat[pos - 1] &&
+                             d <= evict_dist[pos - 1]))
                            continue;
                         pos--;
                      } else {
                         n_cand++;
                      }
-                     while (pos > 0 && d > evict_dist[pos - 1]) {
+                     while (pos > 0 &&
+                            (is_rem > evict_remat[pos - 1] ||
+                             (is_rem == evict_remat[pos - 1] &&
+                              d > evict_dist[pos - 1]))) {
                         evict_cand[pos] = evict_cand[pos - 1];
+                        evict_remat[pos] = evict_remat[pos - 1];
                         evict_dist[pos] = evict_dist[pos - 1];
                         pos--;
                      }
                      evict_cand[pos] = w;
+                     evict_remat[pos] = is_rem;
                      evict_dist[pos] = d;
                   }
                   unsigned freed = 0, take = 0;
@@ -2529,7 +2544,10 @@ min_algorithm(struct spill_ctx *ctx)
                      freed += node_size(ctx, evict_cand[take++]);
                   if (room + freed >= needed) {
                      for (unsigned e = 0; e < take; ++e) {
-                        BITSET_SET(ctx->S, evict_cand[e]);
+                        assert(evict_remat[e] ||
+                               BITSET_TEST(ctx->S, evict_cand[e]));
+                        if (evict_remat[e])
+                           BITSET_SET(ctx->S, evict_cand[e]);
                         remove_W(ctx, evict_cand[e]);
                      }
                      const unsigned new_room =
