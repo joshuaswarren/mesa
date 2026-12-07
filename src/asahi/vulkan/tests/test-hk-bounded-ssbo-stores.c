@@ -291,6 +291,119 @@ test_non_contiguous_mask_and_unbounded_skipped(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_merge_bounded_scalar_stores(void)
+{
+   /* 1. Four consecutive scalar bounded store_global ifs (using algebraic-folded
+    * offsets and a swizzled descriptor bound channel) merge into a fast-path
+    * vec4 store guarded by off0 < usub_sat(bound, 15) with scalar fallbacks. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "merge_scalar_stores");
+      nir_def *desc = make_ssbo_desc(&b, 0);
+      nir_def *base = nir_pack_64_2x32(&b, nir_trim_vector(&b, desc, 2));
+      nir_def *bound = nir_channel(&b, desc, 2);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off0 = nir_ishl_imm(&b, tid, 4);
+
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *offk = k ? nir_iadd_imm(&b, off0, k * 4) : off0;
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, offk));
+         nir_def *end_m1 = nir_iadd_imm(&b, off0, k * 4 + 3);
+         nir_def *val = nir_iadd_imm(&b, tid, k + 1);
+         nir_push_if(&b, nir_ult(&b, end_m1, bound));
+         nir_store_global(&b, val, addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, hk_nir_merge_bounded_scalar_stores);
+      CHECK(progress);
+      nir_validate_shader(b.shader, "after merge_scalar_stores");
+
+      struct store_counts c = count_stores(b.shader);
+      CHECK(c.store_global_vec == 1);
+      CHECK(c.store_global_scalar == 4);
+      CHECK(c.usub_sat == 1);
+
+      CHECK(compile_agx3(b.shader, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P));
+      CHECK(compile_agx3(b.shader, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. An intervening memory load prevents merging across the load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "merge_scalar_stores_barrier");
+      nir_def *desc = make_ssbo_desc(&b, 0);
+      nir_def *base = nir_pack_64_2x32(&b, nir_trim_vector(&b, desc, 2));
+      nir_def *bound = nir_channel(&b, desc, 2);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off0 = nir_ishl_imm(&b, tid, 4);
+      nir_def *off4 = nir_iadd_imm(&b, off0, 4);
+
+      nir_push_if(&b, nir_ult(&b, nir_iadd_imm(&b, off0, 3), bound));
+      nir_store_global(&b, tid, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                       .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_def *mid = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, off0)),
+                                     .align_mul = 4);
+
+      nir_push_if(&b, nir_ult(&b, nir_iadd_imm(&b, off4, 3), bound));
+      nir_store_global(&b, mid, nir_iadd(&b, base, nir_u2u64(&b, off4)),
+                       .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, hk_nir_merge_bounded_scalar_stores);
+      CHECK(!progress);
+      nir_validate_shader(b.shader, "after merge_scalar_stores_barrier");
+
+      struct store_counts c = count_stores(b.shader);
+      CHECK(c.store_global_vec == 0);
+      CHECK(c.store_global_scalar == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Three consecutive scalar bounded store_global ifs merge into a
+    * fast-path vec3 store guarded by off0 < usub_sat(bound, 11) with three
+    * scalar fallback ifs. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "merge_scalar_stores_vec3");
+      nir_def *desc = make_ssbo_desc(&b, 0);
+      nir_def *base = nir_pack_64_2x32(&b, nir_trim_vector(&b, desc, 2));
+      nir_def *bound = nir_channel(&b, desc, 2);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off0 = nir_ishl_imm(&b, tid, 4);
+
+      for (unsigned k = 0; k < 3; k++) {
+         nir_def *offk = k ? nir_iadd_imm(&b, off0, k * 4) : off0;
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, offk));
+         nir_def *end_m1 = nir_iadd_imm(&b, off0, k * 4 + 3);
+         nir_def *val = nir_iadd_imm(&b, tid, k + 10);
+         nir_push_if(&b, nir_ult(&b, end_m1, bound));
+         nir_store_global(&b, val, addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, hk_nir_merge_bounded_scalar_stores);
+      CHECK(progress);
+      nir_validate_shader(b.shader, "after merge_scalar_stores_vec3");
+
+      struct store_counts c = count_stores(b.shader);
+      CHECK(c.store_global_vec == 1);
+      CHECK(c.store_global_scalar == 3);
+      CHECK(c.usub_sat == 1);
+
+      CHECK(compile_agx3(b.shader, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P));
+      CHECK(compile_agx3(b.shader, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -300,6 +413,7 @@ main(void)
    test_robust2_vec2_f16_and_vec4_u8();
    test_robust2_const_offset_and_overflow();
    test_non_contiguous_mask_and_unbounded_skipped();
+   test_merge_bounded_scalar_stores();
    glsl_type_singleton_decref();
    return 0;
 }
