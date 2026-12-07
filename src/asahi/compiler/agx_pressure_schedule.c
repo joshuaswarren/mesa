@@ -5176,11 +5176,13 @@ agx_remat_high_pressure_chains(agx_context *ctx)
     * across H without raising register pressure in any block. */
    const bool compute_split_trial =
       ctx->compute_split_remat && ilp_m5_compute(ctx);
-   const bool fragment_trial =
-      ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d;
-   const bool trial_extended_remat = compute_split_trial || fragment_trial;
+   const bool occupancy_trial =
+      ctx->occupancy_remat_cap && !ctx->is_preamble &&
+      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+      (ctx->stage == MESA_SHADER_FRAGMENT ||
+       (ctx->stage == MESA_SHADER_COMPUTE &&
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
+   const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
     * rematerialize dead immutable operands and split 3-SSA-src ALUs across
     * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
