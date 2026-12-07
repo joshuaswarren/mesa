@@ -44,6 +44,7 @@ main(void)
    CHECK(hk_compute_kick_take_due(&pending, 0, false) == 0);
 
    unsetenv("HK_PACK_ATOMICS");
+   unsetenv("AURORA_M5_PACK_ATOMICS");
    unsetenv("ASAHI_M5_PACK_ATOMICS");
 
    struct hk_device *dev = calloc(1, sizeof(*dev));
