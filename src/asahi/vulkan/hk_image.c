@@ -579,7 +579,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * holds. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
    /* The chain may hold a format list and a zero-handle external memory
     * structure (format queries build one); anything shared stays plain. */
@@ -617,8 +617,15 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        (info->flags & ~allowed_flags) ||
        info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
        info->extent.width < 16 || info->extent.height < 16 ||
+       !info->mipLevels || !info->arrayLayers ||
        (info->mipLevels != 1 && !(HK_M5_STORAGE_COMPRESSION_DEFAULT & 4096)) ||
-       info->arrayLayers != 1 ||
+       ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+        (info->extent.width != info->extent.height ||
+         info->arrayLayers % 6)) ||
+       (info->arrayLayers > 1 &&
+        (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
+         info->mipLevels != 1 ||
+         info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
        !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
@@ -630,6 +637,20 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
+
+   /* Layered storage views on G17G/G17S pack as single-level compressed 3D
+    * PBE descriptors (agx_pbe_agx3_core.c). Keep layered compressed storage
+    * to 1-8 byte texels whose layer size is at least one GPU page so the 2D
+    * array and single-level 3D layouts agree (page_aligned_layers = true). */
+   if (info->arrayLayers > 1) {
+      const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
+      const unsigned blocksize_B =
+         p_format != PIPE_FORMAT_NONE ? util_format_get_blocksize(p_format) : 0;
+      if (!blocksize_B || blocksize_B > 8 ||
+          (uint64_t)info->extent.width * info->extent.height * blocksize_B <
+             AIL_PAGESIZE)
+         return false;
+   }
 
    unsigned bit;
    switch (info->format) {
