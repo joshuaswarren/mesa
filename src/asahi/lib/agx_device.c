@@ -1095,8 +1095,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 {
    unsigned initialized = 0;
 
-   dev->debug =
-      debug_get_flags_option("ASAHI_MESA_DEBUG", agx_debug_options, 0);
+   /* Prefer AURORA_MESA_DEBUG; fall back to upstream ASAHI_MESA_DEBUG when unset. */
+   const char *debug_env =
+      os_get_option("AURORA_MESA_DEBUG") != NULL ? "AURORA_MESA_DEBUG" : "ASAHI_MESA_DEBUG";
+   dev->debug = debug_get_flags_option(debug_env, agx_debug_options, 0);
 
    ssize_t params_size = -1;
 

@@ -105,7 +105,10 @@ check_fetch(enum pipe_format format, unsigned components, unsigned size_B,
             /* This optional control deliberately violates soft-fault zero
              * fill to distinguish explicit masking from address redirection.
              * It is not a claim about the actual hardware's fault result. */
-            bool poison = native && getenv("ASAHI_TEST_POISON_NATIVE_FAULT");
+            const char *poison_env = getenv("AURORA_TEST_POISON_NATIVE_FAULT");
+            if (!poison_env)
+               poison_env = getenv("ASAHI_TEST_POISON_NATIVE_FAULT");
+            bool poison = native && poison_env;
             bool zero = base == AGX_ZERO_PAGE_ADDRESS ||
                         (base == 0 && !poison);
             CHECK(zero || base == 0 || base == 0x10005000000ull);
