@@ -876,3 +876,59 @@ TEST(SpillPhi, SpilledPhiWithUniformSourceTakesAnySlot)
    }
    ralloc_free(mem);
 }
+
+/* On a non-loop pure merge block (no body instructions), a phi whose missing
+ * source count does not exceed the edges that would need spill stores can
+ * claim spare entry registers instead of forcing a spilled-phi cascade. */
+TEST(SpillPhi, PureMergePhiUsesSpareEntryRoom)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block *use_blk = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+   agx_block_add_successor(join, use_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index v = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+
+   /* left evicts v under pressure so v is missing from W_exit(left). */
+   b->cursor = agx_after_block(left);
+   agx_index spike[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+   for (agx_index s : spike)
+      agx_unit_test(b, s);
+
+   /* join is a pure merge block (only the phi, read later in use_blk). */
+   b->cursor = agx_before_block(join);
+   agx_index phi_dst = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, phi_dst, 2);
+   phi->src[agx_predecessor_index(join, left)] = v;
+   phi->src[agx_predecessor_index(join, right)] = agx_immediate(0);
+
+   b->cursor = agx_after_block(use_blk);
+   agx_unit_test(b, phi_dst);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16 + 8, false);
+
+   agx_foreach_phi_in_block(join, I) {
+      EXPECT_FALSE(I->dest[0].memory);
+   }
+   ralloc_free(mem);
+}
