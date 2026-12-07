@@ -14375,7 +14375,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
-         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+         if (agx_isa_is_agx3(enc) && !ctx->key->dev.emit_agx3d &&
              !ctx->is_preamble &&
              (ctx->stage == MESA_SHADER_VERTEX ||
               ctx->stage == MESA_SHADER_FRAGMENT) &&

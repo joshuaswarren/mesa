@@ -22639,7 +22639,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_fragment =
       (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool m5_hoist =
-      m5_main &&
+      (m5_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT) &&
       !(agx_compiler_debug & AGX_DBG_NOSCHED);
