@@ -38,11 +38,13 @@ static unsigned copy_uint4_dispatches;
 
 struct recorded_fill_dispatch {
    struct agx_grid grid;
+   enum agx_barrier barrier;
    struct libagx_fill_uint4_args args;
 };
 
 struct recorded_fast_clear_dispatch {
    struct agx_grid grid;
+   enum agx_barrier barrier;
    struct libagx_fast_clear_args args;
 };
 
@@ -107,12 +109,14 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
               data_size == sizeof(struct libagx_fill_uint4_args)) {
       if (fill_dispatch_count < ARRAY_SIZE(fill_dispatches)) {
          fill_dispatches[fill_dispatch_count].grid = grid;
+         fill_dispatches[fill_dispatch_count].barrier = barrier;
          memcpy(&fill_dispatches[fill_dispatch_count].args, data, data_size);
       }
       fill_dispatch_count++;
    } else if (data && data_size == sizeof(struct libagx_fast_clear_args)) {
       if (fast_clear_dispatch_count < ARRAY_SIZE(fast_clear_dispatches)) {
          fast_clear_dispatches[fast_clear_dispatch_count].grid = grid;
+         fast_clear_dispatches[fast_clear_dispatch_count].barrier = barrier;
          memcpy(&fast_clear_dispatches[fast_clear_dispatch_count].args, data,
                 data_size);
       }
@@ -687,7 +691,9 @@ test_chip(enum agx_chip chip)
 }
 
 static void
-test_large_image_clears_and_host_copies(void)
+test_large_image_clears_and_host_copies(enum agx_chip chip,
+                                        enum agx_barrier expected_clear_barrier,
+                                        bool run_host_copies)
 {
    const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
    struct hk_instance instance = {0};
@@ -702,10 +708,10 @@ test_large_image_clears_and_host_copies(void)
    list_inithead(&instance.vk.debug_utils.callbacks);
    list_inithead(&instance.vk.debug_report.callbacks);
    pdev->vk.instance = &instance.vk;
-   pdev->dev.chip = AGX_CHIP_G17P;
+   pdev->dev.chip = chip;
    vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    dev->vk.physical = &pdev->vk;
-   dev->dev.chip = AGX_CHIP_G17P;
+   dev->dev.chip = chip;
    dev->vk.alloc = *vk_default_allocator();
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
@@ -748,9 +754,15 @@ test_large_image_clears_and_host_copies(void)
       .layerCount = 1,
    };
 
+   assert(expected_clear_barrier ==
+          (agx_chip_elide_app_dispatch_barrier(dev->dev.chip)
+              ? AGX_BARRIER_OVERLAP
+              : AGX_BARRIER_ALL));
+
    reset_counters();
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fill_dispatch_count == 1);
+   assert(fill_dispatches[0].barrier == expected_clear_barrier);
    assert(fill_dispatches[0].grid.count[0] == (uint32_t)(gib4 / 16));
    assert(fill_dispatches[0].grid.count[1] == 1);
    assert(fill_dispatches[0].args.address == clear_img.planes[0].addr);
@@ -776,6 +788,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fill_dispatch_count == 20);
    for (unsigned l = 0; l < 20; ++l) {
+      assert(fill_dispatches[l].barrier == expected_clear_barrier);
       assert(fill_dispatches[l].grid.count[0] == (uint32_t)(gib4 / 16));
       assert(fill_dispatches[l].grid.count[1] == 1);
       assert(fill_dispatches[l].args.address ==
@@ -846,6 +859,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fast_clear_dispatch_count == 20);
    for (unsigned l = 0; l < 20; ++l) {
+      assert(fast_clear_dispatches[l].barrier == expected_clear_barrier);
       assert(fast_clear_dispatches[l].grid.count[2] == 1);
       assert(fast_clear_dispatches[l].args.body ==
              clear_img.planes[0].addr +
@@ -883,6 +897,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &msaa_comp_img, PIPE_FORMAT_NONE, clear_color,
                   &boundary_range, true);
    assert(fast_clear_dispatch_count == 1);
+   assert(fast_clear_dispatches[0].barrier == expected_clear_barrier);
    assert(fast_clear_dispatches[0].grid.count[0] ==
           ail_metadata_width_tl(&msaa_comp_img.planes[0].layout, 0));
    assert(fast_clear_dispatches[0].grid.count[1] ==
@@ -899,7 +914,7 @@ test_large_image_clears_and_host_copies(void)
     * mappings (only the few touched pages fault in). A 32-bit process cannot
     * map 8 GiB, so those builds stop here.
     */
-   if (sizeof(void *) < 8)
+   if (!run_host_copies || sizeof(void *) < 8)
       goto done;
 
    const size_t map_size = (size_t)(2 * gib4);
@@ -1346,7 +1361,12 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_chip(chips[i]);
 
-   test_large_image_clears_and_host_copies();
+   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G17P, AGX_BARRIER_OVERLAP,
+                                           true);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,
+                                           false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_ALL, false);
    test_zero_init_compressed_transition(AGX_CHIP_G14G);
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
    test_zero_init_compressed_transition(AGX_CHIP_G17S);
