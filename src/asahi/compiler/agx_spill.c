@@ -2538,10 +2538,34 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
    BITSET_WORD *used = NULL;
+   BITSET_WORD *pre_W = NULL;
    unsigned room = 0;
    if (!ctx->remat_only) {
       used = BITSET_CALLOC(ctx->n);
       room = loop_room_for_live_through(ctx, used);
+      /* Carry a value not read inside the loop only if it is already resident
+       * on entry from a forward predecessor; filling an already-spilled
+       * live-through value on the preheader edge wastes a fill and ties up
+       * registers across the loop. */
+      agx_foreach_predecessor(block, P) {
+         if ((*P)->index < block->index) {
+            if (!pre_W)
+               pre_W = BITSET_CALLOC(ctx->n);
+            struct spill_block *sp = spill_block(ctx, *P);
+            for (unsigned k = 0; k < sp->nW_exit; ++k)
+               BITSET_SET(pre_W, sp->W_exit[k]);
+         }
+      }
+      /* Header PHI destinations are defined at the header rather than carried
+       * under the same SSA name from a forward predecessor; keep their
+       * existing selection rule so register-resident header PHIs read only
+       * after loop exit are not forced to spill. */
+      if (pre_W) {
+         agx_foreach_phi_in_block(block, phi) {
+            if (!phi->dest[0].memory && phi->dest[0].value < ctx->n)
+               BITSET_SET(pre_W, phi->dest[0].value);
+         }
+      }
    }
 
    /* Take as much as we can, values read in the loop first */
@@ -2559,6 +2583,9 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
                continue;
 
             through += comps;
+            if (pre_W && !ctx->remat[node] && !BITSET_TEST(pre_W, node) &&
+                !keep_in_registers(ctx, node))
+               continue;
          }
 
          if (ctx->hdr_keep && !BITSET_TEST(ctx->hdr_keep, node) &&
@@ -2574,6 +2601,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    assert(ctx->nW <= ctx->k ||
           (ctx->remat_only && ctx->nW <= AGX_NUM_REGS));
+   free(pre_W);
    free(used);
 }
 

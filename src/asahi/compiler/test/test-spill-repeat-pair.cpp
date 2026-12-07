@@ -1481,3 +1481,93 @@ TEST_F(SpillRepeatPair, RejectsNestedDeviceLoadInLoopRepeatDag)
    }
    EXPECT_EQ(loop_loads, 0u);
 }
+
+/* A live-through value that is never read inside a loop and was already spilled
+ * before the loop header must not be eagerly filled on the preheader edge just
+ * to carry it unused through the loop. */
+TEST_F(SpillRepeatPair, LoopHeaderSkipsAlreadySpilledLiveThroughValue)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cold = leaf(0);
+   agx_index hot = leaf(1);
+
+   /* Pressure spike in entry (7*2 + hot(2) = 16h) evicts cold (not used until
+    * exit_blk) while keeping hot in W_exit(entry). */
+   agx_index spike[7];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      agx_unit_test(b, spike[i]);
+   agx_unit_test(b, hot);
+
+   /* Loop body only uses hot (plenty of live-through room = 14h). */
+   b->cursor = agx_after_block(hdr);
+   agx_unit_test(b, hot);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, cold);
+
+   spill();
+
+   unsigned entry_fills = 0, exit_fills = 0;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         entry_fills++;
+   }
+   agx_foreach_instr_in_block(exit_blk, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         exit_fills++;
+   }
+   EXPECT_EQ(entry_fills, 0u);
+   EXPECT_EQ(exit_fills, 1u);
+}
+
+/* A loop-header PHI whose inputs are register-resident and whose result is only
+ * read after loop exit must remain a register PHI rather than being misread as
+ * absent from forward predecessors' W_exit and spilled. */
+TEST_F(SpillRepeatPair, LoopHeaderKeepsRegisterResidentHeaderPhiUsedAfterExit)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, latch);
+   agx_block_add_successor(hdr, exit_blk);
+   agx_block_add_successor(latch, hdr);
+
+   b->cursor = agx_after_block(entry);
+   agx_index init_val = leaf(0);
+
+   b->cursor = agx_after_block(latch);
+   agx_index next_val = leaf(1);
+
+   b->cursor = agx_before_block(hdr);
+   agx_index hdr_phi = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, hdr_phi, 2);
+   phi->src[agx_predecessor_index(hdr, entry)] = init_val;
+   phi->src[agx_predecessor_index(hdr, latch)] = next_val;
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, hdr_phi);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   agx_foreach_phi_in_block(hdr, I) {
+      EXPECT_FALSE(I->dest[0].memory);
+   }
+}
