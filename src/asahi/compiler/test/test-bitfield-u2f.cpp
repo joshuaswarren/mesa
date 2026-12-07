@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 #include "agx_test.h"
 extern "C" {
-#include "agx_compile.h"
 #include "agx_nir.h"
 }
 
@@ -47,6 +46,10 @@ evaluate(nir_scalar v, nir_def *input, uint32_t x)
    case nir_op_u2u32: return src(0) & 0xffff; /* from the 16-bit input */
    case nir_op_ubitfield_extract:
       return (src(0) >> (src(1) & 31)) & ((1u << src(2)) - 1);
+   case nir_op_ubfe: {
+      const uint32_t width = src(2) & 31;
+      return width ? (src(0) >> (src(1) & 31)) & ((1u << width) - 1) : 0;
+   }
    case nir_op_u2f32: return as_uint((float)src(0));
    case nir_op_fadd: return as_uint(as_float(src(0)) + as_float(src(1)));
    case nir_op_fmul: return as_uint(as_float(src(0)) * as_float(src(1)));
@@ -152,59 +155,53 @@ TEST(BitfieldU2F, ShiftOfAHalfIsAField)
           }, [](uint32_t x) { return (float)((x & 0xffff) >> 12) - 8.0f; }, true}, 16);
 }
 
+/* agx_nir_fuse_algebraic_late forms ubfe, which takes offset and width
+ * modulo 32: a constant field below bit 23 is the same field. */
+TEST(BitfieldU2F, FusedUbfeIsAField)
+{
+   const u2f_case cases[] = {
+      {"ubfe+fadd folds", [](nir_builder *b, nir_def *x) {
+          return nir_fadd_imm(b, nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, 4), nir_imm_int(b, 4))), -8.0);
+       }, [](uint32_t x) { return (float)((x >> 4) & 15) - 8.0f; }, true},
+      {"ubfe offset modulo 32", [](nir_builder *b, nir_def *x) {
+          return nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, 36), nir_imm_int(b, 4)));
+       }, [](uint32_t x) { return (float)((x >> 4) & 15); }, true},
+      {"ubfe of width 0 stays", [](nir_builder *b, nir_def *x) {
+          return nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, 4), nir_imm_int(b, 0)));
+       }, [](uint32_t x) { return 0.0f; }, false},
+      {"ubfe past the mantissa stays", [](nir_builder *b, nir_def *x) {
+          return nir_u2f32(b, nir_ubfe(b, x, nir_imm_int(b, 16), nir_imm_int(b, 8)));
+       }, [](uint32_t x) { return (float)((x >> 16) & 255); }, false},
+   };
+   for (const u2f_case &c : cases)
+      check(c, 32);
+}
+
+/* agx_nir_opt_m5_narrow_to_float leaves a masked or shifted half as a 16-bit
+ * iand or ushr: zero-extended, it is a field too. */
+TEST(BitfieldU2F, NarrowedHalfIsAField)
+{
+   const u2f_case cases[] = {
+      {"iand16+fadd folds", [](nir_builder *b, nir_def *x) {
+          return nir_fadd_imm(b, nir_u2f32(b, nir_iand_imm(b, x, 0xf)), -8.0);
+       }, [](uint32_t x) { return (float)(x & 15) - 8.0f; }, true},
+      {"ushr16 top nibble", [](nir_builder *b, nir_def *x) {
+          return nir_fadd_imm(b, nir_u2f32(b, nir_ushr_imm(b, x, 12)), -8.0);
+       }, [](uint32_t x) { return (float)((x & 0xffff) >> 12) - 8.0f; }, true},
+      {"ushr16 wide field", [](nir_builder *b, nir_def *x) {
+          return nir_u2f32(b, nir_ushr_imm(b, x, 4));
+       }, [](uint32_t x) { return (float)((x & 0xffff) >> 4); }, true},
+   };
+   for (const u2f_case &c : cases)
+      check(c, 16);
+}
+
 /* A unary source (here u2u32) is no field: it has no second source to read. */
 TEST(BitfieldU2F, UnarySourceStays)
 {
    check({"u2f32 of u2u32 stays", [](nir_builder *b, nir_def *x) {
              return nir_u2f32(b, nir_u2u32(b, x));
           }, [](uint32_t x) { return (float)(x & 0xffff); }, false}, 16);
-}
-
-/* The pass runs on every generation: a compute shader dequantizing Q4_0
- * nibbles, float((q >> 4 * i) & 15) - 8, compiles on each encoding. */
-TEST(BitfieldU2F, CompilesOnEachTarget)
-{
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-   for (const auto &t : targets) {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options, "q4");
-      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
-      nir_def *q = nir_load_global(&b, 1, 32, addr);
-      nir_def *f[4];
-      for (unsigned i = 0; i < 4; ++i) {
-         f[i] = nir_fadd_imm(
-            &b, nir_u2f32(&b, nir_ubitfield_extract_imm(&b, q, 4 * i, 4)),
-            -8.0);
-      }
-      nir_store_global(&b, nir_vec(&b, f, 4), nir_iadd_imm(&b, addr, 16),
-                       .align_mul = 16);
-      b.shader->info.workgroup_size[0] = 32;
-      b.shader->info.workgroup_size[1] = 1;
-      b.shader->info.workgroup_size[2] = 1;
-      agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
-      key.no_preamble = true;
-      key.reserved_preamble = 16;
-      agx_preprocess_nir(b.shader);
-      agx_shader_part part = {};
-      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "chip " << t.chip;
-      free(part.binary);
-      ralloc_free(b.shader);
-   }
 }
 
 /* NIR's ubitfield_extract reads offset and width as signed and gives poison
@@ -266,3 +263,55 @@ TEST(BitfieldU2F, RangesStayInTheirImplementation)
    nir_validate_shader(b.shader, "two");
    ralloc_free(b.shader);
 }
+
+/* The pass runs on every generation: a compute shader dequantizing Q4_0
+ * nibbles, float((q >> 4 * i) & 15) - 8, compiles on each encoding. */
+TEST(BitfieldU2F, CompilesOnEachTarget)
+{
+   const struct {
+      agx_isa_encoding encoding;
+      agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+   for (const auto &t : targets) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "q4");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *q = nir_load_global(&b, 1, 32, addr);
+      nir_def *f[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         f[i] = nir_fadd_imm(
+            &b, nir_u2f32(&b, nir_ubitfield_extract_imm(&b, q, 4 * i, 4)),
+            -8.0);
+      }
+      nir_store_global(&b, nir_vec(&b, f, 4), nir_iadd_imm(&b, addr, 16),
+                       .align_mul = 16);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      agx_shader_key key = {};
+      key.dev.encoding = t.encoding;
+      key.dev.chip = t.chip;
+      key.dev.emit_agx3d = t.emit_agx3d;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << "chip " << t.chip;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* NIR's ubitfield_extract reads offset and width as signed and gives poison
+ * for negative or out-of-range ones, and does not mask the offset: only a
+ * well-defined field below bit 23 is rewritten, and nothing wraps.
+ */
