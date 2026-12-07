@@ -960,6 +960,7 @@ if with_tests
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
+         'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
          'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
