@@ -6018,8 +6018,11 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       args.blocksize_B, args.src, args.src_tiled ? 0 : args.src_pitch_B,
       args.dest, args.dest_tiled ? 0 : args.dest_pitch_B);
 
+   /* Transfer regions, mips, and layers without an intervening pipeline
+    * barrier are disjoint under Vulkan synchronization rules, so consecutive
+    * raw image copies can overlap on AGX3 CDM. */
    libagx_copy_image_struct(cmd, agx_2d(args.width_el, args.height_el),
-                           AGX_BARRIER_NONE, args, variant);
+                            AGX_BARRIER_OVERLAP, args, variant);
 }
 
 static void
@@ -7062,7 +7065,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                    dst_addr, dst_off, dst_layout->size_B, src_addr, src_off,
                    src_layout->size_B, linear_slice_B)) {
                libagx_copy_uint4(cmd, agx_1d((uint32_t)(linear_slice_B >> 4)),
-                                 AGX_BARRIER_NONE, dst_addr, src_addr);
+                                 AGX_BARRIER_OVERLAP, dst_addr, src_addr);
                if (vk_command_buffer_has_error(&cmd->vk))
                   return;
                continue;
