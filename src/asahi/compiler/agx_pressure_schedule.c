@@ -4888,7 +4888,11 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    }
 
    bool progress = false;
-   const bool compute_trial = ctx->compute_split_remat && ilp_m5_compute(ctx);
+   const bool agx3_compute_trial_elig =
+      ilp_m5_compute(ctx) ||
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
+   const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
    if (compute_trial) {
       agx_foreach_instr_global(ctx, I) {
@@ -5274,7 +5278,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
     * clone f right before the first use of v in each such U. This kills v
     * across H without raising register pressure in any block. */
    const bool compute_split_trial =
-      ctx->compute_split_remat && ilp_m5_compute(ctx);
+      ctx->compute_split_remat && agx3_compute_trial_elig;
    const bool occupancy_trial =
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
       agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
