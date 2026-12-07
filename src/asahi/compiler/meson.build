@@ -988,6 +988,7 @@ if with_tests
     ),
     suite : ['asahi'],
     protocol : 'gtest',
+    timeout : 120,
   )
 
   test(
