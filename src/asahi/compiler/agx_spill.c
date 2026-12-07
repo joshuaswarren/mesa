@@ -1058,20 +1058,27 @@ insert_spill(agx_builder *b, struct spill_ctx *ctx, unsigned node)
 }
 
 static void
-insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
-              unsigned node, bool by_repeat, const struct repeat_plan *plan)
+insert_reload_at(agx_builder *b, struct spill_ctx *ctx, unsigned node,
+                 bool by_repeat, const struct repeat_plan *plan)
 {
-   agx_builder b = agx_init_builder(ctx->shader, cursor);
    agx_index idx = reconstruct_index(ctx, node);
 
    /* Reloading breaks SSA, but agx_repair_ssa will repair */
    if (ctx->remat[node]) {
-      remat_to(&b, idx, ctx, node);
+      remat_to(b, idx, ctx, node);
    } else if (by_repeat) {
-      reload_by_repeat(&b, ctx, node, plan);
+      reload_by_repeat(b, ctx, node, plan);
    } else {
-      agx_mov_to(&b, idx, agx_index_as_mem(idx, ctx->spill_base));
+      agx_mov_to(b, idx, agx_index_as_mem(idx, ctx->spill_base));
    }
+}
+
+static void
+insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
+              unsigned node, bool by_repeat, const struct repeat_plan *plan)
+{
+   agx_builder b = agx_init_builder(ctx->shader, cursor);
+   insert_reload_at(&b, ctx, node, by_repeat, plan);
 }
 
 /* Insert into the register file */
@@ -1774,6 +1781,16 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       I->src[s] = agx_index_as_mem(I->src[s], ctx->spill_base);
    }
 
+   /* Remember the first PHI in succ before inserting any edge spills/reloads:
+    * on a single-predecessor edge, agx_along_edge(pred, succ) inserts at the
+    * start of succ (before its PHIs), which would otherwise stop
+    * agx_foreach_phi_in_block() before reaching succ's PHIs. */
+   agx_instr *first_phi = NULL;
+   agx_foreach_phi_in_block(succ, phi) {
+      first_phi = phi;
+      break;
+   }
+
    /* Anything assumed to be spilled at the start of succ must be spilled along
     * all edges.
     */
@@ -1791,54 +1808,143 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    const unsigned edge_demand = MAX2(entry_size, edge_live_size);
    const unsigned room = edge_demand < ctx->k ? ctx->k - edge_demand : 0;
 
-   /* Variables in W at the start of succ must be defined along the edge. */
-   for (unsigned i = 0; i < ss->nW_entry; ++i) {
-      unsigned node = ss->W_entry[i];
+   /* Variables in W at the start of succ and GPR phi sources must be defined
+    * along the edge. Use a single forward-advancing builder so reloads stay in
+    * emission order, emit non-repeatable fills and remats into edge_regs first,
+    * then iteratively schedule repeated reloads as their operands become
+    * resident in edge_regs.
+    */
+   {
+      bool rb_init = false;
+      bool reload_in_loop = false;
+      agx_builder rb;
 
-      /* Variables live at the end of the predecessor and phis are defined along
-       * the edge. */
-      if (BITSET_TEST(pred_W, node) || BITSET_TEST(phi_raw_dests, node))
-         continue;
+      unsigned pending[AGX_NUM_REGS];
+      unsigned n_pending = 0;
 
-      /* Otherwise, inserting a reload defines the variable along the edge */
-      agx_block *reload_block = agx_edge_to_block(pred, succ);
-      struct repeat_plan plan;
-      bool by_repeat =
-         can_reload_by_repeat(ctx, node, edge_regs, room,
-                              spill_block(ctx, reload_block)->in_loop, &plan);
-      insert_reload(ctx, reload_block, agx_along_edge(pred, succ), node,
-                    by_repeat, &plan);
-   }
+      for (unsigned i = 0; i < ss->nW_entry; ++i) {
+         unsigned node = ss->W_entry[i];
 
-   agx_foreach_phi_in_block(succ, I) {
-      if (I->dest[0].memory)
-         continue;
+         /* Variables live at the end of the predecessor and phis are defined
+          * along the edge. */
+         if (BITSET_TEST(pred_W, node) || BITSET_TEST(phi_raw_dests, node))
+            continue;
 
-      /* Treat immediate/uniform phi sources as registers for pressure
-       * accounting and phi lowering purposes. Parallel copy lowering can handle
-       * a copy from a immediate/uniform to a register, but not from an
-       * immediate/uniform directly to memory.
-       */
-      if (I->src[s].type != AGX_INDEX_NORMAL) {
-         assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                I->src[s].type == AGX_INDEX_UNIFORM);
+         if (!rb_init) {
+            agx_block *reload_block = agx_edge_to_block(pred, succ);
+            reload_in_loop = spill_block(ctx, reload_block)->in_loop;
+            rb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
+            rb_init = true;
+         }
 
-         continue;
+         if (ctx->remat[node] || !ctx->repeat[node] ||
+             n_pending >= ARRAY_SIZE(pending)) {
+            struct repeat_plan plan = {0};
+            insert_reload_at(&rb, ctx, node, false, &plan);
+            BITSET_SET(edge_regs, node);
+         } else {
+            pending[n_pending++] = node;
+         }
       }
 
-      /* Fill the phi source in the predecessor */
-      if (!BITSET_TEST(pred_W, I->src[s].value)) {
-         agx_block *reload_block = agx_edge_to_block(pred, succ);
-         struct repeat_plan plan;
-         bool by_repeat = can_reload_by_repeat(
-            ctx, I->src[s].value, edge_regs, room,
-            spill_block(ctx, reload_block)->in_loop, &plan);
-         insert_reload(ctx, reload_block, agx_along_edge(pred, succ),
-                       I->src[s].value, by_repeat, &plan);
+      if (first_phi) {
+         agx_foreach_instr_in_block_from(succ, I, &first_phi->link) {
+            if (I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP)
+               continue;
+            if (I->op != AGX_OPCODE_PHI)
+               break;
+            if (I->dest[0].memory)
+               continue;
+
+            /* Treat immediate/uniform phi sources as registers for pressure
+             * accounting and phi lowering purposes. Parallel copy lowering can
+             * handle a copy from a immediate/uniform to a register, but not
+             * from an immediate/uniform directly to memory.
+             */
+            if (I->src[s].type != AGX_INDEX_NORMAL) {
+               assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
+                      I->src[s].type == AGX_INDEX_UNIFORM);
+
+               continue;
+            }
+
+            /* Leave as-is for the GPR version */
+            assert(!I->src[s].memory);
+
+            unsigned node = I->src[s].value;
+            if (BITSET_TEST(pred_W, node) || BITSET_TEST(edge_regs, node))
+               continue;
+
+            bool dup = false;
+            for (unsigned k = 0; k < n_pending; ++k) {
+               if (pending[k] == node) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (dup)
+               continue;
+
+            if (!rb_init) {
+               agx_block *reload_block = agx_edge_to_block(pred, succ);
+               reload_in_loop = spill_block(ctx, reload_block)->in_loop;
+               rb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
+               rb_init = true;
+            }
+
+            if (ctx->remat[node] || !ctx->repeat[node] ||
+                n_pending >= ARRAY_SIZE(pending)) {
+               struct repeat_plan plan = {0};
+               insert_reload_at(&rb, ctx, node, false, &plan);
+               BITSET_SET(edge_regs, node);
+            } else {
+               pending[n_pending++] = node;
+            }
+         }
       }
 
-      /* Leave as-is for the GPR version */
-      assert(!I->src[s].memory);
+      bool done[AGX_NUM_REGS] = {false};
+      bool progress = true;
+      while (progress) {
+         progress = false;
+         for (unsigned k = 0; k < n_pending; ++k) {
+            if (done[k])
+               continue;
+            struct repeat_plan plan;
+            if (can_reload_by_repeat(ctx, pending[k], edge_regs, room,
+                                     reload_in_loop, &plan)) {
+               insert_reload_at(&rb, ctx, pending[k], true, &plan);
+               BITSET_SET(edge_regs, pending[k]);
+               done[k] = true;
+               progress = true;
+            }
+         }
+      }
+
+      for (unsigned k = 0; k < n_pending; ++k) {
+         if (done[k])
+            continue;
+         struct repeat_plan plan = {0};
+         insert_reload_at(&rb, ctx, pending[k], false, &plan);
+         BITSET_SET(edge_regs, pending[k]);
+
+         bool more = true;
+         while (more) {
+            more = false;
+            for (unsigned m = k + 1; m < n_pending; ++m) {
+               if (done[m])
+                  continue;
+               struct repeat_plan mplan;
+               if (can_reload_by_repeat(ctx, pending[m], edge_regs, room,
+                                        reload_in_loop, &mplan)) {
+                  insert_reload_at(&rb, ctx, pending[m], true, &mplan);
+                  BITSET_SET(edge_regs, pending[m]);
+                  done[m] = true;
+                  more = true;
+               }
+            }
+         }
+      }
    }
 
    /* Restore scratch bitsets sparsely for the next edge. */
@@ -1857,19 +1963,28 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    for (unsigned i = 0; i < ss->nS_entry; ++i)
       BITSET_CLEAR(succ_S_entry, ss->S_entry[i]);
 
-   agx_foreach_phi_in_block(succ, phi) {
-      unsigned chased = chase_mem_index(phi->dest[0], ctx->spill_base);
-      if (chased < ctx->n)
-         BITSET_CLEAR(phi_any_dests, chased);
-      if (phi->dest[0].value < ctx->n)
-         BITSET_CLEAR(phi_raw_dests, phi->dest[0].value);
-      if (phi->src[s].type == AGX_INDEX_NORMAL) {
-         if (!phi->src[s].memory) {
-            BITSET_CLEAR(edge_live_gpr, phi->src[s].value);
-         } else if (phi->dest[0].memory) {
-            unsigned m = chase_mem_index(phi->src[s], ctx->spill_base);
-            if (m < ctx->n)
-               BITSET_CLEAR(phi_mem_srcs, m);
+   if (first_phi) {
+      agx_foreach_instr_in_block_from(succ, phi, &first_phi->link) {
+         if (phi->op == AGX_OPCODE_ELSE_ICMP ||
+             phi->op == AGX_OPCODE_ELSE_FCMP)
+            continue;
+         if (phi->op != AGX_OPCODE_PHI)
+            break;
+         unsigned chased = chase_mem_index(phi->dest[0], ctx->spill_base);
+         if (chased < ctx->n)
+            BITSET_CLEAR(phi_any_dests, chased);
+         if (phi->dest[0].value < ctx->n)
+            BITSET_CLEAR(phi_raw_dests, phi->dest[0].value);
+         if (phi->src[s].type == AGX_INDEX_NORMAL) {
+            if (!phi->src[s].memory) {
+               if (phi->src[s].value < ctx->n)
+                  BITSET_CLEAR(edge_regs, phi->src[s].value);
+               BITSET_CLEAR(edge_live_gpr, phi->src[s].value);
+            } else if (phi->dest[0].memory) {
+               unsigned m = chase_mem_index(phi->src[s], ctx->spill_base);
+               if (m < ctx->n)
+                  BITSET_CLEAR(phi_mem_srcs, m);
+            }
          }
       }
    }
