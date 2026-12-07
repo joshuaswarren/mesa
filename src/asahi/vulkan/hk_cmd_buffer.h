@@ -4096,6 +4096,24 @@ void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
 
+/* Record the first command-buffer recording failure and its site without
+ * pulling __vk_errorf from libvulkan_runtime into standalone unit tests. */
+static inline VkResult
+hk_cmd_buffer_record_error_at(struct hk_cmd_buffer *cmd, VkResult error,
+                              const char *file, int line)
+{
+   assert(error != VK_SUCCESS);
+   if (cmd->vk.record_result == VK_SUCCESS) {
+      cmd->vk.record_result = error;
+      cmd->vk.record_result_file = file;
+      cmd->vk.record_result_line = line;
+   }
+   return error;
+}
+
+#define hk_cmd_buffer_set_error(cmd, error) \
+   hk_cmd_buffer_record_error_at(cmd, error, __FILE__, __LINE__)
+
 /* A control stream outside the command buffer's list of streams, on a root
  * of hk_cs_root_size() bytes. */
 static inline struct hk_cs *
@@ -4144,8 +4162,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    } else {
       cs = malloc(sizeof(*cs));
       if (!cs) {
-         if (cmd->vk.record_result == VK_SUCCESS)
-            cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         hk_cmd_buffer_set_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
          return NULL;
       }
       cs->compute_resources = UTIL_DYNARRAY_INIT;

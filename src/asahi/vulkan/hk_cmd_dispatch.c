@@ -2813,6 +2813,24 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!agx_chip_native_agx3(dev->dev.chip) || cs->type != HK_CS_CDM ||
        !hk_g17p_compute_shader_supported(&dev->dev, s, linked,
                                          AGX3_G17P_MAX_COMPUTE_SPILL_B)) {
+      /* Once per command buffer: it fails at vkEndCommandBuffer anyway. */
+      if (s && !vk_command_buffer_has_error(&cmd->vk)) {
+         mesa_loge("hk: G17P compute dispatch refused: stage=%s cs=%u "
+                   "linked=%u local=%uB (max %uB) scratch=%uB (max %uB) "
+                   "staging_known=%u textures=%u samplers=%u "
+                   "sampler_heap=%u sets=%u",
+                   _mesa_shader_stage_to_abbrev(s->info.stage),
+                   (unsigned)cs->type, linked != NULL, s->b.info.local_size,
+                   dev->vk.physical->properties.maxComputeSharedMemorySize,
+                   MAX3(s->b.info.scratch_size,
+                        s->b.info.agx3_spectpr_scratch_size,
+                        linked ? MAX2(linked->b.scratch_size,
+                                      linked->b.agx3_spectpr_scratch_size)
+                               : 0),
+                   AGX3_G17P_MAX_COMPUTE_SPILL_B, s->b.info.agx3_staging_known,
+                   s->b.info.texture_state_count, s->b.info.sampler_state_count,
+                   s->b.info.uses_sampler_heap, s->info.set_count);
+      }
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
