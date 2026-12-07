@@ -939,6 +939,7 @@ if with_tests
          'test/test-denorm-preserve-fma.cpp',
          'test/test-g18g-icmpsel-uniform-ftz.cpp',
          'test/test-fminmax-signed-zero.cpp',
+         'test/test-drop-operand-flushes.cpp',
          'test/test-shared-byte-offsets.cpp',
          'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
