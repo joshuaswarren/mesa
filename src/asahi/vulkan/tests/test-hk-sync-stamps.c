@@ -2284,6 +2284,67 @@ test_leading_stamp_heavy_render_ta_split(void)
            same_req(rpre->timestamp.vtx_end, query(15)) &&
            submit(new_queue(exact), pair_pre, 2) &&
            vertex_barrier(rpre, HK_SYNC_VDM) == pr5->sync.resolved.index);
+
+         /* Packable LOAD render-pack head does not detach lead_ts to a
+          * preceding CDM carrier (either while head_ended is false or when
+          * head_stream == cs after ending without continuation). */
+         struct hk_image_view *dummy_iv = (struct hk_image_view *)(uintptr_t)0x1000;
+         struct hk_cmd_buffer *p6 = new_cmd(chips[c], exact);
+         struct hk_cs *pr6 = render(p6);
+         struct hk_cmd_buffer *pload = new_cmd(chips[c], exact);
+         stamp_all(pload, 16);
+         struct hk_cs *rload = begin_render_draws(pload, 64);
+         pload->render_pack.head = true;
+         pload->render_pack.head_ended = false;
+         pload->render_pack.head_stream = NULL;
+         pload->render_pack.head_pass.color_count = 1;
+         pload->render_pack.head_pass.att[0].iview = dummy_iv;
+         pload->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload);
+         struct hk_cmd_buffer *pair_load[] = {p6, pload};
+         T("packable LOAD render head keeps vtx_end and folds vertex wait",
+           list_is_singular(&pload->control_streams) &&
+           same_req(rload->timestamp.vtx_end, query(16)) &&
+           submit(new_queue(exact), pair_load, 2) &&
+           vertex_barrier(rload, HK_SYNC_VDM) == pr6->sync.resolved.index);
+
+         struct hk_cmd_buffer *p7 = new_cmd(chips[c], exact);
+         struct hk_cs *pr7 = render(p7);
+         struct hk_cmd_buffer *pload2 = new_cmd(chips[c], exact);
+         stamp_all(pload2, 17);
+         struct hk_cs *rload2 = begin_render_draws(pload2, 64);
+         pload2->render_pack.head = true;
+         pload2->render_pack.head_ended = true;
+         pload2->render_pack.head_stream = rload2;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].iview = dummy_iv;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+            VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload2);
+         struct hk_cmd_buffer *pair_load2[] = {p7, pload2};
+         T("ended LOAD render head on head_stream keeps vtx_end",
+           list_is_singular(&pload2->control_streams) &&
+           same_req(rload2->timestamp.vtx_end, query(17)) &&
+           submit(new_queue(exact), pair_load2, 2) &&
+           vertex_barrier(rload2, HK_SYNC_VDM) == pr7->sync.resolved.index);
+
+         /* Packable CLEAR-only render head still detaches lead_ts to CDM. */
+         struct hk_cmd_buffer *pclear = new_cmd(chips[c], exact);
+         stamp_all(pclear, 18);
+         struct hk_cs *rclear = begin_render_draws(pclear, 64);
+         pclear->render_pack.head = true;
+         pclear->render_pack.head_ended = true;
+         pclear->render_pack.head_stream = rclear;
+         pclear->render_pack.head_pass.color_count = 1;
+         pclear->render_pack.head_pass.att[0].iview = dummy_iv;
+         pclear->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         end_render(pclear);
+         struct hk_cs *cclear =
+            list_first_entry(&pclear->control_streams, struct hk_cs, node);
+         T("CLEAR-only render head still detaches lead_ts to CDM carrier",
+           list_length(&pclear->control_streams) == 2 &&
+           cclear->type == HK_CS_CDM &&
+           same_req(cclear->timestamp.end, query(18)) &&
+           !rclear->timestamp.vtx_end.handle);
       }
    }
 }

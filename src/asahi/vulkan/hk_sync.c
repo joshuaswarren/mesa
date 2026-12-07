@@ -2860,6 +2860,22 @@ hk_sync_flush_lead_timestamp(struct hk_cmd_buffer *cmd)
    cmd->state.as_build_recording = as_build;
 }
 
+static bool
+hk_render_pack_pass_loads_attachment(const struct hk_render_pack_pass *p)
+{
+   for (unsigned i = 0; i < p->color_count; ++i) {
+      if (p->att[i].iview && p->att[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         return true;
+   }
+   if (p->att[HK_RENDER_PACK_DEPTH].iview &&
+       p->att[HK_RENDER_PACK_DEPTH].load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+      return true;
+   if (p->att[HK_RENDER_PACK_STENCIL].iview &&
+       p->att[HK_RENDER_PACK_STENCIL].load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+      return true;
+   return false;
+}
+
 static void
 hk_sync_resolve_lead_ts(struct hk_cmd_buffer *cmd, bool allow_detach)
 {
@@ -2873,8 +2889,18 @@ hk_sync_resolve_lead_ts(struct hk_cmd_buffer *cmd, bool allow_detach)
    st->lead_ts_vdm = NULL;
    memset(st->lead_ts_dep, 0, sizeof(st->lead_ts_dep));
 
+   /* Keep a packable LOAD render pass eligible for cross-CB render packing
+    * instead of inserting a preceding timestamp-only CDM carrier that breaks
+    * packing and forces a full attachment store/reload + VDM->CDM->VDM hop. */
+   const bool preserve_pack_load =
+      cmd->render_pack.head &&
+      (cmd->render_pack.head_stream == cs ||
+       (!cmd->render_pack.head_stream && !cmd->render_pack.head_ended)) &&
+      hk_render_pack_pass_loads_attachment(&cmd->render_pack.head_pass);
+
    const bool can_detach =
-      allow_detach && cs->type == HK_CS_VDM && cs->timestamp.vtx_end.handle &&
+      allow_detach && !preserve_pack_load &&
+      cs->type == HK_CS_VDM && cs->timestamp.vtx_end.handle &&
       !cs->oq_stamp[1].handle &&
       cs->stats.cmds >= HK_SYNC_LEAD_TS_DETACH_DRAWS && !cs->sync.pre_count &&
       !list_is_empty(&cmd->control_streams) &&
