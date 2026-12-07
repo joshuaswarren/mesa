@@ -1860,3 +1860,59 @@ TEST_F(SpillRepeatPair, EdgeReloadEmitsPrerequisiteBeforeUnrelatedFill)
    EXPECT_EQ(left_fmul, 1u);
    EXPECT_EQ(left_fadd, 1u);
 }
+
+/* A scalar component split from a rematerializable GET_SR can be reloaded by
+ * rematerializing the GET_SR and splitting out just that channel. */
+TEST_F(SpillRepeatPair, RepeatsSplitOfRematGetSr)
+{
+   agx_index sr = agx_temp(b->shader, AGX_SIZE_32);
+   agx_get_sr_to(b, sr, AGX_SR_THREAD_POSITION_IN_THREADGROUP_X);
+
+   agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+   agx_index hi = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *sp = agx_split(b, 2, sr);
+   sp->dest[0] = lo;
+   sp->dest[1] = hi;
+
+   agx_index v = agx_iadd(b, lo, agx_immediate(1), 0);
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+
+   use_after_peak(v, s, c, q, 3, 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+/* A scalar component split from a repeatable 64-bit ALU instruction (e.g. an
+ * iadd address split into 32-bit halves) can be reloaded by repeating the ALU
+ * and splitting out the needed half instead of spilling to scratch. */
+TEST_F(SpillRepeatPair, RepeatsSplitOfRepeatableAlu)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = s;
+   col->src[1] = c;
+
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_64);
+   agx_iadd_to(b, sum, base, agx_immediate(16), 0);
+
+   agx_index lo = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index hi = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp = agx_split(b, 2, sum);
+   sp->dest[0] = lo;
+   sp->dest[1] = hi;
+
+   agx_index v = agx_iadd(b, hi, agx_immediate(4), 0);
+   agx_index q[2] = {leaf(4), leaf(5)};
+
+   use_after_peak(v, s, c, q, 2, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}

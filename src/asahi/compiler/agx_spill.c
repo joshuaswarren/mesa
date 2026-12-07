@@ -611,6 +611,15 @@ can_repeat_collect(const agx_context *ctx, const agx_instr *I)
    return true;
 }
 
+static bool
+can_repeat_split(const agx_context *ctx, const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_SPLIT && ctx->key &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL &&
+          !I->src[0].memory && I->nr_dests >= 1;
+}
+
 /* Byte offset of a load of `comp` onwards, if it is still encodable */
 static bool
 remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
@@ -808,7 +817,10 @@ collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
       return false;
 
    const agx_instr *I = ctx->repeat[node];
-   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT ||
+       (I->op == AGX_OPCODE_SPLIT &&
+        (!ctx->remat[I->src[0].value] ||
+         node_size(ctx, I->src[0].value) > 4)))
       return false;
 
    unsigned remat_leaves = 0;
@@ -950,8 +962,17 @@ repeat_reads(const struct spill_ctx *ctx, unsigned node,
 }
 
 static agx_instr *
-repeat_to(agx_builder *b, const agx_instr *L, agx_index dst)
+repeat_to(agx_builder *b, const agx_instr *L, agx_index dst, unsigned comp)
 {
+   if (L->op == AGX_OPCODE_SPLIT) {
+      agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_SPLIT, L->nr_dests, 1);
+      for (unsigned d = 0; d < L->nr_dests; ++d)
+         I->dest[d] = (d == comp) ? dst : agx_null();
+      I->src[0] = L->src[0];
+      agx_builder_insert(&b->cursor, I);
+      return I;
+   }
+
    agx_instr *I = agx_alloc_instr(b, L->op, 1, L->nr_srcs);
    agx_index *dest = I->dest, *src = I->src;
    memcpy(I, L, sizeof(*I));
@@ -1014,7 +1035,7 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
          }
       }
 
-      agx_instr *emitted = repeat_to(b, T, vals[t]);
+      agx_instr *emitted = repeat_to(b, T, vals[t], ctx->repeat_comp[tn]);
       for (unsigned r = 0; r < n_remat; ++r)
          repeat_replace_src(emitted, remat_ids[r], remat_tmps[r]);
       for (unsigned prev = 0; prev < t; ++prev)
@@ -1142,7 +1163,10 @@ static bool
 is_remat_only_alu(const struct spill_ctx *ctx, unsigned node)
 {
    const agx_instr *I = ctx->repeat[node];
-   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT)
+   if (!I || I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_COLLECT ||
+       (I->op == AGX_OPCODE_SPLIT &&
+        (!ctx->remat[I->src[0].value] ||
+         node_size(ctx, I->src[0].value) > 4)))
       return false;
 
    unsigned remat_src = ~0u;
@@ -1225,8 +1249,13 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
          continue;
       }
       if (!BITSET_TEST(ctx->W, v)) {
-         const agx_instr *J = !is_load && I->op != AGX_OPCODE_COLLECT ? ctx->repeat[v] : NULL;
-         if (!J || J->op == AGX_OPCODE_DEVICE_LOAD || J->op == AGX_OPCODE_COLLECT)
+         const agx_instr *J =
+            !is_load && I->op != AGX_OPCODE_COLLECT &&
+               I->op != AGX_OPCODE_SPLIT
+               ? ctx->repeat[v]
+               : NULL;
+         if (!J || J->op == AGX_OPCODE_DEVICE_LOAD ||
+             J->op == AGX_OPCODE_COLLECT || J->op == AGX_OPCODE_SPLIT)
             return false;
          unsigned j_live = ~0u;
          unsigned j_remat = ~0u;
@@ -1253,7 +1282,8 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                }
                /* Also allow 2-hop pure ALU J -> K -> leaf in W (matches plan->inner). */
                const agx_instr *K = !in_loop ? ctx->repeat[jv] : NULL;
-               if (!K || K->op == AGX_OPCODE_DEVICE_LOAD || K->op == AGX_OPCODE_COLLECT) {
+               if (!K || K->op == AGX_OPCODE_DEVICE_LOAD ||
+                   K->op == AGX_OPCODE_COLLECT || K->op == AGX_OPCODE_SPLIT) {
                   j_ok = false;
                   break;
                }
@@ -1406,7 +1436,7 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
                return 0;
             load_src = sv;
          } else {
-            if (J->op == AGX_OPCODE_COLLECT)
+            if (J->op == AGX_OPCODE_COLLECT || J->op == AGX_OPCODE_SPLIT)
                return 0;
             unsigned missing = ~0u;
             unsigned nssa = 0;
@@ -4018,15 +4048,20 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
        */
       if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
          repeat[I->dest[0].value] = I;
-      } else if (I->op == AGX_OPCODE_SPLIT &&
-                 I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-                 repeat[I->src[0].value] &&
-                 repeat[I->src[0].value]->op == AGX_OPCODE_DEVICE_LOAD &&
-                 repeat[I->src[0].value]->dest[0].value == I->src[0].value) {
+      } else if (can_repeat_split(ctx, I)) {
+         const bool is_load_split =
+            repeat[I->src[0].value] &&
+            repeat[I->src[0].value]->op == AGX_OPCODE_DEVICE_LOAD &&
+            repeat[I->src[0].value]->dest[0].value == I->src[0].value;
          agx_foreach_ssa_dest(I, d) {
-            if (I->dest[d].size == I->src[0].size &&
+            if (is_load_split && I->dest[d].size == I->src[0].size &&
                 agx_channels(I->dest[d]) == 1) {
                repeat[I->dest[d].value] = repeat[I->src[0].value];
+               repeat_comp[I->dest[d].value] = d;
+            } else if (!I->dest[d].memory && agx_channels(I->dest[d]) == 1 &&
+                       !remat[I->dest[d].value] &&
+                       (remat[I->src[0].value] || repeat[I->src[0].value])) {
+               repeat[I->dest[d].value] = I;
                repeat_comp[I->dest[d].value] = d;
             }
          }
