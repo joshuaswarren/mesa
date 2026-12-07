@@ -52,6 +52,7 @@
 #include "vulkan/vulkan_core.h"
 
 struct hk_cmd_buffer;
+struct vk_image;
 struct list_head;
 struct hk_cs;
 struct hk_device;
@@ -183,6 +184,8 @@ hk_sync_submit_stream_count_fits(const uint64_t sq_count[HK_SYNC_NUM_SQ])
 struct hk_sync_dep {
    struct hk_cs *cut;
    uint8_t prior;
+   /* Image bloom for attachment-only VDM->CDM/FRG barriers (0 or UINT64_MAX = all). */
+   uint64_t rpack_vdm_img_bloom;
 };
 
 /*
@@ -324,8 +327,10 @@ struct hk_sync_xfer_write {
 /* The destination of the transfer command being recorded. */
 struct hk_sync_xfer_dst {
    uint64_t lo, hi;
+   uint64_t img_bloom;
    bool valid;
    bool device_address;
+   bool img_bloom_known;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64
@@ -400,9 +405,11 @@ struct hk_sync_stream {
    bool vtx_images;
    bool vtx_img_unsafe;
    uint8_t dep_ta_img_prior;
+   uint8_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
+   uint64_t xfer_img_bloom;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -463,6 +470,13 @@ struct hk_sync_state {
     * too, without becoming a requirement on work after the pass. */
    struct hk_sync_dep pass_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint32_t pass_start_seq;
+
+   /* Union of image-barrier blooms that raised req[HK_SYNC_GFX_IMG][CDM] (and
+    * pass_req[HK_SYNC_GFX_IMG][CDM]). Zero if none, UINT64_MAX if unclassified
+    * or unsafe. Used by hk_sync_vertex_images_bloom() to avoid stalling TA on
+    * compute/transfer image barriers targeting disjoint images. */
+   uint64_t cdm_img_bloom;
+   uint64_t pass_cdm_img_bloom;
 
    /* Dependencies added to every stream created while set. Used for the
     * driver's own passes that continue a render (resolves). */
@@ -658,6 +672,9 @@ struct hk_sync_queue {
     * vertex half depends on no earlier render can order only its fragment
     * half after the serialized prefix. */
    bool stage_overlap;
+   /* Union of image-barrier blooms carried by tail[HK_SYNC_GFX_IMG][CDM];
+    * cleared when that tail retires. */
+   uint64_t tail_cdm_img_bloom;
    bool recent_non_monotonic;
    /* Complete writes need no preservation query against other complete
     * writes, including entries evicted from the bounded ring: only a
@@ -905,6 +922,13 @@ uint8_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                      uint8_t dst_kinds);
+uint64_t hk_image_att_bloom(const struct vk_image *image);
+void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
+void hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
 void hk_sync_pass_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                          uint8_t dst_kinds);
 

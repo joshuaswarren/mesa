@@ -1338,6 +1338,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const uint8_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
+   cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
+   packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
       cs->sync.dep_ta[sq].prior |= item->sync.dep_ta[sq].prior;
@@ -1350,11 +1352,17 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (!last && (carry & BITFIELD_BIT(k)))
             cs->sync.dep[sq].prior |= req->prior;
          if (!last && (ta_carry & BITFIELD_BIT(k))) {
-            if (sq == HK_SYNC_VDM && exact_bloom &&
-                BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
-               cs->sync.dep_ta_img_prior |= req->prior;
-            else
+            if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
+               if (sq == HK_SYNC_VDM)
+                  cs->sync.dep_ta_img_prior |= req->prior;
+               else if (source->sync.cdm_img_bloom == UINT64_MAX ||
+                        (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
+                  cs->sync.dep_ta[sq].prior |= req->prior;
+               else
+                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+            } else {
                cs->sync.dep_ta[sq].prior |= req->prior;
+            }
          }
       }
    }

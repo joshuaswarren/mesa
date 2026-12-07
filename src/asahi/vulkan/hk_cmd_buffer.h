@@ -3653,7 +3653,35 @@ hk_sync_xfer_begin(struct hk_cmd_buffer *cmd)
    /* An outermost transfer without a known destination may write anything
     * (hk_sync_note_xfer_write()). */
    if (cmd->sync.xfer_depth++ == 0)
-      cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){0};
+      cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){ .img_bloom = UINT64_MAX };
+   else
+      cmd->sync.xfer_dst.img_bloom = UINT64_MAX;
+}
+
+static inline void
+hk_sync_xfer_begin_dst_bloom(struct hk_cmd_buffer *cmd, uint64_t lo,
+                             uint64_t hi, bool device_address,
+                             uint64_t img_bloom)
+{
+   struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
+   if (cmd->sync.xfer_depth++ == 0) {
+      *dst = (struct hk_sync_xfer_dst){
+         .lo = lo,
+         .hi = hi,
+         .img_bloom = img_bloom,
+         .valid = lo < hi,
+         .device_address = device_address,
+         .img_bloom_known = true,
+      };
+   } else {
+      if (dst->valid && lo < hi) {
+         dst->lo = MIN2(dst->lo, lo);
+         dst->hi = MAX2(dst->hi, hi);
+         dst->device_address |= device_address;
+      }
+      dst->img_bloom = dst->img_bloom_known ? (dst->img_bloom | img_bloom)
+                                            : UINT64_MAX;
+   }
 }
 
 /* As hk_sync_xfer_begin(), for a transfer whose writes stay inside the GPU
@@ -3664,19 +3692,7 @@ static inline void
 hk_sync_xfer_begin_dst(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
                        bool device_address)
 {
-   struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
-   if (cmd->sync.xfer_depth++ == 0) {
-      *dst = (struct hk_sync_xfer_dst){
-         .lo = lo,
-         .hi = hi,
-         .valid = lo < hi,
-         .device_address = device_address,
-      };
-   } else if (dst->valid && lo < hi) {
-      dst->lo = MIN2(dst->lo, lo);
-      dst->hi = MAX2(dst->hi, hi);
-      dst->device_address |= device_address;
-   }
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, device_address, 0);
 }
 
 static inline void
@@ -4403,13 +4419,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && cmd->state.as_build_recording)
       (*ptr)->as_build = true;
    /* Transfer entry points also reuse an open CDM stream, so note each use,
-    * not just stream creation (hk_sync_note_xfer_write()). */
-   if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass &&
-       (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S))
-      hk_sync_note_xfer_write(cmd, *ptr);
+    * not just stream creation (hk_sync_note_xfer_write()). Update
+    * xfer_img_bloom on every chip so TRANSFER image barriers never drop
+    * matching M5/AGX3 CDM transfers. */
+   if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
+      (*ptr)->sync.xfer_img_bloom |=
+         cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
+                                            : UINT64_MAX;
+      if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S)
+         hk_sync_note_xfer_write(cmd, *ptr);
+   }
    return *ptr;
 }
 
