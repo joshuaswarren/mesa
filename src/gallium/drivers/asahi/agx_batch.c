@@ -535,6 +535,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->initialized = false;
    batch->native_rejected = false;
    batch->compute_dropped = false;
+   batch->render_dropped = false;
    batch->draws_refused = 0;
    batch->draws = 0;
    batch->g17g_prims = 0;
@@ -609,7 +610,7 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
                 (ts->comp_end - ts->comp_start) * 1e6 / hz);
    }
 
-   if (batch->vdm.bo && ts->frag_end > ts->vtx_start) {
+   if (batch->vdm.bo && !batch->render_dropped && ts->frag_end > ts->vtx_start) {
       char fmts[160] = "";
       for (unsigned i = 0; i < batch->key.nr_cbufs; i++) {
          const struct pipe_surface *cb = &batch->key.cbufs[i];
@@ -655,7 +656,7 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
             end_ts = MAX2(end_ts, ts->comp_end);
          }
 
-         if (batch->vdm.bo) {
+         if (batch->vdm.bo && !batch->render_dropped) {
             begin_ts = MIN2(begin_ts, ts->vtx_start);
             end_ts = MAX2(end_ts, ts->frag_end);
          }
@@ -1676,7 +1677,7 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
    ctx->batches.query_state[idx].has_cdm =
       !quarantined && batch->cdm.bo && !batch->compute_dropped;
    ctx->batches.query_state[idx].has_vdm =
-      !quarantined && batch->vdm.bo != NULL;
+      !quarantined && batch->vdm.bo && !batch->render_dropped;
    simple_mtx_unlock(&ctx->query_lock);
 }
 
@@ -2196,6 +2197,9 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
          ctx->batch = NULL;
+      batch->compute_dropped = true;
+      batch->render_dropped = true;
+      util_dynarray_clear(&batch->timestamps);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
@@ -2209,11 +2213,12 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * the dispatches. A batch that simply has no draws (an ordinary clear)
     * has no refusals and still submits its render. */
    if (render && batch->draws_refused && !batch->draws &&
-       agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C) {
+       agx_chip_hal300_path(dev->chip)) {
       mesa_loge("aurora: dropping a render whose %u draws were all outside the "
                 "native profile on %s; the batch's compute work still runs",
                 batch->draws_refused, agx_chip_name(dev->chip));
       render = NULL;
+      batch->render_dropped = true;
       /* With no compute either, nothing is left to submit: an empty
        * command buffer is an EINVAL from the M5 kernel. */
       if (!compute)
@@ -2272,6 +2277,9 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
       if (ctx->batch == batch)
          ctx->batch = NULL;
+      batch->compute_dropped = true;
+      batch->render_dropped = true;
+      util_dynarray_clear(&batch->timestamps);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
