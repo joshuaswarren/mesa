@@ -6,6 +6,7 @@
  * Copyright 2018 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "hk_early_reject.h"
 #include "hk_shader.h"
 #include "hk_nir_loop_bound.h"
 #include "hk_compute_pair.h"
@@ -737,36 +738,6 @@ hk_populate_vs_key(struct hk_vs_key *key,
    }
 }
 
-/* AGX3 (native and M5) runs a discarding shader's read-only depth test in the
- * prolog instead (hk_g17p_read_only_early_reject_in()), with the main part's
- * selector off. Whether a draw takes that path is draw-time state; these
- * pipeline states rule it out for every draw. */
-static bool
-hk_g17p_static_no_early_reject(const struct vk_graphics_pipeline_state *state)
-{
-   if (state->ms != NULL &&
-       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
-       state->ms->rasterization_samples > 1)
-      return true;
-
-   const struct vk_depth_stencil_state *ds = state->ds;
-   if (ds == NULL)
-      return false;
-
-   if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&
-       !ds->depth.test_enable)
-      return true;
-   if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) &&
-       ds->depth.write_enable)
-      return true;
-   if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) &&
-       ds->depth.compare_op == VK_COMPARE_OP_ALWAYS)
-      return true;
-   return !BITSET_TEST(state->dynamic,
-                       MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) &&
-          ds->depth.bounds_test.enable;
-}
-
 static void
 hk_populate_fs_key(struct hk_fs_key *key,
                    const struct vk_graphics_pipeline_state *state,
@@ -801,7 +772,10 @@ hk_populate_fs_key(struct hk_fs_key *key,
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE));
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
 
    if (agx_chip_native_agx3(chip) &&
        ((state->ia != NULL &&

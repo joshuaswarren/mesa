@@ -37,6 +37,7 @@
 #include "hk_private.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
+#include "hk_early_reject.h"
 #include "hk_fragment_main_tests.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
@@ -4611,7 +4612,11 @@ hk_bound_fs(struct hk_cmd_buffer *cmd)
           dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
           dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
           dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS,
-          dyn->ds.depth.bounds_test.enable))
+          dyn->ds.depth.bounds_test.enable, dyn->ds.stencil.test_enable,
+          hk_stencil_face_writes(&dyn->ds.stencil.front) ||
+             hk_stencil_face_writes(&dyn->ds.stencil.back),
+          dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
+             dyn->ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS))
       return fs->static_tests_variant;
    return fs;
 }

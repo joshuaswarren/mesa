@@ -63,6 +63,7 @@
 #include "hk_private.h"
 #include "asahi/lib/agx_m5_va.h"
 #include "hk_shader.h"
+#include "hk_early_reject.h"
 #include "hk_partial_mrt_hsr.h"
 #include "hk_pass_merge.h"
 #include "hk_native_write_class.h"
@@ -3864,15 +3865,6 @@ hk_g17p_zls_attachment_none(const VkRenderingAttachmentInfo *att)
           (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
            att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
            att->resolveMode == VK_RESOLVE_MODE_NONE);
-}
-
-static bool
-hk_stencil_face_writes(const struct vk_stencil_test_face_state *face)
-{
-   return face->write_mask &&
-          (face->op.fail != VK_STENCIL_OP_KEEP ||
-           face->op.pass != VK_STENCIL_OP_KEEP ||
-           face->op.depth_fail != VK_STENCIL_OP_KEEP);
 }
 
 static inline void
@@ -14962,11 +14954,10 @@ hk_g17p_read_only_early_reject_in(const struct hk_device *dev,
     * test nor the skipped fragment has a side effect. The all-live prolog
     * also must not inherit an API-mask or cull-distance kill. */
    return hk_g17p_fs_may_read_only_early_reject(dev, fs) &&
-          samples == 1 && in->depth_attachment && dyn->ds.depth.test_enable &&
-          !dyn->ds.depth.write_enable &&
-          dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS &&
-          !dyn->ds.depth.bounds_test.enable &&
-          !(dyn->ds.stencil.test_enable && in->stencil_attachment) &&
+          samples == 1 &&
+          hk_g17p_ds_allows_read_only_early_reject(&dyn->ds,
+                                                   in->depth_attachment,
+                                                   in->stencil_attachment) &&
           !in->occlusion && !in->statistics && !prolog_discards;
 }
 
@@ -16532,7 +16523,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
-       IS_DIRTY(DS_STENCIL_TEST_ENABLE) ||
+       IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
+       IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION) || hk_root_dirty(desc)) {
       /* The main shader must not run tests if another linked part will. */
       bool nontrivial_force_early =
@@ -16631,10 +16623,12 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
-       IS_DIRTY(DS_STENCIL_TEST_ENABLE) ||
+       IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
+       IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION));
 
    if (IS_SHADER_DIRTY(FRAGMENT) || !gfx->fast_link_fs.valid ||
+       gfx->fast_link_fs.shader != fs ||
        (vgt_dirty && hw_vs->info.cull_distance_array_size !=
                         gfx->fast_link_fs.key.prolog.cull_distance_size) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||

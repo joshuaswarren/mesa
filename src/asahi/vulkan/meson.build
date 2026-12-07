@@ -217,6 +217,17 @@ if with_tests
       include_directories : [include_directories('.')]),
     suite : ['asahi'])
 
+  test('hk_early_reject',
+    executable('hk_early_reject_test',
+      files('tests/test-hk-early-reject.c'),
+      include_directories : [
+        include_directories('.'), inc_include, inc_src,
+      ],
+      dependencies : [
+        idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      ]),
+    suite : ['asahi'])
+
   test('hk_partial_mrt_hsr',
     executable('hk_partial_mrt_hsr_test',
       files('tests/test-hk-partial-mrt-hsr.c'),
