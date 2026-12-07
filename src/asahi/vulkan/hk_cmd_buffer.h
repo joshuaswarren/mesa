@@ -4074,8 +4074,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
    } else {
       cs = malloc(sizeof(*cs));
       if (!cs) {
-         if (cmd->vk.record_result == VK_SUCCESS)
-            cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return NULL;
       }
       cs->compute_resources = UTIL_DYNARRAY_INIT;

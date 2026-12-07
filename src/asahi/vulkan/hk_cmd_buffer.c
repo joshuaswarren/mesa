@@ -1541,6 +1541,18 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    return true;
 }
 
+static void
+hk_log_record_error(struct hk_cmd_buffer *cmd)
+{
+   /* vkEndCommandBuffer is where the application learns of a recording
+    * error, long after the command that caused it: name the site. */
+   if (vk_command_buffer_has_error(&cmd->vk) && cmd->vk.record_result_file) {
+      mesa_loge("hk: vkEndCommandBuffer fails with %s, set at %s:%d",
+                vk_Result_to_str(cmd->vk.record_result),
+                cmd->vk.record_result_file, cmd->vk.record_result_line);
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -1556,6 +1568,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       assert(list_is_empty(&cmd->vdm_allocations));
       assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
              cmd->current_cs.cs == NULL && cmd->current_cs.post_gfx == NULL);
+      hk_log_record_error(cmd);
       return vk_command_buffer_end(&cmd->vk);
    }
 
@@ -1649,13 +1662,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
    hk_cmd_print_upload_stats(cmd);
 
-   /* vkEndCommandBuffer is where the application learns of a recording
-    * error, long after the command that caused it: name the site. */
-   if (vk_command_buffer_has_error(&cmd->vk) && cmd->vk.record_result_file) {
-      mesa_loge("hk: vkEndCommandBuffer fails with %s, set at %s:%d",
-                vk_Result_to_str(cmd->vk.record_result),
-                cmd->vk.record_result_file, cmd->vk.record_result_line);
-   }
+   hk_log_record_error(cmd);
 
    VkResult res = vk_command_buffer_end(&cmd->vk);
    if (res == VK_SUCCESS)

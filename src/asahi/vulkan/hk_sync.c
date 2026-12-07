@@ -2713,8 +2713,7 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
 
       struct hk_cs *cs = timestamp_only_stream(cmd, dep);
       if (!cs) {
-         if (cmd->vk.record_result == VK_SUCCESS)
-            cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          break;
       }
       assert(!cs->timestamp.end.handle);
