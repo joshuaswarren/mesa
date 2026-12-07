@@ -2605,17 +2605,19 @@ test_plan_overhead_underflow(void)
    struct hk_sync_queue sq = {0};
    hk_pack_describe_submit(members, device(), &sq, cbs, 2, terminate, false);
 
+   struct hk_pack_run runs[2] = {0};
+   unsigned packed = 99;
+   size_t total = 99;
+#if SIZE_MAX > UINT32_MAX
    /* limits->overhead > UINT32_MAX must not underflow UINT32_MAX - overhead. */
    const struct hk_pack_limits huge_overhead = {
       .max_attachments = 16,
       .overhead = (size_t)UINT32_MAX + 64u,
    };
-   struct hk_pack_run runs[2] = {0};
-   unsigned packed = 99;
-   size_t total = 99;
    T("plan rejects overhead > UINT32_MAX without underflow",
      hk_pack_plan(members, 2, &huge_overhead, runs, &packed, &total) == 0 &&
         packed == 0 && total == 0);
+#endif
 
    /* limits->overhead == UINT32_MAX leaves 0 bytes for stream body. */
    const struct hk_pack_limits max_overhead = {
