@@ -820,6 +820,14 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3)
          continue;
 
+      /* Native AGX3 bf16 narrowing and fused arithmetic take plain 32-bit GPRs
+       * only; never inline raw integer immediates into them. */
+      if (I->op == AGX_OPCODE_F2BF_AGX3 ||
+          I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
+          I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
+          I->op == AGX_OPCODE_FFMA_BF16_AGX3)
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -1253,7 +1261,7 @@ agx_optimizer_f2bf_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    }
 
    if (I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
-       agx_channels(I->dest[0]) != 1 || I->saturate)
+       agx_channels(I->dest[0]) != 1 || I->saturate || I->no_contraction)
       return false;
 
    if (use->nr_dests != 1 || use->nr_srcs != 1 ||
