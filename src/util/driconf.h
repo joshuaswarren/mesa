@@ -567,14 +567,23 @@
 
 
 /**
- * \brief Asahi specific configuration options
+ * \brief Aurora AGX specific configuration options
  */
+#define DRI_CONF_AURORA_NO_FP16(def) \
+   DRI_CONF_OPT_B(aurora_no_fp16, def, \
+                  "Disable 16-bit float support")
+
+#define DRI_CONF_AURORA_HIDE_APPLE_RENDERER(def) \
+   DRI_CONF_OPT_B(aurora_hide_apple_renderer, def, \
+                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation")
+
+/* LEGACY-ASAHI(2027-02-28): keep asahi_* option aliases during the transition. */
 #define DRI_CONF_ASAHI_NO_FP16(def) \
    DRI_CONF_OPT_B(asahi_no_fp16, def, \
-                  "Disable 16-bit float support")
+                  "Disable 16-bit float support (legacy alias for aurora_no_fp16)")
 
 #define DRI_CONF_ASAHI_HIDE_APPLE_RENDERER(def) \
    DRI_CONF_OPT_B(asahi_hide_apple_renderer, def, \
-                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation")
+                  "Omit 'Apple' from the GL renderer string while reporting the actual GPU generation (legacy alias for aurora_hide_apple_renderer)")
 
 #endif

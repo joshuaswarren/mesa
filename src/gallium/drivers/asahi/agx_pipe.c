@@ -4000,11 +4000,14 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
+    * LEGACY-ASAHI(2027-02-28): accept asahi_* driconf names alongside aurora_*.
     */
-   if (driQueryOptionb(config->options, "asahi_no_fp16"))
+   if (driQueryOptionb(config->options, "aurora_no_fp16") ||
+       driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
-   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+   if (driQueryOptionb(config->options, "aurora_hide_apple_renderer") ||
+       driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
       const struct agx_device *dev = &agx_screen->dev;
       snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
                "AGX G%u%c %02X", dev->params.gpu_generation,
