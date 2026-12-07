@@ -52,6 +52,319 @@ staged_sample(uint16_t d)
    return I;
 }
 
+static struct agx3_slot_instr
+ld_uimm(uint16_t d, uint16_t ubase, int32_t off, int32_t span)
+{
+   struct agx3_slot_instr I = ld(d);
+   I.load_order = (struct agx3_slot_load_order){
+      .active = true,
+      .base_is_uniform = true,
+      .base_reg = ubase,
+      .byte_start = off,
+      .byte_end = off + span,
+   };
+   return I;
+}
+
+static struct agx3_slot_instr
+ld_gimm(uint16_t d, uint16_t gbase, int32_t off, int32_t span)
+{
+   struct agx3_slot_instr I = ld(d);
+   I.load_order = (struct agx3_slot_load_order){
+      .active = true,
+      .base_is_uniform = false,
+      .base_reg = gbase,
+      .byte_start = off,
+      .byte_end = off + span,
+   };
+   return I;
+}
+
+static struct agx3_slot_instr
+ld_ureg(uint16_t d, uint16_t ubase, uint16_t idx_reg, uint8_t shift,
+        bool idx_signed, int32_t off, int32_t span)
+{
+   struct agx3_slot_instr I = ld(d);
+   I.load_order = (struct agx3_slot_load_order){
+      .active = true,
+      .base_is_uniform = true,
+      .has_idx_reg = true,
+      .idx_signed = idx_signed,
+      .idx_shift = shift,
+      .base_reg = ubase,
+      .idx_reg = idx_reg,
+      .byte_start = off,
+      .byte_end = off + span,
+   };
+   return I;
+}
+
+static void
+check_load_ordering(void)
+{
+   struct agx3_slot_result r[24];
+
+   /* Ascending disjoint same-base loads (uniform & GPR base, imm & reg idx)
+    * stay in flight together without waits. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld_uimm(10, 0, 0, 16),
+         ld_uimm(12, 0, 16, 16),
+         ld_uimm(14, 0, 32, 4),
+         ld_gimm(16, 40, 0, 4),
+         ld_gimm(18, 40, 4, 4),
+         ld_ureg(20, 8, 60, 2, false, 32, 2),
+         ld_ureg(22, 8, 60, 2, false, 36, 4),
+      };
+      CHECK(agx3_slot_assign(p, 7, 8, r));
+      for (unsigned i = 0; i < 7; ++i)
+         CHECK(r[i].wait_mask == 0);
+   }
+
+   /* Descending same-base pair retires the earlier slot before issuing. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld_uimm(10, 0, 64, 4),
+         ld_uimm(12, 0, 0, 4),
+         alu(14, 10, 12),
+      };
+      CHECK(agx3_slot_assign(p, 3, 8, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+      /* Slot of p[0] was already retired by p[1]; ALU waits only p[1]. */
+      CHECK(r[2].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* Overlapping vector range [0, 16) followed by scalar [4, 8), and equal
+    * offset [0, 4) followed by [0, 4), must both wait. */
+   {
+      struct agx3_slot_instr ov[] = {
+         ld_uimm(10, 0, 0, 16),
+         ld_uimm(12, 0, 4, 4),
+      };
+      CHECK(agx3_slot_assign(ov, 2, 8, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+
+      struct agx3_slot_instr eq[] = {
+         ld_uimm(10, 0, 0, 4),
+         ld_uimm(12, 0, 0, 4),
+      };
+      CHECK(agx3_slot_assign(eq, 2, 8, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+   }
+
+   /* Same base with different dynamic index reg, shift, signedness, or
+    * imm-vs-reg stays in flight without serializing (e.g., vertex attribute
+    * and bone-matrix bursts from a shared buffer base); descending offsets on
+    * the same register index still wait, and different bases never wait. */
+   {
+      struct agx3_slot_instr diff_idx[] = {
+         ld_ureg(10, 0, 60, 2, false, 0, 4),
+         ld_ureg(12, 0, 62, 2, false, 0, 4),
+      };
+      CHECK(agx3_slot_assign(diff_idx, 2, 8, r));
+      CHECK(r[1].wait_mask == 0);
+
+      struct agx3_slot_instr diff_shift[] = {
+         ld_ureg(10, 0, 60, 2, false, 16, 4),
+         ld_ureg(12, 0, 60, 3, false, 0, 4),
+      };
+      CHECK(agx3_slot_assign(diff_shift, 2, 8, r));
+      CHECK(r[1].wait_mask == 0);
+
+      struct agx3_slot_instr diff_sign[] = {
+         ld_ureg(10, 0, 60, 2, false, 16, 4),
+         ld_ureg(12, 0, 60, 2, true, 0, 4),
+      };
+      CHECK(agx3_slot_assign(diff_sign, 2, 8, r));
+      CHECK(r[1].wait_mask == 0);
+
+      struct agx3_slot_instr diff_kind[] = {
+         ld_uimm(10, 0, 16, 4),
+         ld_ureg(12, 0, 60, 2, false, 0, 4),
+      };
+      CHECK(agx3_slot_assign(diff_kind, 2, 8, r));
+      CHECK(r[1].wait_mask == 0);
+
+      struct agx3_slot_instr same_idx_desc[] = {
+         ld_ureg(10, 0, 60, 2, false, 16, 4),
+         ld_ureg(12, 0, 60, 2, false, 0, 4),
+      };
+      CHECK(agx3_slot_assign(same_idx_desc, 2, 8, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+
+      struct agx3_slot_instr diff_base[] = {
+         ld_uimm(10, 0, 64, 4),
+         ld_uimm(12, 4, 0, 4),
+         ld_gimm(14, 0, 0, 4),
+      };
+      CHECK(agx3_slot_assign(diff_base, 3, 8, r));
+      CHECK(r[1].wait_mask == 0 && r[2].wait_mask == 0);
+   }
+
+   /* Multi-slot descending wait: two higher-offset loads on distinct slots
+    * followed by a lower-offset load retires both slots in wait_mask. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld_uimm(10, 0, 16, 4),
+         ld_uimm(12, 0, 32, 4),
+         ld_uimm(14, 0, 0, 4),
+      };
+      CHECK(agx3_slot_assign(p, 3, 8, r));
+      CHECK(r[0].slot != r[1].slot);
+      CHECK(r[1].wait_mask == 0);
+      CHECK(r[2].wait_mask ==
+            ((1u << (r[0].slot - 1)) | (1u << (r[1].slot - 1))));
+   }
+
+   /* Joined loads (>8 in flight sharing join_class=1): slot 1 holds offset 128
+    * (from base 0) joined with offset 0 (from base 8). A later load from base 0
+    * at offset 64 still sees offset 128 on slot 1 and waits on slot 1. */
+   {
+      struct agx3_slot_instr p[10];
+      p[0] = ld_uimm(10, 0, 128, 4);
+      for (unsigned i = 1; i < 8; ++i)
+         p[i] = ld_uimm((uint16_t)(10 + 2 * i), (uint16_t)(4 * i), 0, 4);
+      p[8] = ld_uimm(30, 32, 0, 4); /* wraps and joins slot 1 */
+      p[9] = ld_uimm(32, 0, 64, 4); /* descending vs p[0] on slot 1 */
+      for (unsigned i = 0; i < 10; ++i) {
+         p[i].join_class = 1;
+         p[i].join_limit = 8;
+      }
+      CHECK(agx3_slot_assign(p, 10, 8, r));
+      CHECK(r[0].slot == 1 && r[8].slot == 1 && r[8].wait_mask == 0);
+      CHECK(r[9].wait_mask == (1u << 0));
+   }
+
+   /* Modifying a GPR base or GPR index removes the stale live entry so a load
+    * using the newly-written register does not falsely serialize against the
+    * old pointer/index, while subsequent descending loads using the new
+    * register still wait. */
+   {
+      struct agx3_slot_instr base_mod[] = {
+         ld_gimm(10, 40, 64, 4),
+         mov(42), /* high half of 64-bit GPR base 40..43 */
+         ld_gimm(12, 40, 16, 4),
+         ld_gimm(14, 40, 32, 4),
+         ld_gimm(16, 40, 0, 4),
+      };
+      CHECK(agx3_slot_assign(base_mod, 5, 8, r));
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == 0);
+      CHECK(r[4].wait_mask ==
+            ((1u << (r[2].slot - 1)) | (1u << (r[3].slot - 1))));
+
+      struct agx3_slot_instr idx_mod[] = {
+         ld_ureg(10, 0, 60, 2, false, 64, 4),
+         mov(61), /* high half of 32-bit index GPR 60..61 */
+         ld_ureg(12, 0, 60, 2, false, 16, 4),
+         ld_ureg(14, 0, 60, 2, false, 0, 4),
+      };
+      CHECK(agx3_slot_assign(idx_mod, 4, 8, r));
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == (1u << (r[2].slot - 1)));
+   }
+
+   /* Structured if/else join carries a live higher-offset load into the merge
+    * block so a subsequent lower-offset load waits on it. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         open, ld_uimm(10, 0, 64, 4), other, mov(20), close,
+         ld_uimm(12, 0, 0, 4),
+      };
+      CHECK(agx3_slot_assign(p, 6, 8, r));
+      CHECK(r[5].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* A masked write to an index GPR in the else arm must not erase a live load
+    * carried from the then arm before that slot retires. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         open, ld_ureg(10, 0, 60, 2, false, 64, 4),
+         other, mov(61), ld_ureg(12, 0, 60, 2, false, 0, 4),
+         close,
+      };
+      CHECK(agx3_slot_assign(p, 6, 8, r));
+      CHECK(r[4].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* Loop break join carries a live higher-offset load out to the loop pop. */
+   {
+      struct agx3_slot_instr push = st(0), brk = st(0), back = st(0),
+                             pop = st(0);
+      push.cf_push = 1;
+      push.cf_loop = true;
+      brk.cf_break = 1;
+      back.cf = AGX3_SLOT_CF_DRAIN;
+      pop.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         push, ld_uimm(10, 0, 64, 4), brk, back, pop, ld_uimm(12, 0, 0, 4),
+      };
+      CHECK(agx3_slot_assign(p, 6, 8, r));
+      CHECK(r[5].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* Overflow (>AGX3_SLOT_MAX_LOADS distinct entries joined onto one slot via
+    * if/else arms) fails safe and waits on the overflowed slot. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr p[20];
+      unsigned n = 0;
+      p[n++] = open;
+      for (unsigned i = 0; i < 5; ++i) {
+         p[n] = ld_uimm((uint16_t)(10 + 2 * i), (uint16_t)(4 * i), 0, 4);
+         p[n].preferred_slot = 1;
+         p[n].join_class = 1;
+         p[n].join_limit = 8;
+         n++;
+      }
+      p[n++] = other;
+      /* Retire slot 1 in the else arm before issuing 5 distinct bases on slot
+       * 1; joining then (5 bases) and else (5 bases) puts 10 > 8 on slot 1. */
+      p[n++] = alu(60, 10, 10);
+      for (unsigned i = 5; i < 10; ++i) {
+         p[n] = ld_uimm((uint16_t)(10 + 2 * i), (uint16_t)(4 * i), 0, 4);
+         p[n].preferred_slot = 1;
+         p[n].join_class = 1;
+         p[n].join_limit = 8;
+         n++;
+      }
+      p[n++] = close;
+      /* Unrelated base 80 still waits because slot 1 overflowed (10 > 8). */
+      p[n++] = ld_uimm(40, 80, 0, 4);
+      CHECK(agx3_slot_assign(p, n, 8, r));
+      CHECK(r[n - 1].wait_mask == (1u << 0));
+   }
+
+   /* Malformed load_order descriptors are rejected. */
+   {
+      struct agx3_slot_instr bad_sync = mov(10);
+      bad_sync.load_order.active = true;
+      bad_sync.load_order.base_is_uniform = true;
+      bad_sync.load_order.byte_end = 4;
+      CHECK(!agx3_slot_assign(&bad_sync, 1, 8, r));
+
+      struct agx3_slot_instr bad_range = ld_uimm(10, 0, 4, 0);
+      CHECK(!agx3_slot_assign(&bad_range, 1, 8, r));
+
+      struct agx3_slot_instr bad_gpr = ld_gimm(10, 254, 0, 4);
+      CHECK(!agx3_slot_assign(&bad_gpr, 1, 8, r));
+   }
+}
+
 static void
 check_sample_runs(void)
 {
@@ -1444,6 +1757,8 @@ int main(void)
       CHECK(agx3_slot_assign(adj.instrs, 2, 6, adj.out));
       CHECK(adj.out[0].slot == 1 && adj.out[1].wait_mask == 1);
    }
+
+   check_load_ordering();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

@@ -91,6 +91,30 @@ enum agx3_slot_cf {
  * earlier one left in flight.
  */
 
+/* Address ordering metadata for an AGX3 non-coherent device load.
+ *
+ * Issuing two non-coherent device loads from the same base and index while
+ * the first is still in flight in descending or overlapping byte order can
+ * return stale data on AGX3. Track live non-coherent loads per scoreboard
+ * slot; a later load retires any still-pending slot that has overflowed its
+ * tracking cap or holds a live load with the same base (uniform or unmodified
+ * 64-bit GPR pair) and same index (both immediate, or same unmodified 32-bit
+ * index GPR, scale, and signedness) whose exclusive end byte is > the later
+ * load's start byte. Loads with distinct bases or distinct dynamic index
+ * registers stay in flight without serializing.
+ */
+struct agx3_slot_load_order {
+   bool active;
+   bool base_is_uniform;
+   bool has_idx_reg;
+   bool idx_signed;
+   uint8_t idx_shift;
+   uint16_t base_reg;
+   uint16_t idx_reg;
+   int32_t byte_start;
+   int32_t byte_end;
+};
+
 struct agx3_slot_instr {
    bool is_async;   /* produces a scoreboard-tracked result */
    bool drain;      /* retire preceding async operations before a fence */
@@ -146,6 +170,7 @@ struct agx3_slot_instr {
    uint8_t join_class;
    uint8_t join_limit;
    bool prefer_join;
+   struct agx3_slot_load_order load_order;
 };
 
 struct agx3_slot_result {
