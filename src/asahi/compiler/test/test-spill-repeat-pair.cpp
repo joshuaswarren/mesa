@@ -478,6 +478,55 @@ TEST_F(SpillRepeatPair, RepeatReloadEvictsUnusedRematForTempRoom)
    EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
 }
 
+/* When a repeat reload fails only for temporary room and no unused remat value
+ * is available, evicting a far-next-use value that is already in S frees
+ * temporary room at zero spill-store cost and avoids spilling the repeated
+ * value to scratch. */
+TEST_F(SpillRepeatPair, RepeatReloadEvictsAlreadySpilledForTempRoom)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index t = agx_fmul(b, s, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+   agx_index q[4] = {leaf(4), leaf(5), leaf(6), leaf(7)};
+   agx_index sp = leaf(8);
+
+   agx_unit_test(b, v);
+
+   /* Peak evicts both v and sp (sp enters S) while keeping s, c, q[0..3] (12h). */
+   agx_index peak[2] = {leaf(20), leaf(21)};
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   /* Reload already-spilled `sp` into W right before v's use so W is full
+    * (s+c+q[0..3]+sp+v = 16h -> room = 0) with no remat values in W. */
+   agx_unit_test(b, sp);
+
+   agx_unit_test(b, v);
+
+   /* Keep sp's next use >= 16 cycles away so clean eviction is worthwhile. */
+   for (unsigned r = 0; r < 4; ++r) {
+      agx_unit_test(b, s);
+      agx_unit_test(b, c);
+      for (agx_index x : q)
+         agx_unit_test(b, x);
+   }
+   agx_unit_test(b, sp);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   /* Only `sp` spills to scratch; `v` repeats via fmul + ffma. */
+   counts n = count();
+   EXPECT_EQ(n.stores, 1u);
+   EXPECT_EQ(n.fmul, 2u);
+   EXPECT_EQ(n.ffma, 2u);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+}
+
 /* When two repeated reloads for the same instruction depend on each other,
  * emit them in topological order (w before v) so neither falls back to scratch.
  */
