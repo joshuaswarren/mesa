@@ -1916,3 +1916,22 @@ TEST_F(SpillRepeatPair, RepeatsSplitOfRepeatableAlu)
    EXPECT_EQ(n.stores, 0u);
    EXPECT_EQ(n.fills, 0u);
 }
+
+/* Pure unary transcendentals (rsqrt, exp2, etc.) can be repeated inside a
+ * spill reload DAG just like log2, avoiding scratch spills for normalized
+ * vectors and lighting terms derived from rsqrt(dot). */
+TEST_F(SpillRepeatPair, RepeatsRsqrtAndExp2Operands)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index inv = agx_rsqrt(b, s);
+   agx_index e = agx_exp2(b, c);
+   agx_index v = agx_ffma(b, inv, u(2), e);
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+
+   use_after_peak(v, s, c, q, 3, 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
