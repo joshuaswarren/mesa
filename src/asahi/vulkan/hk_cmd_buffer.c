@@ -2161,33 +2161,37 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs = cmd->current_cs.cs;
    }
    const bool alias_scope = hk_cmd_alias_scope(cmd);
-   const bool weak_only =
-      HK_PERF(dev, WEAKBARRIER) ||
-      (agx_chip_is_agx3_single_die(dev->dev.chip) &&
-       !hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   const bool no_cache_flush =
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
+      !hk_dependency_needs_cache_flush(cmd, pDependencyInfo);
+   const bool weak_only = HK_PERF(dev, WEAKBARRIER) || no_cache_flush;
    const bool xfer_forgets_to_gfx =
       (src_kinds & HK_SYNC_XFER) &&
       (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool weak_scope_ok =
-      !HK_PERF(dev, WEAKBARRIER)
+      no_cache_flush
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) && dst_kinds &&
             !xfer_forgets_to_gfx)
          : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
-   if (cs && weak_only && !alias_scope && weak_scope_ok &&
+   const bool weak_alias_ok = !alias_scope || no_cache_flush;
+   if (cs && weak_only && weak_alias_ok && weak_scope_ok &&
        !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
-        !hk_cdm_visibility_flush_needed(dev, cs, alias_scope))) {
+        !hk_cdm_visibility_flush_needed(dev, cs,
+                                        no_cache_flush ? false : alias_scope))) {
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR or when testing
-       * ordering-only compute barriers. Where a later host import could alias,
-       * the record is a patch site like any other. */
+       * ordering-only compute barriers. Pure execution/WAR barriers have no
+       * write availability or read visibility accesses even under VA aliasing,
+       * so they need neither memory scope now nor a later alias patch site. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      hk_cdm_note_alias_site(cmd, cs);
+      if (!no_cache_flush)
+         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&

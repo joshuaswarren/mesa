@@ -794,6 +794,118 @@ test_agx3_war_and_layout_barrier_flushes(void)
       hk_CmdPipelineBarrier2(cb, &xfer_gfx_dep);
       assert(f.cs.strong_flush_end != NULL);
 
+      /* 10. Dynamic host-alias tracking: a pure WAR barrier with alias_live==0
+       * records no alias patch site (it has no writes to make available even if
+       * an alias is imported later), whereas HK_PERF_WEAKBARRIER on a RAW
+       * barrier still records one. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      util_dynarray_clear(&f.cmd.alias_sites);
+      f.cs.alias_sites = 0;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cmd.alias_sites.size == 0 && f.cs.alias_sites == 0);
+
+      VkMemoryBarrier2 cs_raw = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      };
+      const VkDependencyInfo cs_raw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_raw,
+      };
+      f.dev.perftest |= HK_PERF_WEAKBARRIER;
+      agx3_reset_cs_with_weak_barrier(&f);
+      util_dynarray_clear(&f.cmd.alias_sites);
+      f.cs.alias_sites = 0;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cmd.alias_sites.size > 0 && f.cs.alias_sites == 1);
+      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
+      f.dev.host_alias.dynamic = false;
+
+      /* 11. Active VA aliasing (alias_live > 0): pure WAR/execution barriers
+       * still keep the weak ordering tail and never upgrade an existing
+       * non-memory-scoped strong flush, while RAW, WAW, visibility-only, QFOT,
+       * xfer-to-gfx, and HK_PERF_WEAKBARRIER RAW barriers still take memory
+       * scope on VA-tagged chips. */
+      const bool expect_mem_scope =
+         hk_va_tagged_caches(chips[ci].chip) &&
+         hk_cdm_memory_scope_form(&f.dev);
+      p_atomic_set(&f.dev.alias_live, 1);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &all_war_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+
+      /* Existing non-memory strong flush is not upgraded by a pure WAR. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == NULL);
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(f.cs.stats.flushes == 1);
+
+      /* Safety under alias_live > 0: RAW, WAW, visibility-only, QFOT, and
+       * pending xfer-to-gfx MUST emit a strong (memory-scoped where applicable)
+       * flush. */
+      const VkDependencyInfo *must_flush[] = {
+         &raw_dep,
+         &waw_dep,
+         &vis_dep,
+         &qf_dep,
+      };
+      for (unsigned mi = 0; mi < ARRAY_SIZE(must_flush); ++mi) {
+         agx3_reset_cs_with_weak_barrier(&f);
+         hk_CmdPipelineBarrier2(cb, must_flush[mi]);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
+      }
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.sync.xfer_any = &f.cs;
+      hk_CmdPipelineBarrier2(cb, &xfer_gfx_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
+
+      /* HK_PERF_WEAKBARRIER still obeys !alias_scope on RAW barriers, while
+       * pure cross-stage WAR barriers stay weak even with WEAKBARRIER set. */
+      f.dev.perftest |= HK_PERF_WEAKBARRIER;
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      if (hk_va_tagged_caches(chips[ci].chip)) {
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
+      } else {
+         assert(f.cs.strong_flush_end == NULL);
+      }
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &all_war_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
+      p_atomic_set(&f.dev.alias_live, 0);
+
       util_dynarray_fini(&f.cmd.alias_sites);
       fixture_fini(&f);
    }
