@@ -640,8 +640,9 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
    return true;
 }
 
-#define AGX_REMAT_TREE_MAX_ALU 4
-#define AGX_REPEAT_DAG_MAX     8
+#define AGX_REMAT_TREE_MAX_ALU   4
+#define AGX_REPEAT_DAG_MAX       8
+#define AGX_REPEAT_DAG_MAX_LOADS 3
 
 struct repeat_plan {
    /* Repeatable DAG in topological order (root last). Each node in tree[] is
@@ -679,10 +680,11 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
    const bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
    if (is_load) {
       int16_t off;
-      /* Keep at most one reorderable device_load per repeated reload DAG, and
-       * inside loops only repeat a direct root load whose address operands are
-       * already resident or rematerializable. */
-      if ((in_loop && !is_root) || *n_loads >= 1 ||
+      /* Allow up to AGX_REPEAT_DAG_MAX_LOADS reorderable device_loads outside
+       * loops (e.g. a 64-bit descriptor load pair collected into a dependent
+       * device_load). Inside loops, still allow only a direct root load whose
+       * address operands are already resident or rematerializable. */
+      if ((in_loop && !is_root) || *n_loads >= AGX_REPEAT_DAG_MAX_LOADS ||
           !I->memory_can_reorder || I->memory_is_packed ||
           ctx->shader->uniforms_written ||
           !remat_load_offset(I, ctx->repeat_comp[node], &off))

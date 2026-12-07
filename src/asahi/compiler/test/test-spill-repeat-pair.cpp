@@ -1237,33 +1237,84 @@ TEST_F(SpillRepeatPair, RepeatsDeviceLoadOverCollectBaseAndIcmpselIndex)
    EXPECT_EQ(loads, 2u);
 }
 
-/* A repeat DAG allows at most one reorderable device_load so reloading a single
- * value cannot fan out into multiple memory transactions. */
-TEST_F(SpillRepeatPair, RejectsSecondDeviceLoadInRepeatDag)
+/* Outside loops, a repeat DAG allows up to AGX_REPEAT_DAG_MAX_LOADS (3)
+ * reorderable device_loads (covering a 64-bit descriptor load pair collected
+ * into a dependent device_load) and rejects a fourth load. */
+TEST_F(SpillRepeatPair, RepeatsThreeReorderableLoadsOutsideLoop)
 {
-   agx_index s = leaf(0), c = leaf(1);
-   agx_index ld0 = agx_temp(b->shader, AGX_SIZE_32);
-   agx_instr *l0 = agx_device_load_to(b, ld0, agx_uniform(0, AGX_SIZE_64),
+   agx_index ld_lo = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *l0 = agx_device_load_to(b, ld_lo, agx_uniform(0, AGX_SIZE_64),
                                       agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
                                       false);
    l0->memory_can_reorder = true;
 
-   agx_index ld1 = agx_temp(b->shader, AGX_SIZE_32);
-   agx_instr *l1 = agx_device_load_to(b, ld1, agx_uniform(0, AGX_SIZE_64),
+   agx_index ld_hi = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *l1 = agx_device_load_to(b, ld_hi, agx_uniform(0, AGX_SIZE_64),
                                       agx_immediate(4), AGX_FORMAT_I32, 0x1, 0,
                                       false);
    l1->memory_can_reorder = true;
 
-   agx_index v = agx_fadd(b, ld0, ld1);
-   agx_index q[3];
-   for (unsigned i = 0; i < 3; ++i)
-      q[i] = leaf(4 + i);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = ld_lo;
+   col->src[1] = ld_hi;
 
-   /* Keep original loads live before the peak so repeating v would require
-    * emitting two new device_loads. */
-   agx_unit_test(b, ld0);
-   agx_unit_test(b, ld1);
-   use_after_peak(v, s, c, q, 3, 3);
+   agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *l2 = agx_device_load_to(b, v, base, agx_immediate(0),
+                                      AGX_FORMAT_I32, 0x1, 0, false);
+   l2->memory_can_reorder = true;
+
+   /* Keep v live across a pressure spike while evicting ld_lo/ld_hi/base, and
+    * leave 8h room at reload for base(4h)+ld_lo/ld_hi(2h)+v(2h). */
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+   agx_unit_test(b, ld_lo);
+   agx_unit_test(b, ld_hi);
+   agx_unit_test(b, v);
+
+   agx_index peak[5] = {leaf(20), leaf(21), leaf(22), leaf(23), leaf(24)};
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   agx_unit_test(b, v);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 6u);
+}
+
+TEST_F(SpillRepeatPair, RejectsFourthDeviceLoadInRepeatDag)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index ld[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      ld[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *l = agx_device_load_to(b, ld[i], agx_uniform(0, AGX_SIZE_64),
+                                        agx_immediate(i * 4), AGX_FORMAT_I32,
+                                        0x1, 0, false);
+      l->memory_can_reorder = true;
+      agx_unit_test(b, ld[i]);
+   }
+
+   /* 7-op DAG (<= AGX_REPEAT_DAG_MAX = 8), exceeding 3 device_loads. */
+   agx_index a0 = agx_fadd(b, ld[0], ld[1]);
+   agx_index a1 = agx_fadd(b, ld[2], ld[3]);
+   agx_index v = agx_fadd(b, a0, a1);
+   agx_index q[2] = {leaf(4), leaf(5)};
+
+   use_after_peak(v, s, c, q, 2, 4);
    spill();
 
    counts n = count();
@@ -1275,7 +1326,7 @@ TEST_F(SpillRepeatPair, RejectsSecondDeviceLoadInRepeatDag)
       if (I->op == AGX_OPCODE_DEVICE_LOAD)
          loads++;
    }
-   EXPECT_EQ(loads, 2u);
+   EXPECT_EQ(loads, 4u);
 }
 
 /* Inside a loop, a repeat DAG must not pull a nested device_load into the loop
