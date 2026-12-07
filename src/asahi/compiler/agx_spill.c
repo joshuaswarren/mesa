@@ -2490,10 +2490,19 @@ compute_w_entry(struct spill_ctx *ctx)
             continue;
 
          unsigned v = src.value;
-         for (unsigned i = 0; i < sp->nW_exit; ++i) {
-            if (sp->W_exit[i] == v) {
-               found = true;
-               break;
+         /* A source-free rematerializable value (immediate, read-only uniform,
+          * or system register) is never spilled to memory: materializing it
+          * along the incoming edge into the phi's register costs zero memory
+          * traffic, so missing from pred->W_exit must not force the whole phi
+          * into scratch. */
+         if (ctx->remat[v]) {
+            found = true;
+         } else {
+            for (unsigned i = 0; i < sp->nW_exit; ++i) {
+               if (sp->W_exit[i] == v) {
+                  found = true;
+                  break;
+               }
             }
          }
 
