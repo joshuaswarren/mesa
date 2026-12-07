@@ -79,6 +79,15 @@ hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
  * pair this with stream-level image tracking before narrowing the CDM barrier. */
 bool hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
 
+/* Broader stage variant for open AGX3 single-die compute streams: admits
+ * barriers whose stages include COMPUTE_SHADER (and optionally graphics shader
+ * stages, which run on VDM and remain ordered via hk_sync) and whose access
+ * masks contain only SHADER_STORAGE_READ / SHADER_STORAGE_WRITE bits, while
+ * rejecting broad SHADER_READ / SHADER_WRITE, uniform/sampled/transfer/indirect/
+ * host accesses, non-NULL pNext, non-zero dependencyFlags, image barriers, and
+ * queue-family ownership transfers. */
+bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
+
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 
 bool hk_barrier_image_may_alias(VkImageCreateFlags2KHR flags,
