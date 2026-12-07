@@ -1719,3 +1719,144 @@ TEST_F(SpillRepeatPair, EdgeReloadClearsGprPhiSourceFromEdgeRegs)
    EXPECT_EQ(other_fadd, 0u);
    EXPECT_EQ(join2_fadd, 0u);
 }
+
+/* On a merge edge where W_entry(join) fills all k registers, deferring a
+ * non-repeatable sibling fill frees its register as temporary room so a
+ * 2-op repeatable reload can recompute instead of spilling and filling. */
+TEST_F(SpillRepeatPair, EdgeReloadUsesUnemittedSiblingRoom)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index t = agx_fmul(b, s, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+   agx_index other = leaf(4);
+   agx_index keep[4];
+   for (unsigned i = 0; i < 4; ++i)
+      keep[i] = leaf(5 + i);
+
+   /* left keeps s, c, keep[0..3] (12 halves) and evicts t, v, other. */
+   b->cursor = agx_after_block(left);
+   agx_index spike[2] = {leaf(20), leaf(21)};
+   for (agx_index p : spike)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* right keeps all 8 values (16 halves == k) in registers. */
+   b->cursor = agx_after_block(right);
+   agx_unit_test(b, other);
+   agx_unit_test(b, v);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* join reads all 8 values immediately so W_entry(join) fills all 16 halves. */
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, other);
+   agx_unit_test(b, v);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   spill();
+
+   unsigned left_fills = 0, left_fmul = 0, left_ffma = 0;
+   int fill_pos = -1, ffma_pos = -1, pos = 0;
+   agx_foreach_instr_in_block(left, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory) {
+         left_fills++;
+         fill_pos = pos;
+      }
+      if (I->op == AGX_OPCODE_FMUL)
+         left_fmul++;
+      if (I->op == AGX_OPCODE_FFMA) {
+         left_ffma++;
+         ffma_pos = pos;
+      }
+      pos++;
+   }
+   EXPECT_EQ(left_fills, 1u);
+   EXPECT_EQ(left_fmul, 1u);
+   EXPECT_EQ(left_ffma, 1u);
+   EXPECT_GE(ffma_pos, 0);
+   EXPECT_LT(ffma_pos, fill_pos);
+}
+
+/* On a full-k merge edge where both an unrelated fill and a prerequisite fill
+ * `a` for a 2-op repeatable reload `v` are missing, emit `a` before the
+ * unrelated fill so `v` can still repeat while the unrelated fill's register
+ * remains free as temporary room. */
+TEST_F(SpillRepeatPair, EdgeReloadEmitsPrerequisiteBeforeUnrelatedFill)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index unrelated = leaf(0);
+   agx_index a = leaf(1);
+   agx_index t = agx_fmul(b, a, u(2));
+   agx_index v = agx_fadd(b, t, u(3));
+   agx_index keep[5];
+   for (unsigned i = 0; i < 5; ++i)
+      keep[i] = leaf(4 + i);
+
+   /* left keeps keep[0..4] (10 halves) and evicts unrelated, a, t, v. */
+   b->cursor = agx_after_block(left);
+   agx_index spike[3] = {leaf(20), leaf(21), leaf(22)};
+   for (agx_index p : spike)
+      agx_unit_test(b, p);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* right keeps all 8 values (16 halves == k) in registers. */
+   b->cursor = agx_after_block(right);
+   agx_unit_test(b, unrelated);
+   agx_unit_test(b, a);
+   agx_unit_test(b, v);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* join reads all 8 values immediately so W_entry(join) fills all 16 halves. */
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, unrelated);
+   agx_unit_test(b, a);
+   agx_unit_test(b, v);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+
+   spill();
+
+   unsigned left_fills = 0, left_fmul = 0, left_fadd = 0;
+   agx_foreach_instr_in_block(left, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         left_fills++;
+      if (I->op == AGX_OPCODE_FMUL)
+         left_fmul++;
+      if (I->op == AGX_OPCODE_FADD)
+         left_fadd++;
+   }
+   EXPECT_EQ(left_fills, 2u);
+   EXPECT_EQ(left_fmul, 1u);
+   EXPECT_EQ(left_fadd, 1u);
+}

@@ -1560,6 +1560,60 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    }
 }
 
+/* Whether any still-pending repeatable edge reload transitively depends on
+ * `cand` through its repeat DAG (within AGX_REPEAT_DAG_MAX nodes). Used to
+ * schedule prerequisite non-repeatable/remat reloads before unrelated fills
+ * consume edge room.
+ */
+static bool
+pending_repeat_needs_node(const struct spill_ctx *ctx, unsigned cand,
+                          const BITSET_WORD *edge_regs,
+                          const unsigned *pending, const bool *done,
+                          unsigned n_pending)
+{
+   for (unsigned m = 0; m < n_pending; ++m) {
+      if (done[m])
+         continue;
+      unsigned root = pending[m];
+      if (root == cand || ctx->remat[root] || !ctx->repeat[root])
+         continue;
+
+      unsigned stack[AGX_REPEAT_DAG_MAX];
+      unsigned visited[AGX_REPEAT_DAG_MAX];
+      unsigned sp = 0, nv = 0;
+      stack[sp++] = root;
+      visited[nv++] = root;
+
+      while (sp > 0) {
+         unsigned u = stack[--sp];
+         const agx_instr *U = ctx->repeat[u];
+         if (!U)
+            continue;
+         agx_foreach_ssa_src(U, src) {
+            unsigned v = U->src[src].value;
+            if (v == cand)
+               return true;
+            if (v >= ctx->n || BITSET_TEST(edge_regs, v) || ctx->remat[v] ||
+                !ctx->repeat[v])
+               continue;
+            bool seen = false;
+            for (unsigned j = 0; j < nv; ++j) {
+               if (visited[j] == v) {
+                  seen = true;
+                  break;
+               }
+            }
+            if (!seen && nv < ARRAY_SIZE(visited)) {
+               visited[nv++] = v;
+               stack[sp++] = v;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 /*
  * Insert coupling code on block boundaries. This must ensure:
  *
@@ -1604,22 +1658,20 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
 
    unsigned s = agx_predecessor_index(succ, pred);
 
-   /* Values in registers on both sides of the edge, where a reload may read
-    * them without extending their live ranges. Also track the exact set of
-    * GPRs live out of pred across edge reloads so direct GPR sources on
-    * spilled phis never push edge demand past ctx->k.
+   /* Values live in GPRs across the edge reload sequence (entry values in W,
+    * GPR phi sources, and direct-GPR spilled-phi sources). Track edge_regs as
+    * the subset already resident in GPRs right now (starting with those in
+    * pred_W), so repeatable reloads can read them without extending live ranges
+    * and use not-yet-emitted sibling reload registers as temporary DAG room.
     */
-   unsigned entry_size = 0;
    unsigned edge_live_size = 0;
    for (unsigned j = 0; j < ss->nW_entry; ++j) {
       unsigned v = ss->W_entry[j];
-      unsigned sz = node_size(ctx, v);
-      entry_size += sz;
-      if (BITSET_TEST(pred_W, v))
-         BITSET_SET(edge_regs, v);
       if (!BITSET_TEST(phi_raw_dests, v)) {
          BITSET_SET(edge_live_gpr, v);
-         edge_live_size += sz;
+         edge_live_size += node_size(ctx, v);
+         if (BITSET_TEST(pred_W, v))
+            BITSET_SET(edge_regs, v);
       }
    }
 
@@ -1634,6 +1686,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          BITSET_SET(edge_live_gpr, v);
          edge_live_size += node_size(ctx, v);
       }
+      if (BITSET_TEST(pred_W, v))
+         BITSET_SET(edge_regs, v);
    }
 
    agx_foreach_phi_in_block(succ, I) {
@@ -1747,6 +1801,7 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
             BITSET_SET(edge_live_gpr, src_node);
             edge_live_size += extra_gpr;
          }
+         BITSET_SET(edge_regs, src_node);
          record_spill(ctx);
          continue;
       }
@@ -1791,6 +1846,15 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       break;
    }
 
+   /* Use a single forward-advancing edge builder so edge spills always precede
+    * edge reloads (freeing spilled-only pred_W values on succ-entry edges
+    * before reloads run) and reloads stay in emission order. Initialize lazily
+    * so no-op edges never touch agx_edge_to_block().
+    */
+   agx_block *edge_block = NULL;
+   bool eb_init = false;
+   agx_builder eb;
+
    /* Anything assumed to be spilled at the start of succ must be spilled along
     * all edges.
     */
@@ -1798,29 +1862,28 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       unsigned v = ss->S_entry[i];
 
       /* We handle spilling phi destinations separately */
-      if (BITSET_TEST(pred_S, v) || BITSET_TEST(phi_any_dests, v))
+      if (BITSET_TEST(pred_S, v) || BITSET_TEST(phi_any_dests, v) ||
+          ctx->remat[v])
          continue;
 
-      agx_builder b = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
-      insert_spill(&b, ctx, v);
+      if (!eb_init) {
+         edge_block = agx_edge_to_block(pred, succ);
+         eb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
+         eb_init = true;
+      }
+      insert_spill(&eb, ctx, v);
    }
 
-   const unsigned edge_demand = MAX2(entry_size, edge_live_size);
-   const unsigned room = edge_demand < ctx->k ? ctx->k - edge_demand : 0;
-
    /* Variables in W at the start of succ and GPR phi sources must be defined
-    * along the edge. Use a single forward-advancing builder so reloads stay in
-    * emission order, emit non-repeatable fills and remats into edge_regs first,
-    * then iteratively schedule repeated reloads as their operands become
-    * resident in edge_regs.
+    * along the edge. Collect all pending reloads first so each repeatable
+    * reload sees the exact live register demand before unemitted sibling
+    * reloads occupy registers, and schedule prerequisite non-repeatable/remat
+    * reloads ahead of unrelated fills.
     */
    {
-      bool rb_init = false;
-      bool reload_in_loop = false;
-      agx_builder rb;
-
       unsigned pending[AGX_NUM_REGS];
       unsigned n_pending = 0;
+      unsigned cur_live_size = edge_live_size;
 
       for (unsigned i = 0; i < ss->nW_entry; ++i) {
          unsigned node = ss->W_entry[i];
@@ -1830,20 +1893,19 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          if (BITSET_TEST(pred_W, node) || BITSET_TEST(phi_raw_dests, node))
             continue;
 
-         if (!rb_init) {
-            agx_block *reload_block = agx_edge_to_block(pred, succ);
-            reload_in_loop = spill_block(ctx, reload_block)->in_loop;
-            rb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
-            rb_init = true;
+         if (!eb_init) {
+            edge_block = agx_edge_to_block(pred, succ);
+            eb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
+            eb_init = true;
          }
 
-         if (ctx->remat[node] || !ctx->repeat[node] ||
-             n_pending >= ARRAY_SIZE(pending)) {
-            struct repeat_plan plan = {0};
-            insert_reload_at(&rb, ctx, node, false, &plan);
-            BITSET_SET(edge_regs, node);
-         } else {
+         if (n_pending < ARRAY_SIZE(pending)) {
             pending[n_pending++] = node;
+            cur_live_size -= node_size(ctx, node);
+         } else {
+            struct repeat_plan plan = {0};
+            insert_reload_at(&eb, ctx, node, false, &plan);
+            BITSET_SET(edge_regs, node);
          }
       }
 
@@ -1885,66 +1947,140 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
             if (dup)
                continue;
 
-            if (!rb_init) {
-               agx_block *reload_block = agx_edge_to_block(pred, succ);
-               reload_in_loop = spill_block(ctx, reload_block)->in_loop;
-               rb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
-               rb_init = true;
+            if (!eb_init) {
+               edge_block = agx_edge_to_block(pred, succ);
+               eb = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
+               eb_init = true;
             }
 
-            if (ctx->remat[node] || !ctx->repeat[node] ||
-                n_pending >= ARRAY_SIZE(pending)) {
-               struct repeat_plan plan = {0};
-               insert_reload_at(&rb, ctx, node, false, &plan);
-               BITSET_SET(edge_regs, node);
-            } else {
+            if (n_pending < ARRAY_SIZE(pending)) {
                pending[n_pending++] = node;
+               cur_live_size -= node_size(ctx, node);
+            } else {
+               struct repeat_plan plan = {0};
+               insert_reload_at(&eb, ctx, node, false, &plan);
+               BITSET_SET(edge_regs, node);
             }
          }
       }
 
-      bool done[AGX_NUM_REGS] = {false};
-      bool progress = true;
-      while (progress) {
-         progress = false;
-         for (unsigned k = 0; k < n_pending; ++k) {
-            if (done[k])
-               continue;
-            struct repeat_plan plan;
-            if (can_reload_by_repeat(ctx, pending[k], edge_regs, room,
-                                     reload_in_loop, &plan)) {
-               insert_reload_at(&rb, ctx, pending[k], true, &plan);
-               BITSET_SET(edge_regs, pending[k]);
-               done[k] = true;
-               progress = true;
-            }
-         }
-      }
-
-      for (unsigned k = 0; k < n_pending; ++k) {
-         if (done[k])
-            continue;
-         struct repeat_plan plan = {0};
-         insert_reload_at(&rb, ctx, pending[k], false, &plan);
-         BITSET_SET(edge_regs, pending[k]);
-
-         bool more = true;
-         while (more) {
-            more = false;
-            for (unsigned m = k + 1; m < n_pending; ++m) {
-               if (done[m])
+      /* When inserting at pred's logical end, any SSA sources consumed by
+       * control-flow terminators after the logical end remain live across the
+       * edge reloads and must be counted against available temporary room.
+       */
+      unsigned cf_extra_size = 0;
+      if (n_pending > 0 && edge_block == pred) {
+         unsigned cf_seen[AGX_MAX_NORMAL_SOURCES * 2];
+         unsigned n_cf_seen = 0;
+         agx_foreach_instr_in_block_rev(pred, I) {
+            if (!instr_after_logical_end(I))
+               break;
+            agx_foreach_ssa_src(I, s_cf) {
+               unsigned v = I->src[s_cf].value;
+               if (v >= ctx->n || BITSET_TEST(edge_live_gpr, v))
                   continue;
-               struct repeat_plan mplan;
-               if (can_reload_by_repeat(ctx, pending[m], edge_regs, room,
-                                        reload_in_loop, &mplan)) {
-                  insert_reload_at(&rb, ctx, pending[m], true, &mplan);
-                  BITSET_SET(edge_regs, pending[m]);
-                  done[m] = true;
-                  more = true;
+               bool dup = false;
+               for (unsigned c = 0; c < n_cf_seen; ++c) {
+                  if (cf_seen[c] == v) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup) {
+                  if (n_cf_seen < ARRAY_SIZE(cf_seen))
+                     cf_seen[n_cf_seen++] = v;
+                  cf_extra_size += node_size(ctx, v);
                }
             }
          }
+         cur_live_size += cf_extra_size;
       }
+
+      const bool reload_in_loop =
+         n_pending > 0 ? spill_block(ctx, edge_block)->in_loop : false;
+
+      bool done[AGX_NUM_REGS] = {false};
+      unsigned n_emitted = 0;
+      while (n_emitted < n_pending) {
+         /* 1. Schedule any ready repeatable reload using the exact temporary
+          * room left by unemitted sibling reloads, preferring plans that do
+          * not duplicate another unemitted sibling reload. */
+         bool progress = false;
+         for (unsigned pass = 0; pass < 2 && !progress; ++pass) {
+            for (unsigned k = 0; k < n_pending; ++k) {
+               if (done[k])
+                  continue;
+               unsigned node = pending[k];
+               if (ctx->remat[node] || !ctx->repeat[node])
+                  continue;
+               const unsigned rsz = node_size(ctx, node);
+               const unsigned cur_room =
+                  cur_live_size + rsz < ctx->k ? ctx->k - (cur_live_size + rsz)
+                                               : 0;
+               struct repeat_plan plan;
+               if (!can_reload_by_repeat(ctx, node, edge_regs, cur_room,
+                                         reload_in_loop, &plan))
+                  continue;
+               if (pass == 0) {
+                  bool dups_sibling = false;
+                  for (unsigned t = 0;
+                       t + 1 < plan.tree_len && !dups_sibling; ++t) {
+                     for (unsigned j = 0; j < n_pending; ++j) {
+                        if (!done[j] && j != k && pending[j] == plan.tree[t]) {
+                           dups_sibling = true;
+                           break;
+                        }
+                     }
+                  }
+                  if (dups_sibling)
+                     continue;
+               }
+               insert_reload_at(&eb, ctx, node, true, &plan);
+               BITSET_SET(edge_regs, node);
+               cur_live_size += rsz;
+               done[k] = true;
+               n_emitted++;
+               progress = true;
+               break;
+            }
+         }
+         if (progress)
+            continue;
+
+         /* 2. Emit one non-repeatable / remat / fallback reload so dependent
+          * repeatable reloads can fire while edge room is still large. Prefer
+          * reloads that transitively feed a remaining repeatable reload
+          * (smallest first), then remaining non-repeatable/remat reloads, then
+          * fallback repeatable reloads. */
+         unsigned pick = n_pending;
+         unsigned best_prio = 4;
+         unsigned best_sz = UINT32_MAX;
+         for (unsigned k = 0; k < n_pending; ++k) {
+            if (done[k])
+               continue;
+            unsigned node = pending[k];
+            const bool is_non_rep = ctx->remat[node] || !ctx->repeat[node];
+            const bool feeds = pending_repeat_needs_node(
+               ctx, node, edge_regs, pending, done, n_pending);
+            unsigned prio = feeds ? (is_non_rep ? 0u : 1u)
+                                  : (is_non_rep ? 2u : 3u);
+            unsigned sz = node_size(ctx, node);
+            if (prio < best_prio || (prio == best_prio && sz < best_sz)) {
+               best_prio = prio;
+               best_sz = sz;
+               pick = k;
+            }
+         }
+         assert(pick < n_pending);
+         struct repeat_plan plan = {0};
+         insert_reload_at(&eb, ctx, pending[pick], false, &plan);
+         BITSET_SET(edge_regs, pending[pick]);
+         cur_live_size += node_size(ctx, pending[pick]);
+         done[pick] = true;
+         n_emitted++;
+      }
+
+      assert(cur_live_size == edge_live_size + cf_extra_size);
    }
 
    /* Restore scratch bitsets sparsely for the next edge. */
