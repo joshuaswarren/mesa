@@ -5384,14 +5384,16 @@ void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
 
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 
-/* Initializes the metadata of the compressed storage images a dependency
- * moves out of UNDEFINED, before a shader store can meet stale metadata: by
- * clearing the discarded subresources as their layout transition
- * (brl_sync_transition_begin()). This depends only on the image being
- * compressed for storage, whatever the chip. brl_discard_init_prepare()
- * returns whether the dependency has such an image and takes its first scope;
- * call it before the dependency's hk_sync_barrier(), and
- * brl_discard_init_record() with the returned second scope after it.
+/* Initializes compression metadata during a layout transition
+ * (brl_sync_transition_begin()):
+ *  - compressed storage images moved out of UNDEFINED on chips where storage
+ *    PBEs cannot merge partial writes over stale metadata, and
+ *  - compressed images moved out of ZERO_INITIALIZED_EXT on chips where zeroed
+ *    metadata does not decode as zero (initializing compressed levels to solid
+ *    zero).
+ * brl_discard_init_prepare() returns whether the dependency has such an image
+ * and takes its first scope; call it before the dependency's hk_sync_barrier(),
+ * and brl_discard_init_record() with the returned second scope after it.
  * ax03_src joins the first scope of an AX03 acquire, whose own source stages
  * an ownership transfer ignores: an event wait passes its first scope there
  * when no poll orders the transition after it. */
