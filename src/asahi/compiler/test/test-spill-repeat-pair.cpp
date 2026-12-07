@@ -1571,3 +1571,151 @@ TEST_F(SpillRepeatPair, LoopHeaderKeepsRegisterResidentHeaderPhiUsedAfterExit)
       EXPECT_FALSE(I->dest[0].memory);
    }
 }
+
+/* On a merge edge where both a non-repeatable value `a` and a repeatable value
+ * `v = fadd(a, u(2))` are missing from the predecessor, emit the fill for `a`
+ * first and repeat `v` from the freshly filled `a` instead of spilling and
+ * filling `v` too. */
+TEST_F(SpillRepeatPair, EdgeReloadRepeatsFromFilledEntrySibling)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   agx_block_add_successor(entry, left);
+   agx_block_add_successor(entry, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index a = leaf(0);
+   agx_index v = agx_fadd(b, a, u(2));
+   agx_index keep[4];
+   for (unsigned i = 0; i < 4; ++i)
+      keep[i] = leaf(4 + i);
+
+   /* left evicts both a and v under pressure while keeping keep[0..3]. */
+   b->cursor = agx_after_block(left);
+   agx_index spike[4] = {leaf(20), leaf(21), leaf(22), leaf(23)};
+   for (agx_index p : spike)
+      agx_unit_test(b, p);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* right keeps a, v, and keep[0..3] in registers. */
+   b->cursor = agx_after_block(right);
+   agx_unit_test(b, a);
+   agx_unit_test(b, v);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* join reads both v and a immediately, so both enter W_entry(join). */
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, v);
+   agx_unit_test(b, a);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   spill();
+
+   unsigned left_fills = 0, left_fadd = 0;
+   int fill_pos = -1, fadd_pos = -1, pos = 0;
+   agx_foreach_instr_in_block(left, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory) {
+         left_fills++;
+         fill_pos = pos;
+      }
+      if (I->op == AGX_OPCODE_FADD) {
+         left_fadd++;
+         fadd_pos = pos;
+      }
+      pos++;
+   }
+   EXPECT_EQ(left_fills, 1u);
+   EXPECT_EQ(left_fadd, 1u);
+   EXPECT_GE(fill_pos, 0);
+   EXPECT_LT(fill_pos, fadd_pos);
+}
+
+/* Reloading a GPR phi source that is not in W_entry(succ) must be cleared from
+ * edge_regs during cleanup so a later edge where that value is not resident
+ * does not repeat from a stale edge_regs bit. */
+TEST_F(SpillRepeatPair, EdgeReloadClearsGprPhiSourceFromEdgeRegs)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *b_left = agx_test_block(b->shader);
+   agx_block *b_right = agx_test_block(b->shader);
+   agx_block *join1 = agx_test_block(b->shader);
+   agx_block *b_other = agx_test_block(b->shader);
+   agx_block *join2 = agx_test_block(b->shader);
+   agx_block_add_successor(entry, b_left);
+   agx_block_add_successor(entry, b_right);
+   agx_block_add_successor(b_left, join1);
+   agx_block_add_successor(b_right, join1);
+   agx_block_add_successor(join1, b_other);
+   agx_block_add_successor(b_other, join2);
+
+   b->cursor = agx_after_block(entry);
+   agx_index a = leaf(0);
+   agx_index v = agx_fadd(b, a, u(2));
+   agx_index keep[4];
+   for (unsigned i = 0; i < 4; ++i)
+      keep[i] = leaf(4 + i);
+
+   /* b_left evicts a and v under pressure while keeping keep[0..3]. */
+   b->cursor = agx_after_block(b_left);
+   agx_index spike1[4] = {leaf(20), leaf(21), leaf(22), leaf(23)};
+   for (agx_index p : spike1)
+      agx_unit_test(b, p);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* b_right keeps a and keep[0..3] in registers. */
+   b->cursor = agx_after_block(b_right);
+   agx_unit_test(b, a);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* join1 has a GPR phi reading a from b_left (not in W_entry(join1), so
+    * edge (b_left -> join1) reloads a into edge_regs for the phi only). */
+   b->cursor = agx_before_block(join1);
+   agx_index phi_dst = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, phi_dst, 2);
+   phi->src[agx_predecessor_index(join1, b_left)] = a;
+   phi->src[agx_predecessor_index(join1, b_right)] = a;
+   b->cursor = agx_after_block(join1);
+   agx_unit_test(b, phi_dst);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* b_other keeps keep[0..3] (neither a nor v is resident in b_other). */
+   b->cursor = agx_after_block(b_other);
+   agx_index spike2[4] = {leaf(24), leaf(25), leaf(26), leaf(27)};
+   for (agx_index p : spike2)
+      agx_unit_test(b, p);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   /* join2 reads v (which depends on a). Because a is not resident in b_other,
+    * (b_other -> join2) must fill v rather than repeating from stale edge_regs[a]. */
+   b->cursor = agx_after_block(join2);
+   agx_unit_test(b, v);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, keep[i]);
+
+   spill();
+
+   unsigned other_fadd = 0, join2_fadd = 0;
+   agx_foreach_instr_in_block(b_other, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         other_fadd++;
+   }
+   agx_foreach_instr_in_block(join2, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         join2_fadd++;
+   }
+   EXPECT_EQ(other_fadd, 0u);
+   EXPECT_EQ(join2_fadd, 0u);
+}
