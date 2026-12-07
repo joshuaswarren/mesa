@@ -326,7 +326,10 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    spill();
 
    /* big folds directly onto phi3 & phi4; sr is spilled once at entry (shared
-    * by phi5 & phi6); y is spilled once in then (shared by phi1 & phi2). */
+    * by phi5 & phi6); y is resident in a GPR at the end of then and fits the
+    * edge budget, so both phi1 and phi2 keep y as a direct GPR source with
+    * zero spill stores in then (parallel copy lowering writes y directly into
+    * each phi's slot). */
    EXPECT_TRUE(phi3->dest[0].memory);
    EXPECT_EQ(phi3->src[0].type, AGX_INDEX_IMMEDIATE);
    EXPECT_EQ(phi3->src[0].size, AGX_SIZE_32);
@@ -334,8 +337,16 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    EXPECT_TRUE(phi4->dest[0].memory);
    EXPECT_EQ(phi4->src[0].type, AGX_INDEX_IMMEDIATE);
    EXPECT_EQ(phi4->src[0].value, 0x3f800000u);
-   EXPECT_EQ(memory_writes(then), 1u);
+   EXPECT_EQ(memory_writes(then), 0u);
    EXPECT_EQ(memory_writes(entry), 1u);
+
+   unsigned gpr_phi_srcs = 0;
+   agx_foreach_phi_in_block(merge, phi) {
+      if (phi->dest[0].memory && phi->src[0].type == AGX_INDEX_NORMAL &&
+          !phi->src[0].memory)
+         gpr_phi_srcs++;
+   }
+   EXPECT_EQ(gpr_phi_srcs, 2u);
 }
 
 /* When a predecessor spills a value for a phi in succ and the same value is
