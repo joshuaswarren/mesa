@@ -788,6 +788,7 @@ bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
 void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
+VkResult hk_upload_rodata(struct hk_device *dev);
 bool hk_device_grow_geometry_heap(struct hk_device *dev);
 void hk_submit_count_heap_slots(struct hk_device *dev,
                                 struct vk_command_buffer *const *cmds,

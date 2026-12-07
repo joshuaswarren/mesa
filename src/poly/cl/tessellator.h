@@ -200,7 +200,8 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
       atomic_store((volatile global atomic_uint *)&p->out_draws[0], 0u);
       /* Retain the tessellator's abort notification for users without a
        * post-graphics heap status check. */
-      abort();
+      if (!p->no_abort_on_overflow)
+         abort();
       return NULL;
    }
    uint32_t alloc_el = alloc_B / elsize_B;

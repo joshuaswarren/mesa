@@ -110,7 +110,7 @@ static const struct debug_named_value hk_perf_options[] = {
  *
  * TODO: This is small, don't waste a whole BO.
  */
-static VkResult
+VkResult
 hk_upload_rodata(struct hk_device *dev)
 {
    const unsigned sampler_size =
@@ -184,13 +184,17 @@ hk_upload_rodata(struct hk_device *dev)
     * allocator then atomically bumps poly_heap::bottom from the GPU on every
     * such draw (src/poly/geometry.h poly_heap_alloc_offs). Keep it in its
     * own buffer object so the sampler table next to the texel-fetch sampler
-    * never changes after device creation.
+    * never changes after device creation. Map it write-back so CPU atomics on
+    * the per-slot overflow words (p_atomic_cmpxchg() in
+    * hk_device_grow_geometry_heap()) do not fault on non-cacheable memory on
+    * AArch64.
     */
    const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
    const size_t heap_overflow_B = HK_HEAP_SLOTS * sizeof(uint32_t);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
                                        heap_descs_B + heap_overflow_B,
-                                       0, 0, "Geometry heap descriptor");
+                                       0, AGX_BO_WRITEBACK,
+                                       "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 

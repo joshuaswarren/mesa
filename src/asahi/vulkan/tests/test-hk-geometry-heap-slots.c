@@ -39,6 +39,7 @@
 struct fake_heap_bo {
    struct agx_bo bo;
    struct agx_va va;
+   _Alignas(16) uint8_t map_storage[512];
 };
 
 static struct fake_heap_bo fake_bos[128];
@@ -75,6 +76,11 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    slot->bo.dev = dev;
    slot->bo.va = &slot->va;
    slot->bo.size = fake_bo_oversize ? 2 * size : size;
+   slot->bo.flags = flags;
+   if (size <= sizeof(slot->map_storage)) {
+      slot->bo.flags |= AGX_BO_HOST_PTR;
+      slot->bo._map = slot->map_storage;
+   }
    p_atomic_set(&slot->bo.refcnt, 1);
    return &slot->bo;
 }
@@ -163,7 +169,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool single_queue_reuse
    simple_mtx_init(&f->dev.heap_lock, mtx_plain);
 
    f->rodata_heap_bo.dev = &f->dev.dev;
-   f->rodata_heap_bo.flags = AGX_BO_HOST_PTR;
+   f->rodata_heap_bo.flags = AGX_BO_HOST_PTR | AGX_BO_WRITEBACK;
    f->rodata_heap_bo._map = f->rodata_map;
    f->dev.rodata.heap_bo = &f->rodata_heap_bo;
    f->dev.heap_slot_reuse_enabled = single_queue_reuse;
@@ -912,6 +918,55 @@ test_overflow_grows_slots(void)
    CHECK(hk_geometry_heap_max_size_B(262144 * MIB) == 2048 * MIB);
 }
 
+/* hk_device_grow_geometry_heap() clears per-slot overflow words with
+ * p_atomic_cmpxchg(), which traps with SIGBUS on AArch64 write-combining
+ * mappings. Verify hk_upload_rodata() maps heap_bo CPU write-back. */
+static void
+test_heap_rodata_writeback(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct test_fixture f;
+      struct agx_bo sampler_bo = {0};
+      struct agx_va sampler_va = {.addr = UINT64_C(0x200000000), .size_B = 4096};
+      fixture_init(&f, chips[c], true);
+      f.dev.rodata.heap_bo = NULL;
+      sampler_bo.va = &sampler_va;
+      f.dev.samplers.table.bo = &sampler_bo;
+
+      CHECK(hk_upload_rodata(&f.dev) == VK_SUCCESS);
+      CHECK(f.dev.rodata.heap_bo != NULL);
+      CHECK((f.dev.rodata.heap_bo->flags & AGX_BO_WRITEBACK) != 0);
+      CHECK(f.dev.rodata.heap == f.dev.rodata.heap_bo->va->addr);
+      CHECK(f.dev.rodata.heap_overflow_addr ==
+            f.dev.rodata.heap + HK_HEAP_SLOTS * sizeof(struct poly_heap));
+      CHECK(f.dev.rodata.heap_overflow != NULL);
+
+      f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+      f.dev.heap_slot_max_B = 512 * MIB;
+      f.dev.rodata.heap_overflow[0] = 128;
+      if (agx_chip_native_or_m5(chips[c])) {
+         CHECK(hk_device_grow_geometry_heap(&f.dev));
+         CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+         CHECK(f.dev.rodata.heap_overflow[0] == 0);
+      } else {
+         CHECK(!hk_device_grow_geometry_heap(&f.dev));
+         CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B);
+      }
+
+      agx_bo_unreference(&f.dev.dev, f.dev.rodata.heap_bo);
+      agx_bo_unreference(&f.dev.dev, f.dev.rodata.indexed_heap_pointers_bo);
+      agx_bo_unreference(&f.dev.dev, f.dev.rodata.bo);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -933,5 +988,6 @@ main(void)
    test_ring_disabled_chip();
    test_multithreaded_stress();
    test_overflow_grows_slots();
+   test_heap_rodata_writeback();
    return 0;
 }

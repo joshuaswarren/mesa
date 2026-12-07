@@ -8,12 +8,12 @@
  * An indirect draw of points through a pass-through geometry shader: the GS
  * setup allocates the vertex shader's outputs for every point from the heap
  * (poly_heap_try_alloc_offs()). 1024 points fit and must render. 32M points
- * keep at least 16 bytes each, 512 MiB, more than the first 128 MiB slot:
- * re-recorded after each overflow, the draw must render once the slots have
- * grown past it, or, if this device's cap is too small for it, lose the
- * device. 160M points (at least 2.5 GiB) exceed every cap and must lose it.
- * An overflowing draw writes nothing, so the GPU never runs on unallocated
- * memory. Needs the GPU.
+ * keep 16 bytes each (512 MiB), overflowing 128 MiB and 256 MiB slots and
+ * fitting once slots grow to 512 MiB: re-recorded after each overflow, the
+ * draw must render once the slots have grown to 512 MiB, or, if this device's
+ * cap is too small for it, lose the device. 160M points (at least 2.5 GiB)
+ * exceed every cap and must lose it. An overflowing draw writes nothing, so
+ * the GPU never runs on unallocated memory. Needs the GPU.
  *
  * --tess runs the same check through the tessellator's per-patch reservations
  * (poly_heap_alloc_points(), the single-add path of poly_heap_try_alloc_offs()):
@@ -337,8 +337,9 @@ main(int argc, char **argv)
       p2 *= 2;
    cap = cap ? p2 : 0;
    cap = cap < (128ull << 20) ? (128ull << 20) : cap > (2048ull << 20) ? (2048ull << 20) : cap;
-   /* Draw [1] needs more than 512 MiB (GS) or about 336 MB (tess). */
-   const bool grows = tess ? cap >= (512ull << 20) : cap >= (1024ull << 20);
+   /* Draw [1] needs 512 MiB (GS: 32M points * 16 B) or about 336 MB (tess):
+    * overflows 128 MiB and 256 MiB slots, renders once slots grow to 512 MiB. */
+   const bool grows = cap >= (512ull << 20);
 
    /* Each growth step doubles the slot and drops at most one submission, so
     * the whole run drops at most log2(cap / 128 MiB) of them. At a 128 MiB

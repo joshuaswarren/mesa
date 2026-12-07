@@ -8327,6 +8327,8 @@ hk_geometry_heap_max_size_B(uint64_t heap_B)
 bool
 hk_device_grow_geometry_heap(struct hk_device *dev)
 {
+   assert(!dev->rodata.heap_bo ||
+          (dev->rodata.heap_bo->flags & AGX_BO_WRITEBACK));
    uint32_t *status = dev->rodata.heap_overflow;
    const bool can_grow =
       hk_heap_ring_enabled(dev) && dev->heap_slot_reuse_enabled;
@@ -8932,6 +8934,7 @@ hk_init_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out)
       .partitioning = partitioning,
       .points_mode = gfx->tess.info.points,
       .isolines = gfx->tess.info.mode == TESS_PRIMITIVE_ISOLINES,
+      .no_abort_on_overflow = true,
    };
 
    if (!out->points_mode && gfx->tess.info.mode != TESS_PRIMITIVE_ISOLINES) {
