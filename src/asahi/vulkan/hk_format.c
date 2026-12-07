@@ -47,15 +47,20 @@ hk_modifier_features(const struct agx_device *dev, uint64_t mod,
       if (!hk_can_compress_format(dev, vk_format))
          return 0;
 
-      /* HAL200 and M5 share compressed images without storage or host-copy
-       * access (hk_g17p_shared_compression_shape()). */
-      if (hk_chip_shared_compression_supported(dev->chip))
-         return props->optimalTilingFeatures &
-                ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
-                  VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
-                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
-                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
-                  VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT);
+      /* HAL200 shares compressed images without storage or host-copy access;
+       * M5 additionally supports non-atomic Gen10 compressed storage PBE on
+       * hk_m5_shared_storage_compression_format() (hk_g17p_shared_compression_shape()). */
+      if (hk_chip_shared_compression_supported(dev->chip)) {
+         VkFormatFeatureFlags2 strip =
+            VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+            VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+         if (!hk_m5_shared_storage_compression_supported(dev->chip, vk_format)) {
+            strip |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+         }
+         return props->optimalTilingFeatures & ~strip;
+      }
       return props->optimalTilingFeatures &
              ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
    }
