@@ -13361,7 +13361,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * not repeat the pre-preamble optimization pipeline. */
    const bool preserve_raw_mono =
       (sw_stage == MESA_SHADER_FRAGMENT &&
-       (agx_chip_g17_m5(dev->dev.chip) ||
+       (agx_chip_native_or_m5(dev->dev.chip) ||
         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2) &&
        hk_uniform_colour(nir)) ||
       (sw_stage == MESA_SHADER_FRAGMENT &&

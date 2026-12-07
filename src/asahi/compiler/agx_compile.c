@@ -19095,6 +19095,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     *   - is fadd(x, small_int) whose own consumers satisfy the above (bit-exact
     *     as hadd(x_h, small_int_h) for |c| <= 1024). */
    const bool allow_f16_chain =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -23300,7 +23301,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                &push_count, place_load_bases_low, place_branch_flags_low,
                is_agx3b);
       info->push_count = push_count;
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !key->dev.emit_agx3d) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_shrink_high_zero_hi_preamble_exports,
@@ -23455,7 +23456,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+   if (is_agx3 && !key->dev.emit_agx3d) {
       bool fminmax_neg_progress = false;
       NIR_PASS(fminmax_neg_progress, nir, agx_nir_opt_fminmax_neg);
       if (fminmax_neg_progress)
