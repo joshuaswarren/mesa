@@ -32,6 +32,9 @@ static unsigned vk_meta_copy_buf2img_gfx_calls;
 static unsigned vk_meta_resolve_calls;
 static unsigned vk_meta_blit_calls;
 static uint32_t last_copy_image_blocksize_B;
+static enum agx_barrier last_copy_image_barrier;
+static enum agx_barrier last_copy_uint4_barrier;
+static unsigned copy_uint4_dispatches;
 
 struct recorded_fill_dispatch {
    struct agx_grid grid;
@@ -92,11 +95,14 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            void *data, size_t data_size)
 {
    (void)cmd;
-   (void)barrier;
    precomp_dispatches++;
    if (data && data_size == sizeof(struct libagx_copy_image_args)) {
       const struct libagx_copy_image_args *args = data;
       last_copy_image_blocksize_B = args->blocksize_B;
+      last_copy_image_barrier = barrier;
+   } else if (idx == LIBAGX_COPY_UINT4) {
+      last_copy_uint4_barrier = barrier;
+      copy_uint4_dispatches++;
    } else if (idx == LIBAGX_FILL_UINT4 && data &&
               data_size == sizeof(struct libagx_fill_uint4_args)) {
       if (fill_dispatch_count < ARRAY_SIZE(fill_dispatches)) {
@@ -284,6 +290,9 @@ reset_counters(void)
    vk_meta_resolve_calls = 0;
    vk_meta_blit_calls = 0;
    last_copy_image_blocksize_B = 0;
+   last_copy_image_barrier = AGX_BARRIER_NONE;
+   last_copy_uint4_barrier = AGX_BARRIER_NONE;
+   copy_uint4_dispatches = 0;
    fill_dispatch_count = 0;
    fast_clear_dispatch_count = 0;
 }
@@ -493,6 +502,7 @@ test_chip(enum agx_chip chip)
       if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1);
          assert(last_copy_image_blocksize_B == copy_cases[i].expected_block_B);
+         assert(last_copy_image_barrier == AGX_BARRIER_OVERLAP);
       } else {
          assert(agx2_compute_dispatches >= 1);
       }
@@ -507,10 +517,13 @@ test_chip(enum agx_chip chip)
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(vk_meta_copy_image_gfx_calls == 0);
       assert(agx2_bind_gfx_calls == 0);
-      if (agx_chip_agx3_path(chip))
+      if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
-      else
+         if (copy_uint4_dispatches > 0)
+            assert(last_copy_uint4_barrier == AGX_BARRIER_OVERLAP);
+      } else {
          assert(agx2_compute_dispatches >= 1);
+      }
 
       hk_DestroyImage(device, hk_image_to_handle(src_ms), NULL);
       hk_DestroyImage(device, hk_image_to_handle(dst_ms), NULL);

@@ -113,7 +113,7 @@ libagx_copy_image_offset_pow2(uint x, uint y, uint pitch_B,
    return (tile_idx * tile_area_el + morton_el) * blocksize_B;
 }
 
-KERNEL(32)
+KERNEL2D(8, 8)
 libagx_copy_image(global uint8_t *dest, global uint8_t *src,
                   uint width_el, uint height_el,
                   uint dest_x_el, uint dest_y_el,
