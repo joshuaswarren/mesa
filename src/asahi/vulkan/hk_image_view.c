@@ -636,9 +636,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          layout->tiling != AIL_TILING_LINEAR &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
 
-      /* The packer admits no compressed 3D PBE. A one-layer storage view of a
-       * compressed image instead gets the image's 2D PBE, and its store
-       * record makes layered stores store to it in 2D (hk_native_descriptor.h).
+      /* A one-layer array storage view of a compressed image gets the image's
+       * 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D), which works
+       * across mip chains as well. Multi-layer single-level compressed views
+       * take the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
        */
       const bool store_2d =
          layers_as_3d && store_window_out &&
@@ -809,11 +810,12 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.stride = (layout->stride_el[0] / 16) * 16 - 4;
             assert(cfg.levels == 1);
          } else {
-            /* The 2D EOT view starts at this layer's surface and metadata.
-             * The array stride is not part of a compressed 2D PBE. */
+            /* A 2D view (EOT or single-face storage) starts at this layer's
+             * surface and metadata; the array stride is not part of a
+             * compressed Gen10 2D PBE. */
             cfg.page_aligned_layers = layout->page_aligned_layers &&
                !(agx_chip_g17_m5(dev->dev.chip) && layout->compressed &&
-                 layers == 1 && usage == HK_DESC_USAGE_BG_EOT);
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D);
          }
 
          if (image->vk.samples > 1)

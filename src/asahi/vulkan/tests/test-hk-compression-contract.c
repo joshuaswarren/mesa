@@ -14,6 +14,8 @@
 #include "vk_alloc.h"
 #include "hk_g17p_compression.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
+#include "hk_native_descriptor.h"
 #include "hk_physical_device.h"
 
 static bool
@@ -337,6 +339,143 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
 }
 
 static void
+check_m5_layered_storage_compression(struct hk_physical_device *pdev)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_instance instance = {0};
+   assert(dev);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->vk.instance = &instance.vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev.chip = pdev->dev.chip;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   VkDevice device = hk_device_to_handle(dev);
+
+   const bool expect_m5 = hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
+
+   /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
+    * (single-level, page-aligned layers) compress on M5 and stay plain on
+    * HAL200/non-M5 parts. */
+   const uint32_t cube_sizes[] = { 512, 128 };
+   for (unsigned i = 0; i < ARRAY_SIZE(cube_sizes); ++i) {
+      VkImageCreateInfo cube = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                  VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+         .extent = { cube_sizes[i], cube_sizes[i], 1 },
+         .mipLevels = 1,
+         .arrayLayers = 6,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage image = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
+      struct hk_image *hk_img = hk_image_from_handle(image);
+      const struct ail_layout *layout = &hk_img->planes[0].layout;
+      assert(layout->compressed == expect_m5);
+      if (expect_m5) {
+         assert(layout->page_aligned_layers);
+         assert(!layout->writeable_image);
+         assert(layout->compression_layer_stride_B > 0);
+         /* Verify single-face 2D EOT PBE packs cleanly for every face. */
+         hk_img->planes[0].addr = UINT64_C(0x4000100000);
+         for (unsigned face = 0; face < 6; ++face) {
+            struct hk_native_pbe_descriptor eot = {0};
+            assert(hk_image_pack_eot_pbe(dev, hk_img, 0, face, &eot));
+         }
+         /* Verify 2D-array and 3D Gen10 compressed storage PBE descriptors
+          * pack cleanly for this layout. */
+         struct AGX_PBE pbe = {
+            AGX_PBE_header,
+            .dimension = agx_chip_m5_layer_operand(dev->dev.chip)
+                            ? AGX_TEXTURE_DIMENSION_2D_ARRAY
+                            : AGX_TEXTURE_DIMENSION_3D,
+            .layout = AGX_LAYOUT_GPU,
+            .channels = AGX_CHANNELS_R11G11B10,
+            .type = AGX_TEXTURE_TYPE_FLOAT,
+            .swizzle_r = AGX_CHANNEL_R,
+            .swizzle_g = AGX_CHANNEL_G,
+            .swizzle_b = AGX_CHANNEL_B,
+            .swizzle_a = AGX_CHANNEL_A,
+            .width = layout->width_px,
+            .height = layout->height_px,
+            .layers = 6,
+            .levels = 1,
+            .level = 0,
+            .buffer = UINT64_C(0x4000100000),
+            .page_aligned_layers = layout->page_aligned_layers,
+            .compressed = true,
+            .extended = true,
+            .acceleration_buffer =
+               UINT64_C(0x4000100000) + layout->metadata_offset_B,
+         };
+         struct hk_native_pbe_descriptor packed = {0};
+         assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
+                                   &packed, &pbe));
+      }
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* Negative contracts for layered M5 storage compression:
+    *  1. mipLevels > 1 with arrayLayers > 1 (Gen10 3D PBE is single-level only)
+    *  2. arrayLayers > HK_M5_STORE_MAX_SLICES (2048)
+    *  3. 16-byte formats (R32G32B32A32_SFLOAT)
+    *  4. Sub-page layers (< AIL_PAGESIZE, where 2D array uses compact 2 KiB stride) */
+   VkImageCreateInfo neg = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      .extent = { 128, 128, 1 },
+      .mipLevels = 2,
+      .arrayLayers = 6,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage image = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
+   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
+   neg.flags = 0;
+   neg.mipLevels = 1;
+   neg.arrayLayers = HK_M5_STORE_MAX_SLICES + 1;
+   assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
+   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
+   neg.arrayLayers = 6;
+   neg.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
+   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
+   neg.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   neg.extent = (VkExtent3D){ 32, 32, 1 }; /* 4096 B < 16384 B AIL_PAGESIZE */
+   assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
+   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   pdev->vk.instance = NULL;
+   free(dev);
+}
+
+static void
 check_image_creation(struct hk_physical_device *pdev)
 {
    struct hk_device *dev = calloc(1, sizeof(*dev));
@@ -550,6 +689,8 @@ main(void)
       check_r11g11b10_eot_class(&pdev->dev);
       if (agx_chip_native_agx3(pdev->dev.chip))
          check_image_creation(pdev);
+      if (hk_chip_shared_compression_supported(pdev->dev.chip))
+         check_m5_layered_storage_compression(pdev);
       check_hal200_format_and_modifier_contracts(pdev);
    }
 
