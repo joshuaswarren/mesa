@@ -96,6 +96,9 @@ struct hk_pack_member {
    /* Pure vkCmdResetQueryPool compute stream (only packs with other
     * query-reset streams so regular compute packets keep NO_QUERY_ACCESS). */
    bool query_reset;
+   /* Streamless command buffer (empty or barrier-only) that may bridge two
+    * adjacent compute streams into one packed run without adding stream bytes. */
+   bool empty;
 };
 
 struct hk_pack_limits {
@@ -212,6 +215,11 @@ const struct hk_cs *hk_pack_run_member(const struct hk_device *dev,
                                        const struct hk_cmd_buffer *cmd,
                                        const uint8_t *terminate, bool atomics);
 
+/* Whether `cmd` is a streamless command buffer (empty or barrier-only, with no
+ * events, timestamps, query resets, host flushes, or render-pack fixups) that
+ * may bridge two compute members into a single packed run. */
+bool hk_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd);
+
 /* Fills members[0..n) for the command buffers of a submission to the queue
  * whose synchronization state is `sync`, as hk_pack_plan() takes them, and
  * returns how many may be packed. */
@@ -243,6 +251,13 @@ void hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                          const struct hk_cmd_buffer *source,
                          const struct hk_cs *item, bool last,
                          uint8_t *preceding_kinds);
+
+/* Records a bridged streamless command buffer `source` (between two real
+ * members of a packed run) in the packet's synchronization state: its tail
+ * requirements carry out of the packet and into later members of the packet. */
+void hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                               const struct hk_cmd_buffer *source,
+                               const uint8_t *preceding_kinds);
 
 /* The packet's stream is its command buffer's latest of every kind. */
 void hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs);
