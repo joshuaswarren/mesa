@@ -5170,7 +5170,15 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT &&
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->key->dev.emit_agx3d;
-   const bool extended_remat = compute_split_trial || fragment_trial;
+   const bool trial_extended_remat = compute_split_trial || fragment_trial;
+   /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
+    * rematerialize dead immutable operands and split 3-SSA-src ALUs across
+    * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
+    * trial-only partial commits or occupancy_remat_cap targeting. */
+   const bool extended_remat =
+      trial_extended_remat ||
+      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+       !ctx->is_preamble);
    const unsigned nr_blocks = ctx->num_blocks;
    if (nr_blocks > 1) {
       if (progress)
@@ -5239,7 +5247,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
          signed targets[2] = {0, 0};
          unsigned nr_targets = 0;
 
-         if (extended_remat && ctx->occupancy_remat_cap &&
+         if (trial_extended_remat && ctx->occupancy_remat_cap &&
              prog_ra_peak > ctx->occupancy_remat_cap) {
             targets[nr_targets++] = ctx->occupancy_remat_cap;
          } else if (spill_mode) {
@@ -5517,7 +5525,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
 
                bool commit_cb =
                   util_dynarray_num_elements(&cands, struct cb_cand) > 0;
-               if (!spill_mode && !extended_remat) {
+               if (!spill_mode && !trial_extended_remat) {
                   util_dynarray_foreach(&hot_blks, agx_block *, hp) {
                      if (rem_over[(*hp)->index] > 0) {
                         commit_cb = false;
