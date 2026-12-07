@@ -1757,8 +1757,8 @@ TEST(M5CopySchedule, Agx3bFragmentOccupancyBoundaryNoStepCross)
    }
 }
 
-/* AGX3B SFU latency applies only to non-preamble fragment shaders; a G16G
- * compute loop's FADD/RSQRT/FADD sequence must remain untouched. */
+/* AGX3B SFU latency models RSQRT in non-preamble compute loops, hoisting
+ * RSQRT ahead of independent FADDs to hide SFU latency. */
 TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
 {
    copy_shader s;
@@ -1791,8 +1791,8 @@ TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
          ops.push_back(I->op);
    }
    ASSERT_EQ(ops.size(), 3u);
-   EXPECT_EQ(ops[0], AGX_OPCODE_FADD);
-   EXPECT_EQ(ops[1], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[0], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[1], AGX_OPCODE_FADD);
    EXPECT_EQ(ops[2], AGX_OPCODE_FADD);
    ralloc_free(s.mem);
 }
@@ -2267,7 +2267,10 @@ TEST(M5CopySchedule, AGX3BSfuLatencyFragmentNonPreambleOnly)
             rsqrt_pos = pos;
          pos++;
       }
-      EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      if (preamble)
+         EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      else
+         EXPECT_LT(rsqrt_pos, first_fadd_pos);
       ralloc_free(s.mem);
    }
 }
