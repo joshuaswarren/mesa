@@ -733,6 +733,11 @@ struct agx_batch {
     * dispatch), so the GPU wrote no compute timestamps. */
    bool compute_dropped;
 
+   /* HAL300 (M5/G18G) left this batch's render part out of the submission
+    * (all draws were refused, leaving only compute work), so the GPU wrote
+    * no render timestamps. */
+   bool render_dropped;
+
    /* Draws the G17G profile refused. A batch whose render carries none of its
     * draws has nothing valid to rasterize: its VDM stream never received
     * them, and submitting it anyway fails UAPI translation with a silent

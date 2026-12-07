@@ -278,12 +278,13 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* A recipe stops after two intermediate ALUs.
+/* A repeated DAG stops once it exceeds AGX_REMAT_TREE_MAX_ALU (4) ops.
  */
-TEST_F(SpillRepeatPair, FourLevelsAreFilled)
+TEST_F(SpillRepeatPair, FiveLevelsAreFilled)
 {
    agx_index s = leaf(0), c = leaf(1);
-   agx_index leaf_alu = agx_fadd(b, s, u(8));
+   agx_index base = agx_fadd(b, s, u(7));
+   agx_index leaf_alu = agx_fadd(b, base, u(8));
    agx_index r = agx_fadd(b, leaf_alu, u(9));
    agx_index t = agx_fmul(b, r, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
@@ -316,22 +317,25 @@ TEST_F(SpillRepeatPair, UnrepeatableOperandIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-TEST_F(SpillRepeatPair, TwoMissingOperandsAreFilled)
+TEST_F(SpillRepeatPair, RepeatsTwoMissingAluOperands)
 {
    agx_index s = leaf(0), c = leaf(1);
    agx_index t0 = agx_fmul(b, s, u(2));
    agx_index t1 = agx_fmul(b, c, u(3));
    agx_index v = agx_ffma(b, t0, u(4), t1);
-   agx_index q[4];
-   for (unsigned i = 0; i < 4; ++i)
+   agx_index q[3];
+   for (unsigned i = 0; i < 3; ++i)
       q[i] = leaf(5 + i);
 
-   use_after_peak(v, s, c, q, 4);
+   /* Leave room for both intermediate fmul results while reloading v. */
+   use_after_peak(v, s, c, q, 3, 3);
    spill();
 
    counts n = count();
-   EXPECT_EQ(n.stores, 1u);
-   EXPECT_EQ(n.fills, 1u);
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_EQ(n.fmul, 2u);
+   EXPECT_EQ(n.ffma, 1u);
 }
 
 /* With every register taken at the reload there is no room for the operand,
@@ -354,11 +358,10 @@ TEST_F(SpillRepeatPair, NoRoomForOperandIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* An operand's leaf that is itself reloaded by repeating its instruction in
- * front of the same instruction is not in a register yet, so the pair is not
- * used: v is filled and w is repeated.
+/* When two repeated reloads for the same instruction depend on each other,
+ * emit them in topological order (w before v) so neither falls back to scratch.
  */
-TEST_F(SpillRepeatPair, LeafReloadedByRepeatIsNotRead)
+TEST_F(SpillRepeatPair, OrdersDependentRepeatedReloadsTopologically)
 {
    agx_index s = leaf(0), c = leaf(1);
    agx_index w = agx_fadd(b, s, u(9));
@@ -388,8 +391,25 @@ TEST_F(SpillRepeatPair, LeafReloadedByRepeatIsNotRead)
    spill();
 
    counts n = count();
-   EXPECT_EQ(n.stores, 1u);
-   EXPECT_EQ(n.fills, 1u);
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_EQ(n.fmul, 1u);
+   EXPECT_EQ(n.ffma, 1u);
+
+   int w_pos = -1, t_pos = -1, v_pos = -1, pos = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_FADD && I->src[1].type == AGX_INDEX_UNIFORM &&
+          I->src[1].value == 18u)
+         w_pos = pos;
+      if (I->op == AGX_OPCODE_FMUL)
+         t_pos = pos;
+      if (I->op == AGX_OPCODE_FFMA)
+         v_pos = pos;
+      pos++;
+   }
+   EXPECT_GE(w_pos, 0);
+   EXPECT_LT(w_pos, t_pos);
+   EXPECT_LT(t_pos, v_pos);
 }
 
 /* The deferred-lighting shape: s and c are read in a loop that needs every
@@ -1141,4 +1161,152 @@ TEST_F(SpillRepeatPair, RepeatsAluOverReorderableDeviceLoad)
    }
    EXPECT_EQ(mov_imm_100, 2u);
    EXPECT_EQ(loads, 2u);
+}
+
+/* Outside loops, a reorderable device_load whose 64-bit base is a COLLECT of
+ * live 32-bit halves and whose index is a clamped ICMPSEL can be reloaded as a
+ * single bounded repeat DAG with zero scratch traffic. */
+TEST_F(SpillRepeatPair, RepeatsDeviceLoadOverCollectBaseAndIcmpselIndex)
+{
+   agx_index lo = leaf(0), hi = leaf(1), cond = leaf(2);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+
+   agx_index idx = agx_icmpsel(b, cond, agx_immediate(0), u(3), u(4),
+                               AGX_ICOND_UEQ);
+   agx_index loaded = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, loaded, base, idx, AGX_FORMAT_I32,
+                                      0x1, 0, false);
+   ld->memory_can_reorder = true;
+
+   agx_index q0 = leaf(5);
+   agx_unit_test(b, loaded);
+
+   /* Peak: lo(2)+hi(2)+cond(2)+q0(2)+loaded(2)+peak[0..3](8) = 18h > 16h.
+    * At reload: lo+hi+cond+q0 = 8h, leaving 8h (avail) for base(4)+idx(2)+loaded(2). */
+   agx_index peak[4] = {leaf(30), leaf(31), leaf(32), leaf(33)};
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, lo);
+   agx_unit_test(b, hi);
+   agx_unit_test(b, cond);
+   agx_unit_test(b, q0);
+
+   agx_unit_test(b, loaded);
+
+   agx_unit_test(b, lo);
+   agx_unit_test(b, hi);
+   agx_unit_test(b, cond);
+   agx_unit_test(b, q0);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_TRUE(b->shader->spilled_by_load);
+
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+/* A repeat DAG allows at most one reorderable device_load so reloading a single
+ * value cannot fan out into multiple memory transactions. */
+TEST_F(SpillRepeatPair, RejectsSecondDeviceLoadInRepeatDag)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index ld0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *l0 = agx_device_load_to(b, ld0, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   l0->memory_can_reorder = true;
+
+   agx_index ld1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *l1 = agx_device_load_to(b, ld1, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(4), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   l1->memory_can_reorder = true;
+
+   agx_index v = agx_fadd(b, ld0, ld1);
+   agx_index q[3];
+   for (unsigned i = 0; i < 3; ++i)
+      q[i] = leaf(4 + i);
+
+   /* Keep original loads live before the peak so repeating v would require
+    * emitting two new device_loads. */
+   agx_unit_test(b, ld0);
+   agx_unit_test(b, ld1);
+   use_after_peak(v, s, c, q, 3, 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 1u);
+   EXPECT_EQ(n.fills, 1u);
+
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+/* Inside a loop, a repeat DAG must not pull a nested device_load into the loop
+ * body to reload a derived ALU value. */
+TEST_F(SpillRepeatPair, RejectsNestedDeviceLoadInLoopRepeatDag)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0);
+   agx_index ld_v = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, ld_v, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   agx_index v = agx_fadd(b, ld_v, s);
+
+   agx_index keep[5];
+   for (unsigned i = 0; i < 5; ++i)
+      keep[i] = leaf(2 + i);
+
+   /* Evict v before the loop using a pressure spike in entry. */
+   agx_unit_test(b, ld_v);
+   agx_index spike[3] = {leaf(20), leaf(21), leaf(22)};
+   for (agx_index p : spike)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+
+   b->cursor = agx_after_block(hdr);
+   agx_unit_test(b, s);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_unit_test(b, keep[i]);
+   agx_unit_test(b, v);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, s);
+
+   spill();
+
+   unsigned loop_loads = 0;
+   agx_foreach_instr_in_block(hdr, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loop_loads++;
+   }
+   EXPECT_EQ(loop_loads, 0u);
 }

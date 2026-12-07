@@ -3459,10 +3459,9 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          ctx->dynamic_fb.info.renderArea.extent.height = ctx->fb_state.height;
       }
       /* clamp for late swapchain resize */
-      if (res->base.b.width0 < ctx->dynamic_fb.info.renderArea.extent.width)
-         ctx->dynamic_fb.info.renderArea.extent.width = res->base.b.width0;
-      if (res->base.b.height0 < ctx->dynamic_fb.info.renderArea.extent.height)
-         ctx->dynamic_fb.info.renderArea.extent.height = res->base.b.height0;
+      zink_clamp_render_area_to_extent(&ctx->dynamic_fb.info.renderArea,
+                                       res->base.b.width0,
+                                       res->base.b.height0);
    }
    if (ctx->fb_state.zsbuf.texture && zsbuf_used) {
       struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
