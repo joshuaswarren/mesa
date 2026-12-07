@@ -379,6 +379,105 @@ TEST_F(SpillRepeatPair, NoRoomForOperandIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
+/* When an instruction reloads multiple spilled operands, scheduling a
+ * repeatable reload before its unemitted siblings frees those siblings'
+ * registers as temporary room for the repeat DAG. */
+TEST_F(SpillRepeatPair, RepeatReloadUsesUnemittedSiblingRoom)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = s;
+   col->src[1] = c;
+
+   agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, v, base, agx_immediate(0),
+                                      AGX_FORMAT_I32, 0x1, 0, false);
+   ld->memory_can_reorder = true;
+
+   agx_index other = leaf(2);
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+
+   agx_unit_test(b, v);
+   agx_unit_test(b, other);
+
+   /* Peak evicts `v` and `other` while keeping s, c, q[0..2] (10h) resident. */
+   agx_index peak[3] = {leaf(20), leaf(21), leaf(22)};
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   /* At fadd(v, other): s+c+q[0..2]+v+other = 14h (k - dest_size = 14h), so
+    * simultaneous room is only 2h (avail 4h < 6h for collect(4h)+v(2h)).
+    * Emitting `v` before `other` frees other's 2h (avail 6h). */
+   agx_index sum = agx_fadd(b, v, other);
+   agx_unit_test(b, sum);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 1u);
+   EXPECT_EQ(n.fills, 1u);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+/* When a repeat reload fails only for temporary room and an unused
+ * rematerializable value sits in W, evicting that remat at zero spill cost
+ * unlocks the repeat reload without increasing register demand. */
+TEST_F(SpillRepeatPair, RepeatReloadEvictsUnusedRematForTempRoom)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index t = agx_fmul(b, s, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+   agx_index q[4] = {leaf(4), leaf(5), leaf(6), leaf(7)};
+   agx_index k = agx_mov_imm(b, 32, 0x3f800000u);
+
+   agx_unit_test(b, v);
+
+   /* Peak evicts v while keeping s, c, q[0..3] (12h) resident. */
+   agx_index peak[2] = {leaf(20), leaf(21)};
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+   /* Materialize `k` into W right before v's use so W is completely full
+    * (s+c+q[0..3]+k+v = 16h -> room = 0) unless `k` is evicted. */
+   agx_unit_test(b, k);
+
+   agx_unit_test(b, v);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+   agx_unit_test(b, k);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+}
+
 /* When two repeated reloads for the same instruction depend on each other,
  * emit them in topological order (w before v) so neither falls back to scratch.
  */

@@ -2072,48 +2072,224 @@ min_algorithm(struct spill_ctx *ctx)
        * there, so they do not get that room, and there is none while W
        * exceeds k, which a remat-only pass allows.
        */
-      bool by_repeat[AGX_MAX_NORMAL_SOURCES];
+      bool by_repeat[AGX_MAX_NORMAL_SOURCES] = {false};
       struct repeat_plan plan[AGX_MAX_NORMAL_SOURCES];
-      uint8_t repeat_order[AGX_MAX_NORMAL_SOURCES];
-      unsigned n_repeat_order = 0;
-      if (!ctx->dry_run) {
+      uint8_t emit_order[AGX_MAX_NORMAL_SOURCES];
+      unsigned n_emit_order = 0;
+      if (!ctx->dry_run && nR > 0) {
          const bool hoist_group =
             I->op == AGX_OPCODE_EXPORT ||
             agx_spill_hoist_st_tile(ctx->shader, I);
-         const unsigned room =
-            hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
-         for (unsigned i = 0; i < nR; ++i) {
-            by_repeat[i] =
-               can_reload_by_repeat(ctx, R[i], ctx->W, room,
-                                    sblock->in_loop, &plan[i]);
-         }
-
-         bool scheduled[AGX_MAX_NORMAL_SOURCES] = {false};
-         for (unsigned step = 0; step < nR; ++step) {
-            bool progress = false;
+         if (hoist_group || ctx->remat_only) {
+            const unsigned room =
+               hoist_group || ctx->nW >= ctx->k ? 0 : ctx->k - ctx->nW;
             for (unsigned i = 0; i < nR; ++i) {
-               if (!by_repeat[i] || scheduled[i])
-                  continue;
-               bool blocked = false;
-               for (unsigned j = 0; j < nR; ++j) {
-                  if (j != i && by_repeat[j] && !scheduled[j] &&
-                      repeat_reads(ctx, R[i], &plan[i], R[j])) {
-                     blocked = true;
+               by_repeat[i] =
+                  can_reload_by_repeat(ctx, R[i], ctx->W, room,
+                                       sblock->in_loop, &plan[i]);
+            }
+
+            bool scheduled[AGX_MAX_NORMAL_SOURCES] = {false};
+            for (unsigned i = 0; i < nR; ++i) {
+               if (!by_repeat[i]) {
+                  scheduled[i] = true;
+                  emit_order[n_emit_order++] = i;
+               }
+            }
+            for (unsigned step = 0; step < nR; ++step) {
+               bool progress = false;
+               for (unsigned i = 0; i < nR; ++i) {
+                  if (!by_repeat[i] || scheduled[i])
+                     continue;
+                  bool blocked = false;
+                  for (unsigned j = 0; j < nR; ++j) {
+                     if (j != i && by_repeat[j] && !scheduled[j] &&
+                         repeat_reads(ctx, R[i], &plan[i], R[j])) {
+                        blocked = true;
+                        break;
+                     }
+                  }
+                  if (!blocked) {
+                     scheduled[i] = true;
+                     emit_order[n_emit_order++] = i;
+                     progress = true;
+                  }
+               }
+               if (!progress)
+                  break;
+            }
+            for (unsigned i = 0; i < nR; ++i) {
+               if (!scheduled[i]) {
+                  by_repeat[i] = false;
+                  emit_order[n_emit_order++] = i;
+               }
+            }
+         } else {
+            /* Remove unemitted reloads from W while scheduling so each reload
+             * sees the exact live set before it and can use registers belonging
+             * to not-yet-emitted sibling reloads as temporary DAG room. */
+            for (unsigned i = 0; i < nR; ++i)
+               remove_W(ctx, R[i]);
+
+            bool scheduled[AGX_MAX_NORMAL_SOURCES] = {false};
+            while (n_emit_order < nR) {
+               /* 1. Schedule any repeatable reload that fits in current room,
+                * preferring plans that do not duplicate another still-pending
+                * sibling reload R[j]. */
+               bool progress = false;
+               for (unsigned pass = 0; pass < 2 && !progress; ++pass) {
+                  for (unsigned i = 0; i < nR; ++i) {
+                     if (scheduled[i] || ctx->remat[R[i]] || !ctx->repeat[R[i]])
+                        continue;
+                     const unsigned rsz = node_size(ctx, R[i]);
+                     const unsigned room =
+                        ctx->nW + rsz < ctx->k ? ctx->k - (ctx->nW + rsz) : 0;
+                     struct repeat_plan cand;
+                     if (!can_reload_by_repeat(ctx, R[i], ctx->W, room,
+                                               sblock->in_loop, &cand))
+                        continue;
+                     if (pass == 0) {
+                        bool dups_sibling = false;
+                        for (unsigned t = 0;
+                             t + 1 < cand.tree_len && !dups_sibling; ++t) {
+                           for (unsigned j = 0; j < nR; ++j) {
+                              if (!scheduled[j] && j != i &&
+                                  cand.tree[t] == R[j]) {
+                                 dups_sibling = true;
+                                 break;
+                              }
+                           }
+                        }
+                        if (dups_sibling)
+                           continue;
+                     }
+                     plan[i] = cand;
+                     by_repeat[i] = true;
+                     scheduled[i] = true;
+                     insert_W(ctx, R[i]);
+                     emit_order[n_emit_order++] = i;
+                     progress = true;
                      break;
                   }
                }
-               if (!blocked) {
-                  scheduled[i] = true;
-                  repeat_order[n_repeat_order++] = i;
-                  progress = true;
+               if (progress)
+                  continue;
+
+               /* 2. If a repeatable reload fails only for temporary room,
+                * evict farthest-next-use rematerializable values not needed by
+                * I or the candidate DAG (zero spill cost). */
+               for (unsigned i = 0; i < nR; ++i) {
+                  if (scheduled[i] || ctx->remat[R[i]] || !ctx->repeat[R[i]])
+                     continue;
+                  const unsigned rsz = node_size(ctx, R[i]);
+                  const unsigned room =
+                     ctx->nW + rsz < ctx->k ? ctx->k - (ctx->nW + rsz) : 0;
+                  const unsigned max_try = room + 8;
+                  struct repeat_plan try_plan;
+                  if (!can_reload_by_repeat(ctx, R[i], ctx->W, max_try,
+                                            sblock->in_loop, &try_plan))
+                     continue;
+                  bool dups_sibling = false;
+                  for (unsigned t = 0;
+                       t + 1 < try_plan.tree_len && !dups_sibling; ++t) {
+                     for (unsigned j = 0; j < nR; ++j) {
+                        if (!scheduled[j] && j != i &&
+                            try_plan.tree[t] == R[j]) {
+                           dups_sibling = true;
+                           break;
+                        }
+                     }
+                  }
+                  if (dups_sibling)
+                     continue;
+                  unsigned needed = max_try;
+                  for (unsigned tr = room + 1; tr <= max_try; ++tr) {
+                     if (can_reload_by_repeat(ctx, R[i], ctx->W, tr,
+                                              sblock->in_loop, &try_plan)) {
+                        needed = tr;
+                        break;
+                     }
+                  }
+                  unsigned evict_cand[16];
+                  dist_t evict_dist[16];
+                  unsigned n_cand = 0;
+                  int w;
+                  BITSET_FOREACH_SET(w, ctx->W, ctx->n) {
+                     if (!ctx->remat[w])
+                        continue;
+                     bool used_by_I = false;
+                     agx_foreach_ssa_src(I, s_i) {
+                        if (I->src[s_i].value == (unsigned)w) {
+                           used_by_I = true;
+                           break;
+                        }
+                     }
+                     if (used_by_I || repeat_reads(ctx, R[i], &try_plan, w))
+                        continue;
+                     dist_t d = ctx->next_uses[w];
+                     unsigned pos = n_cand;
+                     if (pos == ARRAY_SIZE(evict_cand)) {
+                        if (d <= evict_dist[pos - 1])
+                           continue;
+                        pos--;
+                     } else {
+                        n_cand++;
+                     }
+                     while (pos > 0 && d > evict_dist[pos - 1]) {
+                        evict_cand[pos] = evict_cand[pos - 1];
+                        evict_dist[pos] = evict_dist[pos - 1];
+                        pos--;
+                     }
+                     evict_cand[pos] = w;
+                     evict_dist[pos] = d;
+                  }
+                  unsigned freed = 0, take = 0;
+                  while (take < n_cand && room + freed < needed)
+                     freed += node_size(ctx, evict_cand[take++]);
+                  if (room + freed >= needed) {
+                     for (unsigned e = 0; e < take; ++e) {
+                        BITSET_SET(ctx->S, evict_cand[e]);
+                        remove_W(ctx, evict_cand[e]);
+                     }
+                     const unsigned new_room =
+                        ctx->nW + rsz < ctx->k ? ctx->k - (ctx->nW + rsz) : 0;
+                     if (can_reload_by_repeat(ctx, R[i], ctx->W, new_room,
+                                              sblock->in_loop, &plan[i])) {
+                        by_repeat[i] = true;
+                        scheduled[i] = true;
+                        insert_W(ctx, R[i]);
+                        emit_order[n_emit_order++] = i;
+                        progress = true;
+                        break;
+                     }
+                  }
                }
+               if (progress)
+                  continue;
+
+               /* 3. Emit one non-repeatable / remat / fallback reload so any
+                * dependent repeatable reload can reuse it on the next pass. */
+               unsigned pick = nR;
+               for (unsigned i = 0; i < nR; ++i) {
+                  if (!scheduled[i] &&
+                      (ctx->remat[R[i]] || !ctx->repeat[R[i]])) {
+                     pick = i;
+                     break;
+                  }
+               }
+               if (pick == nR) {
+                  for (unsigned i = 0; i < nR; ++i) {
+                     if (!scheduled[i]) {
+                        pick = i;
+                        break;
+                     }
+                  }
+               }
+               by_repeat[pick] = false;
+               scheduled[pick] = true;
+               insert_W(ctx, R[pick]);
+               emit_order[n_emit_order++] = pick;
             }
-            if (!progress)
-               break;
-         }
-         for (unsigned i = 0; i < nR; ++i) {
-            if (by_repeat[i] && !scheduled[i])
-               by_repeat[i] = false;
          }
       }
 
@@ -2159,18 +2335,11 @@ min_algorithm(struct spill_ctx *ctx)
        * for all the reloaded values right before the parallel exports.
        */
       if (!ctx->dry_run) {
-         for (unsigned i = 0; i < nR; ++i) {
-            if (!by_repeat[i]) {
-               insert_reload(ctx, ctx->block,
-                             agx_before_instr_logical(ctx->shader, ctx->block, I),
-                             R[i], false, &plan[i]);
-            }
-         }
-         for (unsigned k = 0; k < n_repeat_order; ++k) {
-            unsigned i = repeat_order[k];
+         for (unsigned k = 0; k < n_emit_order; ++k) {
+            unsigned i = emit_order[k];
             insert_reload(ctx, ctx->block,
                           agx_before_instr_logical(ctx->shader, ctx->block, I),
-                          R[i], true, &plan[i]);
+                          R[i], by_repeat[i], &plan[i]);
          }
       }
 
