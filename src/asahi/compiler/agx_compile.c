@@ -22510,8 +22510,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 {
    const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
-   const bool m5_compute = m5_main && nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool m5_fragment = m5_main && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool agx3b_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !impl->function->is_preamble && !key->is_helper;
+   const bool m5_compute =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_fragment =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool retry_remat =
       (m5_compute || m5_fragment) && impl->function->is_entrypoint &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
@@ -22540,7 +22544,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
    for (unsigned step = 0; step < 2; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
-      const bool compute_spill_remat = step == 0 && m5_compute && spilling;
+      const bool compute_spill_remat =
+         step == 0 && m5_compute && !agx3b_main && spilling;
       if (spilling && !compute_spill_remat)
          break;
 
@@ -22552,12 +22557,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       /* Plain compute shaders keep their first schedule: trading registers
        * for an occupancy tier there turned buffer reuse into reloads and made
        * a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896 threads).
-       * Ray traversal shaders still try the next tier, and spilling compute
+       * Ray traversal shaders (and non-spilling texture-sampling compute
+       * shaders on AGX3B) still try the next tier, and spilling M5 compute
        * shaders still try split remat below.
        */
       unsigned remat_cap = 0;
       if (threads < max_threads &&
-          (m5_compute ? out->uses_ray_traversal
+          (m5_compute ? (agx3b_main
+                            ? (!agx_effective_scratch_B(out) &&
+                               out->stats.texture_operations > 0)
+                            : out->uses_ray_traversal)
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          if (gprs > next && gprs - next <= 16)
@@ -22581,7 +22590,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool pressure_first;
       } trials[] = {
          {remat_cap, false, remat_cap != 0 && !spilling, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute && !agx3b_main, false},
          {remat_cap, true, try_compute_pf, true},
          {0, true, compute_spill_remat, false},
          {remat_cap, false, m5_fragment && remat_cap != 0, true},
