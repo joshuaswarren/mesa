@@ -473,6 +473,37 @@ check_image_creation(struct hk_physical_device *pdev)
    assert(hk_CreateImage(device, &info, NULL, &image) ==
           VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
 
+   /* VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT keeps Gen9 compression enabled
+    * (metadata is initialized to solid zero on transition out of the layout). */
+   VkImageCreateInfo zi = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+   };
+   assert(hk_CreateImage(device, &zi, NULL, &image) == VK_SUCCESS);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
+   zi.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   zi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   assert(hk_CreateImage(device, &zi, NULL, &image) == VK_SUCCESS);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed);
+   assert(hk_image_from_handle(image)->planes[1].layout.compressed);
+   hk_DestroyImage(device, image, NULL);
+
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
    pdev->vk.instance = NULL;

@@ -1684,10 +1684,12 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * Queue family ownership transfers always stay conservative (a release or
  * acquire is defined by differing queue family indices even when the other
  * half's scope does not apply). Image layout transitions perform no memory
- * conversion in Borealis except compressed storage metadata initialization
- * from UNDEFINED on non-HAL300 chips (brl_barrier_needs_metadata_init()), so
- * layout-only/WAR transitions without availability or visibility accesses do
- * not require a strong cache flush. */
+ * conversion in Borealis except compressed metadata initialization
+ * (brl_barrier_needs_metadata_init(): discarded compressed storage images on
+ * non-HAL300 chips, and ZERO_INITIALIZED_EXT compressed images on chips where
+ * zeroed metadata does not decode as zero), so layout-only/WAR transitions
+ * without availability or visibility accesses do not require a strong cache
+ * flush. */
 static bool
 hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info)
@@ -1791,30 +1793,73 @@ hk_classify_pass_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info
    return hk_barrier_classify_ex(info, &state, used_local_read);
 }
 
-/* Whether an image barrier discards the contents of a compressed storage
- * image that this queue must initialize. A shader store can update only part
- * of a compression tile, so it must not meet the metadata the memory held
- * before. Of an ownership transfer, only the acquire initializes (*acquire). */
+static bool
+hk_image_range_has_compressed_level(const struct hk_image *image,
+                                    const VkImageSubresourceRange *range)
+{
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   const bool z = (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+   const bool s = (range->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   unsigned first_plane = (s && !z) ? 1 : 0;
+   unsigned last_plane = s ? 1 : 0;
+   if (image->plane_count == 1) {
+      first_plane = 0;
+      last_plane = 0;
+   }
+
+   for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+      const struct ail_layout *layout = &image->planes[plane].layout;
+      if (!layout->compressed)
+         continue;
+      for (uint32_t l = 0; l < level_count; ++l) {
+         if (ail_is_level_logically_compressed(layout, range->baseMipLevel + l))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether an image barrier requires compression metadata initialization on
+ * this queue:
+ *
+ *  1. Discarding a compressed storage image from UNDEFINED on chips where
+ *     storage PBEs cannot merge partial writes over stale metadata.
+ *  2. Transitioning a compressed image out of ZERO_INITIALIZED_EXT on chips
+ *     where zeroed metadata does not decode as zero (AGX2 and Gen9/HAL200),
+ *     so subsequent reads observe bit-exact zero through solid-zero metadata
+ *     instead of forcing every ZERO_INITIALIZED_EXT image uncompressed.
+ *
+ * Of an ownership transfer, only the acquire initializes (*acquire). */
 static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
                                 bool *acquire)
 {
-   if (bar->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
-       bar->newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
-      return false;
-
    VK_FROM_HANDLE(hk_image, image, bar->image);
-   if (!image || !(image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-       !image->planes[0].layout.compressed)
+   if (!image)
       return false;
 
-   /* Gen10 (HAL300) compressed storage PBE merges partial stores directly
-    * into compressed tiles regardless of prior metadata contents
-    * (tests/vulkan_storage_alias.c), so discarding from UNDEFINED does not
-    * require pre-clearing compression metadata. */
-   if (hk_chip_supports_compressed_storage_pbe(
-          hk_cmd_buffer_device(cmd)->dev.chip))
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   bool needs_init = false;
+
+   if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+       bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+      if ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          image->planes[0].layout.compressed &&
+          !hk_chip_supports_compressed_storage_pbe(chip)) {
+         needs_init = true;
+      }
+   } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+              bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+              bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+      if (!hk_chip_zeroed_compression_reads_zero(chip) &&
+          hk_image_range_has_compressed_level(image, &bar->subresourceRange)) {
+         needs_init = true;
+      }
+   }
+
+   if (!needs_init)
       return false;
 
    *acquire = false;
@@ -1890,9 +1935,13 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
          continue;
 
       VK_FROM_HANDLE(hk_image, image, bar->image);
-      const uint32_t zero[4] = {0};
-      hk_clear_image(cmd, image, PIPE_FORMAT_NONE, zero, &bar->subresourceRange,
-                     true);
+      if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+         hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
+      } else {
+         const uint32_t zero[4] = {0};
+         hk_clear_image(cmd, image, PIPE_FORMAT_NONE, zero,
+                        &bar->subresourceRange, true);
+      }
    }
 
    /* The clears are device writes that the second scope reads, as an
@@ -2082,8 +2131,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       return;
    }
 
-   /* Metadata initialization of discarded compressed storage images: its
-    * first scope is taken before this dependency is recorded. */
+   /* Metadata initialization of discarded compressed storage images and
+    * ZERO_INITIALIZED_EXT compressed images: its first scope is taken before
+    * this dependency is recorded. */
    uint8_t init_dst;
    const bool init =
       brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);

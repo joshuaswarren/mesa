@@ -1426,10 +1426,11 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             bool float_image_atomics, bool srgb_pair_views)
 {
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
-    * zero from its zeroed memory. */
-   if (info->initialLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
-       !hk_chip_zeroed_compression_reads_zero(dev->chip))
-      return false;
+    * zero from its zeroed memory. M5's zeroed compression metadata already
+    * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
+    * Gen9/HAL200 initialize compressed metadata to solid zero when the image
+    * transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
+    * (brl_discard_init_record()). */
 
    /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and M5 (Gen10) compress
     * every image hk_g17p_compression.h admits. Other AGX3 chips stay plain
