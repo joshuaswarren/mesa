@@ -541,3 +541,48 @@ TEST_F(SpillPhiSources, SpilledPhiImmediateWidthBoundaries)
    EXPECT_TRUE(phi64->src[0].memory);
    EXPECT_EQ(memory_writes(entry), 1u);
 }
+
+/* Under register pressure, cleanly evicting a value already in S avoids an
+ * extra stack store and spill slot when the competing unspilled value's next
+ * use is only slightly further away. */
+TEST_F(SpillPhiSources, PrefersCleanEvictionOverNearbyDirtyValue)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index clean = leaf(1);
+
+   /* First pressure spike (8 * 2 = 16 halves) forces `clean` into S. */
+   agx_index a[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(a); ++i)
+      a[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(a); ++i)
+      agx_unit_test(b, a[i]);
+
+   /* Reload `clean` into W while keeping it in S. */
+   agx_unit_test(b, clean);
+
+   /* Fill W with `clean` (in S), `dirty` (not in S), and 6 short-lived values,
+    * then define one more value to force a single eviction. */
+   agx_index dirty = leaf(2);
+   agx_index f[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(f); ++i)
+      f[i] = leaf(20 + i);
+   agx_index trigger = leaf(3);
+
+   agx_unit_test(b, trigger);
+   for (unsigned i = 0; i < ARRAY_SIZE(f); ++i)
+      agx_unit_test(b, f[i]);
+
+   /* `clean` is used slightly sooner than `dirty`, well within the clean-evict
+    * bias window, so `clean` should be cleanly evicted instead of spilling
+    * `dirty`. */
+   agx_unit_test(b, clean);
+   agx_unit_test(b, leaf(30));
+   agx_unit_test(b, leaf(31));
+   agx_unit_test(b, dirty);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+   EXPECT_EQ(memory_writes(entry), 1u);
+}
