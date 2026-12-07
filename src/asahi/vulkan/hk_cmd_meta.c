@@ -4963,7 +4963,9 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * at d=1/4/8 with zero serialization; G15G: -0.2% to -0.6% across 32/64 MiB
  * at d=1/4/8 at ~94.3 GB/s DRAM saturation with zero serialization;
  * G15S: -8.1% to -10.0% across 32/64 MiB
- * at d=1/4/8 with zero serialization), while G17P stays on the batched
+ * at d=1/4/8 with zero serialization; G17S: -0.87% at 32 MiB d=8 and parity
+ * to -0.22% at 64 MiB d=1/4/8 at ~277.7 GB/s R+W DRAM saturation with zero
+ * serialization), while G17P stays on the batched
  * compute copy path (-2.27% / -7.14% at d=4/8) and the other M5 SKUs stay
  * off until measured on hardware. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
