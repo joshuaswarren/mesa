@@ -3086,14 +3086,19 @@ compute_w_entry(struct spill_ctx *ctx)
        * next-use order below, like any other candidate.
        *
        * Likewise, on a non-loop pure merge block (no body instructions that
-       * can evict values), a phi whose incoming edges would require at least
-       * as many spill stores as missing fills can safely claim leftover entry
-       * registers (tier 4, strictly after resident live-ins and normal phis),
-       * breaking spilled-phi cascades across nested if/switch merge ladders.
+       * can evict values), or an in-loop non-header merge block whose phi is
+       * consumed before exiting the loop (dist < AGX_SPILL_LOOP_EXIT_PENALTY),
+       * a phi whose incoming edges would require at least as many spill stores
+       * as missing fills can safely claim leftover entry registers (tier 4,
+       * strictly after resident live-ins and normal phis), breaking
+       * spilled-phi cascades across nested if/switch ladders without
+       * displacing any resident live-in.
        */
       const bool spare_merge_phi =
          !all_found && !ctx->remat_only && dist >= sb->cycles &&
-         !has_body_instr && !sb->in_loop && n_needs_store >= n_missing;
+         ((!has_body_instr && !sb->in_loop) ||
+          (sb->in_loop && dist < AGX_SPILL_LOOP_EXIT_PENALTY)) &&
+         n_needs_store >= n_missing;
       if (!all_found && !ctx->remat_only && dist >= sb->cycles &&
           !spare_merge_phi)
          continue;
