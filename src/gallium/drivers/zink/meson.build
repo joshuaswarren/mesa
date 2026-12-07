@@ -146,6 +146,16 @@ if with_tests
     ),
     suite : ['zink'],
   )
+  test(
+    'zink_kopper_test',
+    executable(
+      'zink_kopper_test',
+      ['zink_kopper_test.c'],
+      dependencies : [idep_mesautil, idep_vulkan_util_headers],
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src],
+    ),
+    suite : ['zink'],
+  )
 endif
 
 if with_tools.contains('zink')

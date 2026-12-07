@@ -953,7 +953,7 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
    cpi->info.pImageIndices = &cpi->image;
    cpi->info.pResults = NULL;
    res->obj->present = VK_NULL_HANDLE;
-   if (nrects) {
+   if (nrects && boxes && nrects <= ARRAY_SIZE(cpi->regions)) {
       cpi->rinfo.sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
       cpi->rinfo.pNext = NULL;
       cpi->rinfo.swapchainCount = 1;
@@ -961,27 +961,10 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
       cpi->region.rectangleCount = nrects;
       cpi->region.pRectangles = cpi->regions;
       for (unsigned i = 0; i < nrects; i++) {
-         cpi->regions[i].offset.x = boxes[i].x;
-         /* 
-            2) Where is the origin of the VkRectLayerKHR?
-
-            RESOLVED: The upper left corner of the presentable image(s) of the swapchain, per the definition of framebuffer coordinates.
-          */
-         cpi->regions[i].offset.y = cdt->swapchain->scci.imageExtent.height - boxes[i].y - boxes[i].height;
-         cpi->regions[i].extent.width = boxes[i].width;
-         cpi->regions[i].extent.height = boxes[i].height;
-         cpi->regions[i].extent.width = MIN2(cpi->regions[i].extent.width, cpi->swapchain->scci.imageExtent.width - cpi->regions[i].offset.x);
-         cpi->regions[i].extent.height = MIN2(cpi->regions[i].extent.height, cpi->swapchain->scci.imageExtent.height - cpi->regions[i].offset.y);
-         /* if region is out of bounds, clamp to 0x0 */
-         if (cpi->regions[i].offset.x + (int64_t)cpi->regions[i].extent.width <= 0) {
-            cpi->regions[i].offset.x = 1;
-            cpi->regions[i].extent.width = 0;
-         }
-         if (cpi->regions[i].offset.y + (int64_t)cpi->regions[i].extent.height <= 0) {
-            cpi->regions[i].offset.y = 1;
-            cpi->regions[i].extent.height = 0;
-         }
-         cpi->regions[i].layer = boxes[i].z;
+         zink_kopper_clip_present_rect(&boxes[i],
+                                       cdt->swapchain->scci.imageExtent.width,
+                                       cdt->swapchain->scci.imageExtent.height,
+                                       &cpi->regions[i]);
       }
       cpi->info.pNext = &cpi->rinfo;
    }

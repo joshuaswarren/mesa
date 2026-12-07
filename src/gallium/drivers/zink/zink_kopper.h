@@ -28,6 +28,8 @@
 #define ZINK_KOPPER_H
 
 #include "kopper_interface.h"
+#include "pipe/p_state.h"
+#include "util/u_math.h"
 #include "util/u_queue.h"
 #include "util/set.h"
 
@@ -124,6 +126,68 @@ struct zink_kopper_present_info {
 struct zink_context;
 struct zink_screen;
 struct zink_resource;
+
+static inline void
+zink_kopper_clip_present_rect(const struct pipe_box *box,
+                              uint32_t img_w, uint32_t img_h,
+                              VkRectLayerKHR *out)
+{
+   int64_t x0 = box->x;
+   int64_t x1 = x0 + (int64_t)box->width;
+   /*
+    * 2) Where is the origin of the VkRectLayerKHR?
+    *
+    * RESOLVED: The upper left corner of the presentable image(s) of the
+    * swapchain, per the definition of framebuffer coordinates.
+    */
+   int64_t y0 = (int64_t)img_h - (int64_t)box->y - (int64_t)box->height;
+   int64_t y1 = y0 + (int64_t)box->height;
+
+   if (box->width <= 0 || box->height <= 0 ||
+       x1 <= 0 || x0 >= (int64_t)img_w ||
+       y1 <= 0 || y0 >= (int64_t)img_h) {
+      out->offset.x = 0;
+      out->offset.y = 0;
+      out->extent.width = 0;
+      out->extent.height = 0;
+   } else {
+      int64_t cx0 = MAX2(x0, 0);
+      int64_t cy0 = MAX2(y0, 0);
+      int64_t cx1 = MIN2(x1, (int64_t)img_w);
+      int64_t cy1 = MIN2(y1, (int64_t)img_h);
+      out->offset.x = (int32_t)cx0;
+      out->offset.y = (int32_t)cy0;
+      out->extent.width = (uint32_t)(cx1 - cx0);
+      out->extent.height = (uint32_t)(cy1 - cy0);
+   }
+   out->layer = box->z > 0 ? (uint32_t)box->z : 0;
+}
+
+static inline void
+zink_clamp_render_area_to_extent(VkRect2D *area, uint32_t width, uint32_t height)
+{
+   int64_t x0 = area->offset.x;
+   int64_t y0 = area->offset.y;
+   int64_t x1 = x0 + (int64_t)area->extent.width;
+   int64_t y1 = y0 + (int64_t)area->extent.height;
+
+   if (x1 <= 0 || x0 >= (int64_t)width || y1 <= 0 || y0 >= (int64_t)height) {
+      area->offset.x = 0;
+      area->offset.y = 0;
+      area->extent.width = 0;
+      area->extent.height = 0;
+      return;
+   }
+
+   int64_t cx0 = MAX2(x0, 0);
+   int64_t cy0 = MAX2(y0, 0);
+   int64_t cx1 = MIN2(x1, (int64_t)width);
+   int64_t cy1 = MIN2(y1, (int64_t)height);
+   area->offset.x = (int32_t)cx0;
+   area->offset.y = (int32_t)cy0;
+   area->extent.width = (uint32_t)(cx1 - cx0);
+   area->extent.height = (uint32_t)(cy1 - cy0);
+}
 
 static inline bool
 zink_kopper_has_srgb(const struct kopper_displaytarget *cdt)
