@@ -167,6 +167,12 @@ lower_f2bf_rtne = [
                 ('iadd', ('iadd', a, 0x7fff), ('iand', ('ushr', a, 16), 1))))),
 ]
 
+# Exact bf16 -> f32 widening (zero-pad low 16 bits), used when f2bf stays native
+# in NIR instead of running the shared lower_bfloat16_conversions rule.
+lower_bf2f = [
+    (('bf2f', 'a@16'), ('pack_32_2x16_split', 0, a)),
+]
+
 lower_selects = []
 for T, sizes, one in [('f', [16, 32], 1.0),
                       ('i', [8, 16, 32], 1),
@@ -958,6 +964,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                                       lower_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
                                       lower_f2bf_rtne).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf2f",
+                                      lower_bf2f).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_avoid_square_overflow",
                                       avoid_square_overflow).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_selects",

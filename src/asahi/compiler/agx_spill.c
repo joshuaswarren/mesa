@@ -523,6 +523,10 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_F2BF_AGX3:
+   case AGX_OPCODE_FADD_BF16_AGX3:
+   case AGX_OPCODE_FMUL_BF16_AGX3:
+   case AGX_OPCODE_FFMA_BF16_AGX3:
    case AGX_OPCODE_HADD:
    case AGX_OPCODE_HMUL:
    case AGX_OPCODE_HFMA:

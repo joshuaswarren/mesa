@@ -115,6 +115,7 @@ alu_cost(nir_alu_instr *alu)
    case nir_op_f2fmp:
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
+   case nir_op_f2bf:
    case nir_op_fadd:
    case nir_op_fmul:
    case nir_op_ffma:

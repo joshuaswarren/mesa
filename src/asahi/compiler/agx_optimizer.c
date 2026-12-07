@@ -820,6 +820,14 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3)
          continue;
 
+      /* Native AGX3 bf16 narrowing and fused arithmetic take plain 32-bit GPRs
+       * only; never inline raw integer immediates into them. */
+      if (I->op == AGX_OPCODE_F2BF_AGX3 ||
+          I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
+          I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||
+          I->op == AGX_OPCODE_FFMA_BF16_AGX3)
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -1220,6 +1228,56 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
+   I->dest[0] = use->dest[0];
+   return true;
+}
+
+/* Fold a single-use f2bf_agx3 into a plain 32-bit GPR FADD/FMUL/FFMA producer
+ * on AGX3B and non-G18G AGX3C, emitting the fused bf16-destination form. */
+static bool
+agx_optimizer_f2bf_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
+{
+   if (use->op != AGX_OPCODE_F2BF_AGX3)
+      return false;
+
+   if (!ctx->key || ctx->key->dev.emit_agx3d ||
+       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C))
+      return false;
+
+   enum agx_opcode fused;
+   switch (I->op) {
+   case AGX_OPCODE_FADD:
+      fused = AGX_OPCODE_FADD_BF16_AGX3;
+      break;
+   case AGX_OPCODE_FMUL:
+      fused = AGX_OPCODE_FMUL_BF16_AGX3;
+      break;
+   case AGX_OPCODE_FFMA:
+      fused = AGX_OPCODE_FFMA_BF16_AGX3;
+      break;
+   default:
+      return false;
+   }
+
+   if (I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1 || I->saturate || I->no_contraction)
+      return false;
+
+   if (use->nr_dests != 1 || use->nr_srcs != 1 ||
+       use->dest[0].size != AGX_SIZE_16 || agx_channels(use->dest[0]) != 1 ||
+       use->saturate || use->no_contraction || use->src[0].abs ||
+       use->src[0].neg || use->src[0].memory)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index src = I->src[s];
+      if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
+          agx_channels(src) != 1 || src.memory || src.abs || src.neg)
+         return false;
+   }
+
+   I->op = fused;
    I->dest[0] = use->dest[0];
    return true;
 }
@@ -2627,6 +2685,11 @@ agx_optimizer_backward(agx_context *ctx)
 
          /* Destination has a single use, try to propagate */
          if (info.is_float && agx_optimizer_fmov_rev(ctx, I, use)) {
+            agx_remove_instruction(use);
+            continue;
+         }
+
+         if (info.is_float && agx_optimizer_f2bf_rev(ctx, I, use)) {
             agx_remove_instruction(use);
             continue;
          }
