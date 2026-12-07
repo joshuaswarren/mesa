@@ -632,18 +632,25 @@ hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds: the pass dropped draws or ran on unwritten
-    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
-    * if it printed one, comes first. Checked first: running on unwritten
-    * parameters may also have failed the VM, but this is the cause. */
-   if (dev->rodata.heap_overflow &&
-       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the word holds the
+    * slot's size in MiB): the pass dropped draws or ran on unwritten
+    * parameters. The allocator's own message, if it printed one, comes first.
+    * Grow the slots so later recordings fit; if they cannot grow, the device
+    * is lost. Checked first: running on unwritten parameters may also have
+    * failed the VM, but this is the cause; a VM that did fail is still
+    * reported below. */
+   const uint32_t overflow_MiB =
+      dev->rodata.heap_overflow
+         ? p_atomic_read((uint32_t *)dev->rodata.heap_overflow)
+         : 0;
+   if (overflow_MiB)
       u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
+   if (overflow_MiB && !hk_device_grow_geometry_heap(dev, overflow_MiB)) {
       /* vk_device_set_lost() logs only to debug messengers in release
        * builds; this line always reaches stderr, once. */
       mesa_loge("geometry heap overflow: a geometry, tessellation or index "
                 "pass needed more than its %u MiB heap slot; device lost",
-                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
+                overflow_MiB);
       return vk_device_set_lost(&dev->vk, "geometry heap overflow");
    }
    if (dev->vm_status_mirror.word) {
@@ -1343,6 +1350,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,

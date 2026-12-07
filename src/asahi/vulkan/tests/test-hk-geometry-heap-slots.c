@@ -707,6 +707,107 @@ test_multithreaded_stress(void)
    fixture_fini(&f);
 }
 
+#define MIB (UINT64_C(1) << 20)
+
+/* A pass overflows a slot: lease-mode devices double the slot size (up to
+ * heap_slot_max_B) instead of losing the device; held slots keep their size,
+ * new and idle slots come back at the new size; a stale report of an older,
+ * smaller slot does not grow again; at the cap, and on a round-robin ring,
+ * growth is refused so hk_check_status() loses the device as before. */
+static void
+test_overflow_grows_slots(void)
+{
+   struct test_fixture f;
+   uint32_t status = 0;
+   fixture_init(&f, AGX_CHIP_G17P, true);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512 * MIB;
+   f.dev.rodata.heap_overflow = &status;
+   CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
+
+   struct hk_cmd_buffer a, b, c;
+   cmd_init(&f, &a);
+   cmd_init(&f, &b);
+   cmd_init(&f, &c);
+   CHECK(hk_cmd_ensure_geometry_heap(&a));
+   CHECK(a.heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
+
+   /* The GPU reported an overflow of a 128 MiB slot. */
+   status = 128;
+   CHECK(hk_device_grow_geometry_heap(&f.dev, 128));
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+   CHECK(status == 0);
+
+   /* A still holds slot 0 at its old size; B gets a new 256 MiB slot. */
+   CHECK(hk_cmd_ensure_geometry_heap(&b));
+   CHECK(b.heap_slot == 1);
+   CHECK(f.rodata_map[0].size == 128 * MIB);
+   CHECK(f.rodata_map[1].size == 256 * MIB);
+   CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
+
+   /* Once A is reset, slot 0 is idle and is replaced when next leased. */
+   const uint32_t unrefs = fake_bo_unref_calls;
+   cmd_reset(&a);
+   CHECK(hk_cmd_ensure_geometry_heap(&c));
+   CHECK(c.heap_slot == 0);
+   CHECK(f.rodata_map[0].size == 256 * MIB);
+   CHECK(f.dev.heap_slots[0]->size == 256 * MIB);
+   CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fake_bo_unref_calls == unrefs + 1);
+
+   /* A stale report from a 128 MiB slot recorded before the growth. */
+   status = 128;
+   CHECK(hk_device_grow_geometry_heap(&f.dev, 128));
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status == 0);
+
+   /* A later, larger report raced in: only the value read is cleared. */
+   status = 256;
+   CHECK(hk_device_grow_geometry_heap(&f.dev, 128));
+   CHECK(status == 256);
+   CHECK(hk_device_grow_geometry_heap(&f.dev, 256));
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status == 0);
+
+   /* At the cap the overflow is fatal again. */
+   status = 512;
+   CHECK(!hk_device_grow_geometry_heap(&f.dev, 512));
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status == 512);
+
+   /* A replacement that cannot be allocated keeps the old slot. */
+   cmd_reset(&b);
+   cmd_reset(&c);
+   fail_create_on_call = -1;
+   struct hk_cmd_buffer d;
+   cmd_init(&f, &d);
+   CHECK(hk_cmd_ensure_geometry_heap(&d));
+   CHECK(f.dev.heap_slots[d.heap_slot] != NULL);
+   CHECK(f.rodata_map[d.heap_slot].size == 256 * MIB);
+   CHECK(f.rodata_map[d.heap_slot].base ==
+         f.dev.heap_slots[d.heap_slot]->va->addr);
+   cmd_reset(&d);
+   fail_create_on_call = 0;
+   check_no_leases(&f.dev);
+   fixture_fini(&f);
+
+   /* Round-robin ring (several backing graphics queues): never grows. */
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512 * MIB;
+   f.dev.rodata.heap_overflow = &status;
+   status = 128;
+   CHECK(!hk_device_grow_geometry_heap(&f.dev, 128));
+   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status == 128);
+   fixture_fini(&f);
+
+   /* The cap scales with memory: 1/32, power of two, 128 MiB..2 GiB. */
+   CHECK(hk_geometry_heap_max_size_B(0) == 128 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(1024 * MIB) == 128 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(8192 * MIB) == 256 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(16384 * MIB) == 512 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(36864 * MIB) == 1024 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(49152 * MIB) == 1024 * MIB);
+   CHECK(hk_geometry_heap_max_size_B(262144 * MIB) == 2048 * MIB);
+}
+
 int
 main(void)
 {
@@ -727,5 +828,6 @@ main(void)
    test_oom_rotates_across_allocated_slots();
    test_ring_disabled_chip();
    test_multithreaded_stress();
+   test_overflow_grows_slots();
    return 0;
 }

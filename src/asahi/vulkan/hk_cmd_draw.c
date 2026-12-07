@@ -8257,9 +8257,11 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
    simple_mtx_assert_locked(&dev->heap_lock);
    assert(slot < HK_HEAP_SLOTS && !dev->heap_slots[slot]);
 
-   perf_debug_dev(&dev->dev, "Allocating geometry heap slot %u", slot);
+   const size_t size =
+      dev->heap_slot_size_B ? dev->heap_slot_size_B : HK_GEOMETRY_HEAP_SIZE_B;
+   perf_debug_dev(&dev->dev, "Allocating geometry heap slot %u (%zu MiB)", slot,
+                  size >> 20);
 
-   const size_t size = HK_GEOMETRY_HEAP_SIZE_B;
    struct agx_bo *heap =
       agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
    if (!heap)
@@ -8282,6 +8284,88 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
    };
    __atomic_store_n(&dev->heap_slots[slot], heap, __ATOMIC_RELEASE);
    return VK_SUCCESS;
+}
+
+/*
+ * Largest geometry heap slot for a device with heap_B of memory: the largest
+ * power of two no larger than 1/32 of it, so that all HK_HEAP_SLOTS slots at
+ * that size take at most a quarter of memory. Never below the initial slot or
+ * above HK_GEOMETRY_HEAP_MAX_SIZE_B.
+ */
+uint32_t
+hk_geometry_heap_max_size_B(uint64_t heap_B)
+{
+   uint64_t max_B = heap_B / 32;
+   max_B = max_B ? (1ull << util_logbase2_64(max_B)) : 0;
+   return CLAMP(max_B, HK_GEOMETRY_HEAP_SIZE_B, HK_GEOMETRY_HEAP_MAX_SIZE_B);
+}
+
+/*
+ * A pass overflowed a slot of overflow_MiB (the status word written by the
+ * heap reset, LIBAGX_IMM_WRITE_HEAP_RESET). The pass dropped its draws: every
+ * allocator that fails zeroes the draw it would have fed. If the device leases
+ * slots (one backing graphics queue), double the slot size past the slot that
+ * overflowed; idle slots are replaced at the new size when next leased
+ * (hk_cmd_lease_heap_slot()), so only command buffers recorded before the
+ * growth can overflow again. Returns false, and the caller loses the device,
+ * when the slots cannot grow: at heap_slot_max_B, or on a round-robin ring
+ * whose slots may be in use by any queue.
+ */
+bool
+hk_device_grow_geometry_heap(struct hk_device *dev, uint32_t overflow_MiB)
+{
+   if (!hk_heap_ring_enabled(dev) || !dev->heap_slot_reuse_enabled)
+      return false;
+
+   uint32_t *status = (uint32_t *)dev->rodata.heap_overflow;
+   const uint64_t overflow_B = (uint64_t)overflow_MiB << 20;
+   bool grown = true;
+
+   simple_mtx_lock(&dev->heap_lock);
+   const uint32_t old_B = dev->heap_slot_size_B;
+   if (overflow_B >= old_B) {
+      if (old_B >= dev->heap_slot_max_B) {
+         grown = false;
+      } else {
+         dev->heap_slot_size_B = MIN2(overflow_B * 2, dev->heap_slot_max_B);
+         mesa_logw("geometry heap: a geometry, tessellation or index pass "
+                   "needed more than its %u MiB slot and dropped its draws; "
+                   "slots grow to %u MiB",
+                   overflow_MiB, dev->heap_slot_size_B >> 20);
+      }
+   }
+   /* else: a slot allocated before an earlier growth overflowed; the slots
+    * that replace it are already larger. */
+   if (grown) {
+      /* Clear only what was read: a later overflow of a larger slot raised
+       * the word and is handled on the next check. */
+      p_atomic_cmpxchg(status, overflow_MiB, 0);
+   }
+   simple_mtx_unlock(&dev->heap_lock);
+   return grown;
+}
+
+/* Replace an idle slot smaller than heap_slot_size_B. No command buffer holds
+ * it, so no GPU work uses it (as for trimming). On allocation failure the old
+ * slot stays. */
+static void
+hk_device_resize_idle_heap_slot_locked(struct hk_device *dev, uint8_t slot)
+{
+   simple_mtx_assert_locked(&dev->heap_lock);
+   struct agx_bo *old = dev->heap_slots[slot];
+   assert(old && !dev->heap_leases[slot]);
+   if (old->size >= dev->heap_slot_size_B ||
+       hk_device_lost_or_vm_error(dev))
+      return;
+
+   __atomic_store_n(&dev->heap_slots[slot], NULL, __ATOMIC_RELEASE);
+   if (hk_device_alloc_geometry_heap_slot_locked(dev, slot) != VK_SUCCESS) {
+      struct poly_heap *map = agx_bo_map(dev->rodata.heap_bo);
+      map[slot] = (struct poly_heap){.base = old->va->addr, .size = old->size};
+      __atomic_store_n(&dev->heap_slots[slot], old, __ATOMIC_RELEASE);
+      return;
+   }
+   agx_bo_unreference(&dev->dev, old);
 }
 
 /*
@@ -8417,8 +8501,10 @@ hk_cmd_lease_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
 
    simple_mtx_lock(&dev->heap_lock);
    for (unsigned s = 0; s < HK_HEAP_SLOTS && slot < 0; ++s) {
-      if (dev->heap_slots[s] && !dev->heap_leases[s])
+      if (dev->heap_slots[s] && !dev->heap_leases[s]) {
+         hk_device_resize_idle_heap_slot_locked(dev, s);
          slot = s;
+      }
    }
    for (unsigned s = 0; s < HK_HEAP_SLOTS && slot < 0; ++s) {
       if (!dev->heap_slots[s]) {
