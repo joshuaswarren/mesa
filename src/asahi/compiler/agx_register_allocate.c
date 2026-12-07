@@ -2491,6 +2491,9 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       if (pick_phi_edge_affinity(rctx, I, d, count, align, &edge_reg))
          return edge_reg;
       agx_foreach_ssa_src(I, s) {
+         if (ra_class_for_index(I->src[s]) != cls)
+            continue;
+
          /* Loop headers have phis with a source preceding the definition */
          bool may_be_unvisited = rctx->block->loop_header;
 
@@ -2556,11 +2559,14 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       return collect_reg;
 
    /* Try to allocate phi sources compatibly with their phis */
-   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI) {
+   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI &&
+       ra_class_for_index(collect_phi->dest[0]) == cls) {
       agx_instr *phi = collect_phi;
       unsigned out;
 
       agx_foreach_ssa_src(phi, s) {
+         if (ra_class_for_index(phi->src[s]) != cls)
+            continue;
          if (try_coalesce_with(rctx, phi->src[s], count, true, &out))
             return out;
       }
@@ -4602,7 +4608,8 @@ agx_ra(agx_context *ctx)
 
          for (unsigned s = 0; s < max_srcs; ++s) {
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const uint32_t owner = phi->dest[0].value + 1;
                const unsigned v = phi->src[s].value;
@@ -4613,7 +4620,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                const unsigned v = phi->src[s].value;
                if (phi_edge_owner[v] != UINT32_MAX)
@@ -4621,7 +4629,8 @@ agx_ra(agx_context *ctx)
             }
 
             agx_foreach_phi_in_block(block, phi) {
-               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
                   continue;
                phi_edge_owner[phi->src[s].value] = 0;
             }
@@ -5132,6 +5141,9 @@ agx_ra(agx_context *ctx)
       if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI ||
           I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_SPLIT) {
          agx_foreach_ssa_src(I, s) {
+            if (I->op == AGX_OPCODE_PHI &&
+                I->src[s].memory != I->dest[0].memory)
+               continue;
             src_to_collect_phi[I->src[s].value] = I;
          }
       }

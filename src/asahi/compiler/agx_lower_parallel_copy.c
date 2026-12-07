@@ -44,19 +44,43 @@ print_copies(const struct agx_copy *copies, unsigned nr)
  * suffices for its internal use for register allocation.
  */
 
+static bool
+copy_uses_scratch(const struct agx_copy *copy)
+{
+   return copy->dest_mem && (copy->src.memory ||
+                             copy->src.type == AGX_INDEX_IMMEDIATE ||
+                             copy->src.type == AGX_INDEX_UNIFORM);
+}
+
+static bool
+scratch_src_matches(const agx_index *a, const agx_index *b)
+{
+   return a->type == b->type && a->size == b->size && a->value == b->value &&
+          a->memory == b->memory && a->abs == b->abs && a->neg == b->neg;
+}
+
+static uint32_t
+scratch_src_hash(const agx_index *a)
+{
+   uint32_t h = a->value;
+   h ^= ((uint32_t)a->type << 24) ^ ((uint32_t)a->size << 16) ^
+        ((uint32_t)a->memory << 20) ^ ((uint32_t)a->abs << 21) ^
+        ((uint32_t)a->neg << 22);
+   h ^= h >> 16;
+   h *= 0x7feb352du;
+   h ^= h >> 15;
+   return h;
+}
+
 static void
-do_copy(agx_builder *b, const struct agx_copy *copy)
+do_copy_cached(agx_builder *b, const struct agx_copy *copy,
+               bool *scratch_valid, agx_index *scratch_src)
 {
    agx_index dst = copy->dest_mem
                       ? agx_memory_register(copy->dest, copy->src.size)
                       : agx_register(copy->dest, copy->src.size);
 
-   const bool via_scratch =
-      copy->dest_mem && (copy->src.memory ||
-                         copy->src.type == AGX_INDEX_IMMEDIATE ||
-                         copy->src.type == AGX_INDEX_UNIFORM);
-
-   if (via_scratch) {
+   if (copy_uses_scratch(copy)) {
       /* Memory is written from a register only. Memory-memory copies, and
        * immediate or uniform phi sources of spilled phis (agx_spill.c), are
        * lowered to a register write and a register-memory copy, using a
@@ -68,16 +92,38 @@ do_copy(agx_builder *b, const struct agx_copy *copy)
          b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
       agx_index scratch_reg =
          agx_register(agx3_shuffle ? 4 : 2, copy->src.size);
-      if (copy->src.type == AGX_INDEX_IMMEDIATE)
-         agx_mov_imm_to(b, scratch_reg, copy->src.value);
-      else
-         agx_mov_to(b, scratch_reg, copy->src);
+      if (!scratch_valid || !*scratch_valid ||
+          !scratch_src_matches(scratch_src, &copy->src)) {
+         if (copy->src.type == AGX_INDEX_IMMEDIATE)
+            agx_mov_imm_to(b, scratch_reg, copy->src.value);
+         else
+            agx_mov_to(b, scratch_reg, copy->src);
+         if (scratch_valid) {
+            *scratch_valid = true;
+            *scratch_src = copy->src;
+         }
+      }
       agx_mov_to(b, dst, scratch_reg);
    } else if (copy->src.type == AGX_INDEX_IMMEDIATE) {
       agx_mov_imm_to(b, dst, copy->src.value);
    } else {
       agx_mov_to(b, dst, copy->src);
    }
+
+   if (scratch_valid && *scratch_valid && copy->dest_mem &&
+       scratch_src->memory) {
+      const unsigned dw = agx_size_align_16(copy->src.size);
+      const unsigned sw = agx_size_align_16(scratch_src->size);
+      if (copy->dest < scratch_src->value + sw &&
+          scratch_src->value < copy->dest + dw)
+         *scratch_valid = false;
+   }
+}
+
+static void
+do_copy(agx_builder *b, const struct agx_copy *copy)
+{
+   do_copy_cached(b, copy, NULL, NULL);
 }
 
 static void
@@ -341,7 +387,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       assert(next_copy->dest == next_dest && "data structure invariant");
       assert(next_copy->src.size == AGX_SIZE_16 && "unaligned copy");
 
-      if (next_copy->src.type != entry->src.type)
+      if (next_copy->src.type != entry->src.type ||
+          next_copy->src.memory != entry->src.memory)
          continue;
 
       if (next_copy->src.value != (entry->src.value + 1))
@@ -351,6 +398,73 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       ctx->physreg_dest[next_dest] = entry;
       entry->src.size = AGX_SIZE_32;
       next_copy->done = true;
+   }
+
+   bool scratch_valid = false;
+   agx_index scratch_src = agx_null();
+
+   /* Group initial scratch-using memory copies by exact source so draining
+    * matching copies visits only same-source entries in O(1) amortized time
+    * instead of scanning all N entries on every copy. */
+   const unsigned initial_count = ctx->entry_count;
+   int stack_same_head[32];
+   int stack_same_next[32];
+   int stack_ht_head[64];
+   int stack_ht_tail[64];
+   int *same_src_head = NULL;
+   int *same_src_next = NULL;
+   int *same_heap = NULL;
+
+   if (cls && initial_count >= 2) {
+      unsigned ht_size = 4;
+      while (ht_size < initial_count * 2)
+         ht_size <<= 1;
+      const unsigned ht_mask = ht_size - 1;
+
+      int *ht_head = stack_ht_head;
+      int *ht_tail = stack_ht_tail;
+      if (initial_count <= ARRAY_SIZE(stack_same_head) &&
+          ht_size <= ARRAY_SIZE(stack_ht_head)) {
+         same_src_head = stack_same_head;
+         same_src_next = stack_same_next;
+      } else {
+         same_heap = malloc((2 * initial_count + 2 * ht_size) * sizeof(int));
+         if (same_heap) {
+            same_src_head = same_heap;
+            same_src_next = same_src_head + initial_count;
+            ht_head = same_src_next + initial_count;
+            ht_tail = ht_head + ht_size;
+         }
+      }
+
+      if (same_src_head) {
+         memset(same_src_head, 0xff, initial_count * sizeof(int));
+         memset(same_src_next, 0xff, initial_count * sizeof(int));
+         memset(ht_head, 0xff, ht_size * sizeof(int));
+
+         for (unsigned i = 0; i < initial_count; i++) {
+            struct agx_copy *entry = &ctx->entries[i];
+            if (entry->done || !copy_uses_scratch(entry))
+               continue;
+
+            unsigned slot = scratch_src_hash(&entry->src) & ht_mask;
+            while (ht_head[slot] >= 0) {
+               if (scratch_src_matches(&ctx->entries[ht_head[slot]].src,
+                                       &entry->src))
+                  break;
+               slot = (slot + 1) & ht_mask;
+            }
+            if (ht_head[slot] < 0) {
+               ht_head[slot] = (int)i;
+               ht_tail[slot] = (int)i;
+               same_src_head[i] = (int)i;
+            } else {
+               same_src_next[ht_tail[slot]] = (int)i;
+               ht_tail[slot] = (int)i;
+               same_src_head[i] = ht_head[slot];
+            }
+         }
+      }
    }
 
    bool progress = true;
@@ -371,11 +485,35 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          if (!entry->done && !entry_blocked(entry, ctx)) {
             entry->done = true;
             progress = true;
-            do_copy(b, entry);
+            do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
             for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
                if (is_real(entry))
                   ctx->physreg_use_count[entry->src.value + j]--;
                ctx->physreg_dest[entry->dest + j] = NULL;
+            }
+
+            /* While the reserved scratch register holds scratch_src, drain any
+             * other ready memory copies with the exact same source to avoid
+             * reloading identical immediates, uniforms, or memory slots. */
+            if (cls && scratch_valid && same_src_head && i < initial_count) {
+               int head = same_src_head[i];
+               if (head >= 0 && same_src_next[head] >= 0) {
+                  for (int k = head; k >= 0 && scratch_valid;
+                       k = same_src_next[k]) {
+                     struct agx_copy *other = &ctx->entries[k];
+                     if (other->done || entry_blocked(other, ctx) ||
+                         !scratch_src_matches(&scratch_src, &other->src))
+                        continue;
+                     other->done = true;
+                     do_copy_cached(b, other, &scratch_valid, &scratch_src);
+                     for (unsigned j = 0;
+                          j < agx_size_align_16(other->src.size); j++) {
+                        if (is_real(other))
+                           ctx->physreg_use_count[other->src.value + j]--;
+                        ctx->physreg_dest[other->dest + j] = NULL;
+                     }
+                  }
+               }
             }
          }
       }
@@ -567,7 +705,28 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       entry->done = true;
    }
 
+   free(same_heap);
    free(heap_buf);
+}
+
+static bool
+copies_mem_reads_gpr_dest(const struct agx_copy *copies, unsigned num_copies)
+{
+   for (unsigned i = 0; i < num_copies; ++i) {
+      if (!copies[i].dest_mem || copies[i].src.type != AGX_INDEX_REGISTER ||
+          copies[i].src.memory)
+         continue;
+      const unsigned sw = agx_size_align_16(copies[i].src.size);
+      for (unsigned j = 0; j < num_copies; ++j) {
+         if (copies[j].dest_mem)
+            continue;
+         const unsigned dw = agx_size_align_16(copies[j].src.size);
+         if (copies[i].src.value < copies[j].dest + dw &&
+             copies[j].dest < copies[i].src.value + sw)
+            return true;
+      }
+   }
+   return false;
 }
 
 void
@@ -580,8 +739,73 @@ agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
    if (num_copies == 0)
       return;
 
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temp);
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, true, temp);
+   /* Spilled phis may read GPR sources directly (agx_spill.c). When a direct
+    * GPR->memory store reads a GPR overwritten by a GPR copy on the same edge,
+    * first emit all unblocked direct GPR->memory stores (whose destination
+    * memory slot is not read by any memory copy): they touch zero scratch
+    * registers, so live preloads in r2..r7 read by GPR copies stay intact. */
+   if (!copies_mem_reads_gpr_dest(copies, num_copies)) {
+      agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temp);
+      agx_emit_parallel_copies_for_class(b, copies, num_copies, true, temp);
+      return;
+   }
+
+   struct agx_copy stack_direct[32];
+   struct agx_copy stack_rem[32];
+   struct agx_copy *direct = stack_direct;
+   struct agx_copy *rem = stack_rem;
+   struct agx_copy *split_heap = NULL;
+   if (num_copies > ARRAY_SIZE(stack_direct)) {
+      split_heap = malloc(2 * num_copies * sizeof(struct agx_copy));
+      if (!split_heap)
+         UNREACHABLE("failed to allocate parallel-copy partition");
+      direct = split_heap;
+      rem = split_heap + num_copies;
+   }
+
+   unsigned num_direct = 0, num_rem = 0;
+   for (unsigned i = 0; i < num_copies; ++i) {
+      bool is_direct_store = copies[i].dest_mem &&
+                             copies[i].src.type == AGX_INDEX_REGISTER &&
+                             !copies[i].src.memory;
+      if (is_direct_store) {
+         const unsigned dw = agx_size_align_16(copies[i].src.size);
+         bool dest_read_by_mem = false;
+         for (unsigned j = 0; j < num_copies; ++j) {
+            if (!copies[j].dest_mem ||
+                copies[j].src.type != AGX_INDEX_REGISTER ||
+                !copies[j].src.memory)
+               continue;
+            const unsigned sw = agx_size_align_16(copies[j].src.size);
+            if (copies[i].dest < copies[j].src.value + sw &&
+                copies[j].src.value < copies[i].dest + dw) {
+               dest_read_by_mem = true;
+               break;
+            }
+         }
+         if (!dest_read_by_mem) {
+            direct[num_direct++] = copies[i];
+            continue;
+         }
+      }
+      rem[num_rem++] = copies[i];
+   }
+
+   if (num_direct > 0)
+      agx_emit_parallel_copies_for_class(b, direct, num_direct, true, temp);
+
+   if (copies_mem_reads_gpr_dest(rem, num_rem)) {
+      /* Any remaining direct store is blocked by a memory->memory copy on its
+       * destination; agx_spill ensures GPR copies on this edge do not read
+       * preloads in the reserved scratch prefix r2..r7. */
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temp);
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temp);
+   } else {
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temp);
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temp);
+   }
+
+   free(split_heap);
 }
 
 void
