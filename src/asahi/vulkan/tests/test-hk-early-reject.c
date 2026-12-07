@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hk_early_reject.h"
+#include "hk_fragment_main_tests.h"
 
 #define CHECK(x) do { if (!(x)) { \
    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); \
@@ -210,10 +211,80 @@ check_static_dynamic_consistency(void)
    CHECK(!hk_g17p_static_no_early_reject(&state));
 }
 
+/* Regression test: a depth/stencil-only discarding FS with a
+ * static_tests_variant switches hk_bound_fs() between the general shader
+ * (Draw 1: read-only rejecting stencil -> early-reject eligible) and
+ * static_tests_variant (Draw 2: stencil op/writeMask enables writes ->
+ * static_tests == true, fs_may_early_reject == false) without setting
+ * IS_SHADER_DIRTY(FRAGMENT). Fast-link must refresh whenever the bound
+ * variant changes in either direction. */
+static void
+check_static_tests_variant_switch(void)
+{
+   struct vk_depth_stencil_state ds = base_ds();
+   ds.depth.test_enable = false;
+   ds.stencil.test_enable = true;
+
+   /* Draw 1: read-only rejecting stencil -> general shader, early reject on. */
+   const bool draw1_static = hk_fragment_main_tests_for_draw(
+      1, false, ds.depth.test_enable, ds.depth.write_enable,
+      ds.depth.compare_op == VK_COMPARE_OP_ALWAYS, ds.depth.bounds_test.enable,
+      ds.stencil.test_enable,
+      hk_stencil_face_writes(&ds.stencil.front) ||
+         hk_stencil_face_writes(&ds.stencil.back),
+      ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
+         ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS);
+   CHECK(!draw1_static);
+   CHECK(hk_g17p_ds_allows_read_only_early_reject(&ds, true, true));
+
+   /* Draw 2a: dynamic vkCmdSetStencilOp enables stencil writes -> switches to
+    * static_tests_variant and disables early reject. */
+   struct vk_depth_stencil_state ds_op = ds;
+   ds_op.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   const bool draw2a_static = hk_fragment_main_tests_for_draw(
+      1, false, ds_op.depth.test_enable, ds_op.depth.write_enable,
+      ds_op.depth.compare_op == VK_COMPARE_OP_ALWAYS,
+      ds_op.depth.bounds_test.enable, ds_op.stencil.test_enable,
+      hk_stencil_face_writes(&ds_op.stencil.front) ||
+         hk_stencil_face_writes(&ds_op.stencil.back),
+      ds_op.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
+         ds_op.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS);
+   CHECK(draw2a_static);
+   CHECK(!hk_g17p_ds_allows_read_only_early_reject(&ds_op, true, true));
+   CHECK(draw2a_static != draw1_static);
+
+   /* Draw 2b: dynamic vkCmdSetStencilWriteMask enables writes when op != KEEP. */
+   struct vk_depth_stencil_state ds_mask = ds;
+   ds_mask.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   ds_mask.stencil.front.write_mask = 0x0;
+   ds_mask.stencil.back.write_mask = 0x0;
+   CHECK(!hk_fragment_main_tests_for_draw(
+      1, false, ds_mask.depth.test_enable, ds_mask.depth.write_enable,
+      ds_mask.depth.compare_op == VK_COMPARE_OP_ALWAYS,
+      ds_mask.depth.bounds_test.enable, ds_mask.stencil.test_enable,
+      hk_stencil_face_writes(&ds_mask.stencil.front) ||
+         hk_stencil_face_writes(&ds_mask.stencil.back),
+      ds_mask.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
+         ds_mask.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS));
+   CHECK(hk_g17p_ds_allows_read_only_early_reject(&ds_mask, true, true));
+
+   ds_mask.stencil.front.write_mask = 0xff;
+   CHECK(hk_fragment_main_tests_for_draw(
+      1, false, ds_mask.depth.test_enable, ds_mask.depth.write_enable,
+      ds_mask.depth.compare_op == VK_COMPARE_OP_ALWAYS,
+      ds_mask.depth.bounds_test.enable, ds_mask.stencil.test_enable,
+      hk_stencil_face_writes(&ds_mask.stencil.front) ||
+         hk_stencil_face_writes(&ds_mask.stencil.back),
+      ds_mask.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
+         ds_mask.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS));
+   CHECK(!hk_g17p_ds_allows_read_only_early_reject(&ds_mask, true, true));
+}
+
 int
 main(void)
 {
    check_draw_time_cases();
    check_static_dynamic_consistency();
+   check_static_tests_variant_switch();
    return 0;
 }

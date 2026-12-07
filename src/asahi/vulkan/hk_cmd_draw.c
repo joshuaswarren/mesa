@@ -16628,6 +16628,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (gfx->dirty & HK_DIRTY_OCCLUSION));
 
    if (IS_SHADER_DIRTY(FRAGMENT) || !gfx->fast_link_fs.valid ||
+       gfx->fast_link_fs.shader != fs ||
        (vgt_dirty && hw_vs->info.cull_distance_array_size !=
                         gfx->fast_link_fs.key.prolog.cull_distance_size) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||
