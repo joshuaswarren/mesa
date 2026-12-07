@@ -9453,10 +9453,12 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 __attribute__((hot)) /* G17P and M5: a mesh shader that spills its output arena
  * (hk_mesh_info::spill_B) holds a slot of the command buffer's pool while a
- * workgroup runs its API body (agx_mesh_spill_claim()). The pool has a slot
- * for every mesh workgroup the GPU runs at once, as the kernel reports it, so
- * a claim normally finds one free at once. Draws recorded earlier keep the
- * pool they were given; a shader with larger slots gets a new one. */
+ * workgroup runs its API body, or through its export when the shader splits
+ * its arena (agx_mesh_spill_claim()). The pool has a slot for every mesh
+ * workgroup the GPU runs at once, as the kernel reports it, so a claim finds
+ * one free at once: a split shader's workgroup can wait in its export while
+ * it holds a slot, and a smaller pool would deadlock. Draws recorded earlier
+ * keep the pool they were given; a shader with larger slots gets a new one. */
 static void
 hk_cmd_bind_mesh_spill(struct hk_cmd_buffer *cmd, uint32_t spill_B)
 {
