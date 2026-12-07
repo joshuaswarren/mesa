@@ -15162,6 +15162,9 @@ agx3_coalesce_uniform_half_stores(agx_context *ctx)
    return progress;
 }
 
+/* Byte offset of a load from its base, displacement included. */
+static int64_t agx3_ordered_load_address(const agx_instr *I);
+
 /* Native G17P fragment programs issue independent LDDEVs sharing a register
  * base in increasing address order. The row-major UBO path is the minimal
  * counterexample: NIR presents offsets 16 then 0, both become ready together,
@@ -15203,8 +15206,8 @@ agx3_order_fragment_device_loads(agx_context *ctx)
          if (!candidate || (count > 0 && !joins)) {
             for (unsigned i = 1; i < count; ++i) {
                for (unsigned j = i; j > 0 &&
-                    ((uint64_t)run[j - 1]->src[1].value << run[j - 1]->shift) >
-                    ((uint64_t)run[j]->src[1].value << run[j]->shift); --j) {
+                    agx3_ordered_load_address(run[j - 1]) >
+                    agx3_ordered_load_address(run[j]); --j) {
                   agx_instr *lower = run[j];
                   list_del(&lower->link);
                   list_addtail(&lower->link, &run[j - 1]->link);
@@ -15222,8 +15225,8 @@ agx3_order_fragment_device_loads(agx_context *ctx)
 
       for (unsigned i = 1; i < count; ++i) {
          for (unsigned j = i; j > 0 &&
-              ((uint64_t)run[j - 1]->src[1].value << run[j - 1]->shift) >
-              ((uint64_t)run[j]->src[1].value << run[j]->shift); --j) {
+              agx3_ordered_load_address(run[j - 1]) >
+              agx3_ordered_load_address(run[j]); --j) {
             agx_instr *lower = run[j];
             list_del(&lower->link);
             list_addtail(&lower->link, &run[j - 1]->link);
