@@ -22191,3 +22191,172 @@ TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
+{
+   auto decode_lddev_waits = [](const std::vector<uint8_t> &code) {
+      std::vector<std::pair<uint8_t, uint8_t>> out;
+      unsigned off = 0;
+      while (off < code.size()) {
+         const char *display = NULL;
+         int len = agx3c_instr_length(code.data() + off, code.size() - off,
+                                      &display);
+         EXPECT_GT(len, 0);
+         if (len <= 0)
+            break;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code.data() + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            uint8_t wait = 0;
+            for (unsigned s = 0; s < 8; ++s) {
+               if (f[60 + s])
+                  wait |= (uint8_t)(1u << s);
+            }
+            out.push_back({(uint8_t)f[12], wait});
+         }
+         off += (unsigned)len;
+      }
+      return out;
+   };
+
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      /* Ascending same-base pair: zero wait on second load. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+
+      /* Descending same-base pair: second load waits on first load's slot. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, (uint8_t)(1u << (lds[0].first - 1)));
+      }
+
+      /* Overlapping vector [0, 16) then scalar [4, 8): second load waits. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_index v0 = agx_register(0, AGX_SIZE_32);
+         v0.channels_m1 = 3;
+         agx_device_load_to(b, v0,
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 0xf, 0, false);
+         agx_device_load_to(b, agx_register(8, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(1),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, (uint8_t)(1u << (lds[0].first - 1)));
+      }
+
+      /* Multi-slot descending wait: two higher-offset loads on distinct slots
+       * followed by a lower-offset load retires both slots in wait_mask. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(8),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 3u);
+         EXPECT_NE(lds[0].first, lds[1].first);
+         EXPECT_EQ(lds[1].second, 0u);
+         EXPECT_EQ(lds[2].second,
+                   (uint8_t)((1u << (lds[0].first - 1)) |
+                             (1u << (lds[1].first - 1))));
+      }
+
+      /* Same base with different dynamic index GPRs: zero wait. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_register(10, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                            false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_register(12, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                            false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+
+      /* Different bases in descending offsets: zero wait on second load. */
+      {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = stage;
+         agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                            agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty());
+         const auto lds = decode_lddev_waits(code);
+         ASSERT_EQ(lds.size(), 2u);
+         EXPECT_EQ(lds[1].second, 0u);
+      }
+   }
+
+   /* Compute keeps its existing schedule without adding same-base waits. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+      const auto lds = decode_lddev_waits(code);
+      ASSERT_EQ(lds.size(), 2u);
+      EXPECT_EQ(lds[1].second, 0u);
+   }
+}

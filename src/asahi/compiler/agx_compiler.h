@@ -775,6 +775,9 @@ typedef struct {
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
    } sample_sched_mode;
 
+   /* Run agx_hoist_loads on this M5 vertex or fragment program. */
+   bool m5_hoist_loads;
+
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register

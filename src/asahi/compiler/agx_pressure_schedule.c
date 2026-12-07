@@ -4390,23 +4390,120 @@ hoist_uniform_store_conflict(const agx_instr *store, const agx_instr *instr)
    return false;
 }
 
+/* Compute the comparable byte interval [start, end) of a non-coherent device
+ * load relative to its base (plus optional SSA index). Returns false when the
+ * format, mask, or immediate shift is outside the comparable domain. */
 static bool
-hoist_can_cross(const agx_instr *P, const agx_instr *instr)
+hoist_load_byte_range(const agx_instr *I, int64_t *start_out, int64_t *end_out,
+                      unsigned *total_shift_out)
+{
+   unsigned w;
+   switch (I->format) {
+   case AGX_FORMAT_I8:
+      w = 0;
+      break;
+   case AGX_FORMAT_I16:
+   case AGX_FORMAT_F16:
+      w = 1;
+      break;
+   case AGX_FORMAT_I32:
+      w = 2;
+      break;
+   default:
+      return false;
+   }
+
+   if (!I->mask || (I->mask & ~0xfu))
+      return false;
+
+   const unsigned shift =
+      (unsigned)I->shift + (I->memory_index_is_bytes ? 0 : w);
+   const unsigned elem_bytes = 1u << w;
+   const unsigned span = (unsigned)util_last_bit(I->mask) * elem_bytes;
+
+   int64_t start;
+   if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
+      if (I->src[1].abs || I->src[1].neg || I->src[1].memory ||
+          (I->src[1].value && shift >= 16))
+         return false;
+      start = ((int64_t)I->src[1].value << (I->src[1].value ? shift : 0)) +
+              I->memory_byte_offset;
+   } else if (I->src[1].type == AGX_INDEX_NORMAL && !I->src[1].memory) {
+      start = I->memory_byte_offset;
+   } else {
+      return false;
+   }
+
+   *start_out = start;
+   *end_out = start + span;
+   *total_shift_out = shift;
+   return true;
+}
+
+/* True when non-coherent load A accesses strictly lower, non-overlapping bytes
+ * than non-coherent load B from the same base, so placing A before B forms an
+ * ascending pair that needs no AGX3 scoreboard wait. */
+static bool
+hoist_load_strictly_below(const agx_instr *A, const agx_instr *B)
+{
+   if (!agx_is_equiv(A->src[0], B->src[0]))
+      return false;
+
+   int64_t a_start, a_end, b_start, b_end;
+   unsigned a_shift, b_shift;
+   if (!hoist_load_byte_range(A, &a_start, &a_end, &a_shift) ||
+       !hoist_load_byte_range(B, &b_start, &b_end, &b_shift))
+      return false;
+
+   if (A->src[1].type != B->src[1].type)
+      return false;
+
+   if (A->src[1].type == AGX_INDEX_NORMAL &&
+       (A->src[1].value != B->src[1].value ||
+        A->src[1].abs != B->src[1].abs ||
+        A->src[1].neg != B->src[1].neg ||
+        a_shift != b_shift))
+      return false;
+
+   return a_end <= b_start;
+}
+
+static bool
+hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3)
 {
    /* Non-coherent device_loads may cross threadgroup_barrier without checking
     * P->memory_can_reorder (unlike agx_insert_waits): any NIR barrier with
-    * global/device memory scope emits a preceding AGX_OPCODE_MEMORY_BARRIER,
-    * which has a non-NONE schedule class and stops hoisting there. A bare
-    * threadgroup_barrier orders only workgroup execution and local memory. */
+    * global/device memory scope emits a preceding AGX_OPCODE_MEMORY_BARRIER
+    * (AGX3 emits scoped_barrier_agx3 instead), which has a non-NONE schedule
+    * class and stops hoisting there. A bare threadgroup_barrier orders only
+    * workgroup execution and local memory. */
    if (P->op == AGX_OPCODE_THREADGROUP_BARRIER ||
        P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
       return true;
 
-   if (P->op == AGX_OPCODE_DEVICE_LOAD)
-      return !P->coherent;
+   /* On AGX3, same-base non-coherent loads stay in ascending address order so
+    * scoreboard assignment can keep them in flight together without waits: a
+    * strictly lower disjoint load may cross a higher one (turning descending
+    * into ascending), while higher/overlapping/incomparable loads stay behind.
+    * Any remaining non-ascending pair is retired by the scoreboard pass. */
+   if (P->op == AGX_OPCODE_DEVICE_LOAD) {
+      if (P->coherent)
+         return false;
+      if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD &&
+          agx_is_equiv(P->src[0], instr->src[0]))
+         return hoist_load_strictly_below(instr, P);
+      return true;
+   }
 
    if (P->op == AGX_OPCODE_UNIFORM_STORE)
       return !hoist_uniform_store_conflict(P, instr);
+
+   /* An M5 fragment program that opens with its coverage word carries the
+    * fragment-input entry marker on that read, which the packer places only
+    * on the first instruction. */
+   if (agx3 && P->op == AGX_OPCODE_GET_SR &&
+       (P->sr == AGX_SR_INPUT_SAMPLE_MASK || P->sr == AGX_SR_COVERAGE_MASK))
+      return false;
 
    const struct agx_opcode_info *info = &agx_opcodes_info[P->op];
    return info->schedule_class == AGX_SCHEDULE_CLASS_NONE &&
@@ -4445,6 +4542,8 @@ hoist_is_pure_addr_producer(const agx_instr *P)
 void
 agx_hoist_loads(agx_context *ctx)
 {
+   const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
@@ -4486,7 +4585,7 @@ agx_hoist_loads(agx_context *ctx)
 
             bool can_cross_all = true;
             for (unsigned ci = 0; ci < chain_len; ++ci) {
-               if (!hoist_can_cross(P, chain[ci])) {
+               if (!hoist_can_cross(P, chain[ci], agx3)) {
                   can_cross_all = false;
                   break;
                }

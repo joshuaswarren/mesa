@@ -6370,6 +6370,40 @@ agx3_translate_mem(enum agx_isa_encoding enc, const agx_instr *I, bool is_store,
    return true;
 }
 
+/* Populate scoreboard ordering metadata for an AGX3 non-coherent device load
+ * using the exact address operands that agx3_translate_mem() encodes. */
+static void
+agx3_fill_slot_load_order(enum agx_isa_encoding enc, const agx_instr *I,
+                          struct agx3_slot_load_order *out)
+{
+   struct agx3_mem_desc d;
+   if (!agx3_translate_mem(enc, I, false, 1, 0, &d))
+      return;
+
+   const unsigned elem_bytes = 1u << (unsigned)d.width;
+   const unsigned span = (unsigned)util_last_bit(d.mask) * elem_bytes;
+   const int64_t start =
+      d.idx_kind == AGX3_MEM_IDX_IMM
+         ? (d.idx_scaled ? ((int64_t)d.elem_idx << d.shift)
+                         : (int64_t)d.byte_off)
+         : (int64_t)d.byte_off;
+   const int64_t end = start + (int64_t)span;
+   if (start < INT32_MIN || end > INT32_MAX || end < start)
+      return;
+
+   *out = (struct agx3_slot_load_order){
+      .active = true,
+      .base_is_uniform = d.base_is_uniform,
+      .has_idx_reg = d.idx_kind == AGX3_MEM_IDX_REG,
+      .idx_signed = d.idx_signed,
+      .idx_shift = d.shift,
+      .base_reg = d.base,
+      .idx_reg = d.idx_reg,
+      .byte_start = (int32_t)start,
+      .byte_end = (int32_t)end,
+   };
+}
+
 /* Translate the shared-memory shape Mesa currently emits. AGX3 preprocessing
  * converts byte offsets to scalar-element indices, matching Apple's grounded
  * ldtg/sttg register-index convention. */
@@ -14347,6 +14381,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
+         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+             !ctx->is_preamble &&
+             (ctx->stage == MESA_SHADER_VERTEX ||
+              ctx->stage == MESA_SHADER_FRAGMENT) &&
+             I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
+            agx3_fill_slot_load_order(enc, I, &e->load_order);
          /* Native query-once +0x5fc reads the traversal completion byte on
           * slot8, waiting for the intersect/continue engine on that slot. */
          if (enc == AGX_ISA_ENCODING_AGX3C && I->scs_rt_completion)
