@@ -521,6 +521,12 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
       break;
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_SIN_PT_1:
+   case AGX_OPCODE_SIN_PT_2:
+   case AGX_OPCODE_SINC_AGX3:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
    case AGX_OPCODE_F2BF_AGX3:
