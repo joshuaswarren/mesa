@@ -1306,6 +1306,8 @@ struct hk_g17p_launch {
    bool root_sets_only;
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
+   bool simple_sources;
+   uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];

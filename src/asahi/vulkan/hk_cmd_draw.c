@@ -13978,6 +13978,80 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static bool
+hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                      uint8_t **out,
+                      const struct agx_ppp_hal300_graphics_fields *fields)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   const struct agx_ppp_hal300_graphics_core *packed =
+      hk_m5_ppp_pack_memo_lookup(cmd, fields);
+   struct agx_ppp_hal300_graphics_core state;
+   if (packed) {
+      state = *packed;
+   } else {
+      if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, fields, &state)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      hk_m5_ppp_pack_memo_insert(cmd, fields, &state);
+   }
+
+   unsigned changed = 0;
+   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
+      if (!cs->m5_ppp_emitted_valid ||
+          memcmp(cs->m5_ppp_emitted_state.bytes + state.offsets[i],
+                 state.bytes + state.offsets[i], state.lengths[i]))
+         changed |= BITFIELD_BIT(i);
+   }
+
+   if (changed) {
+      uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
+      unsigned missed = 0;
+      uint32_t total_miss = 0;
+      u_foreach_bit(i, changed) {
+         if (!hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
+                                         state.lengths[i], &record_gpu[i])) {
+            missed |= BITFIELD_BIT(i);
+            total_miss += state.lengths[i];
+         }
+      }
+
+      if (missed) {
+         struct agx_ptr upload = hk_pool_vdm_alloc(cmd, total_miss, 64);
+         if (!upload.cpu)
+            return false;
+         uint32_t off = 0;
+         u_foreach_bit(i, missed) {
+            const uint8_t *src = state.bytes + state.offsets[i];
+            const uint8_t len = state.lengths[i];
+            memcpy((uint8_t *)upload.cpu + off, src, len);
+            record_gpu[i] = upload.gpu + off;
+            hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+            off += len;
+         }
+      }
+
+      uint8_t *start = *out;
+      u_foreach_bit(i, changed) {
+         if (!hk_ppp_emit_state(dev->dev.chip, out, record_gpu[i],
+                                state.lengths[i])) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+      }
+      if (unlikely(dev->frame_anatomy))
+         cs->anatomy_ppp += (*out - start) / AGX_PPP_STATE_LENGTH;
+   }
+
+   cs->m5_ppp_emitted = *fields;
+   cs->m5_ppp_emitted_state = state;
+   cs->m5_ppp_emitted_valid = true;
+   return true;
+}
+
 static void
 hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
@@ -14192,14 +14266,21 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       const struct agx_cf_binding *color =
          cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 3
             ? &cf->bindings[cf->nr_bindings - 1] : NULL;
-      bool color_varying = vertex_layout && components <= 8 && components && color &&
+      /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
+       * groups as Neo. Precomputed on linked->m5_cf_general_varyings_ok. */
+      const bool general_varyings = vertex_layout && linked &&
+         linked->m5_cf_general_varyings_ok &&
+         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
+         gfx->linked_varyings.counts_16.opaque[0] == 0;
+      bool color_varying = !general_varyings && vertex_layout &&
+         components <= 8 && components && color &&
          color->slot != VARYING_SLOT_POS && gfx->varyings &&
          hk_g17p_smooth_varyings_supported(cmd, linked) &&
          gfx->linked_varyings.counts_16.opaque[0] == 0 &&
          gfx->linked_varyings.counts_32.opaque[0] ==
             (components << (!color->smooth ? 8 : color->perspective ? 0 : 16));
       unsigned coefficient_count = 0;
-      if (color_varying) {
+      if (unlikely(color_varying)) {
          for (unsigned i = 0; i < cf->nr_bindings; ++i) {
             const struct agx_cf_binding *b = &cf->bindings[i];
             coefficient_count += b->count;
@@ -14219,36 +14300,13 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               cf->bindings[0].slot == VARYING_SLOT_POS &&
               cf->bindings[0].offset == 3));
       }
-      /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
-       * groups as Neo. Preserve the checked shared linker rather than infer
-       * every binding's interpolation from the final color input. */
-      bool general_varyings = vertex_layout && cf && cf->nr_bindings &&
-         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
-         gfx->linked_varyings.counts_16.opaque[0] == 0;
-      if (general_varyings) {
-         for (unsigned i = 0; i < cf->nr_bindings; ++i) {
-            const struct agx_cf_binding *b = &cf->bindings[i];
-            /* Native HAL300 VIT source2 supplies PointCoord without a UVS
-             * word. Source3 supplies PrimitiveID through the shared VDM
-             * generator and the PPP cull2 enable below. */
-            const bool user =
-               (b->slot >= VARYING_SLOT_VAR0 && b->slot <= VARYING_SLOT_VAR31) ||
-               b->slot == VARYING_SLOT_LAYER || b->slot == VARYING_SLOT_VIEWPORT ||
-               b->slot == VARYING_SLOT_CLIP_DIST0 ||
-               b->slot == VARYING_SLOT_CLIP_DIST1 ||
-               b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
-               b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
-            general_varyings &= b->slot == VARYING_SLOT_POS || user ||
-               b->slot == VARYING_SLOT_PNTC ||
-               b->slot == VARYING_SLOT_PRIMITIVE_ID;
-         }
-      }
       const bool no_varyings = vertex_layout && cf && !cf->nr_bindings &&
          !cf->nr_cf && !cf->reads_z && !gfx->varyings;
       const bool reads_rhw = cf && cf->nr_bindings &&
          cf->bindings[0].slot == VARYING_SLOT_POS &&
          cf->bindings[0].offset == 3;
-      bool system_varyings = vertex_layout && cf && cf->nr_bindings &&
+      bool system_varyings = !general_varyings && !color_varying &&
+         vertex_layout && cf && cf->nr_bindings &&
          gfx->varyings &&
          gfx->linked_varyings.counts_32.opaque[0] == 0 &&
          gfx->linked_varyings.counts_16.opaque[0] == 0;
@@ -17281,6 +17339,29 @@ hk_dyn_g17p_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
  * enable, stencil reference, blend constants) moved since the last draw in
  * this render stream. Everything else falls back to
  * hk_flush_dynamic_state_slow(). */
+static inline bool
+hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
+      BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_FRONT_FACE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
+      if (w)
+         return false;
+   }
+   return true;
+}
+
 static __attribute__((hot)) bool
 hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint32_t draw_id, struct agx_draw draw,
@@ -17717,9 +17798,15 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   const bool m5_any_dyn_dirty = vk_dynamic_graphics_state_any_dirty(dyn);
+   const bool m5_dyn_ok =
+      !m5_any_dyn_dirty ||
+      (hk_dyn_only_m5_ppp_fast_dirty(dyn) &&
+       !gfx->shaders[MESA_SHADER_TESS_CTRL]);
+
    if (likely(hk_root_only_flush_supported(dev->dev.chip, cs) &&
               ordinary_draw_path && !dev->frame_anatomy &&
-              !vk_dynamic_graphics_state_any_dirty(dyn) &&
+              m5_dyn_ok &&
               !(gfx->dirty & ~HK_DIRTY_VB) &&
               !gfx->shaders_dirty && !gfx->linked_dirty &&
               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
@@ -17777,6 +17864,56 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_flush_vertex_attribs_root(cmd, sw_vs);
             gfx->dirty &= ~HK_DIRTY_VB;
          }
+
+         struct agx_ppp_hal300_graphics_fields ppp_fields = cs->m5_ppp_emitted;
+         bool m5_ppp_dyn_changed = false;
+         bool m5_vp_scissors_dirty = false;
+         if (unlikely(m5_any_dyn_dirty)) {
+            m5_vp_scissors_dirty = IS_DIRTY(VP_SCISSORS);
+            ppp_fields.cull_mode = dyn->rs.cull_mode;
+            ppp_fields.front_face_ccw =
+               dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            const bool stencil_active = hk_stencil_test_enabled(cmd);
+            ppp_fields.front_stencil_reference =
+               stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
+            ppp_fields.back_stencil_reference =
+               stencil_active ? (dyn->ds.stencil.back.reference & 0xffu) : 0;
+            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK)) {
+               struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
+               struct vk_stencil_test_face_state bs_st = dyn->ds.stencil.back;
+               fs_st.compare_mask &= 0xffu;
+               fs_st.write_mask &= 0xffu;
+               bs_st.compare_mask &= 0xffu;
+               bs_st.write_mask &= 0xffu;
+               ppp_fields.front_stencil =
+                  hk_pack_stencil_face(fs_st, stencil_active).opaque[0];
+               ppp_fields.back_stencil =
+                  hk_pack_stencil_face(bs_st, stencil_active).opaque[0];
+            }
+            if (IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {
+               ppp_fields.depth_bias_enable =
+                  !ppp_fields.rasterizer_discard && dyn->rs.depth_bias.enable &&
+                  gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE &&
+                  (dyn->rs.depth_bias.constant_factor != 0.0f ||
+                   dyn->rs.depth_bias.slope_factor != 0.0f);
+            }
+            /* hk_flush_vp_state() clears cs->m5_ppp_emitted_valid and requires
+             * the full HAL300 graphics core to be re-emitted after the
+             * viewport/scissor records. */
+            m5_ppp_dyn_changed =
+               m5_vp_scissors_dirty ||
+               ppp_fields.cull_mode != cs->m5_ppp_emitted.cull_mode ||
+               ppp_fields.front_face_ccw != cs->m5_ppp_emitted.front_face_ccw ||
+               ppp_fields.front_stencil_reference !=
+                  cs->m5_ppp_emitted.front_stencil_reference ||
+               ppp_fields.back_stencil_reference !=
+                  cs->m5_ppp_emitted.back_stencil_reference ||
+               ppp_fields.front_stencil != cs->m5_ppp_emitted.front_stencil ||
+               ppp_fields.back_stencil != cs->m5_ppp_emitted.back_stencil ||
+               ppp_fields.depth_bias_enable !=
+                  cs->m5_ppp_emitted.depth_bias_enable;
+         }
+
          const bool vs_preamble_bypass_ok =
             !hw_vs->b.info.has_preamble ||
             (hw_vs->b.info.agx3_root_uniform_usage_valid &&
@@ -17796,8 +17933,29 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   sizeof(struct hk_root_descriptor_table)));
 
          if (hk_root_launch_current(desc, bypass_launch_fits) &&
-             !vs_draw_params)
+             !vs_draw_params) {
+            if (unlikely(m5_vp_scissors_dirty || m5_ppp_dyn_changed)) {
+               assert(cs->current + 0x1000 < cs->end &&
+                      "HK_GFX_DRAW_RESERVATION already ensured space");
+               uint8_t *out = cs->current;
+               if (unlikely(m5_vp_scissors_dirty)) {
+                  hk_flush_vp_state(cmd, cs, &out);
+                  if (unlikely(vk_command_buffer_has_error(&cmd->vk))) {
+                     cs->current = out;
+                     return;
+                  }
+               }
+               if (unlikely(m5_ppp_dyn_changed) &&
+                   unlikely(!hk_m5_emit_ppp_fields(cmd, cs, &out, &ppp_fields))) {
+                  cs->current = out;
+                  return;
+               }
+               cs->current = out;
+            }
+            if (unlikely(m5_any_dyn_dirty))
+               vk_dynamic_graphics_state_clear_dirty(dyn);
             return;
+         }
 
          if (launch_here) {
             /* hk_flush_gfx_state() reserves HK_GFX_DRAW_RESERVATION (0x2000)
@@ -17819,12 +17977,14 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const bool root_bypass = pipeline_program != 0;
 
             const uint64_t prev_fs_root = gfx->fs_root;
+            bool root_uploaded = false;
             if (!root_bypass) {
                if (hk_root_dirty(desc)) {
                   gfx->root = hk_cmd_buffer_upload_root(
                      cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
                   if (unlikely(!gfx->root))
                      return;
+                  root_uploaded = true;
                }
                pipeline_program = hk_upload_usc_words(cmd, hw_vs, linked_vs);
             }
@@ -17843,7 +18003,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             *g17p_native_bind_tail_emitted_out =
                hk_vertex_state_bind_tail(dev->dev.chip, tail_emitted);
 
-            if (!root_bypass) {
+            uint64_t new_fragment_program = cs->m5_ppp_emitted.fragment_program;
+            if (root_uploaded) {
                const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
                const bool use_shadow =
                   verify || !gfx->root_cpu_cached || !gfx->fs_root_cpu_cached;
@@ -17852,22 +18013,39 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   fs_src->info.agx3_dynbuf_reads, fs_src->root_descriptor_size,
                   true, use_shadow);
                if (fs_root != prev_fs_root) {
-                  const uint64_t fragment_program =
+                  new_fragment_program =
                      hk_upload_usc_words(cmd, fs, linked_fs);
                   if (unlikely(vk_command_buffer_has_error(&cmd->vk))) {
-                     cs->current = out;
-                     return;
-                  }
-                  if (fragment_program != cs->m5_ppp_emitted.fragment_program &&
-                      unlikely(!hk_m5_emit_ppp_fragment_program(
-                         cmd, cs, &out, fragment_program))) {
                      cs->current = out;
                      return;
                   }
                }
             }
 
+            if (unlikely(m5_vp_scissors_dirty)) {
+               hk_flush_vp_state(cmd, cs, &out);
+               if (unlikely(vk_command_buffer_has_error(&cmd->vk))) {
+                  cs->current = out;
+                  return;
+               }
+            }
+            if (unlikely(m5_ppp_dyn_changed)) {
+               ppp_fields.fragment_program = new_fragment_program;
+               if (unlikely(!hk_m5_emit_ppp_fields(cmd, cs, &out, &ppp_fields))) {
+                  cs->current = out;
+                  return;
+               }
+            } else if (new_fragment_program != cs->m5_ppp_emitted.fragment_program) {
+               if (unlikely(!hk_m5_emit_ppp_fragment_program(
+                      cmd, cs, &out, new_fragment_program))) {
+                  cs->current = out;
+                  return;
+               }
+            }
+
             cs->current = out;
+            if (unlikely(m5_any_dyn_dirty))
+               vk_dynamic_graphics_state_clear_dirty(dyn);
             if (root_bypass)
                hk_root_mark_bypass_launched(desc);
             else

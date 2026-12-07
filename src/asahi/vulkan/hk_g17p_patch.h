@@ -144,6 +144,8 @@ static inline bool
 hk_g17p_patch_plan_fits(const struct hk_g17p_patch_plan *plan,
                         const struct agx3_ioto_uniform_range *ranges)
 {
+   if (likely(!plan->shared && !plan->short_count))
+      return true;
    for (unsigned i = 0; plan->shared && i < plan->range_count; ++i) {
       const unsigned l = plan->leader[i];
       if (ranges[i].address - plan->address[i] !=

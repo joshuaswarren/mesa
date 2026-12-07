@@ -20782,6 +20782,25 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
          cfg.sampler_state_register_count =
             agx_translate_sampler_state_count(samplers, false);
       }
+
+      bool gv_ok = s->b.cf.nr_bindings > 0;
+      for (unsigned i = 0; gv_ok && i < s->b.cf.nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &s->b.cf.bindings[i];
+         const bool user =
+            (b->slot >= VARYING_SLOT_VAR0 && b->slot <= VARYING_SLOT_VAR31) ||
+            b->slot == VARYING_SLOT_LAYER || b->slot == VARYING_SLOT_VIEWPORT ||
+            b->slot == VARYING_SLOT_CLIP_DIST0 ||
+            b->slot == VARYING_SLOT_CLIP_DIST1 ||
+            b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
+            b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
+         if (!(b->slot == VARYING_SLOT_POS || user ||
+               b->slot == VARYING_SLOT_PNTC ||
+               b->slot == VARYING_SLOT_PRIMITIVE_ID)) {
+            gv_ok = false;
+            break;
+         }
+      }
+      s->m5_cf_general_varyings_ok = gv_ok;
    }
 
    /* HAL200 consumes the joined Ioto program built at command-recording time.

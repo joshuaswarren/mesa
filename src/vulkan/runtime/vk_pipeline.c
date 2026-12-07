@@ -42,6 +42,7 @@
 
 #include "nir_serialize.h"
 #include "nir.h"
+#include "util/hash_table.h"
 
 #include "shader_enums.h"
 
@@ -1130,6 +1131,7 @@ struct vk_graphics_pipeline {
          struct vk_vertex_input_state _dynamic_vi;
          struct vk_sample_locations_state _dynamic_sl;
          struct vk_dynamic_graphics_state dynamic;
+         uint64_t dynamic_hash;
       } linked;
    };
 
@@ -1194,6 +1196,59 @@ static const mesa_shader_stage all_gfx_stages[] = {
    MESA_SHADER_FRAGMENT,
 };
 
+static uint64_t
+vk_graphics_pipeline_dynamic_hash(const struct vk_graphics_pipeline *p)
+{
+   const struct vk_dynamic_graphics_state *d = &p->linked.dynamic;
+   uint32_t h1 = _mesa_hash_data(d->set, sizeof(d->set));
+   h1 = _mesa_hash_data_with_seed(
+      (const uint8_t *)d + offsetof(struct vk_dynamic_graphics_state, vi_bindings_valid),
+      offsetof(struct vk_dynamic_graphics_state, ms.sample_locations) -
+         offsetof(struct vk_dynamic_graphics_state, vi_bindings_valid),
+      h1);
+   uint32_t h2 = _mesa_hash_data_with_seed(
+      (const uint8_t *)d + offsetof(struct vk_dynamic_graphics_state, ds),
+      offsetof(struct vk_dynamic_graphics_state, generation) -
+         offsetof(struct vk_dynamic_graphics_state, ds),
+      h1 ^ 0x9e3779b9u);
+   if (BITSET_TEST(d->set, MESA_VK_DYNAMIC_VI))
+      h2 = _mesa_hash_data_with_seed(&p->linked._dynamic_vi,
+                                     sizeof(p->linked._dynamic_vi), h2);
+   if (BITSET_TEST(d->set, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS))
+      h2 = _mesa_hash_data_with_seed(&p->linked._dynamic_sl,
+                                     sizeof(p->linked._dynamic_sl), h2);
+   return ((uint64_t)h1 << 32) | (uint64_t)h2;
+}
+
+static bool
+vk_graphics_pipeline_dynamic_equal(const struct vk_graphics_pipeline *a,
+                                   const struct vk_graphics_pipeline *b)
+{
+   const struct vk_dynamic_graphics_state *da = &a->linked.dynamic;
+   const struct vk_dynamic_graphics_state *db = &b->linked.dynamic;
+   if (memcmp(da->set, db->set, sizeof(da->set)) != 0)
+      return false;
+   if (memcmp((const uint8_t *)da + offsetof(struct vk_dynamic_graphics_state, vi_bindings_valid),
+              (const uint8_t *)db + offsetof(struct vk_dynamic_graphics_state, vi_bindings_valid),
+              offsetof(struct vk_dynamic_graphics_state, ms.sample_locations) -
+                 offsetof(struct vk_dynamic_graphics_state, vi_bindings_valid)) != 0)
+      return false;
+   if (memcmp((const uint8_t *)da + offsetof(struct vk_dynamic_graphics_state, ds),
+              (const uint8_t *)db + offsetof(struct vk_dynamic_graphics_state, ds),
+              offsetof(struct vk_dynamic_graphics_state, generation) -
+                 offsetof(struct vk_dynamic_graphics_state, ds)) != 0)
+      return false;
+   if (BITSET_TEST(da->set, MESA_VK_DYNAMIC_VI) &&
+       memcmp(&a->linked._dynamic_vi, &b->linked._dynamic_vi,
+              sizeof(a->linked._dynamic_vi)) != 0)
+      return false;
+   if (BITSET_TEST(da->set, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS) &&
+       memcmp(&a->linked._dynamic_sl, &b->linked._dynamic_sl,
+              sizeof(a->linked._dynamic_sl)) != 0)
+      return false;
+   return true;
+}
+
 static void
 vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                               struct vk_pipeline *pipeline)
@@ -1256,8 +1311,33 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
 
    if (gfx_pipeline != NULL) {
       cmd_buffer->pipeline_shader_stages |= vk_stages;
-      ops->cmd_set_dynamic_graphics_state(cmd_buffer,
-                                          &gfx_pipeline->linked.dynamic);
+      bool skip_dyn_copy = false;
+      if (cmd_buffer->last_graphics_pipeline != NULL &&
+          ops->cmd_set_dynamic_graphics_state ==
+             vk_cmd_set_dynamic_graphics_state) {
+         const struct vk_graphics_pipeline *prev = container_of(
+            cmd_buffer->last_graphics_pipeline, struct vk_graphics_pipeline, base);
+         if (prev->linked.dynamic_hash == gfx_pipeline->linked.dynamic_hash) {
+            bool static_changed = false;
+            for (unsigned i = 0;
+                 i < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+                 ++i) {
+               if (cmd_buffer->dynamic_graphics_state
+                      .changed_since_pipeline_bind[i] &
+                   gfx_pipeline->linked.dynamic.set[i]) {
+                  static_changed = true;
+                  break;
+               }
+            }
+            if (likely(!static_changed) &&
+                vk_graphics_pipeline_dynamic_equal(prev, gfx_pipeline))
+               skip_dyn_copy = true;
+         }
+      }
+      if (!skip_dyn_copy) {
+         ops->cmd_set_dynamic_graphics_state(cmd_buffer,
+                                             &gfx_pipeline->linked.dynamic);
+      }
       cmd_buffer->last_graphics_pipeline = pipeline;
       BITSET_ZERO(cmd_buffer->dynamic_graphics_state
                      .changed_since_pipeline_bind);
@@ -2107,6 +2187,8 @@ vk_create_graphics_pipeline(struct vk_device *device,
       pipeline->linked.dynamic.ms.sample_locations =
          &pipeline->linked._dynamic_sl;
       vk_dynamic_graphics_state_fill(&pipeline->linked.dynamic, &state_tmp);
+      pipeline->linked.dynamic_hash =
+         vk_graphics_pipeline_dynamic_hash(pipeline);
    }
 
    if (bin_info != NULL && bin_info->binaryCount > 0) {

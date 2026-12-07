@@ -907,6 +907,7 @@ struct hk_linked_shader {
     * the tilebuffer, blending, logic ops, partial channel/sample masks, or
     * spilling. Eligible for per-stream opaque/punch-through HSR promotion. */
    bool partial_mrt_opaque_eligible;
+   bool m5_cf_general_varyings_ok;
    uint8_t partial_mrt_written_mask;
 
    /* An inline-blend fragment program that forms its own constant program

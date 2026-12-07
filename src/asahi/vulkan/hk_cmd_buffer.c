@@ -5041,6 +5041,32 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    launch->provoking = gfx->provoking;
    launch->flags = flags;
    launch->count = count;
+   uint32_t root_src_mask = 0;
+   bool simple_sources = true;
+   for (unsigned i = 0; i < count; ++i) {
+      switch (launch->source[i]) {
+      case HK_G17P_RANGE_SOURCE_ROOT:
+         if (root_sets_only)
+            simple_sources = false;
+         else
+            root_src_mask |= BITFIELD_BIT(i);
+         break;
+      case HK_G17P_RANGE_SOURCE_PUSH:
+      case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
+      case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
+      case HK_G17P_RANGE_SOURCE_BLEND_CONST:
+         root_src_mask |= BITFIELD_BIT(i);
+         break;
+      case HK_G17P_RANGE_SOURCE_SET:
+      case HK_G17P_RANGE_SOURCE_CONSTANT:
+         break;
+      default:
+         simple_sources = false;
+         break;
+      }
+   }
+   launch->root_src_mask = root_src_mask;
+   launch->simple_sources = simple_sources;
    launch->has_general_root = has_general_root;
    launch->set_mask = set_mask;
    launch->root_dirty_deps = root_dirty_deps;
@@ -5127,68 +5153,94 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
          gfx->descriptors.root.push, gfx->g17p_draw_params_value);
    }
    const unsigned count = launch->count;
+   const struct hk_g17p_gfx_loader *l = launch->loader;
+   const bool same_primary = cached->loader == l &&
+                             cached->loader_linked == linked &&
+                             cached->loader_program != 0;
+   bool cache_match = same_primary;
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   for (unsigned i = 0; i < count; ++i) {
-      uint64_t address;
-      switch (launch->source[i]) {
-      case HK_G17P_RANGE_SOURCE_ROOT:
-         address = (launch->root_sets_only && sets_root)
-                      ? sets_root
-                      : (root + launch->offset[i]);
-         break;
-      case HK_G17P_RANGE_SOURCE_PUSH:
-      case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
-      case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
-      case HK_G17P_RANGE_SOURCE_BLEND_CONST:
-         address = root + launch->offset[i];
-         break;
-      case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
-         address = gfx->draw_params;
-         break;
-      case HK_G17P_RANGE_SOURCE_DRAW_ID:
-         address = gfx->draw_id_ptr;
-         break;
-      case HK_G17P_RANGE_SOURCE_PREAMBLE_OUT:
-         address = gfx->g17p_hoisted_preamble_va;
-         break;
-      case HK_G17P_RANGE_SOURCE_SET: {
-         /* As hk_g17p_graphics_uniform_ranges(): an unbound set reads the
-          * zero page. */
-         const uint64_t base = gfx->descriptors.root.sets[launch->set[i]];
-         address = base ? base + launch->offset[i] : AGX_ZERO_PAGE_ADDRESS;
-         if (address & 3)
-            return 0;
-         break;
+
+   if (likely(launch->simple_sources)) {
+      const uint32_t root_mask = launch->root_src_mask;
+      for (unsigned i = 0; i < count; ++i) {
+         uint64_t address;
+         if (root_mask & BITFIELD_BIT(i)) {
+            address = root + launch->offset[i];
+         } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_SET) {
+            const uint64_t base = gfx->descriptors.root.sets[launch->set[i]];
+            address = base ? base + launch->offset[i] : AGX_ZERO_PAGE_ADDRESS;
+            if (unlikely(address & 3))
+               return 0;
+         } else {
+            address = launch->offset[i];
+         }
+         if (cache_match && cached->loader_ranges[i].address != address)
+            cache_match = false;
+         ranges[i].address = address;
       }
-      case HK_G17P_RANGE_SOURCE_BUFFER: {
-         /* As hk_g17p_graphics_uniform_ranges(), for a buffer that still
-          * covers the whole span; otherwise the span splits differently. */
-         struct hk_buffer_address buffer;
-         if (!hk_g17p_dma_buffer(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                 launch->set[i] == HK_G17P_LAUNCH_ROOT_SET
-                                    ? -1 : launch->set[i],
-                                 launch->descriptor_B[i], &buffer) ||
-             ALIGN_POT((uint64_t)buffer.size, 4) <
-                launch->offset[i] + 2 * launch->size_halfs[i])
-            return 0;
-         address = buffer.base_addr + launch->offset[i];
-         if (address & 3)
-            return 0;
-         break;
+   } else {
+      for (unsigned i = 0; i < count; ++i) {
+         uint64_t address;
+         switch (launch->source[i]) {
+         case HK_G17P_RANGE_SOURCE_ROOT:
+            address = (launch->root_sets_only && sets_root)
+                         ? sets_root
+                         : (root + launch->offset[i]);
+            break;
+         case HK_G17P_RANGE_SOURCE_PUSH:
+         case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
+         case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
+         case HK_G17P_RANGE_SOURCE_BLEND_CONST:
+            address = root + launch->offset[i];
+            break;
+         case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
+            address = gfx->draw_params;
+            break;
+         case HK_G17P_RANGE_SOURCE_DRAW_ID:
+            address = gfx->draw_id_ptr;
+            break;
+         case HK_G17P_RANGE_SOURCE_PREAMBLE_OUT:
+            address = gfx->g17p_hoisted_preamble_va;
+            break;
+         case HK_G17P_RANGE_SOURCE_SET: {
+            const uint64_t base = gfx->descriptors.root.sets[launch->set[i]];
+            address = base ? base + launch->offset[i] : AGX_ZERO_PAGE_ADDRESS;
+            if (unlikely(address & 3))
+               return 0;
+            break;
+         }
+         case HK_G17P_RANGE_SOURCE_BUFFER: {
+            struct hk_buffer_address buffer;
+            if (!hk_g17p_dma_buffer(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    launch->set[i] == HK_G17P_LAUNCH_ROOT_SET
+                                       ? -1 : launch->set[i],
+                                    launch->descriptor_B[i], &buffer) ||
+                ALIGN_POT((uint64_t)buffer.size, 4) <
+                   launch->offset[i] + 2 * launch->size_halfs[i])
+               return 0;
+            address = buffer.base_addr + launch->offset[i];
+            if (unlikely(address & 3))
+               return 0;
+            break;
+         }
+         default:
+            address = launch->offset[i];
+            break;
+         }
+         if (cache_match && cached->loader_ranges[i].address != address)
+            cache_match = false;
+         ranges[i].address = address;
       }
-      default:
-         address = launch->offset[i];
-         break;
-      }
-      ranges[i] = (struct agx3_ioto_uniform_range){
-         .start_halfs = launch->start_halfs[i],
-         .size_halfs = launch->size_halfs[i],
-         .address = address,
-      };
    }
 
-   const struct hk_g17p_gfx_loader *l = launch->loader;
-   if (!hk_g17p_patch_plan_fits(&l->plan, ranges)) {
+   if (likely(cache_match))
+      return cached->loader_program;
+
+   if (unlikely(!hk_g17p_patch_plan_fits(&l->plan, ranges))) {
+      for (unsigned i = 0; i < count; ++i) {
+         ranges[i].start_halfs = launch->start_halfs[i];
+         ranges[i].size_halfs = launch->size_halfs[i];
+      }
       if (launch->bypass_loader &&
           hk_g17p_patch_plan_fits(&launch->bypass_loader->plan, ranges)) {
          l = launch->bypass_loader;
@@ -5203,9 +5255,30 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
       } else {
          return 0;
       }
+      return hk_g17p_gfx_loader_publish(cmd, linked, cached, l, ranges, count);
    }
 
-   return hk_g17p_gfx_loader_publish(cmd, linked, cached, l, ranges, count);
+   const uint64_t published = hk_g17p_gfx_loader_emit(cmd, l, ranges);
+   if (unlikely(!published))
+      return 0;
+
+   cached->loader_program = published;
+   if (likely(same_primary)) {
+      for (unsigned i = 0; i < count; ++i)
+         cached->loader_ranges[i].address = ranges[i].address;
+   } else {
+      cached->loader = l;
+      cached->inline_push_loader = NULL;
+      cached->loader_linked = linked;
+      for (unsigned i = 0; i < count; ++i) {
+         cached->loader_ranges[i] = (struct agx3_ioto_uniform_range){
+            .start_halfs = launch->start_halfs[i],
+            .size_halfs = launch->size_halfs[i],
+            .address = ranges[i].address,
+         };
+      }
+   }
+   return published;
 }
 
 static inline uint64_t
