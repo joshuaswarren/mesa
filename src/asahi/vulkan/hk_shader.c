@@ -1517,6 +1517,40 @@ m5_bounded_offset(nir_scalar s, unsigned depth)
    return (struct m5_bounded_offset){.term = s, .scale = 1, .valid = true};
 }
 
+/* Extend m5_bounded_offset with top-level uadd_sat(base, const) chains, which
+ * nir_lower_explicit_io emits for component offsets of 64bit_bounded_global.
+ * Only peel uadd_sat at the top level (never under a shift or multiply) so the
+ * unsaturated base SSA scalar can be recovered without subtracting from a
+ * saturated value. */
+static struct m5_bounded_offset
+m5_peel_uadd_sat_offset(nir_scalar s, unsigned depth,
+                        nir_scalar *unsat_base_out, uint32_t *sat_const_out)
+{
+   *unsat_base_out = s;
+   *sat_const_out = 0;
+   uint32_t sat_k = 0;
+   nir_scalar cur = s;
+   while (depth && is_op(cur, nir_op_uadd_sat)) {
+      nir_scalar a = nir_scalar_chase_alu_src(cur, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(cur, 1);
+      if (!nir_scalar_is_const(a) && !nir_scalar_is_const(b))
+         break;
+      uint32_t k = nir_scalar_as_uint(nir_scalar_is_const(a) ? a : b);
+      if (UINT32_MAX - sat_k < k)
+         return (struct m5_bounded_offset){0};
+      sat_k += k;
+      cur = nir_scalar_is_const(a) ? b : a;
+      depth--;
+   }
+   struct m5_bounded_offset v = m5_bounded_offset(cur, depth);
+   if (!v.valid || UINT32_MAX - v.constant < sat_k)
+      return (struct m5_bounded_offset){0};
+   v.constant += sat_k;
+   *unsat_base_out = cur;
+   *sat_const_out = sat_k;
+   return v;
+}
+
 /* Keep memory/control barriers intact even for readonly loads. */
 static bool
 m5_bounded_can_move(nir_instr *first, nir_instr *last)
@@ -1538,6 +1572,10 @@ struct m5_word_read {
    nir_def *base, *bound;
    /* The read's 32-bit byte offset from base. */
    nir_def *offset_def;
+   /* Unsaturated base scalar after peeling any top-level uadd_sat(base, k). */
+   nir_scalar unsat_base;
+   /* Constant part of unsat_base (offset.constant - sat_k). */
+   uint32_t unsat_const;
    struct m5_bounded_offset offset;
 };
 
@@ -1585,16 +1623,24 @@ m5_word_reads_adjacent(const struct m5_word_read *a, const struct m5_word_read *
           b->offset.constant == a->offset.constant + elem_B;
 }
 
-/* Prove that r[0].offset_def + elem_B * j does not wrap 32-bit unsigned
- * arithmetic for any 0 <= j < count, so each merged lane's address and exact
- * end check (uint64_t)x + elem_B * (j + 1) <= bound match its original
- * separate load. Unbounded descriptor-relative loads
- * (load_global_constant_offset) have no bounds check and wrapping past 4 GiB
- * is out-of-bounds UB without robustness; robust loads and raw physical
- * load_global / load_global_constant require the proof. */
+/* Prove that merging r[0..count-1] cannot diverge from separate scalar loads
+ * due to 32-bit unsigned offset wrap before zero-extension to 64-bit:
+ * - Unbounded descriptor-relative loads (load_global_constant_offset) have no
+ *   bounds check and wrapping past 4 GiB is UB without robustness.
+ * - Constant offsets: [c0, c0 + total_B - 1] <= UINT32_MAX (and c0 + total_B
+ *   <= UINT32_MAX for bounded loads, matching scalar bounded lowering).
+ * - Bounded loads sharing a common uadd_sat base (all lanes derived via
+ *   uadd_sat(base, sat_k0 + j * elem_B) with sat_k0 + span <= UINT32_MAX):
+ *   overflowing lanes saturate to UINT32_MAX (>= bound) and evaluate to zero
+ *   on both the scalar and merged paths, even when base is unaligned.
+ * - Power-of-two aligned base + constant within one aligned window.
+ * - Explicit iadd.nuw on the highest lane matching r[0] + span (or shared-base
+ *   iadd.nuw(base, k0) and iadd.nuw(base, k0 + span)). */
 static bool
-m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
+m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count,
+                      bool *same_sat_base_out)
 {
+   *same_sat_base_out = false;
    if (count <= 1 ||
        r[0].load->intrinsic == nir_intrinsic_load_global_constant_offset)
       return true;
@@ -1613,6 +1659,26 @@ m5_word_group_no_wrap(const struct m5_word_read *r, unsigned count)
       if (r[0].bound)
          return c0 <= UINT32_MAX - total_B;
       return c0 <= UINT32_MAX - span;
+   }
+
+   if (r[0].bound) {
+      const uint32_t sat_k0 = c0 - r[0].unsat_const;
+      bool same_sat_base = sat_k0 <= UINT32_MAX - span;
+      for (unsigned j = 1; same_sat_base && j < count; j++) {
+         if (!nir_scalar_equal(r[j].unsat_base, r[0].unsat_base) ||
+             r[j].unsat_const != r[0].unsat_const)
+            same_sat_base = false;
+      }
+      if (same_sat_base) {
+         *same_sat_base_out = true;
+         return true;
+      }
+   }
+
+   /* Reject mixing peeled uadd_sat offsets with wrapping arithmetic. */
+   for (unsigned j = 0; j < count; j++) {
+      if (r[j].offset.constant != r[j].unsat_const)
+         return false;
    }
 
    if (c0 <= UINT32_MAX - span) {
@@ -1899,9 +1965,23 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                 r.offset_def->bit_size != 32 ||
                 (r.bound && r.bound->bit_size != 32))
                continue;
-            r.offset = m5_bounded_offset(nir_scalar_resolved(r.offset_def, 0), 12);
-            if (r.offset.valid)
-               util_dynarray_append(&reads, r);
+            if (r.bound) {
+               uint32_t sat_k = 0;
+               r.offset = m5_peel_uadd_sat_offset(
+                  nir_scalar_resolved(r.offset_def, 0), 12, &r.unsat_base,
+                  &sat_k);
+               if (r.offset.valid && r.offset.constant >= sat_k) {
+                  r.unsat_const = r.offset.constant - sat_k;
+                  util_dynarray_append(&reads, r);
+               }
+            } else {
+               r.unsat_base = nir_scalar_resolved(r.offset_def, 0);
+               r.offset = m5_bounded_offset(r.unsat_base, 12);
+               if (r.offset.valid) {
+                  r.unsat_const = r.offset.constant;
+                  util_dynarray_append(&reads, r);
+               }
+            }
          }
 
          unsigned n = util_dynarray_num_elements(&reads, struct m5_word_read);
@@ -1912,12 +1992,9 @@ hk_nir_merge_buffer_words(nir_shader *nir)
 
          for (unsigned g = 0; g < n;) {
             /* The reads of one record: one base, size, bit size and offset term. */
-            unsigned g_end = g + 1, earliest = g;
-            while (g_end < n && m5_word_reads_same_record(&r[g], &r[g_end])) {
-               if (r[g_end].load->instr.index < r[earliest].load->instr.index)
-                  earliest = g_end;
+            unsigned g_end = g + 1;
+            while (g_end < n && m5_word_reads_same_record(&r[g], &r[g_end]))
                g_end++;
-            }
 
             const unsigned bit_size = r[g].load->def.bit_size;
             const unsigned elem_B = bit_size / 8;
@@ -1929,7 +2006,11 @@ hk_nir_merge_buffer_words(nir_shader *nir)
             }
 
             /* Split the record into loads of up to 16 consecutive bytes. */
-            unsigned units[64][2], nr_units = 0;
+            struct {
+               unsigned start, count;
+               bool same_sat_base;
+            } units[64];
+            unsigned nr_units = 0;
             for (unsigned i = g; i < g_end && nr_units < ARRAY_SIZE(units);) {
                const unsigned align = nir_intrinsic_align(r[i].load);
                unsigned max_count = 4;
@@ -1948,6 +2029,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   g16_choose_load_shape(bit_size, align, &count, &load_bits,
                                         &load_comps);
 
+               bool same_sat_base = false;
                while (count > 1) {
                   unsigned first = i, last = i;
                   for (unsigned j = i + 1; j < i + count; j++) {
@@ -1956,54 +2038,98 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                      if (r[j].load->instr.index > r[last].load->instr.index)
                         last = j;
                   }
-                  if (m5_word_group_no_wrap(&r[i], count) &&
+                  if (m5_word_group_no_wrap(&r[i], count, &same_sat_base) &&
                       m5_bounded_can_move(&r[first].load->instr, &r[last].load->instr))
                      break;
+                  same_sat_base = false;
                   count--;
                   if (count > 1)
                      g16_choose_load_shape(bit_size, align, &count, &load_bits,
                                            &load_comps);
                }
-               units[nr_units][0] = i;
-               units[nr_units][1] = count;
+               units[nr_units].start = i;
+               units[nr_units].count = count;
+               units[nr_units].same_sat_base = count > 1 && same_sat_base;
                nr_units++;
                i += count;
             }
-            const unsigned covered = units[nr_units - 1][0] +
-                                     units[nr_units - 1][1] - g;
+            const unsigned covered_end =
+               units[nr_units - 1].start + units[nr_units - 1].count;
 
-            bool merged = false;
-            for (unsigned u = 0; u < nr_units; u++)
-               merged |= units[u][1] > 1;
-            if (covered != g_end - g || !merged) {
-               g = g_end;
+            unsigned first_merged = nr_units;
+            for (unsigned u = 0; u < nr_units; u++) {
+               if (units[u].count > 1) {
+                  first_merged = u;
+                  break;
+               }
+            }
+            if (first_merged == nr_units) {
+               g = covered_end;
                continue;
             }
 
-            nir_builder b = nir_builder_at(nir_before_instr(&r[earliest].load->instr));
-            nir_def *x_min = nir_iadd_imm(&b, r[earliest].offset_def,
-               (uint32_t)(r[g].offset.constant - r[earliest].offset.constant));
-            const bool is_const = !r[g].offset.term.def || r[g].offset.scale == 0;
-            bool need_rem_min = false;
-            if (r[g].bound && !is_const) {
-               for (unsigned u = 0; u < nr_units; u++) {
-                  const unsigned i = units[u][0], count = units[u][1];
+            const unsigned anchor = units[first_merged].start;
+            const uint32_t sat_k_anchor =
+               r[anchor].offset.constant - r[anchor].unsat_const;
+            const bool is_const =
+               !r[anchor].offset.term.def || r[anchor].offset.scale == 0;
+
+            bool unit_shares_rem[ARRAY_SIZE(units)] = {false};
+            unsigned rem_min_users = 0;
+            unsigned rem_earliest = anchor;
+            if (r[anchor].bound && !is_const) {
+               for (unsigned u = first_merged; u < nr_units; u++) {
+                  const unsigned i = units[u].start, count = units[u].count;
                   if (count < 2)
                      continue;
-                  const uint32_t delta = r[i].offset.constant - r[g].offset.constant;
-                  if (delta <= 255u - elem_B * count &&
-                      m5_word_read_delta_no_wrap(&r[g], delta)) {
-                     need_rem_min = true;
-                     break;
+                  const uint32_t delta =
+                     r[i].offset.constant - r[anchor].offset.constant;
+                  if (delta > 255u - elem_B * count)
+                     continue;
+                  bool share = false;
+                  if (u == first_merged) {
+                     share = true;
+                  } else if (units[u].same_sat_base) {
+                     share =
+                        nir_scalar_equal(r[i].unsat_base, r[anchor].unsat_base) &&
+                        r[i].unsat_const == r[anchor].unsat_const;
+                  } else if (sat_k_anchor == 0) {
+                     share = m5_word_read_delta_no_wrap(&r[anchor], delta);
+                  }
+                  if (share) {
+                     unit_shares_rem[u] = true;
+                     for (unsigned j = i; j < i + count; j++) {
+                        if (rem_min_users == 0 && j == i)
+                           rem_earliest = j;
+                        else if (r[j].load->instr.index <
+                                 r[rem_earliest].load->instr.index)
+                           rem_earliest = j;
+                     }
+                     rem_min_users++;
                   }
                }
             }
-            nir_def *rem_min =
-               need_rem_min ? nir_usub_sat(&b, r[g].bound, x_min) : NULL;
 
-            for (unsigned u = 0; u < nr_units; u++) {
-               const unsigned i = units[u][0];
-               unsigned count = units[u][1];
+            nir_builder b = nir_builder_at(
+               nir_before_instr(&r[rem_earliest].load->instr));
+            nir_def *rem_min = NULL;
+            if (rem_min_users >= 2) {
+               nir_def *x_min = nir_mov_scalar(&b, r[rem_earliest].unsat_base);
+               if (!nir_scalar_equal(r[rem_earliest].unsat_base,
+                                     r[anchor].unsat_base)) {
+                  const uint32_t adj = (uint32_t)(r[anchor].unsat_const -
+                                                  r[rem_earliest].unsat_const);
+                  if (adj)
+                     x_min = nir_iadd_imm(&b, x_min, adj);
+               }
+               if (sat_k_anchor)
+                  x_min = nir_uadd_sat(&b, x_min, nir_imm_int(&b, sat_k_anchor));
+               rem_min = nir_usub_sat(&b, r[anchor].bound, x_min);
+            }
+
+            for (unsigned u = first_merged; u < nr_units; u++) {
+               const unsigned i = units[u].start;
+               unsigned count = units[u].count;
                if (count < 2)
                   continue;
 
@@ -2012,7 +2138,6 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   if (r[j].load->instr.index < r[first].load->instr.index)
                      first = j;
                }
-               const uint32_t delta = r[i].offset.constant - r[g].offset.constant;
                b.cursor = nir_before_instr(&r[first].load->instr);
 
                nir_intrinsic_instr *low = r[i].load;
@@ -2030,9 +2155,24 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                unsigned load_bits = bit_size, load_comps = count;
                g16_choose_load_shape(bit_size, align, &count, &load_bits,
                                      &load_comps);
-               assert(count == units[u][1]);
+               assert(count == units[u].count);
 
-               nir_def *x = nir_iadd_imm(&b, x_min, delta);
+               nir_def *x;
+               if (is_const) {
+                  x = nir_imm_int(&b, r[i].offset.constant);
+               } else if (units[u].same_sat_base) {
+                  const uint32_t sat_k0 =
+                     r[i].offset.constant - r[i].unsat_const;
+                  nir_def *base_off = nir_mov_scalar(&b, r[first].unsat_base);
+                  x = sat_k0
+                         ? nir_uadd_sat(&b, base_off, nir_imm_int(&b, sat_k0))
+                         : base_off;
+               } else {
+                  const uint32_t adj = (uint32_t)(r[i].offset.constant -
+                                                  r[first].offset.constant);
+                  x = adj ? nir_iadd_imm(&b, r[first].offset_def, adj)
+                          : r[first].offset_def;
+               }
                nir_def *addr = nir_iadd(&b, r[i].base, nir_u2u64(&b, x));
                nir_def *v = g16_emit_global_load(&b, constant, load_comps,
                                                  load_bits, addr, align_mul,
@@ -2043,10 +2183,10 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                nir_def *rem = NULL;
                uint32_t rem_base = 0;
                if (r[i].bound && !is_const) {
-                  if (rem_min && delta <= 255u - elem_B * count &&
-                      m5_word_read_delta_no_wrap(&r[g], delta)) {
+                  if (rem_min && unit_shares_rem[u]) {
                      rem = rem_min;
-                     rem_base = delta;
+                     rem_base =
+                        r[i].offset.constant - r[anchor].offset.constant;
                   } else {
                      rem = nir_usub_sat(&b, r[i].bound, x);
                   }
@@ -2071,7 +2211,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                }
             }
             progress = true;
-            g = g_end;
+            g = covered_end;
          }
          /* Apply replacements after all groups in the block are emitted so
           * cached bound/offset definitions from earlier groups stay live and
