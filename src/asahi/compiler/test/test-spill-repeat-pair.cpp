@@ -278,15 +278,36 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* A repeated DAG stops once it exceeds AGX_REMAT_TREE_MAX_ALU (4) ops.
+/* A repeated DAG admits up to AGX_REPEAT_DAG_MAX (8) ops and stops once it
+ * exceeds 8 ops.
  */
-TEST_F(SpillRepeatPair, FiveLevelsAreFilled)
+TEST_F(SpillRepeatPair, EightLevelsAreRepeated)
 {
    agx_index s = leaf(0), c = leaf(1);
-   agx_index base = agx_fadd(b, s, u(7));
-   agx_index leaf_alu = agx_fadd(b, base, u(8));
-   agx_index r = agx_fadd(b, leaf_alu, u(9));
-   agx_index t = agx_fmul(b, r, u(2));
+   agx_index cur = s;
+   for (unsigned i = 0; i < 6; ++i)
+      cur = agx_fadd(b, cur, u(10 + i));
+   agx_index t = agx_fmul(b, cur, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, NineLevelsAreFilled)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index cur = s;
+   for (unsigned i = 0; i < 7; ++i)
+      cur = agx_fadd(b, cur, u(10 + i));
+   agx_index t = agx_fmul(b, cur, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
    agx_index q[4];
    for (unsigned i = 0; i < 4; ++i)

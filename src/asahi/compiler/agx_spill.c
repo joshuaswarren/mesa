@@ -641,22 +641,23 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
 }
 
 #define AGX_REMAT_TREE_MAX_ALU 4
+#define AGX_REPEAT_DAG_MAX     8
 
 struct repeat_plan {
    /* Repeatable DAG in topological order (root last). Each node in tree[] is
     * defined by ctx->repeat[tree[t]]; tree_remat_mask[t] marks SSA source
     * slots of ctx->repeat[tree[t]] that must be rematerialized via remat_to()
     * rather than read from regs or an earlier tree[] entry. */
-   unsigned tree[AGX_REMAT_TREE_MAX_ALU];
-   uint32_t tree_remat_mask[AGX_REMAT_TREE_MAX_ALU];
+   unsigned tree[AGX_REPEAT_DAG_MAX];
+   uint32_t tree_remat_mask[AGX_REPEAT_DAG_MAX];
    uint8_t tree_len;
 };
 
 static bool
 collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
                        const BITSET_WORD *regs, bool in_loop, bool is_root,
-                       unsigned tree[AGX_REMAT_TREE_MAX_ALU],
-                       uint32_t remat_mask[AGX_REMAT_TREE_MAX_ALU],
+                       unsigned tree[AGX_REPEAT_DAG_MAX],
+                       uint32_t remat_mask[AGX_REPEAT_DAG_MAX],
                        uint8_t *len, unsigned *n_loads, unsigned depth)
 {
    for (unsigned i = 0; i < *len; ++i) {
@@ -666,9 +667,9 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
 
    /* All `depth` ancestors on the recursion stack and `node` itself are
     * distinct from each other and from the `*len` already-completed nodes in
-    * `tree`, so recursing further cannot stay within AGX_REMAT_TREE_MAX_ALU.
+    * `tree`, so recursing further cannot stay within AGX_REPEAT_DAG_MAX.
     */
-   if (*len + depth >= AGX_REMAT_TREE_MAX_ALU)
+   if (*len + depth >= AGX_REPEAT_DAG_MAX)
       return false;
 
    const agx_instr *I = ctx->repeat[node];
@@ -707,7 +708,7 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
          return false;
    }
 
-   if (*len >= AGX_REMAT_TREE_MAX_ALU)
+   if (*len >= AGX_REPEAT_DAG_MAX)
       return false;
 
    tree[*len] = node;
@@ -732,7 +733,7 @@ plan_repeat_dag(const struct spill_ctx *ctx, unsigned node,
     * t = 0..len-1. The final result `node` (tree[len-1]) is already accounted
     * for in W, so its registers are free while computing intermediates
     * (avail = room + size(node)). */
-   unsigned last_use[AGX_REMAT_TREE_MAX_ALU];
+   unsigned last_use[AGX_REPEAT_DAG_MAX];
    for (unsigned t = 0; t < len; ++t)
       last_use[t] = t;
    for (unsigned t = 0; t < len; ++t) {
@@ -977,9 +978,9 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
                  const struct repeat_plan *plan)
 {
    const agx_index dst = reconstruct_index(ctx, node);
-   assert(plan->tree_len > 0 && plan->tree_len <= AGX_REMAT_TREE_MAX_ALU);
+   assert(plan->tree_len > 0 && plan->tree_len <= AGX_REPEAT_DAG_MAX);
 
-   agx_index vals[AGX_REMAT_TREE_MAX_ALU];
+   agx_index vals[AGX_REPEAT_DAG_MAX];
    for (unsigned t = 0; t < plan->tree_len; ++t) {
       const unsigned tn = plan->tree[t];
       const agx_instr *T = ctx->repeat[tn];
