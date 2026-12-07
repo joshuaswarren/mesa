@@ -432,6 +432,15 @@ agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
          unif->ubo_size[cb] = 0;
       }
    }
+
+   /* st/mesa binds constant buffer 0 whenever the program reads it, unless
+    * uploading it ran out of memory. The unbound slot points at the batch's
+    * 32-byte zero sink, which the default uniform block reads past, so drop
+    * the batch (agx_batch_alloc_failed).
+    */
+   if (st->shader && st->shader->info.reads_cb0 &&
+       !(st->cb_mask & BITFIELD_BIT(0)))
+      batch->pool.failed = true;
 }
 
 void

@@ -4875,6 +4875,31 @@ agx_nir_analyze_fs_color_outputs(nir_shader *nir, bool *out_uses_discard)
    return full;
 }
 
+/* Constant buffer 0 is only ever loaded with a constant index: st/mesa puts
+ * the default uniform block there and the program's own blocks, which a
+ * shader may index dynamically, from 1 on.
+ */
+static bool
+agx_shader_reads_cb0(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                nir_src_is_const(intr->src[0]) &&
+                nir_src_as_uint(intr->src[0]) == 0)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static void
 agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                       nir_shader *nir, bool support_lod_bias, bool robust)
@@ -4990,6 +5015,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    so->info.image_records = binding_options.image_records;
 
    /* We need to do some I/O lowering before lowering textures */
+   so->info.reads_cb0 = agx_shader_reads_cb0(nir);
    so->info.nr_bindful_textures = BITSET_LAST_BIT(nir->info.textures_used);
    so->info.nr_bindful_images =
       dev->chip == AGX_CHIP_G18G
