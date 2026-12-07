@@ -845,6 +845,22 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
                plan->leaf = missing;
             }
          }
+      } else if (!load && J->op == AGX_OPCODE_DEVICE_LOAD) {
+         int16_t joff;
+         if (in_loop || !J->memory_can_reorder || J->memory_is_packed ||
+             ctx->shader->uniforms_written ||
+             !remat_load_offset(J, ctx->repeat_comp[v], &joff))
+            return false;
+         unsigned missing = ~0u;
+         agx_foreach_ssa_src(J, js) {
+            unsigned jv = J->src[js].value;
+            if (BITSET_TEST(regs, jv) || jv == missing)
+               continue;
+            if (missing != ~0u || !ctx->remat[jv])
+               return false;
+            missing = jv;
+         }
+         plan->leaf = missing;
       } else {
          unsigned missing = ~0u;
          if (!repeat_alu_source(J, regs, &missing))
@@ -1048,6 +1064,8 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
                ASSERTED bool jok = remat_load_offset(ctx->repeat[operand],
                                                      ctx->repeat_comp[operand], &joff);
                assert(jok);
+               if (plan->leaf != ~0u)
+                  repeat_replace_src(J, plan->leaf, leaf);
                J->mask = BITFIELD_MASK(agx_channels(tmp[j]));
                J->memory_byte_offset = joff;
                ctx->shader->spilled_by_load = true;
@@ -1685,9 +1703,20 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
        * written directly into the phi's spill slot on the edge by parallel copy
        * lowering, avoiding a function-entry spill store and live stack slot. */
       if (remat && agx_channels(I->dest[0]) == 1) {
-         if (remat->op == AGX_OPCODE_MOV_IMM && remat->imm < 256) {
+         if (remat->op == AGX_OPCODE_MOV_IMM &&
+             (remat->imm < 256 ||
+              (I->dest[0].size == AGX_SIZE_16 && remat->imm <= UINT16_MAX) ||
+              (I->dest[0].size == AGX_SIZE_32 && remat->imm <= UINT32_MAX))) {
             record_spill(ctx);
-            I->src[s] = agx_immediate(remat->imm);
+            if (remat->imm < 256) {
+               I->src[s] = agx_immediate(remat->imm);
+            } else {
+               I->src[s] = (agx_index){
+                  .value = remat->imm,
+                  .size = I->dest[0].size,
+                  .type = AGX_INDEX_IMMEDIATE,
+               };
+            }
             continue;
          }
          if (remat->op == AGX_OPCODE_MOV &&

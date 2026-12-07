@@ -257,14 +257,16 @@ TEST_F(SpillPhiSources, SpilledPhiFoldsUniformMovSource)
    EXPECT_EQ(memory_writes(then), 0u);
 }
 
-/* Multiple spilled phis sharing an unspilled predecessor value or a large
- * rematerializable immediate each spill that source only once. */
+/* Multiple spilled phis sharing an unspilled predecessor value or a
+ * non-foldable remat each spill that source only once, while 32-bit
+ * immediates fold directly onto spilled phis without an entry spill. */
 TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
 {
    b->cursor = agx_after_block(entry);
    agx_index x1 = leaf(1);
    agx_index x2 = leaf(2);
    agx_index big = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
 
    b->cursor = agx_after_block(then);
    agx_index y = leaf(3);
@@ -297,6 +299,16 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    phi4->src[0] = big;
    phi4->src[1] = x2;
 
+   agx_index p5 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi5 = agx_phi_to(b, p5, 2);
+   phi5->src[0] = sr;
+   phi5->src[1] = x1;
+
+   agx_index p6 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi6 = agx_phi_to(b, p6, 2);
+   phi6->src[0] = sr;
+   phi6->src[1] = x2;
+
    agx_index m[4];
    for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
       m[i] = leaf(30 + i);
@@ -308,11 +320,20 @@ TEST_F(SpillPhiSources, SpilledPhisDeduplicateSharedPredAndLargeImmSpills)
    agx_unit_test(b, p2);
    agx_unit_test(b, p3);
    agx_unit_test(b, p4);
+   agx_unit_test(b, p5);
+   agx_unit_test(b, p6);
 
    spill();
 
-   /* y is spilled once in then (shared by phi1 & phi2); big is spilled once
-    * at function entry (shared by phi3 & phi4). */
+   /* big folds directly onto phi3 & phi4; sr is spilled once at entry (shared
+    * by phi5 & phi6); y is spilled once in then (shared by phi1 & phi2). */
+   EXPECT_TRUE(phi3->dest[0].memory);
+   EXPECT_EQ(phi3->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi3->src[0].size, AGX_SIZE_32);
+   EXPECT_EQ(phi3->src[0].value, 0x3f800000u);
+   EXPECT_TRUE(phi4->dest[0].memory);
+   EXPECT_EQ(phi4->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi4->src[0].value, 0x3f800000u);
    EXPECT_EQ(memory_writes(then), 1u);
    EXPECT_EQ(memory_writes(entry), 1u);
 }
@@ -452,4 +473,71 @@ TEST_F(SpillPhiSources, LoopHeaderPrunesBackedgeEvictedValue)
    EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    EXPECT_EQ(fills(latch), 0u);
    EXPECT_EQ(fills(cold), 1u);
+}
+
+/* Verify constant-width boundaries for spilled phi immediates:
+ *  - Pre-folded 16-bit immediate (e.g. optimizer-produced #65535.abs) on a
+ *    32-bit spilled phi passes agx_validate().
+ *  - 16-bit MOV_IMM (> 255) folds directly onto a 16-bit spilled phi.
+ *  - 64-bit MOV_IMM (> 255) does NOT fold onto a 64-bit spilled phi (falls
+ *    back to an entry remat spill). */
+TEST_F(SpillPhiSources, SpilledPhiImmediateWidthBoundaries)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index x32 = leaf(1);
+   agx_index x16 = agx_rcp(b, agx_uniform(4, AGX_SIZE_16));
+   agx_index x64 = agx_temp(b->shader, AGX_SIZE_64);
+   agx_iadd_to(b, x64, agx_uniform(6, AGX_SIZE_64), agx_uniform(10, AGX_SIZE_64), 0);
+   agx_index imm16 = agx_mov_imm(b, 16, 0xabcdu);
+   agx_index imm64 = agx_mov_imm(b, 64, UINT64_C(0x123456789abcdef0));
+
+   b->cursor = agx_after_block(els);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(b, t[i]);
+
+   b->cursor = agx_after_block(merge);
+   agx_index p32 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi32 = agx_phi_to(b, p32, 2);
+   phi32->src[0] = agx_abs(agx_immediate(0xffffu));
+   phi32->src[1] = x32;
+
+   agx_index p16 = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *phi16 = agx_phi_to(b, p16, 2);
+   phi16->src[0] = imm16;
+   phi16->src[1] = x16;
+
+   agx_index p64 = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *phi64 = agx_phi_to(b, p64, 2);
+   phi64->src[0] = imm64;
+   phi64->src[1] = x64;
+
+   agx_index m[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      m[i] = leaf(30 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      agx_unit_test(b, m[i]);
+
+   b->cursor = agx_after_block(tail);
+   agx_unit_test(b, p32);
+   agx_unit_test(b, p16);
+   agx_unit_test(b, p64);
+
+   spill();
+
+   EXPECT_TRUE(phi32->dest[0].memory);
+   EXPECT_EQ(phi32->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi32->src[0].value, 0xffffu);
+
+   EXPECT_TRUE(phi16->dest[0].memory);
+   EXPECT_EQ(phi16->src[0].type, AGX_INDEX_IMMEDIATE);
+   EXPECT_EQ(phi16->src[0].size, AGX_SIZE_16);
+   EXPECT_EQ(phi16->src[0].value, 0xabcdu);
+
+   EXPECT_TRUE(phi64->dest[0].memory);
+   EXPECT_EQ(phi64->src[0].type, AGX_INDEX_NORMAL);
+   EXPECT_TRUE(phi64->src[0].memory);
+   EXPECT_EQ(memory_writes(entry), 1u);
 }
