@@ -2986,16 +2986,18 @@ struct hk_uploader {
 #define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
 
 /* Per-command-buffer steady-state compute launch cache: when consecutive
- * native AGX3 dispatches reuse the same shader and non-push descriptor state,
- * reuse the published Ioto program directly (exact root hit) or patch the
- * cached loader inline on push-constant-only root updates. */
+ * native AGX3 dispatches reuse the same shader, reuse the published Ioto
+ * program directly (exact root hit) or patch the cached loader inline on
+ * push-constant and descriptor-set/descriptor-buffer root updates. */
 struct hk_g17p_compute_launch_cache {
    bool valid;
+   bool has_non_fast_dma;
    uint8_t kind;
    uint16_t range_count;
    uint16_t program_length;
    uint32_t root_range_mask;
    uint32_t push_range_mask;
+   uint32_t set_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -3005,6 +3007,8 @@ struct hk_g17p_compute_launch_cache {
    uint64_t non_push_generation;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+   uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
 /* Per-command-buffer cache for immutable native AGX3 compute control blocks
@@ -3018,12 +3022,25 @@ struct hk_g17p_cs_tex_cache {
    uint8_t pointer_count;
 };
 
+/* A descriptor-set DMA relocation in a pre-baked AGX3 compute Ioto template
+ * (hk_agx3_direct_dispatch_fast). Patches an LDIMM pair from
+ * desc->root.sets[set] + span_offset_B (or AGX_ZERO_PAGE_ADDRESS when unbound)
+ * when non_push_generation advances. */
+struct hk_agx3_set_ioto_reloc {
+   uint64_t dest[2];
+   uint32_t span_offset_B;
+   uint32_t delta;
+   uint16_t offset;
+   uint8_t set;
+   uint8_t short_mask;
+};
+
 /* Steady-state direct-dispatch fast path for native AGX3 compute streams.
  * Armed after a standard direct dispatch on HAL200/G15-HAL200; consecutive
  * zero-base dispatches of the same shader reuse the published Ioto program (or
- * patch push-constant ranges inline without uploading the full root table) and
- * pack the 40-byte CDM launch + 4-byte weak barrier directly over the prior
- * dispatch's elidable weak barrier. */
+ * patch push-constant, root, and descriptor-set ranges inline) and pack the
+ * 40-byte CDM launch + 4-byte weak barrier directly over the prior dispatch's
+ * elidable weak barrier. */
 struct hk_agx3_direct_dispatch_fast {
    const struct hk_api_shader *api_shader;
    struct hk_shader *s;
@@ -3036,6 +3053,7 @@ struct hk_agx3_direct_dispatch_fast {
    uint64_t non_push_generation;
    uint64_t root_generation;
    uint64_t last_root_ptr;
+   uint64_t last_push_va;
    uint64_t program_va;
    uint64_t wg_min_wgs;
    uint64_t max_static_work;
@@ -3052,23 +3070,32 @@ struct hk_agx3_direct_dispatch_fast {
    uint16_t api_local[3];
    uint16_t launch_local[3];
    uint16_t last_local[3];
-   uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   struct hk_agx3_push_ioto_reloc ioto_relocs[HK_G17P_PATCH_MAX_RELOCS];
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   uint16_t sets_slice_size_B;
    uint8_t ioto_reloc_count;
+   uint8_t root0_reloc_count;
+   uint8_t set_reloc_count;
    bool valid;
    bool no_group_count;
    bool has_twin_sources;
    bool wg_coalesce_eligible;
    bool wg_render_dependent;
    bool push_bypass_ready;
+   bool sets_slice_bypass;
+   bool desc_rebind_ready;
    bool root_patch_ready;
    bool root_inline_ioto;
    bool cached_cmd_mem;
    bool has_loops;
    bool uses_global_atomics;
+   /* Cold template and relocation tables last so hot metadata stays in the
+    * first cache lines of the struct. */
+   struct hk_agx3_push_ioto_reloc root0_relocs[8];
+   struct hk_agx3_push_ioto_reloc ioto_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_set_ioto_reloc set_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 
 /*
@@ -5141,6 +5168,12 @@ bool hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                                           uint32_t firstIndex,
                                           int32_t vertexOffset,
                                           uint32_t firstInstance);
+
+bool hk_agx3_try_fast_direct_dispatch(struct hk_cmd_buffer *cmd,
+                                      uint32_t baseGroupX, uint32_t baseGroupY,
+                                      uint32_t baseGroupZ, uint32_t groupCountX,
+                                      uint32_t groupCountY,
+                                      uint32_t groupCountZ);
 
 struct libagx_indirect_ioto_reloc;
 
