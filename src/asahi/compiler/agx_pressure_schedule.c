@@ -3745,10 +3745,41 @@ agx_ilp_schedule(agx_context *ctx)
                const signed step_cap = small_loop_loads || !chained
                                           ? loop_load_cap : chained_step_cap;
                /* Each window first tries interleaving independent ALU chains
-                * while loads are in flight, then the source order. */
+                * while loads are in flight, then the source order. Keep
+                * zero-growth load/ALU interleaving active inside full-budget
+                * M5 compute load/dequant loops that do not contain NAX matmad
+                * instructions (matmad blocks are already hand-pipelined with
+                * their operand loads; hoisting loads ahead of matmad stalls
+                * the matrix unit), while still skipping lower-pressure
+                * spilling tails, RA budget-cut retries, and AGX3B zero-growth
+                * hoists. Enforce modeled RA demand (`cs_strict_ra`) on this
+                * zero-growth path so power-of-two vector rounding cannot grow
+                * allocator pressure. */
                bool scheduled = false;
-               if (dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop)
+               bool block_has_matmad = false;
+               if (m5_compute && !ctx->key->dev.emit_agx3d &&
+                   !ctx->ra_budget_cut && in_loop[block->index] &&
+                   load_budget >= budget) {
+                  agx_foreach_instr_in_block(block, I) {
+                     if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+                         I->op == AGX_OPCODE_MATMAD8_AGX3) {
+                        block_has_matmad = true;
+                        break;
+                     }
+                  }
+               }
+               const bool m5_loop_zero_growth =
+                  m5_compute && !ctx->key->dev.emit_agx3d &&
+                  !ctx->ra_budget_cut && in_loop[block->index] &&
+                  load_budget >= budget && !block_has_matmad;
+               if (dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop &&
+                   !m5_loop_zero_growth)
                   scheduled = true;
+               if (m5_loop_zero_growth && dynamic && dyn_growth <= 0 &&
+                   !cs_strict_ra && ra_size16) {
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
+               }
                for (unsigned w = 0; w < nwindows && !scheduled; ++w) {
                   if (!chained &&
                       ((windows[w] > 8 && !agx3b_coop_load_loop) ||
