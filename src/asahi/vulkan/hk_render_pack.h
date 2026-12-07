@@ -357,6 +357,20 @@ const struct hk_cs *hk_render_pack_find_vdm(const struct hk_cmd_buffer *cmd,
                                             const struct hk_cs **pre_out,
                                             const struct hk_cs **post_out);
 
+/* Locates the opening VDM stream of `cmd` (optionally preceded by a single
+ * leading CDM stream). `*multi_out` is set true when `cmd` contains additional
+ * streams after that opening VDM stream. */
+const struct hk_cs *hk_render_pack_find_head_vdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_cs **pre_out,
+   bool *multi_out);
+
+/* Locates the closing VDM stream of `cmd` (optionally followed by a single
+ * trailing CDM stream). `*multi_out` is set true when `cmd` contains earlier
+ * streams before that closing VDM stream. */
+const struct hk_cs *hk_render_pack_find_tail_vdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_cs **post_out,
+   bool *multi_out);
+
 /* Like hk_render_pack_member(), also returning optional pre/post CDM streams
  * belonging to the same pass. When `first` is true, `cmd` starts a packed run
  * so its leading pre-render CDM stream stays in submission order and may carry
@@ -365,6 +379,43 @@ const struct hk_cs *hk_render_pack_find_vdm(const struct hk_cmd_buffer *cmd,
 const struct hk_cs *hk_render_pack_member_streams(
    const struct hk_cmd_buffer *cmd, bool first, const struct hk_cs **pre_out,
    const struct hk_cs **post_out);
+
+/* Like hk_render_pack_member_streams(), but also accepts multi-stream command
+ * buffers at the start (`is_tail_edge == true`, packing the closing VDM stream
+ * and optional trailing CDM) or end (`is_tail_edge == false`, packing the
+ * opening VDM stream and optional leading CDM) of a packed run. When accepted
+ * as a multi-stream edge, `*multi_out` is set true and the caller emits the
+ * remaining streams of `cmd` via hk_render_pack_build_slice(). */
+const struct hk_cs *hk_render_pack_edge_streams(
+   const struct hk_cmd_buffer *cmd, bool is_tail_edge,
+   const struct hk_cs **pre_out, const struct hk_cs **post_out,
+   bool *multi_out);
+
+/* Why `cmd` is neither a single-VDM member nor a valid multi-stream edge for
+ * `is_tail_edge`, or NULL. */
+const char *hk_render_pack_edge_refusal(const struct hk_cmd_buffer *cmd,
+                                        bool is_tail_edge);
+
+/* Builds a submission-owned synthetic command buffer slice containing a
+ * contiguous subrange of `source->control_streams` copied into `cs_storage`
+ * (which must hold at least the number of streams in `[first_orig, last_orig]`
+ * inclusive). In-slice cuts are remapped to their copies; cuts referencing
+ * earlier streams outside the slice become `prior` kind waits; matching
+ * `sync_pass_records` are copied with remapped pointers.
+ *
+ * `carry_tail_req`: true for a suffix slice (owns `source->sync.req` at the
+ * end of `source`). `carry_in_slice_req`: true for a prefix/middle slice whose
+ * `source->sync.req` cuts pointing into this slice must carry out before the
+ * trailing packed run. `head_vdm`/`head_pre` name streams already emitted in a
+ * preceding packet (if `source` also donated its head edge) so cuts to them
+ * turn into `prior` kind waits. Returns the number of streams written into
+ * `cs_storage`. */
+unsigned hk_render_pack_build_slice(
+   struct hk_cmd_buffer *slice, struct hk_cs *cs_storage,
+   const struct hk_cmd_buffer *source, const struct hk_cs *first_orig,
+   const struct hk_cs *last_orig, bool carry_tail_req,
+   bool carry_in_slice_req, const struct hk_cs *head_vdm,
+   const struct hk_cs *head_pre);
 
 /* The only stream of `cmd` if it may be a member of a packed run (a render
  * stream with draws and no query, start timestamp, event or in-buffer

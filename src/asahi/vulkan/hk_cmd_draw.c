@@ -3875,18 +3875,20 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
       return;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (dyn->ds.depth.test_enable || dyn->ds.depth.write_enable ||
-       dyn->ds.depth.bounds_test.enable)
+   const bool has_z = hk_render_has_active_depth(render);
+   const bool has_s = hk_render_has_active_stencil(render);
+   if (has_z && (dyn->ds.depth.test_enable || dyn->ds.depth.write_enable ||
+                 dyn->ds.depth.bounds_test.enable))
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_DEPTH_BIT;
-   if (dyn->ds.stencil.test_enable)
+   if (has_s && dyn->ds.stencil.test_enable)
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
    /* Depth is written only with the depth test enabled (Vulkan 1.4, "Depth
     * Test"), stencil only with the stencil test enabled, a nonzero write
     * mask and an operation other than KEEP for a face ("Stencil Test"). */
-   if (dyn->ds.depth.test_enable && dyn->ds.depth.write_enable)
+   if (has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
-   if (dyn->ds.stencil.test_enable &&
+   if (has_s && dyn->ds.stencil.test_enable &&
        (hk_stencil_face_writes(&dyn->ds.stencil.front) ||
         hk_stencil_face_writes(&dyn->ds.stencil.back)))
       render->g17p_zls_written |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -4798,70 +4800,6 @@ hk_m5_pass_merge_candidate(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
    return !hk_m5_pass_merge_refusal(cmd, cs);
 }
 
-/* Whether the attachment of a beginning instance continues the one the
- * ended instance had in the same slot: the same view (or none in both),
- * loaded, with matching store op (or a final STORE -> DONT_CARE discard),
- * unresolved or ending with a final colour resolve over whole attachments,
- * and matching non-resolve flags. */
-static const char *
-hk_m5_attachment_continues(const VkRenderingAttachmentInfo *info,
-                           const struct hk_attachment *att,
-                           unsigned expected_samples, bool is_color,
-                           bool allow_store_drop, bool prev_whole,
-                           uint32_t prev_width, uint32_t prev_height,
-                           bool *eot_changed, bool *resolving)
-{
-   const bool present = info != NULL && info->imageView != VK_NULL_HANDLE;
-   if (present != (att->iview != NULL))
-      return "presence";
-   if (!present)
-      return NULL;
-
-   VK_FROM_HANDLE(hk_image_view, iview, info->imageView);
-   if (iview != att->iview)
-      return "view";
-   if (expected_samples > 1) {
-      if (iview->vk.image->samples != expected_samples)
-         return "sample count";
-      if (info->imageLayout != att->layout)
-         return "layout";
-   }
-   if (info->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
-      return "load op";
-   const bool store_drop =
-      allow_store_drop &&
-      att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
-      info->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
-   if (info->storeOp != att->store_op && !store_drop)
-      return "store op";
-
-   const bool has_resolve = info->resolveMode != VK_RESOLVE_MODE_NONE;
-   if (has_resolve) {
-      if (!is_color || !prev_whole ||
-          info->resolveImageView == VK_NULL_HANDLE)
-         return "resolve";
-      VK_FROM_HANDLE(hk_image_view, res_iview, info->resolveImageView);
-      const unsigned res_level = res_iview->vk.base_mip_level;
-      if (u_minify(res_iview->vk.image->extent.width, res_level) !=
-             prev_width ||
-          u_minify(res_iview->vk.image->extent.height, res_level) !=
-             prev_height)
-         return "resolve extent";
-   }
-
-   VkRenderingAttachmentFlagsKHR flags = vk_get_rendering_attachment_flags(info);
-   if (has_resolve)
-      flags &= ~VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR;
-   if (flags != att->flags)
-      return "flags";
-
-   if (store_drop || has_resolve)
-      *eot_changed = true;
-   if (has_resolve)
-      *resolving = true;
-   return NULL;
-}
-
 static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
                                       const struct vk_image *image);
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
@@ -5068,53 +5006,9 @@ hk_m5_image_is_attachment(const struct hk_rendering_state *render,
            render->stencil_att.iview->vk.image == image);
 }
 
-/* Whether an attachment of the continuing instance may be in a rendering
- * feedback loop: its contents read through a descriptor during the pass,
- * which only works from memory the first instance has not stored yet. */
-static const char *
-hk_m5_ordered_attachment_refusal(const VkRenderingAttachmentInfo *info,
-                                 const struct hk_attachment *att)
-{
-   if (!info || info->imageView == VK_NULL_HANDLE)
-      return NULL;
-   if (info->imageLayout != att->layout)
-      return "layout";
-   if (info->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
-      return "feedback loop layout";
-   if (att->flags & VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR)
-      return "input attachment feedback";
-   const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
-      info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
-   if (loop && loop->feedbackLoopEnable)
-      return "feedback loop";
-   if (hk_m5_attachment_image_aliasable(att->iview))
-      return "aliasable image";
-   return NULL;
-}
-
-/* An image subresource accessed through a descriptor must be in the layout
- * the descriptor was written with, and no sampled-image, combined, storage or
- * input-attachment descriptor may name an attachment-only layout
- * (VkDescriptorImageInfo::imageLayout valid usage). */
-static bool
-hk_m5_layout_excludes_descriptors(VkImageLayout layout)
-{
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
-}
-
 /* Whether no descriptor can access an attachment of the instance while it
- * renders: every attachment is in an attachment-only layout. Both instances
- * of a continuation use the same layouts (hk_m5_ordered_attachment_refusal()),
- * so this holds for the merged pass. Taken on G17P and M5. */
+ * renders: every attachment is in an attachment-only layout. Taken on all
+ * native AGX3 and M5 chips. */
 static bool
 hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
                                       const VkRenderingInfo *info)
@@ -5127,12 +5021,13 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
                                             info->pStencilAttachment};
    for (unsigned i = 0; i < ARRAY_SIZE(ds); ++i) {
       if (ds[i] && ds[i]->imageView &&
-          !hk_m5_layout_excludes_descriptors(ds[i]->imageLayout))
+          !hk_pass_merge_layout_excludes_descriptors(ds[i]->imageLayout))
          return false;
    }
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
-      if (att->imageView && !hk_m5_layout_excludes_descriptors(att->imageLayout))
+      if (att->imageView &&
+          !hk_pass_merge_layout_excludes_descriptors(att->imageLayout))
          return false;
    }
    return true;
@@ -5167,10 +5062,116 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
  * Attachment accesses themselves are ordered by the tile pass, as for a
  * framebuffer-local dependency.
  */
+static void
+hk_m5_att_desc_from_render(struct hk_pass_merge_att_desc *out,
+                           const struct hk_attachment *att)
+{
+   memset(out, 0, sizeof(*out));
+   if (!att || !att->iview)
+      return;
+   out->iview = att->iview;
+   out->layout = att->layout;
+   out->load_op = att->load_op;
+   out->store_op = att->store_op;
+   out->resolve_mode = att->resolve_mode;
+   out->resolve_iview = att->resolve_iview;
+   out->flags = att->flags;
+   out->samples = att->iview->vk.image->samples;
+   out->aliasable = hk_m5_attachment_image_aliasable(att->iview);
+}
+
+static void
+hk_m5_att_desc_from_info(struct hk_pass_merge_att_desc *out,
+                         const VkRenderingAttachmentInfo *info)
+{
+   memset(out, 0, sizeof(*out));
+   if (!info || info->imageView == VK_NULL_HANDLE)
+      return;
+   VK_FROM_HANDLE(hk_image_view, iview, info->imageView);
+   out->iview = iview;
+   out->layout = info->imageLayout;
+   out->load_op = info->loadOp;
+   out->store_op = info->storeOp;
+   out->resolve_mode = info->resolveMode;
+   if (info->resolveMode != VK_RESOLVE_MODE_NONE &&
+       info->resolveImageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(hk_image_view, res_iview, info->resolveImageView);
+      const unsigned res_level = res_iview->vk.base_mip_level;
+      out->resolve_iview = res_iview;
+      out->resolve_width =
+         u_minify(res_iview->vk.image->extent.width, res_level);
+      out->resolve_height =
+         u_minify(res_iview->vk.image->extent.height, res_level);
+   }
+   out->flags = vk_get_rendering_attachment_flags(info);
+   out->samples = iview->vk.image->samples;
+   const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
+      info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
+   out->feedback_loop = loop && loop->feedbackLoopEnable;
+   out->aliasable = hk_m5_attachment_image_aliasable(iview);
+}
+
+static void
+hk_m5_pass_desc_from_render(struct hk_pass_merge_pass_desc *out,
+                            const struct hk_rendering_state *render)
+{
+   memset(out, 0, sizeof(*out));
+   out->area = render->area;
+   out->layer_count = render->layer_count;
+   out->view_mask = render->view_mask;
+   out->flags = render->flags;
+   out->color_count = render->color_att_count;
+   out->samples = render->tilebuffer.nr_samples;
+   out->whole_attachments = render->cr.whole_attachments;
+   out->zls_precise = render->zls_precise;
+   out->width = render->cr.width;
+   out->height = render->cr.height;
+   for (uint32_t i = 0; i < render->color_att_count && i < HK_PASS_MERGE_MAX_COLOR; ++i)
+      hk_m5_att_desc_from_render(&out->color[i], &render->color_att[i]);
+   hk_m5_att_desc_from_render(&out->depth, &render->depth_att);
+   hk_m5_att_desc_from_render(&out->stencil, &render->stencil_att);
+}
+
 static const char *
-hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+hk_m5_attachment_continues(const VkRenderingAttachmentInfo *info,
+                           const struct hk_attachment *att,
+                           unsigned expected_samples, bool is_color,
+                           bool allow_store_drop, bool prev_whole,
+                           uint32_t prev_width, uint32_t prev_height,
+                           bool *eot_changed, bool *resolving)
+{
+   struct hk_pass_merge_att_desc prev_d, next_d;
+   hk_m5_att_desc_from_render(&prev_d, att);
+   hk_m5_att_desc_from_info(&next_d, info);
+   bool active = false, is_subset = false;
+   return hk_pass_merge_slot_continues(&next_d, &prev_d, expected_samples,
+                                       is_color, allow_store_drop, prev_whole,
+                                       prev_width, prev_height, false, &active,
+                                       &is_subset, eot_changed, resolving);
+}
+
+static void
+hk_m5_pass_desc_from_info(struct hk_pass_merge_pass_desc *out,
+                          const VkRenderingInfo *info)
+{
+   memset(out, 0, sizeof(*out));
+   out->area = info->renderArea;
+   out->layer_count = info->layerCount;
+   out->view_mask = info->viewMask;
+   out->flags = info->flags;
+   out->color_count = info->colorAttachmentCount;
+   for (uint32_t i = 0; i < info->colorAttachmentCount && i < HK_PASS_MERGE_MAX_COLOR; ++i)
+      hk_m5_att_desc_from_info(&out->color[i], &info->pColorAttachments[i]);
+   hk_m5_att_desc_from_info(&out->depth, info->pDepthAttachment);
+   hk_m5_att_desc_from_info(&out->stencil, info->pStencilAttachment);
+}
+
+static const char *
+hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
+                      const struct hk_pass_merge_pass_desc *prev_desc,
+                      const struct hk_pass_merge_pass_desc *next_desc,
                       const struct hk_rendering_state *prev,
-                      const struct hk_cs *cs)
+                      const struct hk_cs *cs, bool *layout_proof_out)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
@@ -5181,26 +5182,20 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    if (cmd->state.conditional.active)
       return "conditional rendering";
 
-   const char *why =
-      hk_m5_ordered_attachment_refusal(info->pDepthAttachment,
-                                       &prev->depth_att);
-   if (!why)
-      why = hk_m5_ordered_attachment_refusal(info->pStencilAttachment,
-                                             &prev->stencil_att);
-   for (uint32_t i = 0; !why && i < info->colorAttachmentCount; ++i)
-      why = hk_m5_ordered_attachment_refusal(&info->pColorAttachments[i],
-                                             &prev->color_att[i]);
-   if (why)
-      return why;
-
-   if (!hk_m5_attachments_exclude_descriptors(cmd, info)) {
-      if (desc->buffer_active)
-         return "descriptor buffer bound";
-      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
-         if (desc->sets[s] && !(desc->push_active & BITFIELD_BIT(s)))
-            return "descriptor set bound";
+   bool set_bound = false;
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      if (desc->sets[s] && !(desc->push_active & BITFIELD_BIT(s))) {
+         set_bound = true;
+         break;
       }
    }
+
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   const char *why = hk_pass_merge_ordered_subset_refusal(
+      chip, prev_desc, next_desc, set_bound, desc->buffer_active != 0,
+      layout_proof_out);
+   if (why)
+      return why;
 
    if (cmd->m5_pushed_images) {
       set_foreach(cmd->m5_pushed_images, entry) {
@@ -5347,51 +5342,28 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    else if (cs->current != m->after_current || cs->end != m->end ||
             cs->timestamp.start.handle)
       why = "stream";
-   else if (info->flags & (VK_RENDERING_SUSPENDING_BIT |
-                           VK_RENDERING_RESUMING_BIT))
-      why = "flags";
-   else if (memcmp(&info->renderArea, &prev->area, sizeof(info->renderArea)) ||
-            info->layerCount != prev->layer_count ||
-            info->viewMask != prev->view_mask ||
-            info->colorAttachmentCount != prev->color_att_count) {
-      hk_frame_anatomy_note(
-         dev,
-         "pass-merge end: geometry %d,%d %ux%u layers=%u views=0x%x rts=%u -> "
-         "%d,%d %ux%u layers=%u views=0x%x rts=%u",
-         prev->area.offset.x, prev->area.offset.y, prev->area.extent.width,
-         prev->area.extent.height, prev->layer_count, prev->view_mask,
-         prev->color_att_count, info->renderArea.offset.x,
-         info->renderArea.offset.y, info->renderArea.extent.width,
-         info->renderArea.extent.height, info->layerCount, info->viewMask,
-         info->colorAttachmentCount);
-      return false;
-   }
-
+   struct hk_pass_merge_pass_desc prev_desc, next_desc;
+   struct hk_pass_merge_subset_result subset = {0};
    const char *slot = NULL;
-   bool color_eot_changed = false;
-   bool zls_changed = false;
-   bool any_resolve = false;
    if (!why) {
-      slot = "depth";
-      why = hk_m5_attachment_continues(
-         info->pDepthAttachment, &prev->depth_att, prev->tilebuffer.nr_samples,
-         false, prev->zls_precise, prev->cr.whole_attachments, prev->cr.width,
-         prev->cr.height, &zls_changed, &any_resolve);
-   }
-   if (!why) {
-      slot = "stencil";
-      why = hk_m5_attachment_continues(
-         info->pStencilAttachment, &prev->stencil_att,
-         prev->tilebuffer.nr_samples, false, prev->zls_precise,
-         prev->cr.whole_attachments, prev->cr.width, prev->cr.height,
-         &zls_changed, &any_resolve);
-   }
-   for (uint32_t i = 0; !why && i < info->colorAttachmentCount; ++i) {
-      slot = "color";
-      why = hk_m5_attachment_continues(
-         &info->pColorAttachments[i], &prev->color_att[i],
-         prev->tilebuffer.nr_samples, true, true, prev->cr.whole_attachments,
-         prev->cr.width, prev->cr.height, &color_eot_changed, &any_resolve);
+      hk_m5_pass_desc_from_render(&prev_desc, prev);
+      hk_m5_pass_desc_from_info(&next_desc, info);
+      why = hk_pass_merge_eval_subset(dev->dev.chip, &prev_desc, &next_desc,
+                                      &subset);
+      slot = subset.slot;
+      if (why && !slot && !strcmp(why, "geometry")) {
+         hk_frame_anatomy_note(
+            dev,
+            "pass-merge end: geometry %d,%d %ux%u layers=%u views=0x%x rts=%u -> "
+            "%d,%d %ux%u layers=%u views=0x%x rts=%u",
+            prev->area.offset.x, prev->area.offset.y, prev->area.extent.width,
+            prev->area.extent.height, prev->layer_count, prev->view_mask,
+            prev->color_att_count, info->renderArea.offset.x,
+            info->renderArea.offset.y, info->renderArea.extent.width,
+            info->renderArea.extent.height, info->layerCount, info->viewMask,
+            info->colorAttachmentCount);
+         return false;
+      }
    }
 
    if (why) {
@@ -5399,6 +5371,10 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
                             slot ? " " : "", why);
       return false;
    }
+
+   const bool color_eot_changed = subset.color_eot_changed;
+   const bool zls_changed = subset.zls_changed;
+   const bool any_resolve = subset.any_resolve;
 
    /* An ordered dependency, or one recorded before an earlier continuation
     * of this stream, needs the merged pass to be memory-equivalent. Keep
@@ -5409,8 +5385,13 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    const bool ordered = m->ordered || cs->m5_ordered;
    const bool non_local_src = m->non_local_src || cs->m5_non_local_src;
    const bool att_available = m->att_available || cs->m5_att_available;
+   bool layout_proof =
+      hk_pass_merge_resident_excludes_descriptors(dev->dev.chip, &prev_desc);
    if (ordered) {
-      why = any_resolve ? "resolve" : hk_m5_ordered_refusal(cmd, info, prev, cs);
+      why = any_resolve
+               ? "resolve"
+               : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, prev, cs,
+                                       &layout_proof);
       if (why) {
          hk_frame_anatomy_note(dev, "pass-merge end: ordered, %s", why);
          return false;
@@ -5479,28 +5460,50 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    cs->m5_ordered = ordered;
    cs->m5_non_local_src = non_local_src;
    cs->m5_att_available = att_available;
-   cs->m5_layout_proof = hk_m5_attachments_exclude_descriptors(cmd, info);
+   cs->m5_layout_proof = layout_proof;
    cmd->state.m5_ordered_split = false;
    cmd->current_cs.gfx = cs;
 
    *render = *prev;
    render->flags = info->flags;
    render->resumed_in_cb = false;
+   render->active_color_mask = subset.active_color_mask;
+   render->active_depth = subset.active_depth;
+   render->active_stencil = subset.active_stencil;
 
    if (color_eot_changed) {
       render->g17p_direct_color_resolve = false;
-      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
-         const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
-         if (att->imageView == VK_NULL_HANDLE)
-            continue;
-         render->color_att[i].store_op = att->storeOp;
-         render->color_att[i].flags = vk_get_rendering_attachment_flags(att);
-         if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
-            VK_FROM_HANDLE(hk_image_view, res_iview, att->resolveImageView);
-            render->color_att[i].resolve_mode = att->resolveMode;
-            render->color_att[i].resolve_iview = res_iview;
+      VkRenderingAttachmentInfo eot_atts[HK_MAX_RTS];
+      assert(prev->color_att_count <= HK_MAX_RTS);
+      for (uint32_t i = 0; i < prev->color_att_count; ++i) {
+         if (subset.active_color_mask & BITFIELD_BIT(i)) {
+            eot_atts[i] = info->pColorAttachments[i];
+            const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+            if (prev->color_att[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                att->storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+               eot_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            render->color_att[i].store_op = eot_atts[i].storeOp;
+            render->color_att[i].flags = vk_get_rendering_attachment_flags(att);
+            if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
+               VK_FROM_HANDLE(hk_image_view, res_iview, att->resolveImageView);
+               render->color_att[i].resolve_mode = att->resolveMode;
+               render->color_att[i].resolve_iview = res_iview;
+            }
+         } else {
+            /* Inactive resident attachment: preserve Pass 1's store op in EOT. */
+            eot_atts[i] = (VkRenderingAttachmentInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(prev->color_att[i].iview),
+               .imageLayout = prev->color_att[i].layout,
+               .loadOp = prev->color_att[i].load_op,
+               .storeOp = prev->color_att[i].store_op,
+               .resolveMode = VK_RESOLVE_MODE_NONE,
+            };
          }
       }
+      VkRenderingInfo eot_info = *info;
+      eot_info.colorAttachmentCount = prev->color_att_count;
+      eot_info.pColorAttachments = eot_atts;
 
       const bool incomplete_render_area = !render->cr.whole_attachments;
       struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
@@ -5556,18 +5559,42 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       VkRenderingAttachmentInfo z_info = {0}, s_info = {0};
       const VkRenderingAttachmentInfo *attach_z = NULL, *attach_s = NULL;
       struct ail_layout *z_layout = NULL, *s_layout = NULL;
-      if (render->depth_att.iview && info->pDepthAttachment) {
-         render->depth_att.store_op = info->pDepthAttachment->storeOp;
-         z_info = *info->pDepthAttachment;
+      if (render->depth_att.iview) {
+         if (subset.active_depth && info->pDepthAttachment) {
+            z_info = *info->pDepthAttachment;
+            if (prev->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                z_info.storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+               z_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            render->depth_att.store_op = z_info.storeOp;
+         } else {
+            z_info = (VkRenderingAttachmentInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(prev->depth_att.iview),
+               .imageLayout = prev->depth_att.layout,
+               .storeOp = prev->depth_att.store_op,
+            };
+         }
          z_info.loadOp = prev->depth_att.load_op;
          attach_z = &z_info;
          struct hk_image *z_img =
             container_of(render->depth_att.iview->vk.image, struct hk_image, vk);
          z_layout = &z_img->planes[0].layout;
       }
-      if (render->stencil_att.iview && info->pStencilAttachment) {
-         render->stencil_att.store_op = info->pStencilAttachment->storeOp;
-         s_info = *info->pStencilAttachment;
+      if (render->stencil_att.iview) {
+         if (subset.active_stencil && info->pStencilAttachment) {
+            s_info = *info->pStencilAttachment;
+            if (prev->stencil_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                s_info.storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+               s_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            render->stencil_att.store_op = s_info.storeOp;
+         } else {
+            s_info = (VkRenderingAttachmentInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = hk_image_view_to_handle(prev->stencil_att.iview),
+               .imageLayout = prev->stencil_att.layout,
+               .storeOp = prev->stencil_att.store_op,
+            };
+         }
          s_info.loadOp = prev->stencil_att.load_op;
          attach_s = &s_info;
          struct hk_image *s_img = container_of(
@@ -5671,15 +5698,19 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    };
    vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
    hk_cmd_buffer_dirty_render_pass(cmd);
+   cmd->state.gfx.fast_link_fs.valid = false;
+   cmd->state.gfx.g17p_bind_tail.valid = false;
+   cmd->state.gfx.g17p_bind_tail_memo.valid = false;
 
    if (cmd->state.gfx.descriptors.root.draw.view_index != 0) {
       cmd->state.gfx.descriptors.root.draw.view_index = 0;
       hk_root_mark_dirty(&cmd->state.gfx.descriptors);
    }
 
-   hk_frame_anatomy_note(dev, "pass-merge continue: %ux%u draws_before=%u%s",
-                         render->cr.width, render->cr.height, cs->stats.cmds,
-                         ordered ? " ordered" : "");
+   hk_frame_anatomy_note(
+      dev, "pass-merge continue: %ux%u draws_before=%u%s%s",
+      render->cr.width, render->cr.height, cs->stats.cmds,
+      ordered ? " ordered" : "", subset.is_subset ? " subset" : "");
    perf_debug(cmd, "Continuing the previous render pass instance");
    return true;
 }
@@ -6282,11 +6313,9 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
       return;
    }
 
-   const struct hk_cs *cs = hk_render_pack_find_vdm(cmd, NULL, NULL);
-   if (!cs) {
+   if (list_is_empty(&cmd->control_streams)) {
       e->head = false;
-      if (!list_is_empty(&cmd->control_streams) ||
-          cmd->state.deferred_clear_count) {
+      if (cmd->state.deferred_clear_count) {
          e->empty_resume = false;
          e->empty_suspend = false;
       }
@@ -6295,11 +6324,20 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    e->empty_resume = false;
    e->empty_suspend = false;
 
-   /* The head instance must have begun this very stream. */
-   if (e->head && (!e->head_ended || e->head_stream != cs ||
-                   e->head_seq != cs->sync.seq)) {
+   /* Locate head and tail VDM streams independently so multi-stream command
+    * buffers can pack their opening pass with a predecessor and/or their
+    * closing pass with a successor at queue submission. */
+   const struct hk_cs *head_cs = hk_render_pack_find_head_vdm(cmd, NULL, NULL);
+   if (e->head && (!head_cs || !e->head_ended || e->head_stream != head_cs ||
+                   e->head_seq != head_cs->sync.seq)) {
       e->head = false;
       e->head_why = "head stream";
+   }
+
+   const struct hk_cs *tail_cs = hk_render_pack_find_tail_vdm(cmd, NULL, NULL);
+   if (!tail_cs) {
+      e->tail_why = e->tail_why ? e->tail_why : "later stream";
+      return;
    }
 
    /* The terminate record hk_cmd_buffer_end_graphics() wrote last, with room
@@ -6307,14 +6345,14 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
     * than that past every record). */
    struct agx_vdm_stream_terminate_core terminate;
    if (agx_vdm_stream_terminate_core_pack(dev->dev.chip, &terminate)) {
-      uint8_t *at = (uint8_t *)cs->current - terminate.length;
-      if ((uint8_t *)cs->end - at >= AGX_VDM_STREAM_LINK_CORE_LENGTH &&
+      uint8_t *at = (uint8_t *)tail_cs->current - terminate.length;
+      if ((uint8_t *)tail_cs->end - at >= AGX_VDM_STREAM_LINK_CORE_LENGTH &&
           !memcmp(at, terminate.bytes, terminate.length))
          e->terminate = at;
    }
 
    const char *why = !tail_open ? (e->tail_why ? e->tail_why : "candidate")
-                                : hk_render_pack_tail_moved(cmd, cs);
+                                : hk_render_pack_tail_moved(cmd, tail_cs);
    if (why) {
       e->tail_why = why;
       hk_frame_anatomy_note(dev, "pass-merge render pack: no tail: %s", why);
@@ -6522,13 +6560,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                                    : render->layer_count;
 
    render->color_att_count = pRenderingInfo->colorAttachmentCount;
+   render->active_color_mask = 0;
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_attachment_init(&render->color_att[i],
                          &pRenderingInfo->pColorAttachments[i]);
+      if (render->color_att[i].iview)
+         render->active_color_mask |= BITFIELD_BIT(i);
    }
 
    hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
    hk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
+   render->active_depth = render->depth_att.iview != NULL;
+   render->active_stencil = render->stencil_att.iview != NULL;
 
    /* vkd3d-proton renders without attachments at the Vulkan maximum, layers
     * included, which cannot fit in a tiler allocation. Nothing is stored per
@@ -7832,6 +7875,12 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    }
 
    if (need_resolve) {
+      /* Post-pass meta resolve runs in a separate VDM stream rather than this
+       * stream's EOT, so the head pass must not advertise a direct-resolve head. */
+      if (cmd->render_pack.head && cmd->render_pack.head_stream == cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_why = "resolve";
+      }
       perf_debug(cmd, "Resolving render pass, colour store op %u",
                  vk_color_att[0].storeOp);
 
@@ -11704,8 +11753,7 @@ hk_stencil_test_enabled(struct hk_cmd_buffer *cmd)
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
-   return dyn->ds.stencil.test_enable &&
-          render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+   return dyn->ds.stencil.test_enable && hk_render_has_active_stencil(render);
 }
 
 static bool
@@ -12437,16 +12485,23 @@ hk_g17p_bind_tail_viewport_matches(
    return prepared->render_color0 ==
              (render->color_att_count == 1
                  ? render->color_att[0].iview : NULL) &&
-          prepared->render_depth == render->depth_att.iview &&
-          prepared->render_stencil == render->stencil_att.iview &&
+          prepared->render_depth ==
+             (hk_render_has_active_depth(render) ? render->depth_att.iview
+                                                 : NULL) &&
+          prepared->render_stencil ==
+             (hk_render_has_active_stencil(render) ? render->stencil_att.iview
+                                                   : NULL) &&
           memcmp(&prepared->render_area, &render->area,
                  sizeof(prepared->render_area)) == 0 &&
-          prepared->render_depth_format == render->depth_att.vk_format &&
+          prepared->render_depth_format ==
+             (hk_render_has_active_depth(render) ? render->depth_att.vk_format
+                                                 : VK_FORMAT_UNDEFINED) &&
           prepared->render_width == render->cr.width &&
           prepared->render_height == render->cr.height &&
           prepared->render_layer_count == render->layer_count &&
           prepared->render_view_mask == render->view_mask &&
           prepared->render_color_count == render->color_att_count &&
+          prepared->render_active_color_mask == render->active_color_mask &&
           prepared->render_samples == render->tilebuffer.nr_samples &&
           prepared->rasterizer_discard == hk_rast_discard(cmd) &&
           (prepared->object_type == AGX_OBJECT_TYPE_TRIANGLE) ==
@@ -12595,8 +12650,9 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->varying_counts_32 = gfx->linked_varyings.counts_32.opaque[0];
    state->varying_counts_16 = gfx->linked_varyings.counts_16.opaque[0];
 
-   state->depth_test = render->depth_att.iview && dyn->ds.depth.test_enable;
-   state->depth_write = dyn->ds.depth.write_enable;
+   state->depth_test =
+      hk_render_has_active_depth(render) && dyn->ds.depth.test_enable;
+   state->depth_write = state->depth_test && dyn->ds.depth.write_enable;
    /* A shader with side effects under VK_COMPARE_OP_NEVER emulates the test
     * by exporting NaN depth (agx_nir_lower_frag_sidefx); the hardware test
     * must then pass everything, as FRAGMENT_FACE does, or the fragments
@@ -13022,16 +13078,23 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    prepared->stencil_ref = hk_g17p_pack_stencil_ref(dyn);
    prepared->render_color0 = render->color_att_count == 1
       ? render->color_att[0].iview : NULL;
-   prepared->render_depth = render->depth_att.iview;
-   prepared->render_stencil = render->stencil_att.iview;
+   prepared->render_depth =
+      hk_render_has_active_depth(render) ? render->depth_att.iview : NULL;
+   prepared->render_stencil =
+      hk_render_has_active_stencil(render) ? render->stencil_att.iview : NULL;
    prepared->render_area = render->area;
-   prepared->render_depth_format = render->depth_att.vk_format;
-   prepared->render_stencil_format = render->stencil_att.vk_format;
+   prepared->render_depth_format =
+      hk_render_has_active_depth(render) ? render->depth_att.vk_format
+                                         : VK_FORMAT_UNDEFINED;
+   prepared->render_stencil_format =
+      hk_render_has_active_stencil(render) ? render->stencil_att.vk_format
+                                           : VK_FORMAT_UNDEFINED;
    prepared->render_width = render->cr.width;
    prepared->render_height = render->cr.height;
    prepared->render_layer_count = render->layer_count;
    prepared->render_view_mask = render->view_mask;
    prepared->render_color_count = render->color_att_count;
+   prepared->render_active_color_mask = render->active_color_mask;
    prepared->render_samples = render->tilebuffer.nr_samples;
    memcpy(prepared->shaders, gfx->shaders, sizeof(prepared->shaders));
    prepared->linked_vs = gfx->linked[MESA_SHADER_VERTEX];
@@ -13088,17 +13151,26 @@ hk_g17p_bind_tail_state_matches_impl(
           prepared->render_color0 ==
              (render->color_att_count == 1
                  ? render->color_att[0].iview : NULL) &&
-          prepared->render_depth == render->depth_att.iview &&
-          prepared->render_stencil == render->stencil_att.iview &&
+          prepared->render_depth ==
+             (hk_render_has_active_depth(render) ? render->depth_att.iview
+                                                 : NULL) &&
+          prepared->render_stencil ==
+             (hk_render_has_active_stencil(render) ? render->stencil_att.iview
+                                                   : NULL) &&
           memcmp(&prepared->render_area, &render->area,
                  sizeof(prepared->render_area)) == 0 &&
-          prepared->render_depth_format == render->depth_att.vk_format &&
-          prepared->render_stencil_format == render->stencil_att.vk_format &&
+          prepared->render_depth_format ==
+             (hk_render_has_active_depth(render) ? render->depth_att.vk_format
+                                                 : VK_FORMAT_UNDEFINED) &&
+          prepared->render_stencil_format ==
+             (hk_render_has_active_stencil(render) ? render->stencil_att.vk_format
+                                                   : VK_FORMAT_UNDEFINED) &&
           prepared->render_width == render->cr.width &&
           prepared->render_height == render->cr.height &&
           prepared->render_layer_count == render->layer_count &&
           prepared->render_view_mask == render->view_mask &&
           prepared->render_color_count == render->color_att_count &&
+          prepared->render_active_color_mask == render->active_color_mask &&
           prepared->render_samples == render->tilebuffer.nr_samples &&
           memcmp(prepared->shaders, gfx->shaders,
                  sizeof(prepared->shaders)) == 0 &&
@@ -13978,9 +14050,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             ? hw_vs->info.uvs.size - hw_vs->info.uvs.group_offs[UVS_CLIP_DIST]
             : 0;
       const bool depth_active =
-         dyn->ds.depth.test_enable && render->depth_att.iview != NULL;
+         dyn->ds.depth.test_enable && hk_render_has_active_depth(render);
       const bool stencil_active =
-         dyn->ds.stencil.test_enable && render->stencil_att.iview != NULL;
+         dyn->ds.stencil.test_enable && hk_render_has_active_stencil(render);
       const bool bias_active = dyn->rs.depth_bias.enable &&
          gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE &&
          (dyn->rs.depth_bias.constant_factor != 0.0f ||
@@ -14236,7 +14308,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          depth_plane_format == VK_FORMAT_D16_UNORM;
       const bool stencil_format = !render->stencil_att.iview ||
          stencil_plane_format == VK_FORMAT_S8_UINT;
-      const bool depth_active = render->depth_att.iview && dyn->ds.depth.test_enable;
+      const bool depth_active = hk_render_has_active_depth(render) && dyn->ds.depth.test_enable;
       /* NEVER with late side effects is emulated by exported NaN depth. */
       const VkCompareOp depth_compare =
          gfx->descriptors.root.draw.force_never_in_shader
@@ -14675,7 +14747,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    struct agx_fragment_face_2_packed fragment_face_2 = {};
 
    if (dirty.fragment_front_face) {
-      bool has_z = render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+      bool has_z = hk_render_has_active_depth(render);
       bool z_test = has_z && dyn->ds.depth.test_enable;
 
       agx_pack(&fragment_face, FRAGMENT_FACE, cfg) {
@@ -14924,6 +14996,7 @@ struct hk_fs_link_inputs {
    const VkFormat *color_formats;
    unsigned color_formats_stride;
    unsigned color_att_count;
+   uint8_t active_color_mask;
    unsigned cull_distance_size;
    uint32_t view_mask;
    bool statistics;
@@ -14973,13 +15046,13 @@ hk_cmd_fs_link_inputs(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs)
       .color_formats = &render->color_att[0].vk_format,
       .color_formats_stride = sizeof(render->color_att[0]),
       .color_att_count = render->color_att_count,
+      .active_color_mask = render->active_color_mask,
       .cull_distance_size = hw_vs->info.cull_distance_array_size,
       .view_mask = render->view_mask,
       .statistics = hk_stat_enabled(hk_pipeline_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)),
-      .depth_attachment = render->depth_att.vk_format != VK_FORMAT_UNDEFINED,
-      .stencil_attachment =
-         render->stencil_att.vk_format != VK_FORMAT_UNDEFINED,
+      .depth_attachment = hk_render_has_active_depth(render),
+      .stencil_attachment = hk_render_has_active_stencil(render),
       .occlusion = gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE,
    };
 }
@@ -15424,10 +15497,21 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
           fs, &key->epilog.blend_constant_base))
       return false;
 
+   const bool epilog_a2c_needs_rt0 =
+      dyn->ms.alpha_to_coverage_enable && fs && !fs->info.fs.a2c_in_main;
    for (unsigned rt = 0; rt < ARRAY_SIZE(dyn->cal.color_map); ++rt) {
       int map = dyn->cal.color_map[rt];
-      key->epilog.remap[rt] =
-         map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
+      int api_remap = map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
+      const VkFormat format =
+         rt < in->color_att_count
+            ? *(const VkFormat *)((const uint8_t *)in->color_formats +
+                                  rt * in->color_formats_stride)
+            : VK_FORMAT_UNDEFINED;
+      const bool inactive_resident =
+         format != VK_FORMAT_UNDEFINED &&
+         !(in->active_color_mask & BITFIELD_BIT(rt));
+      key->epilog.remap[rt] = hk_pass_merge_effective_color_remap(
+         api_remap, !inactive_resident, epilog_a2c_needs_rt0, rt);
    }
 
    key->epilog.link.already_ran_zs |= nontrivial_force_early;
@@ -15453,6 +15537,22 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          } else if (key->epilog.rt_formats[i] != logical) {
             key->epilog.blend_formats[i] = logical;
          }
+      }
+
+      if (format != VK_FORMAT_UNDEFINED &&
+          !(in->active_color_mask & BITFIELD_BIT(i))) {
+         /* Resident tile slot inactive in this subset pass: keep tile format
+          * for layout matching, emit no colour writes (colormask=0 if RT0 is
+          * copied solely for epilog alpha-to-coverage), and keep blend key
+          * canonical so stale pipeline state never pollutes the epilog cache. */
+         key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
+            .colormask = (i == 0 && epilog_a2c_needs_rt0) ? 0
+                                                          : BITFIELD_MASK(4),
+            .mode = agx_pack_blend_standard(
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+         };
+         continue;
       }
 
       const struct vk_color_blend_attachment_state *cb =
@@ -15540,6 +15640,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          }
          int matched_rt = -1;
          for (unsigned rt = 0; rt < in->color_att_count; ++rt) {
+            if (!(in->active_color_mask & BITFIELD_BIT(rt)))
+               continue;
             if (dyn->ial.color_map[rt] == ia_idx) {
                if (matched_rt >= 0) {
                   map_ok = false;
@@ -15615,7 +15717,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
 
       const uint8_t unwritten_mask = bound_mask & ~app_written_mask;
-      if (written_opaque && app_written_mask != 0 && unwritten_mask != 0 &&
+      if (written_opaque && bound_mask == in->active_color_mask &&
+          app_written_mask != 0 && unwritten_mask != 0 &&
           (cs->user_color_written_mask & unwritten_mask) == 0) {
          uint16_t candidate_cf = 0;
          bool all_live_covered = true;
@@ -15703,12 +15806,18 @@ hk_prelink_fragment(struct hk_device *dev, struct hk_api_shader *fs_api,
    if (!hk_agx3_g17p_rt0_tile_layout_supported(&tib))
       return;
 
+   uint8_t active_color_mask = 0;
+   for (unsigned i = 0; i < color_att_count && i < HK_MAX_RTS; ++i) {
+      if (color_formats[i] != VK_FORMAT_UNDEFINED)
+         active_color_mask |= BITFIELD_BIT(i);
+   }
    const struct hk_fs_link_inputs in = {
       .dyn = dyn,
       .tib = &tib,
       .color_formats = color_formats,
       .color_formats_stride = sizeof(VkFormat),
       .color_att_count = color_att_count,
+      .active_color_mask = active_color_mask,
       .cull_distance_size = hw_vs ? hw_vs->info.cull_distance_array_size : 0,
       .view_mask = view_mask,
       .depth_attachment = depth,
@@ -16500,7 +16609,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(DS_DEPTH_COMPARE_OP)) {
 
       const struct hk_rendering_state *render = &cmd->state.gfx.render;
-      bool has_z = render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+      bool has_z = hk_render_has_active_depth(render);
       bool z_test = has_z && dyn->ds.depth.test_enable;
 
       const uint16_t force_never_in_shader =
@@ -17277,6 +17386,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        prepared->linked_fs != linked_fs ||
        prepared->render_samples != gfx->render.tilebuffer.nr_samples ||
        prepared->render_color_count != gfx->render.color_att_count ||
+       prepared->render_active_color_mask != gfx->render.active_color_mask ||
        prepared->render_view_mask != gfx->render.view_mask)
       return false;
 

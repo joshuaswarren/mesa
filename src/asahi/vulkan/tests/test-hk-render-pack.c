@@ -2169,6 +2169,357 @@ test_transactional_add_and_null_guards(void)
    T("null guards: void entry points survived NULL arguments", true);
 }
 
+static void
+init_vdm_split_cs(struct hk_cs *cs, unsigned draws)
+{
+   cs->addr = next_addr;
+   next_addr += 0x10000;
+   cs->stats.cmds = draws;
+   cs->g17p_pass_begins = cs->g17p_pass_ends = true;
+   cs->tib.nr_samples = 1;
+   cs->tib.sample_size_B = 24;
+   cs->cr.width = 3024;
+   cs->cr.height = 1964;
+   cs->cr.layers = 1;
+   cs->cr.depth.buffer = UINT64_C(0x3000000);
+   cs->cr.bg.main.usc = bg;
+   cs->cr.bg.partial.usc = bg;
+   cs->cr.eot.main.usc = eot;
+   cs->cr.eot.partial.usc = eot;
+   cs->area_x1 = 3024;
+   cs->area_y1 = 1964;
+}
+
+static void
+set_terminate(struct hk_cmd_buffer *c)
+{
+   uint8_t *buf = test_alloc(AGX_VDM_STREAM_LINK_CORE_LENGTH);
+   struct agx_vdm_stream_terminate_core term;
+   agx_vdm_stream_terminate_core_pack(chip, &term);
+   memcpy(buf, term.bytes, term.length);
+   c->render_pack.terminate = buf;
+   c->render_pack.linked = 0;
+}
+
+static void
+test_multi_stream_edges(bool exact)
+{
+#define ME(s) (exact ? s " (exact)" : s " (legacy)")
+   /* 1. Multi-stream tail-edge CB: [CDM0, VDM0, VDM_tail] + single CB1 [VDM1].
+    *    CDM0 -> VDM0 -> VDM_tail (in-CB barrier GFX->GFX) -> CB1 (VDM1).
+    *    Also a trailing GFX->COMPUTE barrier on CB0 and pass footprints on both
+    *    VDM0 and VDM_tail. */
+   struct hk_cmd_buffer *cb0 = new_cmd();
+   struct hk_cs *cdm0 = add_stream(cb0, true);
+   cdm0->stats.cmds = 1;
+   cdm0->stats.calls = 1;
+   hk_sync_barrier(cb0, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *vdm0 = add_stream(cb0, false);
+   init_vdm_split_cs(vdm0, 5);
+   hk_sync_barrier(cb0, HK_SYNC_GFX, HK_SYNC_GFX);
+   struct hk_cs *vdm_tail = add_stream(cb0, false);
+   init_vdm_split_cs(vdm_tail, 10);
+   /* Footprints: one for vdm0 (prefix), one for vdm_tail (packed). */
+   struct hk_sync_pass_record fp0 = {
+      .fp = {.image = (const struct vk_image *)images[0], .layer1 = 1, .cx1 = 4, .cy1 = 4},
+      .first = vdm0,
+      .last = vdm0,
+   };
+   struct hk_sync_pass_record fp_tail = {
+      .fp = {.image = (const struct vk_image *)images[1], .layer1 = 1, .cx1 = 4, .cy1 = 4},
+      .first = vdm_tail,
+      .last = vdm_tail,
+   };
+   util_dynarray_append(&cb0->sync_pass_records, fp0);
+   util_dynarray_append(&cb0->sync_pass_records, fp_tail);
+   /* Also add a COMPUTE barrier referencing cdm0 (in prefix) to verify
+    * carry_in_slice_req preserves it across the split. */
+   hk_sync_barrier(cb0, HK_SYNC_COMPUTE, HK_SYNC_XFER);
+   cb0->render_pack.tail = true;
+   gbuffer(&cb0->render_pack.tail_pass);
+   set_terminate(cb0);
+
+   const struct hk_cs *pre = NULL, *post = NULL;
+   bool multi = false;
+   T(ME("multi-stream CB is refused by single-VDM hk_render_pack_member"),
+     !hk_render_pack_member(cb0));
+   const struct hk_cs *tail_edge =
+      hk_render_pack_edge_streams(cb0, true, &pre, &post, &multi);
+   T(ME("multi-stream tail edge locates final VDM with multi=true"),
+     tail_edge == vdm_tail && pre == NULL && post == NULL && multi);
+
+   /* Build prefix slice [cdm0, vdm0] + packet(vdm_tail + cb1) + consumer cb2. */
+   struct hk_cmd_buffer *cb1 = split(20);
+   struct hk_cmd_buffer *cb2 = new_cmd();
+   hk_sync_barrier(cb2, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+   struct hk_cs *cdm2 = add_stream(cb2, true);
+   cdm2->stats.cmds = 1;
+   struct hk_cmd_buffer *cb_xfer = new_cmd();
+   struct hk_cs *xfer_cs = add_stream(cb_xfer, true);
+   xfer_cs->sync.kind = HK_SYNC_XFER;
+   xfer_cs->stats.cmds = 1;
+
+   struct hk_cmd_buffer *prefix = new_cmd();
+   struct hk_cs *prefix_cs = test_alloc(2 * sizeof(struct hk_cs));
+   unsigned n_pref = hk_render_pack_build_slice(
+      prefix, prefix_cs, cb0, cdm0, vdm0, false, true, NULL, NULL);
+   T(ME("prefix slice copies [cdm0, vdm0] and keeps only vdm0 footprint"),
+     n_pref == 2 &&
+        util_dynarray_num_elements(&prefix->sync_pass_records,
+                                   struct hk_sync_pass_record) == 1 &&
+        util_dynarray_element(&prefix->sync_pass_records,
+                              struct hk_sync_pass_record, 0)->first == &prefix_cs[1]);
+
+   struct hk_cmd_buffer *pkt = new_cmd();
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   util_dynarray_init(&pcs->render_resources, NULL);
+   struct hk_cmd_buffer *pair[] = {cb0, cb1};
+   hk_render_pack_init(pkt, pcs, pair, 2);
+   uint8_t preceding = 0;
+   T(ME("tail-edge packet add succeeds and keeps only vdm_tail footprint"),
+     hk_render_pack_add(pkt, pcs, cb0, vdm_tail, true, false, &preceding) &&
+        hk_render_pack_add(pkt, pcs, cb1, first_cs(cb1), false, true, &preceding) &&
+        pcs->stats.cmds == 30 &&
+        pcs->addr == vdm_tail->addr &&
+        util_dynarray_num_elements(&pkt->sync_pass_records,
+                                   struct hk_sync_pass_record) == 1);
+   hk_render_pack_finish(pkt, pcs);
+
+   struct hk_cmd_buffer *sub1[] = {prefix, pkt, cb2, cb_xfer};
+   T(ME("tail-edge submission resolves cleanly"),
+     hk_sync_resolve_submit(new_queue(exact), sub1, 4, false, false, 0, NULL));
+   /* pkt must wait on prefix vdm0 (from vdm_tail->sync.dep[VDM].cut == vdm0). */
+   T(ME("tail-edge packet waits on prefix VDM cut"),
+     wait_of(pcs, HK_SYNC_VDM, 0, exact) == prefix_cs[1].sync.resolved.index);
+   /* cb2 (COMPUTE) must wait on pkt (VDM). */
+   T(ME("later compute waits on tail-edge packet"),
+     wait_of(cdm2, HK_SYNC_VDM, 0, exact) == pcs->sync.resolved.index);
+   /* cb_xfer (XFER) must still wait on prefix cdm0 (carried via prefix req cut). */
+   T(ME("later xfer still waits on prefix cdm0 cut"),
+     wait_of(xfer_cs, HK_SYNC_CDM, 0, exact) == prefix_cs[0].sync.resolved.index);
+
+   /* 2. Multi-stream head-edge CB: single CBa [VDMa] + multi CBb [VDM_head, CDM_post_api, VDM_b1]. */
+   struct hk_cmd_buffer *cba = split(12);
+   struct hk_cmd_buffer *cbb = new_cmd();
+   struct hk_cs *vdm_head = add_stream(cbb, false);
+   init_vdm_split_cs(vdm_head, 15);
+   hk_sync_barrier(cbb, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+   struct hk_cs *cdm_b = add_stream(cbb, true);
+   cdm_b->stats.cmds = 1;
+   cdm_b->stats.calls = 1;
+   hk_sync_barrier(cbb, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *vdm_b1 = add_stream(cbb, false);
+   init_vdm_split_cs(vdm_b1, 7);
+   hk_sync_barrier(cbb, HK_SYNC_GFX, HK_SYNC_XFER);
+   cbb->render_pack.head = true;
+   gbuffer(&cbb->render_pack.head_pass);
+
+   const struct hk_cs *head_edge =
+      hk_render_pack_edge_streams(cbb, false, &pre, &post, &multi);
+   T(ME("multi-stream head edge locates opening VDM with multi=true"),
+     head_edge == vdm_head && pre == NULL && post == NULL && multi);
+
+   struct hk_cmd_buffer *pkt2 = new_cmd();
+   struct hk_cs *pcs2 = test_alloc(sizeof(*pcs2));
+   util_dynarray_init(&pcs2->render_resources, NULL);
+   struct hk_cmd_buffer *pair2[] = {cba, cbb};
+   hk_render_pack_init(pkt2, pcs2, pair2, 2);
+   preceding = 0;
+   T(ME("head-edge packet add does not steal suffix tail req"),
+     hk_render_pack_add(pkt2, pcs2, cba, first_cs(cba), true, false, &preceding) &&
+        hk_render_pack_add(pkt2, pcs2, cbb, vdm_head, false, true, &preceding) &&
+        pkt2->sync.req[util_logbase2(HK_SYNC_XFER)][HK_SYNC_VDM].cut == NULL);
+   hk_render_pack_finish(pkt2, pcs2);
+
+   struct hk_cmd_buffer *suffix = new_cmd();
+   struct hk_cs *suffix_cs = test_alloc(2 * sizeof(struct hk_cs));
+   unsigned n_suf = hk_render_pack_build_slice(
+      suffix, suffix_cs, cbb, cdm_b, vdm_b1, true, false, vdm_head, NULL);
+   T(ME("suffix slice copies [cdm_b, vdm_b1] and owns cbb tail req"),
+     n_suf == 2 &&
+        suffix->sync.req[util_logbase2(HK_SYNC_XFER)][HK_SYNC_VDM].cut ==
+           &suffix_cs[1]);
+
+   struct hk_cmd_buffer *cb_after = new_cmd();
+   struct hk_cs *after_xfer = add_stream(cb_after, true);
+   after_xfer->sync.kind = HK_SYNC_XFER;
+   after_xfer->stats.cmds = 1;
+
+   struct hk_cmd_buffer *sub2[] = {pkt2, suffix, cb_after};
+   T(ME("head-edge submission resolves cleanly"),
+     hk_sync_resolve_submit(new_queue(exact), sub2, 3, false, false, 0, NULL));
+   /* suffix cdm_b had cut == vdm_head -> must wait on pkt2! */
+   T(ME("suffix compute waits on head-edge packet"),
+     wait_of(&suffix_cs[0], HK_SYNC_VDM, 0, exact) == pcs2->sync.resolved.index);
+   /* suffix vdm_b1 had cut == cdm_b -> must wait on suffix cdm_b! */
+   T(ME("suffix second VDM waits on suffix compute"),
+     wait_of(&suffix_cs[1], HK_SYNC_CDM, 0, exact) ==
+        suffix_cs[0].sync.resolved.index);
+   /* cb_after (XFER) must wait on suffix vdm_b1 (not prematurely on pkt2). */
+   T(ME("post-suffix xfer waits on suffix vdm_b1"),
+     wait_of(after_xfer, HK_SYNC_VDM, 0, exact) ==
+        suffix_cs[1].sync.resolved.index);
+
+   /* 3. [VDM_head, CDM_api] CB: single VDM with trailing API compute fails
+    *    single-VDM member check, but succeeds as head-edge with multi=true! */
+   struct hk_cmd_buffer *cb_vc = new_cmd();
+   struct hk_cs *vc_vdm = add_stream(cb_vc, false);
+   init_vdm_split_cs(vc_vdm, 6);
+   struct hk_cs *vc_cdm = add_stream(cb_vc, true);
+   vc_cdm->stats.cmds = 1;
+   vc_cdm->stats.calls = 1;
+   T(ME("[VDM, API CDM] refused as single-VDM member"),
+     !hk_render_pack_member(cb_vc));
+   T(ME("[VDM, API CDM] accepted as multi-stream head edge"),
+     hk_render_pack_edge_streams(cb_vc, false, &pre, &post, &multi) == vc_vdm &&
+        pre == NULL && post == NULL && multi);
+   T(ME("[VDM, API CDM] refused as tail edge (API CDM follows VDM)"),
+     !hk_render_pack_edge_streams(cb_vc, true, &pre, &post, &multi));
+
+   /* 4. Chained multi-stream CB: [VDM_h, CDM_mid, VDM_t] has BOTH a valid
+    *    head edge (VDM_h) and a valid tail edge (VDM_t != VDM_h)! */
+   struct hk_cmd_buffer *cb_chain = new_cmd();
+   struct hk_cs *ch_h = add_stream(cb_chain, false);
+   init_vdm_split_cs(ch_h, 4);
+   hk_sync_barrier(cb_chain, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+   struct hk_cs *ch_mid = add_stream(cb_chain, true);
+   ch_mid->stats.cmds = 1;
+   ch_mid->stats.calls = 1;
+   hk_sync_barrier(cb_chain, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *ch_t = add_stream(cb_chain, false);
+   init_vdm_split_cs(ch_t, 8);
+   cb_chain->render_pack.head = cb_chain->render_pack.tail = true;
+   gbuffer(&cb_chain->render_pack.head_pass);
+   gbuffer(&cb_chain->render_pack.tail_pass);
+   set_terminate(cb_chain);
+   T(ME("chained multi-stream CB exposes distinct head and tail edges"),
+     hk_render_pack_edge_streams(cb_chain, false, &pre, &post, &multi) == ch_h &&
+        multi &&
+        hk_render_pack_edge_streams(cb_chain, true, &pre, &post, &multi) == ch_t &&
+        multi && ch_h != ch_t);
+
+   /* End-to-end chained submission:
+    *   cb_c0 [VDM_c0_pre, VDM_c0_tail]
+    *   cb_chain [ch_h, ch_mid (COMPUTE), ch_t]
+    *   cb_c2 [VDM_c2_head, CDM_c2_suf]
+    * Splits into: prefix(c0) -> pktA(c0_tail+ch_h) -> mid(ch_mid) ->
+    *              pktB(ch_t+c2_head) -> suffix(c2_suf). */
+   {
+      struct hk_cmd_buffer *cb_c0 = new_cmd();
+      struct hk_cs *c0_p = add_stream(cb_c0, false);
+      init_vdm_split_cs(c0_p, 2);
+      hk_sync_barrier(cb_c0, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *c0_t = add_stream(cb_c0, false);
+      init_vdm_split_cs(c0_t, 3);
+      cb_c0->render_pack.tail = true;
+      gbuffer(&cb_c0->render_pack.tail_pass);
+      set_terminate(cb_c0);
+
+      struct hk_cmd_buffer *cb_c2 = new_cmd();
+      struct hk_cs *c2_h = add_stream(cb_c2, false);
+      init_vdm_split_cs(c2_h, 9);
+      hk_sync_barrier(cb_c2, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      struct hk_cs *c2_s = add_stream(cb_c2, true);
+      c2_s->stats.cmds = 1;
+      c2_s->stats.calls = 1;
+      cb_c2->render_pack.head = true;
+      gbuffer(&cb_c2->render_pack.head_pass);
+
+      struct hk_cmd_buffer *sl_pref = new_cmd();
+      struct hk_cs *sl_pref_cs = test_alloc(sizeof(struct hk_cs));
+      hk_render_pack_build_slice(sl_pref, sl_pref_cs, cb_c0, c0_p, c0_p,
+                                 false, true, NULL, NULL);
+
+      struct hk_cmd_buffer *pktA = new_cmd();
+      struct hk_cs *pcsA = test_alloc(sizeof(*pcsA));
+      util_dynarray_init(&pcsA->render_resources, NULL);
+      struct hk_cmd_buffer *mA[] = {cb_c0, cb_chain};
+      hk_render_pack_init(pktA, pcsA, mA, 2);
+      uint8_t precA = 0;
+      T(ME("chained pktA add succeeds"),
+        hk_render_pack_add(pktA, pcsA, cb_c0, c0_t, true, false, &precA) &&
+           hk_render_pack_add(pktA, pcsA, cb_chain, ch_h, false, true, &precA) &&
+           pcsA->stats.cmds == 7);
+      hk_render_pack_finish(pktA, pcsA);
+
+      struct hk_cmd_buffer *sl_mid = new_cmd();
+      struct hk_cs *sl_mid_cs = test_alloc(sizeof(struct hk_cs));
+      hk_render_pack_build_slice(sl_mid, sl_mid_cs, cb_chain, ch_mid, ch_mid,
+                                 false, true, ch_h, NULL);
+
+      struct hk_cmd_buffer *pktB = new_cmd();
+      struct hk_cs *pcsB = test_alloc(sizeof(*pcsB));
+      util_dynarray_init(&pcsB->render_resources, NULL);
+      struct hk_cmd_buffer *mB[] = {cb_chain, cb_c2};
+      hk_render_pack_init(pktB, pcsB, mB, 2);
+      uint8_t precB = 0;
+      T(ME("chained pktB add succeeds"),
+        hk_render_pack_add(pktB, pcsB, cb_chain, ch_t, true, false, &precB) &&
+           hk_render_pack_add(pktB, pcsB, cb_c2, c2_h, false, true, &precB) &&
+           pcsB->stats.cmds == 17);
+      hk_render_pack_finish(pktB, pcsB);
+
+      struct hk_cmd_buffer *sl_suf = new_cmd();
+      struct hk_cs *sl_suf_cs = test_alloc(sizeof(struct hk_cs));
+      hk_render_pack_build_slice(sl_suf, sl_suf_cs, cb_c2, c2_s, c2_s,
+                                 true, false, c2_h, NULL);
+
+      struct hk_cmd_buffer *sub_chain[] = {sl_pref, pktA, sl_mid, pktB, sl_suf};
+      T(ME("chained multi->multi->multi submission resolves"),
+        hk_sync_resolve_submit(new_queue(exact), sub_chain, 5, false, false,
+                               0, NULL));
+      T(ME("chained pktA waits on prefix VDM"),
+        wait_of(pcsA, HK_SYNC_VDM, 0, exact) == sl_pref_cs->sync.resolved.index);
+      T(ME("chained middle compute waits on pktA"),
+        wait_of(sl_mid_cs, HK_SYNC_VDM, 0, exact) == pcsA->sync.resolved.index);
+      T(ME("chained pktB waits on middle compute"),
+        wait_of(pcsB, HK_SYNC_CDM, 0, exact) == sl_mid_cs->sync.resolved.index);
+      T(ME("chained suffix compute waits on pktB"),
+        wait_of(sl_suf_cs, HK_SYNC_VDM, 0, exact) == pcsB->sync.resolved.index);
+   }
+
+   /* 5. Negative controls: MUST REFUSE! */
+   /* 5a. Two leading CDMs cannot be a head edge. */
+   struct hk_cmd_buffer *cb_2pre = new_cmd();
+   add_stream(cb_2pre, true)->stats.cmds = 1;
+   add_stream(cb_2pre, true)->stats.cmds = 1;
+   struct hk_cs *v_2pre = add_stream(cb_2pre, false);
+   init_vdm_split_cs(v_2pre, 5);
+   T(ME("two leading CDMs refused as head edge"),
+     !hk_render_pack_edge_streams(cb_2pre, false, &pre, &post, &multi));
+   T(ME("two leading CDMs accepted as tail edge (prefix slice)"),
+     hk_render_pack_edge_streams(cb_2pre, true, &pre, &post, &multi) == v_2pre &&
+        multi);
+
+   /* 5b. Straddling sync_pass_record refuses both head and tail edges. */
+   struct hk_cmd_buffer *cb_straddle = new_cmd();
+   struct hk_cs *st0 = add_stream(cb_straddle, false);
+   init_vdm_split_cs(st0, 3);
+   struct hk_cs *st1 = add_stream(cb_straddle, false);
+   init_vdm_split_cs(st1, 3);
+   struct hk_sync_pass_record straddle_rec = {.first = st0, .last = st1};
+   util_dynarray_append(&cb_straddle->sync_pass_records, straddle_rec);
+   T(ME("straddling pass record refuses head edge"),
+     !hk_render_pack_edge_streams(cb_straddle, false, &pre, &post, &multi));
+   T(ME("straddling pass record refuses tail edge"),
+     !hk_render_pack_edge_streams(cb_straddle, true, &pre, &post, &multi));
+
+   /* 5c. Events / heap / query reset refuse multi-stream edges. */
+   cb_chain->state.uses_events = true;
+   T(ME("uses_events refuses multi-stream tail edge"),
+     !hk_render_pack_edge_streams(cb_chain, true, &pre, &post, &multi));
+   T(ME("uses_events refuses multi-stream head edge"),
+     !hk_render_pack_edge_streams(cb_chain, false, &pre, &post, &multi));
+   cb_chain->state.uses_events = false;
+
+   /* 5d. Zero-kind cut into prefix refuses tail edge. */
+   ch_mid->sync.kind = 0;
+   T(ME("zero-kind cut into prefix refuses tail edge"),
+     !hk_render_pack_edge_streams(cb_chain, true, &pre, &post, &multi));
+   ch_mid->sync.kind = HK_SYNC_COMPUTE;
+#undef ME
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2222,6 +2573,8 @@ main(int argc, char **argv)
       test_shift_ub_and_mask_bounds();
       test_empty_init_and_invalid_cdm_cut();
       test_transactional_add_and_null_guards();
+      test_multi_stream_edges(false);
+      test_multi_stream_edges(true);
    }
 
    ralloc_free(test_context);
