@@ -43,6 +43,7 @@ main(void)
    CHECK(hk_compute_kick_take_due(&pending, 0, false) == 3);
    CHECK(hk_compute_kick_take_due(&pending, 0, false) == 0);
 
+   unsetenv("BRL_PACK_ATOMICS");
    unsetenv("HK_PACK_ATOMICS");
    unsetenv("AURORA_M5_PACK_ATOMICS");
    unsetenv("ASAHI_M5_PACK_ATOMICS");

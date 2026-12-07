@@ -1458,6 +1458,8 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
     * until their packets are recovered. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
+   const bool g17p_shared =
+      hk_g17p_shared_compression_eligible(dev->chip, plane, info);
    bool allow_agx3 =
       hk_m5_msaa_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_msaa_compression_eligible(dev->chip, plane, info,
@@ -1467,7 +1469,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       m5_storage ||
       hk_hal200_compression_eligible(dev->chip, dev->params.chip_id, plane,
                                      info) ||
-      hk_g17p_shared_compression_eligible(dev->chip, plane, info) ||
+      g17p_shared ||
       hk_m5_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_compression_eligible(dev->chip, plane, info);
 
@@ -1475,10 +1477,16 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
        !hk_g17p_store_class_matches(dev, info->format))
       allow_agx3 = false;
 
+   const bool allow_storage_compress =
+      m5_storage ||
+      (g17p_shared &&
+       hk_m5_shared_storage_compression_supported(dev->chip, info->format));
+
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,
-                          m5_storage ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
-                                     : info->usage,
+                          allow_storage_compress
+                             ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
+                             : info->usage,
                           info->pNext, allow_agx3, srgb_pair_views);
 }
 

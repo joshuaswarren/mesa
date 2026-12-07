@@ -1166,7 +1166,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_init;
    }
 
-   dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
+   /* Prefer BRL_PERFTEST; fall back to legacy HK_PERFTEST when unset
+    * (LEGACY-ASAHI(2027-02-28)). */
+   const char *perftest_env =
+      os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
+   dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on

@@ -1625,7 +1625,7 @@ agx_context_queue(struct agx_context *ctx)
       dev, ctx->virt_ring_idx - 1, &ctx->async_submit);
    if (ctx->queue_id == UINT32_MAX) {
       error = errno ? errno : EIO;
-      mesa_loge("asahi: no kernel queue for this context: %s",
+      mesa_loge("aurora: no kernel queue for this context: %s",
                 strerror(error));
    }
    /* The context's own queue is also sibling 0 (agx_batch_sibling_queue). */

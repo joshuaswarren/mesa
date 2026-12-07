@@ -405,6 +405,45 @@ hk_chip_shared_compression_supported(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether shader storage-image stores through a Gen10 compressed PBE
+ * descriptor are qualified to merge into compressed tiles and maintain
+ * compression metadata. Keep image creation (hk_m5_storage_compression_eligible),
+ * shared-modifier storage (hk_m5_shared_storage_compression_supported) and
+ * compute meta blits (hk_agx3_gen10_mip_blit_supported) on this single gate so
+ * they cannot drift apart. */
+static inline bool
+hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
+{
+   return agx_chip_g17_m5(chip);
+}
+
+/* Non-atomic colour swapchain/shared formats whose shader storage stores go
+ * through Gen10 compressed storage PBE on M5 while maintaining the identical
+ * single-plane AIL_LAYOUT_POLICY_M5 compressed layout for DMA-BUF sharing. */
+static inline bool
+hk_m5_shared_storage_compression_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_m5_shared_storage_compression_supported(enum agx_chip chip, VkFormat format)
+{
+   return hk_chip_supports_compressed_storage_pbe(chip) &&
+          hk_m5_shared_storage_compression_format(format);
+}
+
 /* HAL200 and M5 colour images shared through
  * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED.
  *
@@ -416,8 +455,10 @@ hk_chip_shared_compression_supported(enum agx_chip chip)
  * the same layout, and import already follows the modifier through
  * hk_map_compression(). The packets that read and write it are the ones the
  * private policy above uses for single-level colour images: the compressed
- * 2D PBE (end-of-tile stores, meta copies and uploads) and the compressed
- * texture descriptor, with clears through the metadata fast clear.
+ * 2D PBE (end-of-tile stores, meta copies and uploads, and on M5 non-atomic
+ * Gen10 compressed storage PBE stores for hk_m5_shared_storage_compression_format())
+ * and the compressed texture descriptor, with clears through the metadata fast
+ * clear.
  *
  * The shape is the private colour policy's restricted to one level, without
  * its exclusion of external memory and WSI images and without a
@@ -425,10 +466,11 @@ hk_chip_shared_compression_supported(enum agx_chip chip)
  * destination renderable, so a swapchain image written only by blits or
  * copies also takes the compressed PBE. WSI creates every swapchain image
  * with ALIAS; aliasing images of identical parameters derive the same
- * layout. Storage and host-transfer usages stay excluded. Feedback-loop
- * usage is accepted on import only (zink adds it to every imported
- * render-target dma-buf) and never chosen at allocation (hk_can_compress()
- * refuses it). hk_image.c adds the PBE store-class check.
+ * layout. Host-transfer usage stays excluded everywhere, and storage usage
+ * stays excluded outside hk_m5_shared_storage_compression_supported().
+ * Feedback-loop usage is accepted on import only (zink adds it to every
+ * imported render-target dma-buf) and never chosen at allocation
+ * (hk_can_compress() refuses it). hk_image.c adds the PBE store-class check.
  */
 static inline bool
 hk_g17p_shared_compression_shape(enum agx_chip chip, VkFormat format,
@@ -438,12 +480,15 @@ hk_g17p_shared_compression_shape(enum agx_chip chip, VkFormat format,
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_ALIAS_BIT;
-   const VkImageUsageFlags allowed_usage =
+   VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+
+   if (hk_m5_shared_storage_compression_supported(chip, format))
+      allowed_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 
    return hk_chip_shared_compression_supported(chip) &&
           type == VK_IMAGE_TYPE_2D &&
@@ -463,17 +508,6 @@ hk_g17p_shared_compression_eligible(enum agx_chip chip, unsigned plane,
           info->extent.depth == 1 && info->mipLevels == 1 &&
           info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
           info->extent.width >= 16 && info->extent.height >= 16;
-}
-
-/* Whether shader storage-image stores through a Gen10 compressed PBE
- * descriptor are qualified to merge into compressed tiles and maintain
- * compression metadata. Keep image creation (hk_m5_storage_compression_eligible)
- * and compute meta blits (hk_agx3_gen10_mip_blit_supported) on this single
- * gate so they cannot drift apart. */
-static inline bool
-hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
-{
-   return agx_chip_g17_m5(chip);
 }
 
 /* Zeroed memory reads as zero through the image's compression: zero
