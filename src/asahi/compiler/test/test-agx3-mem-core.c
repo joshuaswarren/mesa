@@ -557,6 +557,62 @@ main(void)
       }
    }
 
+   /* AGX3B stdev encodes four-half-aligned uniform bases across u0..u508
+    * (agx3b_tables.txt group 819: 32[2+7]>2.0) and rejects unaligned or
+    * out-of-range uniform bases. */
+   {
+      static const uint16_t valid_bases[] = {0, 252, 256, 384, 508};
+      for (size_t bi = 0; bi < sizeof(valid_bases) / sizeof(valid_bases[0]); ++bi) {
+         struct agx3_mem_desc d = {
+            .data = 4,
+            .width = AGX3_MEM_W32,
+            .mask = 1,
+            .base_is_uniform = true,
+            .base = valid_bases[bi],
+            .idx_kind = AGX3_MEM_IDX_IMM,
+            .byte_off = 0,
+         };
+         uint8_t out[AGX3_MEM_MAX_LENGTH], len = 0;
+         if (!agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3B, &d, out, &len) ||
+             len != 14) {
+            fprintf(stderr, "FAIL AGX3B stdev high uniform base u%u\n",
+                    valid_bases[bi]);
+            fail++;
+            continue;
+         }
+         const uint16_t word2 = (uint16_t)out[4] | ((uint16_t)out[5] << 8);
+         const uint16_t encoded_base = (word2 & 0x7fu) << 2;
+         if (encoded_base != valid_bases[bi]) {
+            fprintf(stderr, "FAIL AGX3B stdev base bits: got u%u want u%u\n",
+                    encoded_base, valid_bases[bi]);
+            fail++;
+         } else {
+            pass++;
+         }
+      }
+
+      static const uint16_t invalid_bases[] = {2, 254, 258, 510, 512};
+      for (size_t bi = 0; bi < sizeof(invalid_bases) / sizeof(invalid_bases[0]); ++bi) {
+         struct agx3_mem_desc d = {
+            .data = 4,
+            .width = AGX3_MEM_W32,
+            .mask = 1,
+            .base_is_uniform = true,
+            .base = invalid_bases[bi],
+            .idx_kind = AGX3_MEM_IDX_IMM,
+            .byte_off = 0,
+         };
+         uint8_t out[AGX3_MEM_MAX_LENGTH], len = 0;
+         if (agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3B, &d, out, &len)) {
+            fprintf(stderr, "FAIL AGX3B stdev accepted invalid uniform base u%u\n",
+                    invalid_bases[bi]);
+            fail++;
+         } else {
+            pass++;
+         }
+      }
+   }
+
    if (fail) {
       fprintf(stderr, "agx3_mem_core: %u of %zu failed\n", fail, mem_vec_count);
       return 1;

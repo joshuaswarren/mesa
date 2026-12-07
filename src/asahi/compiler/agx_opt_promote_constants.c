@@ -534,12 +534,21 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
                                        block_in_loop);
 }
 
-/* The late M5 round promotes only float constants that M5 constant
+/* The late AGX3 round promotes only float constants that AGX3 constant
  * materialization left in GPRs for native uniform-operand forms. */
 static bool
-late_m5_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
-                  unsigned uniform, enum agx_size size)
+late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
+                    unsigned uniform, enum agx_size size, bool block_in_loop)
 {
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
+         return false;
+      return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
+              I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
+              I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA) &&
+             agx3b_float_accepts_uniform(ctx, I, s, uniform, size);
+   }
+
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
            I->op == AGX_OPCODE_FFMA) &&
           agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size);
@@ -557,6 +566,12 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    /* Set of SSA indices that map to immediate values */
    BITSET_WORD *is_immediate = BITSET_RZALLOC(memctx, ctx->alloc);
 
+   const unsigned max_uniforms =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            ctx->stage == MESA_SHADER_FRAGMENT
+         ? AGX3_FRAGMENT_UNIFORM_END
+         : AGX_NUM_UNIFORMS;
+
    /* Probe uniform acceptance where the first promoted constant will land:
     * the range starts 32-bit aligned on AGX3, and aligned f32 operands
     * (FFMA, FADD, FMUL, FCMPSEL) refuse an odd index. Probing the raw count
@@ -566,7 +581,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2
          ? ALIGN_POT(ctx->out->push_count, 2)
          : ctx->out->push_count;
-   if (late_m5_float && probe_uniform >= 512 && ctx->out->rodata.size_16 >= 2)
+   if (late_m5_float && probe_uniform >= max_uniforms &&
+       ctx->out->rodata.size_16 >= 2)
       probe_uniform = ctx->out->rodata.base_uniform;
    const unsigned pair_probe =
       late_m5_float && ctx->out->rodata.size_16 >= 2 && probe_uniform > 508
@@ -600,7 +616,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
             agx_foreach_ssa_src(I, s) {
                if (BITSET_TEST(is_immediate, I->src[s].value) &&
-                   late_m5_float_use(ctx, I, s, probe_uniform, I->src[s].size))
+                   late_agx3_float_use(ctx, I, s, probe_uniform, I->src[s].size,
+                                       block_in_loop))
                   record_use(memctx, constants, values[I->src[s].value],
                              I->src[s].size, weight);
             }
@@ -753,12 +770,6 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
     */
    qsort(flat, flat_count, sizeof(*flat), priority_compare);
 
-   const unsigned max_uniforms =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            ctx->stage == MESA_SHADER_FRAGMENT
-         ? AGX3_FRAGMENT_UNIFORM_END
-         : AGX_NUM_UNIFORMS;
-
    /* Promote as many constants as we can */
    bool has_rodata = late_m5_float && ctx->out->rodata.size_16;
    for (unsigned i = 0; i < flat_count; ++i) {
@@ -902,7 +913,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                struct constant_info *info =
                   _mesa_hash_table_u64_search(constants, values[I->src[s].value]);
                if (info && info->promoted &&
-                   late_m5_float_use(ctx, I, s, info->uniform, I->src[s].size))
+                   late_agx3_float_use(ctx, I, s, info->uniform, I->src[s].size,
+                                       block_in_loop))
                   agx_replace_src(I, s,
                                   agx_uniform(info->uniform, I->src[s].size));
             }
@@ -1152,20 +1164,21 @@ agx_opt_promote_constants(agx_context *ctx)
 }
 
 /*
- * M5 constant materialization (agx_materialize_agx3_alu_constants) runs after
- * the ordinary round and moves immediates that no M5 form can read into GPRs,
- * e.g. the 0.25 multiplicand of Minecraft's RGSS fma(x, 0.25, -y). Apple keeps
- * such constants in uniforms. Promote those feeding a native M5 float
- * uniform-operand form, appending to the ordinary round's constant range so
- * the program keeps one contiguous rodata upload.
+ * AGX3 constant materialization (agx_materialize_agx3_alu_constants) runs after
+ * the ordinary round and moves immediates that no native form can read into
+ * GPRs, e.g. the 0.25 multiplicand of Minecraft's RGSS fma(x, 0.25, -y). Apple
+ * keeps such constants in uniforms. Promote those feeding a native AGX3B/AGX3C
+ * float uniform-operand form, appending to the ordinary round's constant range
+ * so the program keeps one contiguous rodata upload.
  */
 void
 agx_opt_promote_m5_float_constants(agx_context *ctx)
 {
    const struct agx_rodata *rodata = &ctx->out->rodata;
    if (ctx->is_preamble ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       (ctx->key->g17p_rodata_hint && ctx->key->g17p_rodata_hint_size_16) ||
+       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
+       ctx->key->g17p_rodata_hint ||
        (rodata->size_16 &&
         ctx->out->push_count != rodata->base_uniform + rodata->size_16))
       return;

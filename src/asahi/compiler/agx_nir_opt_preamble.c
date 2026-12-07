@@ -670,11 +670,11 @@ agx3c_handle_expr_can_move_to_preamble(nir_def *def, unsigned depth)
 }
 
 static bool
-agx3c_zero_hi_pack_has_direct_uniform_use(const nir_def *def,
-                                          mesa_shader_stage stage)
+agx3_zero_hi_pack_has_direct_uniform_use(const nir_def *def,
+                                         mesa_shader_stage stage, bool agx3b)
 {
    const bool sample_uniform_stage =
-      stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE;
+      agx3b || stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE;
 
    nir_foreach_use(use, def) {
       nir_instr *parent = nir_src_use_instr(use);
@@ -715,6 +715,12 @@ agx3c_zero_hi_pack_has_direct_uniform_use(const nir_def *def,
          if (p >= 0 &&
              agx3c_handle_expr_can_move_to_preamble(tex->src[p].src.ssa, 0))
             return true;
+         if (agx3b && st == nir_tex_src_texture_offset &&
+             tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
+             (p < 0 ||
+              nir_def_instr(tex->src[p].src.ssa)->type ==
+                 nir_instr_type_load_const))
+            return true;
       }
    }
 
@@ -722,7 +728,7 @@ agx3c_zero_hi_pack_has_direct_uniform_use(const nir_def *def,
 }
 
 static bool
-agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
+agx3_avoid_zero_hi_pack_impl(const nir_instr *instr, bool agx3b)
 {
    if (instr->type != nir_instr_type_alu)
       return false;
@@ -732,8 +738,21 @@ agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
       return false;
 
    const nir_function_impl *impl = nir_cf_node_get_function(&instr->block->cf_node);
-   return !agx3c_zero_hi_pack_has_direct_uniform_use(&alu->def,
-                                                     impl->function->shader->info.stage);
+   return !agx3_zero_hi_pack_has_direct_uniform_use(
+      &alu->def, impl->function->shader->info.stage, agx3b);
+}
+
+static bool
+agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
+{
+   return agx3_avoid_zero_hi_pack_impl(instr, false);
+}
+
+static bool
+agx3b_avoid_instr(const nir_instr *instr, const void *data)
+{
+   return keep_half_loop_operand_in_registers(instr, data) ||
+          agx3_avoid_zero_hi_pack_impl(instr, true);
 }
 
 static const nir_opt_preamble_options preamble_options = {
@@ -1259,7 +1278,8 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
    const bool agx3b = g17p && !agx3c;
    struct set *branches = NULL;
    if (agx3b) {
-      options.avoid_instr_cb = keep_half_loop_operand_in_registers;
+      nir_divergence_analysis(nir);
+      options.avoid_instr_cb = agx3b_avoid_instr;
       branches = surviving_branches(nir, &options, sizes, flatten);
       options.cb_data = branches;
    } else if (agx3c) {

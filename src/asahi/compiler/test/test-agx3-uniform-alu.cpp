@@ -3281,3 +3281,89 @@ TEST(AGX3UniformALU, AGX3BMultiBlockTexturePublicationFusion)
    EXPECT_TRUE(agx_is_null(pub->src[1]));
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
+{
+   /* 1. AGX3B accepts four-half-aligned u0..u508 uniform bases for
+    *    DEVICE_LOAD, DEVICE_STORE, and ATOMIC; rejects unaligned or >508. */
+   for (unsigned u : {0u, 252u, 256u, 384u, 508u}) {
+      EXPECT_TRUE(agx_instr_accepts_uniform(
+         AGX_ISA_ENCODING_AGX3B, AGX_OPCODE_DEVICE_LOAD, 0, u, AGX_SIZE_64));
+      EXPECT_TRUE(agx_instr_accepts_uniform(
+         AGX_ISA_ENCODING_AGX3B, AGX_OPCODE_DEVICE_STORE, 1, u, AGX_SIZE_64));
+      EXPECT_TRUE(agx_instr_accepts_uniform(
+         AGX_ISA_ENCODING_AGX3B, AGX_OPCODE_ATOMIC, 1, u, AGX_SIZE_64));
+   }
+   for (unsigned u : {2u, 254u, 258u, 510u, 512u}) {
+      EXPECT_FALSE(agx_instr_accepts_uniform(
+         AGX_ISA_ENCODING_AGX3B, AGX_OPCODE_DEVICE_STORE, 1, u, AGX_SIZE_64));
+      EXPECT_FALSE(agx_instr_accepts_uniform(
+         AGX_ISA_ENCODING_AGX3B, AGX_OPCODE_ATOMIC, 1, u, AGX_SIZE_64));
+   }
+
+   /* 2. Late AGX3B float promotion appends post-materialization float
+    *    constants into contiguous rodata while retaining at least one GPR
+    *    operand per instruction (agx3_uniform_alu legality). */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_mov_imm(b, 32, fui(0.25f));
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c1);
+      agx_opt_promote_constants(b->shader);
+      ASSERT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
+      ASSERT_EQ(mul->src[1].value, 16u);
+
+      /* Simulate post-materialization float immediates. */
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c2);
+      agx_index c3 = agx_mov_imm(b, 32, fui(0.75f));
+      agx_index c4 = agx_mov_imm(b, 32, fui(0.5f));
+      agx_instr *both_const =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), c3, c4);
+
+      agx_opt_promote_m5_float_constants(b->shader);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 18u);
+      EXPECT_EQ(b->shader->out->rodata.base_uniform, 16u);
+      /* All-constant FADD must keep at least one GPR operand. */
+      EXPECT_TRUE(both_const->src[0].type == AGX_INDEX_NORMAL ||
+                  both_const->src[1].type == AGX_INDEX_NORMAL);
+      ralloc_free(mem);
+   }
+
+   /* 3. g17p_rodata_hint suppresses late AGX3B float promotion so split
+    *    inline-blend recompiles never alter the main rodata layout. */
+   {
+      void *mem = ralloc_context(NULL);
+      uint16_t hint_tbl[2] = {0, 0};
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.promote_constants = true;
+      key.g17p_rodata_hint = hint_tbl;
+      key.g17p_rodata_hint_base = 16;
+      key.g17p_rodata_hint_size_16 = 2;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c = agx_mov_imm(b, 32, fui(0.375f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c);
+      agx_opt_promote_m5_float_constants(b->shader);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
+      ralloc_free(mem);
+   }
+}

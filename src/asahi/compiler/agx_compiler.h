@@ -1377,6 +1377,13 @@ bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
 
+/* Whether replacing source s of an AGX3B main-program float ALU op with
+ * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode /
+ * agx3_uniform_half_encode). */
+bool agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                 unsigned s, unsigned uniform,
+                                 enum agx_size size);
+
 /* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
  * (agx3_isel_encode). */
 bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
