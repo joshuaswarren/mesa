@@ -533,7 +533,11 @@ if with_tests
           idep_libagx_shaders_h, idep_agx_pack,
           idep_vulkan_runtime_headers, idep_vulkan_util_headers,
         ],
-        link_args : [ld_args_gc_sections],
+        link_args : [
+          ld_args_gc_sections,
+          cc.get_supported_link_arguments('-fno-lto'),
+          '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+        ],
         gnu_symbol_visibility : 'hidden',
       ),
       suite : ['asahi'],
@@ -2390,6 +2394,17 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_render_pack_slice_oom', executable('hk_render_pack_slice_oom_test',
+    files('tests/test-hk-render-pack-slice-oom.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=util_dynarray_grow_bytes_slow',
+      '-Wl,--wrap=util_flush_range_no_fence',
+      '-Wl,--wrap=util_post_flush_fence']),
     timeout : 30, suite : ['asahi'])
 endif
 

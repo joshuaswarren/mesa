@@ -77,8 +77,8 @@ void agx_mesh_spill_claim(nir_builder *b, unsigned root_B, unsigned word_B,
 void agx_mesh_spill_store(nir_builder *b, const struct agx_mesh_spill *spill,
                           nir_def *value, nir_def *offset, unsigned align);
 void agx_mesh_spill_return(nir_builder *b, const struct agx_mesh_spill *spill,
-                           unsigned lanes, const unsigned (*ranges)[2],
-                           unsigned count);
+                           unsigned lanes, const unsigned (*ranges)[3],
+                           unsigned count, bool release);
 
 
 

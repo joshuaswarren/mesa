@@ -755,9 +755,12 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
  * heavily is slow on this GPU. R16F (bit 2) is a separate class and keeps
  * compressing. */
 #define HK_M5_STORAGE_R16 (1u << 10)
+/* Single-level, page-aligned 2D arrays and cube maps (1-8 byte texels,
+ * <= HK_M5_STORE_MAX_SLICES layers) with Gen10 compressed storage PBE. */
+#define HK_M5_STORAGE_LAYERED (1u << 15)
 
-/* Every M5 storage compression class (bits 0-14), less R16. */
-#define HK_M5_STORAGE_COMPRESSION_DEFAULT (0x7fffu & ~HK_M5_STORAGE_R16)
+/* Every M5 storage compression class (bits 0-15), less R16. */
+#define HK_M5_STORAGE_COMPRESSION_DEFAULT (0xffffu & ~HK_M5_STORAGE_R16)
 
 /* M5 lossless compression of depth attachments.
  *

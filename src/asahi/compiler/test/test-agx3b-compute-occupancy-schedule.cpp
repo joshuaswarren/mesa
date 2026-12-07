@@ -1152,6 +1152,139 @@ TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
    ralloc_free(b.shader);
 }
 
+TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
+{
+   /* The 184-half (576-thread) to 160-half (640-thread) occupancy step spans
+    * 24 halves. A non-spilling texture-sampling compute shader landing in
+    * 177..184 halves must still retry under remat_cap = 160 and reach <= 160
+    * halves with zero scratch. */
+   auto compile = [](bool with_tex, struct agx_shader_info *info_out) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_tier_lift_184_160");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base_addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      std::vector<nir_def *> live;
+      for (unsigned i = 0; i < 62; ++i) {
+         nir_def *off = nir_imul_imm(&b, nir_iadd_imm(&b, tid, i * 17), 4);
+         nir_def *ld = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, base_addr, nir_u2u64(&b, off)));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
+         live.push_back(ld);
+      }
+
+      nir_def *consts[18];
+      for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+         consts[k] = nir_imm_int(&b, 0x3f800123u + k * 0x101u);
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_variable *iter_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_def *init_acc = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
+         init_acc = nir_ffma(&b, init_acc, consts[k], live[k]);
+      nir_store_var(&b, acc_var, init_acc, 1);
+      nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iter_var);
+         nir_push_if(&b, nir_uge(&b, i, count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *acc = nir_load_var(&b, acc_var);
+         if (with_tex) {
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+            tex->op = nir_texop_txf;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
+                                              nir_vec2(&b, tid, i));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            nir_def *s0 = nir_fadd(&b, nir_channel(&b, &tex->def, 0),
+                                   nir_channel(&b, &tex->def, 1));
+            nir_def *s1 = nir_fadd(&b, nir_channel(&b, &tex->def, 2),
+                                   nir_channel(&b, &tex->def, 3));
+            acc = nir_fadd(&b, acc, nir_fadd(&b, s0, s1));
+         } else {
+            nir_def *off = nir_imul_imm(&b, nir_iadd(&b, tid, i), 16);
+            nir_def *vec = nir_load_global(
+               &b, 4, 32, nir_iadd(&b, base_addr, nir_u2u64(&b, off)));
+            nir_intrinsic_set_align(nir_def_as_intrinsic(vec), 16, 0);
+            nir_intrinsic_set_access(nir_def_as_intrinsic(vec),
+                                       ACCESS_NON_WRITEABLE);
+            nir_def *s0 = nir_fadd(&b, nir_channel(&b, vec, 0),
+                                   nir_channel(&b, vec, 1));
+            nir_def *s1 = nir_fadd(&b, nir_channel(&b, vec, 2),
+                                   nir_channel(&b, vec, 3));
+            acc = nir_fadd(&b, acc, nir_fadd(&b, s0, s1));
+         }
+         for (unsigned k = 0; k < live.size(); ++k) {
+            if (k < ARRAY_SIZE(consts))
+               acc = nir_ffma(&b, acc, consts[k], live[k]);
+            else
+               acc = nir_fadd(&b, acc, live[k]);
+         }
+         for (unsigned pass = 0; pass < 10; ++pass) {
+            for (unsigned k = 0; k < live.size(); ++k)
+               acc = nir_ffma(&b, acc, live[k], live[(k + pass + 1) % live.size()]);
+         }
+         nir_store_var(&b, acc_var, acc, 1);
+         nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *res = nir_load_var(&b, acc_var);
+      for (unsigned k = 0; k < live.size(); ++k) {
+         if (k < ARRAY_SIZE(consts))
+            res = nir_ffma(&b, res, consts[k], live[k]);
+         else
+            res = nir_fadd(&b, res, live[k]);
+      }
+
+      nir_def *dst =
+         nir_iadd(&b, base_addr, nir_u2u64(&b, nir_imul_imm(&b, tid, 4)));
+      nir_intrinsic_instr *st = nir_store_global(&b, res, dst);
+      nir_intrinsic_set_align(st, 4, 0);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      *info_out = part.info;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return ok;
+   };
+
+   struct agx_shader_info tex_info = {};
+   ASSERT_TRUE(compile(true, &tex_info));
+   EXPECT_GT(tex_info.stats.texture_operations, 0u);
+   EXPECT_EQ(tex_info.stats.spills, 0u);
+   EXPECT_EQ(tex_info.stats.fills, 0u);
+   EXPECT_EQ(tex_info.scratch_size, 0u);
+   EXPECT_LE(tex_info.nr_gprs, 160u);
+
+   struct agx_shader_info buf_info = {};
+   ASSERT_TRUE(compile(false, &buf_info));
+   EXPECT_EQ(buf_info.stats.texture_operations, 0u);
+   EXPECT_GT(buf_info.nr_gprs, 176u);
+}
+
 TEST_F(Agx3bComputeOccupancySchedule, M5NonMatmadLoopKeepsZeroGrowthLoadIlp)
 {
    /* When a full-budget AGX3C (M5) compute shader exceeds budget - slack

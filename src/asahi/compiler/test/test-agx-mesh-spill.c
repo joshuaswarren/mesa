@@ -9,7 +9,8 @@
  * compile. With a spill pool (agx_mesh_spill_claim()) the outputs stay in
  * device memory until the API body ends. Check that the G17P and M5 lowerings
  * take that form exactly when the two do not fit together, size the slot as
- * the output arena, and keep threadgroup memory within 32 KiB. */
+ * the output arena, and keep threadgroup memory within 32 KiB; and that G17P
+ * keeps part of an arena too large on its own in the slot for the export. */
 
 #undef NDEBUG
 #include "agx_compile.h"
@@ -160,12 +161,35 @@ main(void)
       assert(spill_B == 0 && n.xchg == 0 && n.global_loads == 0);
       assert(tg_B == 1024 + ALIGN_POT(ALIGN_POT(192, 16) + 16 + 8 * 256, 64));
 
-      /* 4. Outputs that alone fill threadgroup memory (seven user vec4s and
-       * the position at 256 vertices is exactly the API's 32 KiB) still do
-       * not fit beside the index bytes: not handled by the spill form. */
-      assert(!lower(m5, 0, 7, 256, 256, true, &spill_B, &tg_B, &n));
+      /* 4. Outputs that alone fill threadgroup memory: seven user vec4s and
+       * the position at 256 vertices is exactly the API's 32 KiB, which the
+       * index bytes and counts push past it. G17P leaves the last user-word
+       * plane in the slot and stages it per export batch; M5 does not split
+       * its arena. */
+      assert(!lower(m5, 0, 7, 256, 256, false, &spill_B, &tg_B, &n));
+      if (m5) {
+         assert(!lower(m5, 0, 7, 256, 256, true, &spill_B, &tg_B, &n));
+      } else {
+         assert(lower(m5, 0, 7, 256, 256, true, &spill_B, &tg_B, &n));
+         /* The slot holds the whole arena: 784 bytes, 32 planes of 1 KiB. */
+         assert(spill_B == ALIGN_POT(784 + 32 * 1024, 64));
+         /* Threadgroup memory: the arena less one plane, and one 32-word
+          * window. */
+         assert(tg_B == ALIGN_POT(784 + 31 * 1024, 64) + 128 && tg_B <= 32768);
+         /* One claim, one release after the export. */
+         assert(n.xchg == 2 && n.global_loads > 0);
 
-      printf("%s mesh spill: 4/4 cases\n", name);
+         /* A vkd3d-proton shape: 128 vertices and triangles, a position, 16
+          * user vec4s (34.8 KiB with the index bytes): the fewest planes
+          * that fit stay in the slot. */
+         assert(lower(m5, 0, 16, 128, 128, true, &spill_B, &tg_B, &n));
+         assert(spill_B == ALIGN_POT(400 + 68 * 512, 64) && tg_B <= 32768);
+         /* With API shared memory too, the body still spills as before. */
+         assert(lower(m5, 16384, 16, 128, 128, true, &spill_B, &tg_B, &n));
+         assert(tg_B <= 32768 && n.xchg == 2);
+      }
+
+      printf("%s mesh spill: ok\n", name);
    }
    glsl_type_singleton_decref();
    return 0;

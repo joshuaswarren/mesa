@@ -151,6 +151,7 @@ struct hk_g17p_prepared_bind_tail {
    uint32_t render_view_mask;
    uint16_t stencil_ref;
    uint8_t render_color_count;
+   uint8_t render_active_color_mask;
    uint8_t render_samples;
    uint8_t viewport_count;
    /* Cached set index returned by hk_g17p_dma_set_index(fragment_shader), or
@@ -1091,6 +1092,14 @@ struct hk_rendering_state {
    bool g17p_rt0_layout_supported;
 
    uint32_t color_att_count;
+   /* Active attachment subset for the current API render pass instance.
+    * Normally equals all bound resident attachments; during an intra-CB
+    * subset continuation (hk_m5_pass_merge_begin()), inactive resident
+    * attachments remain in tile memory for EOT/ZLS while draws, clears, and
+    * depth/stencil tests treat them as unbound. */
+   uint8_t active_color_mask;
+   bool active_depth;
+   bool active_stencil;
    struct hk_attachment color_att[HK_MAX_RTS];
    struct hk_attachment depth_att;
    struct hk_attachment stencil_att;
@@ -1165,6 +1174,20 @@ struct hk_rendering_state {
    uint8_t bg_live_mask;
    uint16_t bg_clear_fill_rt;
 };
+
+static inline bool
+hk_render_has_active_depth(const struct hk_rendering_state *render)
+{
+   return render->active_depth &&
+          render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+}
+
+static inline bool
+hk_render_has_active_stencil(const struct hk_rendering_state *render)
+{
+   return render->active_stencil &&
+          render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+}
 
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
@@ -3653,7 +3676,35 @@ hk_sync_xfer_begin(struct hk_cmd_buffer *cmd)
    /* An outermost transfer without a known destination may write anything
     * (hk_sync_note_xfer_write()). */
    if (cmd->sync.xfer_depth++ == 0)
-      cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){0};
+      cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){ .img_bloom = UINT64_MAX };
+   else
+      cmd->sync.xfer_dst.img_bloom = UINT64_MAX;
+}
+
+static inline void
+hk_sync_xfer_begin_dst_bloom(struct hk_cmd_buffer *cmd, uint64_t lo,
+                             uint64_t hi, bool device_address,
+                             uint64_t img_bloom)
+{
+   struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
+   if (cmd->sync.xfer_depth++ == 0) {
+      *dst = (struct hk_sync_xfer_dst){
+         .lo = lo,
+         .hi = hi,
+         .img_bloom = img_bloom,
+         .valid = lo < hi,
+         .device_address = device_address,
+         .img_bloom_known = true,
+      };
+   } else {
+      if (dst->valid && lo < hi) {
+         dst->lo = MIN2(dst->lo, lo);
+         dst->hi = MAX2(dst->hi, hi);
+         dst->device_address |= device_address;
+      }
+      dst->img_bloom = dst->img_bloom_known ? (dst->img_bloom | img_bloom)
+                                            : UINT64_MAX;
+   }
 }
 
 /* As hk_sync_xfer_begin(), for a transfer whose writes stay inside the GPU
@@ -3664,19 +3715,7 @@ static inline void
 hk_sync_xfer_begin_dst(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
                        bool device_address)
 {
-   struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
-   if (cmd->sync.xfer_depth++ == 0) {
-      *dst = (struct hk_sync_xfer_dst){
-         .lo = lo,
-         .hi = hi,
-         .valid = lo < hi,
-         .device_address = device_address,
-      };
-   } else if (dst->valid && lo < hi) {
-      dst->lo = MIN2(dst->lo, lo);
-      dst->hi = MAX2(dst->hi, hi);
-      dst->device_address |= device_address;
-   }
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, device_address, 0);
 }
 
 static inline void
@@ -4403,13 +4442,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && cmd->state.as_build_recording)
       (*ptr)->as_build = true;
    /* Transfer entry points also reuse an open CDM stream, so note each use,
-    * not just stream creation (hk_sync_note_xfer_write()). */
-   if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass &&
-       (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S))
-      hk_sync_note_xfer_write(cmd, *ptr);
+    * not just stream creation (hk_sync_note_xfer_write()). Update
+    * xfer_img_bloom on every chip so TRANSFER image barriers never drop
+    * matching M5/AGX3 CDM transfers. */
+   if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
+      (*ptr)->sync.xfer_img_bloom |=
+         cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
+                                            : UINT64_MAX;
+      if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S)
+         hk_sync_note_xfer_write(cmd, *ptr);
+   }
    return *ptr;
 }
 

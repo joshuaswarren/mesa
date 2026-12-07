@@ -1526,7 +1526,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
-          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) &&
           !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_SPLIT &&
           I->src[0].kill;
 }

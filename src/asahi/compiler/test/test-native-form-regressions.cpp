@@ -9716,3 +9716,56 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
       ralloc_free(mem);
    }
 }
+
+/* Split channels inherit their source vector's allocated register, so bank
+ * constraints placed on split results (such as AGX3B texture coordinate
+ * operands capped below r128) must propagate back to the split source vector. */
+TEST(NativeForms, SplitTextureCoordRespectsLow128UnderPressure)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* Occupy the entire low 128-half bank with live values so unconstrained
+    * multi-channel defs are forced into the upper register bank. */
+   agx_index live[64];
+   for (unsigned i = 0; i < 64; ++i)
+      live[i] = agx_preload(b, agx_register(2 * i, AGX_SIZE_32));
+
+   agx_index loaded = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_device_load_to(b, loaded, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 15, 0, false);
+   agx_instr *split = agx_split(b, 4, loaded);
+   for (unsigned i = 0; i < 4; ++i)
+      split->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index tex_res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *sample = agx_texture_sample_to(
+      b, tex_res, split->dest[0], agx_immediate(0), agx_zero(),
+      agx_uniform(8, AGX_SIZE_64), agx_uniform(12, AGX_SIZE_64), agx_null(),
+      AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+      AGX_GATHER_NONE, false);
+
+   agx_instr *res_split = agx_split(b, 4, tex_res);
+   for (unsigned i = 0; i < 4; ++i)
+      res_split->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index sum = res_split->dest[0];
+   for (unsigned i = 0; i < 4; ++i)
+      sum = agx_fadd(b, sum, split->dest[i]);
+   for (unsigned i = 0; i < 64; ++i)
+      sum = agx_fadd(b, sum, live[i]);
+   agx_unit_test(b, sum);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_LT(sample->src[0].value, 128u);
+   ralloc_free(mem);
+}

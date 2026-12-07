@@ -22648,7 +22648,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    for (unsigned step = 0; step < 2; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
       const bool compute_spill_remat =
-         step == 0 && m5_compute && !agx3b_main && spilling;
+         step == 0 && m5_compute && spilling;
       if (spilling && !compute_spill_remat)
          break;
 
@@ -22672,7 +22672,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                             : out->uses_ray_traversal)
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
-         if (gprs > next && gprs - next <= 16)
+         /* Match agx_remat_high_pressure_chains()'s 24-half step window so
+          * shaders in the 184-half (576-thread) tier can also retry for the
+          * 160-half (640-thread) tier, which is 24 halves below 184. */
+         if (gprs > next && gprs - next <= 24)
             remat_cap = next;
       }
 
@@ -22693,7 +22696,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool pressure_first;
       } trials[] = {
          {remat_cap, false, remat_cap != 0 && !spilling, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute && !agx3b_main, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute, false},
          {remat_cap, true, try_compute_pf, true},
          {0, true, compute_spill_remat, false},
          {remat_cap, false, m5_fragment && remat_cap != 0, true},

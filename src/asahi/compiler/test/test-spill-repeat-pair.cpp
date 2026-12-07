@@ -2107,3 +2107,51 @@ TEST_F(SpillRepeatPair, TwoLoadsInLoopAreFilled)
    EXPECT_EQ(n.stores, 1u);
    EXPECT_EQ(n.fills, 1u);
 }
+
+/* When a repeatable reload lacks temporary room and W holds an unused,
+ * unspilled source-free repeatable device_load, evicting that load makes room
+ * for the repeat DAG and DCE removes the temporary spill store once the load
+ * itself is reloaded by repeat. */
+TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadForRepeatReloadRoom)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index t = agx_fmul(b, s, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* First use v, then push a pressure spike that evicts v while keeping
+    * s, c, and q[0..3] (12h) resident. */
+   agx_unit_test(b, v);
+   agx_index p0 = leaf(20), p1 = leaf(21);
+   agx_unit_test(b, p0);
+   agx_unit_test(b, p1);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   /* Define an unspilled source-free reorderable device_load after the spike
+    * so it occupies the last free register pair (s+c+q[0..3]+sf+v = 16h = k,
+    * leaving 0h temporary room for t at the reload of v). */
+   agx_index sf = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, sf, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_unit_test(b, v);
+   agx_unit_test(b, sf);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}

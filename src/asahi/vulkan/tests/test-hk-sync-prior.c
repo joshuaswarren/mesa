@@ -7,6 +7,7 @@
 #include <string.h>
 #include "util/ralloc.h"
 #include "hk_cmd_buffer.h"
+#include "hk_image.h"
 #include "hk_device.h"
 #include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
@@ -5294,6 +5295,243 @@ main(void)
          T("single-fast undo rollback byte-identical",
            memcmp(&qf->sync, &before, sizeof(before)) == 0);
       }
+   }
+   /* Attachment-only VDM image barriers narrow VDM->CDM and VDM->FRG waits
+    * both within a command buffer and across submits using att_bloom. */
+   {
+      struct hk_image img_a = {0}, img_b = {0};
+      img_a.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_b.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_a.plane_count = 1;
+      img_a.planes[0].addr = 0x20000000ULL;
+      img_b.plane_count = 1;
+      img_b.planes[0].addr = 0x20010000ULL;
+      while (hk_image_att_bloom(&img_a.vk) == hk_image_att_bloom(&img_b.vk))
+         img_b.planes[0].addr += 0x10000ULL;
+
+      const VkImageMemoryBarrier2 bar_a_cdm = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_a_cdm = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_cdm,
+      };
+      const VkImageMemoryBarrier2 bar_a_frg = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_a_frg = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_frg,
+      };
+      const VkImageMemoryBarrier2 bar_nonatt_cdm = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_nonatt_cdm = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_nonatt_cdm,
+      };
+
+      /* In-CB: R1(A), R2(B), barrier(A -> CDM) => C waits on R1, not R2. */
+      struct hk_cmd_buffer *cb = new_cmd();
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      struct hk_cs *r1 = add(cb, false);
+      hk_sync_end_rendering(cb, false);
+
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      struct hk_cs *r2 = add(cb, false);
+      hk_sync_end_rendering(cb, false);
+
+      hk_sync_pipeline_barrier_info(cb, &dep_a_cdm, true);
+      struct hk_cs *c1 = add(cb, true);
+      T("in-CB VDM->CDM attachment barrier narrows to matching render",
+        c1->sync.dep[HK_SYNC_VDM].cut == r1 && c1->sync.dep[HK_SYNC_VDM].cut != r2);
+
+      hk_sync_pipeline_barrier_info(cb, &dep_a_frg, true);
+      struct hk_cs *r3 = add(cb, false);
+      T("in-CB VDM->FRG attachment barrier narrows to matching render",
+        r3->sync.dep[HK_SYNC_VDM].cut == r1 && r3->sync.dep[HK_SYNC_VDM].cut != r2);
+
+      /* Non-attachment srcStage stays conservative (waits on latest render R3). */
+      hk_sync_pipeline_barrier_info(cb, &dep_nonatt_cdm, true);
+      struct hk_cs *c2 = add(cb, true);
+      T("in-CB non-attachment srcStage stays conservative",
+        c2->sync.dep[HK_SYNC_VDM].cut == r3);
+
+      /* Cross-submit with exact_prior: Submit 1 [R1(A), R2(B)], Submit 2 [bar(A->CDM), C]. */
+      struct hk_queue *vq = new_queue(true);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      hk_sync_begin_rendering(s1, false);
+      s1->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      add(s1, false); /* ordinal 1 */
+      hk_sync_end_rendering(s1, false);
+      hk_sync_begin_rendering(s1, false);
+      s1->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      add(s1, false); /* ordinal 2 */
+      hk_sync_end_rendering(s1, false);
+      T("vdm-bloom cross-submit producer", submit(vq, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      hk_sync_pipeline_barrier_info(s2, &dep_a_cdm, true);
+      struct hk_cs *c_x = add(s2, true);
+      T("vdm-bloom cross-submit consumer", submit(vq, s2));
+      T("cross-submit VDM->CDM attachment barrier resolves exact matching ordinal",
+        c_x->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      struct hk_cmd_buffer *s3 = new_cmd();
+      hk_sync_pipeline_barrier_info(s3, &dep_nonatt_cdm, true);
+      struct hk_cs *c_nonatt = add(s3, true);
+      T("vdm-bloom cross-submit non-att consumer", submit(vq, s3));
+      T("cross-submit non-attachment barrier resolves latest ordinal",
+        c_nonatt->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+      /* Mixed batch: COMPUTE buffer barrier + COLOR_ATTACHMENT image barrier
+       * targeting FRAGMENT_SHADER must NOT poison vdm_bloom_ok for img_a. */
+      struct hk_cmd_buffer *cbm = new_cmd();
+      hk_sync_begin_rendering(cbm, false);
+      cbm->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      struct hk_cs *rm1 = add(cbm, false);
+      hk_sync_end_rendering(cbm, false);
+      hk_sync_begin_rendering(cbm, false);
+      cbm->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      struct hk_cs *rm2 = add(cbm, false);
+      hk_sync_end_rendering(cbm, false);
+      VkBufferMemoryBarrier2 buf_cdm_frg = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      };
+      VkDependencyInfo dep_mixed_cdm_att = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &buf_cdm_frg,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_frg,
+      };
+      hk_sync_pipeline_barrier_info(cbm, &dep_mixed_cdm_att, true);
+      struct hk_cs *rm3 = add(cbm, false);
+      T("mixed COMPUTE buffer + COLOR_ATTACHMENT image barrier preserves VDM bloom",
+        rm3->sync.dep[HK_SYNC_VDM].cut == rm1 && rm3->sync.dep[HK_SYNC_VDM].cut != rm2);
+
+      /* Cross-submit mixed batch preserves exact matching ordinal 1. */
+      struct hk_cmd_buffer *s4 = new_cmd();
+      hk_sync_pipeline_barrier_info(s4, &dep_mixed_cdm_att, true);
+      struct hk_cs *r_mixed = add(s4, false);
+      T("mixed cross-submit consumer", submit(vq, s4));
+      T("cross-submit mixed COMPUTE buffer + attachment barrier resolves ordinal 1",
+        r_mixed->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* WS38: TRANSFER image barrier skips pure buffer transfer and unrelated image transfer. */
+      struct hk_cmd_buffer *cbx = new_cmd();
+      struct hk_cs *x_img_a = add(cbx, true);
+      x_img_a->sync.kind = HK_SYNC_XFER;
+      x_img_a->sync.xfer_img_bloom = hk_image_att_bloom(&img_a.vk);
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_img_a;
+      struct hk_cs *x_buf = add(cbx, true);
+      x_buf->sync.kind = HK_SYNC_XFER;
+      x_buf->sync.xfer_img_bloom = 0; /* pure buffer copy */
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_buf;
+      struct hk_cs *x_img_b = add(cbx, true);
+      x_img_b->sync.kind = HK_SYNC_XFER;
+      x_img_b->sync.xfer_img_bloom = hk_image_att_bloom(&img_b.vk);
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_img_b;
+
+      VkImageMemoryBarrier2 bar_xfer_a = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      VkDependencyInfo dep_xfer_a = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_xfer_a,
+      };
+      hk_sync_pipeline_barrier_info(cbx, &dep_xfer_a, true);
+      struct hk_cs *rx = add(cbx, false);
+      T("TRANSFER image barrier narrows CDM cut past buffer & unrelated image transfers",
+        rx->sync.dep[HK_SYNC_CDM].cut == x_img_a &&
+        rx->sync.dep[HK_SYNC_CDM].cut != x_img_b &&
+        rx->sync.dep[HK_SYNC_CDM].cut != x_buf);
+
+      struct hk_cs *x_trans = add(cbx, true);
+      x_trans->sync.kind = HK_SYNC_XFER;
+      x_trans->sync.brl_transition = true;
+      x_trans->sync.xfer_img_bloom = 0;
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_trans;
+      hk_sync_pipeline_barrier_info(cbx, &dep_xfer_a, true);
+      struct hk_cs *rx2 = add(cbx, false);
+      T("TRANSFER image barrier never skips a layout-transition CDM stream",
+        rx2->sync.dep[HK_SYNC_CDM].cut == x_trans);
+
+      /* hk_sync_after_stream() on CDM marks cdm_img_bloom = UINT64_MAX so a
+       * following vertex-image render TA does not drop its CDM wait, both
+       * within a CB and across submissions. */
+      struct hk_cmd_buffer *cb_after = new_cmd();
+      struct hk_cs *c_after = add(cb_after, true);
+      hk_sync_after_stream(cb_after, c_after, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream sets cdm_img_bloom to UINT64_MAX",
+        cb_after->sync.cdm_img_bloom == UINT64_MAX);
+      struct hk_cs *r_after = add(cb_after, false);
+      hk_sync_vertex_images_bloom(cb_after, r_after, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream keeps CDM TA cut for vertex-image render",
+        r_after->sync.dep_ta[HK_SYNC_CDM].cut == c_after);
+
+      struct hk_queue *qa = new_queue(true);
+      struct hk_cmd_buffer *cb_prod = new_cmd();
+      struct hk_cs *c_prod = add(cb_prod, true);
+      hk_sync_after_stream(cb_prod, c_prod, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream cross-submit prod resolve",
+        hk_sync_resolve_submit(qa, &cb_prod, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit sets tail_cdm_img_bloom",
+        qa->sync.tail_cdm_img_bloom == UINT64_MAX);
+      struct hk_cmd_buffer *cb_cons = new_cmd();
+      struct hk_cs *r_cons = add(cb_cons, false);
+      hk_sync_vertex_images_bloom(cb_cons, r_cons, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream cross-submit cons resolve",
+        hk_sync_resolve_submit(qa, &cb_cons, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit preserves CDM TA prior wait",
+        r_cons->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Merging narrowed and unnarrowed VDM priors widens rpack_vdm_img_bloom
+       * to UINT64_MAX rather than keeping only the narrowed bloom. */
+      struct hk_sync_dep d_narrow = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_narrow, HK_SYNC_GFX, 0);
+      T("narrowed + unnarrowed VDM prior widens bloom to UINT64_MAX",
+        d_narrow.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_wide = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = 0,
+      };
+      hk_sync_dep_merge_prior(&d_wide, HK_SYNC_GFX, hk_image_att_bloom(&img_a.vk));
+      T("unnarrowed + narrowed VDM prior widens bloom to UINT64_MAX",
+        d_wide.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_two = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_two, HK_SYNC_GFX, hk_image_att_bloom(&img_b.vk));
+      T("two narrowed VDM priors union their blooms",
+        d_two.rpack_vdm_img_bloom ==
+           (hk_image_att_bloom(&img_a.vk) | hk_image_att_bloom(&img_b.vk)));
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
