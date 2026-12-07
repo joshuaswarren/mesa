@@ -1049,7 +1049,10 @@ hk_render_pack_vdm_stream_refusal(const struct hk_cmd_buffer *cmd,
       if (cs->oq_stamp[i].handle)
          return "occlusion query";
    }
-   if (cs->imm_writes.size || cs->query_access || cs->query_reset_pending)
+   if (cs->imm_writes.size || cs->imm_write_query_untracked ||
+       cs->imm_write_query_ranges.size || cs->query_access ||
+       cs->query_access_untracked || cs->query_access_ranges.size ||
+       cs->query_reset_pending)
       return "query";
    if (cs->calls_stream)
       return "stream call";

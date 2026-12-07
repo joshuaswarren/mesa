@@ -2517,6 +2517,17 @@ test_multi_stream_edges(bool exact)
    T(ME("zero-kind cut into prefix refuses tail edge"),
      !hk_render_pack_edge_streams(cb_chain, true, &pre, &post, &multi));
    ch_mid->sync.kind = HK_SYNC_COMPUTE;
+
+   /* 5e. Untracked query/imm-write hazards refuse multi-stream edge VDM. */
+   v_2pre->query_access_untracked = true;
+   T(ME("query_access_untracked refuses multi-stream tail edge"),
+     !hk_render_pack_edge_streams(cb_2pre, true, &pre, &post, &multi));
+   v_2pre->query_access_untracked = false;
+
+   v_2pre->imm_write_query_untracked = true;
+   T(ME("imm_write_query_untracked refuses multi-stream tail edge"),
+     !hk_render_pack_edge_streams(cb_2pre, true, &pre, &post, &multi));
+   v_2pre->imm_write_query_untracked = false;
 #undef ME
 }
 

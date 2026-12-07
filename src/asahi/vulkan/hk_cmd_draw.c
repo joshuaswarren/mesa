@@ -5507,9 +5507,9 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
 
       const bool incomplete_render_area = !render->cr.whole_attachments;
       struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
-         hk_g17p_bg_eot_cache_get(cmd, info, incomplete_render_area);
+         hk_g17p_bg_eot_cache_get(cmd, &eot_info, incomplete_render_area);
       render->cr.eot.main =
-         hk_build_bg_eot(cmd, info, true, false, incomplete_render_area,
+         hk_build_bg_eot(cmd, &eot_info, true, false, incomplete_render_area,
                          bg_eot_cache);
       if (vk_command_buffer_has_error(&cmd->vk)) {
          hk_sync_merge_rendering(cmd, cs);
