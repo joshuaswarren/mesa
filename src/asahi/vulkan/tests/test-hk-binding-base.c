@@ -405,11 +405,12 @@ check_mutable_and_complex_ssbo_zero_offset(void)
 
 static void
 check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
-                                     bool partially_bound)
+                                     VkDescriptorBindingFlags flags,
+                                     VkDescriptorSetLayoutCreateFlags set_flags)
 {
    struct hk_descriptor_set_layout *layout = make_layout(type);
-   if (partially_bound)
-      layout->binding[0].flags |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+   layout->binding[0].flags = flags;
+   layout->vk.flags = set_flags;
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "hk-gen10-desc-access");
@@ -442,7 +443,9 @@ check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
       }
    }
 
-   if (partially_bound)
+   /* Partially bound, updated while pending or in a descriptor buffer: the
+    * descriptor may be invalid where the shader does not use it. */
+   if (flags || set_flags)
       CHECK(tagged == 0);
    else
       CHECK(tagged > 0);
@@ -873,12 +876,19 @@ main(int argc, char **argv)
    check_zero_array_clamp();
    check_ssbo_binding_size_wrap();
    check_ssbo_addr_format_matches_descriptor_gen();
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, false);
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, false);
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, false, false);
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, false);
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, true);
-   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, true);
+   const VkDescriptorBindingFlags pb = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, 0, 0);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, 0, 0);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, false, 0, 0);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, 0, 0);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, pb, 0);
+   check_gen10_buffer_descriptor_access(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, pb, 0);
+   check_gen10_buffer_descriptor_access(
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, 0,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+   check_gen10_buffer_descriptor_access(
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true,
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, 0);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, false);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, false);
    check_binding_accepted(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, true, false);
