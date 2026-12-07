@@ -2759,8 +2759,191 @@ test_pack_null_guards(void)
    hk_pack_obs_retire_entries(NULL, 1, &pending, &epoch, 10, 10, 1000, 1000);
    hk_pack_obs_retire_entries(NULL, 0, NULL, NULL, 10, 10, 1000, 1000);
    hk_pack_fold_member(NULL, NULL, NULL, NULL, true, NULL);
+   hk_pack_fold_empty_member(NULL, NULL, NULL, NULL);
    hk_pack_finish_sync(NULL, NULL);
    hk_pack_relocate_sync(NULL, NULL, NULL);
+   T("is_empty_bridge rejects NULL", !hk_pack_is_empty_bridge(NULL));
+}
+
+static void
+test_empty_cb_bridging(void)
+{
+   struct hk_pack_member members[16];
+   struct hk_pack_run runs[16];
+   const struct hk_pack_limits lim = {.max_attachments = 16, .overhead = 64};
+   unsigned packed = 0;
+   size_t total = 0;
+
+   /* Empty CB bridge acceptance and rejections. */
+   struct hk_cmd_buffer *e = new_cmd();
+   T("empty bridge: streamless cmd is accepted and cacheable",
+     hk_pack_is_empty_bridge(e) && hk_pack_cacheable_cmd(e));
+   T("empty bridge: non-empty compute cmd is rejected",
+     !hk_pack_is_empty_bridge(plain(1)));
+
+#define REJECT_EMPTY(name, field, value)                                       \
+   do {                                                                        \
+      __typeof__(field) saved = field;                                         \
+      field = value;                                                           \
+      T("empty bridge rejects " name, !hk_pack_is_empty_bridge(e));            \
+      field = saved;                                                           \
+      T("empty bridge restores " name, hk_pack_is_empty_bridge(e));            \
+   } while (0)
+
+   REJECT_EMPTY("events", e->state.uses_events, true);
+   REJECT_EMPTY("geometry heap", e->uses_heap, true);
+   REJECT_EMPTY("pending start stamp", e->sync.pending_start_ts.handle, 1);
+   REJECT_EMPTY("lead stamp", e->sync.lead_ts.handle, 1);
+   REJECT_EMPTY("unordered start stamp", e->sync.has_unordered_start_ts, true);
+   REJECT_EMPTY("gpu query reset", e->sync.has_gpu_query_reset, true);
+   REJECT_EMPTY("stamp copies", e->sync.stamp_copy_count, 1);
+   REJECT_EMPTY("host flush kinds", e->sync.host_flush_kinds, HK_SYNC_COMPUTE);
+   REJECT_EMPTY("deferred clears", e->state.deferred_clear_count, 1);
+   REJECT_EMPTY("pass records", e->sync_pass_records.size, 8);
+   REJECT_EMPTY("oq ends", e->oq_ends.size, 8);
+   REJECT_EMPTY("render-pack resume fixup", e->render_pack.empty_resume, true);
+   REJECT_EMPTY("render-pack suspend fixup", e->render_pack.empty_suspend, true);
+   struct hk_cs dummy_cs = {0};
+   REJECT_EMPTY("non-NULL req cut", e->sync.req[0][HK_SYNC_CDM].cut, &dummy_cs);
+#undef REJECT_EMPTY
+
+   /* [CDM, EMPTY, CDM] packs into one run covering all 3 slots. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {plain(1), new_cmd(), plain(1)};
+      unsigned elig = hk_pack_describe_submit(members, device(), &q->sync, cbs,
+                                              3, terminate, false);
+      unsigned rc = hk_pack_plan(members, 3, &lim, runs, &packed, &total);
+      T("empty bridge: [CDM, EMPTY, CDM] packs with exact packed_members",
+        elig == 2 && members[1].empty && !members[1].cs &&
+           runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}) &&
+           packed == 3);
+   }
+
+   /* [EMPTY, CDM, EMPTY, EMPTY, CDM, EMPTY] trims leading and trailing empties. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {
+         new_cmd(), plain(1), new_cmd(), new_cmd(), plain(1), new_cmd(),
+      };
+      unsigned elig = hk_pack_describe_submit(members, device(), &q->sync, cbs,
+                                              6, terminate, false);
+      unsigned rc = hk_pack_plan(members, 6, &lim, runs, &packed, &total);
+      T("empty bridge: trims leading and trailing empty CBs",
+        elig == 2 &&
+           runs_are(runs, rc, 1, (unsigned[]){1}, (unsigned[]){4}) &&
+           packed == 4);
+   }
+
+   /* [CDM, EMPTY] has only one real member and stays unpacked. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {plain(1), new_cmd()};
+      hk_pack_describe_submit(members, device(), &q->sync, cbs, 2, terminate,
+                              false);
+      unsigned rc = hk_pack_plan(members, 2, &lim, runs, &packed, &total);
+      T("empty bridge: [CDM, EMPTY] forms no run", rc == 0 && packed == 0);
+   }
+
+   /* Non-bridgeable empty CB (uses_events) breaks the run. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *ev = new_cmd();
+      ev->state.uses_events = true;
+      struct hk_cmd_buffer *cbs[] = {plain(1), ev, plain(1)};
+      hk_pack_describe_submit(members, device(), &q->sync, cbs, 3, terminate,
+                              false);
+      unsigned rc = hk_pack_plan(members, 3, &lim, runs, &packed, &total);
+      T("empty bridge: empty CB with events breaks run", rc == 0 && packed == 0);
+   }
+
+   /* Render-wait barrier-only empty CB splits when run does not wait on GFX,
+    * trims trailing barrier CB before splitting, and bridges when run already
+    * waits on GFX. */
+   {
+      struct hk_cmd_buffer *b_gfx_cs = new_cmd();
+      hk_sync_barrier(b_gfx_cs, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+
+      struct hk_cmd_buffer *split_cbs[] = {plain(1), b_gfx_cs, plain(1)};
+      unsigned rc = 0;
+      plan_on(split_cbs, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB splits unwaited compute run",
+        rc == 0);
+
+      struct hk_cmd_buffer *tail_split[] = {
+         plain(1), new_cmd(), plain(1), b_gfx_cs, plain(1),
+      };
+      plan_on(tail_split, 5, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB stays outside preceding run",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+
+      struct hk_cmd_buffer *waited_cbs[] = {after_render(), b_gfx_cs, plain(1)};
+      plan_on(waited_cbs, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB bridges when run already waits on GFX",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+   }
+
+   /* Barrier-only empty CB for another kind (GFX->XFER) bridges COMPUTE->COMPUTE
+    * while splitting a following XFER member and trimming the trailing bridge. */
+   {
+      struct hk_cmd_buffer *b_gfx_xfer = new_cmd();
+      hk_sync_barrier(b_gfx_xfer, HK_SYNC_GFX, HK_SYNC_XFER);
+      struct hk_cmd_buffer *xfer = new_cmd();
+      struct hk_cs *xcs = add_plain(xfer, 1);
+      xcs->sync.kind = HK_SYNC_XFER;
+
+      struct hk_cmd_buffer *cbs1[] = {plain(1), b_gfx_xfer, xfer};
+      unsigned rc = 0;
+      plan_on(cbs1, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->XFER barrier splits [COMPUTE, EMPTY, XFER]",
+        rc == 0);
+
+      struct hk_cmd_buffer *cbs2[] = {plain(1), b_gfx_xfer, plain(1), xfer};
+      plan_on(cbs2, 4, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->XFER bridges COMPUTE->COMPUTE and splits XFER",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+   }
+
+   /* Folding a bridged barrier-only empty CB preserves both in-packet waits and
+    * outgoing COMPUTE->GFX / COMPUTE->COMPUTE dependencies across resolve. */
+   {
+      struct hk_cmd_buffer *c0 = plain(1);
+      struct hk_cmd_buffer *b_cs_gfx = new_cmd();
+      hk_sync_barrier(b_cs_gfx, HK_SYNC_COMPUTE, HK_SYNC_GFX | HK_SYNC_COMPUTE);
+      struct hk_cmd_buffer *c1 = plain(1);
+
+      struct hk_cmd_buffer *packet = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      pcs->type = HK_CS_CDM;
+      pcs->cmd = packet;
+      pcs->sync.seq = 1;
+      pcs->sync.kind = first_cs(c0)->sync.kind | first_cs(c1)->sync.kind;
+      list_addtail(&pcs->node, &packet->control_streams);
+
+      uint8_t preceding = 0;
+      hk_pack_fold_member(packet, pcs, c0, first_cs(c0), false, &preceding);
+      hk_pack_fold_empty_member(packet, pcs, b_cs_gfx, &preceding);
+      hk_pack_fold_member(packet, pcs, c1, first_cs(c1), true, &preceding);
+      hk_pack_finish_sync(packet, pcs);
+
+      const unsigned gfx_k = util_logbase2(HK_SYNC_GFX);
+      const unsigned cs_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("empty bridge fold: outgoing COMPUTE->GFX cut names packet stream",
+        packet->sync.req[gfx_k][HK_SYNC_CDM].cut == pcs &&
+           (packet->sync.req[gfx_k][HK_SYNC_CDM].prior & HK_SYNC_COMPUTE));
+      T("empty bridge fold: packet waits on prior COMPUTE from bridged barrier",
+        (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0 &&
+           packet->sync.req[cs_k][HK_SYNC_CDM].cut == pcs);
+
+      /* Resolve [packet, render] and verify render waits on packet. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *render = new_cmd();
+      struct hk_cs *vcs = add(render, false);
+      struct hk_cmd_buffer *sub[] = {packet, render};
+      T("empty bridge fold: resolved following render waits on packed compute",
+        resolve(q, sub, 2) &&
+           vcs->sync.resolved.barrier[HK_SYNC_CDM] == pcs->sync.resolved.index);
+   }
 }
 
 int
@@ -3194,6 +3377,7 @@ main(int argc, char **argv)
    test_obs_pending_underflow();
    test_run_member_invalid_stream_ptrs();
    test_pack_null_guards();
+   test_empty_cb_bridging();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

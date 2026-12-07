@@ -6128,6 +6128,15 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       for (unsigned r = 0; r < run_count; ++r) {
          const unsigned start = runs[r].first;
          const unsigned end = start + runs[r].count;
+         bool run_has_empty = false;
+         for (unsigned j = start; j < end; ++j) {
+            if (members[j].empty) {
+               run_has_empty = true;
+               break;
+            }
+         }
+         if (run_has_empty)
+            continue;
          uint64_t run_work = 0;
          unsigned run_loops = 0;
          for (unsigned j = start; j < end; ++j) {
@@ -7302,8 +7311,13 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                           visible_completion);
 
       bool has_non_self = false;
+      bool run_has_empty = false;
       for (unsigned m = 0; m < pr->count; ++m) {
          const unsigned idx = pr->first + m;
+         if (members[idx].empty) {
+            run_has_empty = true;
+            continue;
+         }
          const struct hk_cmd_buffer *source =
             (const void *)submit->command_buffers[idx];
          cs->sync.kind |= list_first_entry(&source->control_streams,
@@ -7338,7 +7352,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        * completely overwritten later in the same run before any read. Skipped
        * under alias_scope (host-visible memory aliasing) or when no BO handle
        * is written more than once in the run (provably zero dead overwrites). */
-      if (!hk_cdm_alias_scope(dev) && ioto_map && root_map && pr->count > 1) {
+      if (!run_has_empty && !hk_cdm_alias_scope(dev) && ioto_map && root_map &&
+          pr->count > 1) {
          const int64_t lt0_ns = trace ? os_time_get_nano() : 0;
          uint32_t seen_wh[512] = {0};
          bool any_dup_write = false;
@@ -7750,6 +7765,10 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          const unsigned idx = pr->first + m;
          const struct hk_cmd_buffer *source =
             (const void *)submit->command_buffers[idx];
+         if (members[idx].empty) {
+            hk_pack_fold_empty_member(cmd, cs, source, &preceding_kinds);
+            continue;
+         }
          const struct hk_cs *item = list_first_entry(&source->control_streams,
                                                      struct hk_cs, node);
          const bool is_suppressed_self = has_non_self && plans[idx].is_self_copy;
@@ -8149,8 +8168,16 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
 
             unsigned next_idx = UINT32_MAX;
+            bool bridged_barrier = false;
             for (unsigned m2 = m + 1; m2 < pr->count; ++m2) {
                const unsigned idx2 = pr->first + m2;
+               if (members[idx2].empty) {
+                  const struct hk_cmd_buffer *esrc =
+                     (const void *)submit->command_buffers[idx2];
+                  if (esrc->sync.epoch != 0)
+                     bridged_barrier = true;
+                  continue;
+               }
                if (!suppressed_arr[idx2] &&
                    !(has_non_self && plans[idx2].is_self_copy)) {
                   next_idx = idx2;
@@ -8179,6 +8206,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                                  /*for_liveness=*/false, &cur_fp);
                }
                const bool mandatory_strong =
+                  bridged_barrier ||
                   (!visible_completion && cs->current == cs->memory_flush_end) ||
                   (!cur_fp.known && cs->current == cs->strong_flush_end);
                if (mandatory_strong) {

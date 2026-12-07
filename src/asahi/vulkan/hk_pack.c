@@ -319,11 +319,38 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
 }
 
 bool
+hk_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || !list_is_empty(&cmd->control_streams) ||
+       cmd->state.uses_events || cmd->uses_heap ||
+       cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
+       cmd->sync.has_unordered_start_ts || cmd->sync.has_gpu_query_reset ||
+       cmd->sync.stamp_copy_count || cmd->sync.host_flush_kinds ||
+       cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
+       cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
+       cmd->render_pack.empty_suspend)
+      return false;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].cut)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+bool
 hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
 {
    /* Loop budgets change with completed GPU work. Leave those recordings on
     * the ordinary packing path so each submission uses the current budget. */
-   if (!cmd || !list_is_singular(&cmd->control_streams))
+   if (!cmd)
+      return false;
+   if (hk_pack_is_empty_bridge(cmd))
+      return true;
+   if (!list_is_singular(&cmd->control_streams))
       return false;
 
    const struct hk_cs *cs =
@@ -334,11 +361,19 @@ hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
 static void
 hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
                  const struct hk_cs *cs, uint8_t render_kinds,
-                 size_t terminate_size)
+                 size_t terminate_size, bool empty_bridge)
 {
    memset(member, 0, sizeof(*member));
-   if (!cs)
+   if (!cs) {
+      if (!empty_bridge)
+         return;
+      member->empty = true;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
+         member->render_tail[k] =
+            cmd->sync.req[k][HK_SYNC_VDM].prior & render_kinds;
+      member->render_ran = render_kinds != 0;
       return;
+   }
 
    /* A barrier records its source kinds against both subqueues
     * (hk_sync_src_dep()), so a compute-only barrier names COMPUTE work on
@@ -370,12 +405,16 @@ hk_pack_describe_submit(struct hk_pack_member *members,
       return 0;
 
    unsigned eligible = 0;
+   const enum hk_pack_boundary boundary = hk_pack_boundary(dev);
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
    uint8_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
       const struct hk_cs *cs =
          cmds[i] ? hk_pack_run_member(dev, cmds[i], terminate, atomics) : NULL;
-      hk_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size);
+      const bool empty_bridge = !cs && boundary != HK_PACK_BOUNDARY_NONE &&
+                                cmds[i] && hk_pack_is_empty_bridge(cmds[i]);
+      hk_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size,
+                       empty_bridge);
       if (cmds[i])
          render_kinds |= hk_sync_cmd_kinds(cmds[i], HK_SYNC_VDM);
       eligible += cs != NULL;
@@ -445,6 +484,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
 
    unsigned run_count = 0;
    struct hk_pack_run run = {0};
+   unsigned real_count = 0, last_real_len = 0;
    uint64_t dispatches = 0, threads = 0, work = 0;
    const uint64_t max_work =
       limits->max_static_work ? limits->max_static_work
@@ -495,6 +535,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
                                     cs->m5_max_workgroup_threads));
       if (fits) {
          run.count++;
+         real_count++;
+         last_real_len = run.count;
          run.bytes += m->bytes;
          dispatches += cs->stats.cmds;
          threads += m_threads;
@@ -512,8 +554,23 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          continue;
       }
 
-      /* Close the open run; a single member stays an ordinary command. */
-      if (run.count >= 2) {
+      /* A streamless command buffer may bridge two compute members into one
+       * packet when its tail adds no render wait for the run's kinds beyond
+       * what the packet already waits on. Trailing bridges are trimmed on
+       * close so every run begins and ends on a real compute stream. */
+      const bool bridge = !cs && m && m->empty && run.count &&
+                          !(hk_pack_tail(m->render_tail, kinds) & ~waits);
+      if (bridge) {
+         run.count++;
+         for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
+            tails[k] |= m->render_tail[k];
+         continue;
+      }
+
+      /* Close the open run; a single real member stays an ordinary command,
+       * and trailing empty bridges stay outside the run. */
+      if (real_count >= 2) {
+         run.count = last_real_len;
          size_t run_total = 0;
          size_t next_total = 0;
          if (!__builtin_add_overflow(run.bytes, limits->overhead, &run_total) &&
@@ -527,6 +584,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          }
       }
       run = (struct hk_pack_run){0};
+      real_count = last_real_len = 0;
       dispatches = threads = work = 0;
       resources = 0;
       attachments = 0;
@@ -539,6 +597,8 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       /* Start a new run with this member when it is within the bounds. */
       if (cs && hk_pack_within_bounds(m, limits, max_work, max_dispatches)) {
          run = (struct hk_pack_run){.first = i, .count = 1, .bytes = m->bytes};
+         real_count = 1;
+         last_real_len = 1;
          dispatches = cs->stats.cmds;
          threads = m_threads;
          work = m_work;
@@ -637,6 +697,26 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
    *preceding_kinds |= item->sync.kind;
+}
+
+void
+hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                          const struct hk_cmd_buffer *source,
+                          const uint8_t *preceding_kinds)
+{
+   if (!packet || !cs || !source || !preceding_kinds)
+      return;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         const struct hk_sync_dep *req = &source->sync.req[k][sq];
+         packet->sync.req[k][sq].prior |= req->prior;
+         if (sq == HK_SYNC_CDM && (req->prior & *preceding_kinds))
+            packet->sync.req[k][sq].cut = cs;
+         if (hk_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k))
+            cs->sync.dep[sq].prior |= req->prior;
+      }
+   }
 }
 
 void
