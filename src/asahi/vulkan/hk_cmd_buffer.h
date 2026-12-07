@@ -4359,7 +4359,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
     * not just stream creation (hk_sync_note_xfer_write()). */
    if (compute && unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass &&
        (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
-        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G))
+        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
+        hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S))
       hk_sync_note_xfer_write(cmd, *ptr);
    return *ptr;
 }
