@@ -13,8 +13,6 @@
  *      isolation from g17p_ioto[0], and clean command-buffer reset.
  */
 
-#undef NDEBUG
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +26,12 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+
+/* Keep assert() active in NDEBUG builds, while letting NIR headers above see
+ * the build's NDEBUG so nir_validate_shader() matches libnir (inline no-op
+ * when NDEBUG is defined). */
+#undef NDEBUG
+#include <assert.h>
 
 #define CHECK(cond)                                                            \
    do {                                                                        \
