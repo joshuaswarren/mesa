@@ -32,14 +32,19 @@ static unsigned vk_meta_copy_buf2img_gfx_calls;
 static unsigned vk_meta_resolve_calls;
 static unsigned vk_meta_blit_calls;
 static uint32_t last_copy_image_blocksize_B;
+static enum agx_barrier last_copy_image_barrier;
+static enum agx_barrier last_copy_uint4_barrier;
+static unsigned copy_uint4_dispatches;
 
 struct recorded_fill_dispatch {
    struct agx_grid grid;
+   enum agx_barrier barrier;
    struct libagx_fill_uint4_args args;
 };
 
 struct recorded_fast_clear_dispatch {
    struct agx_grid grid;
+   enum agx_barrier barrier;
    struct libagx_fast_clear_args args;
 };
 
@@ -92,21 +97,26 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            void *data, size_t data_size)
 {
    (void)cmd;
-   (void)barrier;
    precomp_dispatches++;
    if (data && data_size == sizeof(struct libagx_copy_image_args)) {
       const struct libagx_copy_image_args *args = data;
       last_copy_image_blocksize_B = args->blocksize_B;
+      last_copy_image_barrier = barrier;
+   } else if (idx == LIBAGX_COPY_UINT4) {
+      last_copy_uint4_barrier = barrier;
+      copy_uint4_dispatches++;
    } else if (idx == LIBAGX_FILL_UINT4 && data &&
               data_size == sizeof(struct libagx_fill_uint4_args)) {
       if (fill_dispatch_count < ARRAY_SIZE(fill_dispatches)) {
          fill_dispatches[fill_dispatch_count].grid = grid;
+         fill_dispatches[fill_dispatch_count].barrier = barrier;
          memcpy(&fill_dispatches[fill_dispatch_count].args, data, data_size);
       }
       fill_dispatch_count++;
    } else if (data && data_size == sizeof(struct libagx_fast_clear_args)) {
       if (fast_clear_dispatch_count < ARRAY_SIZE(fast_clear_dispatches)) {
          fast_clear_dispatches[fast_clear_dispatch_count].grid = grid;
+         fast_clear_dispatches[fast_clear_dispatch_count].barrier = barrier;
          memcpy(&fast_clear_dispatches[fast_clear_dispatch_count].args, data,
                 data_size);
       }
@@ -284,6 +294,9 @@ reset_counters(void)
    vk_meta_resolve_calls = 0;
    vk_meta_blit_calls = 0;
    last_copy_image_blocksize_B = 0;
+   last_copy_image_barrier = AGX_BARRIER_NONE;
+   last_copy_uint4_barrier = AGX_BARRIER_NONE;
+   copy_uint4_dispatches = 0;
    fill_dispatch_count = 0;
    fast_clear_dispatch_count = 0;
 }
@@ -493,6 +506,7 @@ test_chip(enum agx_chip chip)
       if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1);
          assert(last_copy_image_blocksize_B == copy_cases[i].expected_block_B);
+         assert(last_copy_image_barrier == AGX_BARRIER_OVERLAP);
       } else {
          assert(agx2_compute_dispatches >= 1);
       }
@@ -507,10 +521,13 @@ test_chip(enum agx_chip chip)
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(vk_meta_copy_image_gfx_calls == 0);
       assert(agx2_bind_gfx_calls == 0);
-      if (agx_chip_agx3_path(chip))
+      if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
-      else
+         if (copy_uint4_dispatches > 0)
+            assert(last_copy_uint4_barrier == AGX_BARRIER_OVERLAP);
+      } else {
          assert(agx2_compute_dispatches >= 1);
+      }
 
       hk_DestroyImage(device, hk_image_to_handle(src_ms), NULL);
       hk_DestroyImage(device, hk_image_to_handle(dst_ms), NULL);
@@ -674,7 +691,9 @@ test_chip(enum agx_chip chip)
 }
 
 static void
-test_large_image_clears_and_host_copies(void)
+test_large_image_clears_and_host_copies(enum agx_chip chip,
+                                        enum agx_barrier expected_clear_barrier,
+                                        bool run_host_copies)
 {
    const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
    struct hk_instance instance = {0};
@@ -689,10 +708,10 @@ test_large_image_clears_and_host_copies(void)
    list_inithead(&instance.vk.debug_utils.callbacks);
    list_inithead(&instance.vk.debug_report.callbacks);
    pdev->vk.instance = &instance.vk;
-   pdev->dev.chip = AGX_CHIP_G17P;
+   pdev->dev.chip = chip;
    vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    dev->vk.physical = &pdev->vk;
-   dev->dev.chip = AGX_CHIP_G17P;
+   dev->dev.chip = chip;
    dev->vk.alloc = *vk_default_allocator();
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
@@ -735,9 +754,15 @@ test_large_image_clears_and_host_copies(void)
       .layerCount = 1,
    };
 
+   assert(expected_clear_barrier ==
+          (agx_chip_elide_app_dispatch_barrier(dev->dev.chip)
+              ? AGX_BARRIER_OVERLAP
+              : AGX_BARRIER_ALL));
+
    reset_counters();
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fill_dispatch_count == 1);
+   assert(fill_dispatches[0].barrier == expected_clear_barrier);
    assert(fill_dispatches[0].grid.count[0] == (uint32_t)(gib4 / 16));
    assert(fill_dispatches[0].grid.count[1] == 1);
    assert(fill_dispatches[0].args.address == clear_img.planes[0].addr);
@@ -763,6 +788,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fill_dispatch_count == 20);
    for (unsigned l = 0; l < 20; ++l) {
+      assert(fill_dispatches[l].barrier == expected_clear_barrier);
       assert(fill_dispatches[l].grid.count[0] == (uint32_t)(gib4 / 16));
       assert(fill_dispatches[l].grid.count[1] == 1);
       assert(fill_dispatches[l].args.address ==
@@ -833,6 +859,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fast_clear_dispatch_count == 20);
    for (unsigned l = 0; l < 20; ++l) {
+      assert(fast_clear_dispatches[l].barrier == expected_clear_barrier);
       assert(fast_clear_dispatches[l].grid.count[2] == 1);
       assert(fast_clear_dispatches[l].args.body ==
              clear_img.planes[0].addr +
@@ -870,6 +897,7 @@ test_large_image_clears_and_host_copies(void)
    hk_clear_image(cmd, &msaa_comp_img, PIPE_FORMAT_NONE, clear_color,
                   &boundary_range, true);
    assert(fast_clear_dispatch_count == 1);
+   assert(fast_clear_dispatches[0].barrier == expected_clear_barrier);
    assert(fast_clear_dispatches[0].grid.count[0] ==
           ail_metadata_width_tl(&msaa_comp_img.planes[0].layout, 0));
    assert(fast_clear_dispatches[0].grid.count[1] ==
@@ -886,7 +914,7 @@ test_large_image_clears_and_host_copies(void)
     * mappings (only the few touched pages fault in). A 32-bit process cannot
     * map 8 GiB, so those builds stop here.
     */
-   if (sizeof(void *) < 8)
+   if (!run_host_copies || sizeof(void *) < 8)
       goto done;
 
    const size_t map_size = (size_t)(2 * gib4);
@@ -1133,6 +1161,193 @@ done:
    free(pdev);
 }
 
+static void
+test_zero_init_compressed_transition(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
+   pdev->vk.properties.framebufferDepthSampleCounts = 1 | 2 | 4;
+   pdev->vk.properties.framebufferStencilSampleCounts = 1 | 2 | 4;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   VkDevice device = hk_device_to_handle(dev);
+
+   /* 256x256 mipmapped RGBA8 image in ZERO_INITIALIZED_EXT: levels 0..4
+    * (256..16) are compressed, levels 5..8 (8..1) are uncompressed. */
+   VkImageCreateInfo color_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 256, 256, 1 },
+      .mipLevels = 9,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+   };
+   VkImage color_handle = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &color_info, NULL, &color_handle) ==
+          VK_SUCCESS);
+   struct hk_image *color = hk_image_from_handle(color_handle);
+   assert(color->planes[0].layout.compressed);
+   color->planes[0].addr = 0x40000000ull;
+
+   unsigned compressed_levels = 0;
+   for (uint32_t l = 0; l < 9; ++l) {
+      if (ail_is_level_logically_compressed(&color->planes[0].layout, l))
+         compressed_levels++;
+   }
+   assert(compressed_levels == 5);
+
+   VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = color_handle,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = 0,
+         .levelCount = VK_REMAINING_MIP_LEVELS,
+         .baseArrayLayer = 0,
+         .layerCount = VK_REMAINING_ARRAY_LAYERS,
+      },
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+
+   init_cmd(cmd, pool, dev);
+   reset_counters();
+   uint8_t dst_kinds = 0;
+   const bool needs_init = brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds);
+   if (agx_chip_g17_m5(chip)) {
+      /* M5 decodes zeroed compression metadata as zero directly. */
+      assert(!needs_init);
+   } else {
+      /* AGX2 and Gen9 initialize only the compressed levels to solid zero. */
+      assert(needs_init);
+      assert(dst_kinds != 0);
+      brl_discard_init_record(cmd, &dep, dst_kinds);
+      assert(fast_clear_dispatch_count == compressed_levels);
+      assert(fill_dispatch_count == 0);
+      const uint32_t expected_mode =
+         (uint32_t)ail_tile_mode_solid(PIPE_FORMAT_R8G8B8A8_UNORM);
+      for (unsigned l = 0; l < compressed_levels; ++l) {
+         assert(fast_clear_dispatches[l].args.a == 0);
+         assert(fast_clear_dispatches[l].args.b == 0);
+         assert(fast_clear_dispatches[l].args.c == 0);
+         assert(fast_clear_dispatches[l].args.d == 0);
+         assert(fast_clear_dispatches[l].args.solid_mode == expected_mode);
+         assert(fast_clear_dispatches[l].grid.count[0] ==
+                ail_metadata_width_tl(&color->planes[0].layout, l));
+         assert(fast_clear_dispatches[l].grid.count[1] ==
+                ail_metadata_height_tl(&color->planes[0].layout, l));
+      }
+
+      /* Transitions covering only uncompressed tail mips skip init. */
+      bar.subresourceRange.baseMipLevel = 5;
+      bar.subresourceRange.levelCount = 4;
+      assert(!brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+
+      /* Discarding to UNDEFINED or staying in ZERO_INITIALIZED_EXT skips init. */
+      bar.subresourceRange.baseMipLevel = 0;
+      bar.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+      bar.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      assert(!brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+      bar.newLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+      assert(!brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+   }
+   hk_DestroyImage(device, color_handle, NULL);
+
+   /* Combined D32_SFLOAT_S8_UINT: per-aspect and combined transitions init
+    * only the targeted compressed planes. */
+   if (!agx_chip_g17_m5(chip)) {
+      VkImageCreateInfo ds_info = color_info;
+      ds_info.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      ds_info.extent = (VkExtent3D){ 64, 64, 1 };
+      ds_info.mipLevels = 1;
+      ds_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      VkImage ds_handle = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ds_info, NULL, &ds_handle) == VK_SUCCESS);
+      struct hk_image *ds = hk_image_from_handle(ds_handle);
+      assert(ds->plane_count == 2);
+      assert(ds->planes[0].layout.compressed);
+      ds->planes[0].addr = 0x50000000ull;
+      ds->planes[1].addr = 0x51000000ull;
+
+      bar.image = ds_handle;
+      bar.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      bar.subresourceRange.baseMipLevel = 0;
+      bar.subresourceRange.levelCount = 1;
+
+      /* Depth-only barrier touches plane 0 only. */
+      bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      reset_counters();
+      assert(brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+      brl_discard_init_record(cmd, &dep, dst_kinds);
+      assert(fast_clear_dispatch_count == 1);
+      assert(fill_dispatch_count == 0);
+      assert(fast_clear_dispatches[0].args.solid_mode ==
+             (uint32_t)ail_tile_mode_solid(PIPE_FORMAT_R32_FLOAT));
+
+      /* Combined depth+stencil barrier touches every compressed plane. */
+      bar.subresourceRange.aspectMask =
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      const unsigned expected_planes =
+         (ds->planes[0].layout.compressed ? 1u : 0u) +
+         (ds->planes[1].layout.compressed ? 1u : 0u);
+      reset_counters();
+      assert(brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+      brl_discard_init_record(cmd, &dep, dst_kinds);
+      assert(fast_clear_dispatch_count == expected_planes);
+      assert(fill_dispatch_count == 0);
+
+      hk_DestroyImage(device, ds_handle, NULL);
+   }
+
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -1146,7 +1361,15 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_chip(chips[i]);
 
-   test_large_image_clears_and_host_copies();
+   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G17P, AGX_BARRIER_OVERLAP,
+                                           true);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,
+                                           false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_ALL, false);
+   test_zero_init_compressed_transition(AGX_CHIP_G14G);
+   test_zero_init_compressed_transition(AGX_CHIP_G17P);
+   test_zero_init_compressed_transition(AGX_CHIP_G17S);
 
    return 0;
 }

@@ -1496,6 +1496,9 @@ struct hk_agx3_direct_draw_fast {
    /* Pre-baked vertex-stage Ioto program with all static relocations applied. */
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
+/* shortcut: more active occlusion queries fail the command buffer; grow the
+ * set if a workload nests deeper. */
+#define HK_MAX_ACTIVE_OCCLUSION_QUERIES 16
 
 struct hk_graphics_state {
    /* The slot pool of mesh shaders that spill their outputs, as the root
@@ -1633,6 +1636,20 @@ struct hk_graphics_state {
        * began in, 0 if none: only a query that also ends there may become
        * available with that render's retirement. */
       uint32_t begin_render_seq;
+
+      /* D3D12 lets occlusion queries overlap and a draw counts into one
+       * index, so overlapping queries share a segment counter that is added
+       * to each of them once the set of active queries changes. */
+      struct {
+         /* The counter is assigned lazily, as for pending_pool. */
+         struct hk_query_pool *pool;
+         uint32_t query;
+         bool precise;
+         bool overlapped;
+      } active[HK_MAX_ACTIVE_OCCLUSION_QUERIES];
+      uint8_t active_count;
+      bool in_segment;
+      uint16_t segment;
    } occlusion;
 
    /* Fast linked shader data structures */
@@ -3443,6 +3460,15 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
 
+   /* Segment counters this command buffer owns (uint16_t), and the additions
+    * not yet recorded (uint32_t, destination | source << 16). */
+   struct util_dynarray oq_segments;
+   struct util_dynarray oq_merges;
+
+   /* Availability addresses (uint64_t) of queries that ended overlapped. A
+    * waiting copy must not start before the additions reach them. */
+   struct util_dynarray oq_merged_available;
+
    /* Are we currently inside a vk_meta operation? This alters sample location
     * behaviour.
     */
@@ -3482,6 +3508,9 @@ struct hk_cmd_buffer {
    /* Geometry heap ring slots this recording leases, one bit per slot,
     * returned by hk_cmd_release_heap_slots() on reset or free. */
    uint8_t heap_leased;
+   /* Set by the first submission of this recording that leases heap slots
+    * (hk_submit_count_heap_slots()); cleared on reset or free. */
+   uint32_t heap_submitted;
 
    /* The push descriptor sets hk_meta_begin() saves, each only as long as
     * its layout, stacked in the order nested meta operations begin. */
@@ -5261,6 +5290,8 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                           struct hk_descriptor_state *desc);
+void hk_flush_oq_merges(struct hk_cmd_buffer *cmd);
+void hk_release_oq_segments(struct hk_cmd_buffer *cmd);
 
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
@@ -5384,14 +5415,16 @@ void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
 
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 
-/* Initializes the metadata of the compressed storage images a dependency
- * moves out of UNDEFINED, before a shader store can meet stale metadata: by
- * clearing the discarded subresources as their layout transition
- * (brl_sync_transition_begin()). This depends only on the image being
- * compressed for storage, whatever the chip. brl_discard_init_prepare()
- * returns whether the dependency has such an image and takes its first scope;
- * call it before the dependency's hk_sync_barrier(), and
- * brl_discard_init_record() with the returned second scope after it.
+/* Initializes compression metadata during a layout transition
+ * (brl_sync_transition_begin()):
+ *  - compressed storage images moved out of UNDEFINED on chips where storage
+ *    PBEs cannot merge partial writes over stale metadata, and
+ *  - compressed images moved out of ZERO_INITIALIZED_EXT on chips where zeroed
+ *    metadata does not decode as zero (initializing compressed levels to solid
+ *    zero).
+ * brl_discard_init_prepare() returns whether the dependency has such an image
+ * and takes its first scope; call it before the dependency's hk_sync_barrier(),
+ * and brl_discard_init_record() with the returned second scope after it.
  * ax03_src joins the first scope of an AX03 acquire, whose own source stages
  * an ownership transfer ignores: an event wait passes its first scope there
  * when no poll orders the transition after it. */

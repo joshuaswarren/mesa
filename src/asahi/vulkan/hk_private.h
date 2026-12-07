@@ -60,7 +60,6 @@ hk_min_ssbo_alignment(const struct agx_device *dev)
 #define HK_SSBO_BOUNDS_CHECK_ALIGNMENT 1
 #define HK_MAX_MULTIVIEW_VIEW_COUNT    32
 
-#define HK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
 /* M5 fills unbound sparse VA with scratch through the hypervisor's SPTM
  * provider, which spends one page-table frame of its own heap per 32 MiB of
  * filled VA and never returns it to the heap. Bound what one device fills.

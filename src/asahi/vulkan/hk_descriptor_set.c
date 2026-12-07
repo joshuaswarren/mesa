@@ -2027,6 +2027,10 @@ hk_CreateDescriptorPool(VkDevice _device,
    bo_size += set_align_pad;
 
    if (bo_size) {
+      if (bo_size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
       /* Descriptor-set memory is never fully written: a binding the
        * application declares and never updates -- PARTIALLY_BOUND, an
        * unwritten array element, the deliberately over-allocated

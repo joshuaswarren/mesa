@@ -10019,6 +10019,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       UNOP(f2f16, fmov);
       UNOP(f2f16_rtne, fmov);
       UNOP(f2f32, fmov);
+   case nir_op_f2bf: {
+      assert(src_sz == 32 && sz == 16);
+      agx_instr *I = agx_f2bf_agx3_to(b, dst, s0);
+      I->no_contraction =
+         nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
+      return I;
+   }
       UNOP(fround_even, roundeven);
       UNOP(ftrunc, trunc);
       UNOP(ffloor, floor);
@@ -10085,6 +10092,8 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_instr *add = agx_fadd_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                                      agx_g17p_coerce_f32_src(b, s1));
          add->no_signed_zero = !nir_alu_instr_is_signed_zero_preserve(instr);
+         add->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
          return add;
       }
 
@@ -10092,9 +10101,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       if (instr->def.bit_size == 16)
          return agx_hmul_to(b, dst, agx_coerce_f16_src(b, s0),
                             agx_coerce_f16_src(b, s1));
-      else
-         return agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
-                            agx_g17p_coerce_f32_src(b, s1));
+      else {
+         agx_instr *mul = agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
+                                     agx_g17p_coerce_f32_src(b, s1));
+         mul->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
+         return mul;
+      }
 
    case nir_op_ffma_weak:
    case nir_op_ffma:
@@ -10102,10 +10115,14 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          return agx_hfma_to(b, dst, agx_coerce_f16_src(b, s0),
                             agx_coerce_f16_src(b, s1),
                             agx_coerce_f16_src(b, s2));
-      else
-         return agx_ffma_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
-                            agx_g17p_coerce_f32_src(b, s1),
-                            agx_g17p_coerce_f32_src(b, s2));
+      else {
+         agx_instr *fma = agx_ffma_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
+                                     agx_g17p_coerce_f32_src(b, s1),
+                                     agx_g17p_coerce_f32_src(b, s2));
+         fma->no_contraction = nir_alu_instr_no_contract(instr) ||
+                               nir_alu_instr_is_exact(instr);
+         return fma;
+      }
 
    case nir_op_fsat: {
       agx_instr *I = agx_fadd_to(b, dst, s0, agx_negzero());
@@ -22383,6 +22400,23 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 }
 #endif
 
+static bool
+agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
+{
+   if (key->dev.emit_agx3d)
+      return false;
+   /* Verified on AGX3C (M5) silicon; keep AGX3B (M4) on software RTNE until
+    * verified on M4 hardware. */
+   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+      return false;
+   /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
+    * software RTNE when the shader asks for FP32 denorm preservation. */
+   if (nir->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP32)
+      return false;
+   return true;
+}
+
 void
 agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
                                     const struct agx_shader_key *key)
@@ -22402,10 +22436,13 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
    NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+   if (agx3_native_f2bf(nir, key)) {
+      NIR_PASS(_, nir, agx_nir_lower_bf2f);
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
+   }
    NIR_PASS(_, nir, agx_nir_lower_float8);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -22510,8 +22547,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 {
    const bool m5_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
-   const bool m5_compute = m5_main && nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool m5_fragment = m5_main && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool agx3b_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      !impl->function->is_preamble && !key->is_helper;
+   const bool m5_compute =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_fragment =
+      (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool retry_remat =
       (m5_compute || m5_fragment) && impl->function->is_entrypoint &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
@@ -22540,7 +22581,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
    for (unsigned step = 0; step < 2; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
-      const bool compute_spill_remat = step == 0 && m5_compute && spilling;
+      const bool compute_spill_remat =
+         step == 0 && m5_compute && !agx3b_main && spilling;
       if (spilling && !compute_spill_remat)
          break;
 
@@ -22552,12 +22594,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       /* Plain compute shaders keep their first schedule: trading registers
        * for an occupancy tier there turned buffer reuse into reloads and made
        * a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896 threads).
-       * Ray traversal shaders still try the next tier, and spilling compute
+       * Ray traversal shaders (and non-spilling texture-sampling compute
+       * shaders on AGX3B) still try the next tier, and spilling M5 compute
        * shaders still try split remat below.
        */
       unsigned remat_cap = 0;
       if (threads < max_threads &&
-          (m5_compute ? out->uses_ray_traversal
+          (m5_compute ? (agx3b_main
+                            ? (!agx_effective_scratch_B(out) &&
+                               out->stats.texture_operations > 0)
+                            : out->uses_ray_traversal)
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          if (gprs > next && gprs - next <= 16)
@@ -22581,7 +22627,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool pressure_first;
       } trials[] = {
          {remat_cap, false, remat_cap != 0 && !spilling, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute && !agx3b_main, false},
          {remat_cap, true, try_compute_pf, true},
          {0, true, compute_spill_remat, false},
          {remat_cap, false, m5_fragment && remat_cap != 0, true},
@@ -22897,12 +22943,20 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (is_agx3) {
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-         /* Neither encoding has a bf16 conversion. f2bf rounds to nearest
-          * even here; the shared lowering, which truncates, is left only
-          * bf2f. */
-         if (!pre_preamble_optimized)
-            NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
-         agx3_options.lower_bfloat16_conversions = true;
+         if (agx3_native_f2bf(nir, key)) {
+            /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
+             * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
+             * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
+             * low half). */
+            NIR_PASS(_, nir, agx_nir_lower_bf2f);
+            agx3_options.lower_bfloat16_conversions = false;
+         } else {
+            /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
+             * in software; the shared lowering handles exact bf2f widening. */
+            if (!pre_preamble_optimized)
+               NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
+            agx3_options.lower_bfloat16_conversions = true;
+         }
       }
       if (is_agx3b) {
          /* AGX3B's saturate form is a standalone f32add.ep2 operation. */

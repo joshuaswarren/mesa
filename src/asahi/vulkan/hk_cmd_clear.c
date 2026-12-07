@@ -43,10 +43,11 @@ hk_stride_span_fits_u32(uint64_t elem_count, uint64_t layer_stride,
           (uint64_t)(layer_count - 1) <= max_layer_offset / layer_stride;
 }
 
-void
-hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
-               enum pipe_format view_format, const uint32_t *clear_value,
-               const VkImageSubresourceRange *range, bool whole_3d)
+static void
+hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                      enum pipe_format view_format, const uint32_t *clear_value,
+                      const VkImageSubresourceRange *range, bool whole_3d,
+                      bool compressed_only)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
@@ -62,8 +63,15 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       last_plane = 0;
    }
 
+   const enum agx_barrier barrier =
+      agx_chip_elide_app_dispatch_barrier(hk_cmd_buffer_device(cmd)->dev.chip)
+         ? AGX_BARRIER_OVERLAP
+         : AGX_BARRIER_ALL;
+
    for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
       struct ail_layout *layout = &image->planes[plane].layout;
+      if (compressed_only && !layout->compressed)
+         continue;
       perf_debug(cmd, "Image clear (%scompressed)",
                  layout->compressed ? "" : "un");
       if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
@@ -79,6 +87,9 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
       for (uint32_t l = 0; l < level_count; l++) {
          const uint32_t level = range->baseMipLevel + l;
+         if (compressed_only &&
+             !ail_is_level_logically_compressed(layout, level))
+            continue;
 
          const VkExtent3D level_extent =
             vk_image_mip_level_extent(&image->vk, level);
@@ -135,9 +146,6 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             source = (const uint32_t *)scaled_value;
          }
 
-         uint32_t c[4];
-         util_format_pack_rgba(format, c, source, 1);
-
          unsigned blocksize_B = util_format_get_blocksize(format);
          assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
          uint64_t size = ail_get_level_size_B(layout, level);
@@ -145,10 +153,15 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             continue;
          uint64_t size_uint4 = DIV_ROUND_UP(size, 16);
 
-         /* Splat out to 128-bit */
-         uint8_t *bytes = (uint8_t *)c;
-         for (unsigned i = 1; i < 16; ++i) {
-            bytes[i] = bytes[i % blocksize_B];
+         uint32_t c[4] = {0};
+         if (!compressed_only) {
+            util_format_pack_rgba(format, c, source, 1);
+
+            /* Splat out to 128-bit */
+            uint8_t *bytes = (uint8_t *)c;
+            for (unsigned i = 1; i < 16; ++i) {
+               bytes[i] = bytes[i % blocksize_B];
+            }
          }
 
          uint64_t address =
@@ -194,7 +207,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                      ? (uint32_t)meta_layer_stride_tl_64
                      : 0;
                struct agx_grid grid = agx_3d(meta_w, meta_h, layer_count);
-               libagx_fast_clear(cmd, grid, AGX_BARRIER_ALL, meta_addr, address,
+               libagx_fast_clear(cmd, grid, barrier, meta_addr, address,
                                  meta_w, meta_h, tilesize.width_el,
                                  tilesize.height_el, meta_layer_stride_tl,
                                  layer_stride_uint4, meta_tile_h_log2,
@@ -208,7 +221,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   const uint64_t layer_addr =
                      address + (uint64_t)layer * layout->layer_stride_B;
                   struct agx_grid grid = agx_3d(meta_w, meta_h, 1);
-                  libagx_fast_clear(cmd, grid, AGX_BARRIER_ALL, layer_meta_addr,
+                  libagx_fast_clear(cmd, grid, barrier, layer_meta_addr,
                                     layer_addr, meta_w, meta_h,
                                     tilesize.width_el, tilesize.height_el, 0, 0,
                                     meta_tile_h_log2, blocksize_log2,
@@ -223,7 +236,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   ? (uint32_t)layer_stride_uint4_64
                   : 0;
             libagx_fill_uint4(cmd, agx_2d((uint32_t)size_uint4, layer_count),
-                              AGX_BARRIER_ALL, address, layer_stride_uint4,
+                              barrier, address, layer_stride_uint4,
                               c[0], c[1], c[2], c[3]);
          } else {
             for (uint32_t layer = 0; layer < layer_count; ++layer) {
@@ -233,7 +246,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                while (remaining > 0) {
                   const uint32_t chunk =
                      (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
-                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), AGX_BARRIER_ALL,
+                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), barrier,
                                     chunk_addr, 0, c[0], c[1], c[2], c[3]);
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
@@ -242,6 +255,23 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          }
       }
    }
+}
+
+void
+hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+               enum pipe_format view_format, const uint32_t *clear_value,
+               const VkImageSubresourceRange *range, bool whole_3d)
+{
+   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
+                         false);
+}
+
+void
+hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                              const VkImageSubresourceRange *range)
+{
+   const uint32_t zero[4] = {0};
+   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true);
 }
 
 static void

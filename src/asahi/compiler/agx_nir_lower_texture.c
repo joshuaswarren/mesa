@@ -180,16 +180,175 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_fence_pbe_to_tex_agx(b);
       return true;
 
+   default:
+      return false;
+   }
+}
+
+static bool
+is_image_atomic(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
    case nir_intrinsic_image_atomic:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
-      nir_fence_mem_to_tex_agx(b);
       return true;
-
    default:
       return false;
    }
+}
+
+/* What a pending image atomic must be fenced ahead of, as
+ * hk_nir_opt_dead_tex_fences() counts fence consumers: a texture read, an
+ * image access through the texture or PBE path, a call, a barrier, interlock
+ * or ray query that hands the atomic to other invocations or memory paths,
+ * and a terminate, after which the invocation never reaches the end-of-shader
+ * fence. Not load_from_texture_handle_agx: it reads a descriptor, which an
+ * image atomic never writes, and it precedes every lowered atomic.
+ */
+static bool
+needs_atomic_fence(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_bindless_image_samples_identical:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_rq_initialize:
+   case nir_intrinsic_rq_proceed:
+   case nir_intrinsic_rq_terminate:
+   case nir_intrinsic_rq_confirm_intersection:
+   case nir_intrinsic_rq_generate_intersection:
+   case nir_intrinsic_rq_load:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * Image atomics are lowered to global memory, while image loads and stores go
+ * through the texture and PBE paths. The fence orders an atomic before a
+ * later texture-path access of the same invocation, a barrier or interlock
+ * that passes it to another invocation, or the shader's end. So fence before
+ * the first of those that an atomic can reach without passing a fence, not
+ * after every atomic, and ahead of an if or loop containing one rather than
+ * in each of its paths: FSR 2 scatters four depth atomics per pixel and
+ * writes one image afterwards.
+ *
+ * Walks block from pending, inserting the fences if inserted is non-NULL, and
+ * returns whether an unfenced atomic reaches its end.
+ */
+static bool
+cf_needs_atomic_fence(nir_cf_node *node)
+{
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (needs_atomic_fence(instr))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic,
+                     bool *inserted)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          atomic(nir_instr_as_intrinsic(instr), NULL)) {
+         pending = true;
+      } else if (pending && needs_atomic_fence(instr)) {
+         if (inserted) {
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_fence_mem_to_tex_agx(&b);
+            *inserted = true;
+         }
+         pending = false;
+      }
+   }
+
+   /* Fence once ahead of an if or loop that needs it, rather than in each of
+    * its paths. */
+   nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+   if (pending && next && cf_needs_atomic_fence(next)) {
+      if (inserted) {
+         nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
+         nir_fence_mem_to_tex_agx(&b);
+         *inserted = true;
+      }
+      pending = false;
+   }
+
+   return pending;
+}
+
+static bool
+fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_block_index);
+      BITSET_WORD *out = BITSET_RZALLOC(NULL, impl->num_blocks);
+
+      /* Whether an unfenced atomic can reach each block's end; blocks are in
+       * program order, so this settles after one pass per loop nesting. */
+      for (bool changed = true; changed;) {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            bool in = false;
+            nir_foreach_pred(pred, block)
+               in |= BITSET_TEST(out, pred->index);
+
+            bool o = atomic_pending_after(block, in, atomic, NULL);
+            if (o && !BITSET_TEST(out, block->index)) {
+               BITSET_SET(out, block->index);
+               changed = true;
+            }
+         }
+      }
+
+      bool p = false;
+      nir_foreach_block(block, impl) {
+         bool in = false;
+         nir_foreach_pred(pred, block)
+            in |= BITSET_TEST(out, pred->index);
+
+         /* A later dispatch or render pass may read the image through the
+          * texture path; hk_nir_opt_dead_tex_fences() drops this fence where
+          * the command stream orders that already. */
+         if (atomic_pending_after(block, in, atomic, &p) &&
+             block->successors[0] == impl->end_block) {
+            nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
+            nir_fence_mem_to_tex_agx(&b);
+            p = true;
+         }
+      }
+
+      ralloc_free(out);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
 static nir_def *
@@ -218,19 +377,12 @@ bound_image_atomic(const nir_intrinsic_instr *intr, const void *data)
           intr->def.bit_size == 32;
 }
 
-static bool
-fence_bound_image_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
-{
-   return bound_image_atomic(intr, NULL) && fence_image(b, intr, NULL);
-}
-
 /* Gallium G18 supplies explicit view metadata at binding lowering. Preserve
  * the same fences as the later image lowering before removing the atomics. */
 bool
 agx_nir_lower_bound_image_atomics(nir_shader *s)
 {
-   nir_shader_intrinsics_pass(s, fence_bound_image_atomic,
-                              nir_metadata_control_flow, NULL);
+   fence_image_atomics(s, bound_image_atomic);
    return nir_lower_image_atomics_to_global(s, bound_image_atomic, NULL);
 }
 
@@ -2634,6 +2786,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
     */
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, fence_image,
             nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, s, fence_image_atomics, is_image_atomic);
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);
 

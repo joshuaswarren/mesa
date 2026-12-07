@@ -241,6 +241,86 @@ test_large_stride(void)
    assert(munmap(dst, size) == 0);
 }
 
+static void
+test_unused_oq_index(void)
+{
+   /* Map one page of counter storage followed by an unmapped guard page so
+    * indexing results[LIBAGX_QUERY_INDEX_UNUSED] faults deterministically even
+    * without AddressSanitizer. */
+   const long page_sz = sysconf(_SC_PAGESIZE);
+   assert(page_sz > 0);
+   uint8_t *region = mmap(NULL, (size_t)page_sz * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   assert(region != MAP_FAILED);
+   assert(mprotect(region + page_sz, (size_t)page_sz, PROT_NONE) == 0);
+
+   uint64_t *values = (uint64_t *)region;
+   values[0] = UINT64_C(0x1122334455667788);
+   values[1] = UINT64_C(0x99aabbccddeeff00);
+   uint32_t avail32[] = {1, 0, 1};
+   uint32_t avail64[] = {0, 1, 0, 0, 1, 0};
+   uint16_t remap[] = {LIBAGX_QUERY_INDEX_UNUSED, LIBAGX_QUERY_INDEX_UNUSED, 0};
+
+   for (unsigned shift = 0; shift <= 1; ++shift) {
+      uint32_t *avail = shift ? avail64 : avail32;
+      for (unsigned reports = 1; reports <= 2; ++reports) {
+         for (unsigned flags = 0; flags < 16; ++flags) {
+            if (flags & VK_QUERY_RESULT_WAIT_BIT)
+               continue;
+            for (unsigned q = 0; q < 3; ++q) {
+               uint64_t output[4];
+               memset(output, 0xa5, sizeof(output));
+               libagx_copy_query_g17p_result(avail, values, remap,
+                                             (uintptr_t)output, 0, q, flags,
+                                             reports, shift, 0);
+               const bool available =
+                  shift ? (avail[2 * q] || avail[2 * q + 1]) : (avail[q] != 0);
+               const bool write_val =
+                  available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
+               const bool is64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+               const bool with_avail =
+                  (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+               for (unsigned r = 0; r < reports; ++r) {
+                  uint64_t want =
+                     remap[q] == LIBAGX_QUERY_INDEX_UNUSED ? 0 : values[r];
+                  if (is64) {
+                     uint64_t got = output[r];
+                     assert(got == (write_val ? want
+                                              : UINT64_C(0xa5a5a5a5a5a5a5a5)));
+                  } else {
+                     uint32_t got;
+                     memcpy(&got, (uint8_t *)output + r * 4, 4);
+                     assert(got == (write_val ? (uint32_t)want : 0xa5a5a5a5u));
+                  }
+               }
+               if (with_avail) {
+                  if (is64) {
+                     assert(output[reports] == (uint64_t)available);
+                  } else {
+                     uint32_t got;
+                     memcpy(&got, (uint8_t *)output + reports * 4, 4);
+                     assert(got == (uint32_t)available);
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* Sentinel availability with an unused oq_index must also avoid dereferencing
+    * results[LIBAGX_QUERY_INDEX_UNUSED]. */
+   uint64_t sentinel_out[2] = {UINT64_C(0xa5a5a5a5a5a5a5a5),
+                               UINT64_C(0xa5a5a5a5a5a5a5a5)};
+   libagx_copy_query_g17p_result(
+      NULL, values, remap, (uintptr_t)sentinel_out, 0, 0,
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_PARTIAL_BIT |
+         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+      1, 0, 0);
+   assert(sentinel_out[0] == 0 && sentinel_out[1] == 0);
+
+   assert(munmap(region, (size_t)page_sz * 2) == 0);
+}
+
 int
 main(void)
 {
@@ -256,6 +336,7 @@ main(void)
    test_wait(true, true);
    test_stamp_slots();
    test_large_stride();
+   test_unused_oq_index();
    puts(
       "query range copies: flags, remaps, tuples, WAIT, stamp slots and 64-bit "
       "strides passed");

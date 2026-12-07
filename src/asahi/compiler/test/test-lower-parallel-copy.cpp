@@ -467,3 +467,80 @@ TEST_F(LowerParallelCopy, ImmediateAndUniformToMemory)
                  agx_register(2, AGX_SIZE_16));
    });
 }
+
+/* When a memory copy reads a GPR overwritten by a GPR copy in the same
+ * parallel copy (e.g. a spilled phi reading a live GPR while a GPR phi writes
+ * that register), memory copies must run before GPR copies. */
+TEST_F(LowerParallelCopy, MemoryReadsOverwrittenGprOrderedFirst)
+{
+   struct agx_copy test[] = {
+      {.dest = 8, .dest_mem = false, .src = agx_register(10, AGX_SIZE_32)},
+      {.dest = 4, .dest_mem = true, .src = agx_register(8, AGX_SIZE_32)},
+   };
+
+   CASE(test, {
+      agx_mov_to(b, agx_memory_register(4, AGX_SIZE_32),
+                 agx_register(8, AGX_SIZE_32));
+      agx_mov_to(b, agx_register(8, AGX_SIZE_32),
+                 agx_register(10, AGX_SIZE_32));
+   });
+}
+
+/* When a direct GPR->memory store reads a GPR overwritten by a GPR copy that
+ * reads a preload in the reserved scratch prefix (r2..r7), and another memory
+ * copy on the same edge uses scratch, emit the direct GPR->memory store first
+ * (touching zero scratch), then the GPR copy (preserving r2), and finally the
+ * scratch-using memory copy. */
+TEST_F(LowerParallelCopy, MemoryReadsOverwrittenGprPreservesScratchPreload)
+{
+   agx_index five = agx_immediate(5);
+   five.size = AGX_SIZE_32;
+
+   struct agx_copy test[] = {
+      {.dest = 8, .dest_mem = false, .src = agx_register(2, AGX_SIZE_32)},
+      {.dest = 4, .dest_mem = true, .src = agx_register(8, AGX_SIZE_32)},
+      {.dest = 8, .dest_mem = true, .src = five},
+   };
+
+   CASE(test, {
+      agx_mov_to(b, agx_memory_register(4, AGX_SIZE_32),
+                 agx_register(8, AGX_SIZE_32));
+      agx_mov_to(b, agx_register(8, AGX_SIZE_32),
+                 agx_register(2, AGX_SIZE_32));
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_32), 5);
+      agx_mov_to(b, agx_memory_register(8, AGX_SIZE_32),
+                 agx_register(2, AGX_SIZE_32));
+   });
+}
+
+/* Repeated immediate, uniform, or memory sources written to multiple spill
+ * slots reuse the reserved scratch register instead of reloading it per slot.
+ */
+TEST_F(LowerParallelCopy, ReusesScratchRegisterAcrossIdenticalMemorySources)
+{
+   agx_index zero = agx_immediate(0);
+   zero.size = AGX_SIZE_32;
+
+   struct agx_copy test[] = {
+      {.dest = 4, .dest_mem = true, .src = zero},
+      {.dest = 8, .dest_mem = true, .src = agx_register(12, AGX_SIZE_32)},
+      {.dest = 12, .dest_mem = true, .src = zero},
+      {.dest = 16, .dest_mem = true, .src = agx_uniform(6, AGX_SIZE_32)},
+      {.dest = 20, .dest_mem = true, .src = zero},
+      {.dest = 24, .dest_mem = true, .src = agx_uniform(6, AGX_SIZE_32)},
+   };
+
+   CASE(test, {
+      agx_index scratch = agx_register(2, AGX_SIZE_32);
+
+      agx_mov_imm_to(b, scratch, 0);
+      agx_mov_to(b, agx_memory_register(4, AGX_SIZE_32), scratch);
+      agx_mov_to(b, agx_memory_register(12, AGX_SIZE_32), scratch);
+      agx_mov_to(b, agx_memory_register(20, AGX_SIZE_32), scratch);
+      agx_mov_to(b, agx_memory_register(8, AGX_SIZE_32),
+                 agx_register(12, AGX_SIZE_32));
+      agx_mov_to(b, scratch, agx_uniform(6, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(16, AGX_SIZE_32), scratch);
+      agx_mov_to(b, agx_memory_register(24, AGX_SIZE_32), scratch);
+   });
+}

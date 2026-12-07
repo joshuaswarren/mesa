@@ -772,15 +772,20 @@ push_descriptor_and_msaa_correctness(struct fixture *f)
       memcpy(&restored, push->data, sizeof(restored));
       CHECK(restored.base_addr == 0x800000);
 
-      /* Branch 2: save->desc0 resets desc->push[0] if meta pushed to set 0. */
+      /* Branch 2: save->desc0 resets desc->push[0] if meta pushed to set 0,
+       * and restores the bound set's size over the meta push set's. */
       bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      push_layout->non_variable_descriptor_buffer_size = 96;
       hk_CmdPushDescriptorSet2KHR(hk_cmd_buffer_to_handle(cmd), &push_info);
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
-      CHECK(push->last_gpu_addr != 0);
+      CHECK(push->last_gpu_addr != 0 && desc->set_sizes[0] == 96);
+      push_layout->non_variable_descriptor_buffer_size = 64;
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
       CHECK(push->last_gpu_addr == 0 && push->last_cpu_ptr == NULL &&
             push->last_size == 0);
+      CHECK(desc->root.sets[0] == f->set->addr &&
+            desc->set_sizes[0] == f->set->size);
 
       /* Branch 3: trailing else (neither set0 nor push0 at begin) resets snapshot. */
       desc->sets[0] = NULL;

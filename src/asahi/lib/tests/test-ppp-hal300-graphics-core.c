@@ -10,6 +10,17 @@
    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; \
 } } while (0)
 
+/* Member by member: the packer writes only the members, never the struct's
+ * trailing padding byte. */
+static bool
+core_equal(const struct agx_ppp_hal300_graphics_core *a,
+           const struct agx_ppp_hal300_graphics_core *b)
+{
+   return !memcmp(a->bytes, b->bytes, sizeof(a->bytes)) &&
+          !memcmp(a->offsets, b->offsets, sizeof(a->offsets)) &&
+          !memcmp(a->lengths, b->lengths, sizeof(a->lengths));
+}
+
 int
 main(void)
 {
@@ -62,7 +73,7 @@ main(void)
    for (unsigned pass = 4; pass < 8; ++pass) {
       f.fragment_pass = pass;
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-      CHECK(memcmp(&out, &translucent, sizeof(out)) == 0);
+      CHECK(core_equal(&out, &translucent));
    }
    f.fragment_pass = 0;
    CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
@@ -83,7 +94,7 @@ main(void)
    const struct agx_ppp_hal300_graphics_core before = out;
    f.fragment_program++;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &before));
    f.fragment_program = UINT64_C(1) << 48;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
    f.fragment_program = 0;
@@ -92,7 +103,7 @@ main(void)
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17P, &f, &out));
    f.cull_mode = 4;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &before));
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, NULL, &out));
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, NULL));
 
@@ -316,7 +327,7 @@ main(void)
    f.cf_binding_count = 1;
    f.fragment_varying_components = 0;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &color_before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &color_before));
 
    /* A constant fragment shader has no CF bindings even when a reusable
     * vertex shader exports float4 color. Preserve its nine UVS words and
@@ -367,7 +378,7 @@ main(void)
    f.varying_table = UINT64_C(0x10000000480);
    f.cf_binding_count = 1;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &unused_before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &unused_before));
 
    /* The Varying Counts ABI counts scalar coefficients: smooth occupies
     * byte 0 and flat byte 1. Changing vector width also changes the UVS
@@ -445,7 +456,7 @@ main(void)
             CHECK(agx_ppp_hal300_graphics_core_pack(chip, &pf, &packed));
             CHECK(agx_ppp_hal300_graphics_core_patch_program(chip, &patched,
                                                              new_addrs[i]));
-            CHECK(memcmp(&packed, &patched, sizeof(packed)) == 0);
+            CHECK(core_equal(&packed, &patched));
          }
 
          const struct agx_ppp_hal300_graphics_core saved = patched;
@@ -466,7 +477,7 @@ main(void)
             AGX_CHIP_G16G, &patched, UINT64_C(0x100001b8700)));
          CHECK(!agx_ppp_hal300_graphics_core_patch_program(
             AGX_CHIP_G17P, &patched, UINT64_C(0x100001b8700)));
-         CHECK(memcmp(&saved, &patched, sizeof(saved)) == 0);
+         CHECK(core_equal(&saved, &patched));
 
          /* Uninitialized, truncated, out-of-bounds, or zero-program cores must
           * be refused without reading out of bounds or mutating the buffer. */
@@ -474,7 +485,7 @@ main(void)
          const struct agx_ppp_hal300_graphics_core zero = {0};
          CHECK(!agx_ppp_hal300_graphics_core_patch_program(
             chip, &bad, UINT64_C(0x100001b8700)));
-         CHECK(memcmp(&bad, &zero, sizeof(bad)) == 0);
+         CHECK(core_equal(&bad, &zero));
 
          bad = saved;
          bad.lengths[AGX_PPP_HAL300_PROGRAM_RECORD] =
@@ -483,7 +494,7 @@ main(void)
          struct agx_ppp_hal300_graphics_core bad_saved = bad;
          CHECK(!agx_ppp_hal300_graphics_core_patch_program(
             chip, &bad, UINT64_C(0x100001b8700)));
-         CHECK(memcmp(&bad, &bad_saved, sizeof(bad)) == 0);
+         CHECK(core_equal(&bad, &bad_saved));
 
          const struct {
             uint16_t off;
@@ -506,7 +517,7 @@ main(void)
             bad_saved = bad;
             CHECK(!agx_ppp_hal300_graphics_core_patch_program(
                chip, &bad, UINT64_C(0x100001b8700)));
-            CHECK(memcmp(&bad, &bad_saved, sizeof(bad)) == 0);
+            CHECK(core_equal(&bad, &bad_saved));
          }
 
          /* A validly-sized record with a zeroed pair slot has no packed
@@ -518,7 +529,7 @@ main(void)
          bad_saved = bad;
          CHECK(!agx_ppp_hal300_graphics_core_patch_program(
             chip, &bad, UINT64_C(0x100001b8700)));
-         CHECK(memcmp(&bad, &bad_saved, sizeof(bad)) == 0);
+         CHECK(core_equal(&bad, &bad_saved));
 
          /* Exact upper-boundary slice ending at sizeof(core->bytes) succeeds. */
          struct agx_ppp_hal300_graphics_core edge = {0};

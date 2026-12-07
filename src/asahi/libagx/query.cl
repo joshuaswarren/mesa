@@ -130,6 +130,19 @@ libagx_copy_xfb_counters(constant struct libagx_xfb_counter_copy *push)
    *(push->dest[i]) = push->src[i] ? *(push->src[i]) : 0;
 }
 
+/* Add segment counters to the queries they cover, then clear them for the next
+ * submission of this command buffer. A merge is destination | source << 16. */
+KERNEL(1)
+libagx_merge_occlusion(global uint64_t *results, constant uint32_t *merges,
+                       uint32_t count)
+{
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] & 0xffff] += results[merges[i] >> 16];
+
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] >> 16] = 0;
+}
+
 KERNEL(1)
 libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
 {
@@ -170,9 +183,12 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
       if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
+         /* Report the size of the slot that overflowed, in MiB (at least 1),
+          * so the driver can grow the slots past it
+          * (hk_device_grow_geometry_heap()). */
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
-         atomic_store(status, 1u);
+         atomic_fetch_max(status, max(heap->size >> 20, 1u));
       }
       heap->bottom = 0;
       heap->large_demand = 0;

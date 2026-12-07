@@ -420,8 +420,12 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
                                   NULL, &pool) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(pool == VK_NULL_HANDLE);
+#if SIZE_MAX > UINT32_MAX
    assert(mock_bo_alloc_calls >= 1);
    assert(mock_bo_alloc_last_size == (UINT64_C(1) << 32));
+#else
+   assert(mock_bo_alloc_calls == 0);
+#endif
 
    /* 2. maxSets * HK_MIN_UBO_ALIGNMENT wraps 32 bits to 0: must attempt a
     * 4 GiB BO allocation and fail instead of succeeding with bo_size == 0. */
@@ -439,8 +443,12 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
                                   NULL, &pool) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(pool == VK_NULL_HANDLE);
+#if SIZE_MAX > UINT32_MAX
    assert(mock_bo_alloc_calls >= 1);
    assert(mock_bo_alloc_last_size == (UINT64_C(1) << 32));
+#else
+   assert(mock_bo_alloc_calls == 0);
+#endif
 
    /* 3. Variable-count descriptor set allocation where stride * (count + 1)
     * wraps 32 bits to 0 (both count == UINT32_MAX and count == 2^28 - 1) must
