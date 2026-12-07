@@ -2969,16 +2969,28 @@ compute_w_entry(struct spill_ctx *ctx)
          ctx, candidates[i].node, candidates[i].dist, true);
    }
 
+   bool has_body_instr = false;
+   agx_foreach_instr_in_block(ctx->block, BI) {
+      if (BI->op != AGX_OPCODE_PHI && !instr_after_logical_end(BI)) {
+         has_body_instr = true;
+         break;
+      }
+   }
+
    agx_foreach_phi_in_block(ctx->block, I) {
       bool all_found = true;
+      unsigned n_missing = 0;
+      unsigned n_needs_store = 0;
 
       agx_foreach_predecessor(ctx->block, pred) {
          struct spill_block *sp = spill_block(ctx, *pred);
          bool found = false;
 
          agx_index src = I->src[agx_predecessor_index(ctx->block, *pred)];
-         if (src.type != AGX_INDEX_NORMAL)
+         if (src.type != AGX_INDEX_NORMAL) {
+            n_needs_store++;
             continue;
+         }
 
          unsigned v = src.value;
          /* A source-free rematerializable value (immediate, read-only uniform,
@@ -2998,6 +3010,21 @@ compute_w_entry(struct spill_ctx *ctx)
          }
 
          all_found &= found;
+         if (!found) {
+            n_missing++;
+         } else if (ctx->remat[v]) {
+            n_needs_store++;
+         } else {
+            bool in_s = false;
+            for (unsigned k = 0; k < sp->nS_exit; ++k) {
+               if (sp->S_exit[k] == v) {
+                  in_s = true;
+                  break;
+               }
+            }
+            if (!in_s)
+               n_needs_store++;
+         }
       }
 
       const dist_t dist =
@@ -3014,14 +3041,24 @@ compute_w_entry(struct spill_ctx *ctx)
        * sources are filled, each on its own edge, so that costs no more
        * memory traffic and frees the slot. Whether it fits is left to the
        * next-use order below, like any other candidate.
+       *
+       * Likewise, on a non-loop pure merge block (no body instructions that
+       * can evict values), a phi whose incoming edges would require at least
+       * as many spill stores as missing fills can safely claim leftover entry
+       * registers (tier 4, strictly after resident live-ins and normal phis),
+       * breaking spilled-phi cascades across nested if/switch merge ladders.
        */
-      if (!all_found && !ctx->remat_only && dist >= sb->cycles)
+      const bool spare_merge_phi =
+         !all_found && !ctx->remat_only && dist >= sb->cycles &&
+         !has_body_instr && !sb->in_loop && n_needs_store >= n_missing;
+      if (!all_found && !ctx->remat_only && dist >= sb->cycles &&
+          !spare_merge_phi)
          continue;
 
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
          .dist = dist,
-         .tier = 0,
+         .tier = spare_merge_phi ? 4 : 0,
       };
    }
 
