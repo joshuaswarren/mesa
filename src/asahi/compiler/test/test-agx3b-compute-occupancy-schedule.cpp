@@ -821,3 +821,112 @@ TEST_F(Agx3bComputeOccupancySchedule, OccupancyCliffPressureSchedulePromotesTier
    EXPECT_LE(after_peak, 100);
    EXPECT_LT(after_peak, before_peak);
 }
+
+TEST_F(Agx3bComputeOccupancySchedule, StraightLineLoadHoistRespectsRaStepClamp)
+{
+   /* Straight-line AGX3B compute block near the 128-half (832-thread) step
+    * with < AGX_ILP_M5_LOAD_HEADROOM (16 halves) left in the step. Without
+    * the RA-size occupancy step clamp on AGX3B, dynamic load hoisting grows
+    * across the 128-half occupancy cliff into a lower-occupancy tier. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 50; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32, 0xf,
+                         0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before straight-line agx3b step clamp");
+   const int before = block_peak_halves(ctx, blk);
+   ASSERT_LE(before, 124);
+   ASSERT_GT(before, 108);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after straight-line agx3b step clamp");
+
+   const int after = block_peak_halves(ctx, blk);
+   EXPECT_LE(after, 124);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillingComputeSkipsZeroGrowthLoadHoist)
+{
+   /* When an AGX3B compute shader already exceeds its dynamic register budget
+    * (ilp_dynamic_growth() == 0), agx_ilp_schedule() must not run a
+    * zero-growth load-hoisting pass that perturbs pressure-scheduled blocks
+    * and widens live ranges into extra spills. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *blk = agx_test_block(ctx);
+   agx_block_add_successor(entry, blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> peak_vals;
+   for (unsigned i = 0; i < 96; ++i)
+      peak_vals.push_back(agx_mov_imm(b, 32, 0x40000000u + i));
+   agx_index entry_acc = agx_mov_imm(b, 32, 0);
+   for (agx_index v : peak_vals)
+      entry_acc = agx_fadd(b, entry_acc, v);
+   agx_unit_test(b, entry_acc);
+
+   std::vector<agx_index> blk_live_in;
+   for (unsigned i = 0; i < 20; ++i)
+      blk_live_in.push_back(agx_mov_imm(b, 32, i + 1));
+
+   b->cursor = agx_after_block(blk);
+   /* Establish a local peak from live-ins at the top of blk, then compute a
+    * dependent index so the subsequent load chain sits in a lower-pressure
+    * tail where a zero-growth ilp_schedule_block() pass still hoists loads. */
+   agx_index idx = agx_mov_imm(b, 32, 0);
+   for (agx_index v : blk_live_in)
+      idx = agx_iadd(b, idx, v, 0);
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index off = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before spilling agx3b ilp");
+   ASSERT_GT(block_peak_halves(ctx, entry), 192);
+
+   std::vector<agx_instr *> before_order;
+   agx_foreach_instr_in_block(blk, I)
+      before_order.push_back(I);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after spilling agx3b ilp");
+
+   std::vector<agx_instr *> after_order;
+   agx_foreach_instr_in_block(blk, I)
+      after_order.push_back(I);
+   EXPECT_EQ(after_order, before_order);
+}

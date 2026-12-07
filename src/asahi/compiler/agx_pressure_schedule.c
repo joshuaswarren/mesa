@@ -3556,7 +3556,10 @@ agx_ilp_schedule(agx_context *ctx)
                  file_halves) -
             AGX_ILP_M5_OCCUPANCY_MARGIN;
       }
-      if (m5_compute && !ctx->key->dev.emit_agx3d && dynamic &&
+      const bool agx3b_compute =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
+      if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
           program_ra_peak >= 0 && program_ra_peak + 4 <= file_halves) {
          const signed ra_step_top =
             MIN2((signed)agx_occupancy_for_register_count(program_ra_peak)
@@ -3717,7 +3720,14 @@ agx_ilp_schedule(agx_context *ctx)
                signed cs_hard_cap = 0;
                const uint8_t *cs_cap_sizes = NULL;
                bool cs_strict_ra = false;
-               if (m5_cs_step_clamp && m5_cs_ra_cap > 0 && ra_size16) {
+               const bool agx3b_cs_step_clamp =
+                  dynamic && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                  ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+                  !agx3b_coop_load_loop &&
+                  (chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM ||
+                   (!in_loop[block->index] && m5_cs_ra_cap > 0 && ra_size16));
+               if ((m5_cs_step_clamp || agx3b_cs_step_clamp) &&
+                   m5_cs_ra_cap > 0 && ra_size16) {
                   const signed ra_peak =
                      ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                   if (m5_cs_ra_cap >= ra_peak) {
@@ -3737,7 +3747,7 @@ agx_ilp_schedule(agx_context *ctx)
                /* Each window first tries interleaving independent ALU chains
                 * while loads are in flight, then the source order. */
                bool scheduled = false;
-               if (dynamic && load_budget < budget && dyn_growth <= 0)
+               if (dynamic && dyn_growth <= 0 && !agx3b_coop_load_loop)
                   scheduled = true;
                for (unsigned w = 0; w < nwindows && !scheduled; ++w) {
                   if (!chained &&
@@ -3760,7 +3770,7 @@ agx_ilp_schedule(agx_context *ctx)
                         false, false, cs_strict_ra, false, &dag_state);
                   }
                }
-            } else {
+            } else if (!dynamic || growth > 0) {
                ilp_schedule_block(ctx, block, memctx, native_uniforms,
                                   alu_latency, 16 * alu_latency, growth, 0,
                                   NULL, false, true, AGX_ILP_FS_SAMPLE_HALVES,
