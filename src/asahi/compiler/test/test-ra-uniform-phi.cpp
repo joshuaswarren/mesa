@@ -322,3 +322,79 @@ TEST(RAUniformPhi, Agx3bPhiCyclePreservesLiveOut64BitUpperHalf)
    EXPECT_EQ(b->shader->max_reg, 9u);
    ralloc_free(mem);
 }
+
+/* A spilled (RA_MEM) phi with one direct GPR source and one memory source
+ * should still claim the memory source's scratch slot in the source-agreement
+ * pre-pass before an earlier disagreeing phi steals it and forces an extra
+ * memory-to-memory copy. */
+TEST(RAUniformPhi, SpilledPhiAgreementIgnoresDirectGprSource)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+   b->shader->has_spill_pcopy_reserved = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+   agx_block_add_successor(then_blk, merge);
+   agx_block_add_successor(else_blk, merge);
+
+   b->cursor = agx_after_block(entry);
+   agx_index g0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index g1 = agx_preload(b, agx_register(10, AGX_SIZE_32));
+   agx_index m0 = agx_temp(b->shader, AGX_SIZE_32);
+   m0.memory = true;
+   agx_index m1 = agx_temp(b->shader, AGX_SIZE_32);
+   m1.memory = true;
+   agx_mov_to(b, m0, g0);
+   agx_mov_to(b, m1, g1);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_index g_then = agx_mov_imm(b, 32, 0x1234);
+
+   b->cursor = agx_after_block(merge);
+   agx_index ma = agx_temp(b->shader, AGX_SIZE_32);
+   ma.memory = true;
+   agx_index mb = agx_temp(b->shader, AGX_SIZE_32);
+   mb.memory = true;
+   /* Earlier disagreeing phi wants m0 or m1; later phi has direct GPR + m0. */
+   agx_instr *phi_a = agx_phi_to(b, ma, 2);
+   phi_a->src[0] = m0;
+   phi_a->src[1] = m1;
+   agx_instr *phi_b = agx_phi_to(b, mb, 2);
+   phi_b->src[0] = g_then;
+   phi_b->src[1] = m0;
+
+   agx_index out_a = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_b = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, out_a, ma);
+   agx_mov_to(b, out_b, mb);
+   agx_unit_test(b, out_a);
+   agx_unit_test(b, out_b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   /* With source-agreement pre-pass ignoring g_then, mb claims m0's slot and
+    * ma takes m1's slot, so else_blk needs zero memory-to-memory copies. */
+   unsigned else_stack_loads = 0;
+   agx_foreach_instr_in_block(else_blk, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_REGISTER &&
+          I->src[0].memory)
+         else_stack_loads++;
+   }
+   EXPECT_EQ(else_stack_loads, 0u);
+   ralloc_free(mem);
+}
