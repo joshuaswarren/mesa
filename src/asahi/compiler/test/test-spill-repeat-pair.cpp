@@ -1984,3 +1984,126 @@ TEST_F(SpillRepeatPair, RepeatsRsqrtAndExp2Operands)
    EXPECT_EQ(n.stores, 0u);
    EXPECT_EQ(n.fills, 0u);
 }
+
+/* Inside a loop, a direct root reorderable device_load can still recompute
+ * pure non-load address operands (e.g., collect(lo, hi) from live registers),
+ * while nested device_loads remain disallowed inside loops. */
+TEST_F(SpillRepeatPair, RepeatsRootLoadWithCollectedAddressInLoop)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0), c = leaf(1);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = s;
+   col->src[1] = c;
+
+   agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, v, base, agx_immediate(0),
+                                      AGX_FORMAT_I32, 0x1, 0, false);
+   ld->memory_can_reorder = true;
+
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+   use_after_peak(v, s, c, q, 3, 3);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+/* Inside a loop, pure repeatable ALU over a single reorderable device_load can
+ * repeat the load and ALU instead of spilling and filling from scratch. */
+TEST_F(SpillRepeatPair, RepeatsAluOverSingleLoadInLoop)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0), c = leaf(1);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index ld_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, ld_val, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   agx_index v = agx_fmul(b, ld_val, u(2));
+
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+   use_after_peak(v, s, c, q, 3, 3);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+/* Inside a loop, a repeat DAG requiring two reorderable device_loads still
+ * falls back to scratch (max 1 load inside loops). */
+TEST_F(SpillRepeatPair, TwoLoadsInLoopAreFilled)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index s = leaf(0), c = leaf(1);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index a = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld0 = agx_device_load_to(b, a, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                       false);
+   ld0->memory_can_reorder = true;
+   agx_index bval = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld1 = agx_device_load_to(b, bval, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(4), AGX_FORMAT_I32, 0x1, 0,
+                                       false);
+   ld1->memory_can_reorder = true;
+   agx_index v = agx_fadd(b, a, bval);
+
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+   use_after_peak(v, s, c, q, 3, 3);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 1u);
+   EXPECT_EQ(n.fills, 1u);
+}
