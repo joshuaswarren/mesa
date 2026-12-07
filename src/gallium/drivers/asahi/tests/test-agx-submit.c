@@ -1639,6 +1639,93 @@ run_g18_compute_resources(struct pipe_screen *screen)
       CHECK(empty_cs->compute_dropped);
       CHECK(calls == 0 && computes == 0 && renders == 0);
 
+      /* Dropped render on HAL300 (all draws refused in a mixed batch):
+       * compute still submits, batch->render_dropped is set so
+       * query_state[].has_vdm stays false, and retirement folds only compute
+       * timestamps instead of unwritten/stale render timestamps. */
+      for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+         dev->chip = chips[ci];
+         calls = computes = renders = expected_inputs = 0;
+         expected_acquire = first_output = 0;
+         memset(&recorded_computes, 0, sizeof(recorded_computes));
+         ctx->any_faults = false;
+         hold_submitted = true;
+
+         struct agx_batch *mixed = agx_get_batch(ctx);
+         const unsigned idx = agx_batch_idx(mixed);
+         mixed->vdm = agx_encoder_allocate(mixed, dev);
+         mixed->cdm = agx_encoder_allocate(mixed, dev);
+         struct agx_cdm_dispatch dispatch = {
+            .start = 0,
+            .end = 32,
+            .trace_mode = AGX_CDM_MODE_DIRECT,
+            .resources = {.version = 0, .flags = 1, .registers_16 = 32},
+         };
+         util_dynarray_append(&mixed->cdm_dispatch, dispatch);
+         mixed->draws_refused = 1;
+         mixed->draws = 0;
+
+         uint64_t qvals[2] = {0, UINT64_MAX};
+         struct agx_ptr qptr = {.cpu = qvals};
+         util_dynarray_append(&mixed->timestamps, qptr);
+         struct agx_timestamps *ts_map =
+            ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
+         CHECK(ts_map);
+         ts_map[idx].comp_start = 500;
+         ts_map[idx].comp_end = 600;
+         ts_map[idx].vtx_start = 1;
+         ts_map[idx].frag_end = 999999;
+
+         ctx->batch = NULL;
+         struct drm_asahi_cmd_compute c = {0};
+         struct drm_asahi_cmd_render r = {0};
+         agx_batch_submit(ctx, mixed, &c, &r);
+
+         CHECK(!mixed->native_rejected);
+         CHECK(mixed->render_dropped);
+         CHECK(!mixed->compute_dropped);
+         CHECK(calls == 1 && computes == 1 && renders == 0);
+         CHECK(ctx->batches.query_state[idx].has_cdm);
+         CHECK(!ctx->batches.query_state[idx].has_vdm);
+
+         hold_submitted = false;
+         agx_sync_all(ctx, "dropped render mixed batch retirement");
+         CHECK(qvals[1] == 500 && qvals[0] == 600);
+      }
+
+      /* Native-rejected batch must never fold unwritten/stale timestamps on
+       * retirement. */
+      dev->chip = AGX_CHIP_G17G;
+      calls = computes = renders = expected_inputs = 0;
+      expected_acquire = first_output = 0;
+      memset(&recorded_computes, 0, sizeof(recorded_computes));
+      ctx->any_faults = false;
+
+      struct agx_batch *rejected = agx_get_batch(ctx);
+      const unsigned ridx = agx_batch_idx(rejected);
+      rejected->vdm = agx_encoder_allocate(rejected, dev);
+      rejected->cdm = agx_encoder_allocate(rejected, dev);
+      rejected->native_rejected = true;
+
+      uint64_t rqvals[2] = {0, UINT64_MAX};
+      struct agx_ptr rqptr = {.cpu = rqvals};
+      util_dynarray_append(&rejected->timestamps, rqptr);
+      struct agx_timestamps *rts_map =
+         ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
+      CHECK(rts_map);
+      rts_map[ridx].comp_start = 10;
+      rts_map[ridx].comp_end = 20;
+      rts_map[ridx].vtx_start = 1;
+      rts_map[ridx].frag_end = 999999;
+
+      ctx->batch = NULL;
+      struct drm_asahi_cmd_compute rc = {0};
+      struct drm_asahi_cmd_render rr = {0};
+      agx_batch_submit(ctx, rejected, &rc, &rr);
+
+      CHECK(calls == 0 && computes == 0 && renders == 0);
+      CHECK(rqvals[0] == 0 && rqvals[1] == UINT64_MAX);
+
       dev->chip = saved_chip;
    }
 
