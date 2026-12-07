@@ -69,6 +69,7 @@ struct hk_frame_anatomy_rec {
    uint8_t query;        /* bit i: stamp i belongs to a query pool */
    uint32_t query_handle[HK_FA_STAMPS], query_offset[HK_FA_STAMPS];
    uint8_t nr_stamps;    /* 4 render, 2 compute */
+   uint8_t end_copies;   /* application end-stamp copies the command carries */
    char kind;            /* 'R' render, 'C' compute */
    bool barriers_known;
    uint16_t vdm_barrier, cdm_barrier;
@@ -112,6 +113,10 @@ struct hk_frame_anatomy {
    unsigned nr_dumped;
 
    bool merge_notes;
+
+   /* The kernel writes end-stamp copies (DRM_ASAHI_FEATURE_*_TIMESTAMP_COPIES):
+    * a query-owned end stamp is then also copied into the profiler's slot. */
+   bool render_end_copies, compute_end_copies;
 
    /* Bound timestamp query pools (hk_frame_anatomy_bind_pool), so a stamp a
     * query owns can still be read back once its command retired. */
@@ -205,7 +210,7 @@ hk_fa_emit(struct hk_frame_anatomy *fa, struct hk_device *dev,
     * so keep it only when it lies within a second after the stamp before.
     */
    for (unsigned i = 0; complete && i < rec->nr_stamps; ++i) {
-      if (!(rec->query & BITFIELD_BIT(i)))
+      if (!(rec->query & BITFIELD_BIT(i)) || (rec->own & BITFIELD_BIT(i)))
          continue;
       uint64_t v = hk_fa_ns(dev, hk_fa_query_stamp(fa, rec, i));
       uint64_t prev = 0;
@@ -238,11 +243,13 @@ hk_fa_emit(struct hk_frame_anatomy *fa, struct hk_device *dev,
       fputs(" bar=?", fa->file);
    }
 
-   /* Which stamps the command carries: p profiler, Q query pool (value
+   /* Which stamps the command carries: p profiler, E query pool with a
+    * profiler end-stamp copy, Q query pool (value
     * read back), q query pool (unreadable), - none. */
    fputs(" ts=", fa->file);
    for (unsigned i = 0; i < rec->nr_stamps; ++i) {
-      fputc((rec->own & BITFIELD_BIT(i))       ? 'p'
+      fputc((rec->own & rec->query & BITFIELD_BIT(i)) ? 'E'
+            : (rec->own & BITFIELD_BIT(i))     ? 'p'
             : (recovered & BITFIELD_BIT(i))    ? 'Q'
             : (rec->query & BITFIELD_BIT(i))   ? 'q'
                                                : '-',
@@ -363,6 +370,10 @@ hk_frame_anatomy_init(struct hk_device *dev)
    fa->note_limit = notes > 0 ? (uint32_t)MIN2(notes, INT32_MAX) : 0;
 
    fa->merge_notes = debug_get_bool_option("HK_FRAME_ANATOMY_MERGE_NOTES", false);
+   fa->render_end_copies =
+      dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES;
+   fa->compute_end_copies =
+      dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
    fa->dump_dir = os_get_option("HK_FRAME_ANATOMY_DUMP");
    if (fa->dump_dir && !*fa->dump_dir)
       fa->dump_dir = NULL;
@@ -439,7 +450,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
            "# bar=v<n>,c<n>: header vdm/cdm barrier as submitted ('-' = NONE, "
            "n = relative command count in the ioctl); prior=: exact-prior "
            "ordinals\n"
-           "# ts=: per stamp p profiler / q query pool / - none; ts_ns: render "
+           "# ts=: per stamp p profiler / E query with profiler end copy / Q query read back / q query pool / - none; ts_ns: render "
            "vtx start,vtx end,frag start,frag end; compute start,end; 0 = not "
            "written\n"
            "# no TVB/partial-render indicator exists in the asahi uapi\n");
@@ -560,6 +571,29 @@ hk_fa_claim(struct hk_frame_anatomy *fa, struct hk_frame_anatomy_rec *rec,
    rec->own |= BITFIELD_BIT(i);
 }
 
+/* A query owns end stamp i: take one of the command's free end-stamp copies,
+ * which the kernel writes with the same retirement time. */
+static void
+hk_fa_claim_copy(struct hk_frame_anatomy *fa, struct hk_frame_anatomy_rec *rec,
+                 unsigned i, const struct drm_asahi_timestamp *end,
+                 struct drm_asahi_timestamp copies[8])
+{
+   if (!end->handle || end->handle == fa->ts_handle || rec->slot == UINT32_MAX)
+      return;
+   for (unsigned k = 0; k < 8; ++k) {
+      if (copies[k].handle == fa->ts_handle)
+         return;
+      if (copies[k].handle)
+         rec->end_copies = k + 1;
+      if (!copies[k].handle) {
+         copies[k].handle = fa->ts_handle;
+         copies[k].offset = (rec->slot * HK_FA_STAMPS + i) * sizeof(uint64_t);
+         rec->own |= BITFIELD_BIT(i);
+         return;
+      }
+   }
+}
+
 static void
 hk_fa_claim_render(struct hk_frame_anatomy *fa,
                    struct hk_frame_anatomy_rec *rec,
@@ -569,6 +603,8 @@ hk_fa_claim_render(struct hk_frame_anatomy *fa,
    hk_fa_claim(fa, rec, 1, &c->ts_vtx.end);
    hk_fa_claim(fa, rec, 2, &c->ts_frag.start);
    hk_fa_claim(fa, rec, 3, &c->ts_frag.end);
+   if (fa->render_end_copies)
+      hk_fa_claim_copy(fa, rec, 3, &c->ts_frag.end, c->ts_frag_end_copies);
 }
 
 static void
@@ -578,6 +614,8 @@ hk_fa_claim_compute(struct hk_frame_anatomy *fa,
 {
    hk_fa_claim(fa, rec, 0, &c->ts.start);
    hk_fa_claim(fa, rec, 1, &c->ts.end);
+   if (fa->compute_end_copies)
+      hk_fa_claim_copy(fa, rec, 1, &c->ts.end, c->ts_end_copies);
 }
 
 #define HK_FA_APPEND(...)                                                     \
@@ -777,6 +815,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    }
    if (cs->anatomy_vs_other)
       HK_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
+   if (rec->end_copies)
+      HK_FA_APPEND(" ec=%u", rec->end_copies);
    if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);
    if (cs->anatomy_republish)
@@ -952,6 +992,8 @@ hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
    }
    if (cs->anatomy_fs_other)
       HK_FA_APPEND(" cs_other=%u", cs->anatomy_fs_other);
+   if (rec->end_copies)
+      HK_FA_APPEND(" ec=%u", rec->end_copies);
    if (cs->anatomy_api_barriers)
       HK_FA_APPEND(" apibar=%u:%" PRIx64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64,
                    cs->anatomy_api_barriers, cs->anatomy_api_src,
