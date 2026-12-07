@@ -207,11 +207,18 @@ hk_meta_init_render(struct hk_cmd_buffer *cmd,
       .samples = MAX2(render->tilebuffer.nr_samples, 1),
       .view_mask = render->view_mask,
       .color_attachment_count = render->color_att_count,
-      .depth_attachment_format = render->depth_att.vk_format,
-      .stencil_attachment_format = render->stencil_att.vk_format,
+      .depth_attachment_format = hk_render_has_active_depth(render)
+                                    ? render->depth_att.vk_format
+                                    : VK_FORMAT_UNDEFINED,
+      .stencil_attachment_format = hk_render_has_active_stencil(render)
+                                      ? render->stencil_att.vk_format
+                                      : VK_FORMAT_UNDEFINED,
    };
    for (uint32_t a = 0; a < render->color_att_count; a++) {
-      info->color_attachment_formats[a] = render->color_att[a].vk_format;
+      info->color_attachment_formats[a] =
+         (render->active_color_mask & BITFIELD_BIT(a))
+            ? render->color_att[a].vk_format
+            : VK_FORMAT_UNDEFINED;
       info->color_attachment_write_masks[a] =
          VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -9551,19 +9558,55 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct vk_meta_rendering_info render_info;
    hk_meta_init_render(cmd, &render_info);
 
+   const VkImageAspectFlags active_zs =
+      (hk_render_has_active_depth(render) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+      (hk_render_has_active_stencil(render) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+
+   VkClearAttachment filtered_stack[HK_MAX_RTS + 2];
+   VkClearAttachment *filtered = filtered_stack;
+   if (attachmentCount > ARRAY_SIZE(filtered_stack)) {
+      filtered = malloc(attachmentCount * sizeof(*filtered));
+      if (!filtered) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+   uint32_t filtered_count = 0;
    for (uint32_t i = 0; i < attachmentCount; ++i) {
-      if (pAttachments[i].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT |
-                                        VK_IMAGE_ASPECT_STENCIL_BIT))
-         hk_g17p_note_depth_clear(cmd, pAttachments[i].aspectMask);
-      if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         const uint8_t bit = BITFIELD_BIT(pAttachments[i].colorAttachment);
+      VkClearAttachment att = pAttachments[i];
+      if (att.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                            VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         att.aspectMask &= ~(VK_IMAGE_ASPECT_DEPTH_BIT |
+                             VK_IMAGE_ASPECT_STENCIL_BIT) | active_zs;
+      }
+      if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+         if (att.colorAttachment >= HK_MAX_RTS ||
+             !(render->active_color_mask & BITFIELD_BIT(att.colorAttachment)))
+            att.aspectMask &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+      }
+      if (!att.aspectMask)
+         continue;
+
+      if (att.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                            VK_IMAGE_ASPECT_STENCIL_BIT))
+         hk_g17p_note_depth_clear(cmd, att.aspectMask & active_zs);
+      if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+         const uint8_t bit = BITFIELD_BIT(att.colorAttachment);
          cmd->state.gfx.render.color_written |= bit;
          if (!cmd->in_begin_rendering_clear && cmd->current_cs.gfx)
             cmd->current_cs.gfx->user_color_written_mask |= bit;
       }
+      filtered[filtered_count++] = att;
+   }
+
+   if (!filtered_count) {
+      if (filtered != filtered_stack)
+         free(filtered);
+      return;
    }
 
    struct hk_meta_save save;
@@ -9575,7 +9618,9 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    cmd->conditional_meta = true;
    cmd->in_clear_attachments = true;
    vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
-                             attachmentCount, pAttachments, rectCount, pRects);
+                             filtered_count, filtered, rectCount, pRects);
+   if (filtered != filtered_stack)
+      free(filtered);
    cmd->in_clear_attachments = false;
    cmd->conditional_meta = false;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);

@@ -172,8 +172,11 @@ struct hk_queue {
       struct util_dynarray commands;
       struct util_dynarray runs;
       struct util_dynarray targets;
+      struct util_dynarray slice_cs;
       struct hk_render_packet *packets;
       unsigned packets_cap;
+      struct hk_cmd_buffer *slices;
+      unsigned slices_cap;
    } rpack;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation

@@ -151,6 +151,7 @@ struct hk_g17p_prepared_bind_tail {
    uint32_t render_view_mask;
    uint16_t stencil_ref;
    uint8_t render_color_count;
+   uint8_t render_active_color_mask;
    uint8_t render_samples;
    uint8_t viewport_count;
    /* Cached set index returned by hk_g17p_dma_set_index(fragment_shader), or
@@ -1091,6 +1092,14 @@ struct hk_rendering_state {
    bool g17p_rt0_layout_supported;
 
    uint32_t color_att_count;
+   /* Active attachment subset for the current API render pass instance.
+    * Normally equals all bound resident attachments; during an intra-CB
+    * subset continuation (hk_m5_pass_merge_begin()), inactive resident
+    * attachments remain in tile memory for EOT/ZLS while draws, clears, and
+    * depth/stencil tests treat them as unbound. */
+   uint8_t active_color_mask;
+   bool active_depth;
+   bool active_stencil;
    struct hk_attachment color_att[HK_MAX_RTS];
    struct hk_attachment depth_att;
    struct hk_attachment stencil_att;
@@ -1165,6 +1174,20 @@ struct hk_rendering_state {
    uint8_t bg_live_mask;
    uint16_t bg_clear_fill_rt;
 };
+
+static inline bool
+hk_render_has_active_depth(const struct hk_rendering_state *render)
+{
+   return render->active_depth &&
+          render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+}
+
+static inline bool
+hk_render_has_active_stencil(const struct hk_rendering_state *render)
+{
+   return render->active_stencil &&
+          render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+}
 
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
